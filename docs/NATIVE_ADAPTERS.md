@@ -55,6 +55,7 @@ The [desktop guide](DESKTOP_API.md) lists the available launch options.
 | [Aoi / AGS](native-api/aoi.md) | VFS archives, BOX8 containers, `AOIEV8` event scripts, the shared `aoi/iph`/`aoi/aog` media path, the native `GameStart`/`Title` tasks and the script-reachable `AGS.dll` syscall inventory. 24 of 47 used opcodes dispatch, 22 are recorded, 1 is open ([crate](../crates/crysirror-aoi/README.md)). |
 | [Artemis / pf8](../crates/crysirror-artemis/README.md) | `pf8` volumes with `SHA-1(index)` payload pads, Artemis Script `.iet`/`.asb` tag streams, the Lua 5.1 framework and `CLua` surface, layers, text, audio and native save containers. |
 | [Prison / cabi](#prison) | Native-logic port of one 2010s business-simulation SLG: `.tad` picture containers, the exe-embedded text pool, the 261-slot `system.dat`, and the recovered day, economy, trust and outcome rules. |
+| [SRPG Studio](#srpg-studio) | Record stores (`SDTS`) and the `SRTS` media pool read in place, the per-record RC4 transform keyed by `system.dat`, and the 255-script Boa host over the declared `root.*` surface (93 of 98 exercised members stay `Open` and fail by name). |
 
 ## KiriKiri
 

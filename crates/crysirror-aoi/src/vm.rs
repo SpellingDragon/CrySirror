@@ -124,7 +124,7 @@ impl Number {
 
 /// One flag operand: a flag slot or the constant byte inside the code stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Flag {
+pub enum Flag {
     Slot(Area, u32),
     /// `0x40` selector: the native points at `code_base + cursor`, so the
     /// operand denotes the literal byte and a write would change the code.

@@ -641,7 +641,15 @@ impl Background {
                     self.pending = Some(Pending::Decoding(draw, job));
                     Ok(false)
                 }
-                ImageProcessState::Failed(e) => bail!("Midori background decode: {e}"),
+                ImageProcessState::Failed(e) => {
+                    //An undecodable background also leaves the live frame
+                    //unchanged instead of ending the run.
+                    log::warn!(
+                        "ExHibit: background '{}' unavailable, continuing without it: {e:#}",
+                        draw.asset().unwrap_or_default()
+                    );
+                    Ok(true)
+                }
                 ImageProcessState::Ready(image) => {
                     let turned = draw.filter & 0x30 != 0;
                     if let Some([x, y]) = draw.crop
