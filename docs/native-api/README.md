@@ -28,6 +28,7 @@ upstream baseline (CMVS dispatcher assertion), so no regenerated row exists
 (146 native tags + 49 `CLua` methods + 23 `.ast` commands); the 6 selector
 rules are the names present in both the native catalogue and `tags.*` whose
 precedence decides execution.
+| Prison / cabi | [prison](prison.md) | — | — |
 
 ## Status
 
@@ -45,6 +46,10 @@ precedence decides execution.
 | Parameterized | Native registration accepts a caller-supplied name; this is an open name pattern, not one fixed builtin. |
 | Guard / allowlist | A native dispatch predicate; execution belongs to the caller. |
 | Return only | The branch returns a boolean/optional result; its caller defines pending/forward semantics. |
+
+Prison has no script carrier, so its reference carries no opcode or selector
+table: the porting inventory there is the behaviour list in §4 (27 rows), not a
+dispatch census.
 
 Counts are table entries, not an upstream completeness percentage. Modules, class receivers, profiles and subcommands have separate namespaces. Unknown native totals remain unknown.
 

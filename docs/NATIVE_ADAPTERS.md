@@ -54,6 +54,7 @@ The [desktop guide](DESKTOP_API.md) lists the available launch options.
 | [WillPlus / AdvHD](native-api/willplus.md) | WS2 V3 scenarios, ARC/PNA resources, Lua system scripts, layers, text, audio and movies. |
 | [Aoi / AGS](native-api/aoi.md) | VFS archives, BOX8 containers, `AOIEV8` event scripts, the shared `aoi/iph`/`aoi/aog` media path, the native `GameStart`/`Title` tasks and the script-reachable `AGS.dll` syscall inventory. 24 of 47 used opcodes dispatch, 22 are recorded, 1 is open ([crate](../crates/crysirror-aoi/README.md)). |
 | [Artemis / pf8](../crates/crysirror-artemis/README.md) | `pf8` volumes with `SHA-1(index)` payload pads, Artemis Script `.iet`/`.asb` tag streams, the Lua 5.1 framework and `CLua` surface, layers, text, audio and native save containers. |
+| [Prison / cabi](#prison) | Native-logic port of one 2010s business-simulation SLG: `.tad` picture containers, the exe-embedded text pool, the 261-slot `system.dat`, and the recovered day, economy, trust and outcome rules. |
 
 ## KiriKiri
 
@@ -267,6 +268,29 @@ static native surface has an unknown denominator. Profile, mounts, gaps and the
 platform matrix are in the
 [adapter README](../crates/crysirror-artemis/README.md); the per-name contract
 is [native-api/artemis.md](native-api/artemis.md).
+## Prison
+
+A native-logic port rather than a VM adoption: the sample `cabi` build carries
+no script carrier, so the game's behaviour is reimplemented against the shared
+services from static analysis of `game.exe`. The layout gate is `system/system.dat`
+plus `pic/**/*.tad` plus `Shaders/*.hlsl` and no archive container; the identity
+gate is the executable's SHA-256, and a matching layout with another build fails
+as `unsupported Prison build <digest>` instead of running against foreign
+offsets.
+
+Supported: `.tad` containers decoded through the shared PNG decoder, the
+UTF-16LE text pool rebuilt from the user's own executable at boot, `system.dat`
+read and written byte-for-byte, the original `system.dat` as an importable and
+exportable save, the day counter with its capped autosave, the record block, the
+shop/economy, trust, dark-web, outbreak, roll, action and gallery rules, the
+`DAY   %d` HUD through the shared text layout, and the three `sound\{bgm,se,voice}`
+channel groups.
+
+Not yet: the per-scene dialogue flow that supplies pool segment ids, the
+examination flow, the per-record update at `0x29480`, and the original
+`save.dat` import, which stays a named `Open`. The original program is never
+executed; see [native-api/prison.md](native-api/prison.md) and the
+[validation note](validation/prison.md).
 
 ## Network storage
 
