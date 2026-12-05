@@ -2135,6 +2135,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crysirror-bishop"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "crysirror-core",
+ "crysirror-image",
+ "crysirror-resource",
+ "encoding_rs",
+ "log",
+ "serde_json",
+]
+
+[[package]]
 name = "crysirror-capfs"
 version = "0.2.0"
 dependencies = [
