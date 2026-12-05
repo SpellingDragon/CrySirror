@@ -368,7 +368,7 @@ fn actual(vm: &mut Runtime, value: &Value) -> Result<String> {
 fn receiver_family(vm: &mut Runtime, value: &Value) -> Result<Option<String>> {
     let value = vm.deref(value)?;
     let mut ty = vm.value_type(&value)?;
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         if !seen.insert(ty.clone()) || seen.len() > 128 {
             return Err(Error::TypeLoad("cyclic cryptography base type".into()));

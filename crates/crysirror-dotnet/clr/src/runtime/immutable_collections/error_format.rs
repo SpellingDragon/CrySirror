@@ -321,7 +321,7 @@ fn argument_exception(vm: &mut Runtime, text: Vec<u16>) -> Trap {
         // never be converted through the host diagnostic String representation.
         vm.heap.allocate(ObjectData::Instance {
             ty: ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&ty, 0xff00_0021), Value::Object(message)),
                 (field(&ty, 0xff00_0024), Value::Null),
             ]),

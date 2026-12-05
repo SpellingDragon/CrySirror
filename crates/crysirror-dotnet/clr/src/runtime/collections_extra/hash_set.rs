@@ -242,7 +242,7 @@ impl Runtime {
         ty.generic_args = vec![element];
         let object = self.heap.allocate(ObjectData::Instance {
             ty: ty.clone(),
-            fields: HashMap::new(),
+            fields: crate::value::FieldMap::new(),
         })?;
         let mark = self.transient_roots.len();
         self.transient_roots
@@ -850,7 +850,7 @@ impl Runtime {
             }
             "IntersectWith" => {
                 let used = self.collections_number(object, USED)? as usize;
-                let mut marked = HashSet::new();
+                let mut marked = HashSet::default();
                 self.collections_source(other, &ty.generic_args[0], |vm, value| {
                     if let Some(index) = vm.collections_set_find(object, ty, &value)? {
                         marked.insert(index);
@@ -890,7 +890,7 @@ impl Runtime {
             }
             "SetEquals" | "Overlaps" | "IsSubsetOf" | "IsProperSubsetOf" | "IsSupersetOf"
             | "IsProperSupersetOf" => {
-                let mut found = HashSet::new();
+                let mut found = HashSet::default();
                 let mut missing = false;
                 let mut overlap = false;
                 self.collections_source(other, &ty.generic_args[0], |vm, value| {
@@ -921,5 +921,39 @@ impl Runtime {
             }
             _ => Err(unsupported(e)),
         }
+    }
+}
+
+impl Runtime {
+    /// Construct a closed HashSet using EqualityComparer<T>.Default from this runtime.
+    /// The second root is the comparer passed into the comparer-taking constructor.
+    pub fn new_default_hash_set(
+        &mut self,
+        element: TypeHandle,
+    ) -> Result<(RootedObject, RootedObject)> {
+        let comparer = self.comparer_default(&element, true)?;
+        let rooted_comparer = self.root(comparer.as_object()?)?;
+        let set = self
+            .collections_new_hash_set(element, comparer)
+            .map_err(|e| self.transport_error(e))?;
+        Ok((self.root(set.as_object()?)?, rooted_comparer))
+    }
+
+    /// Insert through the managed set's actual comparer, returning false for a duplicate.
+    pub fn hash_set_insert(&mut self, set: &RootedObject, value: Value) -> Result<bool> {
+        let object = set.object();
+        let ty = self.value_type(&Value::Object(object))?;
+        if !ty.is_builtin()
+            || self.base_type_name(&ty)? != "System.Collections.Generic.HashSet`1"
+            || ty.generic_args.len() != 1
+            || !self.assignable(&value, &ty.generic_args[0])?
+        {
+            return Err(invalid("invalid HashSet receiver or element"));
+        }
+        let mark = self.transient_roots.len();
+        self.transient_roots.push(value.clone());
+        let result = self.collections_set_add(object, &ty, value);
+        self.transient_roots.truncate(mark);
+        result.map_err(|e| self.transport_error(e))
     }
 }

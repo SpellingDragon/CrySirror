@@ -42,6 +42,12 @@ pub struct Generator<'a> {
     field_attrs: Vec<HashMap<u32, Vec<String>>>,
     harvested: HashMap<String, Vec<TypeNode>>,
     _registry: &'a TreeRegistry,
+    /// Per assembly: a class-library image (`mscorlib`, `System*`, …) whose
+    /// types Unity never serializes inline, `[Serializable]` or not.
+    framework: Vec<bool>,
+    /// Unity 2020.1+ serializes closed generic classes and structs; earlier
+    /// players skip every generic instance field except `List<T>`.
+    generic_instances: bool,
 }
 
 fn prim(t: &str) -> Option<(&'static str, bool)> {
@@ -125,10 +131,20 @@ impl<'a> Generator<'a> {
                 if n.is_array || (end == i + 2 + (end - i - 2) && tree.nodes.get(i + 1).is_some_and(|c| c.is_array)) {
                     continue;
                 }
+                // ColorRGBA names both Color (floats) and Color32 (packed uint).
+                if n.type_name == "ColorRGBA" && tree.nodes.get(i + 1).is_some_and(|c| c.name == "rgba") {
+                    continue;
+                }
+                // AnimationCurve also names the vector/quaternion curves of
+                // clips; scripts serialize float keyframes.
+                if n.type_name == "AnimationCurve" && tree.nodes[i..end].iter().any(|k| k.name == "value" && k.type_name != "float") {
+                    continue;
+                }
                 harvested.insert(n.type_name.clone(), tree.nodes[i..end].to_vec());
             }
         }
-        Ok(Self { asms, by_name, field_attrs, harvested, _registry: registry })
+        let framework = vec![false; asms.len()];
+        Ok(Self { asms, by_name, field_attrs, harvested, _registry: registry, framework, generic_instances: true })
     }
 
     fn name_of(&self, asm: usize, row: u32) -> String {
@@ -272,6 +288,10 @@ impl<'a> Generator<'a> {
                 if !self.field("data", e, level + 2, depth + 1, &mut elem, refs, false)? {
                     return Ok(false);
                 }
+                // Packed 1- and 2-byte elements: only the array is aligned.
+                if matches!(**e, Ty::Prim(..)) || (elem.len() == 1 && elem[0].type_name != "string") {
+                    elem[0].meta_flag &= !ALIGN;
+                }
                 out.push(node("vector", ALIGN, false));
                 out.push(TypeNode { type_name: "Array".into(), name: "Array".into(), byte_size: -1, level: level + 1, is_array: true, meta_flag: ALIGN });
                 out.push(TypeNode { type_name: "int".into(), name: "size".into(), byte_size: 4, level: level + 2, is_array: false, meta_flag: 0 });
@@ -303,6 +323,25 @@ impl<'a> Generator<'a> {
                 if full == "UnityEngine.Color32" {
                     out.push(node("ColorRGBA", 0, false));
                     out.push(TypeNode { type_name: "unsigned int".into(), name: "rgba".into(), byte_size: 4, level: level + 1, is_array: false, meta_flag: 0 });
+                    return Ok(true);
+                }
+                // Color is the float ColorRGBA; the harvested name may be Color32's.
+                if full == "UnityEngine.Color" {
+                    out.push(node("ColorRGBA", 0, false));
+                    for c in ["r", "g", "b", "a"] {
+                        out.push(TypeNode { type_name: "float".into(), name: c.into(), byte_size: 4, level: level + 1, is_array: false, meta_flag: 0 });
+                    }
+                    return Ok(true);
+                }
+                // RectOffset is managed by an engine pointer. Its four native
+                // padding fields are serialized inline even in stripped players
+                // whose assemblies expose no serializable instance fields.
+                if full == "UnityEngine.RectOffset" {
+                    out.push(node("RectOffset", 0, false));
+                    for side in ["m_Left", "m_Right", "m_Top", "m_Bottom"] {
+                        out.push(TypeNode { type_name: "int".into(), name: side.into(), byte_size: 4,
+                            level: level + 1, is_array: false, meta_flag: 0 });
+                    }
                     return Ok(true);
                 }
                 if let Some(h) = unity_value(&full).and_then(|u| self.harvested.get(u)) {
@@ -339,10 +378,21 @@ impl<'a> Generator<'a> {
         }
     }
 
+    /// Apply the player's serializer rules: class-library types are never
+    /// inlined, and generic instances only from Unity 2020.1.
+    pub fn unity_rules(mut self, framework: Vec<bool>, generic_instances: bool) -> Self {
+        self.framework = framework;
+        self.generic_instances = generic_instances;
+        self
+    }
+
     /// A `[Serializable]` class/struct written inline.
     #[allow(clippy::too_many_arguments)]
     fn inline(&self, name: &str, asm: usize, row: u32, args: &[Ty], level: u8, depth: usize, out: &mut Vec<TypeNode>, refs: &mut bool) -> Result<bool> {
         if depth >= MAX_DEPTH {
+            return Ok(false);
+        }
+        if self.framework.get(asm).copied().unwrap_or(false) || (!args.is_empty() && !self.generic_instances) {
             return Ok(false);
         }
         let a = &self.asms[asm];

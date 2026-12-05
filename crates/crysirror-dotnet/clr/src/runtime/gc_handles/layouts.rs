@@ -18,7 +18,7 @@ impl Runtime {
         if matches!(self.compound_elements.get(ty),Some((_,CompoundTypeKind::Pointer))) {
             return Ok(NativeScalar::NativeInt.layout());
         }
-        self.native_value_layout(ty, &mut HashSet::new(), false, true)
+        self.native_value_layout(ty, &mut HashSet::default(), false, true)
     }
 
     pub(in crate::runtime) fn gc_object_layout(&mut self, object: ObjectRef) -> Result<NativeObjectLayout> {
@@ -42,15 +42,15 @@ impl Runtime {
         };
         Ok(match shape {
             Shape::Array(ty, length) => NativeObjectLayout::Array {
-                element: self.gc_native_layout(&ty, &mut HashSet::new(), false)?,
+                element: self.gc_native_layout(&ty, &mut HashSet::default(), false)?,
                 length,
             },
             Shape::Boxed(ty) => {
-                NativeObjectLayout::Boxed(self.gc_native_layout(&ty, &mut HashSet::new(), false)?)
+                NativeObjectLayout::Boxed(self.gc_native_layout(&ty, &mut HashSet::default(), false)?)
             }
             Shape::Instance(ty) => NativeObjectLayout::Instance(self.gc_native_layout(
                 &ty,
-                &mut HashSet::new(),
+                &mut HashSet::default(),
                 true,
             )?),
             Shape::String(length) => NativeObjectLayout::String { length },
@@ -286,7 +286,7 @@ mod tests {
                 .find_type(assembly, &format!("GCHandlesFixtures.{name}"))
                 .unwrap();
             let layout = vm
-                .gc_native_layout(&ty, &mut HashSet::new(), instance)
+                .gc_native_layout(&ty, &mut HashSet::default(), instance)
                 .unwrap();
             assert_eq!((layout.size, layout.align), (size, align), "{name}");
             let NativeValueKind::Fields(fields) = layout.kind else {

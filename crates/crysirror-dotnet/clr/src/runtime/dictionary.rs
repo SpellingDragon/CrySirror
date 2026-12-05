@@ -183,8 +183,10 @@ impl Runtime {
                 .params
                 .iter()
                 .all(|sig| self.linq_signature_type_kind(e, sig, 0))
-            && e.signature.params.iter().zip(params).all(|(s, t)| {
+            && e.signature.params.clone().iter().zip(params).all(|(s, t)| {
+                // Core-library IL names its own definitions of native types.
                 self.resolve_sig(e.assembly, s, &e.owner.generic_args, &[])
+                    .and_then(|ty| self.canonical_corlib_type(&ty))
                     .ok()
                     .as_ref()
                     == Some(t)
@@ -277,7 +279,11 @@ impl Runtime {
             }
             let ty = actual.as_ref().ok_or_else(|| unsupported(e))?;
             if ty.generic_args.len() != 2 || !ty.is_builtin() {
-                return Err(unsupported(e));
+                let receiver = value.as_ref().and_then(|v| self.value_type(v).ok()).and_then(|t| self.type_name(&t).ok()).unwrap_or_default();
+                return Err(Error::Unsupported(format!(
+                    "Dictionary {} on {receiver}: no native dictionary base ({})",
+                    e.name, self.type_name(ty).unwrap_or_default()
+                )).into());
             }
             let name = name.as_deref().unwrap_or("");
             let mark = self.transient_roots.len();

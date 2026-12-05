@@ -462,7 +462,7 @@ fn snapshot(vm: &Runtime, receiver: &Value) -> Result<Snapshot> {
         };
         // Callback mutations can remove a value from the array. Retain owners
         // of this operation's snapshot until it has finished using them.
-        let mut objects = HashSet::new();
+        let mut objects = HashSet::default();
         for value in &live {
             value.visit_object_refs(|object| {
                 objects.insert(object);
@@ -526,7 +526,7 @@ fn make_with_data(
         ObjectData::Array { elements, .. } => elements.len(),
         _ => return Err(invalid("immutable data is not an array").into()),
     };
-    let fields = HashMap::from([
+    let fields = HashMap::from_iter([
         (field(&ty, DATA), Value::Object(data)),
         (field(&ty, KEY_COMPARER), key_comparer),
         (field(&ty, VALUE_COMPARER), value_comparer),
@@ -535,10 +535,10 @@ fn make_with_data(
         (field(&ty, CACHED), Value::Null),
     ]);
     if kind == Family::Array && vm.base_type_name(&ty)? == kind.name() {
-        Ok(Value::Struct(Box::new(StructValue { ty, fields })))
+        Ok(Value::Struct(Box::new(StructValue { ty, fields: fields.into() })))
     } else {
         Ok(Value::Object(
-            vm.heap.allocate(ObjectData::Instance { ty, fields })?,
+            vm.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })?,
         ))
     }
 }
@@ -1253,7 +1253,7 @@ fn common(
                     if matches!(value, Value::Null) {
                         value = Value::Object(vm.heap.allocate(ObjectData::Instance {
                             ty: object,
-                            fields: HashMap::new(),
+                            fields: crate::value::FieldMap::new(),
                         })?);
                         put(vm, this, SYNC_ROOT, value.clone())?;
                     }

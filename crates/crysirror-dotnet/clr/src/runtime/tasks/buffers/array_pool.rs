@@ -135,6 +135,20 @@ fn configurable(
     Ok(new_record(vm, ty, &[(BUCKETS, buckets)])?)
 }
 
+impl Runtime {
+    /// Allocate a new traced pool using the same configurable buckets as managed ArrayPool.Create.
+    pub fn new_configurable_array_pool(
+        &mut self,
+        element: TypeHandle,
+        maximum: i32,
+        capacity: i32,
+    ) -> Result<crate::heap::RootedObject> {
+        let value =
+            configurable(self, &element, maximum, capacity).map_err(|e| self.transport_error(e))?;
+        self.root(value.as_object()?)
+    }
+}
+
 fn shared(vm: &mut Runtime, element: &TypeHandle) -> Result<Value> {
     let pool_type = vm.async_named_type(POOL, std::slice::from_ref(element));
     let key = field(&pool_type, SHARED_INSTANCE);
@@ -464,7 +478,7 @@ fn invoke(
                 configurable(vm, &element, 1 << 20, 50)?
             } else {
                 configurable(vm, &element, args[0].as_i32()?, args[1].as_i32()?)?
-            }))
+            }));
         }
         _ => {}
     }

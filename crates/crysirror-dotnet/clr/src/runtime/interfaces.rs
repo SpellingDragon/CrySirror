@@ -7,7 +7,7 @@ impl Runtime {
     fn implemented_interfaces(&mut self, actual: &TypeHandle) -> Result<Vec<TypeHandle>> {
         let mut owners = Vec::new();
         let mut current = Some(actual.clone());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(owner) = current {
             if owner.is_builtin() {
                 break;
@@ -26,7 +26,7 @@ impl Runtime {
         // class introduced each entry. Default dispatch then visits the newly
         // introduced interfaces on derived classes before inherited entries.
         let mut groups = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for owner in owners.into_iter().rev() {
             let mut group = Vec::new();
             for interface in self.declared_interface_closure(&owner)? {

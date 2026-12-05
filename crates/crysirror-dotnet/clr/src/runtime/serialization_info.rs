@@ -35,7 +35,7 @@ pub(in crate::runtime) fn streaming_context_value(vm: &mut Runtime, state: i32, 
     let ty = vm.builtin_type(CONTEXT);
     Value::Struct(Box::new(StructValue {
         ty: ty.clone(),
-        fields: HashMap::from([
+        fields: crate::value::FieldMap::from_iter([
             (field(&ty, STATE), Value::I32(state)),
             (field(&ty, ADDITIONAL), additional),
         ]),
@@ -265,7 +265,7 @@ impl Runtime {
             let ty = self.builtin_type(CONTEXT);
             let value = Value::Struct(Box::new(StructValue {
                 ty: ty.clone(),
-                fields: HashMap::from([
+                fields: crate::value::FieldMap::from_iter([
                     (field(&ty, STATE), Value::I32(args[1].as_i32()?)),
                     (
                         field(&ty, ADDITIONAL),

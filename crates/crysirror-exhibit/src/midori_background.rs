@@ -641,15 +641,7 @@ impl Background {
                     self.pending = Some(Pending::Decoding(draw, job));
                     Ok(false)
                 }
-                ImageProcessState::Failed(e) => {
-                    //An undecodable background also leaves the live frame
-                    //unchanged instead of ending the run.
-                    log::warn!(
-                        "ExHibit: background '{}' unavailable, continuing without it: {e:#}",
-                        draw.asset().unwrap_or_default()
-                    );
-                    Ok(true)
-                }
+                ImageProcessState::Failed(e) => bail!("Midori background decode: {e}"),
                 ImageProcessState::Ready(image) => {
                     let turned = draw.filter & 0x30 != 0;
                     if let Some([x, y]) = draw.crop
@@ -1125,9 +1117,7 @@ mod tests {
                 &worker,
                 &mut regs
             )?);
-            // A corrupt replacement degrades locally: the live frame and its
-            // published lease stay and the checkpoint does not commit it.
-            poll(&mut owner, &mut runtime.host, &mut regs)?;
+            assert!(poll(&mut owner, &mut runtime.host, &mut regs).is_err());
             assert_eq!(owner.capture().unwrap().1[0], 7);
             assert!(
                 runtime

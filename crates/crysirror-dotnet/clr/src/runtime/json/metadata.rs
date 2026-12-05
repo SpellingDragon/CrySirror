@@ -95,7 +95,7 @@ fn attribute_constructor(
 
 fn derived_converter(vm: &mut Runtime, ty: &TypeHandle) -> Result<bool> {
     let mut ty = ty.clone();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while !ty.is_builtin() {
         charge(vm, 1)?;
         if !seen.insert(ty.clone()) || seen.len() > 128 {
@@ -148,7 +148,7 @@ fn attributes(
         .cloned()
         .collect();
     let mut result = Attributes::default();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     for attribute in records {
         charge(vm, 1)?;
         let (owner, ctor_name, signature, context, type_args, method_args) =
@@ -487,7 +487,7 @@ fn add_member(
 fn hierarchy(vm: &mut Runtime, ty: &TypeHandle) -> Result<Vec<TypeHandle>> {
     let mut nodes = Vec::new();
     let mut pending = vec![ty.clone()];
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(current) = pending.pop() {
         charge(vm, 1)?;
         if current.is_builtin() {
@@ -682,7 +682,7 @@ pub(super) fn constructor(
         .filter(|p| p.method == method.token && p.sequence != 0)
         .cloned()
         .collect::<Vec<_>>();
-    let mut bound = HashSet::new();
+    let mut bound = HashSet::default();
     for (index, signature) in method.signature.params.iter().enumerate() {
         charge(vm, 1)?;
         let parameter_type = vm.resolve_sig(ty.assembly, signature, &ty.generic_args, &[])?;

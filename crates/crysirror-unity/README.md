@@ -26,8 +26,7 @@ before dispatching `Awake`, `OnEnable`, `Start` and per-frame `Update`.
 Application identity comes from the installation and frame timing from the
 host. Both SceneUtility queries use the ordered paths in BuildSettings.
 Managed execution uses the game CLR profile with explicit Unity bindings.
-Scene changes, arbitrary Unity native methods and general-purpose
-scene presentation still require additional host bindings.
+For Unity 2017.4 through 2019.4, see the [Mono player validation](../../docs/validation/unity-mono-2017-2019.md) for installed-game runs, original managed API checks and remaining coverage.
 
 The standalone player loads Windows i386 and AMD64 IL2CPP images through
 [`crysirror-il2cpp`](../crysirror-il2cpp/README.md). The loaded module stays

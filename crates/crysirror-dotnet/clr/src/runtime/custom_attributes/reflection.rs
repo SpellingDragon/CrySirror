@@ -215,19 +215,29 @@ impl Runtime {
         }
         if let Ok(token) = self.reflected_token(value) {
             return Ok(match token {
-                RuntimeToken::Type(ty) => AttributeTarget {
-                    assembly: ty.assembly,
-                    token: ty.token,
-                    owner: Some(ty),
-                    method: None,
-                    sequence: None,
-                },
+                RuntimeToken::Type(ty) => {
+                    // An intrinsic type carries its core-library definition's attributes.
+                    let (assembly, token) = if ty.is_builtin() && !self.compound_elements.contains_key(&ty) {
+                        self.corlib_reflection_type_origin(&ty).unwrap_or((ty.assembly, ty.token))
+                    } else {
+                        (ty.assembly, ty.token)
+                    };
+                    AttributeTarget { assembly, token, owner: Some(ty), method: None, sequence: None }
+                }
                 RuntimeToken::Method(method) => {
                     let definition = self.reflection_method_definition(&method)?;
                     let owner = self.reflection_method_owner(&method, &definition);
+                    // A core-library descriptor carries its original row's attributes.
+                    let (assembly, token) = if method.assembly == usize::MAX {
+                        self.corlib_reflection_origin(method.token)
+                            .or_else(|| self.corlib_reflection_method_origin(&owner, &definition))
+                            .unwrap_or((method.assembly, method.token))
+                    } else {
+                        (method.assembly, method.token)
+                    };
                     AttributeTarget {
-                        assembly: method.assembly,
-                        token: method.token,
+                        assembly,
+                        token,
                         owner: Some(owner),
                         method: Some(method),
                         sequence: None,
@@ -388,7 +398,7 @@ impl Runtime {
         data: bool,
     ) -> Result<NamedMember> {
         let mut current = Some(attribute.clone());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(owner) = current {
             if seen.len() >= 128 || !seen.insert(owner.clone()) {
                 return Err(format_error("cyclic attribute member hierarchy"));
@@ -755,6 +765,15 @@ impl Runtime {
         }
     }
 
+    /// `GetProperties(flags)` / `GetEvents(flags)` as reflection objects.
+    pub(crate) fn reflection_property_or_event_objects(&mut self, ty: &TypeHandle, event: bool, flags: u32) -> Result<Vec<Value>> {
+        let name = if event { "System.Reflection.EventInfo" } else { "System.Reflection.PropertyInfo" };
+        let mut found = Vec::new();
+        for (owner, token) in self.ca_type_members(ty, event, flags)? {
+            found.push(self.reflection_member_object_context(name, &owner, token, ty)?);
+        }
+        Ok(found)
+    }
     pub(crate) fn ca_type_members(
         &mut self,
         ty: &TypeHandle,
@@ -763,9 +782,9 @@ impl Runtime {
     ) -> Result<Vec<(TypeHandle, u32)>> {
         let mut values = Vec::new();
         let mut current = Some(ty.clone());
-        let mut seen = HashSet::new();
-        let mut hidden = HashSet::new();
-        let mut property_hidden = HashSet::new();
+        let mut seen = HashSet::default();
+        let mut hidden = HashSet::default();
+        let mut property_hidden = HashSet::default();
         let mut slots = Vec::new();
         while let Some(owner) = current {
             if owner.is_builtin() {

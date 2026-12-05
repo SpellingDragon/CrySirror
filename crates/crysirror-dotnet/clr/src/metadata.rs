@@ -398,6 +398,9 @@ pub struct Assembly {
     sections: Vec<Section>,
     size_of_headers: u32,
     user_strings: Vec<u8>,
+    /// Display names of the TypeDef rows present at first use; rows appended
+    /// later resolve through the uncached path.
+    type_def_names: std::sync::OnceLock<Vec<Option<String>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -474,6 +477,7 @@ impl Assembly {
             sections: Default::default(),
             size_of_headers: Default::default(),
             user_strings: Default::default(),
+            type_def_names: Default::default(),
         }
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -548,6 +552,17 @@ impl Assembly {
         }
     }
     pub fn type_name(&self, token: u32) -> Result<String> {
+        if token >> 24 == 2 {
+            let names = self.type_def_names.get_or_init(|| {
+                (1..=self.types.len() as u32)
+                    .map(|rid| self.type_name_inner(0x0200_0000 | rid, 0).ok())
+                    .collect()
+            });
+            let rid = (token & 0x00ff_ffff) as usize;
+            if let Some(Some(name)) = rid.checked_sub(1).and_then(|i| names.get(i)) {
+                return Ok(name.clone());
+            }
+        }
         self.type_name_inner(token, 0)
     }
 

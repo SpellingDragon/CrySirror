@@ -4,6 +4,7 @@
 use super::*;
 mod advanced;
 mod completion;
+mod classic;
 mod modern_sequence;
 mod sequence;
 
@@ -452,6 +453,9 @@ impl Runtime {
         if let Some(result) = self.linq_sequence_enumerable(e, args) {
             return result;
         }
+        if self.game_host {
+            self.linq_classic_signature(e, args)?;
+        }
         if let Some(result) = self.linq_advanced_enumerable(e, args) {
             return result;
         }
@@ -459,7 +463,7 @@ impl Runtime {
             ("AsEnumerable", 1) => return Ok(args[0].clone()),
             ("Empty", 0) => {
                 let t = self.linq_generic(e, 0)?;
-                return Ok(self.linq_plan(EMPTY, t.clone(), t, vec![])?);
+                return Ok(self.arr_empty(&t)?);
             }
             ("Range", 2) => {
                 let start = args[0].as_i32()?;
@@ -1345,7 +1349,7 @@ impl Runtime {
                     ty.generic_args = vec![input.clone()];
                     let list = Value::Object(self.heap.allocate(ObjectData::Instance {
                         ty,
-                        fields: HashMap::new(),
+                        fields: crate::value::FieldMap::new(),
                     })?);
                     self.transient_roots.push(list.clone());
                     self.linq_interface(

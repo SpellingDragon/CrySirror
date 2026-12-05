@@ -797,7 +797,7 @@ impl Runtime {
 
     pub(super) fn big_integer_default(&self, ty: TypeHandle) -> Value {
         Value::Struct(Box::new(StructValue {
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&ty, SIGN), Value::I32(0)),
                 (field(&ty, LIMBS), Value::Null),
             ]),
@@ -935,7 +935,7 @@ impl Runtime {
             })?)
         };
         Ok(Value::Struct(Box::new(StructValue {
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&ty, SIGN), Value::I32(i32::from(value.sign))),
                 (field(&ty, LIMBS), magnitude),
             ]),

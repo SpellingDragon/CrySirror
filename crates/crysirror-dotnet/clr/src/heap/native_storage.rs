@@ -86,7 +86,7 @@ fn padding_ranges(layout: &NativeValueLayout) -> Result<Vec<std::ops::Range<usiz
     Ok(result)
 }
 
-fn encode_padding(fields: &HashMap<FieldHandle, Value>, bytes: &mut [u8]) -> Result<()> {
+fn encode_padding(fields: &crate::value::FieldMap, bytes: &mut [u8]) -> Result<()> {
     let Some(Value::Struct(storage)) = fields
         .iter()
         .find_map(|(field, value)| is_native_padding_field(field).then_some(value))
@@ -110,7 +110,7 @@ fn encode_padding(fields: &HashMap<FieldHandle, Value>, bytes: &mut [u8]) -> Res
 fn decode_padding(
     layout: &NativeValueLayout,
     bytes: &[u8],
-    fields: &mut HashMap<FieldHandle, Value>,
+    fields: &mut crate::value::FieldMap,
 ) -> Result<()> {
     let ranges = padding_ranges(layout)?;
     let ty = crate::value::TypeHandle::builtin(PADDING_STORAGE);
@@ -125,7 +125,7 @@ fn decode_padding(
                 .fields
                 .try_reserve(1)
                 .map_err(|e| Error::ResourceLimit(e.to_string()))?;
-            let slot = padding.fields.entry(field).or_insert(Value::I64(0));
+            let slot = padding.fields.entry_or_insert(field, Value::I64(0));
             let Value::I64(value) = slot else {
                 return Err(invalid_shape());
             };
@@ -413,7 +413,7 @@ impl NativeStorage {
 
 fn encode_fields(
     layout: &NativeValueLayout,
-    fields: &HashMap<FieldHandle, Value>,
+    fields: &crate::value::FieldMap,
     bytes: &mut [u8],
 ) -> Result<()> {
     let NativeValueKind::Fields(layouts) = &layout.kind else {
@@ -433,7 +433,7 @@ fn encode_fields(
 fn decode_fields(
     layout: &NativeValueLayout,
     bytes: &[u8],
-    fields: &mut HashMap<FieldHandle, Value>,
+    fields: &mut crate::value::FieldMap,
 ) -> Result<()> {
     let NativeValueKind::Fields(layouts) = &layout.kind else {
         return Err(invalid_shape());

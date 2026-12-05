@@ -877,7 +877,7 @@ impl Runtime {
             }
         }
         self.task_scheduler.timers = timers;
-        let mut callbacks = HashMap::new();
+        let mut callbacks = HashMap::default();
         for (object, root) in std::mem::take(&mut self.task_scheduler.pool_timer_callbacks) {
             let receiver = Value::Object(object);
             if self.async_get(&receiver, PAYLOAD)? == *payload {
@@ -1031,7 +1031,7 @@ impl Runtime {
         } else {
             "The operation was canceled."
         })?;
-        let fields = HashMap::from([
+        let fields = HashMap::from_iter([
             (field(&ty, EXCEPTION_MESSAGE), Value::Object(message)),
             (field(&ty, CANCELLATION_TOKEN), token),
             (
@@ -1039,7 +1039,7 @@ impl Runtime {
                 task.map(Value::Object).unwrap_or(Value::Null),
             ),
         ]);
-        self.heap.allocate(ObjectData::Instance { ty, fields })
+        self.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })
     }
 
     fn async_task_canceled_error(&mut self, task: ObjectRef) -> Result<ObjectRef> {
@@ -1238,7 +1238,7 @@ impl Runtime {
             exception,
             errors.iter().copied().map(Value::Object).collect(),
         )?;
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         fields.insert(field(&ty, EXCEPTION_MESSAGE), Value::Object(message));
         fields.insert(
             field(&ty, EXCEPTION_INNER),
@@ -1249,7 +1249,7 @@ impl Runtime {
                 .unwrap_or(Value::Null),
         );
         fields.insert(field(&ty, ERRORS), Value::Object(array));
-        self.heap.allocate(ObjectData::Instance { ty, fields })
+        self.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })
     }
 
     fn async_errors(&mut self, task: ObjectRef) -> Result<Vec<ObjectRef>> {
@@ -1334,7 +1334,7 @@ impl Runtime {
     pub fn poll_tasks(&mut self, max_callbacks: usize) -> Result<usize> {
         let top = self.frames.is_empty();
         if top {
-            self.steps = 0;
+            self.reset_step_budget();
         }
         let result = self.async_poll_inner(max_callbacks);
         let result = result.map_err(|trap| self.public_error(trap));
@@ -1350,7 +1350,7 @@ impl Runtime {
     pub fn run_task(&mut self, task: ObjectRef) -> Result<Option<Value>> {
         let top = self.frames.is_empty();
         if top {
-            self.steps = 0;
+            self.reset_step_budget();
         }
         let result = (|| {
             let task = self.async_task_object(&Value::Object(task))?;
@@ -3220,7 +3220,7 @@ impl Runtime {
                             let object = args[0].as_object()?;
                             let (ty, mut fields) = match self.heap.get(object)?.clone() {
                                 ObjectData::Instance { ty, fields } => (ty, fields),
-                                ObjectData::Exception { ty, .. } => (ty, HashMap::new()),
+                                ObjectData::Exception { ty, .. } => (ty, crate::value::FieldMap::new()),
                                 _ => {
                                     return Err(invalid(
                                         "cancellation exception constructor receiver",
@@ -3286,7 +3286,7 @@ impl Runtime {
                 let errors = self.async_aggregate_items(args[0].as_object()?)?;
                 if e.name == "GetBaseException" {
                     let mut current = args[0].as_object()?;
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     loop {
                         if !seen.insert(current) {
                             return Err(invalid("cyclic AggregateException chain").into());

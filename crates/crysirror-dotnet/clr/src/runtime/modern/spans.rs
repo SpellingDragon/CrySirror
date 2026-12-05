@@ -14,7 +14,7 @@ impl Runtime {
     fn span_value(&self, ty: &TypeHandle, array: Value, start: i32, length: i32) -> Value {
         Value::Struct(Box::new(StructValue {
             ty: ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(ty, SPAN_ARRAY), array),
                 (field(ty, SPAN_START), Value::I32(start)),
                 (field(ty, SPAN_LENGTH), Value::I32(length)),

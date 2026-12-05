@@ -267,7 +267,7 @@ impl Runtime {
         object: ObjectRef,
     ) -> Result<(Vec<ManagedExceptionRecord>, bool)> {
         let mut chain = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut current = Some(object);
         let mut truncated = false;
         while let Some(object) = current {
@@ -311,7 +311,7 @@ impl Runtime {
         self.thread_status_check().map_err(host_error)?;
         let top = self.frames.is_empty();
         if top {
-            self.steps = 0;
+            self.reset_step_budget();
         }
         let scopes = self
             .symbols

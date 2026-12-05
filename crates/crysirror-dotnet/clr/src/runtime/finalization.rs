@@ -63,7 +63,7 @@ impl Runtime {
         }
         let critical = self.is_critical_finalizer_type(ty)?;
         let mut current = Some(ty.clone());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(owner) = current {
             if owner.is_builtin() {
                 if self.intrinsic_safe_finalizer(&owner)? {
@@ -203,7 +203,7 @@ impl Runtime {
         // mark consumes a suppressed entry. The heap decides this before
         // finalizer promotion; commit after the collection succeeds.
         let mut candidates = Vec::new();
-        let mut suppressed = HashMap::new();
+        let mut suppressed = HashMap::default();
         candidates
             .try_reserve(self.finalization.registered.len())
             .map_err(|error| Error::ResourceLimit(error.to_string()))?;
@@ -283,7 +283,7 @@ impl Runtime {
         }
         let top = self.frames.is_empty();
         if top {
-            self.steps = 0;
+            self.reset_step_budget();
         }
         self.finalization.running = Some(self.thread_id);
         let result = (|| {

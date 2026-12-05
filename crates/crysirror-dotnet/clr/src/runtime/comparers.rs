@@ -171,7 +171,7 @@ impl Runtime {
     }
     fn comparer_base(&mut self, ty: &TypeHandle) -> Result<Option<(TypeHandle, bool)>> {
         let mut current = ty.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         loop {
             if current.is_builtin() {
                 return Ok(family(&self.base_type_name(&current)?).map(|equal| (current, equal)));
@@ -239,7 +239,7 @@ impl Runtime {
                         == Some(ty)
             })
     }
-    fn comparer_default(&mut self, element: &TypeHandle, equal: bool) -> Result<Value> {
+    pub(super) fn comparer_default(&mut self, element: &TypeHandle, equal: bool) -> Result<Value> {
         let mut base = self.builtin_type(if equal { EQUAL } else { ORDER });
         base.generic_args = vec![element.clone()];
         let key = field(&base, DEFAULT);

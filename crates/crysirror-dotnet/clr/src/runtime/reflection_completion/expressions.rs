@@ -312,8 +312,8 @@ impl Runtime {
         // The outer Compile validates nested lambdas with their lexical scope.
         // At run time a nested lambda closes over the existing environment.
         if matches!(environment, Value::Null) {
-            self.expr_validate_scope(lambda, &HashSet::new(), 0)?;
-            self.expr_validate_control(lambda, &HashSet::new(), false, 0)?;
+            self.expr_validate_scope(lambda, &HashSet::default(), 0)?;
+            self.expr_validate_control(lambda, &HashSet::default(), false, 0)?;
         }
         let closure = self.expr_allocate(
             "UnityClr.ExpressionClosure",

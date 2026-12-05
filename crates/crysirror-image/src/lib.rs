@@ -2,6 +2,9 @@
 //! CPU-only image surfaces and decoder dispatch. No GPU, window or VM policy.
 #![forbid(unsafe_code)]
 pub mod block_compressed;
+pub mod gradient_noise;
+pub mod clip_triangle;
+pub mod mip_sampler;
 pub mod label_image;
 pub mod matte_span;
 pub mod lens;

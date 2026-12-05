@@ -94,7 +94,7 @@ impl Runtime {
         let current = self.default_value(&element)?;
         Ok(Some(Value::Struct(Box::new(StructValue {
             ty: actual.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(actual, OWNER), Value::Null),
                 (field(actual, NEXT), Value::Null),
                 (field(actual, VERSION), Value::I32(0)),

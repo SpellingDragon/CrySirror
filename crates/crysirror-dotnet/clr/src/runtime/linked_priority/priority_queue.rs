@@ -661,7 +661,7 @@ impl Runtime {
                 let empty = owner != ITEMS && size == 0;
                 let record = StructValue {
                     ty: enum_type.clone(),
-                    fields: HashMap::from([
+                    fields: crate::value::FieldMap::from_iter([
                         (
                             field(enum_type, OWNER),
                             if empty {

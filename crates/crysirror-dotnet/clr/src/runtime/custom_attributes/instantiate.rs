@@ -107,7 +107,7 @@ impl Runtime {
             return Ok(false);
         }
         let mut current = Some(actual.clone());
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(ty) = current {
             if !visited.insert(ty.clone()) || visited.len() > 128 {
                 return Err(format_error("cyclic attribute hierarchy"));
@@ -121,6 +121,10 @@ impl Runtime {
     }
 
     fn ca_method_parent(&mut self, method: &MethodHandle) -> Result<Option<MethodHandle>> {
+        // Intrinsic declarations have no managed base slot chain to inherit from.
+        if method.assembly == usize::MAX {
+            return Ok(None);
+        }
         let definition = self.reflection_method_definition(method)?;
         if definition.flags & 0x40 == 0
             || definition.flags & 0x10 != 0
@@ -174,7 +178,7 @@ impl Runtime {
             .map(|s| self.resolve_sig(method.assembly, s, &tc, &mc))
             .collect::<Result<Vec<_>>>()?;
         let mut current = self.ca_base(&owner)?;
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(ty) = current {
             if ty.is_builtin() {
                 return Ok(None);
@@ -556,8 +560,8 @@ impl Runtime {
         let mark = self.transient_roots.len();
         let result = (|| {
             let mut values = Vec::new();
-            let mut seen_types = HashSet::new();
-            let mut visited = HashSet::new();
+            let mut seen_types = HashSet::default();
+            let mut visited = HashSet::default();
             let mut current = Some(target.clone());
             let mut level = 0;
             let pseudo = self.ca_pseudo(&target, &filter, data, defined)?;
@@ -784,9 +788,11 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|ty| self.compound_elements.contains_key(ty))
         {
-            return Err(Error::Unsupported(
-                "custom attributes of intrinsic metadata declarations are not available".into(),
-            )
+            let owner = target.owner.as_ref().and_then(|t| self.type_name(t).ok()).unwrap_or_default();
+            return Err(Error::Unsupported(format!(
+                "custom attributes of intrinsic metadata declarations are not available (token {:08x} of {owner})",
+                target.token
+            ))
             .into());
         }
         let mut filter = if generic == 1 {

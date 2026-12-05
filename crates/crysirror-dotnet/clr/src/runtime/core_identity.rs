@@ -17,9 +17,19 @@ const INT: &str = "System.Int32";
 const BYTES: &str = "System.Byte[]";
 const INFO: &str = "System.Runtime.Serialization.SerializationInfo";
 const CONTEXT: &str = "System.Runtime.Serialization.StreamingContext";
-pub(crate) use assembly_name::profile_only_assembly;
+pub(crate) use assembly_name::{profile_only_assembly, simple_name};
 pub(crate) use assembly_name::{loading_request, loading_name_from_reference, loading_name_from_string, loading_profile_object};
 
+/// A `System.Version` object.
+pub(crate) fn version_object(vm: &mut Runtime, values: [i32; 4]) -> Result<Value> {
+    version::make(vm, values)
+}
+/// `Version.ToString()` of a version object.
+pub(crate) fn version_text(vm: &Runtime, value: &Value) -> Result<String> {
+    let parts = version::parts(vm, value)?;
+    let count = if parts[3] >= 0 { 4 } else if parts[2] >= 0 { 3 } else { 2 };
+    Ok(version::format(parts, count))
+}
 fn field(ty: &TypeHandle, token: u32) -> FieldHandle {
     FieldHandle::new(usize::MAX, token, ty.clone())
 }

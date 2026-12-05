@@ -276,7 +276,7 @@ impl Runtime {
                 Value::Token(RuntimeToken::Type(TypeHandle::new(assembly, 0))));
         }
         Ok(Value::Object(
-            self.heap.allocate(ObjectData::Instance { ty, fields: stored_fields })?,
+            self.heap.allocate(ObjectData::Instance { ty, fields: stored_fields.into() })?,
         ))
     }
     pub(super) fn resource_assembly_object(&mut self, assembly: usize) -> Result<Value> {
@@ -395,7 +395,7 @@ impl Runtime {
         name: &[u16],
     ) -> Result<Option<ResolvedResource>> {
         let mut assembly = first;
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         for _ in 0..128 {
             if !visited.insert(assembly) {
                 return Err(Error::TypeLoad(

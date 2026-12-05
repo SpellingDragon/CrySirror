@@ -458,7 +458,7 @@ impl Runtime {
         slot_type.generic_args = ty.generic_args.clone();
         let slot = self.heap.allocate(ObjectData::Instance {
             ty: slot_type.clone(),
-            fields: HashMap::from([(local_field(&slot_type, SLOT_VALUE), value)]),
+            fields: crate::value::FieldMap::from_iter([(local_field(&slot_type, SLOT_VALUE), value)]),
         })?;
         let slots = match self.heap.get(object)? {
             ObjectData::Instance { ty, fields } => fields

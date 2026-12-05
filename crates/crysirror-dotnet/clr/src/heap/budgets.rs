@@ -35,7 +35,7 @@ fn add(total: &mut usize, count: usize, width: usize) -> Result<()> {
 fn fields<'a>(
     total: &mut usize,
     pending: &mut Vec<Part<'a>>,
-    values: &'a HashMap<FieldHandle, Value>,
+    values: &'a crate::value::FieldMap,
 ) -> Result<()> {
     add(
         total,
@@ -550,6 +550,11 @@ impl Heap {
         self.check_payload_admission(bytes, Some(object))
     }
 
+    /// Whether value updates are charged against payload limits.
+    pub(crate) fn payload_limited(&self) -> bool {
+        self.resource_limits.max_live_payload_bytes.is_some()
+            || self.resource_limits.max_object_payload_bytes.is_some()
+    }
     pub(crate) fn admit_value_update(
         &self,
         object: ObjectRef,

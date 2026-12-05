@@ -28,7 +28,7 @@ impl Runtime {
         let stack = self.make_array(TypeHandle::builtin(28), path)?;
         let record = StructValue {
             ty: enum_ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&enum_ty, OWNER), Value::Object(object)),
                 (field(&enum_ty, NODE), Value::Null),
                 (field(&enum_ty, POSITION), Value::I32(0)),

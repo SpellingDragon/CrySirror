@@ -3,6 +3,7 @@
 pub mod compatibility;
 pub mod deployment;
 pub mod error;
+pub mod fast_hash;
 pub mod ffi;
 pub mod heap;
 pub mod jit;

@@ -138,14 +138,14 @@ fn link(vm: &Runtime, object: ObjectRef, key: u32) -> Result<Option<ObjectRef>> 
     }
 }
 fn object(vm: &mut Runtime, ty: TypeHandle, values: &[(u32, Value)]) -> Result<ObjectRef> {
-    let mut fields = HashMap::new();
+    let mut fields = HashMap::default();
     fields
         .try_reserve(values.len())
         .map_err(|e| Error::ResourceLimit(e.to_string()))?;
     for (key, value) in values {
         fields.insert(field(&ty, *key), value.clone());
     }
-    vm.heap.allocate(ObjectData::Instance { ty, fields })
+    vm.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })
 }
 fn generic(vm: &mut Runtime, name: &str, args: &[TypeHandle]) -> TypeHandle {
     vm.async_named_type(name, args)

@@ -144,7 +144,7 @@ impl Runtime {
         }
         let value = Value::Object(self.heap.allocate(ObjectData::Instance {
             ty,
-            fields: HashMap::new(),
+            fields: crate::value::FieldMap::new(),
         })?);
         self.statics.insert(key, value.clone());
         Ok(value)
@@ -158,7 +158,7 @@ impl Runtime {
         let ty = self.builtin_type("System.DefaultBinder");
         let value = Value::Object(self.heap.allocate(ObjectData::Instance {
             ty,
-            fields: HashMap::new(),
+            fields: crate::value::FieldMap::new(),
         })?);
         self.statics.insert(key, value.clone());
         Ok(value)

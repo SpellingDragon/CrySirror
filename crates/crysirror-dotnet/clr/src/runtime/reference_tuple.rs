@@ -18,7 +18,7 @@ fn unsupported(e: &ExternalMethod) -> Trap {
 }
 fn base(vm: &mut Runtime, ty: &TypeHandle) -> Result<Option<TypeHandle>> {
     let mut current = ty.clone();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         if current.is_builtin() {
             return Ok((arity(&vm.base_type_name(&current)?) ==
@@ -401,7 +401,7 @@ fn compare(vm: &mut Runtime, left: &Value, right: &Value,
 }
 fn length(vm: &mut Runtime, value: &Value) -> VmResult<usize> {
     let mut current = value.clone();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut count = 0usize;
     loop {
         vm.comparer_work()?;
@@ -422,7 +422,7 @@ fn length(vm: &mut Runtime, value: &Value) -> VmResult<usize> {
 fn item(vm: &mut Runtime, value: &Value, mut index: usize)
     -> VmResult<Value> {
     let mut current = value.clone();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         vm.comparer_work()?;
         if !seen.insert(current.as_object()?) {
@@ -472,7 +472,7 @@ fn hash_component(vm: &mut Runtime, value: &Value, ty: &TypeHandle,
 fn hash_inner(vm: &mut Runtime, value: &Value, comparer: Option<&Value>)
     -> VmResult<i32> {
     let mut current = value.clone();
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         vm.comparer_work()?;
         if !seen.insert(current.as_object()?) {
@@ -524,7 +524,7 @@ fn text_inner(vm: &mut Runtime, value: &Value) -> VmResult<Vec<u16>> {
     append(vm, &mut output, &[b'(' as u16])?;
     let mut current = value.clone();
     let mut first = true;
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     loop {
         vm.comparer_work()?;
         if !seen.insert(current.as_object()?) {

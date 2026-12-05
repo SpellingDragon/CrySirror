@@ -44,7 +44,7 @@ pub(super) fn new(vm: &mut Runtime, state: i32) -> Result<Value> {
     let creator = i64::try_from(vm.thread_id).map_err(|_| {
         Error::ResourceLimit("load context iterator thread identity overflow".into())
     })?;
-    let fields = HashMap::from([
+    let fields = HashMap::from_iter([
         (
             FieldHandle::new(usize::MAX, STATE, ty.clone()),
             Value::I32(state),
@@ -67,7 +67,7 @@ pub(super) fn new(vm: &mut Runtime, state: i32) -> Result<Value> {
         ),
     ]);
     Ok(Value::Object(
-        vm.heap.allocate(ObjectData::Instance { ty, fields })?,
+        vm.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })?,
     ))
 }
 

@@ -316,7 +316,7 @@ impl Runtime {
             return Err(argument("target type must be closed").into());
         }
         let mut current = Some(owner.clone());
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(owner) = current {
             if !visited.insert(owner.clone()) || visited.len() > 128 {
                 return Err(Error::TypeLoad("cyclic delegate method hierarchy".into()).into());

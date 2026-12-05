@@ -225,7 +225,7 @@ impl Runtime {
                         field.assembly,
                         subtype,
                         wide,
-                        &mut HashSet::new(),
+                        &mut HashSet::default(),
                     )?;
                     let object = value.as_object()?;
                     self.array_typed_element_check(object, &element, true, false)?;
@@ -312,7 +312,7 @@ impl Runtime {
                         field.assembly,
                         subtype,
                         wide,
-                        &mut HashSet::new(),
+                        &mut HashSet::default(),
                     )?;
                     let default = self.default_value(&element)?;
                     self.heap

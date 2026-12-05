@@ -408,7 +408,7 @@ fn export(vm: &mut Runtime, receiver: &Value, private: bool) -> VmResult<Value> 
     let ty = vm.builtin_type(PARAMETERS);
     let mut exported = Vec::new();
     let result = (|| {
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         for (i, part) in p.0.iter().enumerate() {
             let v = if let Some(part) = part {
                 let value = bytes(vm, &part.0)?;
@@ -422,7 +422,7 @@ fn export(vm: &mut Runtime, receiver: &Value, private: bool) -> VmResult<Value> 
         if fresh {
             publish(vm, receiver, &key)?;
         }
-        Ok(Value::Struct(Box::new(StructValue { ty, fields })))
+        Ok(Value::Struct(Box::new(StructValue { ty, fields: fields.into() })))
     })();
     if result.is_err() {
         for value in exported {

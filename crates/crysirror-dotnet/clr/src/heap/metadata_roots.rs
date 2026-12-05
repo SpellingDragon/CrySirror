@@ -13,13 +13,13 @@ pub(crate) struct MetadataRoots {
 
 impl MetadataRoots {
     pub(crate) fn type_owners(&self, ty: &TypeHandle) -> HashSet<ObjectRef> {
-        let mut result = HashSet::new();
+        let mut result = HashSet::default();
         if self.assemblies.is_empty() { return result; }
         self.visit_parts(Part::Type(ty), &mut |owner| { result.insert(owner); });
         result
     }
     pub(crate) fn field_owners(&self, field: &FieldHandle) -> HashSet<ObjectRef> {
-        let mut result = HashSet::new();
+        let mut result = HashSet::default();
         if self.assemblies.is_empty() { return result; }
         self.visit_parts(Part::Field(field), &mut |owner| { result.insert(owner); });
         result
@@ -71,7 +71,7 @@ impl MetadataRoots {
     }
     fn visit_parts<'a>(&'a self, first: Part<'a>, visitor: &mut impl FnMut(ObjectRef)) {
         let mut pending = vec![first];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(part) = pending.pop() {
             match part {
                 Part::Type(ty) => {

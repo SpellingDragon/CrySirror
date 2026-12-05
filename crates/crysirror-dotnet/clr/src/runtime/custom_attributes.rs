@@ -46,9 +46,10 @@ pub(crate) fn parent(name: &str) -> Option<&'static str> {
         TYPED | NAMED => "System.ValueType",
         "System.AttributeTargets" => "System.Enum",
         "System.Reflection.CustomAttributeFormatException" => "System.FormatException",
-        "System.Reflection.PropertyInfo" | "System.Reflection.EventInfo" => {
+        "System.Reflection.PropertyInfo" | "System.Reflection.EventInfo" | "System.Reflection.FieldInfo" => {
             "System.Reflection.MemberInfo"
         }
+        "System.Reflection.Emit.FieldBuilder" => "System.Reflection.FieldInfo",
         "System.Reflection.ConstructorInfo" | "System.Reflection.MethodInfo" => {
             "System.Reflection.MethodBase"
         }

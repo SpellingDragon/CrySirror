@@ -117,7 +117,7 @@ impl Runtime {
         self.timezone_work(zone.table.transitions.len()+zone.table.kinds.len()+zone.id.len())?;
         self.time_zone_state.objects.try_reserve(1).map_err(|e|Error::ResourceLimit(e.to_string()))?;
         let ty=self.builtin_type(ZONE);
-        let object=self.heap.allocate(ObjectData::Instance{ty,fields:HashMap::new()})?;
+        let object=self.heap.allocate(ObjectData::Instance{ty,fields:crate::value::FieldMap::new()})?;
         self.time_zone_state.objects.insert(object,Arc::new(zone));
         Ok(Value::Object(object))
     }

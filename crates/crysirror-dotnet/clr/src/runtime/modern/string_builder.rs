@@ -30,7 +30,7 @@ pub(super) fn value_type(name: &str) -> bool {
 pub(super) fn default_value(ty: &TypeHandle) -> Value {
     Value::Struct(Box::new(StructValue {
                 ty: ty.clone(),
-                fields: HashMap::new(),
+                fields: crate::value::FieldMap::new(),
             }))
 }
 fn argument(vm: &mut Runtime, kind: &str, name: &str) -> Trap {
@@ -908,7 +908,7 @@ fn simple(vm: &mut Runtime, e: &ExternalMethod, args: &[Value], p: &[&str],
             let ty = vm.builtin_type(ENUM);
             return Ok(Some(Value::Struct(Box::new(StructValue {
                                     ty: ty.clone(),
-                                    fields: HashMap::from([(field(&ty, ENUM_OWNER),
+                                    fields: crate::value::FieldMap::from_iter([(field(&ty, ENUM_OWNER),
                                                     Value::Object(object)),
                                                 (field(&ty, ENUM_INDEX), Value::I32(-1))]),
                                 }))));
@@ -1649,7 +1649,7 @@ fn composite(vm: &mut Runtime, e: &ExternalMethod, args: &[Value])
         let object =
             vm.heap.allocate(ObjectData::Instance {
                         ty: ty.clone(),
-                        fields: HashMap::from([(field(&ty, FORMAT_TEXT),
+                        fields: crate::value::FieldMap::from_iter([(field(&ty, FORMAT_TEXT),
                                         args[0].clone()),
                                     (field(&ty, FORMAT_MINIMUM), Value::I32(minimum as i32))]),
                     })?;
@@ -1952,7 +1952,7 @@ fn handler(vm: &mut Runtime, e: &ExternalMethod, args: &[Value])
         let value =
             Value::Struct(Box::new(StructValue {
                         ty: ty.clone(),
-                        fields: HashMap::from([(field(&ty, HANDLER_BUILDER),
+                        fields: crate::value::FieldMap::from_iter([(field(&ty, HANDLER_BUILDER),
                                         args[3].clone()), (field(&ty, HANDLER_PROVIDER), provider),
                                     (field(&ty, HANDLER_CUSTOM),
                                         Value::I32(i32::from(custom)))]),

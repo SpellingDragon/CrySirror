@@ -65,11 +65,11 @@ impl Runtime {
             lines.push(Value::Object(self.string(&line)?));
         }
         let array = self.async_array(TypeHandle::builtin(14), lines)?;
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         fields.insert(field(&ty, SOURCE), source);
         fields.insert(field(&ty, PAYLOAD), Value::Object(array));
         Ok(Value::Object(
-            self.heap.allocate(ObjectData::Instance { ty, fields })?,
+            self.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })?,
         ))
     }
 

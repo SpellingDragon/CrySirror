@@ -110,7 +110,7 @@ impl Runtime {
         ty.generic_args = vec![culture];
         let value = Value::Object(self.heap.allocate(ObjectData::Instance {
             ty,
-            fields: HashMap::new(),
+            fields: crate::value::FieldMap::new(),
         })?);
         self.global_set_static(CULTURE, token, value.clone());
         Ok(value)

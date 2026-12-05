@@ -56,7 +56,7 @@ impl Runtime {
         bound: &HashSet<ObjectRef>,
         depth: usize,
     ) -> VmResult<()> {
-        self.expr_validate_scope_inner(node, bound, &HashSet::new(), depth)
+        self.expr_validate_scope_inner(node, bound, &HashSet::default(), depth)
     }
 
     pub(super) fn expr_validate_scope_inner(
@@ -178,7 +178,7 @@ impl Runtime {
         environment: &Value,
     ) -> VmResult<ManagedByRef> {
         let mut at = environment.clone();
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while !matches!(at, Value::Null) {
             self.expr_work(1)?;
             if !visited.insert(at.as_object()?) {

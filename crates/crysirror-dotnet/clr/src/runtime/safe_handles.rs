@@ -106,7 +106,7 @@ impl Runtime {
     /// First intrinsic base, preserving actual metadata identity and inheritance.
     fn safe_handle_base(&mut self, ty: &TypeHandle) -> Result<Option<TypeHandle>> {
         let mut current = ty.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         loop {
             if current.is_builtin() {
                 let name = self.base_type_name(&current)?;
@@ -369,7 +369,7 @@ impl Runtime {
             let ty = self.builtin_type(DISPOSED);
             self.heap.allocate(ObjectData::Instance {
                 ty: ty.clone(),
-                fields: HashMap::from([
+                fields: crate::value::FieldMap::from_iter([
                     (field(&ty, OBJECT_NAME), Value::Object(name_object)),
                     (field(&ty, EXCEPTION_MESSAGE), Value::Object(message_object)),
                 ]),

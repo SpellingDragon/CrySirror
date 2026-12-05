@@ -219,10 +219,10 @@ impl State {
         };
         Ok(Self {
             mode,
-            written: HashMap::new(),
-            read: HashMap::new(),
-            active: HashSet::new(),
-            pending: HashSet::new(),
+            written: HashMap::default(),
+            read: HashMap::default(),
+            active: HashSet::default(),
+            pending: HashSet::default(),
         })
     }
 

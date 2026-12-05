@@ -5,7 +5,7 @@
 //! addresses. Interior references preserve their owner so the collector can
 //! retain it without interpreting an integer as a pointer.
 
-use std::collections::HashMap;
+use crate::fast_hash::HashMap;
 
 use crate::{Error, Result};
 
@@ -161,17 +161,177 @@ pub enum ManagedByRef {
     },
 }
 
+
+/// Instance and value-type field storage. A type has few fields and their
+/// handles share an owner, so a token-first linear scan replaces hashing the
+/// whole handle (owner generic arguments included) on every access.
+/// Iteration is in insertion order; equality ignores order.
+#[derive(Clone, Debug, Default)]
+pub struct FieldMap {
+    entries: Vec<(FieldHandle, Value)>,
+}
+
+impl PartialEq for FieldMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len()
+            && self.iter().all(|(k, v)| other.get(k).is_some_and(|w| w == v))
+    }
+}
+
+impl FieldMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self { entries: Vec::with_capacity(capacity) }
+    }
+    #[inline]
+    fn position(&self, key: &FieldHandle) -> Option<usize> {
+        self.entries.iter().position(|(f, _)| {
+            f.token == key.token && f.assembly == key.assembly && f.owner == key.owner
+        })
+    }
+    #[inline]
+    pub fn get(&self, key: &FieldHandle) -> Option<&Value> {
+        self.position(key).map(|i| &self.entries[i].1)
+    }
+    #[inline]
+    pub fn get_mut(&mut self, key: &FieldHandle) -> Option<&mut Value> {
+        self.position(key).map(|i| &mut self.entries[i].1)
+    }
+    pub fn insert(&mut self, key: FieldHandle, value: Value) -> Option<Value> {
+        match self.position(&key) {
+            Some(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
+            None => {
+                self.entries.push((key, value));
+                None
+            }
+        }
+    }
+    pub fn remove(&mut self, key: &FieldHandle) -> Option<Value> {
+        self.position(key).map(|i| self.entries.remove(i).1)
+    }
+    pub fn contains_key(&self, key: &FieldHandle) -> bool {
+        self.position(key).is_some()
+    }
+    pub fn entry_or_insert(&mut self, key: FieldHandle, value: Value) -> &mut Value {
+        let i = match self.position(&key) {
+            Some(i) => i,
+            None => {
+                self.entries.push((key, value));
+                self.entries.len() - 1
+            }
+        };
+        &mut self.entries[i].1
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+    pub fn try_reserve(
+        &mut self,
+        additional: usize,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        self.entries.try_reserve(additional)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&FieldHandle, &Value)> + Clone {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&FieldHandle, &mut Value)> {
+        self.entries.iter_mut().map(|(k, v)| (&*k, v))
+    }
+    pub fn keys(&self) -> impl Iterator<Item = &FieldHandle> + Clone {
+        self.entries.iter().map(|(k, _)| k)
+    }
+    pub fn values(&self) -> impl Iterator<Item = &Value> + Clone {
+        self.entries.iter().map(|(_, v)| v)
+    }
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Value> {
+        self.entries.iter_mut().map(|(_, v)| v)
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&FieldHandle, &mut Value) -> bool) {
+        self.entries.retain_mut(|(k, v)| keep(k, v));
+    }
+}
+
+impl std::ops::Index<&FieldHandle> for FieldMap {
+    type Output = Value;
+    fn index(&self, key: &FieldHandle) -> &Value {
+        self.get(key).expect("field is present")
+    }
+}
+
+impl IntoIterator for FieldMap {
+    type Item = (FieldHandle, Value);
+    type IntoIter = std::vec::IntoIter<(FieldHandle, Value)>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a FieldMap {
+    type Item = (&'a FieldHandle, &'a Value);
+    type IntoIter = std::iter::Map<
+        std::slice::Iter<'a, (FieldHandle, Value)>,
+        fn(&'a (FieldHandle, Value)) -> (&'a FieldHandle, &'a Value),
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter().map(|(k, v)| (k, v))
+    }
+}
+
+impl<'a> IntoIterator for &'a mut FieldMap {
+    type Item = (&'a FieldHandle, &'a mut Value);
+    type IntoIter = std::iter::Map<
+        std::slice::IterMut<'a, (FieldHandle, Value)>,
+        fn(&'a mut (FieldHandle, Value)) -> (&'a FieldHandle, &'a mut Value),
+    >;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter_mut().map(|(k, v)| (&*k, v))
+    }
+}
+
+impl FromIterator<(FieldHandle, Value)> for FieldMap {
+    fn from_iter<I: IntoIterator<Item = (FieldHandle, Value)>>(iter: I) -> Self {
+        let mut map = Self::new();
+        map.extend(iter);
+        map
+    }
+}
+
+impl Extend<(FieldHandle, Value)> for FieldMap {
+    fn extend<I: IntoIterator<Item = (FieldHandle, Value)>>(&mut self, iter: I) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+}
+
+impl From<HashMap<FieldHandle, Value>> for FieldMap {
+    fn from(map: HashMap<FieldHandle, Value>) -> Self {
+        map.into_iter().collect()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct StructValue {
     pub ty: TypeHandle,
-    pub fields: HashMap<FieldHandle, Value>,
+    pub fields: FieldMap,
 }
 
 impl StructValue {
     pub fn new(ty: TypeHandle) -> Self {
         Self {
             ty,
-            fields: HashMap::new(),
+            fields: FieldMap::new(),
         }
     }
 }
@@ -339,7 +499,7 @@ pub struct DelegateTarget {
 pub enum ObjectData {
     Instance {
         ty: TypeHandle,
-        fields: HashMap<FieldHandle, Value>,
+        fields: FieldMap,
     },
     /// UTF-16 code units are preserved, including unpaired surrogates.
     String(Vec<u16>),

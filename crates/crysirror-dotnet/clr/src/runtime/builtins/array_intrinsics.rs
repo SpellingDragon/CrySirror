@@ -32,17 +32,21 @@ pub(super) fn call(
             .cloned()
             .ok_or_else(|| invalid("unknown array constructor type"))?;
         let dimensions = &args[1..];
+        let dimension = |value: &Value| -> Result<usize> {
+            usize::try_from(value.as_i32()?)
+                .map_err(|_| managed("System.OverflowException", "negative array dimension"))
+        };
         let mut lengths = Vec::new();
         let mut lower_bounds = Vec::new();
         if dimensions.len() == rank {
             for length in dimensions {
-                lengths.push(index(length)?);
+                lengths.push(dimension(length)?);
                 lower_bounds.push(0);
             }
         } else if dimensions.len() == rank * 2 {
             for pair in dimensions.chunks_exact(2) {
                 lower_bounds.push(pair[0].as_i32()? as isize);
-                lengths.push(index(&pair[1])?);
+                lengths.push(dimension(&pair[1])?);
             }
         } else {
             return Err(unsupported(e));

@@ -106,7 +106,7 @@ fn permitted_type(runtime: &mut Runtime, ty: &TypeHandle, depth: usize) -> Resul
     // User classes inheriting engine or intrinsic resource types cannot bypass
     // the resource boundary by hiding their non-public base fields.
     let mut current = Some(ty.clone());
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     while let Some(owner) = current {
         if seen.len() >= 128 || !seen.insert(owner.clone()) {
             return Err(mismatch("graph inheritance cycle"));
@@ -180,7 +180,7 @@ impl Capture {
         &mut self,
         runtime: &mut Runtime,
         ty: &TypeHandle,
-        values: &HashMap<FieldHandle, Value>,
+        values: &crate::value::FieldMap,
         depth: usize,
     ) -> Result<Vec<GraphField>> {
         let handles = serialized_field_handles(runtime, ty)?;
@@ -216,7 +216,7 @@ impl Capture {
                 ty,
                 value,
                 &mut self.budget,
-                &mut HashSet::new(),
+                &mut HashSet::default(),
                 depth,
             )?));
         }
@@ -331,7 +331,7 @@ pub fn capture_graph(
     let mut capture = Capture {
         budget: Budget::new(limits)?,
         objects: Vec::new(),
-        identities: HashMap::new(),
+        identities: HashMap::default(),
     };
     capture.reference(object, 0)?;
     let mut nodes = Vec::new();
@@ -405,7 +405,7 @@ fn check_fields(
     references: &mut Vec<usize>,
 ) -> Result<()> {
     budget.collection(fields.len())?;
-    let mut keys = HashSet::new();
+    let mut keys = HashSet::default();
     for field in fields {
         check_type(&field.declaring_type, budget, depth + 1)?;
         check_type(&field.field_type, budget, depth + 1)?;
@@ -639,13 +639,13 @@ impl Restore<'_> {
         runtime: &mut Runtime,
         ty: &TypeHandle,
         input: &[GraphField],
-        mut values: HashMap<FieldHandle, Value>,
-    ) -> Result<HashMap<FieldHandle, Value>> {
+        mut values: crate::value::FieldMap,
+    ) -> Result<crate::value::FieldMap> {
         let handles = serialized_field_handles(runtime, ty)?;
         if input.len() != handles.len() {
             return Err(mismatch("graph field count"));
         }
-        let mut expected = HashMap::new();
+        let mut expected = HashMap::default();
         for handle in handles {
             let (name, field_ty) = graph_schema(runtime, &handle)?;
             if expected
@@ -720,7 +720,7 @@ pub fn restore_graph(
                 }
                 GraphNode::List { .. } => runtime.heap.allocate(ObjectData::Instance {
                     ty: types[index].clone(),
-                    fields: HashMap::new(),
+                    fields: crate::value::FieldMap::new(),
                 })?,
                 GraphNode::Boxed { .. } => {
                     let value = runtime.default_value(&types[index])?;

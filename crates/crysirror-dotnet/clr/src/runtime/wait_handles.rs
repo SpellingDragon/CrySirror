@@ -458,7 +458,7 @@ impl Runtime {
             .map(|value| self.wait_object(value))
             .collect::<Result<Vec<_>>>()?;
         if all {
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             if objects.iter().any(|object| !seen.insert(*object)) {
                 return Err(managed(
                     "System.DuplicateWaitObjectException",
@@ -608,7 +608,7 @@ impl Runtime {
 
     fn abandoned_mutex_exception(&mut self, index: i32, mutex: Option<ObjectRef>) -> Result<Trap> {
         let ty = self.builtin_type("System.Threading.AbandonedMutexException");
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         fields.insert(
             FieldHandle::new(usize::MAX, ABANDONED_INDEX, ty.clone()),
             Value::I32(index),
@@ -618,7 +618,7 @@ impl Runtime {
             mutex.map(Value::Object).unwrap_or(Value::Null),
         );
         Ok(Trap::Exception(
-            self.heap.allocate(ObjectData::Instance { ty, fields })?,
+            self.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })?,
         ))
     }
 
@@ -1044,7 +1044,7 @@ mod tests {
             .heap
             .allocate(ObjectData::Instance {
                 ty,
-                fields: HashMap::new(),
+                fields: crate::value::FieldMap::new(),
             })
             .unwrap();
         runtime.wait_handles.records.insert(

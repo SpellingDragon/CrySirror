@@ -162,7 +162,7 @@ fn new_state(vm: &mut Runtime) -> VmResult<ObjectRef> {
     let ty = vm.builtin_type("System.Random+XoshiroImpl");
     let object = vm.heap.allocate(ObjectData::Instance {
         ty,
-        fields: HashMap::new(),
+        fields: crate::value::FieldMap::new(),
     })?;
     let _root = vm.heap.root(object)?;
     initialize_xoshiro(vm, object)?;
@@ -177,7 +177,7 @@ fn shared(vm: &mut Runtime) -> Result<Value> {
     let ty = vm.builtin_type(SHARED_TYPE);
     let object = vm.heap.allocate(ObjectData::Instance {
         ty,
-        fields: HashMap::new(),
+        fields: crate::value::FieldMap::new(),
     })?;
     put(vm, object, MODE, Value::I32(THREAD_SAFE))?;
     let value = Value::Object(object);

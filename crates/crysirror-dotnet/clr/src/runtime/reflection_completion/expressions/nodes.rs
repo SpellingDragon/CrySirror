@@ -95,7 +95,7 @@ impl Runtime {
         }
         let params = self.expr_values(&list, PARAM, true, "parameters")?;
         let mut parameter_types = Vec::new();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (index, parameter) in params.iter().enumerate() {
             let ty = self.expr_type(parameter, &format!("parameters[{index}]"))?;
             if self.expr_kind(parameter)? != PARAMETER {
@@ -579,7 +579,7 @@ impl Runtime {
                 _ => return Err(expression_unsupported(e)),
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         for (index, variable) in variables.iter().enumerate() {
             self.expr_type(variable, &format!("variables[{index}]"))?;
             if self.expr_kind(variable)? != PARAMETER

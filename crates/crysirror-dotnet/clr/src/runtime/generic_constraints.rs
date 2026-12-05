@@ -444,7 +444,7 @@ impl Runtime {
         &mut self,
         parameter: &TypeHandle,
     ) -> Result<bool> {
-        self.generic_parameter_reference_inner(parameter, &mut HashSet::new(), 0)
+        self.generic_parameter_reference_inner(parameter, &mut HashSet::default(), 0)
     }
 
     fn generic_parameter_reference_inner(

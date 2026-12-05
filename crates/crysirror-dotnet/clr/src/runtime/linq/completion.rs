@@ -78,7 +78,7 @@ impl Runtime {
             std::slice::from_ref(element),
         )
     }
-    fn linq_completion_shape(
+    pub(super) fn linq_completion_shape(
         &mut self,
         e: &ExternalMethod,
         args: &[Value],

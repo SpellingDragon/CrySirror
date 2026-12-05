@@ -178,7 +178,7 @@ impl Runtime {
         let entries = self.context_array(elements)?;
         Ok(Value::Object(self.heap.allocate(ObjectData::Instance {
             ty: ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (context_field(&ty, ENTRIES), Value::Object(entries)),
                 (
                     context_field(&ty, SUPPRESSED),
@@ -270,7 +270,7 @@ impl Runtime {
         let current = self.unbox_for_type(current, &element)?;
         let value = Value::Struct(Box::new(StructValue {
             ty: ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (context_field(&ty, PREVIOUS), previous),
                 (context_field(&ty, CURRENT), current),
                 (
@@ -1048,7 +1048,7 @@ mod tests {
         let flow = runtime.builtin_type("System.Threading.AsyncFlowControl");
         let value = Value::Struct(Box::new(StructValue {
             ty: flow.clone(),
-            fields: HashMap::from([(
+            fields: crate::value::FieldMap::from_iter([(
                 context_field(&flow, FLOW_THREAD),
                 Value::I64(runtime.thread_id as i64),
             )]),

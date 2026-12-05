@@ -192,7 +192,7 @@ fn make(vm: &mut Runtime, value: &Parsed) -> VmResult<Value> {
     let result =
         Value::Object(vm.heap.allocate(ObjectData::Instance {
                         ty,
-                        fields: HashMap::new(),
+                        fields: crate::value::FieldMap::new(),
                     })?);
     vm.transient_roots.push(result.clone());
     store(vm, &result, value)?;

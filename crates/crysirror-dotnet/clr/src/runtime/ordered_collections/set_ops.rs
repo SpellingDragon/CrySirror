@@ -127,7 +127,7 @@ impl Runtime {
                 Ok(None)
             }
             _ => {
-                let mut found = HashSet::new();
+                let mut found = HashSet::default();
                 let mut unfound = false;
                 let mut overlap = false;
                 self.ordered_source(source, element, |vm, value| {

@@ -5,7 +5,7 @@
 //! temporary references. Cycles are reclaimed without reference counting.
 
 use crate::platform::Counter64;
-use std::collections::{HashMap, HashSet};
+use crate::fast_hash::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 
 pub use crate::value::{DelegateTarget, ObjectData};
@@ -210,10 +210,10 @@ impl Heap {
             reclaimed_objects: 0,
             collections: 0,
             gc_control: gc_control::GcControl::default(),
-            weak_targets: HashMap::new(),
-            ephemerons: HashMap::new(),
-            gc_handles: HashMap::new(),
-            native_pins: HashMap::new(),
+            weak_targets: HashMap::default(),
+            ephemerons: HashMap::default(),
+            gc_handles: HashMap::default(),
+            native_pins: HashMap::default(),
         }
     }
 
@@ -365,7 +365,7 @@ impl Heap {
         candidates: &[ObjectRef],
     ) -> Result<(GcStats, Vec<ObjectRef>)> {
         let (stats, ready, _) =
-            self.collect_with_finalizer_policy(vm_roots, candidates, &HashMap::new())?;
+            self.collect_with_finalizer_policy(vm_roots, candidates, &HashMap::default())?;
         Ok((stats, ready))
     }
 
@@ -420,7 +420,7 @@ impl Heap {
         // An ephemeron needs BOTH its table owner and its primary key. Index
         // by both prerequisites so a newly marked owner/key activates its
         // dependents, including chains that cross several tables.
-        let mut dependencies: HashMap<_, Vec<_>> = HashMap::new();
+        let mut dependencies: HashMap<_, Vec<_>> = HashMap::default();
         let count = self.ephemerons.values().try_fold(0usize, |count, table| {
             count
                 .checked_add(table.entries.len())
@@ -600,6 +600,9 @@ impl Heap {
         ))
     }
 
+    pub fn live_object_count(&self) -> usize {
+        self.live_objects
+    }
     pub fn stats(&self) -> HeapStats {
         let roots = self.roots.lock().unwrap_or_else(|error| error.into_inner());
         HeapStats {

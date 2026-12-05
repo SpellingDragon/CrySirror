@@ -175,7 +175,7 @@ impl Runtime {
         result
     }
 
-    fn io_text_constructor(&mut self, args: &[Value], object: ObjectRef, writing: bool, p: &[String])
+    pub(super) fn io_text_constructor(&mut self, args: &[Value], object: ObjectRef, writing: bool, p: &[String])
         -> VmResult<Option<Value>> {
         let path_based = p[0] == "System.String";
         let mut index = 2;

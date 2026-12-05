@@ -44,7 +44,7 @@ impl Runtime {
         let ty = self.builtin_type(ENTRY);
         Value::Struct(Box::new(StructValue {
             ty: ty.clone(),
-            fields: HashMap::from([
+            fields: crate::value::FieldMap::from_iter([
                 (field(&ty, ENTRY_NAME), name),
                 (field(&ty, ENTRY_VALUE), value),
                 (
@@ -362,14 +362,14 @@ impl Runtime {
             }
             "GetEnumerator" => {
                 let ty = self.builtin_type(ENUMERATOR);
-                let fields = HashMap::from([
+                let fields = HashMap::from_iter([
                     (field(&ty, ENTRIES), self.ser_get(info, ENTRIES)?),
                     (field(&ty, COUNT), self.ser_get(info, COUNT)?),
                     (field(&ty, POSITION), Value::I32(-1)),
                     (field(&ty, VALID), Value::I32(0)),
                 ]);
                 Ok(Some(Value::Object(
-                    self.heap.allocate(ObjectData::Instance { ty, fields })?,
+                    self.heap.allocate(ObjectData::Instance { ty, fields: fields.into() })?,
                 )))
             }
             "GetValue" => {

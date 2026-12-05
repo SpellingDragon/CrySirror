@@ -361,7 +361,7 @@ pub(in crate::runtime) fn zip_deflate_stream(
         let ty = vm.builtin_type(DEFLATE);
         let r = Value::Object(vm.heap.allocate(ObjectData::Instance {
             ty,
-            fields: HashMap::new(),
+            fields: crate::value::FieldMap::new(),
         })?);
         vm.transient_roots.push(r.clone());
         construct(vm, &r, endpoint, StreamFormat::Frame(Format::Raw), compress, level, leave_open)?;

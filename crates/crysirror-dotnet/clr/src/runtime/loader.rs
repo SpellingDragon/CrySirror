@@ -201,7 +201,15 @@ impl Runtime {
         ta: &[TypeHandle],
         ma: &[TypeHandle],
     ) -> Result<TypeHandle> {
-        self.resolve_type_depth(a, token, ta, ma, 0)
+        let key = (a, token, ta.to_vec(), ma.to_vec());
+        if let Some(ty) = self.resolved_types.get(&key) {
+            return Ok(ty.clone());
+        }
+        let ty = self.resolve_type_depth(a, token, ta, ma, 0)?;
+        if self.binding_frozen {
+            self.resolved_types.insert(key, ty.clone());
+        }
+        Ok(ty)
     }
     fn resolve_type_depth(
         &mut self,
@@ -223,6 +231,12 @@ impl Runtime {
         match token >> 24 {
             2 => {
                 self.assembly(a)?.type_def(token)?;
+                if self.corlib_il == Some(a) {
+                    let name = self.assembly(a)?.type_name(token)?;
+                    if !self.corlib_il_allowed(&name) {
+                        return Ok(self.builtin_type(&name));
+                    }
+                }
                 Ok(TypeHandle::new(a, token))
             }
             1 => {
@@ -242,7 +256,7 @@ impl Runtime {
                         self.type_from_assembly_binding(
                             binding,
                             &name,
-                            &mut HashSet::new(),
+                            &mut HashSet::default(),
                             depth + 1,
                         )
                     }
@@ -389,7 +403,48 @@ impl Runtime {
         if let Some(target) = self.async_continuation_target(a, token, ta) {
             return Ok(target);
         }
+        let key = (a, token, ta.to_vec(), ma.to_vec());
+        if let Some(target) = self.resolved_methods.get(&key) {
+            return Ok(target.clone());
+        }
+        let target = self.resolve_method_uncached(a, token, ta, ma)?;
+        if self.binding_frozen {
+            self.resolved_methods.insert(key, target.clone());
+        }
+        Ok(target)
+    }
+    fn resolve_method_uncached(
+        &mut self,
+        a: usize,
+        token: u32,
+        ta: &[TypeHandle],
+        ma: &[TypeHandle],
+    ) -> Result<CallTarget> {
         match token >> 24 {
+            6 if self.corlib_il == Some(a) && {
+                let m = self.assembly(a)?.method(token)?;
+                let owner = self.assembly(a)?.type_name(0x0200_0000 | (m.owner & 0x00ff_ffff))?;
+                !self.corlib_il_allowed(&owner)
+            } =>
+            {
+                // A core-library member outside the selected IL types is the
+                // runtime's own implementation.
+                let m = self.assembly(a)?.method(token)?.clone();
+                let generic = self.assembly(a)?.generic_params.iter().any(|p| p.owner == m.owner);
+                let owner_name = self.assembly(a)?.type_name(0x0200_0000 | (m.owner & 0x00ff_ffff))?;
+                let mut owner = self.builtin_type(&owner_name);
+                if generic {
+                    owner.generic_args = ta.to_vec();
+                }
+                Ok(CallTarget::External(ExternalMethod {
+                    owner,
+                    name: m.name.clone(),
+                    signature: m.signature.clone(),
+                    assembly: a,
+                    method_args: vec![],
+                    method_token: None,
+                }))
+            }
             6 => {
                 let m = self.assembly(a)?.method(token)?;
                 let type_args = if self
@@ -453,7 +508,7 @@ impl Runtime {
                     )?;
                     let mut declaration_type_context = reference_type_context.clone();
                     let mut current = Some(owner.clone());
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     while let Some(t) = current {
                         if !seen.insert(t.clone()) {
                             return Err(Error::TypeLoad("cyclic method inheritance".into()));
@@ -562,6 +617,38 @@ impl Runtime {
         }
         Ok(true)
     }
+    /// `resolve_method` in the generic context of the frame method `serial`.
+    pub(crate) fn site_method(&mut self, serial: u64, method: &MethodHandle, token: u32) -> Result<CallTarget> {
+        if let Some(SiteEntry::Method(target)) = self.site_cache.get(&(serial, token)) {
+            return Ok(target.clone());
+        }
+        let target = self.resolve_method(method.assembly, token, &method.type_args, &method.method_args)?;
+        // Synthetic bridge tokens resolve dynamically.
+        if self.binding_frozen && method.assembly != usize::MAX {
+            self.site_cache.insert((serial, token), SiteEntry::Method(target.clone()));
+        }
+        Ok(target)
+    }
+    pub(crate) fn site_field(&mut self, serial: u64, method: &MethodHandle, token: u32) -> Result<FieldHandle> {
+        if let Some(SiteEntry::Field(field)) = self.site_cache.get(&(serial, token)) {
+            return Ok(field.clone());
+        }
+        let field = self.resolve_field(method.assembly, token, &method.type_args, &method.method_args)?;
+        if self.binding_frozen {
+            self.site_cache.insert((serial, token), SiteEntry::Field(field.clone()));
+        }
+        Ok(field)
+    }
+    pub(crate) fn site_type(&mut self, serial: u64, method: &MethodHandle, token: u32) -> Result<TypeHandle> {
+        if let Some(SiteEntry::Type(ty)) = self.site_cache.get(&(serial, token)) {
+            return Ok(ty.clone());
+        }
+        let ty = self.resolve_type(method.assembly, token, &method.type_args, &method.method_args)?;
+        if self.binding_frozen {
+            self.site_cache.insert((serial, token), SiteEntry::Type(ty.clone()));
+        }
+        Ok(ty)
+    }
     pub(crate) fn resolve_field(
         &mut self,
         a: usize,
@@ -569,7 +656,344 @@ impl Runtime {
         ta: &[TypeHandle],
         ma: &[TypeHandle],
     ) -> Result<FieldHandle> {
+        let key = (a, token, ta.to_vec(), ma.to_vec());
+        if let Some(field) = self.resolved_fields.get(&key) {
+            return Ok(field.clone());
+        }
+        let field = self.resolve_field_uncached(a, token, ta, ma)?;
+        if self.binding_frozen {
+            self.resolved_fields.insert(key, field.clone());
+        }
+        Ok(field)
+    }
+    /// A field named by a MemberRef (or a core-library FieldDef of an
+    /// intrinsic owner) on its resolved owner.
+    pub(crate) fn resolve_member_field(
+        &mut self,
+        a: usize,
+        m: MemberRef,
+        owner: TypeHandle,
+        ta: &[TypeHandle],
+        ma: &[TypeHandle],
+    ) -> Result<FieldHandle> {
+        let _ = ta;
+        if !matches!(m.signature, MemberRefSig::Field(_)) {
+            return Err(invalid("method used as field"));
+        }
+        if owner.is_builtin() {
+            if let MemberRefSig::Field(signature) = &m.signature
+                && let Some(field) = self.mono_list_field(&owner, &m.name, signature)?
+            {
+                return Ok(field);
+            }
+            if let Some((field, expected)) = self.cryptography_field(&owner, &m.name)? {
+                let MemberRefSig::Field(signature) = &m.signature else { unreachable!() };
+                let correct_marker = if expected == TypeHandle::builtin(8) { *signature == TypeSig::I4 }
+                    else { *signature == TypeSig::SzArray(Box::new(TypeSig::U1)) };
+                if !correct_marker || self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!("{}::{} has an incompatible signature", self.type_name(&owner)?, m.name)));
+                }
+                return Ok(field);
+            }
+            if let Some(expected) =
+                self.reflection_completion_field_type(&owner, &m.name)?
+            {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!()
+                };
+                // Resolution normalizes class/value markers. Preserve
+                // the declaration distinction before singleton creation;
+                // generated OpCodes fields are real value-type fields.
+                let marker_matches = if self.is_value_type(&expected)? {
+                    matches!(signature,TypeSig::ValueType(_))
+                } else {match signature {
+                    TypeSig::Object | TypeSig::Class(_) => true,
+                    TypeSig::SzArray(element) => {
+                        matches!(element.as_ref(), TypeSig::Class(_))
+                    }
+                    _ => false,
+                }};
+                if !marker_matches
+                    || self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected
+                {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                let (field, _) = self
+                    .reflection_completion_field(&owner, &m.name)?
+                    .ok_or_else(|| {
+                        invalid(
+                            "reflection field declaration changed during initialization",
+                        )
+                    })?;
+                return Ok(field);
+            }
+            let MemberRefSig::Field(signature) = &m.signature else {
+                unreachable!()
+            };
+            if let Some(field) = comparers::resolve_intrinsic_field(self, &owner, &m.name, a, signature, ma)? {
+                return Ok(field);
+            }
+            if let Some(field) =
+                self.numeric_simd_field(&owner, &m.name, a, signature, ma)?
+            {
+                return Ok(field);
+            }
+            if let Some(field) =
+                self.numeric_complex_field(&owner, &m.name, a, signature, ma)?
+            {
+                return Ok(field);
+            }
+            if let Some(expected) = self.buffer_intrinsic_field_type(&owner, &m.name)? {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!()
+                };
+                if !matches!(
+                    signature,
+                    TypeSig::ValueType(_)
+                        | TypeSig::GenericInst {
+                            is_value_type: true,
+                            ..
+                        }
+                ) || self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected
+                {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return self
+                    .buffer_intrinsic_field(&owner, &m.name)?
+                    .ok_or_else(|| {
+                        invalid("buffer field declaration changed during initialization")
+                    });
+            }
+            if let Some((field, expected)) =
+                immutable_collections::intrinsic_field(self, &owner, &m.name)?
+            {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!()
+                };
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return Ok(field);
+            }
+            if let Some(field) =
+                regex::resolve_intrinsic_field(self, &owner, &m.name, a, signature, ma)?
+            {
+                return Ok(field);
+            }
+            if let Some(field) =
+                safe_handles::resolve_intrinsic_field(self, &owner, &m.name, a, signature, ma)?
+            {
+                return Ok(field);
+            }
+            if let Some((field, expected)) = guid::intrinsic_field(self, &owner, &m.name)? {
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!("Guid::{} has an incompatible signature", m.name)));
+                }
+                return Ok(field);
+            }
+            if let Some((field, expected)) = uri::intrinsic_field(self, &owner, &m.name)? {
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature", self.type_name(&owner)?, m.name)));
+                }
+                return Ok(field);
+            }
+            if let Some((field, expected)) = self.bit_converter_field(&owner, &m.name)? {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!()
+                };
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return Ok(field);
+            }
+            if let Some((field, expected)) =
+                self.decimal_intrinsic_field(&owner, &m.name)?
+            {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!()
+                };
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return Ok(field);
+            }
+            if let Some((field, expected)) = self.time_intrinsic_field(&owner, &m.name)? {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!();
+                };
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return Ok(field);
+            }
+            if let Some((field, expected)) = self.io_intrinsic_field(&owner, &m.name)? {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!();
+                };
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return Ok(field);
+            }
+            if let Some((field, expected)) = self.modern_field(&owner, &m.name)? {
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!();
+                };
+                if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{}::{} has an incompatible signature",
+                        self.type_name(&owner)?,
+                        m.name
+                    )));
+                }
+                return Ok(field);
+            }
+            // Core readonly fields are genuine per-runtime statics.
+            // Keeping one handle also makes ldsflda reads and string
+            // interning consistent across assemblies and collections.
+            let owner_name = self.base_type_name(&owner)?;
+            let expected = match (owner_name.as_str(), m.name.as_str()) {
+                ("System.String", "Empty") => Some(TypeHandle::builtin(14)),
+                ("System.IntPtr", "Zero") => Some(TypeHandle::builtin(24)),
+                ("System.UIntPtr", "Zero") => Some(TypeHandle::builtin(25)),
+                _ => None,
+            };
+            if let Some(expected) = expected {
+                let signature = match &m.signature {
+                    MemberRefSig::Field(signature) => signature,
+                    _ => unreachable!(),
+                };
+                if self.resolve_sig(a, signature, ta, ma)? != expected {
+                    return Err(Error::MissingField(format!(
+                        "{owner_name}::{} has an incompatible signature",
+                        m.name
+                    )));
+                }
+                let key = FieldHandle::new(usize::MAX, 0xfe00_0001, owner);
+                if !self.statics.contains_key(&key) {
+                    let value = if expected.token == 14 {
+                        let empty = match self.interned.get(&Vec::<u16>::new()) {
+                            Some(object) => *object,
+                            None => {
+                                let object = self.string_utf16(vec![])?;
+                                self.interned.insert(vec![], object);
+                                object
+                            }
+                        };
+                        Value::Object(empty)
+                    } else {
+                        Value::NativeInt(0)
+                    };
+                    self.statics.insert(key.clone(), value);
+                }
+                return Ok(key);
+            }
+            return Err(Error::Unsupported(format!(
+                "native field {}::{}",
+                self.type_name(&owner)?,
+                m.name
+            )));
+        }
+        let wanted = match &m.signature {
+            MemberRefSig::Field(s) => self.resolve_sig(a, s, &owner.generic_args, ma)?,
+            _ => unreachable!(),
+        };
+        let mut current = Some(owner);
+        let mut seen = HashSet::default();
+        while let Some(t) = current {
+            if t.is_builtin() {
+                if self.game_host {
+                    break;
+                }
+                let MemberRefSig::Field(signature) = &m.signature else {
+                    unreachable!()
+                };
+                if let Some(field) =
+                    regex::resolve_intrinsic_field(self, &t, &m.name, a, signature, ma)?
+                {
+                    return Ok(field);
+                }
+                if let Some(field) =
+                    safe_handles::resolve_intrinsic_field(self, &t, &m.name, a, signature, ma)?
+                {
+                    return Ok(field);
+                }
+                break;
+            }
+            if !seen.insert(t.clone()) {
+                return Err(Error::TypeLoad("cyclic field inheritance".into()));
+            }
+            let def = self.assembly(t.assembly)?.type_def(t.token)?.clone();
+            for ft in def.fields {
+                let f = self.assembly(t.assembly)?.field(ft)?.clone();
+                if f.name == m.name
+                    && self.resolve_sig(t.assembly, &f.ty, &t.generic_args, ma)? == wanted
+                {
+                    return Ok(FieldHandle::new(t.assembly, ft, t));
+                }
+            }
+            current = match def.extends {
+                Some(b) => Some(self.resolve_type(t.assembly, b, &t.generic_args, ma)?),
+                None => None,
+            };
+        }
+        Err(Error::MissingField(m.name))
+                }
+    fn resolve_field_uncached(
+        &mut self,
+        a: usize,
+        token: u32,
+        ta: &[TypeHandle],
+        ma: &[TypeHandle],
+    ) -> Result<FieldHandle> {
         match token >> 24 {
+            4 if self.corlib_il == Some(a) && {
+                let f = self.assembly(a)?.field(token)?;
+                let owner = self.assembly(a)?.type_name(0x0200_0000 | (f.owner & 0x00ff_ffff))?;
+                !self.corlib_il_allowed(&owner)
+            } =>
+            {
+                let f = self.assembly(a)?.field(token)?.clone();
+                let owner_token = 0x0200_0000 | (f.owner & 0x00ff_ffff);
+                let owner_name = self.assembly(a)?.type_name(owner_token)?;
+                let mut owner = self.builtin_type(&owner_name);
+                if !ta.is_empty()
+                    && self.assembly(a)?.generic_params.iter().any(|p| p.owner == owner_token)
+                {
+                    owner.generic_args = ta.to_vec();
+                }
+                let m = MemberRef { token, parent: 0x0200_0000 | (f.owner & 0x00ff_ffff), name: f.name.clone(), signature: MemberRefSig::Field(f.ty.clone()) };
+                self.resolve_member_field(a, m, owner, ta, ma)
+            }
             4 => {
                 let f = self.assembly(a)?.field(token)?;
                 let owner = TypeHandle {
@@ -591,303 +1015,23 @@ impl Runtime {
             10 => {
                 let m = self.assembly(a)?.member_ref(token)?.clone();
                 let owner = self.resolve_type(a, m.parent, ta, ma)?;
-                if !matches!(m.signature, MemberRefSig::Field(_)) {
-                    return Err(invalid("method used as field"));
-                }
-                if owner.is_builtin() {
-                    if self.game_host {
-                        let name = self.base_type_name(&owner)?;
-                        if !matches!((name.as_str(), m.name.as_str()),
-                            ("System.String", "Empty") | ("System.IntPtr" | "System.UIntPtr", "Zero")) {
-                            return Err(Error::Unsupported(format!("game host denies CLR field {name}::{}", m.name)));
-                        }
-                    }
-                    if let Some((field, expected)) = self.cryptography_field(&owner, &m.name)? {
-                        let MemberRefSig::Field(signature) = &m.signature else { unreachable!() };
-                        let correct_marker = if expected == TypeHandle::builtin(8) { *signature == TypeSig::I4 }
-                            else { *signature == TypeSig::SzArray(Box::new(TypeSig::U1)) };
-                        if !correct_marker || self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!("{}::{} has an incompatible signature", self.type_name(&owner)?, m.name)));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some(expected) =
-                        self.reflection_completion_field_type(&owner, &m.name)?
-                    {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!()
-                        };
-                        // Resolution normalizes class/value markers. Preserve
-                        // the declaration distinction before singleton creation;
-                        // generated OpCodes fields are real value-type fields.
-                        let marker_matches = if self.is_value_type(&expected)? {
-                            matches!(signature,TypeSig::ValueType(_))
-                        } else {match signature {
-                            TypeSig::Object | TypeSig::Class(_) => true,
-                            TypeSig::SzArray(element) => {
-                                matches!(element.as_ref(), TypeSig::Class(_))
-                            }
-                            _ => false,
-                        }};
-                        if !marker_matches
-                            || self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected
-                        {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        let (field, _) = self
-                            .reflection_completion_field(&owner, &m.name)?
-                            .ok_or_else(|| {
-                                invalid(
-                                    "reflection field declaration changed during initialization",
-                                )
-                            })?;
-                        return Ok(field);
-                    }
-                    let MemberRefSig::Field(signature) = &m.signature else {
-                        unreachable!()
-                    };
-                    if let Some(field) = comparers::resolve_intrinsic_field(self, &owner, &m.name, a, signature, ma)? {
-                        return Ok(field);
-                    }
-                    if let Some(field) =
-                        self.numeric_simd_field(&owner, &m.name, a, signature, ma)?
-                    {
-                        return Ok(field);
-                    }
-                    if let Some(field) =
-                        self.numeric_complex_field(&owner, &m.name, a, signature, ma)?
-                    {
-                        return Ok(field);
-                    }
-                    if let Some(expected) = self.buffer_intrinsic_field_type(&owner, &m.name)? {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!()
-                        };
-                        if !matches!(
-                            signature,
-                            TypeSig::ValueType(_)
-                                | TypeSig::GenericInst {
-                                    is_value_type: true,
-                                    ..
-                                }
-                        ) || self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected
-                        {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return self
-                            .buffer_intrinsic_field(&owner, &m.name)?
-                            .ok_or_else(|| {
-                                invalid("buffer field declaration changed during initialization")
-                            });
-                    }
-                    if let Some((field, expected)) =
-                        immutable_collections::intrinsic_field(self, &owner, &m.name)?
-                    {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!()
-                        };
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some(field) =
-                        regex::resolve_intrinsic_field(self, &owner, &m.name, a, signature, ma)?
-                    {
-                        return Ok(field);
-                    }
-                    if let Some(field) =
-                        safe_handles::resolve_intrinsic_field(self, &owner, &m.name, a, signature, ma)?
-                    {
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) = guid::intrinsic_field(self, &owner, &m.name)? {
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!("Guid::{} has an incompatible signature", m.name)));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) = uri::intrinsic_field(self, &owner, &m.name)? {
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature", self.type_name(&owner)?, m.name)));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) = self.bit_converter_field(&owner, &m.name)? {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!()
-                        };
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) =
-                        self.decimal_intrinsic_field(&owner, &m.name)?
-                    {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!()
-                        };
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) = self.time_intrinsic_field(&owner, &m.name)? {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!();
-                        };
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) = self.io_intrinsic_field(&owner, &m.name)? {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!();
-                        };
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return Ok(field);
-                    }
-                    if let Some((field, expected)) = self.modern_field(&owner, &m.name)? {
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!();
-                        };
-                        if self.resolve_sig(a, signature, &owner.generic_args, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{}::{} has an incompatible signature",
-                                self.type_name(&owner)?,
-                                m.name
-                            )));
-                        }
-                        return Ok(field);
-                    }
-                    // Core readonly fields are genuine per-runtime statics.
-                    // Keeping one handle also makes ldsflda reads and string
-                    // interning consistent across assemblies and collections.
-                    let owner_name = self.base_type_name(&owner)?;
-                    let expected = match (owner_name.as_str(), m.name.as_str()) {
-                        ("System.String", "Empty") => Some(TypeHandle::builtin(14)),
-                        ("System.IntPtr", "Zero") => Some(TypeHandle::builtin(24)),
-                        ("System.UIntPtr", "Zero") => Some(TypeHandle::builtin(25)),
-                        _ => None,
-                    };
-                    if let Some(expected) = expected {
-                        let signature = match &m.signature {
-                            MemberRefSig::Field(signature) => signature,
-                            _ => unreachable!(),
-                        };
-                        if self.resolve_sig(a, signature, ta, ma)? != expected {
-                            return Err(Error::MissingField(format!(
-                                "{owner_name}::{} has an incompatible signature",
-                                m.name
-                            )));
-                        }
-                        let key = FieldHandle::new(usize::MAX, 0xfe00_0001, owner);
-                        if !self.statics.contains_key(&key) {
-                            let value = if expected.token == 14 {
-                                let empty = match self.interned.get(&Vec::<u16>::new()) {
-                                    Some(object) => *object,
-                                    None => {
-                                        let object = self.string_utf16(vec![])?;
-                                        self.interned.insert(vec![], object);
-                                        object
-                                    }
-                                };
-                                Value::Object(empty)
-                            } else {
-                                Value::NativeInt(0)
-                            };
-                            self.statics.insert(key.clone(), value);
-                        }
-                        return Ok(key);
-                    }
-                    return Err(Error::Unsupported(format!(
-                        "native field {}::{}",
-                        self.type_name(&owner)?,
-                        m.name
-                    )));
-                }
-                let wanted = match &m.signature {
-                    MemberRefSig::Field(s) => self.resolve_sig(a, s, &owner.generic_args, ma)?,
-                    _ => unreachable!(),
-                };
-                let mut current = Some(owner);
-                let mut seen = HashSet::new();
-                while let Some(t) = current {
-                    if t.is_builtin() {
-                        if self.game_host {
-                            break;
-                        }
-                        let MemberRefSig::Field(signature) = &m.signature else {
-                            unreachable!()
-                        };
-                        if let Some(field) =
-                            regex::resolve_intrinsic_field(self, &t, &m.name, a, signature, ma)?
-                        {
-                            return Ok(field);
-                        }
-                        if let Some(field) =
-                            safe_handles::resolve_intrinsic_field(self, &t, &m.name, a, signature, ma)?
-                        {
-                            return Ok(field);
-                        }
-                        break;
-                    }
-                    if !seen.insert(t.clone()) {
-                        return Err(Error::TypeLoad("cyclic field inheritance".into()));
-                    }
-                    let def = self.assembly(t.assembly)?.type_def(t.token)?.clone();
-                    for ft in def.fields {
-                        let f = self.assembly(t.assembly)?.field(ft)?.clone();
-                        if f.name == m.name
-                            && self.resolve_sig(t.assembly, &f.ty, &t.generic_args, ma)? == wanted
-                        {
-                            return Ok(FieldHandle::new(t.assembly, ft, t));
-                        }
-                    }
-                    current = match def.extends {
-                        Some(b) => Some(self.resolve_type(t.assembly, b, &t.generic_args, ma)?),
-                        None => None,
-                    };
-                }
-                Err(Error::MissingField(m.name))
+                self.resolve_member_field(a, m, owner, ta, ma)
             }
             _ => Err(invalid("invalid field token")),
         }
     }
     pub(crate) fn external_key(&mut self, e: &ExternalMethod) -> Result<MethodKey> {
+        let id = (e.assembly, e.owner.clone(), e.name.clone(), e.signature.clone(), e.method_args.clone());
+        if let Some(key) = self.external_keys.get(&id) {
+            return Ok(key.clone());
+        }
+        let key = self.external_key_uncached(e)?;
+        if self.binding_frozen {
+            self.external_keys.insert(id, key.clone());
+        }
+        Ok(key)
+    }
+    fn external_key_uncached(&mut self, e: &ExternalMethod) -> Result<MethodKey> {
         let parameters = e
             .signature
             .params
@@ -903,6 +1047,14 @@ impl Runtime {
             parameter_types: parameters,
             is_static: !e.signature.has_this,
         })
+    }
+    /// Parameter count, `this` and non-void return of a call target.
+    pub(crate) fn target_shape(&self, t: &CallTarget) -> Result<(usize, bool, bool)> {
+        let sig = match t {
+            CallTarget::Managed(m) => &self.assembly(m.assembly)?.method(m.token)?.signature,
+            CallTarget::External(e) => &e.signature,
+        };
+        Ok((sig.params.len(), sig.has_this, !sig.return_type.is_void()))
     }
     pub(crate) fn target_signature(&self, t: &CallTarget) -> Result<MethodSig> {
         match t {
@@ -982,7 +1134,7 @@ impl Runtime {
             &TypeHandle::new(current.assembly, current.token),
         )?;
         let mut slot_type_context = current_type_context.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         loop {
             let method = match &slot {
                 CallTarget::External(_) => return Ok(slot),
@@ -1141,7 +1293,7 @@ impl Runtime {
         let declared = self.target_owner(target)?;
         let (_, _, _, method_args) = self.target_contract(target)?;
         let mut current = Some(actual.clone());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(ty) = current {
             if ty.is_builtin() {
                 return self.intrinsic_class_interface_body(target, &ty);
@@ -1209,7 +1361,7 @@ impl Runtime {
                 ));
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         let mut interfaces = Vec::new();
         while let Some((interface, depth)) = pending.pop() {
             if !seen.insert(interface.clone()) {
@@ -1277,7 +1429,7 @@ impl Runtime {
         owner: &TypeHandle,
         method_args: &[TypeHandle],
     ) -> Result<Option<CallTarget>> {
-        let assembly = self.assembly(owner.assembly)?.clone();
+        let assembly = self.assembly_arc(owner.assembly)?;
         for implementation in assembly.method_impls.iter().filter(|m| m.class == owner.token) {
             let mut declaration = self.resolve_method(
                 owner.assembly, implementation.declaration, &owner.generic_args, method_args,
@@ -1315,7 +1467,7 @@ impl Runtime {
             generic_args: map_context.to_vec(),
         };
         let mut pending = vec![(map_owner.clone(), open_owner, 0usize)];
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some((closed, open, depth)) = pending.pop() {
             if !seen.insert((closed.clone(), open.clone())) {
                 continue;
@@ -1388,7 +1540,7 @@ impl Runtime {
             &declared, map_owner, &owner_type_context,
         )?;
         let mut current = Some(map_owner.clone());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(owner) = current {
             if owner.is_builtin() {
                 return self.intrinsic_class_interface_body(target, &owner);
@@ -1401,7 +1553,7 @@ impl Runtime {
             if let Some(body) = self.explicit_interface_body(target, &owner, &decl_ma)? {
                 return Ok(Some(body));
             }
-            let assembly = self.assembly(owner.assembly)?.clone();
+            let assembly = self.assembly_arc(owner.assembly)?;
             let definition = assembly.type_def(owner.token)?.clone();
             for token in definition.methods {
                 let method = assembly.method(token)?;
@@ -1463,6 +1615,23 @@ impl Runtime {
             ));
         }
         let actual = self.value_type(&recv)?;
+        let key = (target, actual);
+        if let Some(resolved) = self.virtual_targets.get(&key) {
+            return Ok(resolved.clone());
+        }
+        let (target, actual) = key;
+        let resolved = self.virtual_target_uncached(target.clone(), receiver, actual.clone())?;
+        if self.binding_frozen {
+            self.virtual_targets.insert((target, actual), resolved.clone());
+        }
+        Ok(resolved)
+    }
+    fn virtual_target_uncached(
+        &mut self,
+        target: CallTarget,
+        receiver: &Value,
+        actual: TypeHandle,
+    ) -> Result<CallTarget> {
         let name = self.target_name(&target)?;
         if let Some(forwarded) = self.scalar_virtual_target(&target, &actual)? {
             return Ok(forwarded);
@@ -1470,11 +1639,14 @@ impl Runtime {
         if actual.is_builtin() {
             if actual == TypeHandle::builtin(14) {
                 if let CallTarget::External(e) = &target {
-                    if e.owner == TypeHandle::builtin(28) && e.name == "GetHashCode"
+                    let string_override = (e.name == "GetHashCode" && e.signature.params.is_empty()
+                        && e.signature.return_type == TypeSig::I4)
+                        || (e.name == "Equals" && e.signature.params == [TypeSig::Object]
+                            && e.signature.return_type == TypeSig::Bool);
+                    if e.owner == TypeHandle::builtin(28) && string_override
                         && e.signature.has_this && !e.signature.explicit_this
                         && e.signature.calling_convention == 0 && e.signature.sentinel.is_none()
                         && e.signature.generic_arity == 0 && e.method_args.is_empty()
-                        && e.signature.params.is_empty() && e.signature.return_type == TypeSig::I4
                     {
                         let mut e=e.clone();e.owner=actual.clone();return Ok(CallTarget::External(e));
                     }
@@ -1574,7 +1746,7 @@ impl Runtime {
         let (decl_a, decl_sig, decl_ta, decl_ma) = self.target_contract(&target)?;
         let target_slot = self.class_virtual_slot(&target, &target)?;
         let mut current = Some(actual);
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(ty) = current {
             if ty.is_builtin() {
                 if let Some(forwarded) = reference_tuple::virtual_target(self, &target, &ty)? { return Ok(forwarded); }
@@ -1593,7 +1765,7 @@ impl Runtime {
                     "cyclic or excessively deep virtual hierarchy".into(),
                 ));
             }
-            let a = self.assembly(ty.assembly)?.clone();
+            let a = self.assembly_arc(ty.assembly)?;
             let def = a.type_def(ty.token)?.clone();
             for mi in a.method_impls.iter().filter(|i| i.class == ty.token) {
                 let mut decl =
@@ -1655,10 +1827,42 @@ impl Runtime {
         }
         Ok(target)
     }
+    /// A core-library TypeDef handle of a natively implemented type, as the
+    /// intrinsic type of the same name (arguments canonicalized as well).
+    pub(crate) fn canonical_corlib_type(&mut self, ty: &TypeHandle) -> Result<TypeHandle> {
+        let args = ty.generic_args.iter().map(|a| self.canonical_corlib_type(a)).collect::<Result<Vec<_>>>()?;
+        if ty.is_builtin() || self.corlib_il != Some(ty.assembly) || ty.token >> 24 != 2 {
+            return Ok(TypeHandle { generic_args: args, ..ty.clone() });
+        }
+        let name = self.assembly(ty.assembly)?.type_name(ty.token)?;
+        if self.corlib_il_allowed(&name) {
+            return Ok(TypeHandle { generic_args: args, ..ty.clone() });
+        }
+        let mut builtin = self.builtin_type(&name);
+        builtin.generic_args = args;
+        Ok(builtin)
+    }
+    /// The formal generic parameters of a type definition, in order.
+    pub(crate) fn formal_generic_args(&self, ty: &TypeHandle) -> Result<Vec<TypeHandle>> {
+        let assembly = self.assembly(ty.assembly)?;
+        let mut params: Vec<_> = assembly.generic_params.iter().filter(|p| p.owner == ty.token).collect();
+        params.sort_by_key(|p| p.number);
+        Ok(params.into_iter().map(|p| TypeHandle::new(ty.assembly, p.token)).collect())
+    }
     pub(crate) fn is_value_type(&mut self, ty: &TypeHandle) -> Result<bool> {
+        if let Some(&known) = self.value_type_kinds.get(ty) {
+            return Ok(known);
+        }
         if let Some(parameter) = self.generic_parameter_info(ty)? {
             return Ok(parameter.flags & 8 != 0);
         }
+        let known = self.is_value_type_uncached(ty)?;
+        if self.binding_frozen {
+            self.value_type_kinds.insert(ty.clone(), known);
+        }
+        Ok(known)
+    }
+    fn is_value_type_uncached(&mut self, ty: &TypeHandle) -> Result<bool> {
         if self.compound_elements.contains_key(ty) {
             return Ok(false);
         }
@@ -1668,6 +1872,7 @@ impl Runtime {
             }
             if matches!(self.base_type_name(ty)?.as_str(), "System.TypedReference" | "System.RuntimeTypeHandle") {return Ok(true);}
             return Ok(matches!(ty.token, 2..=13 | 24 | 25)
+                || self.corlib_value_type(ty)
                 || self.modern_value_type(ty)?
                 || tasks::is_task_value_type(&self.base_type_name(ty)?)
                 || time::is_time_value(&self.base_type_name(ty)?)
@@ -1768,7 +1973,8 @@ impl Runtime {
             && left.as_ref().unwrap_or(actual) == right.as_ref().unwrap_or(target))
     }
 
-    pub(crate) fn enum_storage_type(&mut self, ty: &TypeHandle) -> Result<Option<TypeHandle>> {
+    /// The underlying managed integer type for an enum definition.
+    pub fn enum_storage_type(&mut self, ty: &TypeHandle) -> Result<Option<TypeHandle>> {
         if ty.is_builtin() {
             if gc_control::is_enum(&self.base_type_name(ty)?) { return Ok(Some(TypeHandle::builtin(8))); }
             if let Some(storage)=self.reflection_supplemental_enum_storage(ty) {return Ok(Some(storage));}
@@ -1822,7 +2028,8 @@ impl Runtime {
                     | "System.Globalization.NumberStyles"
                     | "System.TypeCode"
             )
-            .then(|| TypeHandle::builtin(8)));
+            .then(|| TypeHandle::builtin(8))
+            .or_else(|| self.corlib_enum_storage(ty)));
         }
         let definition = self.assembly(ty.assembly)?.type_def(ty.token)?.clone();
         let Some(base) = definition.extends else {
@@ -1863,6 +2070,19 @@ impl Runtime {
         self.default_value(&ty)
     }
     pub fn default_value(&mut self, ty: &TypeHandle) -> Result<Value> {
+        if let Some(template) = self.default_values.get(ty) {
+            return Ok(template.clone());
+        }
+        let value = self.default_value_uncached(ty)?;
+        // Only reference-free defaults are shareable templates.
+        let mut shared = true;
+        value.visit_object_refs(|_| shared = false);
+        if shared && self.binding_frozen {
+            self.default_values.insert(ty.clone(), value.clone());
+        }
+        Ok(value)
+    }
+    fn default_value_uncached(&mut self, ty: &TypeHandle) -> Result<Value> {
         let mark = self.transient_roots.len();
         self.transient_roots.push(Value::Token(RuntimeToken::Type(ty.clone())));
         let result = (|| {
@@ -2015,7 +2235,7 @@ impl Runtime {
         if !self.is_value_type(ty)? {
             return Ok(Value::Null);
         }
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         let def = self.assembly(ty.assembly)?.type_def(ty.token)?.clone();
         if let Some(base) = def.extends {
             let base = self.resolve_type(ty.assembly, base, &ty.generic_args, &[])?;
@@ -2045,7 +2265,7 @@ impl Runtime {
         }
         Ok(Value::Struct(Box::new(StructValue {
             ty: ty.clone(),
-            fields,
+            fields: fields.into(),
         })))
     }
     pub fn new_object(&mut self, ty: &TypeHandle) -> Result<ObjectRef> {
@@ -2058,6 +2278,9 @@ impl Runtime {
     fn new_object_rooted(&mut self, ty: &TypeHandle) -> Result<ObjectRef> {
         self.validate_runtime_instantiation(ty)?;
         self.binding_frozen = true;
+        if self.is_mono_list(ty)? {
+            return self.list_new_values(ty, Vec::new(), 0);
+        }
         if ty.is_builtin() {
             let name = self.base_type_name(ty)?;
             let task = matches!(
@@ -2076,7 +2299,7 @@ impl Runtime {
             }
             let object = self.heap.allocate(ObjectData::Instance {
                 ty: ty.clone(),
-                fields: HashMap::new(),
+                fields: crate::value::FieldMap::new(),
             })?;
             self.commit_object_admission(object, task, thread);
             if managed_loading::is_context_finalizer(self, ty)? {
@@ -2084,11 +2307,11 @@ impl Runtime {
             }
             return Ok(object);
         }
-        let mut fields = HashMap::new();
+        let mut fields = HashMap::default();
         let mut task = false;
         let mut thread = false;
         let mut current = Some(ty.clone());
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         while let Some(t) = current {
             if t.is_builtin() {
                 let name = self.base_type_name(&t)?;
@@ -2118,7 +2341,7 @@ impl Runtime {
         self.reserve_object_admission(task, thread)?;
         let object = self.heap.allocate(ObjectData::Instance {
             ty: ty.clone(),
-            fields,
+            fields: fields.into(),
         })?;
         self.commit_object_admission(object, task, thread);
         self.register_allocated_finalizer(object, ty)?;
@@ -2149,7 +2372,7 @@ impl Runtime {
             Some((owner, name)) => (Some(owner), name),
             None => (None, selector),
         };
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
         while let Some(ty) = current {
             if ty.is_builtin() {
                 break;
@@ -2219,10 +2442,13 @@ impl Runtime {
     }
 
     pub(crate) fn write_static_field(&mut self, field: &FieldHandle, value: Value) -> VmResult<()> {
-        // The scalar translator exposes only U1 statics. CLI evaluates their
-        // stores with Int32 stack values, truncating when committing storage.
         let value = if field.assembly == scalar_il::ASSEMBLY {
-            Value::I32(i32::from(value.as_i32()? as u8))
+            let word = value.as_i32()?;
+            match self.assembly(field.assembly)?.field(field.token)?.ty {
+                TypeSig::U1 => Value::I32(i32::from(word as u8)),
+                TypeSig::I4 => Value::I32(word),
+                _ => return Err(invalid("unsupported scalar IL static field type").into()),
+            }
         } else { value };
         // Initialization may invoke managed code or park on another thread's
         // cctor. Keep the value rooted even after an IL stsfld popped its stack.
@@ -2269,7 +2495,8 @@ impl Runtime {
             Value::NativeInt(_) => TypeHandle::builtin(24),
             Value::Struct(v) => v.ty.clone(),
             Value::Object(o) => {
-                let data = self.heap.get(*o)?.clone();
+                // Read only the identity; cloning the object would copy its fields.
+                let data = self.heap.get(*o)?;
                 if let ObjectData::Array {
                     element_type,
                     lengths,
@@ -2277,14 +2504,15 @@ impl Runtime {
                     ..
                 } = data
                 {
-                    let kind = if lengths.len() == 1 && lower_bounds == [0] {
+                    let kind = if lengths.len() == 1 && lower_bounds.as_slice() == [0] {
                         CompoundTypeKind::Vector
                     } else {
                         CompoundTypeKind::Array(lengths.len())
                     };
+                    let element_type = element_type.clone();
                     self.compound_type(element_type, kind)?
                 } else {
-                    self.object_type_data(&data)
+                    self.object_type_data(data)
                 }
             }
             Value::ByRef(r) => {
@@ -2306,8 +2534,8 @@ impl Runtime {
         let actual = self.value_type(value)?;
         self.type_assignable(&actual, to)
     }
-    pub(crate) fn type_assignable(&mut self, actual: &TypeHandle, to: &TypeHandle) -> Result<bool> {
-        self.assignable_types_inner(actual, to, &mut HashSet::new(), 0)
+    pub fn type_assignable(&mut self, actual: &TypeHandle, to: &TypeHandle) -> Result<bool> {
+        self.assignable_types_inner(actual, to, &mut HashSet::default(), 0)
     }
     fn assignable_types_inner(
         &mut self,
@@ -2342,7 +2570,7 @@ impl Runtime {
         let result = (|| {
             let wanted = self.base_type_name(to)?;
             let mut work = vec![(actual.clone(), 0usize)];
-            let mut seen = HashSet::new();
+            let mut seen = HashSet::default();
             while let Some((t, hierarchy_depth)) = work.pop() {
                 if !seen.insert(t.clone()) {
                     continue;
@@ -2434,15 +2662,18 @@ impl Runtime {
                     );
                 } else {
                     let def = self.assembly(t.assembly)?.type_def(t.token)?.clone();
+                    // An open generic definition's parents name its own
+                    // formal parameters (List<> implements IList<T>, not IList<>).
+                    let args = if t.generic_args.is_empty() { self.formal_generic_args(&t)? } else { t.generic_args.clone() };
                     for interface in def.interfaces {
                         work.push((
-                            self.resolve_type(t.assembly, interface, &t.generic_args, &[])?,
+                            self.resolve_type(t.assembly, interface, &args, &[])?,
                             hierarchy_depth + 1,
                         ));
                     }
                     if let Some(base) = def.extends {
                         work.push((
-                            self.resolve_type(t.assembly, base, &t.generic_args, &[])?,
+                            self.resolve_type(t.assembly, base, &args, &[])?,
                             hierarchy_depth + 1,
                         ));
                     }
@@ -3262,6 +3493,7 @@ impl Runtime {
             }
             "System.Collections.Generic.Dictionary`2"
             | "System.Collections.Generic.SortedDictionary`2"
+            | "System.Collections.Generic.SortedList`2"
                 if args.len() == 2 =>
             {
                 parents.push(("System.Collections.Generic.IDictionary`2", args.clone()));

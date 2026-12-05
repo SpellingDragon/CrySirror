@@ -328,6 +328,26 @@ fn parse_span(text: &str, exact: Option<&str>) -> Result<i64> {
 }
 
 impl Runtime {
+    /// Allocate a managed box containing one System.TimeSpan with the given tick count.
+    pub fn boxed_timespan_ticks(&mut self, ticks: i64) -> Result<Value> {
+        let ty = self.builtin_type("System.TimeSpan");
+        self.box_for_type(Self::time_value_type(ty.clone(), ticks, 0, 0), &ty)
+    }
+
+    /// Inspect an exact managed TimeSpan box. Null and other live objects yield None.
+    pub fn unbox_timespan_ticks(&self, value: &Value) -> Result<Option<i64>> {
+        match value {
+            Value::Null => Ok(None),
+            Value::Object(object) => match self.heap.get(*object)? {
+                ObjectData::Boxed { ty, .. } if ty.is_builtin() && self.base_type_name(ty)? == "System.TimeSpan" => {
+                    self.timespan_ticks(value).map(Some)
+                }
+                _ => Ok(None),
+            },
+            _ => Err(invalid("expected an object reference or null")),
+        }
+    }
+
     fn time_record(&self, value: &Value) -> Result<StructValue> {
         match self.deref(value)? {
             Value::Struct(s)

@@ -105,7 +105,7 @@ impl Runtime {
     }
     fn structural_comparer_base(&mut self, ty: &TypeHandle) -> Result<Option<String>> {
         let mut current = ty.clone();
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::default();
         loop {
             if current.is_builtin() {
                 let name = self.base_type_name(&current)?;

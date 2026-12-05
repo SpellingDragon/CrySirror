@@ -3,7 +3,7 @@ use crate::heap::{GcStats, Heap, ObjectData, RootedObject};
 use crate::metadata::*;
 use crate::value::*;
 use crate::{Assembly, Error, Result};
-use std::collections::{HashMap, HashSet};
+use crate::fast_hash::{HashMap, HashSet};
 use std::sync::Arc;
 mod app_context;
 mod arrays;
@@ -11,8 +11,14 @@ mod assembly_resources;
 mod big_integer;
 pub mod binding;
 mod bit_converter;
+mod corlib_reflection;
 mod base64;
 mod builtins;
+mod binary_io;
+mod buffer;
+pub(crate) mod custom_format;
+pub mod host_api;
+mod environment;
 mod collections_extra;
 mod concurrent_collections;
 mod core_identity;
@@ -26,6 +32,7 @@ mod bit_array;
 mod bcl_metadata;
 mod execution_context;
 mod finalization;
+mod game_network;
 mod memory_views;
 mod native_memory;
 mod unsafe_memory;
@@ -47,7 +54,7 @@ mod immutable_collections;
 mod interfaces;
 mod interpreter;
 mod intrinsic_modifiers;
-mod io;
+pub mod io;
 mod json;
 mod linked_priority;
 mod linq;
@@ -66,6 +73,7 @@ mod numeric_types;
 mod ordered_collections;
 mod ordinal_string_comparer;
 mod pinvoke;
+pub mod native_components;
 mod reflection_completion;
 mod regex;
 mod random;
@@ -171,7 +179,8 @@ impl MethodKey {
     }
 }
 pub type HostCallback = Arc<dyn Fn(&mut Runtime, &[Value]) -> Result<Option<Value>> + Send + Sync>;
-#[derive(Clone, Debug)]
+type ClosedMethodCallback = Arc<dyn Fn(&mut Runtime, &MethodHandle, &[Value]) -> Result<Option<Value>> + Send + Sync>;
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct ExternalMethod {
     pub owner: TypeHandle,
     pub name: String,
@@ -183,7 +192,7 @@ pub(crate) struct ExternalMethod {
     /// unset. P/Invoke uses this identity to locate the ECMA-335 ImplMap row.
     pub method_token: Option<u32>,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CallTarget {
     Managed(MethodHandle),
     External(ExternalMethod),
@@ -199,6 +208,36 @@ impl From<Error> for Trap {
     }
 }
 pub(crate) type VmResult<T> = std::result::Result<T, Trap>;
+pub(crate) type ResolveKey = (usize, u32, Vec<TypeHandle>, Vec<TypeHandle>);
+pub(crate) struct PreparedMethod {
+    serial: u64,
+    definition: MethodDef,
+    owner: TypeHandle,
+    body: Arc<MethodBody>,
+    boundaries: Arc<HashSet<usize>>,
+    fast: Arc<[interpreter::fast::FastOp]>,
+    locals: Vec<Value>,
+}
+#[derive(Clone)]
+pub(crate) enum SiteEntry {
+    Method(CallTarget),
+    Field(FieldHandle),
+    Type(TypeHandle),
+}
+/// Admitted method whose invocation does not push an IL frame: a host
+/// binding, a scalar or closed-generic intrinsic, or a runtime external.
+pub(crate) struct PreparedCall {
+    definition: MethodDef,
+    owner: TypeHandle,
+    action: PreparedAction,
+}
+pub(crate) enum PreparedAction {
+    Scalar(HostCallback),
+    Closed(ClosedMethodCallback),
+    Host(HostCallback),
+    External(ExternalMethod),
+}
+pub(crate) type ExternalKeyId = (usize, TypeHandle, String, MethodSig, Vec<TypeHandle>);
 #[derive(Clone, Debug)]
 pub(crate) enum TypeInit {
     Running(u64),
@@ -219,7 +258,9 @@ pub(crate) enum ManagedStart {
 #[derive(Clone, Debug)]
 pub(crate) struct Frame {
     id: u64,
-    method: MethodHandle,
+    method: Arc<MethodHandle>,
+    /// Identity of `method` for per-site token caches.
+    serial: u64,
     body: Arc<MethodBody>,
     pc: usize,
     last_pc: usize,
@@ -229,6 +270,7 @@ pub(crate) struct Frame {
     exception: Option<ObjectRef>,
     prefixes: Prefixes,
     boundaries: Arc<HashSet<usize>>,
+    fast: Arc<[interpreter::fast::FastOp]>,
     continuation: Option<CallContinuation>,
 }
 #[derive(Clone, Debug)]
@@ -259,6 +301,7 @@ enum CompoundTypeKind {
 pub struct RuntimeDomain {
     // Fixed at domain creation and shared by every managed thread.
     game_host: bool,
+    game_links: Option<Vec<game_network::Link>>,
     pub config: RuntimeConfig,
     pub heap: Heap,
     resources: resource_limits::ResourceState,
@@ -283,13 +326,52 @@ pub struct RuntimeDomain {
     pub(crate) statics: HashMap<FieldHandle, Value>,
     pub(crate) type_init: HashMap<TypeHandle, TypeInit>,
     next_frame: u64,
+    native_components: Vec<&'static native_components::NativeComponent>,
+    /// Host implementations of DLL exports by (lower-case library stem, symbol).
+    host_exports: HashMap<(String, String), HostCallback>,
     pub(crate) bindings: HashMap<MethodKey, HostCallback>,
+    closed_method_bindings: HashMap<(usize, u32), ClosedMethodCallback>,
     pub(crate) interned: HashMap<Vec<u16>, ObjectRef>,
     reflection_types: HashMap<TypeHandle, ObjectRef>,
     generic_constraints: generic_constraints::GenericConstraintState,
     regex_cache: regex::EngineCache,
     pub(crate) output: String,
     pub(crate) bodies: HashMap<(usize, u32), Arc<MethodBody>>,
+    /// Successful token resolutions in one generic context. Loaded images are
+    /// immutable and binding policy is frozen before execution, so a resolved
+    /// token keeps its identity for the domain lifetime.
+    pub(crate) resolved_methods: HashMap<ResolveKey, CallTarget>,
+    pub(crate) external_keys: HashMap<ExternalKeyId, MethodKey>,
+    /// Admission results for IL methods without a host binding. Any binding
+    /// change clears the cache because a binding takes priority over IL.
+    prepared: HashMap<MethodHandle, Arc<PreparedMethod>>,
+    /// Admitted non-IL invocations; cleared together with `prepared`.
+    pub(crate) prepared_calls: HashMap<MethodHandle, Arc<PreparedCall>>,
+    /// Successful virtual dispatch by declared target and exact receiver
+    /// type. Both inputs fully determine the slot once binding is frozen.
+    pub(crate) virtual_targets: HashMap<(CallTarget, TypeHandle), CallTarget>,
+    /// Value/reference classification of non-parameter types.
+    pub(crate) value_type_kinds: HashMap<TypeHandle, bool>,
+    /// Reference-free default values by exact type.
+    pub(crate) default_values: HashMap<TypeHandle, Value>,
+    /// Intrinsic types classified as delegates through the installed corlib.
+    pub(crate) builtin_delegates: HashMap<u32, bool>,
+    /// Declared types of Reflection.Emit FieldBuilder fields.
+    pub(crate) emit_field_types: HashMap<FieldHandle, TypeHandle>,
+    pub(crate) corlib_reflection: corlib_reflection::CorlibReflection,
+    /// Serial numbers of executed method instantiations. A serial names one
+    /// exact generic context, so (serial, token) identifies a resolution.
+    method_serials: HashMap<MethodHandle, u64>,
+    pub(crate) site_cache: HashMap<(u64, u32), SiteEntry>,
+    /// Live-object count that triggers the next automatic collection: twice
+    /// the survivors of the previous one, at least `gc_threshold`.
+    pub(crate) next_gc_at: usize,
+    pub(crate) corlib_il: Option<usize>,
+    pub(crate) corlib_il_types: HashSet<String>,
+    pub(crate) host_fs: Option<std::sync::Arc<dyn io::host_fs::HostFileSystem>>,
+    named_bindings: HashMap<host_api::NamedKey, HostCallback>,
+    pub(crate) resolved_types: HashMap<ResolveKey, TypeHandle>,
+    pub(crate) resolved_fields: HashMap<ResolveKey, FieldHandle>,
     pub(crate) array_types: HashMap<TypeHandle, (TypeHandle, usize)>,
     compound_types: HashMap<(TypeHandle, CompoundTypeKind), TypeHandle>,
     compound_elements: HashMap<TypeHandle, (TypeHandle, CompoundTypeKind)>,
@@ -333,6 +415,8 @@ pub struct Runtime {
     pub(crate) synchronization_context: Value,
     pub(crate) frames: Vec<Frame>,
     pub(crate) steps: u64,
+    /// Steps of earlier top-level budgets (finalizer drains restart `steps`).
+    retired_steps: u64,
     pub(crate) transient_roots: Vec<Value>,
     pub(crate) pending_exception: Option<ExceptionPlan>,
     pub(crate) filter_boundaries: Vec<(usize, usize)>,
@@ -372,52 +456,79 @@ impl Runtime {
             thread_affinity: std::marker::PhantomData,
             domain: Some(RuntimeDomain {
                 game_host,
+                game_links: None,
                 config,
                 heap: Heap::new(),
                 resources: resource_limits::ResourceState::default(),
                 assemblies: Vec::new(),
                 scalar_il: scalar_il::Storage::default(),
-                assembly_identities: HashMap::new(),
-                assembly_redirects: HashMap::new(),
-                managed_framework_assemblies: HashSet::new(),
+                assembly_identities: HashMap::default(),
+                assembly_redirects: HashMap::default(),
+                managed_framework_assemblies: HashSet::default(),
                 assembly_resource_registry: assembly_resources::AssemblyResourceRegistry::default(),
                 managed_loading: managed_loading::State::default(),
                 app_context_host: app_context::HostState::default(),
                 time_zone_state: time::zone::State::default(),
-                memory_view_layouts: HashMap::new(),
+                memory_view_layouts: HashMap::default(),
                 native_memory: native_memory::NativeMemoryState::default(),
-                native_import_paths: HashMap::new(),
+                native_import_paths: HashMap::default(),
                 symbols: symbols::SymbolState::default(),
-                span_covariant_elements: HashSet::new(),
+                span_covariant_elements: HashSet::default(),
                 binding_frozen: false,
-                builtins: HashMap::new(),
-                builtin_names: HashMap::new(),
+                builtins: HashMap::default(),
+                builtin_names: HashMap::default(),
                 next_builtin: 0x100,
-                statics: HashMap::new(),
-                type_init: HashMap::new(),
+                statics: HashMap::default(),
+                type_init: HashMap::default(),
                 next_frame: 1,
-                bindings: HashMap::new(),
-                interned: HashMap::new(),
-                reflection_types: HashMap::new(),
+                host_exports: HashMap::default(),
+                native_components: if game_host {
+                    vec![&native_components::ONI_PARTICLE_PHASES, &native_components::ONI_SYSTEM]
+                } else {
+                    Vec::new()
+                },
+                bindings: HashMap::default(),
+                closed_method_bindings: HashMap::default(),
+                interned: HashMap::default(),
+                reflection_types: HashMap::default(),
                 generic_constraints: generic_constraints::GenericConstraintState::default(),
                 regex_cache: regex::EngineCache::default(),
                 output: String::new(),
-                bodies: HashMap::new(),
-                array_types: HashMap::new(),
-                compound_types: HashMap::new(),
-                compound_elements: HashMap::new(),
+                bodies: HashMap::default(),
+                resolved_methods: HashMap::default(),
+                external_keys: HashMap::default(),
+                prepared: HashMap::default(),
+                prepared_calls: HashMap::default(),
+                virtual_targets: HashMap::default(),
+                value_type_kinds: HashMap::default(),
+                default_values: HashMap::default(),
+                builtin_delegates: HashMap::default(),
+                emit_field_types: HashMap::default(),
+                corlib_reflection: Default::default(),
+                method_serials: HashMap::default(),
+                site_cache: HashMap::default(),
+                next_gc_at: 0,
+                corlib_il: None,
+                corlib_il_types: HashSet::default(),
+                host_fs: None,
+                named_bindings: HashMap::default(),
+                resolved_types: HashMap::default(),
+                resolved_fields: HashMap::default(),
+                array_types: HashMap::default(),
+                compound_types: HashMap::default(),
+                compound_elements: HashMap::default(),
                 task_scheduler: tasks::TaskScheduler::default(),
                 io_state: io::IoState::default(),
                 compression_state: compression::CompressionState::default(),
                 finalization: finalization::FinalizationState::default(),
-                thread_statics: HashMap::new(),
-                thread_static_defaults: HashMap::new(),
-                type_init_waits: HashMap::new(),
+                thread_statics: HashMap::default(),
+                thread_static_defaults: HashMap::default(),
+                type_init_waits: HashMap::default(),
                 threading: threading::ThreadingState::default(),
                 synchronization: synchronization::SynchronizationState::default(),
                 wait_handles: wait_handles::WaitHandleState::default(),
                 thread_local: thread_local::ThreadLocalState::default(),
-                host_contexts: HashMap::new(),
+                host_contexts: HashMap::default(),
             }),
             thread_gate: Arc::new(threading::DomainGate::new()),
             thread_id: 1,
@@ -430,6 +541,7 @@ impl Runtime {
             synchronization_context: Value::Null,
             frames: Vec::new(),
             steps: 0,
+            retired_steps: 0,
             transient_roots: Vec::new(),
             pending_exception: None,
             filter_boundaries: Vec::new(),
@@ -530,6 +642,16 @@ impl Runtime {
             .map(|a| a.as_ref())
             .ok_or_else(|| Error::TypeLoad(format!("invalid assembly index {id}")))
     }
+    /// A shared handle to an assembly image (no copy of its metadata).
+    pub(crate) fn assembly_arc(&self, id: usize) -> Result<Arc<Assembly>> {
+        if id == scalar_il::ASSEMBLY {
+            return self.scalar_il.image.clone().ok_or_else(|| Error::TypeLoad("no scalar IL methods defined".into()));
+        }
+        if self.managed_loading.retired.contains(&id) {
+            return Err(Error::TypeLoad(format!("assembly index {id} has been unloaded")));
+        }
+        self.assemblies.get(id).cloned().ok_or_else(|| Error::TypeLoad(format!("invalid assembly index {id}")))
+    }
     pub fn assemblies(&self) -> impl Iterator<Item = (usize, &Assembly)> {
         self.assemblies
             .iter()
@@ -543,6 +665,24 @@ impl Runtime {
         callback: impl Fn(&mut Runtime, &[Value]) -> Result<Option<Value>> + Send + Sync + 'static,
     ) {
         self.bindings.insert(key, Arc::new(callback));
+        self.prepared.clear();
+        self.prepared_calls.clear();
+    }
+    /// Bind the closed instantiations of a specific loaded generic MethodDef.
+    /// Normal assembly admission and managed generic constraints still apply.
+    pub fn bind_generic_definition(
+        &mut self,
+        method: &MethodHandle,
+        callback: impl Fn(&mut Runtime, &MethodHandle, &[Value]) -> Result<Option<Value>> + Send + Sync + 'static,
+    ) -> Result<()> {
+        let definition = self.assembly(method.assembly)?.method(method.token)?;
+        if definition.signature.generic_arity == 0 || !method.type_args.is_empty() || !method.method_args.is_empty() {
+            return Err(Error::InvalidProgram("a generic method definition is required".into()));
+        }
+        self.closed_method_bindings.insert((method.assembly, method.token), Arc::new(callback));
+        self.prepared.clear();
+        self.prepared_calls.clear();
+        Ok(())
     }
     pub fn output(&self) -> &str {
         &self.output
@@ -556,6 +696,15 @@ impl Runtime {
     /// Executed IL instructions plus charged work from metered numeric intrinsics.
     pub fn steps_executed(&self) -> u64 {
         self.steps
+    }
+    /// Start a new top-level instruction budget.
+    pub(crate) fn reset_step_budget(&mut self) {
+        self.retired_steps = self.retired_steps.saturating_add(self.steps);
+        self.steps = 0;
+    }
+    /// Monotonic count of steps on this execution context, across budgets.
+    pub fn total_steps(&self) -> u64 {
+        self.retired_steps.saturating_add(self.steps)
     }
     pub fn string(&mut self, s: &str) -> Result<ObjectRef> {
         let count = s.encode_utf16().count();
@@ -610,13 +759,23 @@ impl Runtime {
         Ok(result)
     }
     pub fn invoke(&mut self, method: MethodHandle, args: &[Value]) -> Result<Option<Value>> {
+        self.invoke_with_error_boundary(method, args, Self::public_error)
+    }
+    /// Re-enter managed code from a translated call whose caller may catch the
+    /// actual exception. The returned error owns a GC root until it is handled.
+    pub fn invoke_preserving_exception(&mut self, method: MethodHandle, args: &[Value]) -> Result<Option<Value>> {
+        self.invoke_with_error_boundary(method, args, Self::transport_error)
+    }
+    fn invoke_with_error_boundary(
+        &mut self, method: MethodHandle, args: &[Value], boundary: fn(&Self, Trap) -> Error,
+    ) -> Result<Option<Value>> {
         self.thread_status_check()?;
         let top = self.frames.is_empty();
         if top {
-            self.steps = 0;
+            self.reset_step_budget();
         }
         let result = self.invoke_managed(method, args.to_vec());
-        let result = result.map_err(|e| self.public_error(e));
+        let result = result.map_err(|e| boundary(self, e));
         if top {
             self.pending_exception = None;
         }
@@ -710,6 +869,17 @@ impl Runtime {
             }
         }
     }
+    /// The innermost managed frames as `Type::Method +IL_xxxx` lines.
+    pub(crate) fn frame_summary(&self, max: usize) -> String {
+        let mut out = String::new();
+        for f in self.frames.iter().rev().take(max) {
+            let Ok(a) = self.assembly(f.method.assembly) else { continue };
+            let Ok(m) = a.method(f.method.token) else { continue };
+            let owner = a.type_name(0x0200_0000 | (m.owner & 0x00ff_ffff)).unwrap_or_default();
+            out.push_str(&format!("\n  at {owner}::{} +IL_{:04x}", m.name, f.last_pc));
+        }
+        out
+    }
     pub(crate) fn record_exception_trace(&mut self, object: ObjectRef, reset: bool) -> Result<()> {
         if !reset && !self.exception_details(object)?.3.is_empty() {
             return Ok(());
@@ -756,7 +926,13 @@ impl Runtime {
         callback: &HostCallback,
         args: &[Value],
     ) -> Result<Option<Value>> {
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(self, args))) {
+        self.protected_host_call(|vm| callback(vm, args))
+    }
+    fn protected_host_call(
+        &mut self,
+        call: impl FnOnce(&mut Runtime) -> Result<Option<Value>>,
+    ) -> Result<Option<Value>> {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| call(self))) {
             Ok(result) => result,
             Err(_) => {
                 let message = "host callback panicked; managed domain is closed".to_string();
@@ -851,6 +1027,72 @@ impl Runtime {
         if self.frames.len() >= self.config.max_frames {
             return Err(Error::ResourceLimit("maximum managed call depth reached".into()).into());
         }
+        if let Some(prepared) = self.prepared.get(&method).cloned() {
+            let expected = prepared.definition.signature.params.len()
+                + usize::from(prepared.definition.signature.has_this);
+            if args.len() != expected {
+                return Err(Error::InvalidProgram(format!(
+                    "{} needs {expected} arguments, received {}",
+                    prepared.definition.name,
+                    args.len()
+                ))
+                .into());
+            }
+            if !self.type_initialized(&prepared.owner) {
+                let mark = self.transient_roots.len();
+                self.transient_roots.extend(args.iter().cloned());
+                let init = self.ensure_method_initialized(&prepared.owner, &prepared.definition);
+                self.transient_roots.truncate(mark);
+                init?;
+            }
+            let id = self.next_frame;
+            self.next_frame = self
+                .next_frame
+                .checked_add(1)
+                .ok_or_else(|| Error::ResourceLimit("frame id exhausted".into()))?;
+            self.frames.push(Frame {
+                id,
+                method: Arc::new(method),
+                serial: prepared.serial,
+                body: prepared.body.clone(),
+                pc: 0,
+                last_pc: 0,
+                args,
+                locals: prepared.locals.clone(),
+                stack: Vec::with_capacity(usize::from(prepared.body.max_stack)),
+                exception: None,
+                prefixes: Prefixes::default(),
+                boundaries: prepared.boundaries.clone(),
+                fast: prepared.fast.clone(),
+                continuation: None,
+            });
+            return Ok(ManagedStart::Frame(id));
+        }
+        if let Some(prepared) = self.prepared_calls.get(&method).cloned() {
+            let expected = prepared.definition.signature.params.len()
+                + usize::from(prepared.definition.signature.has_this);
+            if args.len() != expected {
+                return Err(Error::InvalidProgram(format!(
+                    "{} needs {expected} arguments, received {}",
+                    prepared.definition.name,
+                    args.len()
+                ))
+                .into());
+            }
+            // Host code may re-enter managed execution and collect; the
+            // popped arguments stay rooted for the whole call.
+            let mark = self.transient_roots.len();
+            self.transient_roots.push(Value::MethodPtr(method.clone()));
+            self.transient_roots.extend(args.iter().cloned());
+            let result = if self.type_initialized(&prepared.owner) {
+                Ok(())
+            } else {
+                self.ensure_method_initialized(&prepared.owner, &prepared.definition)
+            }
+            .and_then(|()| self.run_prepared_call(&prepared, &method, &args));
+            self.transient_roots.truncate(mark);
+            return result;
+        }
         let mark = self.transient_roots.len();
         self.transient_roots.push(Value::MethodPtr(method.clone()));
         self.transient_roots.extend(args.iter().cloned());
@@ -922,19 +1164,37 @@ impl Runtime {
                 method_args: method.method_args.clone(),
                 method_token: Some(definition.token),
             };
+            let prepare = |vm: &mut Runtime, action: PreparedAction| {
+                let call = Arc::new(PreparedCall {
+                    definition: definition.clone(),
+                    owner: owner.clone(),
+                    action,
+                });
+                vm.prepared_calls.insert(method.clone(), call.clone());
+                call
+            };
             if method.assembly == scalar_il::ASSEMBLY {
                 if let Some(action) = self.scalar_il.intrinsics.get(&method.token).cloned() {
-                    return self.call_host_binding(&action, &args)
-                        .map(ManagedStart::Immediate)
-                        .map_err(Trap::from);
+                    let call = prepare(self, PreparedAction::Scalar(action));
+                    return self.run_prepared_call(&call, &method, &args);
+                }
+            }
+            if !method.method_args.is_empty() {
+                if let Some(callback) = self.closed_method_bindings.get(&(method.assembly, method.token)).cloned() {
+                    let call = prepare(self, PreparedAction::Closed(callback));
+                    return self.run_prepared_call(&call, &method, &args);
                 }
             }
             let key = self.external_key(&ext)?;
-            if let Some(callback) = self.bindings.get(&key).cloned() {
-                return self
-                    .call_host_binding(&callback, &args)
-                    .map(ManagedStart::Immediate)
-                    .map_err(Trap::from);
+            // Name/arity bindings implement internal calls only; IL bodies run.
+            let binding = if definition.body.is_none() {
+                self.host_binding(&key)
+            } else {
+                self.bindings.get(&key).cloned()
+            };
+            if let Some(callback) = binding {
+                let call = prepare(self, PreparedAction::Host(callback));
+                return self.run_prepared_call(&call, &method, &args);
             }
             // A valid vararg MethodDef is metadata, not an executable fixed-
             // arity method. Optional argument lists require their own ABI.
@@ -948,7 +1208,8 @@ impl Runtime {
                 .into());
             }
             if definition.body.is_none() {
-                return self.call_external(&ext, &args).map(ManagedStart::Immediate);
+                let call = prepare(self, PreparedAction::External(ext));
+                return self.run_prepared_call(&call, &method, &args);
             }
             let body = if let Some(b) = self.bodies.get(&(method.assembly, method.token)) {
                 b.clone()
@@ -977,10 +1238,35 @@ impl Runtime {
                 .next_frame
                 .checked_add(1)
                 .ok_or_else(|| Error::ResourceLimit("frame id exhausted".into()))?;
+            let serial = match self.method_serials.get(&method) {
+                Some(&serial) => serial,
+                None => {
+                    let serial = self.method_serials.len() as u64 + 1;
+                    self.method_serials.insert(method.clone(), serial);
+                    serial
+                }
+            };
             let boundaries = Arc::new(interpreter::validate_code(&body)?);
+            let fast = interpreter::fast::decode(&body.code, &boundaries);
+            // Locals of reference-free defaults can be reused as a template.
+            if locals.iter().all(|v| !matches!(v, Value::Object(_) | Value::ByRef(_))) {
+                self.prepared.insert(
+                    method.clone(),
+                    Arc::new(PreparedMethod {
+                        serial,
+                        definition: definition.clone(),
+                        owner: owner.clone(),
+                        body: body.clone(),
+                        boundaries: boundaries.clone(),
+                        fast: fast.clone(),
+                        locals: locals.clone(),
+                    }),
+                );
+            }
             self.frames.push(Frame {
                 id,
-                method,
+                method: Arc::new(method),
+                serial,
                 body,
                 pc: 0,
                 last_pc: 0,
@@ -990,12 +1276,30 @@ impl Runtime {
                 exception: None,
                 prefixes: Prefixes::default(),
                 boundaries,
+                fast,
                 continuation: None,
             });
             Ok(ManagedStart::Frame(id))
         })();
         self.transient_roots.truncate(mark);
         result
+    }
+    fn run_prepared_call(
+        &mut self,
+        call: &PreparedCall,
+        method: &MethodHandle,
+        args: &[Value],
+    ) -> VmResult<ManagedStart> {
+        let result = match &call.action {
+            PreparedAction::Scalar(callback) | PreparedAction::Host(callback) => {
+                self.call_host_binding(callback, args).map_err(Trap::from)
+            }
+            PreparedAction::Closed(callback) => self
+                .protected_host_call(|vm| callback(vm, method, args))
+                .map_err(Trap::from),
+            PreparedAction::External(ext) => self.call_external(ext, args),
+        };
+        result.map(ManagedStart::Immediate)
     }
     pub(crate) fn finish_frame(
         &mut self,
@@ -1042,7 +1346,17 @@ impl Runtime {
             ManagedStart::Frame(id) => self.execute_frame(id),
         }
     }
+    /// The type (and therefore its module) completed initialization; no
+    /// method of it can trigger an initializer any more.
+    pub(crate) fn type_initialized(&self, ty: &TypeHandle) -> bool {
+        ty.is_builtin() || matches!(self.type_init.get(ty), Some(TypeInit::Ready))
+    }
     pub(crate) fn ensure_initialized(&mut self, ty: &TypeHandle) -> VmResult<()> {
+        // A completed initializer already passed validation and ran its module
+        // initializer first; neither can change afterwards.
+        if !ty.is_builtin() && matches!(self.type_init.get(ty), Some(TypeInit::Ready)) {
+            return Ok(());
+        }
         self.validate_runtime_instantiation(ty)?;
         if ty.is_builtin() {
             return regex::ensure_initialized(self, ty);
@@ -1072,7 +1386,7 @@ impl Runtime {
                     // permits observing already-zeroed storage to break that
                     // cycle; do not invent a second initializer invocation.
                     let mut at = owner;
-                    let mut seen = HashSet::new();
+                    let mut seen = HashSet::default();
                     while seen.insert(at) {
                         if at == thread_id {
                             return Ok(());
@@ -1196,12 +1510,20 @@ impl Runtime {
         })
     }
     pub(crate) fn frame(&self, id: u64) -> Result<&Frame> {
+        if let Some(top) = self.frames.last()
+            && top.id == id
+        {
+            return Ok(top);
+        }
         self.frames
             .iter()
             .find(|f| f.id == id)
             .ok_or_else(|| Error::InvalidProgram("reference to expired stack frame".into()))
     }
     pub(crate) fn frame_mut(&mut self, id: u64) -> Result<&mut Frame> {
+        if self.frames.last().is_some_and(|top| top.id == id) {
+            return Ok(self.frames.last_mut().expect("top frame"));
+        }
         self.frames
             .iter_mut()
             .find(|f| f.id == id)
@@ -1244,12 +1566,75 @@ impl Runtime {
                 ObjectData::Boxed { value, .. } => Some(value.clone()),
                 _ => None,
             },
-            ManagedByRef::StructField { parent, field } => match self.read_byref(parent)? {
-                Value::Struct(v) => v.fields.get(field).cloned(),
-                _ => None,
-            },
+            ManagedByRef::StructField { parent, field } => {
+                if let Some(Value::Struct(v)) = self.byref_slot(parent)? {
+                    v.fields.get(field).cloned()
+                } else {
+                    match self.read_byref(parent)? {
+                        Value::Struct(v) => v.fields.get(field).cloned(),
+                        _ => None,
+                    }
+                }
+            }
         }
         .ok_or_else(|| Error::InvalidProgram("invalid managed interior reference".into()))
+    }
+    /// The storage a plain managed reference designates, borrowed. `None`
+    /// for references whose value is synthesized (native, views, strings).
+    fn byref_slot(&self, r: &ManagedByRef) -> Result<Option<&Value>> {
+        Ok(match r {
+            ManagedByRef::Argument { frame, index } => self.frame(*frame)?.args.get(*index),
+            ManagedByRef::Local { frame, index } => self.frame(*frame)?.locals.get(*index),
+            ManagedByRef::Static(f) => self.statics.get(f),
+            ManagedByRef::ThreadStatic { thread_id, field } => {
+                self.thread_statics.get(thread_id).and_then(|fields| fields.get(field))
+            }
+            ManagedByRef::Field { object, field } => match self.heap.get(*object)? {
+                ObjectData::Instance { fields, .. } => fields.get(field),
+                _ => None,
+            },
+            ManagedByRef::ArrayElement { array, index } => match self.heap.get(*array)? {
+                ObjectData::Array { elements, .. } => elements.get(*index),
+                _ => None,
+            },
+            ManagedByRef::Boxed(o) => match self.heap.get(*o)? {
+                ObjectData::Boxed { value, .. } => Some(value),
+                _ => None,
+            },
+            ManagedByRef::StructField { parent, field } => match self.byref_slot(parent)? {
+                Some(Value::Struct(v)) => v.fields.get(field),
+                _ => None,
+            },
+            _ => None,
+        })
+    }
+    /// Mutable counterpart of `byref_slot` for unrestricted storage.
+    fn byref_slot_mut(&mut self, r: &ManagedByRef) -> Result<Option<&mut Value>> {
+        Ok(match r {
+            ManagedByRef::Argument { frame, index } => self.frame_mut(*frame)?.args.get_mut(*index),
+            ManagedByRef::Local { frame, index } => self.frame_mut(*frame)?.locals.get_mut(*index),
+            ManagedByRef::Static(f) if !f.owner.is_builtin() => self.statics.get_mut(f),
+            ManagedByRef::ThreadStatic { thread_id, field } => {
+                self.thread_statics.get_mut(thread_id).and_then(|fields| fields.get_mut(field))
+            }
+            ManagedByRef::Field { object, field } => match self.heap.get_mut(*object)? {
+                ObjectData::Instance { fields, .. } => fields.get_mut(field),
+                _ => None,
+            },
+            ManagedByRef::ArrayElement { array, index } => match self.heap.get_mut(*array)? {
+                ObjectData::Array { elements, .. } => elements.get_mut(*index),
+                _ => None,
+            },
+            ManagedByRef::Boxed(o) => match self.heap.get_mut(*o)? {
+                ObjectData::Boxed { value, .. } => Some(value),
+                _ => None,
+            },
+            ManagedByRef::StructField { parent, field } => match self.byref_slot_mut(parent)? {
+                Some(Value::Struct(v)) => v.fields.get_mut(field),
+                _ => None,
+            },
+            _ => None,
+        })
     }
     /// Write through a managed reference. The host must supply a value matching its declared type.
     pub fn write_byref(&mut self, r: &ManagedByRef, v: Value) -> Result<()> {
@@ -1305,6 +1690,27 @@ impl Runtime {
                 _ => None,
             },
             ManagedByRef::StructField { parent, field } => {
+                // Update the parent in place: its boxed record moves out for
+                // the field write and back, instead of a copy per level.
+                if !self.heap.payload_limited()
+                    && matches!(self.byref_slot(parent)?, Some(Value::Struct(s)) if s.fields.contains_key(field))
+                {
+                    let mut error = None;
+                    v.visit_object_refs(|child| {
+                        if error.is_none() {
+                            error = self.heap.get(child).err();
+                        }
+                    });
+                    if let Some(error) = error {
+                        return Err(error);
+                    }
+                    let slot = self.byref_slot_mut(parent)?.expect("checked parent slot");
+                    let mut whole = std::mem::replace(slot, Value::Null);
+                    let Value::Struct(s) = &mut whole else { unreachable!("checked struct parent") };
+                    let result = self.write_struct_field(s, field, v);
+                    *self.byref_slot_mut(parent)?.expect("checked parent slot") = whole;
+                    return result;
+                }
                 let mut whole = self.read_byref(parent)?;
                 if let Value::Struct(s) = &mut whole {
                     if s.fields.contains_key(field) {
