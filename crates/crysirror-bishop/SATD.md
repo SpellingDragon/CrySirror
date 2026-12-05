@@ -289,9 +289,50 @@ requires. The 32-byte ASCII hex prefix is a title constant, not a body hash.
 | 2026-12-05 | 02.4 refused both bindings by name instead of writing a partial file. | The container format, both bindings and the commit path. |
 
 
+## SATD-bishop-snapshot — no state serialisation
+
+**Scope.** [`adapter::BishopVm::snapshot`](src/adapter.rs) and `restore`: both
+refuse by name.
+
+**Evidence.** The machine's script state lives in the shared
+`crysirror_lua::Lua` arenas (tables, functions, cells, threads, the global
+table) and the shared VM exposes no serialisation of them. A snapshot built from
+the machine's own fields (`pc`, the `LoadExScript` chain, the boot flags) would
+restore a session that has lost its script state, which is a save file that
+silently drops the game; the refusal is the honest shape until the shared VM
+grows that capability or an ADR 0105 decision places it elsewhere.
+
+**Retire when.** The shared Lua VM serialises and restores its arenas with a
+schema tag, and a session restored from bytes reaches the same diagnostics as a
+fresh boot.
+
+## SATD-bishop-layout — panels and keyframe animations
+
+**Scope.** [`src/layout.rs`](src/layout.rs): the `.layout` documents and the
+`*_anim_sc.txt` playlists are parsed, and `eyecatch_*.txt` is refused.
+
+**Evidence.** 02.1's census found three text families in `define.bsa`:
+3 `.layout` documents (brace/colon grammar, 149 button objects in total),
+19 `*_anim_sc.txt` playlists (`<layer fps begin end continue count>` with one
+`<frame no layer/>` per frame, 1,470 frames) and 15 `eyecatch_*.txt` documents
+(sparse `<frame no opacity pos/>` keyframes, `fps="29.97"`, no `count`). Two gaps
+remain:
+
+1. A button drawn as a shared layer needs its image's decoded extent, and the
+   `.bsg` sizes live in `Graphics*.bsa`, whose mount is not wired: the panel is
+   parsed and typed, but no layer is published.
+2. The keyframe family's interpolation between `opacity`/`pos` keys is not
+   observed, so those 15 documents are refused with this key instead of being
+   sampled with a guessed curve.
+
+**Retire when.** The graphics volumes mount, a panel becomes a layer whose rect
+is its decoded image size, and a licensed run or a decoded evaluator establishes
+the keyframe interpolation.
+
 ## Changelog
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | Initial registration: 638-row denominator (3 `Handled`), envelope-only save policy, dispatch seam. | The twelve items above. |
 | 2026-12-05 | 02.4 added the script-pack, opcode, native-call, script-registry and save-binding registrations (five items above). | The seventeen items in total. |
+| 2026-12-06 | 02.6 registered the snapshot seam and the layout/keyframe gaps (two items above). | The nineteen items in total. |

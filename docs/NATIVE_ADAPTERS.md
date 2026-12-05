@@ -55,6 +55,7 @@ The [desktop guide](DESKTOP_API.md) lists the available launch options.
 | [Aoi / AGS](native-api/aoi.md) | VFS archives, BOX8 containers, `AOIEV8` event scripts, the shared `aoi/iph`/`aoi/aog` media path, the native `GameStart`/`Title` tasks and the script-reachable `AGS.dll` syscall inventory. 24 of 47 used opcodes dispatch, 22 are recorded, 1 is open ([crate](../crates/crysirror-aoi/README.md)). |
 | [Artemis / pf8](../crates/crysirror-artemis/README.md) | `pf8` volumes with `SHA-1(index)` payload pads, Artemis Script `.iet`/`.asb` tag streams, the Lua 5.1 framework and `CLua` surface, layers, text, audio and native save containers. |
 | [Prison / cabi](#prison) | Native-logic port of one 2010s business-simulation SLG: `.tad` picture containers, the exe-embedded text pool, the 261-slot `system.dat`, and the recovered day, economy, trust and outcome rules. |
+| [Bishop / BSXX](#bishop) | BSA archives, BSG/GSA images, `BSXScript 3.3` containers on the shared Lua VM, `.layout` panels and `*_anim_sc.txt` playlists over the shared frame clock, the 638-row native denominator (3 `Handled`) and the native save envelope. The retail boot stalls at `LoadExScript` ([crate](../crates/crysirror-bishop/README.md)). |
 | [SRPG Studio](#srpg-studio) | Record stores (`SDTS`) and the `SRTS` media pool read in place, the per-record RC4 transform keyed by `system.dat`, and the 255-script Boa host over the declared `root.*` surface (93 of 98 exercised members stay `Open` and fail by name). |
 
 ## KiriKiri
@@ -273,8 +274,31 @@ static native surface has an unknown denominator. Profile, mounts, gaps and the
 platform matrix are in the
 [adapter README](../crates/crysirror-artemis/README.md); the per-name contract
 is [native-api/artemis.md](native-api/artemis.md).
-## Prison
+## Bishop
 
+An adoption of the `BSXX` engine's own formats and Lua start-up. Detection reads
+the folder only: `bsxx.ini`, the `data/*.bsa` volumes, a `data/embed.bsa` that
+opens as `bishop/bsa` and carries its `boot.lua`, and a `data/bsxx.dat` that
+begins with `BSXScript 3.3`. The packed engine image is never named and never
+executed.
+
+Supported: BSA index reads (versions 1–3, index at the tail, three bounded
+reads), BSG and GSA pixel decoding with `BSS-Composition` layer spans, the
+`BSXScript 3.3` container, `boot.lua` on the shared Lua 5.1 VM, `.layout` panels
+and `*_anim_sc.txt` playlists over the shared frame clock, and the native save
+envelope.
+
+Not yet: the retail boot stops at `LoadExScript`, because the six unit bodies it
+requests are in no shipped `data/` file, and every BSXScript record fails by name
+with its program counter because the instruction effects are not recovered. 3 of
+the 638 native targets are `Handled` and 635 are `Open` under ten registered
+keys. The engine image is stored and read for analysis only, never run: the
+copy carries no licence file, so the packer's self-check blocks even the
+emulated runtime. See [native-api/bishop.md](native-api/bishop.md), the
+[adapter README](../crates/crysirror-bishop/README.md) and the
+[validation note](validation/bishop.md).
+
+## Prison
 A native-logic port rather than a VM adoption: the sample `cabi` build carries
 no script carrier, so the game's behaviour is reimplemented against the shared
 services from static analysis of `game.exe`. The layout gate is `system/system.dat`
