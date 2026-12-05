@@ -2008,6 +2008,7 @@ dependencies = [
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
+ "flate2",
  "log",
  "serde",
  "serde_json",
