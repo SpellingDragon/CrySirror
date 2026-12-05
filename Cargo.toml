@@ -92,6 +92,7 @@ members = [
     "crates/crysirror-rscript",
     "crates/crysirror-willplus",
     "crates/crysirror-bishop",
+    "crates/crysirror-srpgstudio",
     "crates/crysirror-lua",
     "crates/crysirror-python",
     "crates/crysirror-renpy",
@@ -117,6 +118,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 crysirror-willplus = { path = "crates/crysirror-willplus" }
 crysirror-bishop = { path = "crates/crysirror-bishop" }
+crysirror-srpgstudio = { path = "crates/crysirror-srpgstudio" }
 crysirror-lua = { path = "crates/crysirror-lua" }
 crysirror-python = { path = "crates/crysirror-python" }
 crysirror-renpy = { path = "crates/crysirror-renpy" }
