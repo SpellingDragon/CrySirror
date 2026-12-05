@@ -2172,9 +2172,11 @@ dependencies = [
  "anyhow",
  "crysirror-core",
  "crysirror-image",
+ "crysirror-lua",
  "crysirror-resource",
  "encoding_rs",
  "log",
+ "serde",
  "serde_json",
 ]
 
