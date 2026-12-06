@@ -33,7 +33,7 @@ mod willplus;
 mod aoi;
 mod srpgstudio;
 mod artemis;
-mod prison;
+mod pasture;
 mod bishop;
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -268,7 +268,7 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>) -> Result<Plan> {
     if let Some(plan) = aoi::detect(dir,&names,&name)? {return Ok(plan);}
     if let Some(plan) = srpgstudio::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = artemis::detect(dir,&names,&name)? {return Ok(plan);}
-    if let Some(plan) = prison::detect(dir, &names, &name)? { return Ok(plan); }
+    if let Some(plan) = pasture::detect(dir, &names, &name)? { return Ok(plan); }
     if let Some(plan) = bishop::detect(dir,&names,&name)? {return Ok(plan);}
     if find(&names, "data.xp3").is_some() || find(&names, "arc").is_some() {
         let archives = krkr_probe::with_archive_directory(dir, &names)?;
