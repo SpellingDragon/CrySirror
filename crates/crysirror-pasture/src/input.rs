@@ -160,17 +160,23 @@ impl InputMap {
             });
         }
         let mut down = 0;
+        let mut host_pressed = 0;
         for site in POLL_SITES {
             let bit = map_key(site.vk)?;
             if input.buttons_down & bit != 0 {
                 down |= bit;
+            }
+            // The host reports the press edge for clicks that end inside one
+            // tick; the native poll latch alone would drop such a tap.
+            if input.buttons_pressed & bit != 0 {
+                host_pressed |= bit;
             }
         }
         let sampled = SampledInput {
             pointer,
             inside,
             down,
-            pressed: down & !self.previous_down,
+            pressed: (down & !self.previous_down) | host_pressed,
             released: self.previous_down & !down,
         };
         self.previous_down = down;
