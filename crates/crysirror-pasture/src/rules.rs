@@ -41,7 +41,10 @@
 //!   The word is the day field at `+8` of the saveable state block that starts
 //!   at `0xC4BC318` (`imul eax,[ebp+8],0xC18` at `0x30ab2`, `rep movsd` of
 //!   `0x306` dwords from `0xC4BC318` at `0x30ac2`–`0x30acc`); it is not a wall
-//!   clock.
+//!   clock. The word beside it, `0xC4BC324` (`+0xC`), is stored 1 by the
+//!   new-game path (`mov dword ptr [0xC4BC324],1` @ `0x4084e4`) and cleared by
+//!   every day advance (`0x427b36`); its consumers are screens the port has
+//!   not recovered, so [`DayLoop`] carries it verbatim.
 //! - Save deadline: `cmp dword ptr [0xC4BC320], 0x3C` / `pop` / `jge`
 //!   (`0x27cfb`–`0x27d03`) skips the full-state write the block below performs
 //!   once the counter reaches `0x3C`: `fopen_s` of `system\system.dat` (path
@@ -559,16 +562,17 @@ pub struct DayChange {
     pub hud: String,
 }
 
-/// The day counter (`0xC4BC320`).
+/// The day counter (`0xC4BC320`) and the week word beside it (`0xC4BC324`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct DayLoop {
     day: u32,
+    week: u32,
 }
 
 impl DayLoop {
-    /// Counter at boot.
+    /// State at boot: both words zero (the BSS block).
     pub const fn new() -> Self {
-        Self { day: 0 }
+        Self { day: 0, week: 0 }
     }
 
     /// Counter value.
@@ -576,14 +580,32 @@ impl DayLoop {
         self.day
     }
 
-    /// Restore a counter value taken from a snapshot.
-    pub const fn with_day(day: u32) -> Self {
-        Self { day }
+    /// The word at `0xC4BC324`, carried verbatim.
+    ///
+    /// The new-game path stores 1 (`mov dword ptr [0xC4BC324], 1` @ `0x4084e4`)
+    /// and every day advance clears it (`mov dword ptr [0xC4BC324], 0` @
+    /// `0x427b36`). The screens that compare it with 6 (`0x4156dc`, `0x4294ed`,
+    /// `0x42a473`, `0x42bb9f`, `0x441647`, `0x44191a`, `0x446f9e`) are not
+    /// recovered, so the port only carries the word instead of interpreting it.
+    pub const fn week(self) -> u32 {
+        self.week
+    }
+
+    /// The new-game store pair: day = 1 (`0x4084c6`), week = 1 (`0x4084e4`).
+    pub const fn start() -> Self {
+        Self { day: 1, week: 1 }
+    }
+
+    /// Restore both words taken from a snapshot.
+    pub const fn with(day: u32, week: u32) -> Self {
+        Self { day, week }
     }
 
     /// `day + 1` (`0x27b17`–`0x27b22`) plus the branches the same word feeds.
     pub fn advance(&mut self) -> DayChange {
         self.day = self.day.wrapping_add(1);
+        // The same body clears the week word (`0x427b36`).
+        self.week = 0;
         let day = self.day;
         DayChange {
             day,
@@ -605,6 +627,25 @@ impl DayLoop {
 // ---------------------------------------------------------------------------
 // A3. The rules state and the harness
 // ---------------------------------------------------------------------------
+
+/// Bytes of one rules port section before the record block: the day word
+/// (`0xC4BC320`), the week word (`0xC4BC324`) and the pass count.
+pub const PORT_HEAD_BYTES: usize = 4 + 4 + 8;
+/// Bytes of one rules port section: header plus the 13-record block.
+pub const PORT_BYTES: usize = PORT_HEAD_BYTES + RECORD_BLOCK_BYTES;
+
+/// The day word of one rules port section (`GameState::port_bytes`).
+///
+/// A DATA slot carries this section as its blob payload (the day path writes
+/// `SaveBlob::new(system, port_bytes())`); the list needs the day word without
+/// restoring a live machine, so this reader applies the same length check
+/// `restore_port` does.
+pub fn port_day(bytes: &[u8]) -> Result<u32> {
+    if bytes.len() != PORT_BYTES {
+        bail!("rules port section length {} != {PORT_BYTES}", bytes.len());
+    }
+    Ok(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
+}
 
 /// Rules state: the day counter, the record block and the `system.dat` table the
 /// save carries.
@@ -633,6 +674,22 @@ impl<H: RecordHook> GameState<H> {
     /// The counter.
     pub const fn day(&self) -> DayLoop {
         self.day
+    }
+
+    /// The week word beside the day counter (`0xC4BC324`).
+    pub const fn week(&self) -> u32 {
+        self.day.week()
+    }
+
+    /// The campaign start a new game lands on: day = 1 (`0x4084c6`) and
+    /// week = 1 (`0x4084e4`).
+    ///
+    /// The native new-game branch (`0x408369`) writes these two words among
+    /// the rest of the fresh campaign state; the port carries the two words it
+    /// models and leaves the record block and the pass count untouched (a new
+    /// campaign starts from the boot-zeroed block).
+    pub fn start_campaign(&mut self) {
+        self.day = DayLoop::start();
     }
 
     /// The record block.
@@ -695,10 +752,12 @@ impl<H: RecordHook> GameState<H> {
         Ok((change, Some(slot)))
     }
 
-    /// The port section of a save: day counter, pass count, record block.
+    /// The port section of a save: day counter, week word, pass count and the
+    /// record block, in that order.
     pub fn port_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(4 + 8 + RECORD_BLOCK_BYTES);
+        let mut out = Vec::with_capacity(PORT_BYTES);
         out.extend_from_slice(&self.day.day().to_le_bytes());
+        out.extend_from_slice(&self.day.week().to_le_bytes());
         out.extend_from_slice(&self.passes.to_le_bytes());
         out.extend_from_slice(&self.records.bytes());
         out
@@ -707,14 +766,14 @@ impl<H: RecordHook> GameState<H> {
     /// Replace the rules state from a port section; a malformed section fails by
     /// name before anything is replaced.
     pub fn restore_port(&mut self, bytes: &[u8]) -> Result<()> {
-        let expected = 4 + 8 + RECORD_BLOCK_BYTES;
-        if bytes.len() != expected {
-            bail!("rules port section length {} != {expected}", bytes.len());
+        if bytes.len() != PORT_BYTES {
+            bail!("rules port section length {} != {PORT_BYTES}", bytes.len());
         }
         let day = u32::from_le_bytes(bytes[..4].try_into().unwrap());
-        let passes = u64::from_le_bytes(bytes[4..12].try_into().unwrap());
-        let records = RecordBlock::parse(&bytes[12..])?;
-        self.day = DayLoop::with_day(day);
+        let week = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let passes = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        let records = RecordBlock::parse(&bytes[16..])?;
+        self.day = DayLoop::with(day, week);
         self.passes = passes;
         self.records = records;
         Ok(())
