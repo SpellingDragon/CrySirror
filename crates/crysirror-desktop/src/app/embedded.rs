@@ -48,6 +48,8 @@ struct Mailbox {
     pressed: u64,
     pointer_activity: u64,
     paused: bool,
+    /// The platform's multi-window observation; absent until reported.
+    fullscreen: Option<bool>,
     stop: bool,
     close: bool,
     status: Status,
@@ -86,6 +88,7 @@ impl Session {
     pub fn start(
         options: Options,
         size: [u32; 2],
+        fullscreen: Option<bool>,
         surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>> + Send + Sync + 'static,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -100,6 +103,7 @@ impl Session {
                 pressed: 0,
                 pointer_activity: 0,
                 paused: false,
+                fullscreen,
                 stop: false,
                 close: false,
                 status: Status {
@@ -234,6 +238,13 @@ impl Session {
     }
     pub fn request_close(&self) {
         self.shared.state.lock().unwrap().close = true;
+        self.shared.changed.notify_one();
+    }
+    /// The platform's multi-window observation; the worker publishes it to
+    /// `SharedHost.window_fullscreen` on its next tick.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        let mut m = self.shared.state.lock().unwrap();
+        m.fullscreen = Some(fullscreen);
         self.shared.changed.notify_one();
     }
 }
@@ -469,8 +480,10 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
                 if m.stop {
                     break;
                 }
-                core.rt().host.window_focused = Some(!m.paused && attached.is_some());
-                core.rt().host.window_minimized = Some(m.paused);
+                let observation = window_observation(&m, attached.is_some());
+                core.rt().host.window_focused = observation.focused;
+                core.rt().host.window_minimized = observation.minimized;
+                core.rt().host.window_fullscreen = observation.fullscreen;
                 let suspend = m.paused || m.size.contains(&0) || attached.is_none();
                 if suspend {
                     if !paused {
@@ -683,6 +696,7 @@ mod lifecycle_tests {
                     pressed: 0,
                     pointer_activity: 0,
                     paused: false,
+                    fullscreen: None,
                     stop: false,
                     close: false,
                     status: Status {
@@ -775,5 +789,84 @@ mod lifecycle_tests {
         assert_eq!(m.surface_in_use, Some(5));
         assert!(m.surface_request.is_none());
         assert_eq!(m.down, 3);
+    }
+}
+
+/// The window state one worker tick publishes to [`crysirror_runtime`]'s host.
+///
+/// `fullscreen` stays absent until the platform reports one: an unreported
+/// state is never read as windowed and never as fullscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowObservation {
+    pub focused: Option<bool>,
+    pub minimized: Option<bool>,
+    pub fullscreen: Option<bool>,
+}
+
+fn window_observation(m: &Mailbox, attached: bool) -> WindowObservation {
+    WindowObservation {
+        focused: Some(!m.paused && attached),
+        minimized: Some(m.paused),
+        fullscreen: m.fullscreen,
+    }
+}
+
+#[cfg(test)]
+mod window_observation_tests {
+    use super::*;
+
+    fn mailbox(paused: bool, fullscreen: Option<bool>) -> Mailbox {
+        Mailbox {
+            size: [1280, 720],
+            pointer: [0.; 2],
+            down: 0,
+            pressed: 0,
+            pointer_activity: 0,
+            paused,
+            fullscreen,
+            stop: false,
+            close: false,
+            status: Status {
+                phase: "running",
+                message: String::new(),
+                frames: 0,
+                attached: true,
+                surface_generation: 1,
+            },
+            surface_request: None,
+            surface_revision: 1,
+            surface_in_use: None,
+            worker_done: false,
+        }
+    }
+
+    /// The projection the worker writes into `SharedHost.window_fullscreen`.
+    #[test]
+    fn fullscreen_observation_reaches_host_services() {
+        let observed = window_observation(&mailbox(false, Some(true)), true);
+        assert_eq!(observed.fullscreen, Some(true));
+        let windowed = window_observation(&mailbox(false, Some(false)), true);
+        assert_eq!(windowed.fullscreen, Some(false));
+        assert_eq!(observed.focused, Some(true));
+        assert_eq!(observed.minimized, Some(false));
+    }
+
+    /// A platform that never reports a mode must not read as windowed.
+    #[test]
+    fn fullscreen_observation_absent_never_reads_as_windowed() {
+        let observed = window_observation(&mailbox(false, None), true);
+        assert_eq!(observed.fullscreen, None);
+    }
+
+    /// The same mailbox projects the same observation on every tick.
+    #[test]
+    fn window_observation_repeat_is_stable() {
+        let m = mailbox(true, Some(false));
+        let first = window_observation(&m, false);
+        let second = window_observation(&m, false);
+        assert_eq!(first, second);
+        assert_eq!(first.fullscreen, Some(false));
+        assert_eq!(first.focused, Some(false));
+        assert_eq!(first.minimized, Some(true));
     }
 }

@@ -87,6 +87,7 @@ pub extern "system" fn Java_org_crysirror_player_Native_start(
     surface: JObject,
     width: jint,
     height: jint,
+    fullscreen: jboolean,
 ) -> jstring {
     let ptr = guarded(|| {
         anyhow::ensure!(
@@ -99,6 +100,7 @@ pub extern "system" fn Java_org_crysirror_player_Native_start(
         insert_session(
             options,
             [width as u32, height as u32],
+            Some(fullscreen != 0),
             window_factory(&env, surface)?,
         )
     });

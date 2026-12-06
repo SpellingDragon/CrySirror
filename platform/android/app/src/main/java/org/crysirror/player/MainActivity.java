@@ -134,7 +134,7 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
         if(binding==null) {binding=new SurfaceBinding();surfaces.put(holder,binding);}
         if(session==0) {
             String saves=new File(getFilesDir(),"saves/"+new File(game).getName()).getAbsolutePath();
-            JSONObject r=parse(Native.start(object("game",game,"state_dir",saves,"nls",selectedNls).toString(),holder.getSurface(),width,height));
+            JSONObject r=parse(Native.start(object("game",game,"state_dir",saves,"nls",selectedNls).toString(),holder.getSurface(),width,height,!isInMultiWindowMode()));
             session=r.optLong("session",0);binding.session=session;binding.generation=r.optLong("surface_generation",0);
             if(r.has("error"))status.setText(r.optString("error"));
             command(object("op","pause","paused",!resumed));
@@ -176,6 +176,10 @@ public final class MainActivity extends Activity implements SurfaceHolder.Callba
     }
     @Override public boolean onKeyUp(int key,KeyEvent event) {
         long mask=keyMask(key);if(playing && mask!=0) {down&=~mask;command(object("op","input","x",px,"y",py,"down",down));return true;}return super.onKeyUp(key,event);
+    }
+    @Override public void onMultiWindowModeChanged(boolean isInMultiWindowMode,android.content.res.Configuration newConfig) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode,newConfig);
+        command(object("op","fullscreen","fullscreen",!isInMultiWindowMode));
     }
     @Override protected void onPause() {resumed=false;down=0;command(object("op","pause","paused",true));super.onPause();}
     @Override protected void onResume() {super.onResume();resumed=true;command(object("op","pause","paused",false));}

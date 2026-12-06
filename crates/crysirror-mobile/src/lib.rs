@@ -45,9 +45,10 @@ fn session(id: u64) -> anyhow::Result<Arc<Session>> {
 fn insert_session(
     options: Options,
     size: [u32; 2],
+    fullscreen: Option<bool>,
     factory: embedded::SurfaceFactory,
 ) -> anyhow::Result<serde_json::Value> {
-    let session = Session::start(options, size, factory)?;
+    let session = Session::start(options, size, fullscreen, factory)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     sessions().lock().unwrap().insert(id, Arc::new(session));
     Ok(serde_json::json!({"session":id,"surface_generation":1}))
@@ -95,6 +96,7 @@ pub unsafe extern "C" fn crysirror_start(
         insert_session(
             options,
             [width, height],
+            None,
             Box::new(move |instance| native_surface(instance, address)),
         )
     })
@@ -141,6 +143,13 @@ pub unsafe extern "C" fn crysirror_command(id: u64, request: *const c_char) -> *
                 q["down"].as_u64().unwrap_or(0),
             ),
             "pause" => s.pause(q["paused"].as_bool().unwrap_or(true)),
+            "fullscreen" => {
+                let fullscreen = q
+                    .get("fullscreen")
+                    .and_then(|v| v.as_bool())
+                    .context("fullscreen command needs a boolean payload")?;
+                s.set_fullscreen(fullscreen)
+            }
             "close" => s.request_close(),
             _ => anyhow::bail!("unknown native host command"),
         }
