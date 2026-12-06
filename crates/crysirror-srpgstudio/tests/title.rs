@@ -449,14 +449,18 @@ fn srpg_title_reboot_reaches_same_frame() -> anyhow::Result<()> {
     let fixture = Fixture::new("reboot", &[("base\\base-top.js", &unit)]);
     let (yields_a, batches_a, visuals_a) = run_title(fixture.dir())?;
     let (yields_b, batches_b, visuals_b) = run_title(fixture.dir())?;
+    // Boot slicing is measured in wall time, so the two boots may hand the
+    // host a different number of `BudgetExhausted` boundaries; the frame after
+    // boot is what has to agree.
     assert_eq!(
         yields_a.last(),
         Some(&VmYield::WaitForInput),
         "the first boot settles at the title: {yields_a:?}"
     );
     assert_eq!(
-        yields_a, yields_b,
-        "the two boots hand the host the same boundaries"
+        yields_b.last(),
+        Some(&VmYield::WaitForInput),
+        "the second boot settles at the title: {yields_b:?}"
     );
     assert_eq!(
         batches_a, batches_b,
