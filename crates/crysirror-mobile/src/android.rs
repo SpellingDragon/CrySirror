@@ -2,7 +2,7 @@
 use super::*;
 use jni::{
     objects::{JClass, JObject, JString},
-    sys::{jint, jlong, jstring},
+    sys::{jboolean, jint, jlong, jstring},
     JNIEnv,
 };
 // Application context (not Activity) is retained for this library's process lifetime.

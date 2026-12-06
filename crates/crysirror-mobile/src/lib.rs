@@ -144,10 +144,9 @@ pub unsafe extern "C" fn crysirror_command(id: u64, request: *const c_char) -> *
             ),
             "pause" => s.pause(q["paused"].as_bool().unwrap_or(true)),
             "fullscreen" => {
-                let fullscreen = q
-                    .get("fullscreen")
-                    .and_then(|v| v.as_bool())
-                    .context("fullscreen command needs a boolean payload")?;
+                let Some(fullscreen) = q.get("fullscreen").and_then(|v| v.as_bool()) else {
+                    anyhow::bail!("fullscreen command needs a boolean payload");
+                };
                 s.set_fullscreen(fullscreen)
             }
             "close" => s.request_close(),
