@@ -776,3 +776,94 @@ decoded.
   `MessageShow`'s `0x4E012C` was read (`SATD-srpgstudio-event-params`).
 - The `0x300`-byte condition structure loaded by `0x48B1D0`, and the tail of
   `ChoiceShow`'s `load` (`SATD-srpgstudio-event-params`).
+
+## 06.10 the title scene and the frame driver
+
+Appended 2026-12-07 by task 06.10. Same copy (`game.exe` 1.316), same read-only
+rule. Addresses are virtual addresses (image base `0x400000`).
+
+### What landed
+
+| Piece | Evidence | Reading |
+| --- | --- | --- |
+| Scene stack and `changeScene` | `0x403660`: record type at `[edi+0x56FB8]`, command at `[edi+0x56FC4]`, count `[edi+0x57120]=1` (`0x403758..0x403773`), then `ScriptCall_Enter` via `0x403809` | `src/scene.rs::change_scene` resets the stack to one `{scene_type, command: None}` record; `frame_target` hands the driver `(scene_type, -1)` when no command runs |
+| Per-frame move | `0x44EAB0` → `call 0x402770` (`0x44EBEE`); `0x402770` reads the top record's type and command and dispatches `ScriptCall_Move` (`0x4027EE`, dispatcher `0x46F060`) | `adapter.rs::scene_frame` calls `ScriptCall_Move(sceneType, commandType)` once per 16 ms boundary |
+| Per-frame draw order | frame method `0x44EC40` → `call 0x404C60` (`0x44EC7C`); `Draw(sceneType, 0, -1)` at `0x404CD7`, `Draw(sceneType, 1, commandType)` at `0x404E24`, event layer at `0x404E4A` (dispatcher `0x46F140`) | `scene_frame` runs `Draw(sceneType, 0, -1)` then `Draw(sceneType, 1, commandType)`; the event layer stays with the 06.9 machine, which `present` does not drive |
+| Frame commit | one `host.submit` per frame in `src/draw.rs::DrawState::commit` | the draw object graph records operations into a per-frame `DrawList`; the frame end derives stable `(kind, name, occurrence)` ids and sends one `PutVisual`/`RemoveVisual` diff. A frame with no operations is not submitted |
+| Draw object graph | `root.getGraphicsManager` `0x4265C0`; `root.queryTextUI` `0x427320`; `root.queryUI` `0x4272D0` | `src/draw.rs` builds `GraphicsManager` (`drawText`, `drawCharText`, `drawTextRange`, `createCacheGraphics`, `setRenderCache`, `resetRenderCache`) and cache/picture objects as Boa natives over the `DrawList`; text methods become `Visual::Text` with the target range as bounds, a cache `drawStretchParts` over one picture becomes one stretched `Visual::Sprite` |
+
+`getGraphicsManager` is now `Handled`: the drawable subset above answers, while
+`fill`/`fillRange` (no `Visual` variant for a solid fill) and the cache pixel
+effects (`setColor`, `drawParts`) fail by name. The gaps are registered in
+ADR 0105 and in `SATD-srpgstudio-title-surface`.
+
+### The retail title path (observed 2026-12-07, read only)
+
+Booting the installed copy through `SrpgVm::step` reaches the addressed event
+page as before, but the 06.10 frame driver then enters the title scene:
+`ScriptCall_Enter(0, -1)` runs the stock dispatcher, whose first step
+`SceneManager.enterSceneManagerCycle` → `TitleScene.setSceneData` →
+`SceneManager.setEffectAllRange` calls `root.getScreenEffect()`. That row is
+`Open`, so the frame stops there by name:
+
+```
+srpgstudio: ScriptCall_Enter failed: srpg: ScriptCall_Enter: Error: srpg:
+root.getScreenEffect: srpgstudio host_api: root member "getScreenEffect" is
+Open (SATD-srpgstudio-root-open)
+```
+
+The stock title script is not defective; the port has not established the
+members the title needs. Tracing the stock units (`scene\scene-title.js`,
+`executive\executive-scenemanager.js`, `executive\executive-scriptcall.js`)
+gives the order the title reaches them:
+
+| Step | Call | Port state |
+| --- | --- | --- |
+| Enter | `root.getScreenEffect().setAlpha/setRange` | `Open`; state-only object, no `Visual` variant for the full-screen fade (ADR 0105) |
+| Enter | `root.getMediaManager().setSoundVolume(0)` (via `DemoFlowEntry`) | `Open` |
+| Enter | `root.openMap(0)` (via `DemoMapEvent`) | `Open`; the port opens no map |
+| Enter | `root.getSceneController().getSceneBackgroundImage(0)` | `Open`; the project scene table is not decoded |
+| Enter | `root.getLoadSaveManager().getSaveFileCount()` | `Open` |
+| Enter | `root.getBaseData().getCommandLayoutList(0)` (via `CommandMixer`) | `Open`; the command layout table is not decoded |
+| Move | `root.querySoundHandle('titlemusic')` | `Open`; the sound table is not decoded |
+| Draw layer 0 | `MapLayer.drawMapLayer` → `root.getCurrentSession()` else `getGraphicsManager().fill(0x0)` | `Open`; with no map the stock layer 0 is a black fill, which has no `Visual` variant |
+| Draw layer 1 | `SceneManager.drawSceneManagerCycle` → `_drawBackground`/`_drawLogo`/`_drawScrollbar` → `root.queryUI('gamelogo_frame')`, `root.queryTextUI(...)`, cache `drawParts` | `Open`/named failure; the UI and text UI tables are not decoded and `drawParts` pixel semantics are unread |
+| Draw layer 1 | `root.drawAsyncEventData()` (`0x426810`) | `Open`; its handler draws the screen effect and the async event list, neither of which the port models |
+
+### The data-section layout tables
+
+The loaders after `0x45CE5A` fill `[0x503270]` from the section in a fixed order;
+the tail of the section (last ~0x10000 bytes of the 21,919,990-byte plaintext)
+carries the tables the title needs. Structural probes (read only, outside the
+repository) show:
+
+- the graphics-name table holds this copy's runtime picture names (`!3海` at
+  section `0x1477f20`, the `!`/`#` scroll prefixes `ScrollBackground` tests);
+- the sound table holds display/key pairs (`タイトル音楽`/`titlemusic` at
+  `0x1485f64..0x1485f90`, index `1`, followed by `ゲームオーバー音楽` etc.);
+- the command layout table holds the title command labels (`続きから始める`
+  at `0x1484f6a` and the `タイトル` layout name at `0x14889c8` region);
+- the project UI table holds 169 keyed records (`mapcursor`, `command_selectcursor`,
+  `gamelogo_frame`, `default_window`, ...; keys at `0x1486b08..` on) with a
+  Japanese display name per record, and `root.queryUI` resolves a record's
+  picture through `0x48E740` — the record packs `(type, index)` in the words at
+  object `+0x18`/`+0x1C` and addresses the project graphics-list array
+  (`project + ecx*4 + 0x520`, type-0; `+0x55C`, type-1), whose lists are the
+  `loadDataList(0x12E)` class (`0x45CF90`). The per-class `load` field order and
+  the picture-index-to-`runtime.rts` record mapping are not decoded.
+
+### What stays open (06.10 boundary)
+
+- The stock title path's required member surface listed above: each is `Open`
+  and fails by name (`SATD-srpgstudio-title-surface`).
+- The data-section layout tables: located by structure, not decoded; the
+  UI/text UI/command layout record loads and the picture/sound reference
+  resolution stay open (`SATD-srpgstudio-title-surface`,
+  `SATD-srpgstudio-event-loader-sequence`).
+- The layer-0 black fill and the screen-effect fade: no `Visual` variant
+  (ADR 0105).
+- `drawAsyncEventData`'s drawing (screen effect state and async event list).
+- `fill`/`fillRange` and the cache pixel effects stay named failures.
+- The title frame is therefore **not** committed on the retail copy; the
+  synthetic frame driver (`tests/title.rs`) is the behavior evidence for this
+  leaf.
