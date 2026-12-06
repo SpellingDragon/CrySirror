@@ -23,13 +23,22 @@ Source implemented in this crate (nothing below is a behavior claim):
 - `syscalls::INVENTORY`: 63 script-reachable `AGS.dll` exports with one status
   each; `adapter::{AoiVm, register}` and the host registration in
   `crysirror-launch`.
-- `native::game_start` and `native::boot_title`: the `GameStart` and `Title`
-  native tasks above the scripts; `adapter::AoiVm::step` runs the `Title` task
-  once when the boot script halts and then yields `WaitForInput`, so the end of
-  the script is the start of the title screen rather than the end of the session.
+- `native::{game_start, boot_title, TitleTask}`: the `GameStart` and `Title`
+  native tasks above the scripts; the `Title` task is its four-segment chain
+  (scroll `0x409d92`, background `0x409eaf`, assembly `0x409f11`, poll
+  `0x40a1a9`), one segment frame per `adapter::AoiVm::step` call after the boot
+  script halts.
+- `vm::Machine` input block: the host `InputFrame` is pumped per tick into
+  `_AgsKeyTrg`/`_AgsKeyCnt`/`_AgsKeyMouseX/Y`, the `+0x14` gate lock swallows
+  the whole block (keys 0, pointer -1), and `0x07` is the `_CTaskWait@16`
+  per-tick predicate (`v` frames, masks `0x1403`/`0x2000`/`2`).
+- `ui::{UiPanel, Ground}`: the title menu's twelve `_MTaskAgsexButtonEntrySp`
+  slots and the 500-row record table; `0x70`/`0x71`/`0x77` act on the table and
+  fail by name before the title panel is assembled.
 
 Not implemented, and registered as such: Indeo 5 movie frames (ADR 0105),
-`dragon.sav` field layout, UI menu state (`0x60`..`0x77`, `0x80`, `0x81`),
+`dragon.sav` field layout, `0x73`–`0x76`/`0x78` semantics, the in-game button
+tasks beyond the title panel, the `GameSave`/`SystemWnd`/`OmkMain` sub-tasks,
 territory composition (`0x50`/`0x51`).
 
 ## 编译
@@ -84,6 +93,19 @@ Every entry below names the command that produced it. Measurements are from
   stamp. The synthetic half of the same file
   (`aoi_audio_paths_carry_the_host_mount_prefix`) covers the unbacked and
   two-archive cases this copy does not carry.
+- 2026-12-06 — title menu chain (03.11), headless:
+  `cargo test -p crysirror-aoi --release --test adapter -- --nocapture` →
+  `aoi native: title menu after 50 frames (48 scroll), panel 4 of 12 slots,
+  first entry Some("tit_a01.iph") bound to Some(GameStart)` and
+  `aoi native: first entry dispatched GameStart, pro.box/pro00.txt drew
+  __aoi/test/game.iph` on the synthetic fixture (no game data).
+- 2026-12-06 — real-device delivery before/after (03.11): before this leaf the
+  delivery acceptance stopped at the title with `enter: change=0.0000` (1/15):
+  no menu state and no input consumption. This leaf implements the menu state
+  and input consumption and exercises them in the headless replay above; **no
+  game binary was executed for it**, so the delivery acceptance after the change
+  is 未观察 until the desktop host runs it. The before value is kept here so it
+  is not lost.
 - 2026-12-05 — unobserved: the `.agf` image path (this copy carries no `.agf`
   file) is source implemented in the shared decoder and guarded by a synthetic
   fixture; it is **not** behavior observed. `0x07`'s wait unit, `0x52`'s three

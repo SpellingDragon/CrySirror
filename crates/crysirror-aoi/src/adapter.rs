@@ -10,10 +10,13 @@
 //! The boot path is the native one measured for SP.1: `0x422ce0` allocates the
 //! `GameStart` task and `0x422d72` calls `0x402334(work, "pro.box", 0, 0)`, so
 //! the configured container/entry pair is what a `crysirror play` boot opens.
-//! The title frame is a native task (`0x409d51`), not a script draw: once that
-//! script runs off its code section, [`AoiVm::step`] hands the session to
-//! [`crate::native::boot_title`] once and waits for input there instead of
-//! ending the session.
+//! The title is a native task (`0x409d51`), not a script draw: once that script
+//! runs off its code section, [`AoiVm::step`] allocates [`crate::native::TitleTask`]
+//! and drives its four-segment chain (scroll, background, assembly, poll) one
+//! frame per call, consuming the host `InputFrame` through the machine's
+//! AGS.dll input block. A menu dispatch either opens the `GameStart` script in
+//! the same step, ends the session (`_AgsexSystemEnd`) or fails by name — no
+//! sub-task that has no host mapping is faked.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -72,6 +75,10 @@ pub struct AoiVm {
     client: ClientId,
     mount: Mount,
     machine: Machine,
+    /// The boot script halted once and its `Title` task took over.
+    title_begun: bool,
+    /// The session ended (`_AgsexSystemEnd` or the post-menu script ran out).
+    finished: bool,
     last_error: Option<String>,
 }
 
@@ -89,12 +96,19 @@ impl AoiVm {
             client,
             mount,
             machine,
+            title_begun: false,
+            finished: false,
             last_error: None,
         })
     }
 
     pub fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    /// Mutable access for the input gate lock and snapshot tests.
+    pub fn machine_mut(&mut self) -> &mut Machine {
+        &mut self.machine
     }
 
     pub fn mount(&self) -> &Mount {
@@ -105,18 +119,61 @@ impl AoiVm {
         self.last_error.as_deref()
     }
 
-    /// `0x409d51`: the `Title` task the boot allocates as a child of `GameStart`
-    /// draws the first present title entry. It is not a script draw, so it runs
-    /// here rather than in [`Machine`]. A copy that carries none of the
-    /// literal-pool entries fails by name instead of drawing nothing.
-    fn draw_title(&mut self, host: &mut dyn HostServices) -> crysirror_core::Result<()> {
-        crate::native::boot_title(&self.mount, host, self.client)
-            .map(|_frame| ())
-            .map_err(|error| {
-                let text = format!("{error:#}");
+    /// `0x40a1a9`: dispatch the poll segment's hit entry.
+    ///
+    /// `GameStart` (`0x422ce0`) opens `pro.box/pro00.txt` through the same
+    /// mount a script call uses and runs it in this step, so the first game
+    /// frame reaches the presenter; `_AgsexSystemEnd` ends the session. The
+    /// other three slots have no host behaviour and fail by name.
+    fn dispatch(
+        &mut self,
+        action: crate::ui::MenuAction,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        budget: u32,
+    ) -> crysirror_core::Result<VmYield> {
+        match action {
+            crate::ui::MenuAction::GameStart => {
+                let script = crate::native::game_start(&self.mount).map_err(|error| {
+                    let text = format!("{error:#}");
+                    self.last_error = Some(text);
+                    vm_error(error)
+                })?;
+                self.machine = Machine::load(script).map_err(|error| {
+                    let text = format!("{error:#}");
+                    self.last_error = Some(text);
+                    vm_error(error)
+                })?;
+                let outcome = self
+                    .machine
+                    .step(host, input, budget.max(1), &self.mount, self.client)
+                    .map_err(|error| {
+                        let text = format!("{error:#}");
+                        self.last_error = Some(text);
+                        vm_error(error)
+                    })?;
+                if outcome == VmYield::Halted {
+                    self.finished = true;
+                }
+                Ok(if self.finished {
+                    VmYield::Halted
+                } else {
+                    outcome
+                })
+            }
+            crate::ui::MenuAction::SystemEnd => {
+                self.finished = true;
+                Ok(VmYield::Halted)
+            }
+            other => {
+                let text = format!(
+                    "{} dispatches no host behaviour in this adapter",
+                    other.native()
+                );
                 self.last_error = Some(text);
-                vm_error(error)
-            })
+                Err(crysirror_core::Error::Unsupported(other.native()))
+            }
+        }
     }
 }
 
@@ -133,7 +190,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        1
+        2
     }
 
     fn step(
@@ -142,11 +199,31 @@ impl VmAdapter for AoiVm {
         input: InputFrame,
         budget: u32,
     ) -> crysirror_core::Result<VmYield> {
-        // The `GameStart` script is over and the `Title` task already ran: the
-        // session stays on the title screen, which waits for input. Stepping the
-        // halted machine again is not a second boot.
+        if self.finished {
+            return Ok(VmYield::Halted);
+        }
+        // The `GameStart` script is over: the `Title` task owns the session.
+        // One call is one frame of its chain, so the host pumps input at its
+        // own frame rate and the poll segment sees the same pointer/keys.
         if self.machine.halted() {
-            return Ok(VmYield::WaitForInput);
+            if !self.machine.has_title() {
+                self.finished = true;
+                return Ok(VmYield::Halted);
+            }
+            let tick = self
+                .machine
+                .title_step(host, input, &self.mount, self.client)
+                .map_err(|error| {
+                    let text = format!("{error:#}");
+                    self.last_error = Some(text);
+                    vm_error(error)
+                })?;
+            return match tick {
+                crate::native::TitleTick::Waiting => Ok(VmYield::WaitForInput),
+                crate::native::TitleTick::Dispatched(action) => {
+                    self.dispatch(action, host, input, budget)
+                }
+            };
         }
         let outcome = self
             .machine
@@ -159,9 +236,23 @@ impl VmAdapter for AoiVm {
         if outcome != VmYield::Halted {
             return Ok(outcome);
         }
+        if self.title_begun {
+            // A script that ran out after the title menu dispatched is the end
+            // of this session, not a second boot.
+            self.finished = true;
+            return Ok(VmYield::Halted);
+        }
         // `GameStart` ended where the native boot chains the next task, so this
-        // is the one hand-over: the title frame goes out, the session stays up.
-        self.draw_title(host)?;
+        // is the one hand-over: the title task starts (its scroll paint goes
+        // out here) and the session stays up.
+        self.machine
+            .begin_title(host, &self.mount, self.client)
+            .map_err(|error| {
+                let text = format!("{error:#}");
+                self.last_error = Some(text);
+                vm_error(error)
+            })?;
+        self.title_begun = true;
         Ok(VmYield::WaitForInput)
     }
 
@@ -187,6 +278,8 @@ impl VmAdapter for AoiVm {
             "slots": self.machine.slots().len(),
             "counters": self.machine.counters().len(),
             "flags": self.machine.flags().len(),
+            "title": self.machine.title().map(|title| format!("{:?}", title.phase())),
+            "wait": self.machine.wait().map(|wait| wait.counter),
             "error": self.last_error,
         }))
         .unwrap_or_default()

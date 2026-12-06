@@ -201,8 +201,8 @@ pub const INVENTORY: &[Call] = &[
         "_AgsKeyCnt@0",
         0x407af0,
         "Key hold count",
-        Recorded,
-        "input frames are not mapped to the UI tasks yet",
+        Handled,
+        "`vm::Machine` input block `+0x2c`; the `+0x14` gate lock reads 0",
         "0x31",
     ),
     call(
@@ -210,8 +210,8 @@ pub const INVENTORY: &[Call] = &[
         "_AgsKeyTrg@0",
         0x41ed84,
         "Key trigger state",
-        Recorded,
-        "input frames are not mapped to the UI tasks yet",
+        Handled,
+        "`vm::Machine` input block `+0x28`; the `+0x14` gate lock reads 0",
         "0x75",
     ),
     call(
@@ -220,7 +220,7 @@ pub const INVENTORY: &[Call] = &[
         0x407af0,
         "Wheel delta",
         Recorded,
-        "input frames are not mapped to the UI tasks yet",
+        "`InputFrame` carries no wheel channel; recorded",
         "0x31",
     ),
     call(
@@ -589,7 +589,7 @@ pub const INVENTORY: &[Call] = &[
         0x422def,
         "Wait on the task clock",
         Handled,
-        "`crysirror_core::vm::VmYield::WaitUntil`",
+        "`vm::Machine` tick predicate: `WaitForInput` until the frame budget or a key mask",
         "0x07",
     ),
     call(
@@ -615,8 +615,8 @@ pub const INVENTORY: &[Call] = &[
         "_MTaskAgsexButtonEntrySp@8",
         0x407af0,
         "Button entry spacing",
-        Recorded,
-        "UI menu state not modelled",
+        Handled,
+        "title menu panel (`ui::UiPanel`) in `vm::Machine`",
         "0x31",
     ),
     call(
@@ -633,8 +633,8 @@ pub const INVENTORY: &[Call] = &[
         "_MTaskAgsexButtonInit@12",
         0x407af0,
         "Create a button",
-        Recorded,
-        "UI menu state not modelled",
+        Handled,
+        "title menu panel (`ui::UiPanel`) in `vm::Machine`",
         "0x31 0x60 0x70",
     ),
     call(
@@ -642,8 +642,8 @@ pub const INVENTORY: &[Call] = &[
         "_MTaskAgsexButtonRun@8",
         0x41ed84,
         "Run a button",
-        Recorded,
-        "UI menu state not modelled",
+        Handled,
+        "title menu panel (`ui::UiPanel`) hit test in `vm::Machine`",
         "0x75",
     ),
     call(
@@ -652,7 +652,7 @@ pub const INVENTORY: &[Call] = &[
         0x41ed84,
         "Run a button hit test",
         Recorded,
-        "UI menu state not modelled",
+        "cursor movement and the native hit rectangle stay open",
         "0x75",
     ),
     call(
@@ -661,7 +661,7 @@ pub const INVENTORY: &[Call] = &[
         0x407af0,
         "Close the button wait",
         Recorded,
-        "UI menu state not modelled",
+        "`entry+0x30` wait flag stays open",
         "0x31",
     ),
     call(
@@ -670,7 +670,7 @@ pub const INVENTORY: &[Call] = &[
         0x407af0,
         "Open the button wait",
         Recorded,
-        "UI menu state not modelled",
+        "`entry+0x30` wait flag stays open",
         "0x31",
     ),
 ];

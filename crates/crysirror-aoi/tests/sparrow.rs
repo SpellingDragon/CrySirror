@@ -76,12 +76,24 @@ fn sparrow_runs_entry_script_to_end() {
     let mut machine = Machine::load(script).expect("load the entry script");
     let mut host = RecordingHost::new();
 
-    let outcome = machine
-        .step(&mut host, NO_INPUT, 4096, &mount, CLIENT)
-        .expect("the entry script runs to its end without an undefined opcode");
+    // A script `0x07` now installs a tick predicate and yields
+    // `WaitForInput`, so the run is stepped until `pro00.txt` ends; without
+    // input the budget expires on its own.
+    let mut outcome = CoreYield::WaitForInput;
+    let mut frames = 0;
+    while outcome != CoreYield::Halted {
+        frames += 1;
+        assert!(
+            frames <= 1000,
+            "the entry script did not end within its waits"
+        );
+        outcome = machine
+            .step(&mut host, NO_INPUT, 4096, &mount, CLIENT)
+            .expect("the entry script runs to its end without an undefined opcode");
+    }
     eprintln!(
-        "aoi sparrow: outcome {outcome:?}, {} executed ({} in the entry frame), {} slots, \
-         {} draws, {} recorded, {} counters, {} flags, {} host commands",
+        "aoi sparrow: outcome {outcome:?} after {frames} steps, {} executed ({} in the entry \
+         frame), {} slots, {} draws, {} recorded, {} counters, {} flags, {} host commands",
         machine.executed(),
         machine.unit(),
         machine.slots().len(),

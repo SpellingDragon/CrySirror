@@ -14,7 +14,7 @@
 //! | `0x03` / `0x04` | `0x40321b` / `0x4032a2` | push `pc + 4` + jump / pop and jump |
 //! | `0x05` | `0x403320` | `[ebp-0x18] = 0` (accumulator reset), advance |
 //! | `0x06` | `0x40332c` | `[ebp-0x34] = -1` (wait flag reset), advance |
-//! | `0x07` | `0x403338` | one value → `0x422def` → `_CTaskWait@16(value,0x1403,0x2000,2)` |
+//! | `0x07` | `0x403338` | one value → `0x422def` → `_CTaskWait@16(value,0x1403,0x2000,2)`; a per-tick predicate, not a clock deadline |
 //! | `0x0a` | `0x403370` | conditional branch: flag equality or `0x10`-form comparison |
 //! | `0x20` | `0x4036ea` | `*op1 = *op2` |
 //! | `0x21`..`0x25` | `0x403762`..`0x403a27` | `+ - * / %`, `dest = *p2 op *p3` else `dest op= *p2` |
@@ -27,8 +27,9 @@
 //! | `0x4a` | `0x40422c` → `0x405589` | clone a 24-byte record into script slot `op1` (bound 30) |
 //! | `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | territory create/change (operand meaning open) |
 //! | `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` |
-//! | `0x60`..`0x62`, `0x66` | `0x404852`..`0x404c32` | text/asset calls into `0x407264`, `0x42354e`, `0x407a3f` |
-//! | `0x70`, `0x72`..`0x77` | `0x404c9d`..`0x404f1e` | menu/UI calls into `0x41d630`..`0x41ed84` |
+//! | `0x60`..`0x66` | `0x404852`..`0x404c32` | text/asset calls into `0x407264`, `0x42354e`, `0x4237c8`, `0x4074b2`, `0x407a25`, `0x407a3f` |
+//! | `0x70` `0x71` `0x77` | `0x404c9d` `0x404d8a` `0x404f1e` | ground record table (`0x4187c8`/`0x4188d2`/`0x41894f`), title-menu state |
+//! | `0x72`..`0x76` | `0x404de8`..`0x404eef` | menu/UI calls into `0x41d630`..`0x41ed84` (open) |
 //! | `0x80` `0x81` | `0x405090` `0x40509a` | `0x423809` table clear / `0x423a1c` name store |
 //! | `0xe0` | `0x40513b` | `_AgsTaskFreeChildAll@4(0)` |
 //! | `0xe1` | `0x40514f` | `_CTaskMoviePlay@16(name, 0x1002, 0, 0)` |
@@ -63,7 +64,114 @@ use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
 
 use crate::archive::{Mount, Script};
+use crate::native::{Territory, TitlePhase, TitleTask, TitleTick};
 use crate::syscalls::{self, DrawCall};
+use crate::ui::{MenuAction, PANEL_SLOTS, RECORD_SLOTS};
+
+/// `_CTaskWait@16(v,0x1403,0x2000,2)`: the trigger mask (`_AgsKeyTrg`, `+0x28`).
+pub const WAIT_TRG_MASK: u64 = 0x1403;
+/// The hold-count mask (`_AgsKeyCnt`, `+0x2c`).
+pub const WAIT_CNT_MASK: u64 = 0x2000;
+/// The extended-trigger mask (`_AgsKeyTrgEx`, `+0x34`).
+pub const WAIT_TRGEX_MASK: u64 = 2;
+
+/// The AGS.dll input block (`[0x1002ad4c]+0x13c`) as the host pumps it.
+///
+/// `+0x18`/`+0x1c` hold the pointer, `+0x28`/`+0x2c`/`+0x34` the three key
+/// readings, and `+0x14` is the gate lock: **every read checks it first and
+/// returns 0 (keys) or -1 (pointer) while it is set**, which is what "the
+/// whole block is swallowed" means for the title menu and the wait predicate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct InputState {
+    trg: u64,
+    cnt: u64,
+    trgex: u64,
+    mouse_x: i32,
+    mouse_y: i32,
+    lock: bool,
+}
+
+impl InputState {
+    /// Per-frame pump (`_AgsKeyRun`): the host frame lands in the block.
+    ///
+    /// `_AgsKeyTrgEx` (`+0x34`) has no `InputFrame` channel, so the third
+    /// reading stays 0; the wait predicate's third mask (`2`) therefore never
+    /// fires from a host frame (recorded in `docs/native-api/aoi.md`).
+    pub fn pump(&mut self, frame: InputFrame) {
+        self.trg = frame.buttons_pressed;
+        self.cnt = frame.buttons_down;
+        self.trgex = 0;
+        self.mouse_x = frame.pointer_x;
+        self.mouse_y = frame.pointer_y;
+    }
+
+    pub fn lock(&self) -> bool {
+        self.lock
+    }
+
+    /// Set the `+0x14` gate lock. The native writer is not located (design
+    /// gate §7); this is the explicit lever the read side is tested through.
+    pub fn set_lock(&mut self, locked: bool) {
+        self.lock = locked;
+    }
+
+    /// `_AgsKeyTrg` (`+0x28`), gate-locked to 0.
+    pub fn trg(&self) -> u64 {
+        if self.lock { 0 } else { self.trg }
+    }
+
+    /// `_AgsKeyCnt` (`+0x2c`), gate-locked to 0.
+    pub fn cnt(&self) -> u64 {
+        if self.lock { 0 } else { self.cnt }
+    }
+
+    /// `_AgsKeyTrgEx` (`+0x34`), gate-locked to 0.
+    pub fn trgex(&self) -> u64 {
+        if self.lock { 0 } else { self.trgex }
+    }
+
+    /// `_AgsKeyMouseX/Y` (`+0x18`/`+0x1c`), gate-locked to -1.
+    pub fn mouse(&self) -> (i32, i32) {
+        if self.lock {
+            (-1, -1)
+        } else {
+            (self.mouse_x, self.mouse_y)
+        }
+    }
+}
+
+/// One installed `_CTaskWait@16`: the frame budget and the three masks.
+///
+/// The predicate (`0x10004483`) reads `counter < v || v < 0`; while active, a
+/// `(Trg&m1)||(Cnt&m2)||(TrgEx&m3)` hit wakes the task, otherwise `counter`
+/// grows. `v >= 0` with the budget spent completes. The unit is one host tick,
+/// not milliseconds: the predicate increments a counter (03.11 design decision).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wait {
+    /// `v`: frame budget; a negative value waits without a budget.
+    pub frames: i32,
+    /// `(m1, m2, m3)`: the three key masks.
+    pub masks: [u64; 3],
+    /// Ticks elapsed since the wait was installed.
+    pub counter: i32,
+}
+
+impl Wait {
+    /// The predicate `_CTaskWait` runs once per tick: `true` wakes the task.
+    pub fn tick(&mut self, input: &InputState) -> bool {
+        if self.counter >= self.frames && self.frames >= 0 {
+            return true;
+        }
+        if input.trg() & self.masks[0] != 0
+            || input.cnt() & self.masks[1] != 0
+            || input.trgex() & self.masks[2] != 0
+        {
+            return true;
+        }
+        self.counter = self.counter.saturating_add(1);
+        false
+    }
+}
 
 /// Where a counter or flag lives. The native tags carry two bank bits and the
 /// value dispatcher selects three separate arrays with them.
@@ -257,6 +365,14 @@ pub struct Machine {
     /// Nested script calls (`0x03` uses the same stack for code targets).
     stack: Vec<usize>,
     halted: bool,
+    /// AGS.dll input block, pumped once per `step`.
+    input: InputState,
+    /// The `_CTaskWait` the current `0x07` installed, re-evaluated per tick.
+    wait: Option<Wait>,
+    /// The native `Title` task once the boot script hands over.
+    title: Option<TitleTask>,
+    /// Scene id the next `PutVisual` takes; the title territory reuses its id.
+    next_visual: u32,
 }
 
 /// Operand layout of one opcode.
@@ -390,6 +506,10 @@ impl Machine {
             opened: Vec::new(),
             stack: Vec::new(),
             halted: false,
+            input: InputState::default(),
+            wait: None,
+            title: None,
+            next_visual: 1,
         })
     }
 
@@ -469,23 +589,98 @@ impl Machine {
         &self.flags
     }
 
+    /// The pumped AGS.dll input block.
+    pub fn input(&self) -> &InputState {
+        &self.input
+    }
+
+    /// The input block, for the gate-lock lever (`+0x14`).
+    pub fn input_mut(&mut self) -> &mut InputState {
+        &mut self.input
+    }
+
+    /// The installed `_CTaskWait`, if the script is waiting.
+    pub fn wait(&self) -> Option<Wait> {
+        self.wait
+    }
+
+    /// The native `Title` task, once the boot script handed over.
+    pub fn title(&self) -> Option<&TitleTask> {
+        self.title.as_ref()
+    }
+
+    pub fn has_title(&self) -> bool {
+        self.title.is_some()
+    }
+
+    /// `0x409d51`: allocate the `Title` task after the boot script halted.
+    ///
+    /// Its first frame is the scroll segment's paint, so the caller yields
+    /// `WaitForInput` afterwards; each further `title_step` is one frame of
+    /// the four-segment chain.
+    pub fn begin_title(
+        &mut self,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<()> {
+        ensure!(
+            self.halted,
+            "the title task starts only after the boot script halts"
+        );
+        ensure!(self.title.is_none(), "the title task already started");
+        let task = TitleTask::start(mount, host, client, self.next_visual)?;
+        self.next_visual += 1;
+        self.title = Some(task);
+        Ok(())
+    }
+
+    /// One frame of the `Title` chain (the caller only reaches this halted).
+    ///
+    /// The frame is pumped into the same input block `Machine::step` uses, so
+    /// the halted session consumes pointer/keys exactly as the engine does.
+    pub fn title_step(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<TitleTick> {
+        self.input.pump(input);
+        let block = self.input;
+        let title = self.title.as_mut().context("no title task is running")?;
+        title.tick(&block, host, mount, client, &mut self.next_visual)
+    }
+
     /// Run up to `budget` instructions or until a wait/halt.
     ///
     /// Draws are prepared through the shared decoder and submitted to `host`
     /// as one `PutVisual` each, so a recording host sees what a real host
-    /// would. `0x07` yields an absolute deadline from the host clock; its unit
-    /// is 推断 (see `docs/native-api/aoi.md`): the handler hands the value
-    /// straight to `_CTaskWait@16` with no conversion, and the other call sites
-    /// of that export pass 2, 20 and 20000, so no static factor exists.
+    /// would. The host frame is pumped into the AGS.dll input block first and
+    /// an installed `_CTaskWait` re-evaluates once per tick: a frame that does
+    /// not wake it is consumed and yields `WaitForInput`, exactly the polling
+    /// the native task scheduler does while the engine is halted.
     pub fn step(
         &mut self,
         host: &mut dyn HostServices,
-        _input: InputFrame,
+        input: InputFrame,
         budget: u32,
         mount: &Mount,
         client: ClientId,
     ) -> Result<VmYield> {
         ensure!(!self.halted, "script already halted");
+        self.input.pump(input);
+        if self.wait.is_some() {
+            let woken = self
+                .wait
+                .as_mut()
+                .expect("the wait was just checked")
+                .tick(&self.input);
+            if !woken {
+                return Ok(VmYield::WaitForInput);
+            }
+            self.wait = None;
+        }
         for _ in 0..budget.max(1) {
             let pc = self.frame().pc;
             let code_len = self.frame().script.code.len();
@@ -525,9 +720,18 @@ impl Machine {
                 }
                 0x07 => {
                     let value = self.operand(opcode, unit, pc)?;
-                    let ms = value.number("the wait", opcode, unit, pc)?.get().max(0) as u64;
+                    let frames = value.number("the wait", opcode, unit, pc)?.get();
+                    // `0x403338` evaluates one value and calls
+                    // `_CTaskWait@16(v, 0x1403, 0x2000, 2)`: a tick budget that
+                    // the three key masks can cancel. The predicate is
+                    // re-evaluated at the top of every later `step`.
+                    self.wait = Some(Wait {
+                        frames,
+                        masks: [WAIT_TRG_MASK, WAIT_CNT_MASK, WAIT_TRGEX_MASK],
+                        counter: 0,
+                    });
                     self.frame_mut().unit += 1;
-                    return Ok(VmYield::WaitUntil(host.now_ms().saturating_add(ms)));
+                    return Ok(VmYield::WaitForInput);
                 }
                 0x0a => {
                     let target = self.branch(opcode, unit, pc)?;
@@ -641,7 +845,8 @@ impl Machine {
                         };
                     }
                     let call = syscalls::draw_image(mount, &asset, args)?;
-                    let id = self.draws.len() as u32 + 1;
+                    let id = self.next_visual;
+                    self.next_visual += 1;
                     host.submit(
                         client,
                         &[Command::PutVisual {
@@ -683,6 +888,53 @@ impl Machine {
                         pc,
                         format!("bgm play: track {track} (asset resolution unknown)"),
                     );
+                }
+                0x70 => {
+                    // `0x4187c8`: create a ground record (name + three
+                    // `_AoiMathLimit`-clamped attributes).
+                    let name = self.operand(opcode, unit, pc)?;
+                    let name = self.text_of(name, "the record name", opcode, unit, pc)?;
+                    let mut raw = [0i32; 3];
+                    for slot in &mut raw {
+                        let value = self.operand(opcode, unit, pc)?;
+                        *slot = match value {
+                            Operand::Absent => 0,
+                            other => other.number("a record attribute", opcode, unit, pc)?.get(),
+                        };
+                    }
+                    self.menu_mut(opcode, unit, pc)?
+                        .ground_mut()
+                        .insert(name, raw, opcode, unit, pc)?;
+                }
+                0x71 => {
+                    // `0x4188d2`: count the rows carrying this name.
+                    let name = self.operand(opcode, unit, pc)?;
+                    let name = self.text_of(name, "the record name", opcode, unit, pc)?;
+                    let destination = self.operand(opcode, unit, pc)?;
+                    let count = self.menu(opcode, unit, pc)?.ground().count(&name);
+                    self.store_number(destination, count as i32);
+                }
+                0x77 => {
+                    // `0x41894f`: read the three attributes by name; -1 when
+                    // the table carries no such row.
+                    let name = self.operand(opcode, unit, pc)?;
+                    let name = self.text_of(name, "the record name", opcode, unit, pc)?;
+                    let destinations = [
+                        self.operand(opcode, unit, pc)?,
+                        self.operand(opcode, unit, pc)?,
+                        self.operand(opcode, unit, pc)?,
+                    ];
+                    let values = match self.menu(opcode, unit, pc)?.ground().attributes(&name) {
+                        Some(attributes) => [
+                            i32::from(attributes[0]),
+                            i32::from(attributes[1]),
+                            i32::from(attributes[2]),
+                        ],
+                        None => [-1, -1, -1],
+                    };
+                    for (destination, value) in destinations.into_iter().zip(values) {
+                        self.store_number(destination, value);
+                    }
                 }
                 // Opcodes whose operand layout the census fixes but whose native
                 // effect is not established: advance and record, never skip.
@@ -770,6 +1022,52 @@ impl Machine {
             handler: handler(opcode),
             detail,
         });
+    }
+
+    /// Resolve a `0x04` text operand against the current script's heap.
+    fn text_of(
+        &self,
+        operand: Operand,
+        what: &str,
+        opcode: u8,
+        unit: u32,
+        pc: usize,
+    ) -> Result<String> {
+        let index = operand.text(what, opcode, unit, pc)?;
+        self.frame().script.text(index).with_context(|| {
+            format!(
+                "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) names script string {index}, \
+                 which is outside the heap"
+            )
+        })
+    }
+
+    /// The title menu the record opcodes act on.
+    ///
+    /// The record table and the panel are the `Title` task's work block in this
+    /// adapter, so a script that reaches `0x70`/`0x71`/`0x77` before that task
+    /// assembled the panel has no table to touch. That is a named refusal, not
+    /// a silent no-op and not a fabricated empty table.
+    fn menu(&self, opcode: u8, unit: u32, pc: usize) -> Result<&TitleTask> {
+        match self.title.as_ref() {
+            Some(title) if title.panel().assembled() => Ok(title),
+            _ => bail!(
+                "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) is a title menu command, but \
+                 no title panel is assembled in this session (`_MTaskAgsexButtonEntrySp`, \
+                 ground+0x33a0)"
+            ),
+        }
+    }
+
+    fn menu_mut(&mut self, opcode: u8, unit: u32, pc: usize) -> Result<&mut TitleTask> {
+        match self.title.as_mut() {
+            Some(title) if title.panel().assembled() => Ok(title),
+            _ => bail!(
+                "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) is a title menu command, but \
+                 no title panel is assembled in this session (`_MTaskAgsexButtonEntrySp`, \
+                 ground+0x33a0)"
+            ),
+        }
     }
 
     /// `0x0a`: two established forms, one named refusal.
@@ -1030,9 +1328,16 @@ impl Machine {
     ///
     /// The script frames are addressed by pc only: a restore keeps the scripts
     /// the machine was constructed with, which is what a same-script resume
-    /// needs. Resource identities are never serialized.
+    /// needs. Resource identities are never serialized; the title territory's
+    /// capability path is kept as its relative spelling and rebuilt on restore.
+    ///
+    /// Schema `AOIVMS2` adds the input gate lock, the installed wait (its
+    /// frame budget, three masks and counter) and the title task (phase,
+    /// scroll frames, territory, ground records and panel). `AOIVMS1`
+    /// snapshots are refused by name: the wait stopped being a host-clock
+    /// deadline in 03.11, so an old snapshot's `0x07` state has no meaning.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS1\0".to_vec();
+        let mut out = b"AOIVMS2\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -1065,6 +1370,54 @@ impl Machine {
             push_text(&mut out, name);
         }
         out.push(u8::from(self.halted));
+        out.extend_from_slice(&self.next_visual.to_le_bytes());
+        out.push(u8::from(self.input.lock()));
+        match &self.wait {
+            None => out.push(0),
+            Some(wait) => {
+                out.push(1);
+                out.extend_from_slice(&wait.frames.to_le_bytes());
+                for mask in wait.masks {
+                    out.extend_from_slice(&mask.to_le_bytes());
+                }
+                out.extend_from_slice(&wait.counter.to_le_bytes());
+            }
+        }
+        match &self.title {
+            None => out.push(0),
+            Some(title) => {
+                out.push(1);
+                out.push(title.phase().code());
+                out.extend_from_slice(&title.scroll_frames().to_le_bytes());
+                let territory = title.territory();
+                out.extend_from_slice(&territory.id.to_le_bytes());
+                push_text(&mut out, &territory.entry);
+                push_text(&mut out, territory.asset.relative());
+                out.extend_from_slice(&territory.width.to_le_bytes());
+                out.extend_from_slice(&territory.height.to_le_bytes());
+                out.extend_from_slice(&territory.offset.to_le_bytes());
+                let ground = title.ground();
+                out.extend_from_slice(&ground.state());
+                out.extend_from_slice(&(ground.records().len() as u32).to_le_bytes());
+                for record in ground.records() {
+                    push_text(&mut out, &record.name);
+                    out.extend_from_slice(&record.attributes);
+                }
+                let panel = title.panel();
+                out.push(u8::from(panel.assembled()));
+                out.extend_from_slice(&(panel.entries().len() as u32).to_le_bytes());
+                for entry in panel.entries() {
+                    push_text(&mut out, entry.sprite.as_deref().unwrap_or(""));
+                    out.push(entry.action.map_or(0, MenuAction::code));
+                    out.push(u8::from(entry.display));
+                    out.extend_from_slice(&entry.extent.x.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.y.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.width.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.height.to_le_bytes());
+                }
+                out.push(title.dispatched().map_or(0, MenuAction::code));
+            }
+        }
         out
     }
 
@@ -1072,8 +1425,9 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS1\0",
-            "not an aoi machine snapshot"
+            cursor.take(8)? == b"AOIVMS2\0",
+            "not an aoi machine snapshot (schema AOIVMS2); an AOIVMS1 snapshot predates the \
+             per-tick `_CTaskWait` predicate and is refused rather than reinterpreted"
         );
         let frames = cursor.u32()? as usize;
         ensure!(
@@ -1114,6 +1468,107 @@ impl Machine {
             loaded.push(cursor.text()?);
         }
         let halted = cursor.byte()? != 0;
+        let next_visual = cursor.u32()?;
+        let lock = cursor.byte()? != 0;
+        let wait = match cursor.byte()? {
+            0 => None,
+            1 => {
+                let frames = cursor.i32()?;
+                let mut masks = [0u64; 3];
+                for mask in &mut masks {
+                    *mask = u64::from_le_bytes(cursor.take(8)?.try_into().unwrap());
+                }
+                let counter = cursor.i32()?;
+                Some(Wait {
+                    frames,
+                    masks,
+                    counter,
+                })
+            }
+            other => bail!("snapshot holds wait flag {other}"),
+        };
+        let title = match cursor.byte()? {
+            0 => None,
+            1 => {
+                let phase = TitlePhase::from_code(cursor.byte()?)
+                    .context("snapshot holds an unknown title phase")?;
+                let scroll_frames = cursor.u32()?;
+                let id = cursor.u32()?;
+                let entry = cursor.text()?;
+                let asset = crate::native::asset_from_relative(&cursor.text()?)?;
+                let width = cursor.u32()?;
+                let height = cursor.u32()?;
+                let offset = cursor.i32()?;
+                let mut state = [0u8; 3];
+                state.copy_from_slice(cursor.take(3)?);
+                let records = cursor.u32()? as usize;
+                ensure!(
+                    records <= RECORD_SLOTS,
+                    "snapshot holds {records} ground records; the table holds {RECORD_SLOTS}"
+                );
+                let mut rows = Vec::with_capacity(records);
+                for _ in 0..records {
+                    let name = cursor.text()?;
+                    let mut attributes = [0u8; 3];
+                    attributes.copy_from_slice(cursor.take(3)?);
+                    rows.push(crate::ui::Record { name, attributes });
+                }
+                let assembled = cursor.byte()? != 0;
+                let count = cursor.u32()? as usize;
+                ensure!(
+                    count <= PANEL_SLOTS,
+                    "snapshot holds {count} panel entries; the panel holds {PANEL_SLOTS}"
+                );
+                let mut entries = Vec::with_capacity(count);
+                for index in 0..count {
+                    let sprite = cursor.text()?;
+                    let action = match cursor.byte()? {
+                        0 => None,
+                        code => Some(
+                            MenuAction::from_code(code)
+                                .context("snapshot holds an unknown menu action")?,
+                        ),
+                    };
+                    let display = cursor.byte()? != 0;
+                    let extent = crysirror_core::state::Rect {
+                        x: cursor.i32()?,
+                        y: cursor.i32()?,
+                        width: cursor.u32()?,
+                        height: cursor.u32()?,
+                    };
+                    entries.push(crate::ui::UiEntry {
+                        id: index as u8,
+                        sprite: (!sprite.is_empty()).then_some(sprite),
+                        action,
+                        display,
+                        extent,
+                    });
+                }
+                let dispatched = match cursor.byte()? {
+                    0 => None,
+                    code => Some(
+                        MenuAction::from_code(code)
+                            .context("snapshot holds an unknown dispatched action")?,
+                    ),
+                };
+                Some(TitleTask::from_parts(
+                    phase,
+                    scroll_frames,
+                    Territory {
+                        id,
+                        entry,
+                        asset,
+                        width,
+                        height,
+                        offset,
+                    },
+                    crate::ui::Ground::from_state(state, rows),
+                    crate::ui::UiPanel::from_parts(entries, assembled),
+                    dispatched,
+                ))
+            }
+            other => bail!("snapshot holds title flag {other}"),
+        };
         ensure!(cursor.done(), "machine snapshot holds trailing bytes");
         // Validate every pc against the frame it belongs to before committing.
         for (frame, (pc, _)) in self.frames.iter().zip(&positions) {
@@ -1134,6 +1589,10 @@ impl Machine {
         self.slots = slots;
         self.loaded = loaded;
         self.halted = halted;
+        self.next_visual = next_visual;
+        self.input.set_lock(lock);
+        self.wait = wait;
+        self.title = title;
         Ok(())
     }
 }

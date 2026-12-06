@@ -19,6 +19,7 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
 | Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
 | Syscall surface | `syscalls::draw_image` for `0x52`/`0x53` (shared `aoi/iph`), BGM/SE for `0x40`–`0x42`; territory `0x50`/`0x51` recorded as unmapped | draw returns a decoded `ImageSurface`; unmapped calls are listed, never dropped |
+| Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (opens `pro.box/pro00.txt`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd`/`OmkMain` fail by name |
 | Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | 未知 — only size and head bytes are recorded | 未知 |
 
 ### Denominators
@@ -308,7 +309,7 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x04` | `0x4032a2` | handled | pop the code stack and jump |
 | `0x05` | `0x403320` | handled | accumulator reset (`[ebp-0x18] = 0`), advance |
 | `0x06` | `0x40332c` | handled | wait-flag reset (`[ebp-0x34] = -1`), advance |
-| `0x07` | `0x403338` | handled | one value → `_CTaskWait@16(v,0x1403,0x2000,2)` → `VmYield::WaitUntil` |
+| `0x07` | `0x403338` | handled | one value → `_CTaskWait@16(v,0x1403,0x2000,2)`: a tick budget the three key masks can cancel; `VmYield::WaitForInput` per tick until the predicate completes |
 | `0x0a` | `0x403370` | handled | conditional branch, both established forms (below) |
 | `0x0b` | `0x403686` | handled | read u32, jump |
 | `0x20` | `0x4036ea` | handled | `*op1 = *op2` |
@@ -335,14 +336,19 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x60` | `0x404852` | open | string + four numeric operands into the text/asset calls |
 | `0x61` | `0x404959` | open | `0x407264` looks a name up in the 0x70-byte record table |
 | `0x62` | `0x404994` | open | `0x42354e(string, a, b)` |
+| `0x63` | `0x404a2f` | open | `0x4237c8(string, a, b)`; defined, unused by this game |
+| `0x64` | `0x404aca` | open | `0x4074b2(string, a..e)`; defined, unused by this game |
+| `0x65` | `0x404c05` | open | `0x407a25(u32)`; defined, unused by this game |
 | `0x66` | `0x404c32` | open | `0x407a3f(name)` sets a flag from the sprite table |
-| `0x70` | `0x404c9d` | open | string + three numbers into `0x41d630` (menu task) |
-| `0x72` | `0x404de8` | open | `0x41d630` with no operands |
+| `0x70` | `0x404c9d` | handled | `0x4187c8`: create a ground row (name + three `_AoiMathLimit`-clamped attributes); refused by name before the title panel is assembled |
+| `0x71` | `0x404d8a` | handled | `0x4188d2`: count the ground rows carrying a name |
+| `0x72` | `0x404de8` | open | `0x41d630` with no operands: allocate the `MonsterSucceed` task; recorded |
 | `0x73` | `0x404df9` | open | `0x41ebb2(string)` |
 | `0x74` | `0x404e3b` | open | `0x41ecdf(string)` stores its result |
 | `0x75` | `0x404ead` | open | `0x41ed84(string)` |
 | `0x76` | `0x404eef` | open | `0x41eaf4(string)` |
-| `0x77` | `0x404f1e` | open | string + two numbers |
+| `0x77` | `0x404f1e` | handled | `0x41894f`: read the three attributes by name (-1 when no row carries it) |
+| `0x78` | `0x404fe7` | open | `0x418a06(u32×3)` accumulates `+0x18`/`+0x14` and takes the maximum; defined, unused by this game |
 | `0x80` | `0x405090` | open | `0x423809` clears the `ctx+0x46e2c` table |
 | `0x81` | `0x40509a` | open | `0x423a1c(name)` stores a name in the work block |
 | `0xe0` | `0x40513b` | handled | `_AgsTaskFreeChildAll@4(0)` → drop the nested script frames |
@@ -350,10 +356,11 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0xe2` | `0x405198` | open | `0x413440(value, name)` |
 | `0xe3` | `0x4051f5` | open | value form of `0x4051f5` |
 
-Status tally: 24 handled, 23 open = 47 (22 captured in `Machine::unmapped()`,
-the movie call `0xe1` refused by name). The other 17 defined opcodes
-are not used by this game's scripts, so they decode only if they pass the same
-layout table and otherwise fail by name.
+Status tally over the 52 listed defined opcodes: 27 handled, 25 open (24
+captured in `Machine::unmapped()`, the movie call `0xe1` refused by name);
+`0x63`/`0x64`/`0x65`/`0x71`/`0x78` are defined but unused by this game. The
+remaining 12 defined opcodes are unused as well, so they decode only if they
+pass the same layout table and otherwise fail by name.
 
 ### `0x0a` resolved (static)
 
@@ -397,15 +404,19 @@ script's `0x38` opens `box.vfs/open.box/open00.txt`.
 `0x39` (`0x4041e8`) calls `0x401f90(src, ctx)` for the name and reopens it; one
 occurrence in the whole copy, recorded.
 
-### `0x07` wait unit (推断)
+### `0x07` wait unit (tick, 03.11)
 
-`0x403338` evaluates one value and calls `0x422def`, which is exactly
-`_CTaskWait@16(value, 0x1403, 0x2000, 2)` with no conversion. The other four
-call sites of that export pass `(0x1c03,0,0,-1)`, `(0,0,0,2)`, `(0,0,0,0x14)`
-and `(3,0,0,0x4e20)`; no site establishes a conversion factor, so the unit is
-**推断** (milliseconds assumed) and the adapter yields
-`VmYield::WaitUntil(now + value)`. All 244 retail `0x07` instructions use an
-immediate, so no variable wait exists in this copy.
+`0x10004420` constructs `_CTaskWait` and `0x10004483` is its per-frame
+predicate: while `counter < v || v < 0`, a
+`(Trg&m1)||(Cnt&m2)||(TrgEx&m3)` hit wakes the task, otherwise `counter++`;
+`v >= 0` with the budget spent completes. `0x403338` passes
+`(v, 0x1403, 0x2000, 2)`. The unit is one engine tick, not milliseconds: the
+predicate increments a counter and no call site establishes a time factor.
+The adapter keeps `v`, the three masks and the counter in `vm::Machine`, yields
+`VmYield::WaitForInput` once per tick and re-evaluates the predicate at the top
+of every `step`; the state is part of the `AOIVMS2` snapshot. All 244 retail
+`0x07` instructions use an immediate, so no variable wait exists in this copy.
+The earlier "milliseconds assumed" reading is superseded by this section.
 
 ## Syscall inventory (03.5)
 
@@ -429,9 +440,9 @@ observable (debug-only output).
 | `_AgsFreamCountGet` | `_AgsFreamCountGet@0` | `0x4051f5` | Frame counter | Open | no host clock tie-in for 0xe3 yet | 0xe3 |
 | `_AgsHinstGet` | `_AgsHinstGet@0` | `0x405fec` | Instance handle | Open | window handle has no VM meaning | 0x52 0x53 |
 | `_AgsHwndGet` | `_AgsHwndGet@0` | `0x405fec` | Window handle | Open | window handle has no VM meaning | 0x52 0x53 |
-| `_AgsKeyCnt` | `_AgsKeyCnt@0` | `0x407af0` | Key hold count | Open | input frames are not mapped to the UI tasks yet | 0x31 |
-| `_AgsKeyTrg` | `_AgsKeyTrg@0` | `0x41ed84` | Key trigger state | Open | input frames are not mapped to the UI tasks yet | 0x75 |
-| `_AgsKeyWheel` | `_AgsKeyWheel@0` | `0x407af0` | Wheel delta | Open | input frames are not mapped to the UI tasks yet | 0x31 |
+| `_AgsKeyCnt` | `_AgsKeyCnt@0` | `0x407af0` | Key hold count | Handled | `vm::Machine` input block `+0x2c`; the `+0x14` gate lock reads 0 | 0x31 |
+| `_AgsKeyTrg` | `_AgsKeyTrg@0` | `0x41ed84` | Key trigger state | Handled | `vm::Machine` input block `+0x28`; the `+0x14` gate lock reads 0 | 0x75 |
+| `_AgsKeyWheel` | `_AgsKeyWheel@0` | `0x407af0` | Wheel delta | Open | `InputFrame` carries no wheel channel; recorded | 0x31 |
 | `_AgsSoundBgmPlay` | `_AgsSoundBgmPlay@4` | `0x40428f` | Play a BGM track by number | Open | track number has no derivable asset path; recorded | 0x40 |
 | `_AgsSoundBgmSet` | `_AgsSoundBgmSet@4` | `0x423a1c` | Set the BGM track | Open | track number has no derivable asset path | 0x81 |
 | `_AgsSoundBgmStop` | `_AgsSoundBgmStop@0` | `0x4042be` | Stop BGM | Handled | `Command::StopAudio` channel 0 | 0x41 |
@@ -472,18 +483,83 @@ observable (debug-only output).
 | `_AgsTerritoryDelete` | `_AgsTerritoryDelete@4` | `0x402c9f` | Delete a territory | Open | territory state not modelled | 0x50 0x51 |
 | `_AgsTerritoryPaint` | `_AgsTerritoryPaint@16` | `0x405fec` | Paint into a territory | Open | territory state not modelled | 0x50 0x51 |
 | `_CTaskMoviePlay` | `_CTaskMoviePlay@16` | `0x40514f` | Play a movie | Open | frames are Indeo 5; no shared decoder (ADR 0105) | 0xe1 |
-| `_CTaskWait` | `_CTaskWait@16` | `0x422def` | Wait on the task clock | Handled | `crysirror_core::vm::VmYield::WaitUntil` | 0x07 |
+| `_CTaskWait` | `_CTaskWait@16` | `0x422def` | Wait on the task clock | Handled | `vm::Machine` tick predicate: `WaitForInput` until the frame budget or a key mask | 0x07 |
 | `_DTaskSpriteDirectionA` | `_DTaskSpriteDirectionA@20` | `0x41ed84` | Directional sprite step A | Open | animation state not modelled | 0x75 |
 | `_DTaskSpriteDirectionB` | `_DTaskSpriteDirectionB@20` | `0x41ed84` | Directional sprite step B | Open | animation state not modelled | 0x75 |
-| `_MTaskAgsexButtonEntrySp` | `_MTaskAgsexButtonEntrySp@8` | `0x407af0` | Button entry spacing | Open | UI menu state not modelled | 0x31 |
+| `_MTaskAgsexButtonEntrySp` | `_MTaskAgsexButtonEntrySp@8` | `0x407af0` | Button entry spacing | Handled | title menu panel (`ui::UiPanel`) in `vm::Machine` | 0x31 |
 | `_MTaskAgsexButtonGet` | `_MTaskAgsexButtonGet@12` | `0x407af0` | Read a button | Open | UI menu state not modelled | 0x31 |
-| `_MTaskAgsexButtonInit` | `_MTaskAgsexButtonInit@12` | `0x407af0` | Create a button | Open | UI menu state not modelled | 0x31 0x60 0x70 |
-| `_MTaskAgsexButtonRun` | `_MTaskAgsexButtonRun@8` | `0x41ed84` | Run a button | Open | UI menu state not modelled | 0x75 |
-| `_MTaskAgsexButtonRunHit` | `_MTaskAgsexButtonRunHit@8` | `0x41ed84` | Run a button hit test | Open | UI menu state not modelled | 0x75 |
-| `_MTaskAgsexButtonWaitOff` | `_MTaskAgsexButtonWaitOff@8` | `0x407af0` | Close the button wait | Open | UI menu state not modelled | 0x31 |
-| `_MTaskAgsexButtonWaitOn` | `_MTaskAgsexButtonWaitOn@8` | `0x407af0` | Open the button wait | Open | UI menu state not modelled | 0x31 |
+| `_MTaskAgsexButtonInit` | `_MTaskAgsexButtonInit@12` | `0x407af0` | Create a button | Handled | title menu panel (`ui::UiPanel`) in `vm::Machine` | 0x31 0x60 0x70 |
+| `_MTaskAgsexButtonRun` | `_MTaskAgsexButtonRun@8` | `0x41ed84` | Run a button | Handled | title menu panel (`ui::UiPanel`) hit test in `vm::Machine` | 0x75 |
+| `_MTaskAgsexButtonRunHit` | `_MTaskAgsexButtonRunHit@8` | `0x41ed84` | Run a button hit test | Open | cursor movement and the native hit rectangle stay open | 0x75 |
+| `_MTaskAgsexButtonWaitOff` | `_MTaskAgsexButtonWaitOff@8` | `0x407af0` | Close the button wait | Open | `entry+0x30` wait flag stays open | 0x31 |
+| `_MTaskAgsexButtonWaitOn` | `_MTaskAgsexButtonWaitOn@8` | `0x407af0` | Open the button wait | Open | `entry+0x30` wait flag stays open | 0x31 |
 
-Status tally: 9 handled, 49 open (48 captured, `_CTaskMoviePlay` refused by
+Status tally: 14 handled, 44 open (43 captured, `_CTaskMoviePlay` refused by
 name), 5 original-noop = 63.
+
+## Title menu and input consumption (03.11)
+
+Design gate: `03-aoi-adapter` leaf 03.11 (frozen 2026-12-06). Classes as above:
+**static** from `Dragon.exe`/`AGS.dll`, **behaviour** from a run of this crate,
+**未知** = not established.
+
+### The title is a four-segment task chain (static)
+
+`0x409d51` calls `_AgsTaskAllocChild@20(init=0x409d92, teardown=0x409d74,
+0x60, "Title", &out)` and `_AgsTaskChangeNext@4` rewrites the per-frame entry:
+
+| Segment | RVA | Static behaviour | Adapter |
+| --- | --- | --- | --- |
+| Scroll | `0x409d92` → `0x409e59` | `_AgsSoundBgmPlay(2)`; `_AgsTerritoryCreat(640,1440)` + `_AgsTerritoryActiveSet` + `_AgsTerritoryPaint("tit_a00.iph")`; `_AgsTerritoryChangeEffect(0xb,0xffff)`; `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)`; per frame `_AgsTerritoryPointAdjust(0,n*10)` until `_AgsTerritoryPointGetY >= 0x1e0` | one `PutVisual` id repainted with `y = -n*10`, 48 frames to 480 px; the transition, BGM track and the two panel sounds are recorded without a dispatch |
+| Background | `0x409eaf` | `tit_b00/b10/b20.iph` selected by `ground+0x58` (0/1/2), fade `0xa` | one `PutVisual` of `tit_b{scenery}0.iph` at (0,0) |
+| Assembly | `0x409f11` | `tit_b01/b11/b21.iph`; `tit_a01..a04` (only `ground+0x19e==0` creates `tit_a02`; only `ground+0x1a1!=0` creates `tit_a05`); seven `<k0s4>*` items only when `_AgsDebugIs()`; 12 × `_MTaskAgsexButtonEntrySp(panel, sprite)` + `0x4211c0(entry,i)` | backdrop node + one node per created button; `ui::UiPanel` materialises the twelve slots (`DataDefault` fills the rest) and binds the sprites in `+0x04`..`+0x14` order |
+| Poll | `0x40a1a9` | `_MTaskAgsexButtonRun(panel,&out)` → `out[0]` hit entry dispatches `+0x04` `GameStart` `0x422ce0`, `+0x08` `GameSave` `0x421b10`, `+0x0c` `SystemWnd` `0x424013`, `+0x10` `_AgsexSystemEnd`, `+0x14` `OmkMain` `0x432cab` | pointer hit over the decoded extents plus a `0x1403` trigger dispatches; `GameStart` opens `pro.box/pro00.txt` in the same step, `_AgsexSystemEnd` ends the session, the other three fail by name |
+
+The twelve `EntrySp` call sites are `tit_a01`..`a04` (4, `a02` conditional),
+`tit_a05` (1, conditional) and the seven debug items; a retail boot's zeroed
+ground therefore binds four entries and leaves eight `DataDefault` slots. The
+order in which the four-byte ground fields (`+0x19e`, `+0x1a1`, `+0x1ce`,
+`+0x1cf`) are written upstream is 未知; they are carried as read, never
+rewritten, and a session that imports no save starts them zeroed.
+
+### Input block (static)
+
+- The only input source is the AGS.dll input block `[0x1002ad4c]+0x13c`.
+  `_AgsKeyTrg` reads `+0x28`, `_AgsKeyCnt` `+0x2c`, `_AgsKeyTrgEx` `+0x34`,
+  `_AgsKeyMouseX/Y` `+0x18`/`+0x1c`, `_AgsKeyWheel` another slot.
+- **Every read checks `+0x14` first and returns 0 (keys) or -1 (pointer) while
+  it is non-zero** — the whole block is swallowed. The native writer of `+0x14`
+  is not located (未知); `vm::InputState::set_lock` is the adapter's explicit
+  lever for the read side.
+- `vm::Machine` pumps `InputFrame` once per `step` (`buttons_pressed` → Trg,
+  `buttons_down` → Cnt, pointer → MouseX/Y). `InputFrame` has no
+  `_AgsKeyTrgEx` channel, so the third wait mask (`2`) never fires from a host
+  frame; the key → bit table of `_AgsKeyRun` is 未知 (tests use synthetic bits).
+- `0x07` is `_CTaskWait@16(v,0x1403,0x2000,2)`; see
+  [the tick section](#0x07-wait-unit-tick-0311). The adapter re-evaluates the
+  predicate at the top of every `step` and yields `VmYield::WaitForInput` on a
+  frame that does not wake it — halted sessions consume input the same way.
+
+### Panel and record table (adapted, not native geometry)
+
+- `ui::Ground` keeps the record table (`ground+0x33a0`, 500 × `0x1e8`) with the
+  fields `0x70`/`0x71`/`0x77` touch: name (`+0x1c8`, exact compare) and the
+  three `_AoiMathLimit`-clamped attributes (`+0x1d9`..`+0x1db`). `0x70` creates
+  a row, `0x71` counts by name, `0x77` reads the attributes (-1 when absent).
+- The record table and the panel belong to the `Title` task's work block in this
+  adapter: a script `0x70`/`0x71`/`0x77` that arrives before the assembly
+  segment ran fails by name instead of touching a fabricated empty table.
+- `_MTaskAgsexButtonRun`'s hit rectangle was not located (design gate §7), so
+  the adapter tests the decoded `ImageSurface` extent stacked in entry order.
+  This is a model, not the native geometry.
+- Which entry event plays which of the two `Init` sounds is 未知; no sound is
+  submitted by the menu.
+
+### Still open (named)
+
+`0x73`–`0x76` semantics, `0x78`, the `_AgsKeyRun` key → bit table, the `+0x14`
+writer, the panel hit rectangle, the `entry+0x30` wait flags, and the
+`GameSave`/`SystemWnd`/`OmkMain` sub-tasks stay open; a call that reaches one
+fails by name or is captured in `Machine::unmapped()`, never silently skipped.
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->
