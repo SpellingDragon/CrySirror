@@ -10,8 +10,10 @@ use crysirror_aoi::RecordingHost;
 use crysirror_aoi::adapter::Config;
 use crysirror_aoi::archive::Script;
 use crysirror_aoi::census::{BOX8_XOR_KEY, SCRIPT_MAGIC};
+use crysirror_aoi::native::TitlePhase;
 use crysirror_aoi::syscalls::{INVENTORY, Status};
-use crysirror_aoi::vm::{Machine, OpenSyscall};
+use crysirror_aoi::ui::MenuAction;
+use crysirror_aoi::vm::{Machine, WAIT_CNT_MASK, WAIT_TRG_MASK};
 use crysirror_core::service::InputFrame;
 use crysirror_core::state::{ClientId, Command, Sprite, Visual};
 use crysirror_core::vm::{VmAdapter, VmYield};
@@ -98,10 +100,8 @@ fn fixture_dir(tag: &str) -> PathBuf {
     dir
 }
 
-/// A mounted game directory holding `t.box/t0.txt` with the given code, plus
-/// every extra top-level entry the test needs.
-fn game_dir_with(tag: &str, code: &[u8], strings: &[&str], extra: &[(&str, &[u8])]) -> PathBuf {
-    let dir = fixture_dir(tag);
+/// One BOX8 container holding one `AOIEV8` entry (body XOR-`0x5F`).
+fn box_container(entry: &str, code: &[u8], strings: &[&str]) -> Vec<u8> {
     let mut script = script_body(code, strings)
         .iter()
         .map(|byte| byte ^ BOX8_XOR_KEY)
@@ -111,12 +111,19 @@ fn game_dir_with(tag: &str, code: &[u8], strings: &[&str], extra: &[(&str, &[u8]
     put_u32(&mut container, 1);
     container.extend_from_slice(&[0u8; 4]);
     let mut name = [0u8; 16];
-    name[..6].copy_from_slice(b"t0.txt");
+    name[..entry.len()].copy_from_slice(entry.as_bytes());
     container.extend_from_slice(&name);
     put_u32(&mut container, 40);
     put_u32(&mut container, script.len() as u32);
     container.append(&mut script);
+    container
+}
 
+/// A mounted game directory holding `t.box/t0.txt` with the given code, plus
+/// every extra top-level entry the test needs.
+fn game_dir_with(tag: &str, code: &[u8], strings: &[&str], extra: &[(&str, &[u8])]) -> PathBuf {
+    let dir = fixture_dir(tag);
+    let container = box_container("t0.txt", code, strings);
     let mut entries: Vec<(&str, &[u8])> = vec![("t.box", &container)];
     entries.extend_from_slice(extra);
     fs::write(dir.join("test.vfs"), vfs_bytes(&entries)).expect("write the fixture archive");
@@ -335,7 +342,7 @@ fn test_native_boot_reaches_title_task() {
         script.label
     );
     let mut host = RecordingHost::new();
-    let frame = crysirror_aoi::native::boot_title(&mount, &mut host, CLIENT)
+    let frame = crysirror_aoi::native::boot_title(&mount, &mut host, CLIENT, 1)
         .expect("the title task draws an entry the copy carries");
     eprintln!(
         "aoi native: title drawn {} {}x{}",
@@ -360,7 +367,8 @@ fn test_native_boot_reaches_title_task() {
 /// The fixture's entry script is one `0x01` (advance only), so it runs off its
 /// code section on the second instruction: exactly the halt a real boot ends
 /// with. The title entry is a synthetic IPH, so the frame can only reach the
-/// host if the shared decoder produced it.
+/// host if the shared decoder produced it. The next frame is the scroll
+/// segment's first `PointAdjust(0, 10)`, which repaints the same scene id.
 #[test]
 fn aoi_session_reaches_title_frame_after_script_halt() {
     let code = [0x01u8];
@@ -396,16 +404,52 @@ fn aoi_session_reaches_title_frame_after_script_halt() {
         drawn[0]
     );
 
-    // The title task runs once: the next step keeps the session up and does not
-    // draw the frame again.
-    let yielded = vm.step(&mut host, NO_INPUT, 8).expect("the title step");
+    // The scroll segment repaints the *same* scene id with
+    // `_AgsTerritoryPointAdjust(0, n*10)`: one territory node replaced with a
+    // new offset, not a second title frame and not a session end.
+    let yielded = vm
+        .step(&mut host, NO_INPUT, 8)
+        .expect("the first scroll frame");
     assert_eq!(yielded, VmYield::WaitForInput);
     assert_eq!(
         host.commands().len(),
-        1,
-        "the title is drawn exactly once: {:?}",
+        2,
+        "the scroll repaints the territory: {:?}",
         host.commands()
     );
+    match (&host.commands()[0], &host.commands()[1]) {
+        (
+            Command::PutVisual {
+                id: first,
+                node: before,
+            },
+            Command::PutVisual {
+                id: second,
+                node: after,
+            },
+        ) => {
+            assert_eq!(first, second, "the scroll keeps one scene id");
+            let (Visual::Sprite(before), Visual::Sprite(after)) = (&before.visual, &after.visual)
+            else {
+                panic!("the scroll node is a sprite");
+            };
+            assert_eq!(
+                after.bounds.y, -10,
+                "PointAdjust(0, n*10) moves the territory up 10 px per frame"
+            );
+            assert_eq!(
+                (after.bounds.width, after.bounds.height),
+                (2, 3),
+                "the repaint carries the same decoded surface"
+            );
+            assert_eq!(
+                (before.bounds.width, before.bounds.height),
+                (2, 3),
+                "the paint and the repaint agree on the surface"
+            );
+        }
+        other => panic!("two PutVisual commands expected, got {other:?}"),
+    }
     assert_eq!(vm.last_error(), None);
     fs::remove_dir_all(&dir).ok();
 }
@@ -641,7 +685,10 @@ fn aoi_real_se_names_resolve_to_their_archive() {
         "se_resolved={resolved} se_unbacked={unbacked} se_ambiguous={ambiguous} example={}",
         example.as_deref().unwrap_or("none")
     );
-    assert!(resolved > 0, "the copy carries no addressable se%03d.wav name");
+    assert!(
+        resolved > 0,
+        "the copy carries no addressable se%03d.wav name"
+    );
     assert_eq!(
         ambiguous, 0,
         "a name two archives carry must not resolve to whichever sorts first"
@@ -651,8 +698,8 @@ fn aoi_real_se_names_resolve_to_their_archive() {
 /// The same hand-over against the retail copy, gated on `AOI_CENSUS_GAME`.
 ///
 /// The copy is read, never written: the entry script is the native boot's
-/// `pro.box/pro00.txt` (`0x422d72`) and the title entry is the first of the
-/// `Title` task's literal pool (`0x469b4`). Recorded dimensions:
+/// `pro.box/pro00.txt` (`0x422d72`) and the title chain paints the first of
+/// the `Title` task's literal pool (`0x469b4`). Recorded dimensions:
 /// `docs/validation/aoi.md` — `tit_a00.iph`, 640x1440.
 #[test]
 fn aoi_native_title_after_real_entry_halt() {
@@ -671,9 +718,11 @@ fn aoi_native_title_after_real_entry_halt() {
     let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail copy");
     let mut host = RecordingHost::new();
     let mut steps = 0;
-    let yielded = loop {
+    // A script-level `0x07` now yields `WaitForInput`, so the halt is the
+    // machine state, not the yield: the loop runs until `pro00.txt` is over.
+    while !vm.machine().halted() {
         assert!(
-            steps < 200,
+            steps < 400,
             "the entry script has not halted after {steps} steps (pc {:#x}, {} executed)",
             vm.machine().pc(),
             vm.machine().executed()
@@ -682,38 +731,455 @@ fn aoi_native_title_after_real_entry_halt() {
         let yielded = vm
             .step(&mut host, NO_INPUT, 100_000)
             .expect("the retail entry script runs without an unsupported call");
-        if yielded == VmYield::WaitForInput {
-            break yielded;
-        }
         assert!(
-            matches!(yielded, VmYield::WaitUntil(_) | VmYield::BudgetExhausted),
-            "the entry script must halt, not yield {yielded:?}"
+            matches!(
+                yielded,
+                VmYield::WaitForInput | VmYield::WaitUntil(_) | VmYield::BudgetExhausted
+            ),
+            "the entry script must wait or halt, not yield {yielded:?}"
         );
-    };
-    let drawn = title_sprites(host.commands());
+    }
+    // The `Title` chain: 48 scroll frames, one background frame, one assembly
+    // frame, then the poll segment.
+    let mut frames = 0;
+    while vm
+        .machine()
+        .title()
+        .map(crysirror_aoi::native::TitleTask::phase)
+        != Some(TitlePhase::Poll)
+    {
+        assert!(
+            frames < 80,
+            "the title chain has not reached its poll segment after {frames} frames"
+        );
+        frames += 1;
+        assert_eq!(
+            vm.step(&mut host, NO_INPUT, 100_000)
+                .expect("the title chain runs"),
+            VmYield::WaitForInput
+        );
+    }
+    let title = vm.machine().title().expect("the title task runs");
+    assert_eq!(title.scroll_frames(), 48, "0x1e0 px at 10 px per frame");
     assert_eq!(
-        yielded,
-        VmYield::WaitForInput,
-        "the title task took over after {} steps",
-        steps
-    );
-    assert_eq!(drawn.len(), 1, "one title frame after the halt: {drawn:?}");
-    let relative = drawn[0].asset.relative();
-    assert!(
-        relative.starts_with("__aoi/") && relative.ends_with("/tit_a00.iph"),
-        "the first entry of the literal pool (0x469b4) under the mount of the archive \
-         that owns it: {relative}"
+        title.territory().entry,
+        "tit_a00.iph",
+        "the first entry of the literal pool (0x469b4)"
     );
     assert_eq!(
-        (drawn[0].bounds.width, drawn[0].bounds.height),
+        (title.territory().width, title.territory().height),
         (640, 1440),
         "the decoded title surface: {:?}",
-        drawn[0]
+        title.territory()
+    );
+    assert_eq!(
+        title.panel().entries().len(),
+        crysirror_aoi::ui::PANEL_SLOTS,
+        "the twelve `_MTaskAgsexButtonEntrySp` slots are materialised"
+    );
+    assert!(
+        title.panel().active() >= 1,
+        "the retail ground creates the first title button: {:?}",
+        title.panel().entries()
     );
     eprintln!(
-        "aoi native: title {} {}x{} after the entry script halted in {steps} steps",
-        drawn[0].asset.relative(),
-        drawn[0].bounds.width,
-        drawn[0].bounds.height
+        "aoi native: title chain on tit_a00.iph 640x1440, {} scroll frames, panel {} of {} slots \
+         after the entry script halted in {steps} steps",
+        title.scroll_frames(),
+        title.panel().active(),
+        title.panel().entries().len()
     );
+}
+
+/// A fixture with every entry the title chain names: `tit_a00` (scroll),
+/// `tit_b00`/`tit_b01` (scenery pair 0), `tit_a01`..`a04` (the retail ground
+/// creates the first four; `tit_a05` needs `ground+0x1a1 != 0`) and a
+/// `pro.box/pro00.txt` whose first `0x52` draws `game.iph`.
+fn title_menu_fixture(tag: &str) -> PathBuf {
+    let code = [0x01u8];
+    let scroll = iph_body(2, 3, &[0x7c00u16; 6]);
+    let flat = iph_body(2, 2, &[0x7c00u16; 4]);
+    // `0x05` (advance), `0x52 <text 0> <4> <5> <8>` — one draw, then the end.
+    let mut game_code = vec![0x05, 0x52, 0x04, 0x00, 0x00];
+    for value in [4u32, 5, 8] {
+        game_code.push(0x10);
+        game_code.extend_from_slice(&value.to_le_bytes());
+    }
+    let pro_box = box_container("pro00.txt", &game_code, &["game.iph"]);
+    game_dir_with(
+        tag,
+        &code,
+        &[],
+        &[
+            ("tit_a00.iph", &scroll),
+            ("tit_b00.iph", &flat),
+            ("tit_b01.iph", &flat),
+            ("tit_a01.iph", &flat),
+            ("tit_a02.iph", &flat),
+            ("tit_a03.iph", &flat),
+            ("tit_a04.iph", &flat),
+            ("pro.box", &pro_box),
+            ("game.iph", &flat),
+        ],
+    )
+}
+
+/// Boot a title fixture and step the chain until the poll segment runs.
+fn drive_title_to_poll(vm: &mut crysirror_aoi::AoiVm, host: &mut RecordingHost) -> u32 {
+    let mut frames = 0;
+    while vm
+        .machine()
+        .title()
+        .map(crysirror_aoi::native::TitleTask::phase)
+        != Some(TitlePhase::Poll)
+    {
+        frames += 1;
+        assert!(
+            frames < 80,
+            "the title chain did not reach its poll segment"
+        );
+        assert_eq!(
+            vm.step(host, NO_INPUT, 8).expect("one title frame"),
+            VmYield::WaitForInput
+        );
+    }
+    frames
+}
+
+/// `0x409d92`..`0x40a1a9`: the title task chain opens its menu and the poll
+/// segment dispatches the first entry to `GameStart`.
+///
+/// The fixture's entry script halts, the scroll runs 48 `PointAdjust(0, n*10)`
+/// frames to `0x1e0`, the assembly materialises the twelve
+/// `_MTaskAgsexButtonEntrySp` slots (the retail ground binds four of them),
+/// and a pointer on the first entry plus a confirm trigger opens
+/// `pro.box/pro00.txt` (`0x422ce0`), whose first frame reaches the presenter.
+#[test]
+fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
+    let dir = title_menu_fixture("menu");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the halting entry script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    let frames = drive_title_to_poll(&mut vm, &mut host);
+    assert_eq!(
+        frames, 50,
+        "48 scroll frames, one background frame and one assembly frame"
+    );
+    let title = vm.machine().title().expect("the title task runs");
+    assert_eq!(title.scroll_frames(), 48, "0x1e0 px at 10 px per frame");
+    assert_eq!(
+        title.panel().entries().len(),
+        12,
+        "the twelve EntrySp slots are materialised"
+    );
+    assert_eq!(
+        title.panel().active(),
+        4,
+        "ground+0x19e==0 creates tit_a02, ground+0x1a1==0 skips tit_a05"
+    );
+    let first = &title.panel().entries()[0];
+    assert_eq!(first.sprite.as_deref(), Some("tit_a01.iph"));
+    assert_eq!(first.action, Some(MenuAction::GameStart));
+    assert_eq!(
+        (
+            first.extent.x,
+            first.extent.y,
+            first.extent.width,
+            first.extent.height
+        ),
+        (0, 0, 2, 2),
+        "the entry extent is the decoded surface: {first:?}"
+    );
+    eprintln!(
+        "aoi native: title menu after {frames} frames ({} scroll), panel {} of {} slots, \
+         first entry {:?} bound to {:?}",
+        title.scroll_frames(),
+        title.panel().active(),
+        title.panel().entries().len(),
+        first.sprite,
+        first.action
+    );
+
+    // The pointer lands on the first entry; the confirm trigger dispatches.
+    let press = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    let yielded = vm
+        .step(&mut host, press, 16)
+        .expect("the poll segment dispatches GameStart");
+    assert_eq!(
+        yielded,
+        VmYield::Halted,
+        "GameStart ran pro.box/pro00.txt to its end in the dispatch step"
+    );
+    assert!(
+        vm.machine().script().label.contains("pro.box"),
+        "the GameStart script is the one running: {}",
+        vm.machine().script().label
+    );
+    let last_visual = host
+        .commands()
+        .iter()
+        .rev()
+        .find_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite.asset.relative().to_string()),
+                _ => None,
+            },
+            _ => None,
+        });
+    assert_eq!(
+        last_visual.as_deref(),
+        Some("__aoi/test/game.iph"),
+        "GameStart's first frame reached the presenter"
+    );
+    eprintln!(
+        "aoi native: first entry dispatched GameStart, {} drew {}",
+        vm.machine().script().label,
+        last_visual.as_deref().unwrap_or("none")
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The halted session still consumes pointer and keys (03.11 gate §4).
+///
+/// A `0x07 <3>` wait is woken by a `_AgsKeyTrg` bit inside `0x1403` and by a
+/// `_AgsKeyCnt` bit inside `0x2000`, but not by the pointer; the `+0x14` gate
+/// lock swallows the whole block (keys read 0, pointer -1) until it clears.
+/// The same block drives the title menu: the pointer selects, the trigger
+/// confirms, and a locked click never dispatches.
+#[test]
+fn aoi_halted_input_consumes_pointer_and_key_masks() {
+    // The machine half: a synthetic `0x07 <3>` budget then `0x06` and the end.
+    let code = [0x07u8, 0x10, 0x03, 0x00, 0x00, 0x00, 0x06];
+    let dir = game_dir("halted-input", &code, &[]);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let script = synthetic(&code, &[]);
+    let pointer = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0,
+        pointer_x: 40,
+        pointer_y: 30,
+    };
+    let press = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: WAIT_TRG_MASK & 0x0002,
+        pointer_x: 40,
+        pointer_y: 30,
+    };
+    let hold = InputFrame {
+        buttons_down: WAIT_CNT_MASK,
+        buttons_pressed: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+
+    let mut machine = Machine::load(script.clone()).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+            .expect("the `0x07` installs its budget"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, pointer, 8, &mount, CLIENT)
+            .expect("a pointer frame is not a wait mask"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        machine.wait().map(|wait| wait.counter),
+        Some(1),
+        "the pointer frame consumed one tick"
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, press, 8, &mount, CLIENT)
+            .expect("a 0x1403 trigger cancels the budget"),
+        VmYield::Halted
+    );
+
+    let mut machine = Machine::load(script.clone()).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+            .expect("install"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, hold, 8, &mount, CLIENT)
+            .expect("a 0x2000 hold cancels the budget"),
+        VmYield::Halted
+    );
+
+    let mut machine = Machine::load(script.clone()).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+            .expect("install"),
+        VmYield::WaitForInput
+    );
+    machine.input_mut().set_lock(true);
+    assert_eq!(
+        machine
+            .step(&mut host, press, 8, &mount, CLIENT)
+            .expect("the +0x14 lock swallows the trigger"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, hold, 8, &mount, CLIENT)
+            .expect("and the hold"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        machine.input().mouse(),
+        (-1, -1),
+        "the locked pointer reads -1"
+    );
+    assert_eq!(machine.wait().map(|wait| wait.counter), Some(2));
+    machine.input_mut().set_lock(false);
+    assert_eq!(
+        machine
+            .step(&mut host, press, 8, &mount, CLIENT)
+            .expect("the same trigger wakes it once the lock clears"),
+        VmYield::Halted
+    );
+    fs::remove_dir_all(&dir).ok();
+
+    // The halted title session: pointer selects, trigger confirms, lock eats.
+    let dir = title_menu_fixture("halted-input-menu");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the boot hands over"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(&mut vm, &mut host);
+    let over = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    assert_eq!(
+        vm.step(&mut host, over, 8).expect("the pointer frame"),
+        VmYield::WaitForInput,
+        "selection alone never dispatches"
+    );
+    assert!(vm.machine().title().expect("title").dispatched().is_none());
+    let away = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 100,
+        pointer_y: 100,
+    };
+    assert_eq!(
+        vm.step(&mut host, away, 8)
+            .expect("the trigger outside every entry"),
+        VmYield::WaitForInput,
+        "a trigger outside every entry hits nothing"
+    );
+    assert!(vm.machine().title().expect("title").dispatched().is_none());
+    vm.machine_mut().input_mut().set_lock(true);
+    let click = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    assert_eq!(
+        vm.step(&mut host, click, 8).expect("the locked click"),
+        VmYield::WaitForInput,
+        "the +0x14 lock swallows pointer and trigger together"
+    );
+    assert!(vm.machine().title().expect("title").dispatched().is_none());
+    vm.machine_mut().input_mut().set_lock(false);
+    assert_eq!(
+        vm.step(&mut host, click, 16)
+            .expect("the same click dispatches once the lock clears"),
+        VmYield::Halted
+    );
+    assert!(
+        vm.machine().script().label.contains("pro.box"),
+        "the unlocked click opened GameStart: {}",
+        vm.machine().script().label
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A title menu command before the panel is assembled fails by name.
+///
+/// `0x70` writes a ground record row (`ground+0x33a0`); the record table and
+/// the panel are the `Title` task's work block in this adapter, so a script
+/// that reaches the command before that task ran has no table to touch. The
+/// refusal names the opcode and the missing panel instead of inventing an
+/// empty table or advancing silently.
+#[test]
+fn aoi_menu_command_before_panel_build_fails_visibly() {
+    // `0x70 <text 0> <imm 1> <imm 2> <imm 3>`.
+    let mut code = vec![0x70, 0x04, 0x00, 0x00];
+    for value in [1u32, 2, 3] {
+        code.push(0x10);
+        code.extend_from_slice(&value.to_le_bytes());
+    }
+    let dir = game_dir("menu-early", &code, &["menu.item"]);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    let error = vm
+        .step(&mut host, NO_INPUT, 8)
+        .expect_err("a menu command before the panel build must not dispatch");
+    let text = format!("{error}");
+    assert!(
+        text.contains("0x70"),
+        "the refusal names the opcode: {text}"
+    );
+    assert!(
+        text.contains("no title panel is assembled"),
+        "the refusal names the missing panel: {text}"
+    );
+    assert!(
+        host.commands().is_empty(),
+        "nothing is presented for a refused menu command: {:?}",
+        host.commands()
+    );
+    assert!(
+        vm.machine().title().is_none(),
+        "the refusal does not fabricate a title task"
+    );
+    assert!(
+        vm.last_error()
+            .is_some_and(|recorded| recorded.contains("0x70")),
+        "the session keeps the named failure: {:?}",
+        vm.last_error()
+    );
+    fs::remove_dir_all(&dir).ok();
 }

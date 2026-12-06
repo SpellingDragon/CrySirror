@@ -164,8 +164,13 @@ fn test_machine_reaches_first_wait_from_synthetic_script() {
 
     assert_eq!(
         outcome,
-        VmYield::WaitUntil(100),
-        "0x07 asks for 100 ms on a host clock that reads 0"
+        VmYield::WaitForInput,
+        "0x07 installs `_CTaskWait@16(v,0x1403,0x2000,2)` instead of a clock deadline"
+    );
+    assert_eq!(
+        machine.wait().map(|wait| wait.frames),
+        Some(100),
+        "the wait carries the script's 100-frame budget"
     );
     assert_eq!(machine.draws().len(), 2, "two 0x52 draws ran");
     let visuals = host
@@ -183,11 +188,32 @@ fn test_machine_reaches_first_wait_from_synthetic_script() {
     assert_eq!(first.asset, "pic.iph");
     assert_eq!((first.width, first.height), (2, 2));
     assert!(first.colours >= 2, "decoded surface is blank: {first:?}");
+
+    // `v` frames are consumed without input, then the script runs on. The
+    // installing frame is one step; the predicate completes on the 101st.
+    let mut frames = 0;
+    loop {
+        frames += 1;
+        assert!(frames <= 200, "the wait budget never expired");
+        let yielded = machine
+            .step(&mut host, NO_INPUT, 64, &mount, CLIENT)
+            .expect("the wait predicate consumes the frame");
+        if yielded == VmYield::Halted {
+            break;
+        }
+        assert_eq!(yielded, VmYield::WaitForInput, "frame {frames}");
+    }
+    assert_eq!(
+        frames, 101,
+        "100 budget frames plus the frame that completes it"
+    );
     eprintln!(
-        "aoi vm: reached the first wait after {} units, {} draws at pc {:#06x}",
+        "aoi vm: reached the first wait after {} units, {} draws at pc {:#06x}, \
+         {} frames to expire",
         machine.unit(),
         machine.draws().len(),
-        machine.pc()
+        machine.pc(),
+        frames
     );
 }
 
@@ -271,7 +297,11 @@ fn test_captured_instructions_publish_open_and_warn_once() {
         .expect("captured instructions advance to the wait");
     fs::remove_dir_all(&dir).ok();
 
-    assert_eq!(outcome, VmYield::WaitUntil(100));
+    assert_eq!(
+        outcome,
+        VmYield::WaitForInput,
+        "0x07 installs the tick budget"
+    );
     let captured: Vec<u8> = machine
         .unmapped()
         .iter()
