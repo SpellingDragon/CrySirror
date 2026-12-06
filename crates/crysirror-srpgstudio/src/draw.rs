@@ -398,6 +398,68 @@ pub fn graphics_manager(ctx: &mut Context) -> Result<JsValue> {
     Ok(object.into())
 }
 
+thread_local! {
+    /// The requested full-screen fade `(alpha, range)`.
+    ///
+    /// `setAlpha`/`setRange` are the only observed calls; the fade itself has
+    /// no `Visual` variant (ADR 0105) and `drawAsyncEventData` does not reach
+    /// the port, so the request is stored and nothing is drawn.
+    static SCREEN_EFFECT: RefCell<(f64, f64, f64)> = const { RefCell::new((1.0, 0.0, 0.0)) };
+}
+
+/// `root.getScreenEffect()`: the state object of the screen fade.
+pub fn screen_effect(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let methods: [(&str, NativeFunction); 4] = [
+        ("setAlpha", NativeFunction::from_copy_closure(screen_set_alpha)),
+        ("setRange", NativeFunction::from_copy_closure(screen_set_range)),
+        ("getAlpha", NativeFunction::from_copy_closure(screen_get_alpha)),
+        ("setColor", NativeFunction::from_copy_closure(screen_set_color)),
+    ];
+    for (name, function) in methods {
+        object
+            .set(
+                JsString::from(name),
+                FunctionObjectBuilder::new(ctx.realm(), function)
+                    .name(JsString::from(name))
+                    .length(0)
+                    .build(),
+                false,
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: ScreenEffect.{name}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+fn screen_set_alpha(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let alpha = number_arg(args, 0, "ScreenEffect.setAlpha", ctx)?;
+    eprintln!("P2A-TRACE setAlpha({alpha})");
+    SCREEN_EFFECT.with(|slot| slot.borrow_mut().0 = alpha);
+    Ok(JsValue::undefined())
+}
+
+fn screen_set_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let range = number_arg(args, 0, "ScreenEffect.setRange", ctx)?;
+    eprintln!("P2A-TRACE setRange({range})");
+    SCREEN_EFFECT.with(|slot| slot.borrow_mut().1 = range);
+    Ok(JsValue::undefined())
+}
+
+/// `SceneManager.isScreenFilled` compares the answer with 255.
+fn screen_get_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    eprintln!("P2A-TRACE getAlpha");
+    Ok(JsValue::from(SCREEN_EFFECT.with(|slot| slot.borrow().0)))
+}
+
+/// `SystemTransition.initialize` requests the fade colour (`0x4265xx`).
+fn screen_set_color(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let color = number_arg(args, 0, "ScreenEffect.setColor", ctx)?;
+    eprintln!("P2A-TRACE setColor({color})");
+    SCREEN_EFFECT.with(|slot| slot.borrow_mut().2 = color);
+    Ok(JsValue::undefined())
+}
+
 /// `drawText(x, y, text, length, color, alpha, font)`.
 fn draw_text(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let method = "GraphicsManager.drawText";

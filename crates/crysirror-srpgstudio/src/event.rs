@@ -967,6 +967,198 @@ pub fn locate_page_list(section: &[u8], start: usize, tag: u32) -> Result<Locate
     )
 }
 
+/// One command-layout entry: the data record `root.getBaseData()` answers
+/// through `getCommandLayoutList(type).getData(i)`.
+///
+/// The field order is the record's stored words (the class `load` is read as a
+/// byte sequence, not yet at a disassembly offset): the stored index word
+/// `loadDataList` writes to `+8`, then the four fields the stock accessors
+/// expose. The two `switch_table`/`switch_index` words are present exactly on
+/// records whose visible type is `SWITCH`; both such records of this copy carry
+/// a zero table selector and a switch number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutRecord {
+    /// The `u32` `loadDataList` stores in the record's `+8`.
+    pub index: u32,
+    /// `getCommandVisibleType`: `CommandVisibleType` (`SHOW` 0, `SWITCH` 1,
+    /// `TESTPLAY` 2, `HIDE` 3, `constants\constants-enumeratedtype.js`).
+    pub visible: u32,
+    /// `getCommandActionType`: `CommandActionType` id.
+    pub action: u32,
+    /// The `CommandLayoutType` the record belongs to (`TITLE` 0 …
+    /// `UNITMARSHAL` 4); every record of one list carries the list's type.
+    pub layout: u32,
+    /// The referenced global switch `(table, index)` on a `SWITCH` record.
+    pub switch: Option<(u32, u32)>,
+    /// `getName`, without the stored NUL terminator.
+    pub name: String,
+    /// Offset of the record's first word inside the section.
+    pub offset: usize,
+}
+
+/// One command-layout list (`getCommandLayoutList(type)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayoutList {
+    /// The `CommandLayoutType` this list holds.
+    pub layout: u32,
+    pub records: Vec<LayoutRecord>,
+    /// Offset one past the last record's text.
+    pub end: usize,
+}
+
+/// The number of `CommandLayoutType` values (`constants\constants-enumeratedtype.js`:
+/// `TITLE` 0, `BATTLESETUP` 1, `MAPCOMMAND` 2, `REST` 3, `UNITMARSHAL` 4).
+pub const COMMAND_LAYOUT_TYPES: u32 = 5;
+
+/// `CommandVisibleType.SWITCH`: the record carries its switch reference.
+pub const COMMAND_VISIBLE_SWITCH: u32 = 1;
+
+/// `CommandVisibleType` values the store defines (`SHOW` 0, `SWITCH` 1,
+/// `TESTPLAY` 2, `HIDE` 3).
+const COMMAND_VISIBLE_MAX: u32 = 3;
+
+/// Upper bound for one layout list: this copy's largest is 23.
+const MAX_LAYOUT_RECORDS: u32 = 256;
+
+/// Whether `action` is one of the ids `CommandActionType` names.
+fn command_action_known(action: u32) -> bool {
+    matches!(
+        action,
+        0..=2 | 10..=17 | 20..=27 | 30..=35 | 40..=44
+    )
+}
+
+/// Decode one command-layout list at `offset`.
+///
+/// A record is the stored index word, `visible`, `action`, `layout`, the two
+/// switch words when `visible` is `SWITCH`, and the name text. The
+/// `layout` word is checked against the list's expected type, and the action
+/// against `CommandActionType`'s vocabulary, so arbitrary bytes cannot pass as
+/// a list.
+fn decode_layout_list(section: &[u8], offset: usize, expected: u32) -> Result<LayoutList> {
+    let count = word_at(section, offset, "command layout count")?;
+    if count == 0 || count > MAX_LAYOUT_RECORDS {
+        bail!(
+            "srpgstudio event: command layout list at {offset:#x} declares {count} records \
+             (limit {MAX_LAYOUT_RECORDS}, at least one)"
+        );
+    }
+    let mut cursor = offset + 4;
+    let mut records = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let record_at = cursor;
+        let index = word_at(section, cursor, "command layout index")?;
+        cursor += 4;
+        let visible = word_at(section, cursor, "command visible type")?;
+        cursor += 4;
+        if visible > COMMAND_VISIBLE_MAX {
+            bail!(
+                "srpgstudio event: command layout record at {record_at:#x} declares visible \
+                 type {visible} (CommandVisibleType has 0..={COMMAND_VISIBLE_MAX})"
+            );
+        }
+        let action = word_at(section, cursor, "command action type")?;
+        cursor += 4;
+        if !command_action_known(action) {
+            bail!(
+                "srpgstudio event: command layout record at {record_at:#x} declares action \
+                 {action}, which CommandActionType does not name"
+            );
+        }
+        let layout = word_at(section, cursor, "command layout type")?;
+        cursor += 4;
+        if layout != expected {
+            bail!(
+                "srpgstudio event: command layout record at {record_at:#x} carries layout \
+                 type {layout}, not the list's {expected}"
+            );
+        }
+        let switch = if visible == COMMAND_VISIBLE_SWITCH {
+            let table = word_at(section, cursor, "command switch table")?;
+            cursor += 4;
+            let number = word_at(section, cursor, "command switch index")?;
+            cursor += 4;
+            Some((table, number))
+        } else {
+            None
+        };
+        let (name, next) = text_at(section, cursor)?;
+        cursor = next;
+        records.push(LayoutRecord {
+            index,
+            visible,
+            action,
+            layout,
+            switch,
+            name: name.trim_end_matches('\0').to_string(),
+            offset: record_at,
+        });
+    }
+    Ok(LayoutList {
+        layout: expected,
+        records,
+        end: cursor,
+    })
+}
+
+/// One command-layout run the section scan accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocatedLayouts {
+    /// Offset of the first list's `u32 count` inside the section.
+    pub offset: usize,
+    /// The five lists in `CommandLayoutType` order.
+    pub lists: Vec<LayoutList>,
+}
+
+/// Decode the run of five layout lists starting at `offset`.
+fn decode_layout_run(section: &[u8], offset: usize) -> Result<Vec<LayoutList>> {
+    let mut cursor = offset;
+    let mut lists = Vec::with_capacity(COMMAND_LAYOUT_TYPES as usize);
+    for expected in 0..COMMAND_LAYOUT_TYPES {
+        let list = decode_layout_list(section, cursor, expected)?;
+        cursor = list.end;
+        lists.push(list);
+    }
+    Ok(lists)
+}
+
+/// Find the five `CommandLayoutType` lists the section carries.
+///
+/// The native loader reaches them through the data-section class sequence
+/// (`0x45CE5A` onward), which the port does not decode; the lists are
+/// addressed by structure like the page list. A candidate must yield all five
+/// lists in order: non-empty, `layout` equal to the list's position, every
+/// action named by `CommandActionType`, every visible type inside
+/// `CommandVisibleType`, every name a non-empty UTF-16 text, and the word after
+/// the fifth list names a following record (`1..=4096`). `docs/native-api/srpgstudio.md`
+/// records the offset this finds in the retail copy and the table it decodes.
+pub fn locate_command_layouts(section: &[u8], start: usize) -> Result<LocatedLayouts> {
+    for offset in (start..section.len().saturating_sub(16)).step_by(2) {
+        let Ok(lists) = decode_layout_run(section, offset) else {
+            continue;
+        };
+        if lists.iter().any(|list| {
+            list.records.is_empty() || list.records.iter().any(|record| record.name.is_empty())
+        }) {
+            continue;
+        }
+        let end = lists.last().map_or(offset, |list| list.end);
+        let next = match section.get(end..end + 4) {
+            Some(bytes) => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+            None => continue,
+        };
+        if !(1..=4096).contains(&next) {
+            continue;
+        }
+        return Ok(LocatedLayouts { offset, lists });
+    }
+    bail!(
+        "srpgstudio event: no command layout table in the {}-byte data section (the scan starts \
+         at {start:#x}); the copy carries no five-list CommandLayoutType run",
+        section.len()
+    )
+}
+
 /// What the command object answers for one accessor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AccessorAnswer {

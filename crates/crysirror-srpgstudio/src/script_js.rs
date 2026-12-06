@@ -419,6 +419,10 @@ impl Js {
         };
         let _dispatching = Dispatching::new(&mut self.dispatch);
         for unit in &units {
+            {
+                let safe = unit.name.replace(['\\', '/'], "_");
+                let _ = std::fs::write(format!("/tmp/p2a-units-{safe}"), unit.source.as_bytes());
+            }
             let source =
                 Source::from_bytes(unit.source.as_bytes()).with_path(Path::new(&unit.name));
             match self.ctx.eval(source) {
@@ -470,7 +474,10 @@ impl Js {
             .ok_or_else(|| anyhow!("srpg: {global} is not a function"))?;
         function
             .call(&JsValue::undefined(), args, &mut self.ctx)
-            .map_err(|error| anyhow!("srpg: {global}: {error}"))
+            .map_err(|error| {
+                let detail = format!("{error:?}");
+                anyhow!("srpg: {global}: {error} [debug={detail}]")
+            })
     }
 
     /// Lend `host` for the following calls, so `root.*` members can answer.
@@ -939,6 +946,7 @@ fn call_member(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let name = member.to_string(ctx)?.to_std_string_escaped();
+    eprintln!("P2A-ROOT root.{name} args={}", args.len());
     let Some(mut calling) = Calling::take() else {
         return Err(JsNativeError::error()
             .with_message(format!(
@@ -1117,4 +1125,142 @@ mod tests {
             BTreeSet::from(["getMouseX".to_string(), "resetConsole".to_string()])
         );
     }
+}
+
+thread_local! {
+    /// The decoded command-layout lists of the running session, published by
+    /// [`base_data`] so the object's methods can answer without capturing
+    /// non-`Copy` state.
+    static LAYOUTS: std::cell::RefCell<Vec<crate::event::LayoutList>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `root.getBaseData()`: the base-data object.
+pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Result<JsValue> {
+    LAYOUTS.with(|slot| *slot.borrow_mut() = layouts.to_vec());
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(base_get_command_layout_list),
+    )
+    .name(JsString::from("getCommandLayoutList"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCommandLayoutList"), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: BaseData.getCommandLayoutList: {error}"))?;
+    Ok(object.into())
+}
+
+/// `getCommandLayoutList(type)`: the list object of one layout.
+fn base_get_command_layout_list(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let type_id = js_int_arg(args, 0, "BaseData.getCommandLayoutList", ctx)?;
+    let count = LAYOUTS.with(|slot| {
+        slot.borrow()
+            .get(type_id as usize)
+            .map_or(0, |list| list.records.len())
+    });
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let count_method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, count, _ctx| Ok(count.clone()),
+            JsValue::from(count as f64),
+        ),
+    )
+    .name(JsString::from("getCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCount"), count_method, false, ctx)
+        .map_err(|error| js_err(format!("BaseData list.getCount: {error}")))?;
+    let type_value = JsValue::from(f64::from(type_id));
+    let data_method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, type_value, ctx| {
+                let index = js_int_arg(args, 0, "CommandLayoutList.getData", ctx)?;
+                let record = LAYOUTS.with(|slot| {
+                    slot.borrow()
+                        .get(type_value_as_usize(type_value))
+                        .and_then(|list| list.records.get(index as usize).cloned())
+                });
+                match record {
+                    Some(record) => command_layout_record(&record, ctx).map_err(|error| {
+                        js_err(format!("CommandLayoutList.getData({index}): {error:#}"))
+                    }),
+                    None => Ok(JsValue::null()),
+                }
+            },
+            type_value,
+        ),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getData"), data_method, false, ctx)
+        .map_err(|error| js_err(format!("BaseData list.getData: {error}")))?;
+    Ok(object.into())
+}
+
+fn type_value_as_usize(value: &JsValue) -> usize {
+    value
+        .as_number()
+        .map(|number| number as usize)
+        .unwrap_or(usize::MAX)
+}
+
+fn js_err(message: String) -> boa_engine::JsError {
+    boa_engine::JsNativeError::typ().with_message(message).into()
+}
+
+/// One `long` argument under the engine's IDispatch truncation.
+fn js_int_arg(args: &[JsValue], index: usize, method: &str, ctx: &mut Context) -> JsResult<i32> {
+    let value = args.get(index).cloned().unwrap_or_default();
+    match value.to_number(ctx) {
+        Ok(number) if number.is_finite() => Ok(number.trunc() as i32),
+        _ => Err(js_err(format!(
+            "srpgstudio: {method} takes a long at argument {}",
+            index + 1
+        ))),
+    }
+}
+
+/// One command-layout record object.
+fn command_layout_record(
+    record: &crate::event::LayoutRecord,
+    ctx: &mut Context,
+) -> Result<JsValue, boa_engine::JsError> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let mut set = |name: &str, value: JsValue| -> JsResult<()> {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, value, _ctx| Ok(value.clone()),
+                value,
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("CommandLayout.{name}: {error}")))
+            .map(|_| ())
+    };
+    set("getCommandActionType", JsValue::from(f64::from(record.action)))?;
+    set(
+        "getCommandVisibleType",
+        JsValue::from(f64::from(record.visible)),
+    )?;
+    // The global-switch store is not carried; every switch record of this
+    // copy reads off (new-game state), registered as SATD in the layout note.
+    set("isGlobalSwitchOn", JsValue::from(false))?;
+    set("getName", JsValue::from(JsString::from(record.name.clone())))?;
+    Ok(object.into())
 }

@@ -228,6 +228,9 @@ struct Session {
     self_switches: BTreeMap<u32, bool>,
     /// `[0x502FB4]+0xEFC`: the event skip flag.
     skip_mode: bool,
+    /// The five `CommandLayoutType` lists `getCommandLayoutList` answers from;
+    /// absent until the data section is scanned.
+    layouts: Option<crate::event::LocatedLayouts>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,
     /// `[0x502FB4]+0x56F8C -> +0xA4`: the event background state.
@@ -259,6 +262,7 @@ impl Session {
             settings: [false; 7],
             self_switches: BTreeMap::new(),
             skip_mode: false,
+            layouts: None,
             exit_code: 0,
             background: 0,
             chain_slots: 0,
@@ -396,6 +400,57 @@ impl SrpgVm {
         );
         for (unit, error) in &report.failed {
             log::warn!("srpgstudio: unit {unit} did not evaluate: {error}");
+            eprintln!("P2A-UNITFAIL {unit}: {error}");
+        }
+        {
+            let patch = r#"(function(){
+  function wrap(obj, name, tag){
+    if (!obj || typeof obj[name] !== 'function') { return; }
+    var orig = obj[name];
+    obj[name] = function(){
+      try { return orig.apply(this, arguments); }
+      catch(e){ throw new Error(tag + ': ' + e + (e && e.stack ? '\n' + e.stack : '')); }
+    };
+  }
+  if (typeof TitleScene !== 'undefined') {
+    wrap(TitleScene, '_prepareSceneMemberData', 'P2A-prepare');
+    wrap(TitleScene, '_completeSceneMemberData', 'P2A-complete');
+    wrap(TitleScene, '_configureTitleItem', 'P2A-configure');
+    wrap(TitleScene, '_setBackgroundData', 'P2A-bg');
+    wrap(TitleScene, 'setSceneData', 'P2A-setSceneData');
+  }
+  if (typeof SceneManager !== 'undefined') {
+    wrap(SceneManager, 'enterSceneManagerCycle', 'P2A-enter');
+    wrap(SceneManager, 'setEffectAllRange', 'P2A-effect');
+  }
+  function wrapGlobal(name, tag){
+    var orig = globalThis[name];
+    if (typeof orig !== 'function') { return; }
+    globalThis[name] = function(){
+      try { return orig.apply(this, arguments); }
+      catch(e){ throw new Error(tag + ': ' + e + (e && e.stack ? '\n' + e.stack : '')); }
+    };
+  }
+  wrapGlobal('createScrollbarObject', 'P2A-scrollbarobj');
+  wrapGlobal('createObjectEx', 'P2A-objectex');
+  (function(){
+    var seq = 0;
+    var orig = globalThis['createObject'];
+    if (typeof orig !== 'function') { return; }
+    globalThis['createObject'] = function(o){
+      var id = ++seq;
+      try { return orig.apply(this, arguments); }
+      catch(e){
+        var keys = 'n/a';
+        try { keys = o ? Object.keys(o).slice(0, 10).join(',') : String(o); } catch(_) {}
+        throw new Error('P2A-object#' + id + ': ' + e + ' keys=[' + keys + ']');
+      }
+    };
+  })();
+})();"#;
+            if let Err(error) = js.eval_code(patch) {
+                eprintln!("P2A-PATCH-FAILED {error}");
+            }
         }
         self.js = Some(js);
         self.boot = Boot::Loaded(report);
@@ -474,6 +529,17 @@ impl SrpgVm {
             page.commands.len(),
             located.list.event_name
         );
+        match crate::event::locate_command_layouts(section.bytes(), section.cursor()) {
+            Ok(layouts) => {
+                log::info!(
+                    "srpgstudio: command layout run at {:#x}, title list carries {} record(s)",
+                    layouts.offset,
+                    layouts.lists[0].records.len()
+                );
+                self.session.borrow_mut().layouts = Some(layouts);
+            }
+            Err(error) => log::warn!("srpgstudio: command layout scan: {error:#}"),
+        }
         let machine = Machine::new_page(page)?;
         self.page_offset = Some(located.offset);
         self.page_list = Some(located.list);
@@ -778,9 +844,12 @@ impl RootDispatch for RootSurface {
         _args: &[JsValue],
         ctx: &mut ScriptContext,
     ) -> Option<Result<JsValue>> {
+        eprintln!("P2A-TRACE root object {member}");
         match member {
             "getEventCommandObject" => Some(self.event_command(ctx)),
             "getGraphicsManager" => Some(self.graphics_manager(ctx)),
+            "getScreenEffect" => Some(self.screen_effect(ctx)),
+            "getBaseData" => Some(self.base_data(ctx)),
             _ => None,
         }
     }
@@ -797,6 +866,42 @@ impl RootSurface {
             row.status
         );
         draw::graphics_manager(ctx)
+    }
+
+    /// `root.getScreenEffect()`: the screen-effect state object.
+    ///
+    /// `SceneManager.setEffectAllRange` (`scene\scene-title.js` enter) calls
+    /// `setAlpha`/`setRange` on it; the full-screen fade has no `Visual`
+    /// variant in the port (ADR 0105), so the object stores the request.
+    fn screen_effect(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getScreenEffect")
+            .context("srpgstudio: getScreenEffect is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getScreenEffect is {:?}, not Handled",
+            row.status
+        );
+        draw::screen_effect(ctx)
+    }
+
+    /// `root.getBaseData()`: the base-data object.
+    ///
+    /// `CommandMixer.mixCommand` reads `getCommandLayoutList(type)` from it;
+    /// the lists come from the section's structured scan (`0x45CE5A` run not
+    /// decoded, the lists are addressed by structure like the page list).
+    fn base_data(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getBaseData")
+            .context("srpgstudio: getBaseData is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getBaseData is {:?}, not Handled",
+            row.status
+        );
+        let session = self.session.borrow();
+        let layouts = session.layouts.as_ref().context(
+            "srpgstudio: the data section carries no command layout the scan accepts",
+        )?;
+        crate::script_js::base_data(&layouts.lists, ctx)
     }
 }
 
