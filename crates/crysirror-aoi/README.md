@@ -15,13 +15,19 @@ calls `0x402334(work, "pro.box", 0, 0)`, so the first executed script is
 `box.vfs/pro.box`, entry `pro00.txt`. `native::game_start` opens exactly that
 pair and `adapter::AoiVm` boots it from a configured game directory.
 
-The title frame is **not** a script draw: `0x409d32` allocates a native `Title`
-task whose body `0x409d74` loads `tit_a00..a05.iph`, `tit_b00..b21.iph` and
-`logoani.iph` from its literal pool, and no script string heap references any of
-them. `native::boot_title` reproduces that task minimally through the shared
-`aoi/iph` decoder. `adapter::AoiVm::step` runs it once, on the step that ends
-the boot script, and then waits for input instead of ending the session — the
-title screen is the task the boot chains, not a script result.
+The title is **not** a script draw: `0x409d32` allocates a native `Title` task
+whose body loads `tit_a00..a05.iph`, `tit_b00..b21.iph` and `logoani.iph` from
+its literal pool, and no script string heap references any of them.
+`native::TitleTask` reproduces that task's four-segment chain — scroll
+`0x409d92` (640x1440 territory, `PointAdjust(0,n*10)` for 48 frames),
+background `0x409eaf`, assembly `0x409f11` (five title buttons and the twelve
+`_MTaskAgsexButtonEntrySp` panel slots) and poll `0x40a1a9` (hit entry
+dispatch). `adapter::AoiVm::step` starts the chain on the step that ends the
+boot script and then runs one segment frame per call, consuming the host
+`InputFrame` through `vm::Machine`'s AGS.dll input block. A menu dispatch either
+opens `pro.box/pro00.txt` (`GameStart`), ends the session (`_AgsexSystemEnd`) or
+fails by name; the title screen is the task the boot chains, not a script
+result.
 
 ## Mounts
 
@@ -59,17 +65,22 @@ matched case-insensitively after `\` → `/` normalisation.
 
 ## Limits and remaining gaps
 
-* 24 of the 47 opcodes the retail scripts use dispatch with an established
-  effect; 22 are `Open` in their captured form — the operand layout is fixed and
+* 26 of the 47 opcodes the retail scripts use dispatch with an established
+  effect; 21 are `Open` in their captured form — the operand layout is fixed and
   the request lands in `Machine::unmapped()`, the instruction advances and the
   machine warns once per opcode, with nothing invented; 1 (`0xe1`,
   `_CTaskMoviePlay`) is `Open` and refuses by name because the frames are Indeo
-  5 and no shared decoder exists (ADR 0105). See `docs/native-api/aoi.md` and
-  `SATD.md`.
+  5 and no shared decoder exists (ADR 0105). `0x70`/`0x71`/`0x77` act on the
+  title menu's record table and fail by name before that table exists. See
+  `docs/native-api/aoi.md` and `SATD.md`.
 * `0x52`/`0x53` carry three integers whose meaning is unestablished: the scene
   node uses the decoded extent and the third operand as `z`.
-* The `0x07` wait unit is **推断** (milliseconds assumed): the handler passes the
-  value straight to `_CTaskWait@16` with no conversion.
+* `0x07` is `_CTaskWait@16(v,0x1403,0x2000,2)`: a per-tick predicate, not a
+  clock deadline. `vm::Machine` yields `WaitForInput` per frame, wakes on a
+  `(Trg&0x1403)||(Cnt&0x2000)||(TrgEx&2)` hit and keeps the budget, masks and
+  counter in the `AOIVMS2` snapshot. The `+0x14` input gate lock swallows the
+  whole block (keys 0, pointer -1) and `InputFrame` has no `_AgsKeyTrgEx`
+  channel, so the third mask never fires.
 * `tools/native_api_inventory.py` has no `aoi` profile, so the dispatch tables in
   `docs/native-api/aoi.md` are maintained by hand and cross-checked by
   `tests/adapter.rs`. The generator itself fails on the upstream baseline
