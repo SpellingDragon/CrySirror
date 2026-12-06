@@ -200,6 +200,37 @@ nothing here is evidence about one.
   verbatim. No real save file is used, and no game save data is stored in the
   repository.
 
+2026-12-06 — title screen, menu and DATA list (08.14), synthetic fixtures only:
+
+- `pasture_title_menu_hit_maps_five_items` pins the recovered geometry:
+  `pic\title.tad` literal RVA `0x76348`, five bar segments 3–7, hit rectangle
+  `x in [902,1152]` and `y` within `+/-30` of `238 + 85i`, the 1-based
+  selection store, and the bar/selected-strip draw quads (`882..1172`; strip
+  centre `254 + 85i`, 26 px tall).
+- `pasture_title_frame_draws_native_segments` draws the title frame through
+  `NativeDraw::Frame` over a synthetic 8-segment container rebuilt from a
+  synthetic PE whose literal sits at RVA `0x76348`: background across the
+  canvas, logo at its 338x106 quad, five bars, and the selected item's strip
+  before its bar; each segment is published once and a redraw re-addresses the
+  same resources.
+- `pasture_title_start_reaches_begin_day` shows the boot→title terminal store,
+  the start item's route, the new-game pair day = 1 (`0x4084c6`) /
+  week = 1 (`0x4084e4`), and the day path (`begin_day`, `0x27b17`) advancing
+  that state to day 2 while clearing the week word (`0x427b36`) and writing
+  the autosave.
+- `pasture_save_slot_list_roundtrips` reads the 21-row list over the client
+  Save namespace: record 0 is the `DATA  0  -AUTOSAVE-` row, an empty record
+  prints `-NO DATA-` and is save-only, an occupied one prints `DAY   %d` and
+  is loadable; a save and a load round-trip the same blob, an occupied-record
+  overwrite is a named refusal, and every write lands on `Mount::Save` (the
+  host double refuses owner-level writes, so the installation saw none).
+- Negative anchors: `pasture_title_menu_unknown_item_fails_by_name` refuses an
+  index the loop never produces with the loop and compare sites, and
+  `pasture_title_click_outside_menu_is_ignored` shows a press outside every
+  rectangle neither selects nor dispatches while a miss keeps the selection.
+- The DATA screen's own containers, its per-row geometry and the overwrite
+  confirmation are not recovered; no original screen was observed.
+
 Not established: any comparison with the original program's screens, audio,
 timing or save files; the retail (unpatched) layout; a Windows build of the
 port.

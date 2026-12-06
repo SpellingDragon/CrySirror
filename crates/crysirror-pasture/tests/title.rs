@@ -1,0 +1,549 @@
+// Copyright (c) 2026 CrySirror contributors. MIT; see LICENSE.
+//! Title menu, title frame and DATA-list contracts of the implemented title
+//! archive.
+//!
+//! Every fixture is synthetic: the executable image carries only a
+//! `pic\title.tad` literal at the recovered RVA, the container holds generated
+//! PNGs, and the save slots are written through a client Save double. The
+//! reference executable is never run and no game file enters the repository.
+
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
+
+use crysirror_core::{
+    path::{Mount, VfsPath},
+    service::{ClientStorage, FileSystem, HostServices},
+    state::{ClientId, Color, Command, Rect, Visual},
+};
+use crysirror_image::{ImageSurface, encode_png};
+use crysirror_pasture::{
+    adapter::{Screen, Screens},
+    data::{self, SystemTable},
+    render::{PicTable, Scene},
+    rules::{self, CountingHook, GameState},
+    save::{self, SaveBlob, Slot},
+    title::{
+        self, bar, strip, ListMode, SlotCommand, SlotList, TitleItem, TitleScreen, LOGO_BOX,
+        MENU_HIT_LEFT, MENU_HIT_RIGHT, MENU_HALF_HEIGHT, MENU_ITEMS, MENU_SEGMENTS, MENU_SELECTED_Y,
+        MENU_STEP, MENU_Y, NO_DATA, SITE,
+    },
+    vm::Machine,
+};
+
+const CLIENT: ClientId = ClientId(7);
+
+// -- synthetic PE and container fixtures -------------------------------------
+
+const IMAGE_BASE: u32 = 0x400000;
+const RDATA_VA: u32 = 0x1000;
+const RDATA_RAW: usize = 0x200;
+/// RVA of the `pic\title.tad` literal the port addresses (`0x45161`).
+const TITLE_RVA: u32 = 0x76348;
+const RDATA_SIZE: usize = (TITLE_RVA - RDATA_VA) as usize + 0x40;
+
+/// Build a PE32 image whose `.rdata` is zero except at `content`.
+fn pe_with_rdata(content: &[u8]) -> Vec<u8> {
+    assert!(content.len() <= RDATA_SIZE);
+    let mut image = vec![0u8; RDATA_RAW + RDATA_SIZE];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+    let pe = 0x80usize;
+    image[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    image[pe + 4..pe + 6].copy_from_slice(&0x14cu16.to_le_bytes());
+    image[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+    image[pe + 20..pe + 22].copy_from_slice(&0xe0u16.to_le_bytes());
+
+    let optional = pe + 24;
+    image[optional..optional + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+    image[optional + 28..optional + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+
+    let table = optional + 0xe0;
+    let header = &mut image[table..table + 40];
+    header[..6].copy_from_slice(b".rdata");
+    header[8..12].copy_from_slice(&(RDATA_SIZE as u32).to_le_bytes());
+    header[12..16].copy_from_slice(&RDATA_VA.to_le_bytes());
+    header[16..20].copy_from_slice(&(RDATA_SIZE as u32).to_le_bytes());
+    header[20..24].copy_from_slice(&(RDATA_RAW as u32).to_le_bytes());
+    header[36..40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
+
+    image[RDATA_RAW..RDATA_RAW + content.len()].copy_from_slice(content);
+    image
+}
+
+/// The recovered literal table: `pic\title.tad` at RVA `0x76348`.
+fn title_pictures() -> PicTable {
+    let mut content = vec![0u8; (TITLE_RVA - RDATA_VA) as usize];
+    for unit in "pic\\title.tad".encode_utf16() {
+        content.extend_from_slice(&unit.to_le_bytes());
+    }
+    content.extend_from_slice(&[0, 0]);
+    PicTable::scan(&pe_with_rdata(&content)).expect("the synthetic table scans")
+}
+
+fn surface(width: u32, height: u32, seed: u8) -> ImageSurface {
+    let rgba = (0..width * height)
+        .flat_map(|step| {
+            let step = u8::try_from(step).unwrap();
+            [seed.wrapping_add(step * 7), seed.wrapping_add(step * 13), seed, 255]
+        })
+        .collect();
+    ImageSurface {
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// Assemble a `.tad` container: the decimals with ` q` markers, then the PNGs.
+fn tad(seed: u8, segments: usize) -> Vec<u8> {
+    let pngs: Vec<Vec<u8>> = (0..segments)
+        .map(|index| encode_png(&surface(2, 2, seed + index as u8)).unwrap())
+        .collect();
+    let mut out = pngs.len().to_string().into_bytes();
+    out.extend_from_slice(b" q");
+    for png in &pngs {
+        out.extend_from_slice(png.len().to_string().as_bytes());
+        out.extend_from_slice(b" q");
+    }
+    for png in &pngs {
+        out.extend_from_slice(png);
+    }
+    out
+}
+
+// -- host doubles ------------------------------------------------------------
+
+/// Client Save namespace contents, plus every write the port performed.
+#[derive(Default)]
+struct SaveFiles {
+    writes: Vec<(Mount, String, Vec<u8>)>,
+    bytes: BTreeMap<String, Vec<u8>>,
+}
+
+struct Storage(Arc<Mutex<SaveFiles>>);
+
+impl ClientStorage for Storage {
+    fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        assert_eq!(path.mount(), Mount::Save);
+        self.0
+            .lock()
+            .unwrap()
+            .bytes
+            .get(path.relative())
+            .cloned()
+            .ok_or(crysirror_core::Error::NotFound)
+    }
+    fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+        assert_eq!(path.mount(), Mount::Save);
+        let mut files = self.0.lock().unwrap();
+        files
+            .writes
+            .push((path.mount(), path.relative().to_owned(), data.to_vec()));
+        files.bytes.insert(path.relative().to_owned(), data.to_vec());
+        Ok(())
+    }
+    fn remove(&self, _: &VfsPath) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::ReadOnly)
+    }
+    fn list(&self, _: Mount, _: &str) -> crysirror_core::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+/// Host double: asset reads from a map, uploads and batches recorded, writes
+/// only through the client Save namespace.
+#[derive(Default)]
+struct Host {
+    files: BTreeMap<String, Vec<u8>>,
+    uploads: Vec<(u32, u32, u32, Vec<u8>)>,
+    batches: Vec<Vec<Command>>,
+    save: Arc<Mutex<SaveFiles>>,
+}
+
+impl Host {
+    fn with_title() -> Self {
+        let mut files = BTreeMap::new();
+        files.insert("pic/title.tad".to_owned(), tad(3, 8));
+        Self {
+            files,
+            ..Self::default()
+        }
+    }
+}
+
+impl FileSystem for Host {
+    fn read(&mut self, _: ClientId, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        if path.mount() != Mount::Asset {
+            return Err(crysirror_core::Error::NotFound);
+        }
+        self.files
+            .get(path.relative())
+            .cloned()
+            .ok_or(crysirror_core::Error::NotFound)
+    }
+    fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+        // The installation is never a destination: any owner-level write fails
+        // the test instead of passing silently.
+        Err(crysirror_core::Error::Unsupported("title test owner write"))
+    }
+}
+
+impl HostServices for Host {
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    fn submit(&mut self, _: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
+        self.batches.push(commands.to_vec());
+        Ok(())
+    }
+    fn upload_rgba(
+        &mut self,
+        _: ClientId,
+        id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> crysirror_core::Result<VfsPath> {
+        self.uploads.push((id, width, height, rgba.to_vec()));
+        VfsPath::new(Mount::Cache, &format!("pasture/{id}.rgba"))
+    }
+    fn storage(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+        Ok(Arc::new(Storage(self.save.clone())))
+    }
+}
+
+fn sprite(command: &Command) -> (u32, &VfsPath, Rect, Color) {
+    match command {
+        Command::PutVisual { id, node } => match &node.visual {
+            Visual::Sprite(sprite) => (*id, &sprite.asset, sprite.bounds, sprite.tint),
+            other => panic!("expected a sprite, got {other:?}"),
+        },
+        other => panic!("expected a put-visual, got {other:?}"),
+    }
+}
+
+fn synthetic_system() -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(data::BLOB_BYTES);
+    for slot in 0..data::SLOT_COUNT {
+        bytes.extend_from_slice(&u32::from(slot >= 5).to_le_bytes());
+    }
+    bytes
+}
+
+// -- the leaf's anchors ------------------------------------------------------
+
+#[test]
+fn pasture_title_menu_hit_maps_five_items() {
+    // The recovered geometry, one constant per native literal.
+    assert_eq!(SITE, 0x76348, "the pic\\title.tad literal RVA");
+    assert_eq!(MENU_ITEMS, 5, "cmp edi,5 at 0x4440d9");
+    assert_eq!(MENU_SEGMENTS, [3, 4, 5, 6, 7], "the five bar segments");
+    assert_eq!((MENU_HIT_LEFT, MENU_HIT_RIGHT), (902, 1152), "0x476fe8/0x47707c");
+    assert_eq!((MENU_Y, MENU_SELECTED_Y, MENU_STEP), (238, 254, 85));
+    assert_eq!(MENU_HALF_HEIGHT, 30, "0x476b54");
+    assert_eq!(LOGO_BOX, Rect { x: 858, y: 84, width: 338, height: 106 });
+    assert_eq!(title::CANVAS, Rect { x: 0, y: 0, width: 1280, height: 720 });
+
+    let mut screen = TitleScreen::new();
+    assert_eq!(screen.selected(), 0, "the cleared title object");
+    for index in 0..MENU_ITEMS {
+        let center = MENU_Y + MENU_STEP * index as i32;
+        // Centre, both inclusive corners and the item's own segment.
+        for (x, y) in [
+            (1027, center),
+            (MENU_HIT_LEFT, center - MENU_HALF_HEIGHT),
+            (MENU_HIT_RIGHT, center + MENU_HALF_HEIGHT),
+        ] {
+            assert_eq!(screen.hit(x, y), Some(index), "point ({x},{y})");
+            assert_eq!(screen.hover(x, y), Some(index));
+            assert_eq!(
+                screen.selected(),
+                index as u32 + 1,
+                "the selection is stored 1-based (0x443f92)"
+            );
+            assert_eq!(screen.click(x, y).unwrap(), Some(TitleItem::ALL[index]));
+        }
+        assert_eq!(TitleItem::ALL[index].index(), index);
+        assert_eq!(MENU_SEGMENTS[index], 3 + index, "the bar segment");
+    }
+
+    // The click routes carry the native effects: item 0 starts, item 4 exits.
+    assert_eq!(screen.click(1027, MENU_Y).unwrap(), Some(TitleItem::Start));
+    assert_eq!(
+        screen.click(1027, MENU_Y + MENU_STEP * 4).unwrap(),
+        Some(TitleItem::Quit)
+    );
+
+    // Bars are the native 290-px quads (0x76830/0x76a14); the selected strip
+    // is the 26-px overlay centred at 254 + 85i (0x76d68, 0x76b18).
+    assert_eq!(bar(0), Rect { x: 882, y: 208, width: 290, height: 60 });
+    assert_eq!(bar(4), Rect { x: 882, y: 548, width: 290, height: 60 });
+    assert_eq!(strip(0), Rect { x: 882, y: 241, width: 290, height: 26 });
+    assert_eq!(strip(4), Rect { x: 882, y: 581, width: 290, height: 26 });
+
+    // A miss leaves the selection exactly as it was.
+    screen.clear();
+    assert_eq!(screen.hit(1027, 280), None, "the gap between bars");
+    assert_eq!(screen.selected(), 0);
+}
+
+#[test]
+fn pasture_title_menu_unknown_item_fails_by_name() {
+    for index in [MENU_ITEMS, MENU_ITEMS + 1, 99, usize::MAX] {
+        let error = TitleItem::from_index(index).expect_err("an item the loop never produces");
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("item {index}")), "{text}");
+        assert!(text.contains("0x43f30"), "the dispatch loop site: {text}");
+        assert!(text.contains("0x4451d"), "the 1-based compare: {text}");
+    }
+    assert_eq!(TitleItem::ALL.len(), 5);
+    for index in 0..MENU_ITEMS {
+        assert_eq!(TitleItem::from_index(index).unwrap().index(), index);
+    }
+}
+
+#[test]
+fn pasture_title_frame_draws_native_segments() {
+    let mut host = Host::with_title();
+    let atlas = crysirror_pasture::image::decode_tad(&tad(3, 8)).unwrap();
+    let mut scene = Scene::new(CLIENT, title_pictures());
+    let mut screen = TitleScreen::new();
+    assert_eq!(screen.hover(1027, MENU_Y), Some(0), "item 0 is selected");
+
+    screen.draw(&mut scene, &mut host).expect("the title frame queues");
+    scene.finish(&mut host).expect("the frame submits");
+
+    // One WM_TIMER dispatch is one batch: background, logo, then the selected
+    // bar's strip before its normal bar, then the other four bars.
+    assert_eq!(host.batches.len(), 1);
+    let batch = &host.batches[0];
+    assert_eq!(batch.len(), 8);
+    let expected: [(usize, Rect); 8] = [
+        (title::BACKGROUND_SEGMENT, title::CANVAS),
+        (title::LOGO_SEGMENT, LOGO_BOX),
+        (3, strip(0)),
+        (3, bar(0)),
+        (4, bar(1)),
+        (5, bar(2)),
+        (6, bar(3)),
+        (7, bar(4)),
+    ];
+    let mut uploads = 0;
+    for (order, (segment, dest)) in expected.iter().enumerate() {
+        let (id, asset, bounds, tint) = sprite(&batch[order]);
+        assert_eq!(id, order as u32, "the draw order is the slot order");
+        assert_eq!(bounds, *dest, "segment {segment} destination");
+        assert_eq!(tint, title::TINT);
+        if uploads == 0 || Some(segment) != expected.get(order.wrapping_sub(1)).map(|row| &row.0) {
+            assert_eq!(
+                asset,
+                &VfsPath::new(Mount::Cache, &format!("pasture/{uploads}.rgba")).unwrap(),
+                "segment {segment} published on first use"
+            );
+            uploads += 1;
+        }
+    }
+    assert_eq!(host.uploads.len(), 7, "seven distinct segments are published");
+    // Segment 3 is drawn twice but uploaded once; each upload is the decoded
+    // segment's own RGBA and size.
+    let published: Vec<usize> = vec![0, 1, 3, 4, 5, 6, 7];
+    for (upload, segment) in host.uploads.iter().zip(&published) {
+        let surface = &atlas.segments[*segment];
+        assert_eq!((upload.1, upload.2), (surface.width, surface.height));
+        assert_eq!(&upload.3, &surface.rgba, "segment {segment} pixels");
+    }
+
+    // Clearing the selection drops the 26-px strip; nothing re-uploads. The
+    // finished batch removes the retired slot first, then puts the seven draws.
+    screen.clear();
+    screen.draw(&mut scene, &mut host).unwrap();
+    scene.finish(&mut host).unwrap();
+    assert_eq!(host.batches[1].len(), 8);
+    match &host.batches[1][0] {
+        Command::RemoveVisual { id } => assert_eq!(*id, 7, "the retired strip slot"),
+        other => panic!("expected the removal first, got {other:?}"),
+    }
+    let puts = &host.batches[1][1..];
+    assert_eq!(puts.len(), 7);
+    assert_eq!(host.uploads.len(), 7, "a redraw re-addresses the resources");
+    let (_, _, bounds, _) = sprite(&puts[2]);
+    assert_eq!(bounds, bar(0), "the first bar is the unselected rect");
+}
+
+#[test]
+fn pasture_title_start_reaches_begin_day() {
+    // The mode machine: boot -> title on the terminal store, and item 0 routes
+    // the start.
+    let mut screens = Screens::new();
+    assert_eq!(screens.screen(), Screen::Boot);
+    assert_eq!(Screen::Boot.native(), 0);
+    assert_eq!(Screen::Title.native(), 1);
+    assert_eq!(Screen::Game.native(), 2);
+    screens.enter_title();
+    assert_eq!(screens.screen(), Screen::Title);
+    assert_eq!(screens.title().selected(), 0, "0x407190 cleared the object");
+    assert_eq!(
+        screens.title_pointer([1027, MENU_Y], true).unwrap(),
+        Some(TitleItem::Start)
+    );
+    assert_eq!(screens.title().selected(), 1);
+
+    // The start arm on an empty autosave record is the new campaign: day = 1
+    // (`0x4084c6`) and week = 1 (`0x4084e4`), then the day path (`begin_day`,
+    // `0x27b17`) continues from that state.
+    let system = SystemTable::parse(&synthetic_system()).unwrap();
+    let mut host = Host::default();
+    let mut game = GameState::new(system.clone(), CountingHook::default());
+    assert_eq!((game.day().day(), game.week()), (0, 0), "boot state");
+    match crysirror_pasture::adapter::start_game(&mut host, CLIENT, &mut game).unwrap() {
+        crysirror_pasture::adapter::StartOutcome::NewCampaign => {}
+        other => panic!("an empty autosave must start a campaign, got {other:?}"),
+    }
+    assert_eq!((game.day().day(), game.week()), (1, 1), "the new-game store pair");
+    assert_eq!(rules::port_day(&game.port_bytes()).unwrap(), 1);
+
+    let mut machine = Machine::new(game);
+    let (change, slot) = machine
+        .hooks_mut()
+        .advance_day(&mut host, CLIENT)
+        .expect("the day path runs from the campaign start");
+    assert_eq!(change.day, 2, "begin_day advances the started campaign");
+    assert_eq!(slot, Some(Slot::Autosave), "the day path writes the autosave");
+    assert_eq!(machine.hooks().week(), 0, "0x427b36 clears the week word");
+    // The written autosave carries the campaign state the start produced.
+    let saved = save::read_slot(&mut host, CLIENT, Slot::Autosave)
+        .unwrap()
+        .expect("the day path wrote the autosave");
+    assert_eq!(rules::port_day(&saved.port).unwrap(), 2);
+
+    // The other arm: an occupied autosave record resumes instead of starting
+    // over (the controller reads record 0's day at 0x40828e).
+    let mut played = GameState::new(system.clone(), CountingHook::default());
+    for _ in 0..6 {
+        played.advance_day(&mut host, CLIENT).unwrap();
+    }
+    assert_eq!(played.day().day(), 6);
+    let record = SaveBlob::new(system.clone(), played.port_bytes());
+    save::write_slot(&mut host, CLIENT, Slot::Autosave, &record).unwrap();
+    let mut resumed = GameState::new(system.clone(), CountingHook::default());
+    match crysirror_pasture::adapter::start_game(&mut host, CLIENT, &mut resumed).unwrap() {
+        crysirror_pasture::adapter::StartOutcome::Resumed(blob) => {
+            assert_eq!(blob, record, "the resumed blob is the autosave record");
+        }
+        other => panic!("an occupied autosave must resume, got {other:?}"),
+    }
+    assert_eq!(resumed.day().day(), 6, "the record's day is live again");
+    let (change, _) = resumed.advance_day(&mut host, CLIENT).unwrap();
+    assert_eq!(change.day, 7, "the resumed campaign continues on the day path");
+
+    // The game mode is where the day path lives; the title object still routes
+    // nothing after the switch.
+    screens.enter_game();
+    assert_eq!(screens.screen(), Screen::Game);
+    assert_eq!(screens.title_pointer([1027, MENU_Y], true).unwrap(), None);
+}
+
+#[test]
+fn pasture_title_click_outside_menu_is_ignored() {
+    let mut screens = Screens::new();
+    screens.enter_title();
+
+    // A press outside every rectangle changes nothing and reports nothing.
+    for (x, y) in [(640, 360), (901, 238), (1153, 238), (1027, 280), (3000, 3000)] {
+        assert_eq!(screens.title_pointer([x, y], true).unwrap(), None, "({x},{y})");
+        assert_eq!(screens.title().selected(), 0);
+    }
+
+    // A hover inside selects; an outside press then neither re-selects nor
+    // dispatches.
+    assert_eq!(screens.title_pointer([1027, 293], true).unwrap(), Some(TitleItem::Data));
+    assert_eq!(screens.title().selected(), 2);
+    assert_eq!(screens.title_pointer([640, 360], true).unwrap(), None);
+    assert_eq!(screens.title().selected(), 2, "a miss keeps the selection");
+
+    // Hovering without a press sets the selection but dispatches nothing.
+    assert_eq!(screens.title_pointer([1027, 548], false).unwrap(), None);
+    assert_eq!(screens.title().selected(), 5);
+}
+
+#[test]
+fn pasture_save_slot_list_roundtrips() {
+    let mut host = Host::default();
+    let system = SystemTable::parse(&synthetic_system()).unwrap();
+    let mut game = GameState::new(system.clone(), CountingHook::default());
+    game.start_campaign();
+    // A DATA slot carries what the day path writes: the rules port section.
+    let blob = SaveBlob::new(system, game.port_bytes());
+
+    // The list is the 21 native records; record 0 is the autosave row.
+    let list = SlotList::scan(&mut host, CLIENT).unwrap();
+    assert_eq!(list.rows().len(), 21);
+    assert_eq!(title::SLOT_ROWS, save::SAVE_DAT_SLOTS);
+    let autosave = list.row(0).unwrap();
+    assert_eq!(autosave.slot, Slot::Autosave);
+    assert_eq!(autosave.label, "DATA  0  -AUTOSAVE-");
+    assert!(!autosave.occupied());
+    assert_eq!(autosave.day_text, NO_DATA);
+    assert_eq!(list.row(3).unwrap().label, "DATA  3");
+    assert_eq!(list.row(20).unwrap().label, "DATA  20");
+    assert!(list.click(21, ListMode::Load).is_err(), "only 21 records exist");
+
+    // An empty record is not loadable (0x423a36) ...
+    assert_eq!(list.click(5, ListMode::Load).unwrap(), None);
+    // ... and is the save destination.
+    let Some(SlotCommand::Save(slot)) = list.click(3, ListMode::Save).unwrap() else {
+        panic!("an empty row must accept a save");
+    };
+    assert_eq!(slot, Slot::Numbered(3));
+    save::write_slot(&mut host, CLIENT, slot, &blob).unwrap();
+
+    // Re-scanning shows the record's day (`+8`) and its label.
+    let list = SlotList::scan(&mut host, CLIENT).unwrap();
+    assert_eq!(list.row(3).unwrap().day, Some(1));
+    assert_eq!(list.row(3).unwrap().day_text, "DAY   1");
+    assert_eq!(list.row(0).unwrap().day_text, NO_DATA, "the autosave is empty");
+
+    // The load direction reads the same record back.
+    let Some(SlotCommand::Load(slot)) = list.click(3, ListMode::Load).unwrap() else {
+        panic!("an occupied row must be loadable");
+    };
+    assert_eq!(slot, Slot::Numbered(3));
+    let reopened = save::read_slot(&mut host, CLIENT, slot).unwrap().unwrap();
+    assert_eq!(reopened, blob);
+
+    // Saving over an occupied record is the unrecovered confirmation: a named
+    // refusal, not a silent overwrite.
+    let text = format!("{:#}", list.click(3, ListMode::Save).unwrap_err());
+    assert!(text.contains("overwrite"), "{text}");
+    assert!(text.contains("0x423a9c"), "{text}");
+
+    // The autosave row writes the ordinary autosave slot.
+    let Some(SlotCommand::Save(slot)) = list.click(0, ListMode::Save).unwrap() else {
+        panic!("the empty autosave row must accept a save");
+    };
+    assert_eq!(slot, Slot::Autosave);
+    save::write_slot(&mut host, CLIENT, slot, &blob).unwrap();
+    let list = SlotList::scan(&mut host, CLIENT).unwrap();
+    assert_eq!(list.row(0).unwrap().day, Some(1));
+    assert_eq!(list.row(0).unwrap().label, "DATA  0  -AUTOSAVE-");
+
+    // Every write landed on the client Save mount; the host double refuses any
+    // owner-level write, so the installation saw zero writes.
+    let writes = host.save.lock().unwrap().writes.clone();
+    assert_eq!(writes.len(), 2);
+    assert!(writes.iter().all(|(mount, _, _)| *mount == Mount::Save));
+    assert_eq!(writes[0].1, "prison_003.sav");
+    assert_eq!(writes[1].1, "prison_autosave.sav");
+    assert_eq!(writes[0].2, blob.snapshot());
+
+    // The DATA screen's return button: [80,200] x [620,670], inclusive.
+    for (x, y) in [(80, 620), (200, 670), (140, 645)] {
+        assert!(SlotList::return_hit(x, y), "({x},{y})");
+    }
+    for (x, y) in [(79, 620), (201, 670), (140, 619), (140, 671)] {
+        assert!(!SlotList::return_hit(x, y), "({x},{y})");
+    }
+}

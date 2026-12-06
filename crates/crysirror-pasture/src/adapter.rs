@@ -21,6 +21,13 @@
 //!   (`crate::rules::RecordBlock::advance`); the day path and its guarded
 //!   autosave stay behind [`PastureVm::begin_day`].
 //! - **story** — the wait/resume seam and the menu hit rectangles.
+//! - **title** — the native screen mode (`0xc4bc2ec`) picks the frame a tick
+//!   draws: the boot phase's terminal store switches to the title (`0x41341`),
+//!   the title frame is `pic\title.tad` plus its five-item menu (`0x44290`,
+//!   `0x43f30`–`0x4440dc`), the DATA entry opens the 21-record list
+//!   (`0x24270`), and the start item either begins a campaign (day = 1 at
+//!   `0x4084c6`, week = 1 at `0x4084e4`) or resumes the autosave record. The
+//!   exit item yields [`VmYield::Halted`].
 //! - **render** — the `DAY   %d` HUD line through the shared text layout and the
 //!   shared scene commands, one submitted frame per admitted tick.
 //! - **audio** — the three native channel groups are the port's mixer channels;
@@ -32,25 +39,27 @@
 //!   client Save mount.
 //!
 //! What stays `Open` is named, never silent: the scene flow that supplies pool
-//! segment ids (`dialogue-sequencing`), the examination flow, and the
-//! per-record update at `0x29480` all fail with the behaviour name and its RVA.
-//! The imported `save.dat` keeps every span the archive does not fix as the
-//! named `Open` of [`crate::save::SLOT_SPANS`]. The day-advance trigger lives
-//! inside the unrecovered flow, so this module exposes the measured day path
-//! instead of inventing a timer or an input binding for it.
+//! segment ids (`dialogue-sequencing`), the examination flow, the per-record
+//! update at `0x29480`, and the gallery/settings screens behind title items 2
+//! and 3 all fail with the behaviour name and its RVA. The imported `save.dat`
+//! keeps every span the archive does not fix as the named `Open` of
+//! [`crate::save::SLOT_SPANS`]. The day-advance trigger lives inside the
+//! unrecovered flow, so this module exposes the measured day path instead of
+//! inventing a timer or an input binding for it.
 
 use crate::{
     audio::{self, Group},
     data::SystemTable,
     input::{self, SampledInput},
     render::{FormatArg, NativeDraw, PicTable, Scene, TextStyle, NATIVE_FACE},
-    rules::{self, DayChange, GameState, OpenRecordHook, HUD_DAY_FORMAT},
-    save::{self, SaveBlob},
+    rules::{self, DayChange, GameState, OpenRecordHook, RecordHook, HUD_DAY_FORMAT},
+    save::{self, SaveBlob, Slot},
     story::{Story, Style},
     text::{self, TextTable},
+    title::{SlotList, TitleItem, TitleScreen},
     vm::{Machine, Tick, TickHooks},
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::{
     path::{Mount, VfsPath},
     service::{buttons, HostServices, InputFrame},
@@ -226,6 +235,146 @@ fn story_style() -> Style {
     }
 }
 
+/// The native screen mode (`0xc4bc2ec`): 0 boot, 1 title, 2 game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Screen {
+    /// Boot (`0x40ed0`, mode 0): the logo fade; the mode's terminal store at
+    /// `0x41341` switches it to the title.
+    Boot,
+    /// Title (`0x44290`, mode 1): the title frame, its menu and the DATA list.
+    Title,
+    /// Game (`0x42db80`, mode 2): the `DAY   %d` HUD over the live rules state.
+    Game,
+}
+
+impl Screen {
+    /// The word the native mode global holds.
+    pub const fn native(self) -> u32 {
+        match self {
+            Screen::Boot => 0,
+            Screen::Title => 1,
+            Screen::Game => 2,
+        }
+    }
+
+    /// The mode's name, for diagnostics.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Screen::Boot => "boot",
+            Screen::Title => "title",
+            Screen::Game => "game",
+        }
+    }
+}
+
+/// The screen machine over the title object and the DATA list.
+///
+/// The native mode is the word at `0xc4bc2ec`; the title object (`0xc4cf5a0`)
+/// carries the 1-based selection and the DATA list object (`0xc4bde84`) the
+/// open list and its direction. This type keeps the same three facts and the
+/// terminal halt flag, and it performs no host work itself: the adapter routes
+/// its returned items through `HostServices`.
+#[derive(Clone, Debug)]
+pub struct Screens {
+    screen: Screen,
+    title: TitleScreen,
+    data: Option<SlotList>,
+    halted: bool,
+}
+
+impl Default for Screens {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Screens {
+    /// Boot state: mode 0, nothing selected, no list open.
+    pub const fn new() -> Self {
+        Self {
+            screen: Screen::Boot,
+            title: TitleScreen::new(),
+            data: None,
+            halted: false,
+        }
+    }
+
+    /// The current mode.
+    pub const fn screen(&self) -> Screen {
+        self.screen
+    }
+
+    /// The title object.
+    pub const fn title(&self) -> &TitleScreen {
+        &self.title
+    }
+
+    /// The open DATA list, if any.
+    pub fn data(&self) -> Option<&SlotList> {
+        self.data.as_ref()
+    }
+
+    /// Whether the exit item has halted the session.
+    pub const fn halted(&self) -> bool {
+        self.halted
+    }
+
+    /// The boot mode's terminal store: `mov dword ptr [0xc4bc2ec], 1` at
+    /// `0x41341`, followed by clearing the title object with `0x407190`
+    /// (`0x4134b`).
+    pub fn enter_title(&mut self) {
+        self.screen = Screen::Title;
+        self.title.clear();
+    }
+
+    /// The game stores (`0x408381`, `0x408578`): enter the game and leave the
+    /// DATA list.
+    pub fn enter_game(&mut self) {
+        self.screen = Screen::Game;
+        self.data = None;
+    }
+
+    /// The exit item (`0x4440fe`: `exit(0)`).
+    pub fn halt(&mut self) {
+        self.halted = true;
+    }
+
+    /// Hover and click routing of the title menu (`0x43f30`–`0x4440dc`).
+    ///
+    /// Hover stores the 1-based selection even without a press; a click on an
+    /// item returns it for the adapter to carry out. Only the title mode runs
+    /// the menu (`0x408142` calls the update from the controller's title
+    /// branch); while the DATA list is open the title menu is not updated
+    /// either (`0x43f05` branches to the DATA input), so both report nothing.
+    pub fn title_pointer(&mut self, pointer: [i32; 2], pressed: bool) -> Result<Option<TitleItem>> {
+        if self.screen != Screen::Title || self.data.is_some() {
+            return Ok(None);
+        }
+        self.title.hover(pointer[0], pointer[1]);
+        if pressed {
+            self.title.click(pointer[0], pointer[1])
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Item 1 (`0x444004`–`0x444076`): open the DATA list in load mode
+    /// (`0xc4bde84 = 1`) with every list state cleared. The title object's
+    /// selection is left as it is; the return button clears it
+    /// (`0x444256`).
+    pub fn open_data(&mut self, list: SlotList) {
+        self.data = Some(list);
+    }
+
+    /// The list's return button (`0x4441d8`–`0x444256`): close the list and
+    /// clear the menu state and the selection. Returns whether a list was open.
+    pub fn close_data(&mut self) -> bool {
+        let open = self.data.take().is_some();
+        self.title.clear();
+        open
+    }
+}
+
 /// One booted session.
 #[derive(Debug)]
 struct Session {
@@ -233,6 +382,8 @@ struct Session {
     /// The pool rebuilt from the user's executable; ids are segment RVAs.
     text: TextTable,
     scene: Scene,
+    /// The screen mode and the title/DATA screens (`0xc4bc2ec`).
+    screens: Screens,
     /// Title archive the executable digest selected (`text::title_archive`).
     title: &'static str,
     /// SHA-256 of the executable this session booted from.
@@ -301,6 +452,9 @@ impl PastureVm {
             machine: Machine::new(Stage::new(system)),
             text: table,
             scene: Scene::new(self.client, pics),
+            // Boot starts in the native boot mode; the first admitted tick
+            // reaches the title (`0x41341`).
+            screens: Screens::new(),
             title,
             digest,
             pictures,
@@ -308,7 +462,15 @@ impl PastureVm {
         Ok(())
     }
 
-    /// One native tick: input poll, rules, story, then the submitted frame.
+    /// One native tick: input poll, rules, story, then the frame the current
+    /// screen mode draws.
+    ///
+    /// The mode machine is the native `0xc4bc2ec` dispatch (`0x25b20`):
+    /// mode 0 runs the boot update and its terminal store switches to the
+    /// title (`0x41341`); mode 1 draws the title frame (`0x44290`) or, with the
+    /// DATA list open, its background and the list routing; mode 2 draws the
+    /// `DAY   %d` HUD. A session halted by the title's exit item keeps yielding
+    /// [`VmYield::Halted`] without advancing.
     fn step_inner(
         &mut self,
         host: &mut dyn HostServices,
@@ -323,14 +485,81 @@ impl PastureVm {
             .as_mut()
             .expect("a session that just booted is present");
         let Session {
-            machine, scene, ..
+            machine,
+            scene,
+            screens,
+            ..
         } = session;
+        if screens.halted() {
+            return Ok(VmYield::Halted);
+        }
         let outcome = machine.step(host, input, budget)?;
         if outcome == VmYield::BudgetExhausted {
             return Ok(outcome);
         }
-        // The host-facing half of the tick: the HUD line and the frame commit.
-        draw_hud(machine.hooks(), scene, host)?;
+        let sampled = machine.hooks().sampled;
+        let pressed = sampled.pressed & buttons::MOUSE_LEFT != 0;
+        match screens.screen() {
+            // Mode 0's terminal store; the title frame starts next tick.
+            Screen::Boot => screens.enter_title(),
+            Screen::Title => {
+                if screens.data().is_some() {
+                    let on_return = pressed
+                        && SlotList::return_hit(sampled.pointer[0], sampled.pointer[1]);
+                    if on_return {
+                        screens.close_data();
+                    }
+                } else if let Some(item) = screens.title_pointer(sampled.pointer, pressed)? {
+                    match item {
+                        // Item 0 goes through the controller `0x408100`
+                        // (state 2 / target 1 / destination 0): an empty
+                        // autosave record starts a campaign, an occupied one
+                        // resumes it.
+                        TitleItem::Start => {
+                            start_or_continue(host, self.client, machine, screens)?;
+                        }
+                        // Item 1: the DATA list in load mode (`0xc4bde84 = 1`).
+                        TitleItem::Data => {
+                            let list = SlotList::scan(host, self.client)?;
+                            screens.open_data(list);
+                        }
+                        // Item 2: controller destination 2 (`0x4082d6`); the
+                        // gallery screen itself is unrecovered.
+                        TitleItem::Gallery => bail!(
+                            "Open: the gallery screen behind title item 2 is not recovered \
+                             (controller destination 2 @ 0x444078, screen 0x4082d6, block \
+                             0xc4ceec8)"
+                        ),
+                        // Item 3: menu state 4 (`0x444095`); the settings screen
+                        // itself is unrecovered.
+                        TitleItem::Settings => bail!(
+                            "Open: the settings screen behind title item 3 is not recovered \
+                             (menu state 4 @ 0x444095)"
+                        ),
+                        // Item 4: `exit(0)` (`0x4440fe`).
+                        TitleItem::Quit => screens.halt(),
+                    }
+                }
+            }
+            Screen::Game => {}
+        }
+        if screens.halted() {
+            return Ok(VmYield::Halted);
+        }
+        match screens.screen() {
+            Screen::Boot => unreachable!("the boot mode switched to the title above"),
+            Screen::Title => {
+                if screens.data().is_some() {
+                    // The DATA screen's own containers are not part of this
+                    // leaf; the title art stays behind the list.
+                    screens.title().draw_background(scene, host)?;
+                } else {
+                    screens.title().draw(scene, host)?;
+                }
+                scene.finish(host)?;
+            }
+            Screen::Game => draw_hud(machine.hooks(), scene, host)?,
+        }
         if machine.hooks().waiting() {
             return Ok(VmYield::WaitForInput);
         }
@@ -349,16 +578,79 @@ impl PastureVm {
         if self.session.is_none() {
             self.boot(host)?;
         }
-        let game = &mut self
+        let session = self
             .session
             .as_mut()
-            .expect("a session that just booted is present")
+            .expect("a session that just booted is present");
+        ensure!(
+            session.screens.screen() == Screen::Game,
+            "Pasture day path 0x27b17 runs in game mode (0xc4bc2ec = 2); the screen \
+             is {} ({})",
+            session.screens.screen().name(),
+            session.screens.screen().native()
+        );
+        let (change, _slot) = session
             .machine
             .hooks_mut()
-            .game;
-        let (change, _slot) = game.advance_day(host, self.client)?;
+            .game
+            .advance_day(host, self.client)?;
         Ok(change)
     }
+}
+
+/// What the title's start item found on the autosave record.
+#[derive(Debug)]
+pub enum StartOutcome {
+    /// The autosave record was empty (day 0): a new campaign started.
+    NewCampaign,
+    /// The autosave record carried a day: it was loaded, and its `system.dat`
+    /// still has to replace the live table.
+    Resumed(SaveBlob),
+}
+
+/// The start item's policy (`0x40828e` reads `0xc4becb0`, record 0's day, i.e.
+/// the autosave record): empty means new game (`0x408369`: day = 1 at
+/// `0x4084c6`, week = 1 at `0x4084e4`), occupied means continue (`0x40856a`
+/// copies the selected record over the live block).
+///
+/// The design's §08.14 item 6 leaves the exact branch condition unproven and
+/// requires this declaration: empty means new game, occupied means continue.
+pub fn start_game<H: RecordHook>(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    game: &mut GameState<H>,
+) -> Result<StartOutcome> {
+    match save::read_slot(host, client, Slot::Autosave)? {
+        Some(blob) if saved_day(&blob)? > 0 => {
+            game.restore_port(&blob.port)?;
+            Ok(StartOutcome::Resumed(blob))
+        }
+        _ => {
+            game.start_campaign();
+            Ok(StartOutcome::NewCampaign)
+        }
+    }
+}
+
+/// The start arm on the live session: `start_game` plus the resumed table.
+fn start_or_continue(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+) -> Result<()> {
+    match start_game(host, client, &mut machine.hooks_mut().game)? {
+        StartOutcome::Resumed(blob) => machine.hooks_mut().replace_system(blob.system)?,
+        StartOutcome::NewCampaign => {}
+    }
+    screens.enter_game();
+    Ok(())
+}
+
+/// The day word of one saved slot; the slot blob carries the rules port
+/// section, whose first word is the day counter (`GameState::port_bytes`).
+fn saved_day(blob: &SaveBlob) -> Result<u32> {
+    rules::port_day(&blob.port)
 }
 
 /// The HUD line and the frame commit for one admitted tick.
@@ -416,8 +708,9 @@ impl VmAdapter for PastureVm {
     }
 
     /// The `system.dat` blob plus the machine section: tick ordinal, day
-    /// counter, pass count and the record block. Host-side resources (uploaded
-    /// images, glyph caches, audio voices) are never part of it.
+    /// counter, week word, pass count and the record block. Host-side resources
+    /// (uploaded images, glyph caches, audio voices) and the screen mode are
+    /// never part of it.
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
         let Some(session) = &self.session else {
             return Err(Error::Unsupported(
@@ -430,7 +723,11 @@ impl VmAdapter for PastureVm {
     }
 
     /// Validates the whole blob before replacing anything: a foreign, truncated
-    /// or malformed snapshot leaves the live session exactly as it was.
+    /// or malformed snapshot leaves the live session exactly as it was. The
+    /// screen mode is presentation state the native records do not carry
+    /// (`0xc4bc2ec` lies outside the saveable block at `0xc4bc318`), so the
+    /// restored session returns to the boot mode and reaches the title on its
+    /// next admitted tick.
     fn restore(&mut self, bytes: &[u8]) -> crysirror_core::Result<()> {
         let blob = SaveBlob::restore(bytes).map_err(host_error)?;
         let Some(session) = &mut self.session else {
@@ -444,6 +741,7 @@ impl VmAdapter for PastureVm {
             .hooks_mut()
             .replace_system(blob.system)
             .map_err(host_error)?;
+        session.screens = Screens::new();
         Ok(())
     }
 
@@ -500,7 +798,9 @@ impl VmAdapter for PastureVm {
                 "canvas": self.config.canvas,
                 "booted": true,
                 "tick": session.machine.ticks(),
+                "screen": session.screens.screen().name(),
                 "day": session.machine.hooks().game.day().day(),
+                "week": session.machine.hooks().game.week(),
                 "passes": session.machine.hooks().game.passes(),
                 "records": rules::RECORD_COUNT,
                 "pool_segments": session.text.len(),

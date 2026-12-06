@@ -105,6 +105,27 @@ those bytes into the port's `GameState` is the residual scope.
   executed, and nothing here is a screen or audio observation.
 - One title archive only. The engine's other titles share the format layer, not
   the RVA tables, rules or save layout; they need their own archive.
+- The session starts on the native screen mode `0xc4bc2ec`: boot (0) switches
+  to the title (1) on its terminal store, the title draws `pic\title.tad`
+  segments 0/1 and the five bar segments 3–7, and the game (2) draws the
+  `DAY   %d` HUD. The title menu maps hits at `x in [902,1152]` and `y`
+  within `+/-30` of `238 + 85i`; item 0 starts or resumes, item 1 opens the
+  DATA list, and item 4 halts the session. Items 2 (gallery) and 3 (settings)
+  are named `Open` failures: their screens are not recovered. The menu labels
+  are bar textures (no text is stored), the `V1.01` version text is not drawn
+  (its literal+colour text family is not one of the ported `wsprintfW` sites),
+  and arrow-key navigation is not driven because the program polls no arrow
+  key. The new-game start is day = 1 (`0x4084c6`) and week = 1 (`0x4084e4`);
+  "continue" resumes the autosave record when its day word is non-zero, the
+  branch declaration the design's §08.14 item 6 requires.
+- The DATA list reads the 21 `0xC18` records' day word and their
+  `DATA  %d ( -AUTOSAVE-)` labels; record 0 is the autosave slot
+  (`0x424b95`). Clicks route through the list model (load an occupied record,
+  save into an empty one) and land on `Mount::Save` only. The list's row
+  geometry, its own container art (`pic\menu\{sys,end,gal}.tad`), and the
+  occupied-slot overwrite confirmation (`0x423a9c`–`0x423ae8`) are not
+  recovered, so the screen presents over the title art and a save over an
+  occupied record fails by name instead of overwriting.
 - `Open` rows, each failing by name and RVA: `dialogue-sequencing` (the scene
   flow that supplies pool segment ids), `examination-flow` (recorded in
   [`SATD.md`](SATD.md)), and the per-record update at `0x29480`. The imported

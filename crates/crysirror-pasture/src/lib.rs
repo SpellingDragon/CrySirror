@@ -13,4 +13,5 @@ pub mod rules;
 pub mod save;
 pub mod story;
 pub mod text;
+pub mod title;
 pub mod vm;
