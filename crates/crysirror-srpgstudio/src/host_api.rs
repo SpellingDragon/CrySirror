@@ -680,9 +680,9 @@ pub const ROOT_MEMBERS: &[RootMember] = &[
         ResultClass::Object,
         Dependency::Unset,
         "type library IRootItem slot 67 (vtable 0x0128) declares getGraphicsManager([RetVal] manager As Object*); shapes [0]; 53 call sites in 18 units; e.g. attack\\attack_commonbattle.js:962",
-        "handler 0x4265C0 copies the interface at [0x5032A8] with AddRef; the port models no graphics manager",
-        Status::Open,
-        SATD_ROOT_OPEN,
+        "Object: handler 0x4265C0 copies the interface at [0x5032A8]; the title path's drawable subset (drawText/drawCharText/drawTextRange/createCacheGraphics/setRenderCache/resetRenderCache) answers through the per-frame DrawList of src/draw.rs. fill/fillRange have no Visual variant (ADR 0105) and the cache pixel effects (setColor/drawParts) stay unread, so those members fail by name",
+        Status::Handled,
+        "",
     ),
     root_row(
         "getHpDecoration",

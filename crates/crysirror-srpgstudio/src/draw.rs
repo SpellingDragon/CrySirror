@@ -1,0 +1,945 @@
+// SPDX-License-Identifier: MPL-2.0
+//! The draw-side object graph and the per-frame `DrawList`.
+//!
+//! The title path reaches the screen through `root.getGraphicsManager()`
+//! (`0x4265C0`), `root.queryTextUI` (`0x427320`) and `root.queryUI` (`0x4272D0`):
+//! the scripts draw into a `GraphicsManager`, optionally redirect it into a
+//! cache graphics object, and the native renderer presents whatever the frame
+//! left behind. The port models the same objects as Boa objects whose native
+//! methods write a **per-frame draw list** rather than calling the host per
+//! draw; [`DrawState::commit`] then sends one `PutVisual`/`RemoveVisual` diff
+//! through `host.submit`.
+//!
+//! What each call means here is the part of its native contract that is read:
+//!
+//! * text methods (`drawText`, `drawCharText`, `drawTextRange`) become
+//!   [`Visual::Text`] with the target range as bounds and the font/layout from
+//!   the caller;
+//! * `createCacheGraphics` returns an op-list cache: drawing into it records
+//!   the same operations, a cache `draw` replays them translated, and a cache
+//!   `drawStretchParts` over a single picture record becomes one stretched
+//!   [`Visual::Sprite`];
+//! * `fill`/`fillRange` have no `Visual` variant in the shared scene model, so
+//!   they fail by name and the gap is registered (ADR 0105);
+//! * `drawParts`, `setColor` and the other pixel effects of a cache belong to
+//!   the unread pixel semantics (`docs/native-api/srpgstudio.md`), so they
+//!   fail by name too.
+//!
+//! The objects are built per call and reach the shared state through a
+//! thread-local lend, because a Boa native closure cannot capture an `Rc`. The
+//! lend is exclusive and `!Send` exactly like the script host's host lend.
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use anyhow::{Result, anyhow, bail};
+use boa_engine::{Context, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction};
+use boa_engine::object::FunctionObjectBuilder;
+use boa_engine::object::JsObject;
+use crysirror_core::{
+    path::{Mount, VfsPath},
+    service::{HostServices, SIMPLE_TEXT_LAYOUT, UNWRAPPED_TEXT_LAYOUT},
+    state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode},
+};
+
+/// One drawing operation of the current frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Op {
+    Text(TextRun),
+    Sprite(Sprite),
+}
+
+impl Op {
+    /// `(kind, name)` the stable object id is derived from.
+    fn named(&self) -> (&'static str, String) {
+        match self {
+            Op::Text(run) => ("text", run.text.clone()),
+            Op::Sprite(sprite) => ("sprite", sprite.asset.relative().to_string()),
+        }
+    }
+
+    fn visual(&self) -> Visual {
+        match self {
+            Op::Text(run) => Visual::Text(run.clone()),
+            Op::Sprite(sprite) => Visual::Sprite(sprite.clone()),
+        }
+    }
+}
+
+/// One cache graphics object: width/height and the operations drawn into it.
+#[derive(Debug)]
+struct Cache {
+    width: i32,
+    height: i32,
+    ops: Vec<Op>,
+}
+
+/// The frame's draw list and the last committed visual set.
+#[derive(Debug, Default)]
+pub struct DrawState {
+    /// Screen operations of the frame being built.
+    ops: Vec<Op>,
+    /// Render-target stack: empty is the screen, the top cache id receives the
+    /// next operation (`setRenderCache` / `resetRenderCache`).
+    target: Vec<u32>,
+    caches: BTreeMap<u32, Cache>,
+    next_cache: u32,
+    /// Visuals of the last committed frame, keyed by the stable object id.
+    committed: BTreeMap<u32, VisualNode>,
+    /// Frames committed with at least one command.
+    commits: u64,
+}
+
+impl DrawState {
+    /// Start a frame: the previous frame's operations are not inherited.
+    pub fn begin_frame(&mut self) {
+        self.ops.clear();
+        self.target.clear();
+    }
+
+    /// Committed frames so far.
+    pub fn commits(&self) -> u64 {
+        self.commits
+    }
+
+    /// The visuals the last commit left on screen.
+    pub fn visuals(&self) -> &BTreeMap<u32, VisualNode> {
+        &self.committed
+    }
+
+    /// Append one operation to the current render target.
+    fn push(&mut self, op: Op) -> Result<()> {
+        match self.target.last() {
+            None => self.ops.push(op),
+            Some(id) => {
+                let cache = self
+                    .caches
+                    .get_mut(id)
+                    .ok_or_else(|| anyhow!("srpgstudio draw: cache {id} is not open"))?;
+                if op.bounds_fits(cache.width, cache.height) {
+                    cache.ops.push(op);
+                } else {
+                    // The native renderer clips; the op list has no clipping
+                    // plane yet, so an out-of-cache draw is a named failure
+                    // instead of silently leaving the cache.
+                    bail!(
+                        "srpgstudio draw: an operation outside the {0}x{1} cache is not clipped by \
+                         this port yet",
+                        cache.width,
+                        cache.height
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Commit the frame as one visual diff, or keep the previous frame when
+    /// nothing was drawn.
+    ///
+    /// Returns whether a submit carried commands. A frame with no operations
+    /// is not submitted at all: the previous frame stays on screen, which is
+    /// the design's "空帧不提交（保留上一帧）" rule.
+    pub fn commit(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+    ) -> Result<bool> {
+        if self.ops.is_empty() {
+            return Ok(false);
+        }
+        let mut next = BTreeMap::new();
+        let mut occurrences: BTreeMap<(String, &'static str), u32> = BTreeMap::new();
+        for (order, op) in self.ops.iter().enumerate() {
+            let (kind, name) = op.named();
+            let occurrence = occurrences.entry((name.clone(), kind)).or_insert(0);
+            let id = stable_id(kind, &name, *occurrence);
+            *occurrence += 1;
+            next.insert(
+                id,
+                VisualNode {
+                    z: order as i32,
+                    visual: op.visual(),
+                },
+            );
+        }
+        let mut commands = Vec::new();
+        for (id, node) in &next {
+            if self.committed.get(id) != Some(node) {
+                commands.push(Command::PutVisual {
+                    id: *id,
+                    node: node.clone(),
+                });
+            }
+        }
+        for id in self.committed.keys() {
+            if !next.contains_key(id) {
+                commands.push(Command::RemoveVisual { id: *id });
+            }
+        }
+        let changed = !commands.is_empty();
+        if changed {
+            host.submit(client, &commands)?;
+            self.commits = self.commits.saturating_add(1);
+        }
+        self.committed = next;
+        Ok(changed)
+    }
+}
+
+impl Op {
+    /// Whether the operation's bounds lie inside a `width` x `height` cache.
+    fn bounds_fits(&self, width: i32, height: i32) -> bool {
+        let rect = match self {
+            Op::Text(run) => run.bounds,
+            Op::Sprite(sprite) => sprite.bounds,
+        };
+        rect.x >= 0
+            && rect.y >= 0
+            && i64::from(rect.x) + i64::from(rect.width) <= i64::from(width)
+            && i64::from(rect.y) + i64::from(rect.height) <= i64::from(height)
+    }
+}
+
+/// FNV-1a over `(kind, name, occurrence)`: a stable id for equal frames.
+fn stable_id(kind: &str, name: &str, occurrence: u32) -> u32 {
+    let mut hash: u32 = 0x811C_9DC5;
+    for byte in kind.bytes().chain([0]).chain(name.bytes()).chain([0]) {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    for byte in occurrence.to_le_bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+thread_local! {
+    /// The draw state lent for the script call on this thread.
+    static DRAW: RefCell<Option<Rc<RefCell<DrawState>>>> = const { RefCell::new(None) };
+}
+
+/// Lends one draw state to the evaluator until dropped; restores the previous.
+pub struct DrawScope {
+    previous: Option<Rc<RefCell<DrawState>>>,
+}
+
+/// Lend `state` for the following script calls on this thread.
+pub fn lend(state: Rc<RefCell<DrawState>>) -> DrawScope {
+    let previous = DRAW.with(|slot| slot.replace(Some(state)));
+    DrawScope { previous }
+}
+
+impl Drop for DrawScope {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        DRAW.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+fn with_state<R>(f: impl FnOnce(&mut DrawState) -> Result<R>) -> Result<R> {
+    let Some(state) = DRAW.with(|slot| slot.borrow().clone()) else {
+        bail!("srpgstudio draw: a drawing call ran with no draw state lent");
+    };
+    f(&mut state.borrow_mut())
+}
+
+fn named(message: impl Into<String>) -> JsValue {
+    JsValue::from(JsString::from(message.into()))
+}
+
+fn throw(message: impl Into<String>) -> JsError {
+    JsNativeError::error().with_message(message.into()).into()
+}
+
+fn number_arg(
+    args: &[JsValue],
+    index: usize,
+    method: &str,
+    ctx: &mut Context,
+) -> JsResult<f64> {
+    let value = args.get(index).cloned().unwrap_or_default();
+    match value.to_number(ctx) {
+        Ok(number) if number.is_finite() => Ok(number),
+        _ => Err(throw(format!(
+            "srpgstudio draw: {method} argument {} is not a finite number",
+            index + 1
+        ))),
+    }
+}
+
+fn int_arg(args: &[JsValue], index: usize, method: &str, ctx: &mut Context) -> JsResult<i32> {
+    Ok(number_arg(args, index, method, ctx)? as i32)
+}
+
+fn text_arg(
+    args: &[JsValue],
+    index: usize,
+    method: &str,
+    ctx: &mut Context,
+) -> JsResult<String> {
+    let value = args.get(index).cloned().unwrap_or_default();
+    value
+        .to_string(ctx)
+        .map(|text| text.to_std_string_escaped())
+        .map_err(|_| throw(format!("srpgstudio draw: {method} argument {} is not a string", index + 1)))
+}
+
+/// The font argument: an object with the name and pixel size the TextUI record
+/// carries. A bare value has no size, and a zero size cannot be a `Visual::Text`.
+fn font_arg(
+    args: &[JsValue],
+    index: usize,
+    method: &str,
+    ctx: &mut Context,
+) -> JsResult<(String, u16)> {
+    let value = args.get(index).cloned().unwrap_or_default();
+    let Some(object) = value.as_object() else {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a font object at argument {} (a TextUI record's \
+             font), got a non-object",
+            index + 1
+        )));
+    };
+    let name = object
+        .get(JsString::from("name"), ctx)
+        .and_then(|name| name.to_string(ctx))
+        .map(|name| name.to_std_string_escaped())
+        .map_err(|_| throw(format!("srpgstudio draw: {method} font has no readable name")))?;
+    let size = object
+        .get(JsString::from("size"), ctx)
+        .ok()
+        .and_then(|size| size.to_number(ctx).ok())
+        .unwrap_or(0.0);
+    if name.is_empty() || !(1.0..=512.0).contains(&size) {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} font must carry a name and a size in 1..=512, got \
+             {name:?} / {size}"
+        )));
+    }
+    Ok((name, size as u16))
+}
+
+fn color_arg(args: &[JsValue], index: usize, method: &str, ctx: &mut Context) -> JsResult<Color> {
+    let value = int_arg(args, index, method, ctx)? as u32;
+    let alpha = if args.len() > index + 1 {
+        int_arg(args, index + 1, method, ctx)?.clamp(0, 255) as u8
+    } else {
+        255
+    };
+    Ok(Color([
+        ((value >> 16) & 0xFF) as u8,
+        ((value >> 8) & 0xFF) as u8,
+        (value & 0xFF) as u8,
+        alpha,
+    ]))
+}
+
+/// One text run; `width`/`height` are the target range.
+fn text_run(
+    text: String,
+    bounds: Rect,
+    color: Color,
+    font: (String, u16),
+    layout: &str,
+) -> JsResult<TextRun> {
+    if bounds.width == 0 || bounds.height == 0 {
+        return Err(throw(
+            "srpgstudio draw: a text range with a zero extent has no Visual shape",
+        ));
+    }
+    Ok(TextRun {
+        text,
+        font: font.0,
+        size_px: font.1,
+        bounds,
+        color,
+        layout_profile: layout.to_string(),
+    })
+}
+
+/// Build the `root.getGraphicsManager()` object.
+///
+/// Only the members the title path reaches are established; each one writes the
+/// per-frame draw list. The members with no shared shape fail by name.
+pub fn graphics_manager(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let methods: [(&str, NativeFunction); 8] = [
+        ("drawText", NativeFunction::from_copy_closure(draw_text)),
+        ("drawCharText", NativeFunction::from_copy_closure(draw_char_text)),
+        ("drawTextRange", NativeFunction::from_copy_closure(draw_text_range)),
+        ("fill", NativeFunction::from_copy_closure(fill)),
+        ("fillRange", NativeFunction::from_copy_closure(fill_range)),
+        (
+            "createCacheGraphics",
+            NativeFunction::from_copy_closure(create_cache_graphics),
+        ),
+        ("setRenderCache", NativeFunction::from_copy_closure(set_render_cache)),
+        (
+            "resetRenderCache",
+            NativeFunction::from_copy_closure(reset_render_cache),
+        ),
+    ];
+    for (name, function) in methods {
+        object
+            .set(
+                JsString::from(name),
+                FunctionObjectBuilder::new(ctx.realm(), function)
+                    .name(JsString::from(name))
+                    .length(0)
+                    .build(),
+                false,
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: GraphicsManager.{name}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+/// `drawText(x, y, text, length, color, alpha, font)`.
+fn draw_text(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.drawText";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let text = text_arg(args, 2, method, ctx)?;
+    let length = int_arg(args, 3, method, ctx)?;
+    let color = color_arg(args, 4, method, ctx)?;
+    let (font_name, size) = font_arg(args, 6, method, ctx)?;
+    let chars = text.chars().count() as i32;
+    let count = if (0..chars).contains(&length) { length } else { chars };
+    let width = (count * i32::from(size)).max(1) as u32;
+    let run = text_run(
+        text,
+        Rect {
+            x,
+            y,
+            width,
+            height: u32::from(size),
+        },
+        color,
+        (font_name, size),
+        UNWRAPPED_TEXT_LAYOUT,
+    )?;
+    with_state(|state| state.push(Op::Text(run)))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// `drawCharText(x, y, text, count, color, alpha, font)`.
+fn draw_char_text(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.drawCharText";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let text = text_arg(args, 2, method, ctx)?;
+    let count = int_arg(args, 3, method, ctx)?;
+    let color = color_arg(args, 4, method, ctx)?;
+    let (font_name, size) = font_arg(args, 6, method, ctx)?;
+    let chars: String = text.chars().take(count.max(0) as usize).collect();
+    let width = (chars.chars().count() as i32 * i32::from(size)).max(1) as u32;
+    let run = text_run(
+        chars,
+        Rect {
+            x,
+            y,
+            width,
+            height: u32::from(size),
+        },
+        color,
+        (font_name, size),
+        UNWRAPPED_TEXT_LAYOUT,
+    )?;
+    with_state(|state| state.push(Op::Text(run)))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// `drawTextRange(x, y, width, height, format, text, length, color, alpha, font)`.
+fn draw_text_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.drawTextRange";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    let _format = int_arg(args, 4, method, ctx)?;
+    let text = text_arg(args, 5, method, ctx)?;
+    let color = color_arg(args, 7, method, ctx)?;
+    let (font_name, size) = font_arg(args, 9, method, ctx)?;
+    let run = text_run(
+        text,
+        Rect {
+            x,
+            y,
+            width: u32::try_from(width)
+                .map_err(|_| throw(format!("srpgstudio draw: {method} width {width} is negative")))?,
+            height: u32::try_from(height).map_err(|_| {
+                throw(format!("srpgstudio draw: {method} height {height} is negative"))
+            })?,
+        },
+        color,
+        (font_name, size),
+        SIMPLE_TEXT_LAYOUT,
+    )?;
+    with_state(|state| state.push(Op::Text(run)))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// `fill(color)`: no `Visual` variant exists for a solid fill.
+fn fill(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(throw(
+        "srpgstudio draw: GraphicsManager.fill has no Visual variant in the shared scene \
+         model; the gap is registered with ADR 0105 and nothing is drawn",
+    ))
+}
+
+/// `fillRange(...)`: same gap as [`fill`].
+fn fill_range(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(throw(
+        "srpgstudio draw: GraphicsManager.fillRange has no Visual variant in the shared scene \
+         model; the gap is registered with ADR 0105 and nothing is drawn",
+    ))
+}
+
+/// `createCacheGraphics(width, height)`.
+fn create_cache_graphics(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let method = "GraphicsManager.createCacheGraphics";
+    let width = int_arg(args, 0, method, ctx)?;
+    let height = int_arg(args, 1, method, ctx)?;
+    if width <= 0 || height <= 0 || width > 8192 || height > 8192 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive size up to 8192, got {width}x{height}"
+        )));
+    }
+    let id = with_state(|state| {
+        let id = state.next_cache;
+        state.next_cache += 1;
+        state.caches.insert(
+            id,
+            Cache {
+                width,
+                height,
+                ops: Vec::new(),
+            },
+        );
+        Ok(id)
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    cache_object(ctx, id)
+}
+
+/// `setRenderCache(cache)`.
+fn set_render_cache(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.setRenderCache";
+    let id = cache_arg(args, 0, method, ctx)?;
+    with_state(|state| {
+        if !state.caches.contains_key(&id) {
+            bail!("the cache {id} is not open");
+        }
+        state.target.push(id);
+        Ok(())
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// `resetRenderCache()`.
+fn reset_render_cache(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    with_state(|state| {
+        state.target.clear();
+        Ok(())
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// The cache id a cache object carries under `__cache`.
+fn cache_arg(args: &[JsValue], index: usize, method: &str, ctx: &mut Context) -> JsResult<u32> {
+    let value = args.get(index).cloned().unwrap_or_default();
+    let Some(object) = value.as_object() else {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a cache graphics object at argument {}, got a \
+             non-object",
+            index + 1
+        )));
+    };
+    let id = object
+        .get(JsString::from("__cache"), ctx)
+        .ok()
+        .and_then(|value| value.to_number(ctx).ok())
+        .unwrap_or(-1.0);
+    if !(0.0..=u32::MAX as f64).contains(&id) {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a cache graphics object at argument {}, got an \
+             object without a cache id",
+            index + 1
+        )));
+    }
+    Ok(id as u32)
+}
+
+/// Build one cache graphics object for cache `id`.
+pub fn cache_object(ctx: &mut Context, id: u32) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let methods: [(&str, NativeFunction); 6] = [
+        ("draw", NativeFunction::from_copy_closure(cache_draw)),
+        (
+            "drawStretchParts",
+            NativeFunction::from_copy_closure(cache_draw_stretch_parts),
+        ),
+        (
+            "isCacheAvailable",
+            NativeFunction::from_copy_closure(cache_is_available),
+        ),
+        ("setColor", NativeFunction::from_copy_closure(cache_set_color)),
+        ("drawParts", NativeFunction::from_copy_closure(cache_draw_parts)),
+        (
+            "getName",
+            NativeFunction::from_copy_closure(cache_name),
+        ),
+    ];
+    for (name, function) in methods {
+        object
+            .set(
+                JsString::from(name),
+                FunctionObjectBuilder::new(ctx.realm(), function)
+                    .name(JsString::from(name))
+                    .length(0)
+                    .build(),
+                false,
+                ctx,
+            )
+            .map_err(|error| throw(format!("srpgstudio draw: cache graphics .{name}: {error}")))?;
+    }
+    object
+        .define_property_or_throw(
+            JsString::from("__cache"),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(JsValue::from(f64::from(id)))
+                .writable(false)
+                .enumerable(false)
+                .configurable(false),
+            ctx,
+        )
+        .map_err(|error| throw(format!("srpgstudio draw: cache graphics id: {error}")))?;
+    Ok(object.into())
+}
+
+/// `cache.draw(x, y)`.
+fn cache_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "cache.draw";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let id = receiver_cache(this, ctx)?;
+    let ops = with_state(|state| {
+        let Some(cache) = state.caches.get(&id) else {
+            bail!("the cache {id} is not open");
+        };
+        Ok(cache.ops.clone())
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    with_state(|state| {
+        for op in ops {
+            let shifted = match op {
+                Op::Text(mut run) => {
+                    run.bounds.x += x;
+                    run.bounds.y += y;
+                    Op::Text(run)
+                }
+                Op::Sprite(mut sprite) => {
+                    sprite.bounds.x += x;
+                    sprite.bounds.y += y;
+                    Op::Sprite(sprite)
+                }
+            };
+            state.push(shifted)?;
+        }
+        Ok(())
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// `cache.drawStretchParts(x, y, width, height, sx, sy, sw, sh)`.
+fn cache_draw_stretch_parts(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let method = "cache.drawStretchParts";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
+        )));
+    }
+    let _source = (
+        int_arg(args, 4, method, ctx)?,
+        int_arg(args, 5, method, ctx)?,
+        int_arg(args, 6, method, ctx)?,
+        int_arg(args, 7, method, ctx)?,
+    );
+    let id = receiver_cache(_this, ctx)?;
+    let ops = with_state(|state| {
+        let Some(cache) = state.caches.get(&id) else {
+            bail!("the cache {id} is not open");
+        };
+        Ok(cache.ops.clone())
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    with_state(|state| {
+        match ops.as_slice() {
+            [Op::Sprite(sprite)] => {
+                let stretched = Sprite {
+                    asset: sprite.asset.clone(),
+                    bounds: Rect {
+                        x,
+                        y,
+                        width: width as u32,
+                        height: height as u32,
+                    },
+                    tint: sprite.tint,
+                };
+                state.push(Op::Sprite(stretched))
+            }
+            ops if ops.iter().all(|op| matches!(op, Op::Text(_))) => {
+                for op in ops {
+                    if let Op::Text(run) = op {
+                        let mut shifted = run.clone();
+                        shifted.bounds.x += x;
+                        shifted.bounds.y += y;
+                        state.push(Op::Text(shifted))?;
+                    }
+                }
+                Ok(())
+            }
+            _ => bail!(
+                "srpgstudio draw: {method} over a cache with mixed picture and text content \
+                 has no established visual shape"
+            ),
+        }
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// The cache id of the current receiver.
+///
+/// Boa's native functions receive the receiver as `this`; a cache method is
+/// always called as `cache.method(...)`, so `this` carries the id. The value is
+/// stored under `__cache` when the cache object is built.
+fn receiver_cache(this: &JsValue, ctx: &mut Context) -> JsResult<u32> {
+    receiver_cache_value(this, ctx)
+}
+
+/// `cache.isCacheAvailable()`.
+fn cache_is_available(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    let id = receiver_cache_value(_this, _ctx)?;
+    let available = with_state(|state| {
+        Ok(state
+            .caches
+            .get(&id)
+            .map(|cache| !cache.ops.is_empty())
+            .unwrap_or(false))
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::from(available))
+}
+
+/// The cache id from the receiver object.
+fn receiver_cache_value(this: &JsValue, ctx: &mut Context) -> JsResult<u32> {
+    let Some(object) = this.as_object() else {
+        return Err(throw(
+            "srpgstudio draw: a cache method was invoked without a cache receiver",
+        ));
+    };
+    let id = object
+        .get(JsString::from("__cache"), ctx)
+        .ok()
+        .and_then(|value| value.to_number(ctx).ok())
+        .unwrap_or(-1.0);
+    if !(0.0..=u32::MAX as f64).contains(&id) {
+        return Err(throw(
+            "srpgstudio draw: a cache method was invoked without a cache receiver",
+        ));
+    }
+    Ok(id as u32)
+}
+
+/// `cache.setColor(...)`: pixel effect, not read.
+fn cache_set_color(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(throw(
+        "srpgstudio draw: cache graphics setColor is a pixel effect whose semantics are not read",
+    ))
+}
+
+/// `cache.drawParts(...)`: atlas slicing is not read.
+fn cache_draw_parts(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(throw(
+        "srpgstudio draw: cache graphics drawParts slices an atlas whose pixel semantics are \
+         not read",
+    ))
+}
+
+/// `cache.getName()`.
+fn cache_name(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(named("cache"))
+}
+
+/// Build a `Picture` object for a picture the port can name and measure.
+///
+/// A picture's `draw` and `drawStretchParts` append sprite operations; a picture
+/// without a resource path cannot be one, so the caller must construct it only
+/// from an established record (stage C's UI table).
+pub fn picture_object(
+    ctx: &mut Context,
+    asset: VfsPath,
+    width: u32,
+    height: u32,
+    name: String,
+) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let asset_text = asset.relative().to_string();
+    let methods: [(&str, NativeFunction); 6] = [
+        ("draw", NativeFunction::from_copy_closure(picture_draw)),
+        (
+            "drawStretch",
+            NativeFunction::from_copy_closure(picture_draw_stretch),
+        ),
+        ("getName", NativeFunction::from_copy_closure(picture_name)),
+        ("getWidth", NativeFunction::from_copy_closure(picture_width)),
+        ("getHeight", NativeFunction::from_copy_closure(picture_height)),
+        ("setAlpha", NativeFunction::from_copy_closure(picture_set_alpha)),
+    ];
+    for (name, function) in methods {
+        object
+            .set(
+                JsString::from(name),
+                FunctionObjectBuilder::new(ctx.realm(), function)
+                    .name(JsString::from(name))
+                    .length(0)
+                    .build(),
+                false,
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: Picture.{name}: {error}"))?;
+    }
+    for (key, value) in [
+        ("__asset", JsValue::from(JsString::from(asset_text))),
+        ("__width", JsValue::from(f64::from(width))),
+        ("__height", JsValue::from(f64::from(height))),
+        ("__name", JsValue::from(JsString::from(name))),
+    ] {
+        object
+            .define_property_or_throw(
+                JsString::from(key),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(value)
+                    .writable(false)
+                    .enumerable(false)
+                    .configurable(false),
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: Picture.{key}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+fn picture_field(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(object) = this.as_object() else {
+        return Err(throw(
+            "srpgstudio draw: a Picture method was invoked without its receiver",
+        ));
+    };
+    object
+        .get(JsString::from(key), ctx)
+        .map_err(|_| throw("srpgstudio draw: a Picture method lost its record"))
+}
+
+fn picture_asset(this: &JsValue, ctx: &mut Context) -> JsResult<VfsPath> {
+    let value = picture_field(this, "__asset", ctx)?;
+    let text = value
+        .to_string(ctx)
+        .map(|text| text.to_std_string_escaped())
+        .map_err(|_| throw("srpgstudio draw: a Picture has no readable asset"))?;
+    VfsPath::new(Mount::Asset, &text)
+        .map_err(|error| throw(format!("srpgstudio draw: Picture asset: {error}")))
+}
+
+fn picture_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = int_arg(args, 0, "Picture.draw", ctx)?;
+    let y = int_arg(args, 1, "Picture.draw", ctx)?;
+    let asset = picture_asset(this, ctx)?;
+    let width = picture_field(this, "__width", ctx)?.to_number(ctx).unwrap_or(0.0);
+    let height = picture_field(this, "__height", ctx)?.to_number(ctx).unwrap_or(0.0);
+    if width < 1.0 || height < 1.0 {
+        return Err(throw(
+            "srpgstudio draw: a Picture without a positive size has no Visual shape",
+        ));
+    }
+    let sprite = Sprite {
+        asset,
+        bounds: Rect {
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+        },
+        tint: Color([255; 4]),
+    };
+    with_state(|state| state.push(Op::Sprite(sprite)))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+fn picture_draw_stretch(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = int_arg(args, 0, "Picture.drawStretch", ctx)?;
+    let y = int_arg(args, 1, "Picture.drawStretch", ctx)?;
+    let width = int_arg(args, 2, "Picture.drawStretch", ctx)?;
+    let height = int_arg(args, 3, "Picture.drawStretch", ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(
+            "srpgstudio draw: Picture.drawStretch takes a positive target size",
+        ));
+    }
+    let asset = picture_asset(this, ctx)?;
+    let sprite = Sprite {
+        asset,
+        bounds: Rect {
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+        },
+        tint: Color([255; 4]),
+    };
+    with_state(|state| state.push(Op::Sprite(sprite)))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+fn picture_name(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    picture_field(this, "__name", ctx)
+}
+
+fn picture_width(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    picture_field(this, "__width", ctx)
+}
+
+fn picture_height(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    picture_field(this, "__height", ctx)
+}
+
+fn picture_set_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(throw(
+        "srpgstudio draw: Picture.setAlpha is a pixel effect whose semantics are not read",
+    ))
+}

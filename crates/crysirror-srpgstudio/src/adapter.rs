@@ -52,11 +52,12 @@ use serde::Deserialize;
 use crate::{
     archive::sdts::{Store, read_data_section, read_header, read_store_run},
     crypto::{derive_data_schedule, record_material},
+    draw,
     event::{
-        Answer, CommandObject, DataSection, MOVE_END, Machine, PageList, Phase,
-        VERSION_GATED_TAG, locate_page_list,
+        CommandObject, DataSection, Machine, PageList, VERSION_GATED_TAG, locate_page_list,
     },
-    host_api::{self, RootMember, Variant},
+    host_api::{self, RootMember, Status, Variant},
+    scene::{self, Scene},
     script_js::{Js, JsString, JsValue, LoadReport, RootDispatch, SRPG_STUDIO_JS, ScriptContext},
 };
 
@@ -158,12 +159,6 @@ enum Boot {
     Loaded(LoadReport),
 }
 
-/// The scene type that marks a running event command (native `0x0A`).
-///
-/// The handlers test one scene record's first field against this value before
-/// they read or write the command's state.
-const EVENT_SCENE: i32 = 0x0A;
-
 /// The background state the engine draws as visible (native `0x64`).
 const BACKGROUND_VISIBLE: i32 = 0x64;
 
@@ -191,16 +186,6 @@ struct Project {
     map_chip: [i32; 2],
     /// `+0x5F4`: the opening-skip flag, read only through the console gate.
     opening_event_skip: bool,
-}
-
-/// One record of the engine's scene stack.
-///
-/// The native records are 36 bytes at `[0x502FB4]+0x56FB8`: the scene type at
-/// `+0`, and at `+0xC` the event command's type, zero when no command runs.
-#[derive(Debug, Clone, Copy)]
-struct Scene {
-    scene_type: i32,
-    command_type: Option<i32>,
 }
 
 /// Session state `root.*` members read.
@@ -308,7 +293,7 @@ impl Session {
 
     /// Whether an event command is running on the top record.
     fn in_event_scene(&self) -> bool {
-        self.top().is_some_and(|scene| scene.scene_type == EVENT_SCENE)
+        self.top().is_some_and(|scene| scene.scene_type == scene::EVENT_SCENE)
     }
 }
 
@@ -329,9 +314,10 @@ pub struct SrpgVm {
     page_offset: Option<usize>,
     /// The frame boundary handed to the host.
     frame_due: Option<u64>,
-    /// Set once the event machine ended or stopped on a class the engine
-    /// implements alone; the session then waits for the player.
-    event_idle: bool,
+    /// Set once `changeScene(0)` ran and `ScriptCall_Enter(0, -1)` returned.
+    scene_entered: bool,
+    /// The frame's draw list and the last committed visual set.
+    draw: Rc<RefCell<draw::DrawState>>,
 }
 
 impl SrpgVm {
@@ -349,7 +335,8 @@ impl SrpgVm {
             events: None,
             page_offset: None,
             frame_due: None,
-            event_idle: false,
+            scene_entered: false,
+            draw: Rc::new(RefCell::new(draw::DrawState::default())),
         }
     }
 
@@ -531,14 +518,25 @@ impl SrpgVm {
         Ok(None)
     }
 
-    /// The frame boundary after boot, then one event frame per boundary.
+    /// The frame boundary after boot: one `changeScene` at start-up, then the
+    /// native move/draw order at every boundary.
     ///
-    /// The boundary comes first and the frame runs when the clock reaches it, so
-    /// the host always gets its frame back. A session whose event list ended, or
-    /// that reached a command `game.exe` implements alone, waits for the player.
+    /// The scene stack resets to one title record and `ScriptCall_Enter(0, -1)`
+    /// runs once (`0x403660`'s reset, then its `0x46EF50` dispatch). Each 16 ms
+    /// boundary then calls `ScriptCall_Move(sceneType, commandType)` and the two
+    /// scene layers `ScriptCall_Draw(sceneType, 0, -1)` and
+    /// `ScriptCall_Draw(sceneType, 1, commandType)` (`0x404CD7`/`0x404E24`); the
+    /// draw list commits at most one visual diff per boundary. A frame whose
+    /// operations equal the previous frame is static, so the host gets
+    /// `WaitForInput`; a frame that changes anything keeps the 16 ms cadence.
     fn present(&mut self, host: &mut dyn HostServices) -> Result<VmYield> {
-        if self.event_idle {
-            return Ok(VmYield::WaitForInput);
+        if !self.scene_entered {
+            self.scene_entered = true;
+            {
+                let mut session = self.session.borrow_mut();
+                scene::change_scene(&mut session.scenes, scene::TITLE_SCENE);
+            }
+            self.run_hook(host, "Enter", &[scene::TITLE_SCENE, -1])?;
         }
         let now = host.now_ms();
         match self.frame_due {
@@ -550,87 +548,68 @@ impl SrpgVm {
             Some(due) if now < due => Ok(VmYield::WaitUntil(due)),
             Some(_) => {
                 self.frame_due = None;
-                self.event_frame()?;
-                if self.event_idle {
-                    return Ok(VmYield::WaitForInput);
+                if self.scene_frame(host)? {
+                    let due = now.saturating_add(FRAME_MS);
+                    self.frame_due = Some(due);
+                    Ok(VmYield::WaitUntil(due))
+                } else {
+                    Ok(VmYield::WaitForInput)
                 }
-                let due = now.saturating_add(FRAME_MS);
-                self.frame_due = Some(due);
-                Ok(VmYield::WaitUntil(due))
             }
         }
     }
 
-    /// Run one enter or move call of the addressed page.
+    /// Run one frame: `Move`, then the two scene draw layers, then the commit.
     ///
-    /// The session publishes the running record as the top scene record and as
-    /// `root.getEventCommandObject()`, exactly the two reads the native handlers
-    /// make (`+0x56FC4` and the wrapper table). The cycle answers model the
-    /// class's boundary: a command enters and ends; a class body that needs a
-    /// renderer or a message view is not executed, so the port answers the
-    /// boundary and charges the frame, it does not invent a message pace.
-    fn event_frame(&mut self) -> Result<()> {
-        let Some(machine) = self.events.as_mut() else {
-            self.event_idle = true;
-            return Ok(());
+    /// Returns whether the frame changed the committed visual set. The event
+    /// layer (`0x404E4A`) is the third draw of the native order; this leaf does
+    /// not drive event commands in `present` (the command machine stays with
+    /// 06.9's direct tests), so no event layer is drawn here.
+    fn scene_frame(&mut self, host: &mut dyn HostServices) -> Result<bool> {
+        let (scene_type, command_type) = {
+            let session = self.session.borrow();
+            scene::frame_target(&session.scenes)
+                .context("srpgstudio: the frame runs with an empty scene stack")?
         };
-        let Some(record) = machine.current().cloned() else {
-            self.finish_event();
-            return Ok(());
-        };
-        {
-            let mut session = self.session.borrow_mut();
-            match session.scenes.last_mut() {
-                Some(scene) if scene.scene_type == EVENT_SCENE => {
-                    scene.command_type = Some(record.type_id as i32);
-                }
-                _ => session.scenes.push(Scene {
-                    scene_type: EVENT_SCENE,
-                    command_type: Some(record.type_id as i32),
-                }),
-            }
-            session.command = Some(CommandObject::from_record(&record));
-        }
-        let phase = machine.phase();
-        let answer = match phase {
-            Phase::Enter => Answer::Enter(true),
-            Phase::Move => Answer::Move(MOVE_END),
-            Phase::Done => return Ok(()),
-        };
-        let frame = machine.frame(answer)?;
+        self.draw.borrow_mut().begin_frame();
+        self.run_hook(host, "Move", &[scene_type, command_type])?;
+        self.run_hook(host, "Draw", &[scene_type, 0, -1])?;
+        self.run_hook(host, "Draw", &[scene_type, 1, command_type])?;
+        let changed = self.draw.borrow_mut().commit(host, self.client)?;
         log::debug!(
-            "srpgstudio: event frame {frame:?} ({}/{})",
-            machine.frames(),
-            machine.commands().len()
+            "srpgstudio: frame for scene {scene_type} (command {command_type}) committed {changed}"
         );
-        if machine.finished() {
-            self.finish_event();
-        }
-        Ok(())
+        Ok(changed)
     }
 
-    /// Retire the running command from the session and report why the list ended.
-    fn finish_event(&mut self) {
-        if let Some(halted) = self.events.as_ref().and_then(|machine| machine.halted()) {
-            log::error!(
-                "srpgstudio: the event stops on the {} command at record {}: the store ships no \
-                 class for it, so `game.exe` implements it alone and the port has no body to run",
-                halted.class.class,
-                halted.index
-            );
-        } else {
-            log::info!("srpgstudio: the addressed event page reached its end");
-        }
-        let mut session = self.session.borrow_mut();
-        if session
-            .scenes
-            .last()
-            .is_some_and(|scene| scene.scene_type == EVENT_SCENE)
-        {
-            session.scenes.pop();
-        }
-        session.command = None;
-        self.event_idle = true;
+    /// Call one `ScriptCall_*` hook under its declared argument shape.
+    ///
+    /// The hook contract comes from [`host_api::HOOKS`]: a hook that is `Open`
+    /// or called with another argument count fails by name before the script
+    /// runs. The draw state is lent for the call, so the object graph's native
+    /// methods append to this frame's draw list.
+    fn run_hook(&mut self, host: &mut dyn HostServices, name: &str, args: &[i32]) -> Result<()> {
+        let row = host_api::hook(name)
+            .with_context(|| format!("srpgstudio: ScriptCall_{name} is not in HOOKS"))?;
+        ensure!(
+            row.status != Status::Open,
+            "srpgstudio: ScriptCall_{name} is Open ({}); the port cannot call it",
+            row.satd
+        );
+        ensure!(
+            args.len() == row.args.len(),
+            "srpgstudio: ScriptCall_{name} takes {:?}, got {}",
+            row.args,
+            args.len()
+        );
+        let Some(js) = self.js.as_mut() else {
+            bail!("srpgstudio: ScriptCall_{name} cannot run before the script host is built");
+        };
+        let values: Vec<JsValue> = args.iter().map(|value| JsValue::from(*value)).collect();
+        let _draw = draw::lend(Rc::clone(&self.draw));
+        js.host(host).call_hook(name, &values)
+            .with_context(|| format!("srpgstudio: ScriptCall_{name} failed"))?;
+        Ok(())
     }
 }
 
@@ -717,7 +696,11 @@ impl VmAdapter for SrpgVm {
             }),
             "event_commands": self.events.as_ref().map_or(0, |machine| machine.commands().len()),
             "event_frames": self.events.as_ref().map_or(0, Machine::frames),
-            "event_idle": self.event_idle,
+            "event_done": self.events.as_ref().map_or(true, Machine::finished),
+            "scene": self.session.borrow().current_scene(),
+            "scene_entered": self.scene_entered,
+            "draw_commits": self.draw.borrow().commits(),
+            "draw_visuals": self.draw.borrow().visuals().len(),
             "frame_due": self.frame_due,
         });
         serde_json::to_vec(&value).unwrap_or_default()
@@ -728,13 +711,13 @@ impl VmAdapter for SrpgVm {
 ///
 /// Every `Handled` row answers here from the state its `Dependency` names, and
 /// the answer holds the class the type library declares.
-/// `root.getEventCommandObject` answers an object rather than a value, so it is
-/// built by [`RootSurface::event_command`] through
-/// [`RootDispatch::call_root_object`]. The 59 `Open` rows reach no arm:
+/// `root.getEventCommandObject` and `root.getGraphicsManager` answer objects
+/// rather than values, so they are built through
+/// [`RootDispatch::call_root_object`]. The remaining `Open` rows reach no arm:
 /// [`host_api::call_root`] refuses them by name before this method runs, because
-/// their handler steps leave the port (a renderer, a scene driver, an object
-/// graph, a handle table, an input code space) and answering them would mean
-/// inventing the value.
+/// their handler steps leave the port (a scene driver, an object graph, a handle
+/// table, an input code space) and answering them would mean inventing the
+/// value.
 struct RootSurface {
     session: Rc<RefCell<Session>>,
 }
@@ -782,7 +765,12 @@ impl RootDispatch for RootSurface {
         )?)?)
     }
 
-    /// `root.getEventCommandObject` is the one member whose result is an object.
+    /// The two members whose result is an object.
+    ///
+    /// `getGraphicsManager` (`0x4265C0`) answers the manager interface; the port
+    /// builds the title's drawable subset of it ([`crate::draw`]). Its row is
+    /// `Handled`; a request to answer it otherwise fails by name here so the
+    /// object path cannot bypass the inventory.
     fn call_root_object(
         &mut self,
         _host: &mut dyn HostServices,
@@ -790,11 +778,25 @@ impl RootDispatch for RootSurface {
         _args: &[JsValue],
         ctx: &mut ScriptContext,
     ) -> Option<Result<JsValue>> {
-        if member == "getEventCommandObject" {
-            Some(self.event_command(ctx))
-        } else {
-            None
+        match member {
+            "getEventCommandObject" => Some(self.event_command(ctx)),
+            "getGraphicsManager" => Some(self.graphics_manager(ctx)),
+            _ => None,
         }
+    }
+}
+
+impl RootSurface {
+    /// `root.getGraphicsManager()`: the manager object of [`crate::draw`].
+    fn graphics_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getGraphicsManager")
+            .context("srpgstudio: getGraphicsManager is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getGraphicsManager is {:?}, not Handled",
+            row.status
+        );
+        draw::graphics_manager(ctx)
     }
 }
 
