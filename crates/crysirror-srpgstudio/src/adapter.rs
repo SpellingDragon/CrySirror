@@ -431,6 +431,62 @@ impl SrpgVm {
       catch(e){ throw new Error(tag + ': ' + e + (e && e.stack ? '\n' + e.stack : '')); }
     };
   }
+  if (typeof StraightFlow !== 'undefined') {
+    wrap(StraightFlow, 'setStraightFlowData', 'P2A-sf-data');
+    (function(){
+      var orig = StraightFlow.enterStraightFlow;
+      StraightFlow.enterStraightFlow = function(){
+        try { return orig.apply(this, arguments); }
+        catch(e){
+          var info = 'n/a', count = 'n/a';
+          try {
+            count = (this._entryArray || []).length;
+            info = (this._entryArray || []).map(function(en){
+              var src = 'n/a';
+              try { src = String(en.enterFlowEntry).replace(/\s+/g,' ').slice(0, 90); } catch(_) {}
+              return (en && typeof en.enterFlowEntry) + '{' + src + '}';
+            }).join(' || ');
+          } catch(_) {}
+          throw new Error('P2A-sf-enter: ' + e + ' entries=' + count + ' fns=' + info);
+        }
+      };
+    })();
+  }
+  if (typeof DemoFlowEntry !== 'undefined') {
+    wrap(DemoFlowEntry, 'enterFlowEntry', 'P2A-demo-enter');
+    wrap(DemoFlowEntry, '_completeMemberData', 'P2A-demo-complete');
+  }
+  if (typeof DataConfig !== 'undefined') {
+    wrap(DataConfig, 'getDemoMapId', 'P2A-demomapid');
+    wrap(DataConfig, 'isDemoMapSoundEnabled', 'P2A-demosound');
+  }
+  if (typeof CommandMixer !== 'undefined') {
+    wrap(CommandMixer, 'mixCommand', 'P2A-mix');
+    wrap(CommandMixer, '_isVisible', 'P2A-vis');
+    wrap(CommandMixer, '_inheritBaseObject', 'P2A-inherit');
+    (function(){
+      var orig = CommandMixer._getScreenLauncher;
+      var origType = typeof orig;
+      CommandMixer._getScreenLauncher = function(cl){
+        try { return orig.apply(this, arguments); }
+        catch(e){
+          var t = 'n/a', k = 'n/a', av = 'n/a', cat = 'n/a';
+          try { t = typeof (cl && cl.getCommandActionType); } catch(_) {}
+          try { k = cl ? Object.keys(cl).join('|') : String(cl); } catch(_) {}
+          try { av = String(cl.getCommandActionType()); } catch(e3) { av = 'ERR:' + e3; }
+          try { cat = typeof CommandActionType; } catch(e4) { cat = 'ERR:' + e4; }
+          throw new Error('P2A-launcher: ' + e + ' actionTypeType=' + t + ' keys=' + k + ' got=' + av + ' catType=' + cat + ' origType=' + origType);
+        }
+      };
+    })();
+  }
+  if (Array.prototype.appendObject) {
+    var ap = Array.prototype.appendObject;
+    Array.prototype.appendObject = function(){
+      try { return ap.apply(this, arguments); }
+      catch(e){ throw new Error('P2A-append: ' + e); }
+    };
+  }
   wrapGlobal('createScrollbarObject', 'P2A-scrollbarobj');
   wrapGlobal('createObjectEx', 'P2A-objectex');
   (function(){
@@ -850,6 +906,8 @@ impl RootDispatch for RootSurface {
             "getGraphicsManager" => Some(self.graphics_manager(ctx)),
             "getScreenEffect" => Some(self.screen_effect(ctx)),
             "getBaseData" => Some(self.base_data(ctx)),
+            "getLoadSaveManager" => Some(self.load_save_manager(ctx)),
+            "getExternalData" => Some(self.external_data(ctx)),
             _ => None,
         }
     }
@@ -882,6 +940,39 @@ impl RootSurface {
             row.status
         );
         draw::screen_effect(ctx)
+    }
+
+    /// `root.getLoadSaveManager()`: the load/save manager object.
+    ///
+    /// The title asks `getSaveFileCount` to pick its default entry; the port
+    /// writes no save yet, so the client save mount has no readable file and
+    /// the count is 0 (a literal, not a guess: the count reads the mount once
+    /// the save leaf lands). The write/load entry points fail by name.
+    fn load_save_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getLoadSaveManager")
+            .context("srpgstudio: getLoadSaveManager is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getLoadSaveManager is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::load_save_manager(ctx)
+    }
+
+    /// `root.getExternalData()`: the external-data object.
+    ///
+    /// New-install state: no clear point, no registered unit, no active save
+    /// file, an empty env namespace. The on-disk user-data exchange and the
+    /// env writers are the save leaf's work (SATD-srpgstudio-user-data).
+    fn external_data(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getExternalData")
+            .context("srpgstudio: getExternalData is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getExternalData is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::external_data(ctx)
     }
 
     /// `root.getBaseData()`: the base-data object.

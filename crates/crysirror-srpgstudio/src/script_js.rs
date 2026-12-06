@@ -475,8 +475,14 @@ impl Js {
         function
             .call(&JsValue::undefined(), args, &mut self.ctx)
             .map_err(|error| {
-                let detail = format!("{error:?}");
-                anyhow!("srpg: {global}: {error} [debug={detail}]")
+                let text = error.to_string();
+                let opaque = error.to_opaque(&mut self.ctx);
+                let stack = opaque
+                    .as_object()
+                    .and_then(|object| object.get(JsString::from("stack"), &mut self.ctx).ok())
+                    .map(|value| value.to_string(&mut self.ctx).map(|s| s.to_std_string_escaped()).unwrap_or_default())
+                    .unwrap_or_default();
+                anyhow!("srpg: {global}: {text}\nSTACK: {stack}")
             })
     }
 
@@ -1137,6 +1143,7 @@ thread_local! {
 
 /// `root.getBaseData()`: the base-data object.
 pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Result<JsValue> {
+    eprintln!("P2A-BASE lists={}", layouts.len());
     LAYOUTS.with(|slot| *slot.borrow_mut() = layouts.to_vec());
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let method = FunctionObjectBuilder::new(
@@ -1149,6 +1156,29 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     object
         .set(JsString::from("getCommandLayoutList"), method, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: BaseData.getCommandLayoutList: {error}"))?;
+    // The dictionary lists (`ExtraControl` asks each for `getCount() > 0`
+    // when the title's EXTRA item checks `isLaunchable`). Their data tables
+    // are not decoded yet, so they answer an empty list; the EXTRA item is
+    // therefore skipped where the retail data would show it (SATD in the
+    // layout note, docs/native-api/srpgstudio.md).
+    for name in [
+        "getRecollectionEventList",
+        "getCharacterDictionaryList",
+        "getWordDictionaryList",
+        "getGalleryDictionaryList",
+        "getMediaDictionaryList",
+    ] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure(empty_base_list),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: BaseData.{name}: {error}"))?;
+    }
     Ok(object.into())
 }
 
@@ -1164,6 +1194,7 @@ fn base_get_command_layout_list(
             .get(type_id as usize)
             .map_or(0, |list| list.records.len())
     });
+    eprintln!("P2A-LIST type={type_id} count={count}");
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let count_method = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -1189,6 +1220,7 @@ fn base_get_command_layout_list(
                         .get(type_value_as_usize(type_value))
                         .and_then(|list| list.records.get(index as usize).cloned())
                 });
+                eprintln!("P2A-DATA i={index} hit={}", record.is_some());
                 match record {
                     Some(record) => command_layout_record(&record, ctx).map_err(|error| {
                         js_err(format!("CommandLayoutList.getData({index}): {error:#}"))
@@ -1236,6 +1268,7 @@ fn command_layout_record(
     record: &crate::event::LayoutRecord,
     ctx: &mut Context,
 ) -> Result<JsValue, boa_engine::JsError> {
+    eprintln!("P2A-REC act={} name={}", record.action, record.name);
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let mut set = |name: &str, value: JsValue| -> JsResult<()> {
         let method = FunctionObjectBuilder::new(
@@ -1258,9 +1291,189 @@ fn command_layout_record(
         "getCommandVisibleType",
         JsValue::from(f64::from(record.visible)),
     )?;
-    // The global-switch store is not carried; every switch record of this
-    // copy reads off (new-game state), registered as SATD in the layout note.
+    // The condition pair's semantics are the decoder's open item and no
+    // global-switch store is carried; a conditional record reads off (new-game
+    // state), registered as SATD in the layout note.
     set("isGlobalSwitchOn", JsValue::from(false))?;
     set("getName", JsValue::from(JsString::from(record.name.clone())))?;
     Ok(object.into())
+}
+
+/// An empty base-data list: `getCount() == 0`, `getData(i)` is null.
+fn empty_base_list(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let count_method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(count_clone(value)),
+            JsValue::from(0.0),
+        ),
+    )
+    .name(JsString::from("getCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCount"), count_method, false, ctx)
+        .map_err(|error| js_err(format!("BaseData list.getCount: {error}")))?;
+    let data_method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(empty_list_data),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getData"), data_method, false, ctx)
+        .map_err(|error| js_err(format!("BaseData list.getData: {error}")))?;
+    Ok(object.into())
+}
+
+fn count_clone(value: &JsValue) -> JsValue {
+    value.clone()
+}
+
+fn empty_list_data(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::null())
+}
+
+/// `root.getLoadSaveManager()`: the load/save manager object.
+pub fn load_save_manager(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let count = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(count_clone(value)),
+            JsValue::from(0.0),
+        ),
+    )
+    .name(JsString::from("getSaveFileCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getSaveFileCount"), count, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.getSaveFileCount: {error}"))?;
+    for name in ["saveFile", "loadFile", "setTemporaryInterruptionData"] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, name, _ctx| {
+                    let name = name.to_string(_ctx).map_err(|error| js_err(format!("LoadSaveManager: {error}")))?;
+                    Err(js_err(format!(
+                        "srpgstudio: LoadSaveManager.{} is Open (SATD-srpgstudio-save-format); the port writes no save file",
+                        name.to_std_string_escaped()
+                    )))
+                },
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(1)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.{name}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+thread_local! {
+    /// The in-memory user-data slot (`get/setGameClearPoint`); the on-disk
+    /// format is not read yet.
+    static EXTERNAL_CLEAR_POINT: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// `root.getExternalData()`: the external-data object (new-install state).
+pub fn external_data(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+
+    let get_point = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(external_get_clear_point),
+    )
+    .name(JsString::from("getGameClearPoint"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getGameClearPoint"), get_point, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.getGameClearPoint: {error}"))?;
+
+    let set_point = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(external_set_clear_point),
+    )
+    .name(JsString::from("setGameClearPoint"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("setGameClearPoint"), set_point, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.setGameClearPoint: {error}"))?;
+
+    let active_index = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(count_clone(value)),
+            JsValue::from(0.0),
+        ),
+    )
+    .name(JsString::from("getActiveSaveFileIndex"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getActiveSaveFileIndex"), active_index, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.getActiveSaveFileIndex: {error}"))?;
+
+    let registered = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(count_clone(value)),
+            JsValue::from(false),
+        ),
+    )
+    .name(JsString::from("isUnitRegistered"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("isUnitRegistered"), registered, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.isUnitRegistered: {error}"))?;
+
+    let env = JsObject::with_object_proto(ctx.intrinsics());
+    for name in [
+        "ChapterSaveIndex",
+        "MapSaveIndex",
+        "MessageSkipTypeIndex",
+    ] {
+        env.set(JsString::from(name), JsValue::from(0.0), false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: ExternalData.env.{name}: {error}"))?;
+    }
+    let shops = JsObject::with_object_proto(ctx.intrinsics());
+    shops
+        .set(JsString::from("length"), JsValue::from(0.0), false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.env shops: {error}"))?;
+    let shops_value: JsValue = shops.into();
+    env.set(
+        JsString::from("RestShopControlRestShopArray"),
+        shops_value,
+        false,
+        ctx,
+    )
+    .map_err(|error| anyhow!("srpgstudio: ExternalData.env array: {error}"))?;
+    let env_value: JsValue = env.clone().into();
+    env.set(JsString::from("env"), env_value, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.env self: {error}"))?;
+    let env_object: JsValue = env.into();
+    object
+        .set(JsString::from("env"), env_object, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.env: {error}"))?;
+
+    Ok(object.into())
+}
+
+fn external_get_clear_point(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(EXTERNAL_CLEAR_POINT.with(|slot| slot.get()) as f64))
+}
+
+fn external_set_clear_point(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let value = js_int_arg(args, 0, "ExternalData.setGameClearPoint", ctx)?;
+    EXTERNAL_CLEAR_POINT.with(|slot| slot.set(i64::from(value)));
+    Ok(JsValue::undefined())
 }

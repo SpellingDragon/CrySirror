@@ -970,12 +970,11 @@ pub fn locate_page_list(section: &[u8], start: usize, tag: u32) -> Result<Locate
 /// One command-layout entry: the data record `root.getBaseData()` answers
 /// through `getCommandLayoutList(type).getData(i)`.
 ///
-/// The field order is the record's stored words (the class `load` is read as a
-/// byte sequence, not yet at a disassembly offset): the stored index word
-/// `loadDataList` writes to `+8`, then the four fields the stock accessors
-/// expose. The two `switch_table`/`switch_index` words are present exactly on
-/// records whose visible type is `SWITCH`; both such records of this copy carry
-/// a zero table selector and a switch number.
+/// Wire order (verified byte-level against the retail section, 2026-12-07:
+/// five lists at `0x1484F2E..0x1485A1A`, 10/23/21/21/2 records, 77/77): the
+/// stored index, the visible/action/layout words, one condition word, the two
+/// `(kind, index)` condition words exactly when that word is non-zero, then
+/// the UTF-16LE name blob (u32 byte length including the NUL).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayoutRecord {
     /// The `u32` `loadDataList` stores in the record's `+8`.
@@ -988,8 +987,12 @@ pub struct LayoutRecord {
     /// The `CommandLayoutType` the record belongs to (`TITLE` 0 …
     /// `UNITMARSHAL` 4); every record of one list carries the list's type.
     pub layout: u32,
-    /// The referenced global switch `(table, index)` on a `SWITCH` record.
-    pub switch: Option<(u32, u32)>,
+    /// The referenced `(kind, index)` pair a conditional record carries.
+    ///
+    /// Present exactly when the stored condition word is non-zero; the pair's
+    /// semantics are the decoder's open item (`docs/validation/…`, loader
+    /// report 2026-12-07).
+    pub condition: Option<(u32, u32)>,
     /// `getName`, without the stored NUL terminator.
     pub name: String,
     /// Offset of the record's first word inside the section.
@@ -1073,12 +1076,21 @@ fn decode_layout_list(section: &[u8], offset: usize, expected: u32) -> Result<La
                  type {layout}, not the list's {expected}"
             );
         }
-        let switch = if visible == COMMAND_VISIBLE_SWITCH {
-            let table = word_at(section, cursor, "command switch table")?;
+        if index != records.len() as u32 {
+            bail!(
+                "srpgstudio event: command layout record at {record_at:#x} carries index \
+                 {index}, not the list position {}",
+                records.len()
+            );
+        }
+        let condition_type = word_at(section, cursor, "command condition type")?;
+        cursor += 4;
+        let condition = if condition_type != 0 {
+            let kind = word_at(section, cursor, "command condition kind")?;
             cursor += 4;
-            let number = word_at(section, cursor, "command switch index")?;
+            let number = word_at(section, cursor, "command condition index")?;
             cursor += 4;
-            Some((table, number))
+            Some((kind, number))
         } else {
             None
         };
@@ -1089,7 +1101,7 @@ fn decode_layout_list(section: &[u8], offset: usize, expected: u32) -> Result<La
             visible,
             action,
             layout,
-            switch,
+            condition,
             name: name.trim_end_matches('\0').to_string(),
             offset: record_at,
         });
