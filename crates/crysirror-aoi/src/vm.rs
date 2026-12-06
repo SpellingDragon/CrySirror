@@ -98,8 +98,8 @@ impl InputState {
     /// reading stays 0; the wait predicate's third mask (`2`) therefore never
     /// fires from a host frame (recorded in `docs/native-api/aoi.md`).
     pub fn pump(&mut self, frame: InputFrame) {
-        self.trg = frame.buttons_pressed;
-        self.cnt = frame.buttons_down;
+        self.trg = ags_button_bits(frame.buttons_pressed);
+        self.cnt = ags_button_bits(frame.buttons_down);
         self.trgex = 0;
         self.mouse_x = frame.pointer_x;
         self.mouse_y = frame.pointer_y;
@@ -1689,4 +1689,16 @@ impl<'a> Reader<'a> {
     fn done(&self) -> bool {
         self.at == self.bytes.len()
     }
+}
+
+/// Map the host frame's button word into the AGS key word.
+///
+/// The host reports the touch pointer's press as `MOUSE_LEFT` (`1 << 16`), but
+/// AGS reads the pointer's press as `MK_LBUTTON` (`1`), the bit the title wait
+/// predicate (`0x1403`) and the button runner test. The host bit is not an
+/// AGS key, so it is moved down instead of being passed through; every other
+/// bit keeps its meaning.
+pub(crate) fn ags_button_bits(bits: u64) -> u64 {
+    let mouse_left = (bits & crysirror_core::service::buttons::MOUSE_LEFT) >> 16;
+    (bits & !crysirror_core::service::buttons::MOUSE_LEFT) | mouse_left
 }

@@ -324,3 +324,29 @@ fn test_captured_instructions_publish_open_and_warn_once() {
         machine.reported_unhandled().len()
     );
 }
+
+/// The touch pointer's press reaches the title's confirmation trigger.
+///
+/// The host reports the pointer press as `MOUSE_LEFT` (`1 << 16`); the title
+/// wait predicate and the button runner test AGS's `MK_LBUTTON` (`1`). The
+/// pump moves the bit instead of passing it through, so a device tap wakes the
+/// wait the same way a keyboard enter does.
+#[test]
+fn aoi_touch_press_maps_to_the_mouse_left_trigger() {
+    use crysirror_aoi::vm::InputState;
+    let mut input = InputState::default();
+    input.pump(InputFrame {
+        buttons_down: crysirror_core::service::buttons::MOUSE_LEFT,
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        pointer_x: 1200,
+        pointer_y: 540,
+    });
+    assert_eq!(input.trg() & 1, 1, "the press is the AGS left button");
+    assert_eq!(
+        input.trg() & crysirror_core::service::buttons::MOUSE_LEFT,
+        0,
+        "the host bit is not an AGS key"
+    );
+    assert_eq!(input.cnt() & 1, 1, "the hold is the AGS left button");
+    assert_eq!(input.mouse(), (1200, 540));
+}
