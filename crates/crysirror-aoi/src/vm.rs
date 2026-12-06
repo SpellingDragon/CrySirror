@@ -168,7 +168,7 @@ impl Wait {
         {
             return true;
         }
-        self.counter += 1;
+        self.counter = self.counter.saturating_add(1);
         false
     }
 }
