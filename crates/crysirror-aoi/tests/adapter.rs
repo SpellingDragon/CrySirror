@@ -1612,8 +1612,10 @@ fn aoi_menu_command_before_panel_build_fails_visibly() {
 /// script continues at the follower once the window closes. The rows reach
 /// the host as `Visual::Text` under the shared layout profile, never as
 /// adapter pixels.
-#[test]
-fn aoi_first_line_message_window_shows_prompt_and_advances() {
+const MESSAGE_FIXTURE_STRINGS: [&str; 3] = ["opt one", "opt two", "line one"];
+const MESSAGE_RESTORE: usize = 0x19;
+
+fn message_fixture_code() -> Vec<u8> {
     // 0x05; 0x33 <target 0x1a> <text 0> <absent> <absent>;
     // 0x33 <target 0x1b> <text 1> <absent> <absent>; 0x30 <text 2>; 0x31;
     // 0x06; 0x06.
@@ -1629,17 +1631,40 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
     code.push(0x30);
     code.push(0x04);
     code.extend_from_slice(&2u16.to_le_bytes());
-    const RESTORE: usize = 0x19;
     assert_eq!(
         code.len(),
-        RESTORE,
+        MESSAGE_RESTORE,
         "the 0x31 starts at the restore address"
     );
     code.push(0x31);
     code.push(0x06);
     code.push(0x06);
+    code
+}
 
-    let strings = ["opt one", "opt two", "line one"];
+fn message_text_fonts(host: &RecordingHost) -> Vec<(String, String, String)> {
+    host.commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some((
+                    run.text.clone(),
+                    run.font.clone(),
+                    run.layout_profile.clone(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn aoi_first_line_message_window_shows_prompt_and_advances() {
+    let code = message_fixture_code();
+    let strings = MESSAGE_FIXTURE_STRINGS;
+    const RESTORE: usize = MESSAGE_RESTORE;
+
     let dir = game_dir("message", &code, &strings);
     let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
     let script = synthetic(&code, &strings);
@@ -1684,21 +1709,7 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
         .map(|choice| choice.address)
         .collect();
 
-    let texts: Vec<(String, String, String)> = host
-        .commands()
-        .iter()
-        .filter_map(|command| match command {
-            Command::PutVisual { node, .. } => match &node.visual {
-                Visual::Text(run) => Some((
-                    run.text.clone(),
-                    run.font.clone(),
-                    run.layout_profile.clone(),
-                )),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect();
+    let texts = message_text_fonts(&host);
     assert_eq!(
         texts
             .iter()
@@ -1708,9 +1719,18 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
         "the buffer rows reach the host through the shared text service"
     );
     for (_, font, layout) in &texts {
-        assert_eq!(font, crysirror_aoi::native::MESSAGE_FACE);
+        assert_eq!(
+            font, "default",
+            "no host face answers {MESSAGE_FACE}; the draw falls back to the host default",
+            MESSAGE_FACE = crysirror_aoi::native::MESSAGE_FACE
+        );
         assert_eq!(layout, SIMPLE_TEXT_LAYOUT, "the shared simple layout");
     }
+    assert!(
+        host.logs().iter().any(|line| line.contains("no published alias")),
+        "the substitution is logged, never silent: {:?}",
+        host.logs()
+    );
 
     // A pointer tap is `MK_LBUTTON` (1), inside the `0x1403` confirm mask.
     let tap = InputFrame {
@@ -1742,6 +1762,58 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
         "aoi message: window restore={restore:#x} rows={} choices={choices:?}",
         texts.len()
     );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A host face published under [`MESSAGE_FACE`] is used verbatim: the
+/// fallback only fires when the catalogue has no answer.
+#[test]
+fn aoi_message_face_resolves_the_published_alias() {
+    let code = message_fixture_code();
+    let strings = MESSAGE_FIXTURE_STRINGS;
+    let dir = game_dir("message-face", &code, &strings);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut machine = Machine::load(synthetic(&code, &strings)).expect("load");
+    let face = crysirror_aoi::native::MESSAGE_FACE;
+    let mut host = RecordingHost::new().with_face(face);
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 16, &mount, CLIENT)
+            .expect("the script reaches its message window"),
+        VmYield::WaitForInput
+    );
+    let texts = message_text_fonts(&host);
+    assert!(!texts.is_empty(), "the window published its rows");
+    for (_, font, _) in &texts {
+        assert_eq!(font, face, "the published catalogue alias is drawn");
+    }
+    assert!(
+        host.logs().is_empty(),
+        "a bound alias logs no substitution: {:?}",
+        host.logs()
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A host without a font catalogue fails by name when the window opens —
+/// the adapter never invents a face.
+#[test]
+fn aoi_message_face_without_font_catalogue_fails_by_name() {
+    let code = message_fixture_code();
+    let strings = MESSAGE_FIXTURE_STRINGS;
+    let dir = game_dir("message-no-catalogue", &code, &strings);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut machine = Machine::load(synthetic(&code, &strings)).expect("load");
+    let mut host = RecordingHost::new().without_font_catalogue();
+    let error = machine
+        .step(&mut host, NO_INPUT, 16, &mount, CLIENT)
+        .expect_err("the window must not open without a face");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("font catalogue"),
+        "the refusal names the missing capability: {text}"
+    );
+    assert!(machine.message().is_none());
     fs::remove_dir_all(&dir).ok();
 }
 

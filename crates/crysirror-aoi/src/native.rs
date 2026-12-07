@@ -678,8 +678,10 @@ pub const CHOICE_LIMIT: usize = 10;
 /// AGS rasterizes text through GDI (`CreateFontA`/`ExtTextOutA`) with the
 /// 「黑体/宋体」 table at `AGS.dll:0x10027bf8/0x10027c08`; the game ships no
 /// font asset. The adapter hands the native face name to the shared text
-/// service, which resolves it against the host catalogue — no GDI port.
-/// Which of the two faces a draw picks is not decoded (03.13 design gate §7).
+/// service, which resolves it against the host catalogue — no GDI port. An
+/// unbound alias draws with the host default after a logged substitution
+/// ([`resolve_message_face`]). Which of the two faces a draw picks is not
+/// decoded (03.13 design gate §7).
 pub const MESSAGE_FACE: &str = "SimHei";
 pub const MESSAGE_FONT_SIZE: u16 = 16;
 
@@ -698,6 +700,23 @@ pub const STATUS_LEFT: i32 = 16;
 pub const STATUS_TOP: i32 = 456;
 pub const STATUS_WIDTH: u32 = 608;
 pub const STATUS_HEIGHT: u32 = 24;
+
+/// Resolve [`MESSAGE_FACE`] against the host catalogue. The game ships no
+/// font asset, so an unbound face draws with the host default after a logged
+/// substitution; every advance still comes from the shared layout.
+fn resolve_message_face(host: &mut dyn HostServices, client: ClientId) -> Result<String> {
+    let library = host.font_library(client)?;
+    if let Some(alias) = library.resolve_alias(MESSAGE_FACE)? {
+        return Ok(alias);
+    }
+    host.append_log(
+        client,
+        &format!(
+            "Aoi face {MESSAGE_FACE} has no published alias; text draws with the host default face"
+        ),
+    )?;
+    Ok("default".to_string())
+}
 
 /// One `0x33` option: the restore address and the two tagged values stored in
 /// `interp+0xf0`/`+0x11c`/`+0x144` (three parallel arrays, bound 10).
@@ -762,6 +781,7 @@ impl MessageTask {
             rows.push(speaker);
         }
         rows.extend(lines.iter().map(String::as_str));
+        let face = resolve_message_face(host, client)?;
         let mut visuals = Vec::with_capacity(rows.len());
         for (index, row) in rows.iter().enumerate() {
             let id = *next_visual;
@@ -772,7 +792,7 @@ impl MessageTask {
                 z: 10,
                 visual: Visual::Text(TextRun {
                     text: (*row).to_string(),
-                    font: MESSAGE_FACE.to_string(),
+                    font: face.clone(),
                     size_px: MESSAGE_FONT_SIZE,
                     bounds: Rect {
                         x: MESSAGE_LEFT,
@@ -910,11 +930,12 @@ pub fn publish_status(
     text: &str,
     id: u32,
 ) -> Result<()> {
+    let face = resolve_message_face(host, client)?;
     let node = VisualNode {
         z: 11,
         visual: Visual::Text(TextRun {
             text: text.to_string(),
-            font: MESSAGE_FACE.to_string(),
+            font: face,
             size_px: MESSAGE_FONT_SIZE,
             bounds: Rect {
                 x: STATUS_LEFT,

@@ -550,7 +550,10 @@ copy (read-only), **未知** where not established.
   `SIMPLE_TEXT_LAYOUT`, face `SimHei` from the 「黑体/宋体」 table at
   `AGS.dll:0x10027bf8/0x10027c08`); it does not port the GDI
   `CreateFontA`/`ExtTextOutA` path. The game ships no font asset, so the host
-  catalogue supplies the CJK face — a named Android delivery risk.
+  catalogue supplies the CJK face: `native::resolve_message_face` asks the
+  client's font library for `SimHei` and draws an unbound alias with the host
+  `default` face after a logged substitution (no metric is invented; the
+  shared layout still supplies every advance).
 - `0x81 <str>` (`0x40509a`): `0x405d08` append, then `0x423a1c`
   `_AoiStrncpy(ground+0x3f588, ptr, 0x64)`; `OfficeTarget` (`0x420259`/
   `0x420290`) turns it into a `_AgsSpriteCreatText` sprite. The adapter keeps
