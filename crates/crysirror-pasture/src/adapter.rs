@@ -20,7 +20,11 @@
 //! - **rules** — one admitted tick runs one measured record pass
 //!   (`crate::rules::RecordBlock::advance`); the day path and its guarded
 //!   autosave stay behind [`PastureVm::begin_day`].
-//! - **story** — the wait/resume seam and the menu hit rectangles.
+//! - **story** — the wait/resume seam, the menu hit rectangles, and the
+//!   `.data` script page the new-game start loads (`0x488a78`): its two lines
+//!   are presented whole, a left click advances one line, and the page
+//!   boundary hands the next scene record to the named `Open` of
+//!   `dialogue-sequencing`.
 //! - **title** — the native screen mode (`0xc4bc2ec`) picks the frame a tick
 //!   draws: the boot phase's terminal store switches to the title (`0x41341`),
 //!   the title frame is `pic\title.tad` plus its five-item menu (`0x44290`,
@@ -38,23 +42,28 @@
 //!   [`save::import_original`](crate::save::import_original), which needs the
 //!   client Save mount.
 //!
-//! What stays `Open` is named, never silent: the scene flow that supplies pool
-//! segment ids (`dialogue-sequencing`), the examination flow, the per-record
-//! update at `0x29480`, and the gallery/settings screens behind title items 2
-//! and 3 all fail with the behaviour name and its RVA. The imported `save.dat`
-//! keeps every span the archive does not fix as the named `Open` of
-//! [`crate::save::SLOT_SPANS`]. The day-advance trigger lives inside the
-//! unrecovered flow, so this module exposes the measured day path instead of
-//! inventing a timer or an input binding for it.
+//! What stays `Open` is named, never silent: the scene command stream behind
+//! the intro page's boundary (the page scheduler `0x315a0`, `0x488ad8` ->
+//! `0x488ec8` and its successors) and the rest of the dialogue sequencing, the
+//! examination flow, the per-record update at `0x29480`, and the
+//! gallery/settings screens behind title items 2 and 3 all fail with the
+//! behaviour name and its RVA. The imported `save.dat` keeps every span the
+//! archive does not fix as the named `Open` of [`crate::save::SLOT_SPANS`]. The
+//! day-advance trigger lives inside the unrecovered flow, so this module
+//! exposes the measured day path instead of inventing a timer or an input
+//! binding for it.
 
 use crate::{
     audio::{self, Group},
     data::SystemTable,
     input::{self, SampledInput},
-    render::{FormatArg, NativeDraw, PicTable, Scene, TextStyle, NATIVE_FACE},
+    render::{
+        FormatArg, NativeDraw, PicTable, Scene, TextStyle, DIALOGUE_COLOR, DIALOGUE_SIZE_PX,
+        DIALOGUE_SITE, DIALOGUE_TEXT_BOX, NATIVE_FACE,
+    },
     rules::{self, DayChange, GameState, OpenRecordHook, RecordHook, HUD_DAY_FORMAT},
     save::{self, SaveBlob, Slot},
-    story::{Story, Style},
+    story::{ScriptPage, Story, Style, INTRO_SCENE_RVA},
     text::{self, TextTable},
     title::{SlotList, TitleItem, TitleScreen},
     vm::{Machine, Tick, TickHooks},
@@ -162,9 +171,12 @@ impl Stage {
         }
     }
 
-    /// Whether a page or a menu is waiting for the host's input edge.
+    /// Whether a page, menu or scripted page is waiting for the host's input
+    /// edge.
     fn waiting(&self) -> bool {
-        self.story.page().is_some() || self.story.menu().is_some()
+        self.story.page().is_some()
+            || self.story.menu().is_some()
+            || self.story.script().is_some()
     }
 
     /// Swap in a `system.dat` table, keeping the rest of the rules state.
@@ -190,6 +202,14 @@ impl TickHooks for Stage {
         // pointer never carried inside the canvas is not polled at all
         // (`input::InputMap` reports no edges there).
         let edge = input.pressed & buttons::MOUSE_LEFT != 0;
+        // The scripted page's confirmation is the left-button byte the native
+        // body reads (0x4a3ff1): one edge advances one line, and crossing the
+        // page boundary fails by name with the scene record it hands to the
+        // page scheduler.
+        if edge && self.story.script().is_some() {
+            self.story.advance_line()?;
+            return Ok(());
+        }
         let menu = self.story.menu().is_some();
         let answered = menu
             && self
@@ -381,6 +401,9 @@ struct Session {
     machine: Machine<Stage>,
     /// The pool rebuilt from the user's executable; ids are segment RVAs.
     text: TextTable,
+    /// The executable bytes the pool and the `.data` script records are read
+    /// from, kept so a campaign start rebuilds its page from the same bytes.
+    image: Vec<u8>,
     scene: Scene,
     /// The screen mode and the title/DATA screens (`0xc4bc2ec`).
     screens: Screens,
@@ -451,6 +474,7 @@ impl PastureVm {
         self.session = Some(Session {
             machine: Machine::new(Stage::new(system)),
             text: table,
+            image,
             scene: Scene::new(self.client, pics),
             // Boot starts in the native boot mode; the first admitted tick
             // reaches the title (`0x41341`).
@@ -488,6 +512,8 @@ impl PastureVm {
             machine,
             scene,
             screens,
+            text,
+            image,
             ..
         } = session;
         if screens.halted() {
@@ -516,7 +542,7 @@ impl PastureVm {
                         // autosave record starts a campaign, an occupied one
                         // resumes it.
                         TitleItem::Start => {
-                            start_or_continue(host, self.client, machine, screens)?;
+                            start_or_continue(host, self.client, machine, screens, &*image, text)?;
                         }
                         // Item 1: the DATA list in load mode (`0xc4bde84 = 1`).
                         TitleItem::Data => {
@@ -558,7 +584,7 @@ impl PastureVm {
                 }
                 scene.finish(host)?;
             }
-            Screen::Game => draw_hud(machine.hooks(), scene, host)?,
+            Screen::Game => draw_hud(machine.hooks(), text, scene, host)?,
         }
         if machine.hooks().waiting() {
             return Ok(VmYield::WaitForInput);
@@ -632,16 +658,27 @@ pub fn start_game<H: RecordHook>(
     }
 }
 
-/// The start arm on the live session: `start_game` plus the resumed table.
+/// The start arm on the live session: `start_game`, the resumed table and the
+/// new campaign's intro script page.
 fn start_or_continue(
     host: &mut dyn HostServices,
     client: ClientId,
     machine: &mut Machine<Stage>,
     screens: &mut Screens,
+    image: &[u8],
+    text: &TextTable,
 ) -> Result<()> {
     match start_game(host, client, &mut machine.hooks_mut().game)? {
         StartOutcome::Resumed(blob) => machine.hooks_mut().replace_system(blob.system)?,
-        StartOutcome::NewCampaign => {}
+        // The new-game arm loads the intro script table (`0x82b4` pushes the
+        // VA `0x488a78`, `0x431120` stores it as `[obj+0x0c]` and sets
+        // `0xc4bc338 = 1`); the page is rebuilt from the user's own
+        // executable bytes, never embedded.
+        StartOutcome::NewCampaign => {
+            let page = ScriptPage::rebuild(image, text, INTRO_SCENE_RVA)
+                .context("rebuild the intro script page from game.exe .data")?;
+            machine.hooks_mut().story.open_page(page)?;
+        }
     }
     screens.enter_game();
     Ok(())
@@ -653,12 +690,28 @@ fn saved_day(blob: &SaveBlob) -> Result<u32> {
     rules::port_day(&blob.port)
 }
 
-/// The HUD line and the frame commit for one admitted tick.
+/// The dialogue line style: the native 28 px white pass on its measured box.
+fn dialogue_style() -> TextStyle {
+    TextStyle {
+        bounds: DIALOGUE_TEXT_BOX,
+        size_px: DIALOGUE_SIZE_PX,
+        color: DIALOGUE_COLOR,
+    }
+}
+
+/// The HUD line, the script page line and the frame commit for one admitted
+/// tick.
 ///
-/// The line is the native `DAY   %d` draw: formatted by the recorded
-/// `wsprintfW` site semantics, laid out by the shared shaper and submitted with
-/// the rest of the frame as one command batch.
-fn draw_hud(stage: &Stage, scene: &mut Scene, host: &mut dyn HostServices) -> Result<()> {
+/// The HUD is the native `DAY   %d` draw, formatted by the recorded
+/// `wsprintfW` site semantics; the dialogue line follows it, because the
+/// native mode-2 frame draws the script page over its HUD. Both go through the
+/// shared text layout and are submitted as one command batch.
+fn draw_hud(
+    stage: &Stage,
+    text: &TextTable,
+    scene: &mut Scene,
+    host: &mut dyn HostServices,
+) -> Result<()> {
     let day = i32::try_from(stage.game.day().day()).context("day counter")?;
     let style = TextStyle {
         bounds: HUD_BOX,
@@ -674,6 +727,22 @@ fn draw_hud(stage: &Stage, scene: &mut Scene, host: &mut dyn HostServices) -> Re
             style: &style,
         },
     )?;
+    if let Some(line) = stage.story.current_line() {
+        let segment = text.get(line.segment).with_context(|| {
+            format!(
+                "dialogue segment {:#010x} is not in the rebuilt pool",
+                line.segment
+            )
+        })?;
+        scene.draw(
+            host,
+            &NativeDraw::DialogueLine {
+                site: DIALOGUE_SITE,
+                text: segment.text(),
+                style: &dialogue_style(),
+            },
+        )?;
+    }
     scene.finish(host)
 }
 
@@ -806,7 +875,9 @@ impl VmAdapter for PastureVm {
                 "pool_segments": session.text.len(),
                 "pool_chars": session.text.total_chars(),
                 "pictures": session.pictures,
-                "story": if session.machine.hooks().story.page().is_some() {
+                "story": if session.machine.hooks().story.script().is_some() {
+                    "line"
+                } else if session.machine.hooks().story.page().is_some() {
                     "page"
                 } else if session.machine.hooks().story.menu().is_some() {
                     "menu"

@@ -126,10 +126,22 @@ those bytes into the port's `GameState` is the residual scope.
   occupied-slot overwrite confirmation (`0x423a9c`–`0x423ae8`) are not
   recovered, so the screen presents over the title art and a save over an
   occupied record fails by name instead of overwriting.
+- The new-game start loads the intro **script page** from the user's own
+  `game.exe` `.data`: 24-byte records at VA `0x488a78` whose kind word is 0
+  (text line), 1 (scene command) or `0x16` (page boundary), with the voice
+  word at `+0x0C` and the text pointer at `+0x14` resolving into the rebuilt
+  pool. The page presents its two measured lines whole; the native typewriter
+  (one revealed unit per tick at `0x38f07`, Ctrl completing it) is a recorded
+  known difference of the port. A left click (the native `0x4a3ff1` press
+  byte) advances one line, and the line draws as the native pair: the black
+  pass at box `(122,544,1080,40)` first, the white pass at box
+  `(120,542,1080,40)` second, `SimHei` at 28 px.
 - `Open` rows, each failing by name and RVA: `dialogue-sequencing` (the scene
-  flow that supplies pool segment ids), `examination-flow` (recorded in
-  [`SATD.md`](SATD.md)), and the per-record update at `0x29480`. The imported
-  `save.dat` keeps its unnamed spans as the named `Open` of
+  command stream the page boundary hands to the page scheduler `0x315a0`,
+  `0x488ad8` -> `0x488ec8` and its successors; crossing the first page's
+  boundary fails by name with the scene record RVA), `examination-flow`
+  (recorded in [`SATD.md`](SATD.md)), and the per-record update at `0x29480`.
+  The imported `save.dat` keeps its unnamed spans as the named `Open` of
   `SATD-pasture-save-import`; they are not mapped into `GameState`.
 - The day path (`0x27b17`) and its guarded autosave are exposed as
   `PastureVm::begin_day`; its native caller sits inside the unrecovered screen
