@@ -8,22 +8,30 @@
 //! reference executable is never run and no game file enters the repository.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
 use crysirror_core::{
     path::{Mount, VfsPath},
-    service::{ClientStorage, FileSystem, HostServices},
+    service::{
+        buttons, ClientStorage, FileSystem, FontHandle, FontInfo, FontJob, FontLibrary,
+        FontLoadSpec, FontLoadState, HostServices, InputFrame, LogReceipt, SimpleTextPlacement,
+        TextExtent, TextMeasurement,
+    },
     state::{ClientId, Color, Command, Rect, Visual},
+    vm::{VmAdapter, VmYield},
 };
 use crysirror_image::{ImageSurface, encode_png};
 use crysirror_pasture::{
-    adapter::{Screen, Screens},
+    adapter::{Config, PastureVm, Screen, Screens},
     data::{self, SystemTable},
-    render::{PicTable, Scene},
+    render::{PicTable, Scene, NATIVE_FACE},
     rules::{self, CountingHook, GameState},
     save::{self, SaveBlob, Slot},
+    text,
     title::{
         self, bar, strip, ListMode, SlotCommand, SlotList, TitleItem, TitleScreen, LOGO_BOX,
         MENU_HIT_LEFT, MENU_HIT_RIGHT, MENU_HALF_HEIGHT, MENU_ITEMS, MENU_SEGMENTS, MENU_SELECTED_Y,
@@ -231,6 +239,142 @@ fn synthetic_system() -> Vec<u8> {
         bytes.extend_from_slice(&u32::from(slot >= 5).to_le_bytes());
     }
     bytes
+}
+
+// -- installed-folder host double --------------------------------------------
+
+/// The shared text face over a uniform cell: one `size_px` advance per
+/// character, so the native boxes wrap at a test constant and the draw path
+/// (not a font engine) is what the end-to-end tick exercises.
+struct Face;
+
+impl FontLibrary for Face {
+    fn begin(&self, _: FontLoadSpec) -> crysirror_core::Result<FontJob> {
+        Err(crysirror_core::Error::Unsupported("title font double registration"))
+    }
+    fn status(&self, _: FontJob) -> crysirror_core::Result<FontLoadState> {
+        Err(crysirror_core::Error::Unsupported("title font double status"))
+    }
+    fn is_loaded(&self, _: &str) -> crysirror_core::Result<bool> {
+        Ok(false)
+    }
+    fn release_job(&self, _: FontJob) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn release_font(&self, _: FontHandle) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _: &str) -> crysirror_core::Result<Option<FontInfo>> {
+        Ok(None)
+    }
+    fn resolve_alias(&self, name: &str) -> crysirror_core::Result<Option<String>> {
+        Ok((name == NATIVE_FACE).then(|| "simhei".to_owned()))
+    }
+}
+
+impl TextMeasurement for Face {
+    fn measure_simple(&self, _: &str, size: f32, text: &str) -> crysirror_core::Result<TextExtent> {
+        let cells = text.chars().count() as f32;
+        Ok(TextExtent {
+            advance: cells * size,
+            line_height: size * 1.25,
+            ascent: size * 0.8,
+            descent: size * 0.2,
+        })
+    }
+    fn position_simple(
+        &self,
+        _: &str,
+        size: u16,
+        text: &str,
+    ) -> crysirror_core::Result<Vec<SimpleTextPlacement>> {
+        Ok(text
+            .chars()
+            .enumerate()
+            .map(|(index, character)| SimpleTextPlacement {
+                character,
+                baseline: [index as f32 * f32::from(size), 0.],
+            })
+            .collect())
+    }
+}
+
+/// Host double over an installed game folder for one end-to-end tick.
+///
+/// Only `Mount::Asset` reads touch the folder, and only the bytes the port
+/// addresses (the executable, `system/system.dat`, `pic\*.tad`); every write
+/// is refused, so the installation is never a destination. The Save namespace
+/// is the in-memory double above and the clock advances one 16 ms tick per
+/// poll, so a frame that depended on time would differ between ticks.
+struct InstallHost {
+    root: PathBuf,
+    now: Cell<u64>,
+    uploads: u32,
+    batches: Vec<Vec<Command>>,
+    save: Arc<Mutex<SaveFiles>>,
+}
+
+impl InstallHost {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            now: Cell::new(0),
+            uploads: 0,
+            batches: Vec::new(),
+            save: Arc::default(),
+        }
+    }
+}
+
+impl FileSystem for InstallHost {
+    fn read(&mut self, _: ClientId, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        if path.mount() != Mount::Asset {
+            return Err(crysirror_core::Error::NotFound);
+        }
+        std::fs::read(self.root.join(path.relative()))
+            .map_err(|_| crysirror_core::Error::NotFound)
+    }
+    fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::Unsupported("install host double writes"))
+    }
+}
+
+impl HostServices for InstallHost {
+    fn now_ms(&self) -> u64 {
+        let now = self.now.get() + 16;
+        self.now.set(now);
+        now
+    }
+    fn submit(&mut self, _: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
+        self.batches.push(commands.to_vec());
+        Ok(())
+    }
+    fn upload_rgba(
+        &mut self,
+        _: ClientId,
+        id: u32,
+        _width: u32,
+        _height: u32,
+        _rgba: &[u8],
+    ) -> crysirror_core::Result<VfsPath> {
+        self.uploads += 1;
+        VfsPath::new(Mount::Cache, &format!("pasture/{id}.rgba"))
+    }
+    fn storage(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+        Ok(Arc::new(Storage(self.save.clone())))
+    }
+    fn font_library(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn FontLibrary>> {
+        Ok(Arc::new(Face))
+    }
+    fn text_measurement(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn TextMeasurement>> {
+        Ok(Arc::new(Face))
+    }
+    fn append_log(&mut self, _: ClientId, _: &str) -> crysirror_core::Result<LogReceipt> {
+        Ok(LogReceipt {
+            client: CLIENT,
+            sequence: self.batches.len() as u64,
+        })
+    }
 }
 
 // -- the leaf's anchors ------------------------------------------------------
@@ -546,4 +690,124 @@ fn pasture_save_slot_list_roundtrips() {
     for (x, y) in [(79, 620), (201, 670), (140, 619), (140, 671)] {
         assert!(!SlotList::return_hit(x, y), "({x},{y})");
     }
+}
+
+#[test]
+fn pasture_title_frame_ticks_are_time_invariant() {
+    // The native title body `0x44290` draws the `pic\title.tad` segments and
+    // the pointer-selected menu bars only: it reads no clock, timer, tick
+    // counter or random source. The only time-driven frame in the boot chain
+    // is the logo fade of the boot body `0x40ed0`'s states 1/2
+    // (`0x410d7`/`0x4129c`, alpha `0xc4bec8c` stepped +-3/+-5), which ends at
+    // the terminal store `0x41341` before the title is drawn (design 08.14).
+    // Two no-input ticks therefore submit byte-identical frames; the r5 device
+    // pair (ambient=1.0 on the title) cannot come from this body, so the port
+    // keeps no scrolling background or transition clock here.
+    let mut host = Host::with_title();
+    let mut scene = Scene::new(CLIENT, title_pictures());
+    let screen = TitleScreen::new();
+
+    screen.draw(&mut scene, &mut host).unwrap();
+    scene.finish(&mut host).unwrap();
+    let first = host.batches.pop().unwrap();
+    assert_eq!(first.len(), 7, "background, logo and the five menu bars");
+
+    screen.draw(&mut scene, &mut host).unwrap();
+    scene.finish(&mut host).unwrap();
+    let second = host.batches.pop().unwrap();
+    assert_eq!(second, first, "a title tick must not move without input");
+    assert_eq!(host.uploads.len(), 7, "a redraw re-addresses the resources");
+}
+
+#[test]
+fn pasture_title_tap_draws_the_game_hud_in_the_same_tick() {
+    // The device tap (1740,357) is the canvas point (1000,238): menu item 0 at
+    // `238 + 85 i` inside the `0x43f30` hit loop. The end-to-end tick reads the
+    // user's own installation (read-only; the original program is never run)
+    // and asserts the observable change r5 could not see: the click's own tick
+    // retires the title layers and draws the campaign's `DAY   1` HUD.
+    let Some(dir) = std::env::var_os("PRISON_GAME_DIR") else {
+        eprintln!(
+            "pasture_title_tap_draws_the_game_hud_in_the_same_tick: no PRISON_GAME_DIR; not run"
+        );
+        return;
+    };
+    let root = PathBuf::from(&dir);
+    let exe = std::fs::read(root.join("game.exe")).expect("the installation holds game.exe");
+    text::verify_pool_identity(&exe).expect("the installed game.exe is the implemented archive");
+    let pool = text::scan_pool(&exe).expect("the pool rebuilds");
+
+    let mut vm = PastureVm::new(
+        CLIENT,
+        Config {
+            profile: text::PROFILE_ID.to_owned(),
+            executable: "game.exe".to_owned(),
+            canvas: [title::CANVAS.width, title::CANVAS.height],
+        },
+    )
+    .expect("the native extent is the configured canvas");
+    let mut host = InstallHost::new(root);
+    let neutral = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+
+    // The boot tick's terminal store switches to the title and draws it.
+    let booted = vm.step(&mut host, neutral, 64).expect("the boot tick");
+    assert!(matches!(booted, VmYield::WaitUntil(_)), "the title keeps ticking");
+    let title_frame = host.batches.pop().expect("the title frame was submitted");
+    assert_eq!(title_frame.len(), 7, "background, logo and the five menu bars");
+
+    // A second no-input tick advances the clock by 16 ms and submits the same
+    // frame, so no animation can sit behind the enter step's ambient metric.
+    vm.step(&mut host, neutral, 64).expect("the second title tick");
+    assert_eq!(
+        host.batches.pop().expect("the second title frame"),
+        title_frame,
+        "the title frame is time-invariant"
+    );
+
+    let tap = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: buttons::MOUSE_LEFT,
+        pointer_x: 1000,
+        pointer_y: 238,
+    };
+    let started = vm.step(&mut host, tap, 64).expect("the start tick");
+    assert_eq!(started, VmYield::WaitForInput, "the intro page waits for the confirm edge");
+
+    let game_frame = host.batches.pop().expect("the start frame was submitted");
+    assert_ne!(game_frame, title_frame, "the click tick must replace the title frame");
+    let mut sprites = Vec::new();
+    let mut texts = Vec::new();
+    for command in &game_frame {
+        if let Command::PutVisual { node, .. } = command {
+            match &node.visual {
+                Visual::Text(run) => texts.push(run.text.clone()),
+                Visual::Sprite(sprite) => sprites.push(sprite.bounds),
+            }
+        }
+    }
+    assert!(
+        !sprites.contains(&title::CANVAS),
+        "the full-canvas title background is gone in the click's own tick"
+    );
+    assert!(
+        texts.iter().any(|text| *text == rules::day_label(1)),
+        "the campaign start shows its HUD day: {texts:?}"
+    );
+    let line = pool.get(0x56e48).expect("the intro line is in the rebuilt pool").text();
+    let opening: String = line.chars().take(6).collect();
+    assert!(
+        texts.iter().any(|text| text.starts_with(&opening)),
+        "the intro page's first line draws: {texts:?}"
+    );
+
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&vm.diagnostics()).expect("diagnostics parse");
+    assert_eq!(diagnostics["screen"], "game");
+    assert_eq!(diagnostics["day"], 1);
+    assert_eq!(diagnostics["story"], "line");
 }

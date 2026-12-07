@@ -184,6 +184,18 @@ arithmetic (QPC delta to seconds). A port that keeps a 60 Hz tick but drives
 update and present from the host loop preserves the same ordering; the sample
 uses no `Sleep`, no `WaitMessage` and no blocking present wait.
 
+The tick body `0x25b20` dispatches by the screen-mode word `0xc4bc2ec`: mode 0
+runs the boot body `0x40ed0` (`0x25df2`), mode 1 the title frame `0x44290`
+(`0x25e85`) and mode 2 the game frame `0x42db80` (`0x25e91`). The title body is
+**time-invariant**: it uploads/draws the `pic\title.tad` segments and the five
+menu bars from the pointer-driven selection only, and reads no clock, timer,
+tick counter or random source. The only time-driven frame in the boot chain is
+the logo fade of states 1/2 (alpha `0xc4bec8c` stepped +-3/+-5 at `0x410d7`
+and `0x4129c`), which ends at the terminal store `0x41341` before mode 1 is
+entered. A full-frame change on an idle title screen therefore has no native
+source; a frame pair that differs there comes from outside the title body
+(e.g. a host/app switch), not from a scrolling background.
+
 ### 2.2 State machine
 
 There is no scene enum, no scene-name table and no opcode dispatch to recover.
