@@ -174,14 +174,47 @@ select.
 
 ### Script opcodes
 
-The **BSXScript instruction catalogue is owned by the shared `crysirror-lua`
-profile documentation**, not by this reference; no independent opcode table is
-kept here. No such profile exists yet: `crysirror-lua` has four front ends
-(source text, Lua 5.3 chunks, Lua 5.1 chunks, LuaJIT bytecode) and the
-`bsxx.dat` payload matches none of them, so the catalogue is empty and the gap
-is registered for ADR 0105 review rather than filled locally. Until that
-review closes, the instruction stream stays `Open` and any run must fail
-visibly instead of decoding bytes as Lua.
+The instruction catalogue is the design gate's freeze in
+`openspec/changes/unsupported-engines/changes/02-bishop-adapter/design.md`
+§02.10.5: 102 reachable values decoded from the three jump tables (0x753B90
+with 58 entries, 0x753C96 with 21, 0x753D08 with 10) plus the comparison
+chain. BSXScript is still not a Lua format — none of the four shared
+`crysirror-lua` front ends accepts the payload — so the catalogue lives in the
+adapter, not in a shared profile.
+
+[`crates/crysirror-bishop/src/vm.rs`](../../crates/crysirror-bishop/src/vm.rs)
+evaluates the control-and-basics range `0x00..=0x39` from that table:
+
+| Range | Opcodes | State |
+| --- | --- | --- |
+| 0x01/0x02/0x03 | DEC/INC/NOP (0x756D1B, 0x756C71, 0x753D87) | Evaluated; flag mask from the record target (INC/DEC 0x9E in the samples) |
+| 0x04/0x05 | SHLD/SHRD (0x753D8D, 0x753E15) | Evaluated; (v1:v0) pair shifted by `v2 & 0x1F`, 16-bit halves only for a 16-bit slot |
+| 0x06 | BSWAP (0x753E9D) | Evaluated except a 16-bit operand, which the engine returns as 0 (original gap, refused by name) |
+| 0x07/0x08 | IDIV/DIV (0x753EFF, 0x754098) | 8- and 16-bit widths evaluated (AX / DX:AX dividend); the 32-bit path through 0x74D128/0x74D1A4 is refused by name |
+| 0x09/0x0A | IMUL/MUL (0x754239, 0x7545D8) | One-operand form evaluated (AL/AX/EAX × slot 0, CF/OF on overflow); the two/three-operand IMUL branches are refused by name |
+| 0x0B/0x0C | NEG/NOT (0x754829, 0x7548D0) | Evaluated; NEG sets flags, NOT touches none |
+| 0x0D–0x1B | MOVS/STOS/LODS/CMPS/SCAS at byte/word/dword (0x754950) | Evaluated; cursors in r10/r11, 0xF2/0xF3 REP counted by ECX, CMPS/SCAS stop on ZF |
+| 0x1C–0x1F | STC/CLC/STD/CLD (0x754E2E/46/5E/76) | Evaluated on the `ctx+0x50` EFLAGS word |
+| 0x20/0x21 | CDQ/CMC (0x754E8E, 0x754EB1) | Evaluated |
+| 0x22–0x29 | RCR/RCL/SHL/SAR/ROL/ROR and the SHL alias (0x754EDC…0x755EB2) | Evaluated; count `(v1 & 0xFF) % 32`, CF/OF through the loop, SHL/SHR/SAR finish with the record's flag mask |
+| 0x2A/0x2B | LOOP/JMP (0x756136, 0x756153) | Evaluated for immediate targets (slot 0 addend is the record index); a 0x2B host exit is refused by name |
+| 0x2C–0x39 | JZ/JNZ/JS/JNS/JP/JNP/JO/JNO/JL/JGE/JLE/JG/JB/JAE (0x7561D8…0x756402) | Evaluated from the EFLAGS word |
+
+The register model is the engine's: sixteen dwords at `ctx+0x00..0x3C`
+accessed through the 53-entry getter/setter tables (0x752AE2, 0x752E04 —
+0 is nil, 1–4 AL/CL/DL/BL, 5–8 AH/CH/DH/BH, 9–20 low bytes of dwords 4–15,
+21–36 low words, 37–52 full dwords), and the string instructions use dwords
+10/11 (r10/r11) as their ESI/EDI cursors. The flags word at `ctx+0x50` follows
+the helper 0x75358C grammar: select bits 0x1 CF, 0x2 PF, 0x4 AF, 0x8 ZF,
+0x10 SF, 0x80 OF; force-clear 0x100..0x8000; force-set 0x10000..0x800000.
+Slots carrying `reloc` need the materialisation base at 0x7D98B0 and are
+refused until the data-segment leaf binds it.
+
+The remaining `0x3A..=0x5F`, `0x60`/`0x61`, `0x65`/`0x66` and
+`0x231`/`0x232` values stay dispatched-but-undecoded (`SATD-bishop-opcodes`,
+leaves 02.11b/02.11c): every such record fails by name with its program
+counter, and the compact stream the loader expands into 0x48-byte records is
+still undecoded.
 
 ## Dynamic dispatch
 

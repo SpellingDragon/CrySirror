@@ -205,17 +205,32 @@ read-only with a recorded command and date.
 
 ## SATD-bishop-opcodes
 
-**Scope and current location.** [`vm::Record::execute`](src/vm.rs) decodes the
-materialised record form (0xC header plus three 0x14-byte slots) and refuses
-every opcode with its program counter. The engine's four jump tables and the
-comparison chain (census E21-6) prove which opcodes reach a handler; not one
-handler effect is decoded.
+**Scope and current location.** [`vm::Record::execute`](src/vm.rs) evaluates
+the control-and-basics range `0x00..=0x39` exactly as the design gate froze it
+(design §02.10.5, handler table at 0x753B90): DEC/INC/NOP/SHLD/SHRD/BSWAP/
+IDIV/DIV/IMUL/MUL/NEG/NOT, the string family `0x0D..=0x1B` with the 0xF2/0xF3
+REP prefixes, STC/CLC/STD/CLD/CDQ/CMC, the shifts and rotates `0x22..=0x29`,
+LOOP, JMP and Jcc `0x2C..=0x39`, over the sixteen-dword register file, the
+`ctx+0x50` EFLAGS word and the 53-entry accessor table. Every other record
+still fails by name with its program counter.
 
-**Remaining work.** Decode the effect and operand use of the dispatched opcodes
-(0x00..0x39, 0x3A, 0x3B..0x4F, 0x50, 0x51..0x5A, 0x5C..0x5F, 0x60, 0x61,
-0x65, 0x66, 0x231..0x233), including the `reloc` flag (relocation delta
-0x7D98B0), the operand widths (8/16/32/64 bits) and the 53-entry kind table at
-0x752AE2. The static stream is a compact form the engine's loader expands into
+**Named open items inside the decoded range** (registered, not guessed):
+
+- `0x00` redispatches in place and has no observed effect model;
+- BSWAP with a 16-bit operand returns 0 in the engine (helper 0x7539CC);
+- 32-bit IDIV/DIV goes through the signed 64÷64 helpers 0x74D128/0x74D1A4,
+  whose sign contract is unresolved;
+- a `0x2B` record through a non-immediate slot exits to the host, and the host
+  continuation contract is undecoded;
+- slots carrying `reloc` need the materialisation base at 0x7D98B0 (the VM
+  data segment), which is not bound;
+- IMUL records with slots 1/2 populated select the handler's two/three-
+  operand branches, outside the frozen one-operand catalogue.
+
+**Remaining work.** Decode `0x3A` and `0x3B..=0x5F` (flag/data operations,
+02.11b) and `0x60`, `0x61`, `0x65`, `0x66`, `0x231`, `0x232` (calls and
+miscellaneous, 02.11c), including the 0x49 SEH sub-forms and the VM data
+segment. The static stream is a compact form the engine's loader expands into
 0x48 records; that expansion is also undecoded, so the retail
 `data/bsxx.dat` cannot run until it lands.
 
@@ -226,6 +241,7 @@ wait through the normal entry point.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | 02.4 added the record decoder, the census dispatch table and pc-carrying refusals; no instruction effect is guessed. | Every opcode effect, the loader expansion and the operand-kind table. |
+| 2026-12-07 | 02.11a decoded `0x00..=0x39` from design §02.10.5: arithmetic, string+REP, flag and shift/rotate semantics, sixteen-dword registers, the EFLAGS mask grammar and the 53-entry accessor table; named refusals cover the open items above. | `0x3A..=0x5F`, `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x2B host exit and the loader expansion. |
 
 ## SATD-bishop-native-calls
 
