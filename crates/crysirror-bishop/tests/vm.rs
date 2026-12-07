@@ -3187,15 +3187,34 @@ fn bishop_bsx_boot_path_reaches_title_entries() {
     );
     assert_eq!(machine.current_label(), Some(5));
     assert_eq!(machine.pc(), 35);
-    let text = error_text(
-        &machine
+    // The 0x09 call enters L00_001's marker entry and records its return
+    // address; the marker itself is the next instruction to execute.
+    assert_eq!(
+        machine
             .step(&mut host, InputFrame::default(), 1)
-            .expect_err("the call's transfer semantics stay undecoded"),
+            .expect("the opening call enters L00_001"),
+        VmYield::BudgetExhausted
     );
-    assert!(text.contains("opcode 0x09"), "{text}");
-    assert!(text.contains("label 6 `L00_001`"), "{text}");
-    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
-    assert_eq!(machine.pc(), 35, "a refused instruction does not advance");
+    assert_eq!(machine.pc(), 40, "the call lands on the label's marker entry");
+    assert_eq!(
+        machine.current_label(),
+        Some(5),
+        "the label changes only when its marker runs"
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the L00_001 marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.current_label(), Some(6));
+    assert_eq!(machine.pc(), 45);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the program ends at the code block end"),
+        VmYield::Halted
+    );
 
     // The engine-entry seam selects the title/opening entries by exact name;
     // entering one executes its marker.
@@ -3290,11 +3309,18 @@ fn bishop_bsx_boot_reaches_the_command_boundary() {
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 1)
-            .expect_err("the single-byte command family stays undecoded"),
+            .expect_err("the command family's effect stays undecoded"),
     );
     assert!(text.contains("opcode 0x1e"), "{text}");
     assert!(text.contains("pc 0xdcc"), "{text}");
-    assert!(text.contains("single-byte flow family"), "{text}");
+    assert!(text.contains("engine-command"), "{text}");
+    assert!(text.contains("2 argument register(s)"), "{text}");
+    assert!(
+        text.contains("arg1 = name[1] `warning`"),
+        "the first argument is the name the preceding mov wrote: {text}"
+    );
+    assert!(text.contains("arg2 = 1"), "{text}");
+    assert!(text.contains("different opcode space"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
     assert_eq!(machine.pc(), 0xdcc, "a refused instruction does not advance");
 
@@ -3465,10 +3491,10 @@ fn bishop_bsx_symbol_tables_decode() {
 }
 
 /// Anchor (α⁻): every unproven bytecode family is a named refusal — the
-/// remaining 18-byte operators, the single-byte flow family, the payload
-/// forms with the `0x34` sentinel, the list form and the label/offset
-/// transfer forms — naming the opcode, its code offset and the SATD key
-/// instead of guessing an effect.
+/// remaining 18-byte operators, the compact engine-command family, the
+/// conditional jump forms, the payload forms with the `0x34` sentinel and the
+/// list form — naming the opcode, its code offset and the SATD key instead of
+/// guessing an effect.
 #[test]
 fn bishop_bsx_unproven_operator_fails_by_name() {
     const SATD: &str = include_str!("../SATD.md");
@@ -3485,7 +3511,8 @@ fn bishop_bsx_unproven_operator_fails_by_name() {
     let text = refused_bytecode(flow);
     assert!(text.contains("opcode 0x1e"), "{text}");
     assert!(text.contains("pc 0x5"), "{text}");
-    assert!(text.contains("single-byte flow family"), "{text}");
+    assert!(text.contains("engine-command"), "{text}");
+    assert!(text.contains("2 argument register(s)"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     let text = refused_bytecode(program(&[marker(0), operand(0x34, 0xFFFF_FFFF)]));
@@ -3503,8 +3530,130 @@ fn bishop_bsx_unproven_operator_fails_by_name() {
     assert!(text.contains("2 items"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
-    let text = refused_bytecode(program(&[marker(0), operand(0x04, 0)]));
-    assert!(text.contains("opcode 0x04"), "{text}");
-    assert!(text.contains("code-offset form"), "{text}");
+    // The conditional jump forms stay refused until the 18-byte operator
+    // family that produces their condition is decoded.
+    let text = refused_bytecode(program(&[marker(0), operand(0x06, 0)]));
+    assert!(text.contains("opcode 0x06"), "{text}");
+    assert!(text.contains("false jump"), "{text}");
+    assert!(text.contains("18-byte operator"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    let text = refused_bytecode(program(&[marker(0), operand(0x05, 0)]));
+    assert!(text.contains("opcode 0x05"), "{text}");
+    assert!(text.contains("true jump"), "{text}");
+}
+
+/// Anchor (α⁺): the transfer family executes with the evidence the sample
+/// fixes — `0x09` pushes its return address and enters the label marker,
+/// `0x0A` returns to it, `0x03` gotos to the label entry and `0x04` jumps to
+/// the decoder-validated offset operand.
+#[test]
+fn bishop_bsx_call_returns_and_goto_jump_transfer() {
+    // 0x00 boot marker; 0x05 call sub; 0x0A marker 1 (the call's return
+    // address); 0x0F goto done; 0x14 sub marker; 0x19 return; 0x1A done
+    // marker. Offsets are absolute so every operand is a boundary.
+    let code = program(&[
+        marker(0),
+        operand(0x09, 2),
+        marker(1),
+        operand(0x03, 3),
+        marker(2),
+        vec![0x0A],
+        marker(3),
+    ]);
+    let labels = [("boot", 0u32), ("ret", 10), ("sub", 20), ("done", 26)];
+    let pack = build_program(b"3.3", &code, &labels);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the program boots");
+    let step = |machine: &mut Machine, host: &mut FixtureHost| {
+        machine
+            .step(host, InputFrame::default(), 1)
+            .expect("the transfer executes")
+    };
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.pc(), 5, "the boot marker advances");
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.pc(), 20, "the call enters the sub label");
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.current_label(), Some(2));
+    assert_eq!(machine.pc(), 25);
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.pc(), 10, "the return lands on the recorded address");
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.current_label(), Some(1));
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.pc(), 26, "the goto jumps to the label entry");
+    assert_eq!(step(&mut machine, &mut host), VmYield::BudgetExhausted);
+    assert_eq!(machine.current_label(), Some(3));
+    assert_eq!(step(&mut machine, &mut host), VmYield::Halted);
+}
+
+/// Anchor (α⁻): a `0x0A` return without a live call frame is refused by name
+/// instead of guessing a target.
+#[test]
+fn bishop_bsx_return_without_call_fails_by_name() {
+    let text = refused_bytecode(program(&[marker(0), vec![0x0A]]));
+    assert!(text.contains("opcode 0x0a") || text.contains("0x0A return"), "{text}");
+    assert!(text.contains("no matching 0x09 call frame"), "{text}");
+    assert!(text.contains("pc 0x5"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+}
+
+/// Anchor (α⁺): the unconditional jump `0x04` moves to its boundary-validated
+/// offset operand.
+#[test]
+fn bishop_bsx_jump_moves_to_the_operand_offset() {
+    let code = program(&[marker(0), operand(0x04, 10), marker(1)]);
+    let labels = [("boot", 0u32), ("land", 10)];
+    let pack = build_program(b"3.3", &code, &labels);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the program boots");
+    machine
+        .step(&mut host, InputFrame::default(), 1)
+        .expect("the boot marker executes");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the jump executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), 10, "the jump lands on the operand offset");
+    machine
+        .step(&mut host, InputFrame::default(), 1)
+        .expect("the landing marker executes");
+    assert_eq!(machine.current_label(), Some(1));
+}
+
+/// Anchor (α⁻): the compact engine command names its measured argument
+/// registers and the values the preceding movs wrote, then refuses the effect.
+#[test]
+fn bishop_bsx_command_names_its_measured_arguments() {
+    let mut code = marker(0);
+    // arg1 = name[0] "black"; arg2 = 5 (integer); 0x27 is a two-argument
+    // command in the measured arity table.
+    code.extend(mov18(4, 1, 1, 0));
+    code.extend(mov18(4, 2, 0, 5));
+    code.push(0x27);
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &["black"], &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the program boots");
+    machine
+        .step(&mut host, InputFrame::default(), 3)
+        .expect("the marker and the two movs execute");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect_err("the command effect stays undecoded"),
+    );
+    assert!(text.contains("opcode 0x27"), "{text}");
+    assert!(text.contains("engine-command"), "{text}");
+    assert!(text.contains("2 argument register(s)"), "{text}");
+    assert!(text.contains("arg1 = name[0] `black`"), "{text}");
+    assert!(text.contains("arg2 = 5"), "{text}");
+    assert!(text.contains("different opcode space"), "{text}");
 }

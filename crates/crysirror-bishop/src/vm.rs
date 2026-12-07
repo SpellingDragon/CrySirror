@@ -45,19 +45,40 @@
 //!   blocks carry live 0x04/0x05/0x06 branches and no other entry, so control
 //!   enters the block on the normal path ([`Machine::exec_guard`]). The
 //!   engine-owned skip direction stays undecoded.
+//! - `0x03 <label>` is an unconditional goto (the external BSXScript_Tool
+//!   names the form, the sample's 103 sites all target label entries), `0x09
+//!   <label>` is a subroutine call and `0x0A` a return (all 5,208 call sites
+//!   target label entries; 1,835 of the 1,924 `0x0A` sites end a label block,
+//!   and `init_variable` — the first label `opening` calls — ends exactly on
+//!   the next label's marker). `0x04 <offset>` is an unconditional jump to a
+//!   decoder-validated instruction boundary (all 778 sites); [`Machine`] keeps
+//!   the return addresses on a bounded stack and refuses an empty return.
+//! - the conditional jumps `0x05`/`0x06` (`true jump`/`false jump` in the
+//!   tool, 0/1,410 sample sites) stay refused: their condition is produced by
+//!   the preceding 18-byte operator, whose result model is not decoded.
+//! - `0x1E`–`0x32`, `0x35`/`0x37`/`0x3F`–`0x41` are the compact **engine
+//!   command** form, not the record VM's flag/flow family: each is preceded by
+//!   an exact contiguous run of `0x12` argument-register writes (measured over
+//!   the whole sample; the arity table sits on [`command_argument_count`]), and
+//!   the argument values are engine resources (`0x2C` = BGM names `bgm04`, `0x2E`
+//!   = SE names `se09232`, `0x30` = voice names `03_03999_008`, `0x1E` = scene
+//!   names `black`/`bg01001ab`, `0x37` = expression strings such as
+//!   `is animeted #result , 1`). The numeric overlap with the record VM is a
+//!   different opcode space — this stream's `0x1D` is display-message with
+//!   `4×v2+v1+6` operands (37,000 sites) while record `0x1D` is CLD at handler
+//!   0x754E46, and this stream's `0x12` is a typed mov while record `0x12` is
+//!   the string-op handler 0x754950. The command table is not in the readable
+//!   image (magic/length-table/`bsxx` strings all 0 hits in `kkmp.final.bin`),
+//!   so every command is refused by name with its measured arguments.
 //! - every other opcode is refused by name with its code offset and the
 //!   `SATD-bishop-bsx-semantics` key: the other 18-byte operators
 //!   (`0x0C`–`0x11`/`0x13`–`0x19`/`0x3A`–`0x3C`), `0x1A`–`0x1C`/`0x3D`, the
-//!   single-byte flow family `0x1E`–`0x32`, the `0x33`/`0x34`/`0x36`/`0x3E`
-//!   payloads (`0x34`'s operand is the `0xFFFFFFFF` sentinel in all 43 sample
-//!   occurrences), the `0x00`–`0x02`/`0x0A`/`0x0B` control bytes,
-//!   `0x35`/`0x37`/`0x39` and `0x3F`–`0x41`.
-//! - the remaining label-edge opcodes `0x03`/`0x07`/`0x09` and the code-offset
-//!   opcodes `0x04`/`0x05`/`0x06` are decoded, validated and kept as graph
-//!   facts ([`BsxProgram::label_edges`], [`BsxProgram::label_closure`]) but are
-//!   refused at execution: their distinct transfer semantics
-//!   (goto/jump/call/condition) are not recovered. The may-reach closure over
-//!   label operands is the boot-path arrival set.
+//!   `0x33`/`0x34`/`0x36`/`0x3E` payloads (`0x34`'s operand is the
+//!   `0xFFFFFFFF` sentinel in all 43 sample occurrences), the
+//!   `0x00`–`0x02`/`0x0B` control bytes and `0x07`/`0x39`.
+//! - `0x07` and `0x39` have no sample site; `0x07` is the tool's second goto
+//!   form but the only nearby form (`0x08`) is the entered guard, so its
+//!   direction is not claimed without a site.
 //!
 //! The label graph is therefore: `boot`(2) → `boot_end`(3) is the only label
 //! edge out of `boot`; `title`(4) and `opening`(5) have **zero** label-edge
@@ -336,6 +357,21 @@ const SCRIPT_MOV_SOURCE_VALUE: usize = 14;
 
 /// The `0x08` guard opcode (see [`Machine::step_program`]).
 const SCRIPT_GUARD: u8 = 0x08;
+/// `0x03 <label>`: unconditional goto to the label's marker entry.
+const SCRIPT_GOTO: u8 = 0x03;
+/// `0x09 <label>`: subroutine call; the next pc goes on the return stack.
+const SCRIPT_CALL: u8 = 0x09;
+/// `0x0A`: return to the address the last [`SCRIPT_CALL`] pushed.
+const SCRIPT_RETURN: u8 = 0x0A;
+/// `0x04 <offset>`: unconditional jump to a code-block offset.
+const SCRIPT_JUMP: u8 = 0x04;
+/// `0x05`/`0x06 <offset>`: conditional true/false jumps; refused until the
+/// 18-byte operator family that produces their condition is decoded.
+const SCRIPT_TRUE_JUMP: u8 = 0x05;
+const SCRIPT_FALSE_JUMP: u8 = 0x06;
+/// Safety valve on the return stack, not a claim about the engine: a script
+/// that recurses this deep is treated as a defect instead of exhausting memory.
+const RETURN_STACK_LIMIT: usize = 65_536;
 
 /// The Bishop machine over the shared Lua VM: `boot.lua` first, then the
 /// `BSXScript 3.3` bytecode program (production) or the Enigma record program
@@ -373,6 +409,8 @@ pub struct Machine {
     /// descriptor 6/7 table, the argument registers 1–4 and the one engine
     /// register. Sized from the program when it opens.
     script: ScriptStore,
+    /// Return addresses pushed by `0x09` calls, popped by `0x0A` returns.
+    return_stack: Vec<usize>,
     /// A REP-prefixed string record stopped between iterations (budget or
     /// frame boundary); the cursors, the count and the condition live in the
     /// record machine, so the same record continues at the same pc.
@@ -406,6 +444,7 @@ impl Machine {
             core: Core::default(),
             current_label: None,
             script: ScriptStore::default(),
+            return_stack: Vec::new(),
             rep_pending: false,
         })
     }
@@ -513,6 +552,8 @@ impl Machine {
         self.pc = label.code_offset as usize;
         self.halted = false;
         self.current_label = Some(label.id);
+        // A fresh engine entry has no caller to return to.
+        self.return_stack.clear();
         Ok(label.id)
     }
 
@@ -625,9 +666,11 @@ impl Machine {
     ///
     /// Executed forms: the `0x38` label marker (records
     /// [`Machine::current_label`]), the `0x12` mov (writes the typed
-    /// destination file, see [`ScriptStore`]) and the `0x08` guard (enters the
-    /// block it precedes; see [`Machine::exec_guard`]). Every other opcode
-    /// stops here by name with its code offset and
+    /// destination file, see [`ScriptStore`]), the `0x08` guard (enters the
+    /// block it precedes; see [`Machine::exec_guard`]), the transfers
+    /// `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump) and commands are
+    /// refused by name with their measured argument registers. Every other
+    /// opcode stops here by name with its code offset and
     /// `SATD-bishop-bsx-semantics`; a refused instruction does not advance the
     /// program counter.
     fn step_program(&mut self, program: &BsxProgram, budget: u64) -> Result<VmYield> {
@@ -665,11 +708,83 @@ impl Machine {
                 }
                 SCRIPT_MOV => self.exec_mov(program, instruction)?,
                 SCRIPT_GUARD => self.exec_guard(instruction),
-                _ => return Err(unproven_instruction(program, instruction)),
+                SCRIPT_GOTO => self.exec_goto(program, instruction)?,
+                SCRIPT_CALL => self.exec_call(program, instruction)?,
+                SCRIPT_RETURN => self.exec_return(instruction)?,
+                SCRIPT_JUMP => self.exec_jump(program, instruction)?,
+                _ => return Err(unproven_instruction(program, instruction, &self.script)),
             }
             spent += 1;
         }
         Ok(VmYield::BudgetExhausted)
+    }
+
+    /// `0x03 <label>`: unconditional goto to the label's marker entry.
+    ///
+    /// The operand is a label id validated by [`BsxProgram::open`] (every
+    /// label entry is its own `0x38 <id>` marker), so the jump lands on the
+    /// marker the engine's own tables name.
+    fn exec_goto(&mut self, program: &BsxProgram, instruction: &BsxInstruction) -> Result<()> {
+        let target = instruction_operand(program, instruction, "0x03 goto")?;
+        let label = program.label(target).with_context(|| {
+            format!(
+                "Bishop BSXScript pc 0x{:x}: 0x03 goto target label {target} is outside the {}-label table (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                program.labels().len()
+            )
+        })?;
+        self.pc = label.code_offset as usize;
+        Ok(())
+    }
+
+    /// `0x09 <label>`: push the return address, then enter the label's marker.
+    ///
+    /// Measured over the whole sample: all 5,208 call sites name a label whose
+    /// entry is a marker, and 1,835 of the 1,924 `0x0A` returns end a label
+    /// block — `init_variable`, the first label `opening` calls, ends exactly
+    /// before the next label's marker. The stack is bounded as a defect guard,
+    /// not as a semantic claim about the engine.
+    fn exec_call(&mut self, program: &BsxProgram, instruction: &BsxInstruction) -> Result<()> {
+        let target = instruction_operand(program, instruction, "0x09 call")?;
+        let label = program.label(target).with_context(|| {
+            format!(
+                "Bishop BSXScript pc 0x{:x}: 0x09 call target label {target} is outside the {}-label table (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                program.labels().len()
+            )
+        })?;
+        ensure!(
+            self.return_stack.len() < RETURN_STACK_LIMIT,
+            "Bishop BSXScript pc 0x{:x}: 0x09 call nests beyond the {RETURN_STACK_LIMIT}-entry return stack (SATD-bishop-bsx-semantics)",
+            instruction.offset
+        );
+        self.return_stack
+            .push(instruction.offset as usize + instruction.length as usize);
+        self.pc = label.code_offset as usize;
+        Ok(())
+    }
+
+    /// `0x0A`: return to the address pushed by the matching `0x09` call.
+    fn exec_return(&mut self, instruction: &BsxInstruction) -> Result<()> {
+        let Some(address) = self.return_stack.pop() else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x0A return has no matching 0x09 call frame (SATD-bishop-bsx-semantics)",
+                instruction.offset
+            );
+        };
+        self.pc = address;
+        Ok(())
+    }
+
+    /// `0x04 <offset>`: unconditional jump to a code-block offset.
+    ///
+    /// [`BsxProgram::open`] already refused an operand that is not an
+    /// instruction boundary (all 778 sample sites land on one), so the target
+    /// needs no second map here.
+    fn exec_jump(&mut self, program: &BsxProgram, instruction: &BsxInstruction) -> Result<()> {
+        let target = instruction_operand(program, instruction, "0x04 jump")?;
+        self.pc = target as usize;
+        Ok(())
     }
 
     /// Executes the `0x12` mov: one typed source value into one typed
@@ -906,6 +1021,7 @@ impl Machine {
                 .clone();
             self.pc = start.code_offset as usize;
             self.current_label = Some(start.id);
+            self.return_stack.clear();
             self.script = ScriptStore {
                 variables: vec![None; program.variables().len()],
                 ..ScriptStore::default()
@@ -923,32 +1039,83 @@ impl Machine {
     }
 }
 
+/// One transfer form's `u32` operand, named when the encoding lacks it.
+fn instruction_operand(
+    program: &BsxProgram,
+    instruction: &BsxInstruction,
+    form: &str,
+) -> Result<u32> {
+    program.instruction_operand(instruction).with_context(|| {
+        format!(
+            "Bishop BSXScript pc 0x{:x}: {form} form has no u32 operand (length {})",
+            instruction.offset, instruction.length
+        )
+    })
+}
+
+/// The measured argument-register count of each compact engine command.
+///
+/// Measured over the whole sample: every site of these opcodes is immediately
+/// preceded by an exact contiguous run `arg1..argN` of `0x12` writes with
+/// destination kind 4, and the run length is fixed per opcode (the sample has
+/// 5,177 `0x1e`, 7,036 `0x27`, 1,885 `0x1f`, … sites, all of the same arity).
+/// This is the operand *layout*, not the command's effect. `0x39`/`0x40`/`0x41`
+/// have no sample site, so even their arity is unmeasured.
+fn command_argument_count(op: u8) -> Option<u8> {
+    match op {
+        0x1E => Some(2),
+        0x1F => Some(4),
+        0x21 | 0x22 => Some(2),
+        0x23 => Some(3),
+        0x26 | 0x27 => Some(2),
+        0x28 => Some(3),
+        0x2A | 0x2B => Some(4),
+        0x2C => Some(2),
+        0x2D..=0x31 => Some(1),
+        0x32 => Some(2),
+        0x35 => Some(2),
+        0x37 => Some(1),
+        0x3F => Some(2),
+        _ => None,
+    }
+}
+
+/// One argument-register value as the refusal message names it.
+fn argument_text(program: &BsxProgram, value: ScriptValue) -> String {
+    match value {
+        ScriptValue::Integer(integer) => integer.to_string(),
+        ScriptValue::Name(id) => match program.name(id) {
+            Some(name) => format!("name[{id}] `{name}`"),
+            None => format!("name[{id}]"),
+        },
+        ScriptValue::True => "true".to_string(),
+    }
+}
+
 /// The named refusal for one bytecode instruction whose effect is not decoded.
 ///
 /// The message carries the opcode, its code-block offset and the
 /// `SATD-bishop-bsx-semantics` key. Form-specific facts measured on the
 /// sample (the label-edge target, the `0x34`/`0x36` `0xFFFFFFFF` sentinel,
-/// the `0x3E` item count) are named, never interpreted.
-fn unproven_instruction(program: &BsxProgram, instruction: &BsxInstruction) -> anyhow::Error {
+/// the `0x3E` item count, the command argument registers) are named, never
+/// interpreted.
+fn unproven_instruction(
+    program: &BsxProgram,
+    instruction: &BsxInstruction,
+    script: &ScriptStore,
+) -> anyhow::Error {
     let op = instruction.op;
     let pc = instruction.offset;
     let operand = program.instruction_operand(instruction);
     let form = match op {
-        0x03 | 0x07 | 0x09 => {
-            let target = operand.unwrap_or_default();
-            match program.label(target) {
-                Some(label) => format!(
-                    "label-edge form to label {target} `{}`; its transfer semantics (goto/jump/call/condition) are not decoded",
-                    label.name
-                ),
-                None => format!(
-                    "label-edge form to label {target}; its transfer semantics (goto/jump/call/condition) are not decoded"
-                ),
-            }
+        0x07 => {
+            "the 0x07 label form; it has no sample site, and the only nearby forms are the 0x08 guard (enters its block, skip direction undecoded) and the decoded 0x03/0x09 gotos, so its direction is not claimed".to_string()
         }
-        0x04..=0x06 => format!(
-            "code-offset form to 0x{:x}; its transfer semantics are not decoded",
-            operand.unwrap_or_default()
+        0x05 | 0x06 => format!(
+            "the {} jump form to code offset 0x{:x}; the condition it tests is produced by the preceding 18-byte operator, whose result model is not decoded (BSXScript_Tool names this form `{}`)",
+            if op == SCRIPT_TRUE_JUMP { "true" } else { "false" },
+            operand.unwrap_or_default(),
+            if op == SCRIPT_TRUE_JUMP { "true jump" } else { "false jump" }
         ),
         0x0C..=0x11 | 0x13..=0x19 | 0x3A..=0x3C => {
             "the 18-byte operator family (0x12 mov is the one measured form); the other operators' effects are not decoded".to_string()
@@ -956,7 +1123,21 @@ fn unproven_instruction(program: &BsxProgram, instruction: &BsxInstruction) -> a
         0x1A..=0x1C | 0x3D => {
             "the 12-byte unary/assignment form; its operand layout is not decoded".to_string()
         }
-        0x1E..=0x32 => "the single-byte flow family; its effect is not decoded".to_string(),
+        0x1E..=0x32 | 0x35 | 0x37 | 0x3F..=0x41 => match command_argument_count(op) {
+            Some(count) => {
+                let arguments = (1..=count)
+                    .map(|id| match script.registers[id as usize - 1] {
+                        Some(value) => format!("arg{id} = {}", argument_text(program, value)),
+                        None => format!("arg{id} = <unset>"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "the compact engine-command form with {count} argument register(s) ({arguments}); the command table is not in the readable image, and the record VM's 0x1e–0x32 handler table is a different opcode space (its 0x1d at handler 0x754e46 is CLD while this stream's 0x1d displays a message)"
+                )
+            }
+            None => "the compact engine-command form; it has no sample site, so even its argument-register count is unmeasured".to_string(),
+        },
         0x33 => "the 13-byte payload form; its fields are not decoded".to_string(),
         0x34 | 0x36 => match operand {
             Some(u32::MAX) => {
@@ -972,11 +1153,8 @@ fn unproven_instruction(program: &BsxProgram, instruction: &BsxInstruction) -> a
             "the list payload form ({} items); its meaning is not decoded",
             operand.unwrap_or_default()
         ),
-        0x00..=0x02 | 0x0A | 0x0B => {
+        0x00..=0x02 | 0x0B => {
             "the single-byte control form; its effect is not decoded".to_string()
-        }
-        0x35 | 0x37 | 0x39 | 0x3F..=0x41 => {
-            "the single-byte form; its effect is not decoded".to_string()
         }
         _ => "an opcode outside the length table (the decoder refuses it before execution)"
             .to_string(),

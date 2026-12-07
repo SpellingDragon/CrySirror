@@ -26,7 +26,7 @@ through the script call sites, because the engine binary is packed (see
 | --- | --- | --- |
 | `boot.lua` source, `split`/`Store*`/`Restore*` | Shared `crysirror-lua` (`compile` front end, `Dialect::Lua51`) | Native `math`, `os`, `string` results; no host coroutine crossing. |
 | `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. |
-| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker and the entry seam and refuses every other opcode by name; the label/offset transfer semantics stay ❓ (02.10e). |
+| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker, the `0x12` mov, the `0x08` guard and the `0x03`/`0x09`/`0x0A`/`0x04` transfers; the compact engine commands and the conditional jumps stay ❓ (02.10e). |
 | `.layout` panels, buttons, fonts | Shared GlyphRun / retained UI / Layers | `base`, `"description font"`, `"category button"` keys; `max_state`, `pos`, `hit_region`. |
 | `*_anim_sc.txt` timelines | Shared animation over Layers | `<layer fps begin end continue count>` with `<frame no opacity pos …>`. |
 | `.bsg` / `.gsa` images, `BSS-Composition` layers | Shared `ImageDecoder` / `DecoderRegistry` | Decode is independent of this VM; layer spans compose through shared operations. |
@@ -354,29 +354,58 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Label table | 2,010 × `(code offset, name offset)` at 0x169470; names at 0x16D340 in UTF-16 **code units**; entry = `0x38 <id>` on a boundary | ✅ (2,010/2,010) |
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
-| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes) | 已落地 |
-| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, `0x1E–0x32` flow, `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0A/0x0B`, `0x35/0x37/0x39/0x3F–0x41`, and the transfer semantics of `0x03/0x07/0x09` and `0x04/0x05/0x06` | ❓ `SATD-bishop-bsx-semantics` |
+| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand | 已落地 |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, the compact engine commands `0x1E–0x32`/`0x35`/`0x37`/`0x3F–0x41` (named with their measured argument registers), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
 | Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
 | Machine anchor | `bishop_bsx_boot_reaches=boot:0xdcc:0x1e` (retail-shaped prefix: mov at 0xd91, guard at 0xda3, two argument movs, stop at the first single-byte command); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, stop at `0x37`) | ✅ tests |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`) | ❓ `SATD-bishop-subset-arrival` |
 | Record seam | the Enigma 0x48-byte record program is not `data/bsxx.dat`; it is installed through `Machine::with_record_program`, and no production boot feeds it | ✅ two-VM split (design §02.10.6) |
 
-The label/offset operands stay decoded, validated and exposed as graph facts
+The label/offset operands are decoded, validated and exposed as graph facts
 (`BsxProgram::label_edges`, `label_closure`; a may-reach closure over label
-operands only). Their transfer semantics remain unrecovered and are not
-executed, except the `0x08` guard: all nine `0x08` sites sit before a block
-whose last instruction ends exactly on the label's `0x38` marker, the blocks
-carry live `0x04`/`0x05`/`0x06` branches (56 targets inside the `eyecatch`
-block alone) and no other label entry or branch reaches them, and neither a
-`0x0A` return (call reading) nor dead code (unconditional-`goto` reading) fits
-— so control enters the block on the normal path and the engine-owned skip
-direction stays undecoded (`SATD-bishop-bsx-semantics`). The retail prefix now
-advances `boot`(0xd8c) → `0x12`(0xd91) → `0x08`(0xda3) → two argument moves →
-the first single-byte command `0x1e`(0xdcc), which stops by name
-(`bishop_bsx_boot_reaches=boot:0xdcc:0x1e`). The single-byte command family
-(`0x1E`–`0x32`, `0x35`, `0x37`, `0x39`) is the next table: its operands are
-the four staged argument registers, but the command table itself is not in the
-readable image.
+operands only). The transfer family is now executed with the evidence the
+sample fixes: all 5,208 `0x09` sites name a label whose entry is a `0x38`
+marker, 1,835 of the 1,924 `0x0A` sites end a label block (including
+`init_variable`, the first label `opening` calls, whose block ends exactly on
+the next label's marker), all 103 `0x03` sites and all 778 `0x04` sites land
+on label entries / instruction boundaries, and the external `BSXScript_Tool`
+names the same forms (`0x03 goto`, `0x04 jump`, `0x09 call`, `0x0A return`).
+The `0x08` guard keeps its entered-block reading (its skip direction stays
+undecoded), and the conditional `0x05`/`0x06` jumps stay refused because their
+condition is produced by the preceding 18-byte operator, whose result model is
+not decoded. The retail prefix advances `boot`(0xd8c) → `0x12`(0xd91) →
+`0x08`(0xda3) → two argument moves → the first compact engine command
+`0x1e`(0xdcc), which stops by name
+(`bishop_bsx_boot_reaches=boot:0xdcc:0x1e`).
+
+**The `0x1E`–`0x32` family is the compact engine-command family, not the
+record VM's flag/flow family.** Two independent facts separate the opcode
+spaces: this stream's `0x1D` is display-message with `4×v2+v1+6` operands
+(37,000 sites) while record `0x1D` at handler 0x754E46 is CLD; this stream's
+`0x12` is the typed mov above while record `0x12` is the string-op handler
+0x754950. The command operand layout is measured over every site: each opcode
+is immediately preceded by an exact contiguous run of `arg1..argN` register
+writes (`0x12` destination kind 4), with a fixed arity per opcode —
+
+| Command arity | Opcodes (sample sites) |
+| --- | --- |
+| 1 argument | `0x2D` (213), `0x2E` (811), `0x2F` (474), `0x30` (1,432), `0x31` (1,220), `0x37` (26) |
+| 2 arguments | `0x1E` (5,177), `0x21` (2,336), `0x22` (165), `0x26` (312), `0x27` (7,036), `0x2C` (452), `0x32` (1,959), `0x35` (28), `0x3F` (37) |
+| 3 arguments | `0x23` (25), `0x28` (227) |
+| 4 arguments | `0x1F` (1,885), `0x2A` (344), `0x2B` (412) |
+| unmeasured | `0x39`/`0x40`/`0x41` (no sample site) |
+
+The argument values are engine resources — BGM names (`0x2C` = `bgm04`), SE
+names (`0x2E` = `se09232`), voice names (`0x30` = `03_03999_008`), scene names
+(`0x1E` = `black`, `bg01001ab`) and expression strings (`0x37` =
+`is animeted #result , 1`) — so the family is a statement language over the
+engine command table. That table is not in the readable image (`BSXScript`
+ASCII/UTF-16, `bsxx`, the length table and the header field constants all have
+0 hits in `kkmp.final.bin`; the only readable dispatcher 0x753B36 and its
+tables 0x753B90/0x753C96/0x753D08 belong to the record VM). Every command is
+therefore refused by name with its measured arguments and the
+`SATD-bishop-bsx-semantics` key; the block is the **named stop that needs the
+undecoded command table**, not a guessed effect.
 
 ### Script opcodes
 
