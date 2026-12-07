@@ -521,24 +521,26 @@ pub const OFFICE_KEYS: [OfficeKey; 3] = [
     OfficeKey::Load,
 ];
 
-/// Suffix spellings tried, in order, for one Office sprite entry: the
-/// design-gate spelling itself, then the same name with `.iph`.
+/// Suffix spellings tried, in order, for one Office or window asset entry:
+/// the design-gate spelling itself, then the same name with `.iph`.
 ///
-/// The retail `chip.vfs` spells its entries with the suffix
-/// (`ofc_b00.iph`..`ofc_b08.iph`, `ofc_c00.iph`..`ofc_c08.iph`; 03.16
-/// measurement in `docs/native-api/aoi.md` §03.15). The lookup stays bounded
-/// to these two forms: no extension guessing beyond them and no directory
-/// scan, so a name that only matches under another spelling is a named
-/// omission rather than a hit.
+/// The retail `chip.vfs` spells its entries with the suffix — the 27 `ofc_*`
+/// rows (03.16) and the 28 `sav_*` plus 33 `sys_*` rows (03.17; measurements
+/// in `docs/native-api/aoi.md` §03.15). The lookup stays bounded to these two
+/// forms: no extension guessing beyond them and no directory scan, so a name
+/// that only matches under another spelling is a named omission rather than
+/// a hit.
 pub const OFFICE_ENTRY_SUFFIXES: [&str; 2] = ["", ".iph"];
 
-/// Read one Office sprite entry through [`OFFICE_ENTRY_SUFFIXES`].
+/// Read one asset entry through [`OFFICE_ENTRY_SUFFIXES`].
 ///
-/// Returns the resolved spelling (what the caller publishes as the asset
-/// entry) and the bytes of the first candidate the mount carries. Any lookup
-/// error counts as a miss, as before; when no candidate resolves the caller
-/// records the design-gate name in its missing list.
-fn read_office_entry(mount: &Mount, name: &str) -> Option<(String, Vec<u8>)> {
+/// Shared by the Office panel/c-bar sprites and the `GameSave`/`SystemWnd`
+/// window entries, whose retail spellings carry the same suffix. Returns the
+/// resolved spelling (what the caller publishes as the asset entry) and the
+/// bytes of the first candidate the mount carries. Any lookup error counts
+/// as a miss, as before; when no candidate resolves the caller keeps its
+/// named failure or missing list under the design-gate name.
+fn read_entry_candidates(mount: &Mount, name: &str) -> Option<(String, Vec<u8>)> {
     OFFICE_ENTRY_SUFFIXES.iter().find_map(|suffix| {
         let candidate = format!("{name}{suffix}");
         mount.read(&candidate).ok().map(|bytes| (candidate, bytes))
@@ -637,7 +639,7 @@ impl OfficeTask {
     /// Fails by name when `ofc_a00.iph` is missing or undecodable: the frame
     /// the game opens with must never be an empty session. `ofc_b*` entries
     /// are optional (the retail copy lacks `ofc_b09`). Panel and c-bar reads
-    /// go through `read_office_entry`: the design-gate spelling, then the
+    /// go through `read_entry_candidates`: the design-gate spelling, then the
     /// `.iph` spelling the retail archive carries.
     pub fn start(
         host: &mut dyn HostServices,
@@ -691,7 +693,7 @@ impl OfficeTask {
         let mut entries = Vec::new();
         let mut missing = Vec::new();
         for (index, entry) in OFFICE_PANEL.iter().enumerate() {
-            let Some((resolved, bytes)) = read_office_entry(mount, entry) else {
+            let Some((resolved, bytes)) = read_entry_candidates(mount, entry) else {
                 missing.push(entry.to_string());
                 continue;
             };
@@ -753,7 +755,7 @@ impl OfficeTask {
                 continue;
             }
             let entry = key.entry();
-            let Some((resolved, bytes)) = read_office_entry(mount, entry) else {
+            let Some((resolved, bytes)) = read_entry_candidates(mount, entry) else {
                 bar_missing.push(entry.to_string());
                 continue;
             };
@@ -1116,8 +1118,11 @@ impl SaveTask {
     ///
     /// `sav_a00`, `sav_a01`, the background, the ten slots, the row band and
     /// the footer are required: the copy must carry them or the window fails
-    /// by name (never an empty window). The page -1 step snapshots the live
-    /// ground block into `work+0x78` (`0x421f23`).
+    /// by name (never an empty window). Each read goes through
+    /// `read_entry_candidates`, so both the gate text's bare spelling and the
+    /// retail archive's `.iph` spelling resolve; only when neither exists does
+    /// the failure name the design-gate entry. The page -1 step snapshots the
+    /// live ground block into `work+0x78` (`0x421f23`).
     pub fn open(
         host: &mut dyn HostServices,
         client: ClientId,
@@ -1146,20 +1151,20 @@ impl SaveTask {
         // fails the whole window by name, never a half-drawn frame.
         let mut decoded = Vec::with_capacity(wanted.len());
         for (entry, spot) in wanted {
-            let bytes = mount
-                .read(&entry)
-                .with_context(|| format!("{} window entry {entry}", mode.native()))?;
+            let Some((resolved, bytes)) = read_entry_candidates(mount, &entry) else {
+                bail!("{} window entry {entry}", mode.native());
+            };
             let asset = mount
-                .asset_path(&entry)
-                .with_context(|| format!("{} window asset {entry}", mode.native()))?;
-            let surface = crate::media::load_image(&entry, &bytes)
-                .with_context(|| format!("{} window entry {entry}", mode.native()))?;
+                .asset_path(&resolved)
+                .with_context(|| format!("{} window asset {resolved}", mode.native()))?;
+            let surface = crate::media::load_image(&resolved, &bytes)
+                .with_context(|| format!("{} window entry {resolved}", mode.native()))?;
             ensure!(
                 surface.width > 0 && surface.height > 0,
-                "{} window entry {entry} decoded to an empty surface",
+                "{} window entry {resolved} decoded to an empty surface",
                 mode.native()
             );
-            decoded.push((entry, asset, surface.width, surface.height, spot));
+            decoded.push((resolved, asset, surface.width, surface.height, spot));
         }
         let mut visuals = Vec::with_capacity(decoded.len());
         let mut slots = Vec::with_capacity(crate::save::SLOT_SLOTS);
@@ -1401,7 +1406,10 @@ impl SaveTask {
 ///
 /// This leaf implements the entry and the first frame: the init `0x424066`
 /// creates `sys_a00` (640×480, required), `sys_b00..b25`, `sys_c00..c02`
-/// (222×135) and `sys_d00..d02` (58×464). Its return is `_AgsKeyTrg & 0x1002`
+/// (222×135) and `sys_d00..d02` (58×464). Entries resolve through
+/// `read_entry_candidates`: the bare gate spelling, then the retail `.iph`
+/// spelling; the optional `sys_b/c/d` entries stay named omissions when
+/// neither exists. Its return is `_AgsKeyTrg & 0x1002`
 /// (`0x4244b2`); the six `EntryBt` rectangles and the per-item poll
 /// (`0x424794`..`0x424dd9`) stay open for a later leaf and are named once.
 pub const SYSTEM_BACKGROUND: &str = "sys_a00";
@@ -1431,17 +1439,17 @@ impl SystemWndTask {
         for index in 0..SYSTEM_D_SIZE {
             wanted.push(format!("sys_d{index:02}"));
         }
-        let bytes = mount
-            .read(SYSTEM_BACKGROUND)
-            .with_context(|| format!("SystemWnd background {SYSTEM_BACKGROUND}"))?;
+        let Some((resolved, bytes)) = read_entry_candidates(mount, SYSTEM_BACKGROUND) else {
+            bail!("SystemWnd background {SYSTEM_BACKGROUND}");
+        };
         let asset = mount
-            .asset_path(SYSTEM_BACKGROUND)
-            .with_context(|| format!("SystemWnd asset {SYSTEM_BACKGROUND}"))?;
-        let surface = crate::media::load_image(SYSTEM_BACKGROUND, &bytes)
-            .with_context(|| format!("SystemWnd background {SYSTEM_BACKGROUND}"))?;
+            .asset_path(&resolved)
+            .with_context(|| format!("SystemWnd asset {resolved}"))?;
+        let surface = crate::media::load_image(&resolved, &bytes)
+            .with_context(|| format!("SystemWnd background {resolved}"))?;
         ensure!(
             surface.width > 0 && surface.height > 0,
-            "SystemWnd background {SYSTEM_BACKGROUND} decoded to an empty surface"
+            "SystemWnd background {resolved} decoded to an empty surface"
         );
         let id = *next_visual;
         *next_visual += 1;
@@ -1462,18 +1470,15 @@ impl SystemWndTask {
         let mut visuals = vec![id];
         let mut missing = Vec::new();
         for entry in &wanted[1..] {
-            let bytes = match mount.read(entry) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    missing.push(entry.clone());
-                    continue;
-                }
+            let Some((resolved, bytes)) = read_entry_candidates(mount, entry) else {
+                missing.push(entry.clone());
+                continue;
             };
             let asset = mount
-                .asset_path(entry)
-                .with_context(|| format!("SystemWnd asset {entry}"))?;
-            let surface = crate::media::load_image(entry, &bytes)
-                .with_context(|| format!("SystemWnd entry {entry}"))?;
+                .asset_path(&resolved)
+                .with_context(|| format!("SystemWnd asset {resolved}"))?;
+            let surface = crate::media::load_image(&resolved, &bytes)
+                .with_context(|| format!("SystemWnd entry {resolved}"))?;
             let id = *next_visual;
             *next_visual += 1;
             let node = VisualNode {

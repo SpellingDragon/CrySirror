@@ -2377,9 +2377,12 @@ impl HostServices for SaveHost {
 /// every `sav_*` sprite of both `GameSave` windows and a `mut.box` whose
 /// `mut00.txt` writes a second ground row. `omit` drops named entries so the
 /// negative anchor can pin the named failure; `bar_iph` switches the c-bar
-/// keys to the retail `ofc_c*.iph` spelling, while the default keeps the gate
-/// text's bare names the 03.15b anchors already exercise.
-fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool) -> PathBuf {
+/// keys to the retail `ofc_c*.iph` spelling; `window_iph` switches the
+/// `sav_*` sprites and adds the 33 `sys_*` sprites with the retail `.iph`
+/// spelling, so the 03.17 anchor proves both window families resolve through
+/// the shared candidates. The defaults keep the gate text's bare names the
+/// 03.15b anchors already exercise.
+fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool, window_iph: bool) -> PathBuf {
     let boot = [0x01u8];
     let scroll = iph_body(2, 3, &[0x7c00u16; 6]);
     let flat = iph_body(2, 2, &[0x7c00u16; 4]);
@@ -2434,6 +2437,10 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool) -> PathBuf {
     let c02 = iph_body(6, 3, &[0x7c00u16; 18]);
     let c03 = iph_body(5, 4, &[0x7c00u16; 20]);
     let sav = iph_body(4, 3, &[0x7c00u16; 12]);
+    let window_suffix = if window_iph { ".iph" } else { "" };
+    let window_entry = |stem: &str| -> &'static str {
+        Box::leak(format!("{stem}{window_suffix}").into_boxed_str())
+    };
     let mut extra: Vec<(&str, &[u8])> = vec![
         ("tit_a00.iph", &scroll),
         ("tit_b00.iph", &flat),
@@ -2448,14 +2455,14 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool) -> PathBuf {
         ("pro01.iph", &flat),
         ("slot.iph", &flat),
         ("ofc_a00.iph", &flat),
-        ("sav_a00", &sav),
-        ("sav_a01", &sav),
-        ("sav_c00", &sav),
-        ("sav_c11", &sav),
-        ("sav_c12", &sav),
-        ("sav_b00", &sav),
-        ("sav_b11", &sav),
-        ("sav_b12", &sav),
+        (window_entry("sav_a00"), &sav),
+        (window_entry("sav_a01"), &sav),
+        (window_entry("sav_c00"), &sav),
+        (window_entry("sav_c11"), &sav),
+        (window_entry("sav_c12"), &sav),
+        (window_entry("sav_b00"), &sav),
+        (window_entry("sav_b11"), &sav),
+        (window_entry("sav_b12"), &sav),
     ];
     for (name, body) in [("ofc_c00", &c00), ("ofc_c02", &c02), ("ofc_c03", &c03)] {
         let name: &str = if bar_iph {
@@ -2469,8 +2476,22 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool) -> PathBuf {
         extra.push((entry, &flat));
     }
     for index in 1..=10 {
-        extra.push((Box::leak(format!("sav_c{index:02}").into_boxed_str()), &sav));
-        extra.push((Box::leak(format!("sav_b{index:02}").into_boxed_str()), &sav));
+        extra.push((window_entry(&format!("sav_c{index:02}")), &sav));
+        extra.push((window_entry(&format!("sav_b{index:02}")), &sav));
+    }
+    if window_iph {
+        // The 03.17 anchor: the `sys_*` rows exist only under the retail
+        // `.iph` spelling, so a bare-name read would miss all of them.
+        extra.push((window_entry("sys_a00"), &flat));
+        for index in 0..crysirror_aoi::native::SYSTEM_B_SIZE {
+            extra.push((window_entry(&format!("sys_b{index:02}")), &flat));
+        }
+        for index in 0..crysirror_aoi::native::SYSTEM_C_SIZE {
+            extra.push((window_entry(&format!("sys_c{index:02}")), &flat));
+        }
+        for index in 0..crysirror_aoi::native::SYSTEM_D_SIZE {
+            extra.push((window_entry(&format!("sys_d{index:02}")), &flat));
+        }
     }
     let extra: Vec<(&str, &[u8])> = extra
         .into_iter()
@@ -2510,8 +2531,9 @@ fn boot_to_office(
     tag: &str,
     omit: &[&str],
     bar_iph: bool,
+    window_iph: bool,
 ) -> (PathBuf, crysirror_aoi::AoiVm, SaveHost) {
-    let dir = office_save_fixture(tag, omit, bar_iph);
+    let dir = office_save_fixture(tag, omit, bar_iph, window_iph);
     let config = Config {
         root: dir.display().to_string(),
         container: "t.box".to_string(),
@@ -2561,7 +2583,7 @@ fn boot_to_office(
 /// `ofc_c02.iph` opens `GameSave(1)`.
 #[test]
 fn aoi_office_bar_assets_resolve_with_iph_suffix() {
-    let (dir, mut vm, mut host) = boot_to_office("office-bar-iph", &[], true);
+    let (dir, mut vm, mut host) = boot_to_office("office-bar-iph", &[], true, false);
     let office = vm.machine().office().expect("the Office task runs");
     let sprites: Vec<&str> = office
         .bar()
@@ -2698,7 +2720,7 @@ fn aoi_office_bar_candidates_are_bounded() {
 /// yields `WaitForInput`.
 #[test]
 fn aoi_office_save_button_opens_the_slot_window() {
-    let (dir, mut vm, mut host) = boot_to_office("office-save-open", &[], false);
+    let (dir, mut vm, mut host) = boot_to_office("office-save-open", &[], false, false);
     let office = vm.machine().office().expect("the Office task runs");
     assert_eq!(
         office.bar().len(),
@@ -2760,6 +2782,142 @@ fn aoi_office_save_button_opens_the_slot_window() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// The retail `chip.vfs` spells every `sav_*` and `sys_*` entry with the
+/// `.iph` suffix (03.17 measurement), so the gate text's bare names never
+/// match. The fixture's mount carries only `.iph` spellings for both window
+/// families: the `ofc_c02.iph` hit must open `GameSave(1)` and publish the
+/// fifteen `sav_*.iph` sprites (ten slots included), and the `ofc_c00.iph`
+/// hit must draw `SystemWnd` from the 33 `sys_*.iph` entries.
+#[test]
+fn aoi_save_window_assets_resolve_with_iph_suffix() {
+    let (dir, mut vm, mut host) = boot_to_office("office-window-iph", &[], true, true);
+    let save_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Save)
+        .map(|entry| {
+            assert_eq!(entry.sprite, "ofc_c02.iph");
+            entry.extent
+        })
+        .expect("the save key");
+    let (x, y) = rect_center(&save_key);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the ofc_c02.iph hit opens GameSave(1)"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window opened");
+    assert_eq!(save.mode(), SaveMode::Save);
+    assert_eq!(save.slots().len(), 10, "one page holds ten slots");
+    let sav_sprites: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(published_entry(sprite)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|entry| entry.starts_with("sav_"))
+        .collect();
+    let mut got = sav_sprites.clone();
+    got.sort_unstable();
+    let mut expected: Vec<String> = [
+        "sav_a00.iph",
+        "sav_a01.iph",
+        "sav_c00.iph",
+        "sav_c11.iph",
+        "sav_c12.iph",
+    ]
+    .iter()
+    .map(|stem| (*stem).to_string())
+    .collect();
+    for index in 1..=10 {
+        expected.push(format!("sav_c{index:02}.iph"));
+    }
+    expected.sort_unstable();
+    assert_eq!(
+        got,
+        expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every sav_* sprite resolved through the .iph candidate"
+    );
+    assert_eq!(vm.last_error(), None);
+    vm.step(&mut host, right_click(), 8)
+        .expect("the right button returns the save window");
+    assert!(
+        vm.machine()
+            .office()
+            .expect("the Office task stays")
+            .save()
+            .is_none(),
+        "the save window teardown removed it"
+    );
+    host.take();
+    let system_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::SystemWnd)
+        .map(|entry| entry.extent)
+        .expect("the SystemWnd key");
+    let (x, y) = rect_center(&system_key);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the ofc_c00.iph hit opens SystemWnd"),
+        VmYield::WaitForInput
+    );
+    assert!(
+        vm.machine()
+            .office()
+            .expect("the Office task stays")
+            .system()
+            .is_some(),
+        "the SystemWnd window opened"
+    );
+    assert_eq!(vm.last_error(), None);
+    let sys_sprites: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(published_entry(sprite)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|entry| entry.starts_with("sys_"))
+        .collect();
+    let mut got = sys_sprites.clone();
+    got.sort_unstable();
+    let mut expected: Vec<String> = vec!["sys_a00.iph".to_string()];
+    for index in 0..crysirror_aoi::native::SYSTEM_B_SIZE {
+        expected.push(format!("sys_b{index:02}.iph"));
+    }
+    for index in 0..crysirror_aoi::native::SYSTEM_C_SIZE {
+        expected.push(format!("sys_c{index:02}.iph"));
+    }
+    for index in 0..crysirror_aoi::native::SYSTEM_D_SIZE {
+        expected.push(format!("sys_d{index:02}.iph"));
+    }
+    expected.sort_unstable();
+    assert_eq!(
+        got,
+        expected.iter().map(String::as_str).collect::<Vec<_>>(),
+        "every sys_* sprite resolved through the same candidate"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// `0x4228ec`/`0x4228af` through one gate: the `ofc_c02` key writes a slot to
 /// the client save namespace and the `ofc_c03` key loads it back.
 ///
@@ -2771,7 +2929,7 @@ fn aoi_office_save_button_opens_the_slot_window() {
 /// `+0x475fc`/`+0x47602` and allocates a fresh `Office`.
 #[test]
 fn aoi_save_slot_roundtrip_restores_the_ground_block() {
-    let (dir, mut vm, mut host) = boot_to_office("office-save-roundtrip", &[], false);
+    let (dir, mut vm, mut host) = boot_to_office("office-save-roundtrip", &[], false, false);
     assert_eq!(
         vm.machine().ground().records().len(),
         1,
@@ -2982,7 +3140,7 @@ fn aoi_save_slot_roundtrip_restores_the_ground_block() {
 fn aoi_save_window_without_slot_assets_fails_by_name() {
     for missing in ["sav_c00", "sav_c01"] {
         let (dir, mut vm, mut host) =
-            boot_to_office(&format!("office-save-missing-{missing}"), &[missing], false);
+            boot_to_office(&format!("office-save-missing-{missing}"), &[missing], false, false);
         let save_key = vm
             .machine()
             .office()

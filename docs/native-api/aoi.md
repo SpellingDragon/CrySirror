@@ -796,6 +796,17 @@ button bar below.
   `ofc_c00`/`ofc_c02`/`ofc_c03` spellings never occur as entries, so an
   exact-name read of the gate text cannot open a c key. Re-run (read-only
   scan): `strings -a chip.vfs | grep -E 'ofc_[bc]0[0-9]'`.
+- Entry spelling for the two windows (measured 2026-12-07, 03.17): the same
+  retail `chip.vfs` carries all 28 `sav_*` rows (`sav_a00.iph`,
+  `sav_a01.iph`, `sav_b00.iph..sav_b12.iph`,
+  `sav_c00.iph..sav_c12.iph`) and all 33 `sys_*` rows (`sys_a00.iph`,
+  `sys_b00.iph..sys_b25.iph`, `sys_c00.iph..sys_c02.iph`,
+  `sys_d00.iph..sys_d02.iph`) with the suffix. `GameSave` and `SystemWnd`
+  therefore share the bounded candidate rule: `native::OFFICE_ENTRY_SUFFIXES`
+  (`["", ".iph"]`, first hit wins, no third shape, no directory scan) covers
+  every window entry too, and a bare `sav_c00`/`sys_a00` never occurs as an
+  entry. Re-run (read-only scan):
+  `strings -a chip.vfs | grep -E '^(sav|sys)_'`.
 
 ### GameSave task and slot files (static)
 
@@ -876,15 +887,19 @@ static fact):
   and stays recorded (the `0x41fe50` slide curve is 未知); the HUD
   (`0x422e0a`), the `work+0x4c` hotspot (`0x41fd99`) and the expand/collapse
   segments are named once in the log.
-- Entry lookup is bounded (03.16): `native::OFFICE_ENTRY_SUFFIXES` is the
-  ordered pair `["", ".iph"]`, and `read_office_entry` tries the design-gate
-  spelling and then `<name>.iph` for both the `ofc_b*` panel and the c-bar
-  keys. The first candidate the mount carries wins and its spelling is
-  published; when neither resolves, the design-gate name joins the named
-  missing list and no key/panel entry is created (03.15b semantics
-  unchanged). No third shape is tried: no other extension, no directory
-  scan, and a case variant is the same spelling because `Mount::read`
-  matches case-insensitively. `ofc_a00.iph` keeps its exact direct read.
+- Entry lookup is bounded (03.16, shared since 03.17):
+  `native::OFFICE_ENTRY_SUFFIXES` is the ordered pair `["", ".iph"]`, and
+  `read_entry_candidates` tries the design-gate spelling and then
+  `<name>.iph` for the `ofc_b*` panel, the c-bar keys and the
+  `GameSave`/`SystemWnd` window entries. The first candidate the mount
+  carries wins and its spelling is published; when neither resolves, the
+  design-gate name joins the named missing list (Office panel/bar,
+  `SystemWnd` optional entries) or the named window failure (`GameSave`, the
+  `SystemWnd` background) and no key/panel/entry is created (03.15b
+  semantics unchanged). No third shape is tried: no other extension, no
+  directory scan, and a case variant is the same spelling because
+  `Mount::read` matches case-insensitively. `ofc_a00.iph` keeps its exact
+  direct read.
 - The c-bar hit geometry is the adapter's model: the decoded extents stacked
   in creation order from `(0,0)` (the native `0x100119e5` rectangle stays
   未知, as it does for the title panel). The b rows use their static
@@ -893,12 +908,12 @@ static fact):
 - `native::SaveTask` decodes `sav_a00`/`sav_a01`, the mode background
   (`sav_c00`/`sav_b00`), the ten slots `sav_%c01..c10`, `sav_%c11` and
   `sav_%c12` through the shared `aoi/iph` decoder before publishing any node,
-  so a missing entry fails the whole window by name. Entry spellings follow
-  this gate's text (`sav_c00`, no `.iph`); the sibling `ofc_b%02d.iph`
-  format does not establish the `sav_*` extension, so a retail copy that
-  spells them differently fails by name instead of guessing. Slot
-  rectangles are the static `0x421f23` positions `(0x142, i*0x2b + 0x2a)`
-  with the decoded extents; the other sprites sit at model positions.
+  so a missing entry fails the whole window by name. Each read goes through
+  the shared bounded candidates (03.17): the gate text's bare spelling, then
+  the `.iph` spelling the retail archive carries; only when both miss does
+  the failure name the design-gate entry. Slot rectangles are the static
+  `0x421f23` positions `(0x142, i*0x2b + 0x2a)` with the decoded extents;
+  the other sprites sit at model positions.
 - The window state follows the frozen fields: page `0` after the page -1
   snapshot step, `work+0xc` selected slot (-2 before a selection), the ten
   occupancy bytes from slot-file existence, and `work+0x78` staging seeded
@@ -914,8 +929,10 @@ static fact):
   record table's occupied rows are the leading non-empty names on read.
 - `native::SystemWndTask` shows the `0x424013` entry and first frame
   (`sys_a00` required, `sys_b00..b25`/`sys_c00..c02`/`sys_d00..d02` named
-  omissions) and returns on `0x1002`; the six `EntryBt` rectangles and the
-  sound items stay open.
+  omissions) and returns on `0x1002`; every entry resolves through the same
+  bounded candidates (03.17), so a retail copy whose `sys_*` rows carry
+  `.iph` draws its first frame. The six `EntryBt` rectangles and the sound
+  items stay open.
 - Adapter models: a pointer press on a slot selects it and a second press
   confirms (the `+0x444d4`/`+0x444d0` key ids `0x14`/`0x15`/`0x16` are not
   decoded); the page keys are not implemented (page 0 only). Touch has no
