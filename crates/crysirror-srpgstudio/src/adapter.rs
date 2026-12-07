@@ -431,7 +431,8 @@ pub struct SrpgVm {
 impl SrpgVm {
     /// A dormant session: no file is open and the script host does not exist yet.
     pub fn new(client: ClientId, config: Config) -> Self {
-        let session = Session::new(config.screen);
+        let screen = config.screen;
+        let session = Session::new(screen);
         Self {
             client,
             config,
@@ -444,7 +445,7 @@ impl SrpgVm {
             page_offset: None,
             frame_due: None,
             scene_entered: false,
-            draw: Rc::new(RefCell::new(draw::DrawState::default())),
+            draw: Rc::new(RefCell::new(draw::DrawState::new(screen))),
         }
     }
 

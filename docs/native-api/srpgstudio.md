@@ -1332,3 +1332,97 @@ bar controls test `MOV`, `LEFT` and the two wheel entries, and
   Recorded as `SATD-srpgstudio-input-buttons`.
 - ❓ Whether the game ever re-activates the input device mid-session; if it
   does, the port's movement and wheel latches would have to clear there.
+
+## The solid fill and the interactive title (2026-12-08)
+
+Appended 2026-12-08 by the fill/draw-chain leaf. Same copy (`game.exe` 1.316),
+same read-only rule: the image is only read, nothing is executed and nothing
+under the copy is written.
+
+### Corrections to 06.10
+
+- `fill`/`fillRange` no longer fail by name: both draw through the shared
+  sprite path below. The 06.10 table row "Draw layer 0 … `Open`; … no `Visual`
+  variant" and the two "no `Visual` variant" bullets at the end of 06.10 are
+  superseded.
+- `SATD-srpgstudio-title-surface`, named at the end of 06.10, was never opened
+  as an entry. The remaining draw-side gaps are the cache pixel effects under
+  `SATD-srpgstudio-project-ui`, and the base-data lists under the new
+  `SATD-srpgstudio-base-data-lists`.
+
+### The call surface (read from this copy's units)
+
+| Call | Call sites | Reading |
+| --- | --- | --- |
+| `fill(color)` | `singleton\singleton-currentmap.js:198` (no-map map layer), `scene\scene-title.js:599/832`, `scene\scene-ending.js:174`, `scene\scene-battleresult.js:535`, `attack\attack_realbattle.js:1833/2271` | the whole game area in `color`, opaque; the game area is the value `root.getGameAreaWidth/Height` answer (`Config::screen`) |
+| `fillRange(x, y, width, height, color, alpha)` | `utility\utility-object.js:248` (`FadeTransition.drawTransition`), `utility\utility-anime.js:481`, `utility\utility-panel.js:46`, `attack\attack_realbattle.js:2376` (inside a render cache) | one solid rect; `color` is the shared `0xRRGGBB` word, `alpha` 0..=255; `scene-title.js:782`'s own commented-out call confirms the shape |
+
+### How the port draws it
+
+The shared scene model has no solid-fill variant and the adapter adds none.
+`fill`/`fillRange` append an `Op::Fill { bounds, color }` to the frame's draw
+list; `DrawState::commit` uploads one adapter-owned 1×1 opaque white RGBA PNG
+(68-byte constant, `srpgstudio-fill.png`, slot `0x53464C00`) through
+`HostServices::upload_encoded_image` on the first fill of the session, keeps
+the returned asset path, and submits `Visual::Sprite { asset, bounds,
+tint: color }`. The shared sprite path stretches the texel over the bounds and
+multiplies it by the tint, so the visible value is the call's colour and alpha
+— a composition of shared capabilities, not a second renderer. The upload is
+per session, not per frame (the retail transition draws one fill every frame).
+The host's decoder answers the size and opacity; a constant that is not the
+claimed 1×1 opaque white fails by name instead of tinting an unexpected texel.
+
+Both calls land on the current render target, so a fill inside a cache is
+shifted by `cache.draw` like every other operation, and the existing clip rule
+still refuses an operation that leaves its cache. A `drawStretchParts` over a
+cache whose only content is a fill has no observed call site and stays the
+named mixed-content failure.
+
+### The interactive title on the retail copy
+
+Observed through `tests/title.rs::srpg_title_real_copy_enter_draws_the_transition_fill`
+(read only). The first pressed `Enter` frame ends the demo straight flow
+(`DemoFlowEntry.moveBackFlowEntry` reads `InputControl.isSelectAction`); the
+following released frames carry the black-in (`SystemTransition`, screen-effect
+state the port stores but does not draw), after which the scrollbar is active. The second press
+opens the default entry — `NewGame` while no save exists (`_setFirstIndex`) —
+and its black-out runs `FadeTransition.drawTransition` →
+`fillRange(0, 0, 640, 480, color, alpha)` every frame through the shared
+sprite path:
+
+```
+title_enter_frames=91
+title_fill_alphas=[0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160, 170, 180, 190, 200, 210, 220, 230, 240, 250]
+title_stop=I/O: srpgstudio: ScriptCall_Move failed: srpg: ScriptCall_Move: Error: P2A-sm-move: Error: P2A-ts-move: Error: P2A-sf-enter: TypeError: srpgstudio: BaseData.getDifficultyList is Open (SATD-srpgstudio-base-data-lists); the difficulty data class is not decoded entries=2 ...
+```
+
+The step after the fade is `DifficultyFlowEntry._createDifficultyArray`, which
+reads `root.getBaseData().getDifficultyList()`. The difficulty data class is
+not decoded, so the member fails by name (`SATD-srpgstudio-base-data-lists`)
+instead of answering an empty list — an empty list would tell the stock flow
+there is no difficulty, a value the undecoded table does not establish. The
+next layer is that data class and `SceneController.initializeMetaSession`
+(`SATD-srpgstudio-scene-table`).
+
+### Behaviour evidence
+
+- Synthetic: `tests/title.rs` `srpg_title_fill_range_draws_tinted_sprites` —
+  `fill(0x0)` becomes a 640×480 opaque black sprite and
+  `fillRange(10, 20, 100, 24, 0x102030, 128)` a 100×24 sprite tinted
+  `[0x10, 0x20, 0x30, 0x80]`; both share the one upload, which decodes through the shared
+  route as a 1×1 opaque white pixel; the alpha-stepping frame re-submits.
+- Synthetic negative: `srpg_title_fill_without_image_upload_fails_by_name`
+  (a host without the upload stops the frame by name, nothing is submitted)
+  and `srpg_title_fill_range_zero_extent_fails_by_name` (a zero extent has no
+  `Visual` shape).
+- Retail: the run above, plus `srpg_title_real_copy_commits_title_frame`
+  unchanged (`title_scene=0`, `title_draws=4`).
+
+### What stays open
+
+- The difficulty data class and the dictionary lists behind `getBaseData`
+  (`SATD-srpgstudio-base-data-lists`).
+- The cache pixel effects `setColor`/`drawParts` — `TitleRenderer`'s title
+  parts and `CacheControl` atlas slicing (`SATD-srpgstudio-project-ui`).
+- The new-game session behind `initializeMetaSession` and the scene table
+  (`SATD-srpgstudio-scene-table`), and `drawAsyncEventData`'s drawing.

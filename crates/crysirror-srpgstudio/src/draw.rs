@@ -21,8 +21,13 @@
 //!   the same operations, a cache `draw` replays them translated, and a cache
 //!   `drawStretchParts` over a single picture record becomes one stretched
 //!   [`Visual::Sprite`];
-//! * `fill`/`fillRange` have no `Visual` variant in the shared scene model, so
-//!   they fail by name and the gap is registered (ADR 0105);
+//! * `fill`/`fillRange` have no `Visual` variant of their own: the adapter
+//!   uploads one self-owned 1×1 white PNG through
+//!   `HostServices::upload_encoded_image` on the first fill of the session,
+//!   keeps the returned asset path, and every call becomes a [`Visual::Sprite`]
+//!   over the target rect whose `tint` is the call's colour — the shared tint
+//!   multiply of an opaque white texel is the solid range, so the fill is a
+//!   composition of shared capabilities and not a second renderer;
 //! * `drawParts`, `setColor` and the other pixel effects of a cache belong to
 //!   the unread pixel semantics (`docs/native-api/srpgstudio.md`), so they
 //!   fail by name too.
@@ -35,7 +40,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use boa_engine::{Context, JsError, JsNativeError, JsResult, JsString, JsValue, NativeFunction};
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::object::JsObject;
@@ -50,14 +55,37 @@ use crysirror_core::{
 enum Op {
     Text(TextRun),
     Sprite(Sprite),
+    Fill(Fill),
+}
+
+/// One solid range: the call's target rect and colour.
+///
+/// Both `fill(x)` and `fillRange(x, y, width, height, color, alpha)` reduce to
+/// one of these; [`DrawState::commit`] turns it into a sprite over the fill
+/// asset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fill {
+    bounds: Rect,
+    color: Color,
 }
 
 impl Op {
     /// `(kind, name)` the stable object id is derived from.
+    ///
+    /// A fill's name is its rect, not its colour: a fade step over the same
+    /// rect keeps its id and updates the node, while two fills at the same rect
+    /// in one frame are told apart by the occurrence counter.
     fn named(&self) -> (&'static str, String) {
         match self {
             Op::Text(run) => ("text", run.text.clone()),
             Op::Sprite(sprite) => ("sprite", sprite.asset.relative().to_string()),
+            Op::Fill(fill) => (
+                "fill",
+                format!(
+                    "{},{},{},{}",
+                    fill.bounds.x, fill.bounds.y, fill.bounds.width, fill.bounds.height
+                ),
+            ),
         }
     }
 }
@@ -71,8 +99,11 @@ struct Cache {
 }
 
 /// The frame's draw list and the last committed visual set.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct DrawState {
+    /// The game area `fill(color)` covers; the value `Config::screen` declares
+    /// and `root.getGameAreaWidth/Height` answer with.
+    screen: [u32; 2],
     /// Screen operations of the frame being built.
     ops: Vec<Op>,
     /// Render-target stack: empty is the screen, the top cache id receives the
@@ -84,9 +115,25 @@ pub struct DrawState {
     committed: BTreeMap<u32, VisualNode>,
     /// Frames committed with at least one command.
     commits: u64,
+    /// The uploaded fill asset, once the first fill committed.
+    fill_asset: Option<VfsPath>,
 }
 
 impl DrawState {
+    /// A draw state for a game area of `screen` pixels.
+    pub fn new(screen: [u32; 2]) -> Self {
+        Self {
+            screen,
+            ops: Vec::new(),
+            target: Vec::new(),
+            caches: BTreeMap::new(),
+            next_cache: 0,
+            committed: BTreeMap::new(),
+            commits: 0,
+            fill_asset: None,
+        }
+    }
+
     /// Start a frame: the previous frame's operations are not inherited.
     pub fn begin_frame(&mut self) {
         self.ops.clear();
@@ -149,6 +196,13 @@ impl DrawState {
         if self.ops.is_empty() {
             return Ok(false);
         }
+        // One upload per session, before the ops borrow the state: the fill
+        // asset is adapter-owned (a 1×1 white PNG built here, not game data).
+        let fill_asset = if self.ops.iter().any(|op| matches!(op, Op::Fill(_))) {
+            Some(self.ensure_fill_asset(host, client)?)
+        } else {
+            None
+        };
         let mut next = BTreeMap::new();
         let mut occurrences: BTreeMap<(String, &'static str), u32> = BTreeMap::new();
         let mut faces: BTreeMap<String, String> = BTreeMap::new();
@@ -172,6 +226,13 @@ impl DrawState {
                     Visual::Text(run)
                 }
                 Op::Sprite(sprite) => Visual::Sprite(sprite.clone()),
+                Op::Fill(fill) => Visual::Sprite(Sprite {
+                    asset: fill_asset
+                        .clone()
+                        .expect("a fill op resolved its asset before the walk"),
+                    bounds: fill.bounds,
+                    tint: fill.color,
+                }),
             };
             next.insert(id, VisualNode {
                 z: order as i32,
@@ -200,7 +261,62 @@ impl DrawState {
         self.committed = next;
         Ok(changed)
     }
+
+    /// Upload the fill asset once and answer its path for every later frame.
+    ///
+    /// The asset is the port's own 1×1 opaque white PNG ([`FILL_PNG`]), not a
+    /// game resource: `Visual::Sprite` stretches it over the target rect and
+    /// the sprite `tint` multiplies the white texel into the call's colour, so
+    /// a solid `fill`/`fillRange` needs no new scene variant or renderer. The
+    /// decoder answers the size and opacity, and a constant that is not the
+    /// claimed 1×1 opaque white fails by name here instead of tinting a
+    /// different texel than the mechanism assumes.
+    fn ensure_fill_asset(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+    ) -> Result<VfsPath> {
+        if let Some(path) = &self.fill_asset {
+            return Ok(path.clone());
+        }
+        let uploaded = host
+            .upload_encoded_image(client, FILL_IMAGE_ID, FILL_IMAGE_NAME, &FILL_PNG)
+            .context("srpgstudio draw: the fill asset upload")?;
+        ensure!(
+            uploaded.size == [1, 1] && uploaded.opaque,
+            "srpgstudio draw: the fill asset decoded as {}x{} opaque={}, not the 1x1 opaque \
+             white texel the tint mechanism assumes",
+            uploaded.size[0],
+            uploaded.size[1],
+            uploaded.opaque
+        );
+        self.fill_asset = Some(uploaded.path.clone());
+        Ok(uploaded.path)
+    }
 }
+
+/// Slot id of the fill asset in the host's generated-image namespace.
+///
+/// The host mints the path from this id, the size and the content hash, so an
+/// identical upload of the same slot resolves to the same logical path.
+const FILL_IMAGE_ID: u32 = 0x5346_4C00;
+/// Logical name of the fill asset; the suffix selects the shared PNG decoder.
+const FILL_IMAGE_NAME: &str = "srpgstudio-fill.png";
+
+/// The port's fill texel: one opaque white 8-bit RGBA pixel.
+///
+/// A `Visual::Sprite` samples the whole texture across its bounds, so this
+/// single texel stretched over a range carries no structure and the tint
+/// decides every visible value. 8-bit grey (colour type 0) and RGB/RGBA
+/// (types 2 and 6) are all the shared decoder accepts; RGBA makes the
+/// intended "white, opaque" explicit in the bytes themselves.
+const FILL_PNG: [u8; 68] = [
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+    0x89, 0x00, 0x00, 0x00, 0x0B, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0xF8, 0x0F, 0x04, 0x00,
+    0x09, 0xFB, 0x03, 0xFD, 0xFB, 0x5E, 0x6B, 0x2B, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+    0xAE, 0x42, 0x60, 0x82,
+];
 
 /// Resolve one drawn face against the host font library, the same rule Aoi
 /// applies to its message face (`resolve_message_face` in
@@ -238,6 +354,7 @@ impl Op {
         let rect = match self {
             Op::Text(run) => run.bounds,
             Op::Sprite(sprite) => sprite.bounds,
+            Op::Fill(fill) => fill.bounds,
         };
         rect.x >= 0
             && rect.y >= 0
@@ -592,20 +709,60 @@ fn draw_text_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     Ok(JsValue::undefined())
 }
 
-/// `fill(color)`: no `Visual` variant exists for a solid fill.
-fn fill(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(throw(
-        "srpgstudio draw: GraphicsManager.fill has no Visual variant in the shared scene \
-         model; the gap is registered with ADR 0105 and nothing is drawn",
-    ))
+/// `fill(color)`: the whole game area in `color` at full alpha.
+///
+/// The observed call sites are the map layer's no-map background
+/// (`singleton-currentmap.js`: `fill(0x0)`) and the title's flow-entry windows;
+/// the covered extent is the game area `Config::screen` declares, the same value
+/// `root.getGameAreaWidth`/`getGameAreaHeight` answer. Like every manager call
+/// the operation lands on the current render target, so a target smaller than
+/// the game area fails through the cache clip rule instead of spilling.
+fn fill(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.fill";
+    let color = color_arg(args, 0, method, ctx)?;
+    with_state(|state| {
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: state.screen[0],
+            height: state.screen[1],
+        };
+        state.push(Op::Fill(Fill { bounds, color }))
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
 }
 
-/// `fillRange(...)`: same gap as [`fill`].
-fn fill_range(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(throw(
-        "srpgstudio draw: GraphicsManager.fillRange has no Visual variant in the shared scene \
-         model; the gap is registered with ADR 0105 and nothing is drawn",
-    ))
+/// `fillRange(x, y, width, height, color, alpha)`: one solid range.
+///
+/// The shape is the retail call surface (`utility-object.js`'s transition
+/// `fillRange(0, 0, root.getGameAreaWidth(), root.getGameAreaHeight(), color,
+/// alpha)`, `utility-panel.js`'s map-chip fade, and the battle map cache's
+/// full-area shade). A zero extent has no `Visual` shape and fails by name,
+/// the same rule the text ranges apply.
+fn fill_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.fillRange";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    let color = color_arg(args, 4, method, ctx)?;
+    let bounds = Rect {
+        x,
+        y,
+        width: u32::try_from(width)
+            .map_err(|_| throw(format!("srpgstudio draw: {method} width {width} is negative")))?,
+        height: u32::try_from(height)
+            .map_err(|_| throw(format!("srpgstudio draw: {method} height {height} is negative")))?,
+    };
+    if bounds.width == 0 || bounds.height == 0 {
+        return Err(throw(
+            "srpgstudio draw: a fill range with a zero extent has no Visual shape",
+        ));
+    }
+    with_state(|state| state.push(Op::Fill(Fill { bounds, color })))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
 }
 
 /// `createCacheGraphics(width, height)`.
@@ -761,6 +918,11 @@ fn cache_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
                     sprite.bounds.x += x;
                     sprite.bounds.y += y;
                     Op::Sprite(sprite)
+                }
+                Op::Fill(mut fill) => {
+                    fill.bounds.x += x;
+                    fill.bounds.y += y;
+                    Op::Fill(fill)
                 }
             };
             state.push(shifted)?;

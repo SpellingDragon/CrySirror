@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crysirror_core::path::VfsPath;
 use crysirror_core::service::{
     FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState,
-    HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, buttons,
+    HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, UploadedImage, buttons,
 };
 use crysirror_core::state::{ClientId, Command, Limits, SceneState, VisualNode};
 use crysirror_core::vm::{VmAdapter, VmYield};
@@ -222,6 +222,11 @@ struct TitleHost {
     clock: u64,
     /// The published face catalogue; `None` is a host without a font library.
     faces: Option<&'static [&'static str]>,
+    /// Whether the encoded-image upload exists; the fill asset needs it.
+    image_upload: bool,
+    /// Every `upload_encoded_image` call: the slot, the logical name, the bytes
+    /// and the path the host minted.
+    uploads: Vec<(u32, String, Vec<u8>, VfsPath)>,
     logs: Vec<String>,
     scene: SceneState,
     submitted: Vec<Vec<Command>>,
@@ -232,6 +237,8 @@ impl Default for TitleHost {
         Self {
             clock: 0,
             faces: Some(&["srpg-ui", "srpg-default"]),
+            image_upload: false,
+            uploads: Vec::new(),
             logs: Vec::new(),
             scene: SceneState::default(),
             submitted: Vec::new(),
@@ -289,6 +296,38 @@ impl HostServices for TitleHost {
             sequence: self.logs.len() as u64,
         })
     }
+    /// The fill asset path: decode through the crate's shared-decoder route,
+    /// so the host's answer (size, opacity) is the decoder's, not the test's.
+    fn upload_encoded_image(
+        &mut self,
+        _client: ClientId,
+        id: u32,
+        name: &str,
+        bytes: &[u8],
+    ) -> crysirror_core::Result<UploadedImage> {
+        if !self.image_upload {
+            return Err(crysirror_core::Error::Unsupported(
+                "title fixture encoded image upload",
+            ));
+        }
+        let surface = crysirror_srpgstudio::media::decode_image(
+            &crysirror_image::DecoderRegistry::default(),
+            bytes,
+        )
+        .map_err(|error| crysirror_core::Error::Io(format!("{error:#}")))?;
+        let path = VfsPath::new(
+            crysirror_core::path::Mount::Asset,
+            &format!("__crysirror/{id}-{}-{}.png", surface.width, surface.height),
+        )?;
+        let opaque = surface.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        self.uploads
+            .push((id, name.to_string(), bytes.to_vec(), path.clone()));
+        Ok(UploadedImage {
+            path,
+            size: [surface.width, surface.height],
+            opaque,
+        })
+    }
 }
 
 impl TitleHost {
@@ -298,6 +337,12 @@ impl TitleHost {
         self.faces = Some(faces);
         self
     }
+    /// Implement the fill asset's upload path (default hosts do not have it).
+    fn with_image_upload(mut self) -> Self {
+        self.image_upload = true;
+        self
+    }
+
     /// A host without a font library: a text draw then fails by name.
     fn without_font_catalogue(mut self) -> Self {
         self.faces = None;
@@ -834,5 +879,288 @@ fn srpg_title_input_actions_answer_the_pressed_frame() -> anyhow::Result<()> {
         "the release clears the actions and keeps the state latches"
     );
     println!("title_input_queries=8");
+    Ok(())
+}
+
+/// The fill family the title's transition and the map layer's background
+/// reach: a full-area `fill(color)` and a solid `fillRange`, whose alpha steps
+/// once so the frame after it is measurable as a re-submission.
+const FILL_UNIT: &str = r#"
+var tick = 0;
+
+function ScriptCall_Enter(sceneType, commandType) {
+    return 0;
+}
+
+function ScriptCall_Move(sceneType, commandType) {
+    tick++;
+    return 800;
+}
+
+function ScriptCall_Draw(sceneType, layerNumber, commandType) {
+    if (layerNumber === 1) {
+        var manager = root.getGraphicsManager();
+        manager.fill(0x0);
+        manager.fillRange(10, 20, 100, 24, 0x102030, tick < 2 ? 64 : 128);
+    }
+}
+"#;
+
+/// Boot the synthetic title whose draw unit is `unit`.
+fn unit_vm(name: &str, unit: &str) -> anyhow::Result<(Fixture, Box<dyn VmAdapter>)> {
+    let unit = utf16(unit);
+    let fixture = Fixture::new(name, &[("base\\base-top.js", &unit)]);
+    let vm = Factory
+        .create(ClientId(1), &spec(fixture.dir()))
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok((fixture, vm))
+}
+
+/// `fill`/`fillRange` draw through one adapter-owned white texel: a single
+/// upload serves every solid range as a tinted `Visual::Sprite`, the frame
+/// that changes only the alpha re-submits, and the decoded constant really is
+/// the claimed 1×1 opaque white pixel.
+#[test]
+fn srpg_title_fill_range_draws_tinted_sprites() -> anyhow::Result<()> {
+    let (_fixture, mut vm) = unit_vm("fill", FILL_UNIT)?;
+    let mut host = TitleHost::default().with_image_upload();
+    assert_eq!(
+        settle(vm.as_mut(), &mut host)?,
+        VmYield::WaitForInput,
+        "the fill frame settles once the alpha stops stepping"
+    );
+    assert_eq!(
+        host.uploads.len(),
+        1,
+        "one upload serves every frame: {:?}",
+        host.uploads.iter().map(|upload| &upload.1).collect::<Vec<_>>()
+    );
+    let (id, name, bytes, asset) = &host.uploads[0];
+    assert_eq!(*id, 0x5346_4C00, "the fill asset slot");
+    assert!(name.ends_with(".png"), "the shared PNG decoder is selected by the name: {name}");
+    // The uploaded bytes decode through the same shared route the runtime
+    // host uses: 1×1, opaque, white.
+    let surface = crysirror_srpgstudio::media::decode_image(
+        &crysirror_image::DecoderRegistry::default(),
+        bytes,
+    )?;
+    assert_eq!((surface.width, surface.height), (1, 1), "the fill texel is 1×1");
+    assert_eq!(surface.rgba, [255, 255, 255, 255], "the fill texel is opaque white");
+
+    let (visuals, puts) = host.visuals();
+    assert_eq!(visuals.len(), 2, "the screen fill and the range are on screen: {visuals:?}");
+    assert!(puts >= 2, "the alpha step re-submitted the visuals: {puts}");
+    let mut bounds: Vec<(i32, i32, u32, u32, [u8; 4], String)> = visuals
+        .values()
+        .map(|node| match &node.visual {
+            crysirror_core::state::Visual::Sprite(sprite) => (
+                sprite.bounds.x,
+                sprite.bounds.y,
+                sprite.bounds.width,
+                sprite.bounds.height,
+                sprite.tint.0,
+                sprite.asset.relative().to_string(),
+            ),
+            other => panic!("a fill is a tinted sprite, got {other:?}"),
+        })
+        .collect();
+    bounds.sort();
+    assert_eq!(
+        bounds,
+        vec![
+            // `fill(0x0)`: the whole game area, opaque black.
+            (0, 0, 640, 480, [0, 0, 0, 255], asset.relative().to_string()),
+            // `fillRange(10, 20, 100, 24, 0x102030, 128)`.
+            (10, 20, 100, 24, [0x10, 0x20, 0x30, 128], asset.relative().to_string()),
+        ],
+        "the call colour is the sprite tint and the call rect is its bounds"
+    );
+    println!("title_fill=2");
+    Ok(())
+}
+
+/// The named negative anchor: without the encoded-image upload the first fill
+/// stops the frame by name, and nothing is submitted.
+#[test]
+fn srpg_title_fill_without_image_upload_fails_by_name() -> anyhow::Result<()> {
+    let (_fixture, mut vm) = unit_vm("fill-no-upload", FILL_UNIT)?;
+    let mut host = TitleHost::default();
+    let error = settle(vm.as_mut(), &mut host)
+        .expect_err("the fill asset needs the encoded-image upload");
+    let message = error.to_string();
+    assert!(
+        message.contains("fill asset upload"),
+        "the refusal names the missing step: {message}"
+    );
+    let (visuals, puts) = host.visuals();
+    assert!(visuals.is_empty(), "no visual was fabricated: {visuals:?}");
+    assert_eq!(puts, 0, "nothing was submitted");
+    println!("title_fill=no-upload");
+    Ok(())
+}
+
+/// A zero-extent range has no `Visual` shape: it fails by name at the call,
+/// like a zero-extent text range.
+#[test]
+fn srpg_title_fill_range_zero_extent_fails_by_name() -> anyhow::Result<()> {
+    const ZERO_UNIT: &str = r#"
+function ScriptCall_Enter(sceneType, commandType) {
+    return 0;
+}
+
+function ScriptCall_Move(sceneType, commandType) {
+    return 800;
+}
+
+function ScriptCall_Draw(sceneType, layerNumber, commandType) {
+    if (layerNumber === 1) {
+        root.getGraphicsManager().fillRange(0, 0, 0, 24, 0xffffff, 255);
+    }
+}
+"#;
+    let (_fixture, mut vm) = unit_vm("fill-zero", ZERO_UNIT)?;
+    let mut host = TitleHost::default().with_image_upload();
+    let error = settle(vm.as_mut(), &mut host).expect_err("a zero width has no Visual shape");
+    let message = error.to_string();
+    assert!(
+        message.contains("zero extent"),
+        "the refusal names the shape rule: {message}"
+    );
+    assert!(host.uploads.is_empty(), "the frame fails before any upload");
+    println!("title_fill=zero-extent");
+    Ok(())
+}
+
+/// The gated retail continuation: holding Enter leaves the title's straight
+/// flow and the black-in transition draws its full-game-area `fillRange`
+/// every frame. The test pins that the solid range reaches the host through
+/// the shared sprite path on the retail copy and records where the path stops
+/// after it (a named stop is reported, never silently green).
+#[test]
+fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        anyhow::bail!(
+            "SRPG_CENSUS_GAME is not set; the Enter continuation needs the retail copy and \
+             this run must not report green without it"
+        );
+    };
+    let dir = PathBuf::from(dir);
+    let mut vm = Factory
+        .create(ClientId(1), &spec(&dir))
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let mut host = TitleHost::default().with_image_upload();
+    let mut last = Ok(VmYield::WaitForInput);
+    for _ in 0..512 {
+        last = vm
+            .step(&mut host, empty_input(), 64)
+            .map_err(|error| anyhow::anyhow!("{error:?}"));
+        match &last {
+            Ok(VmYield::WaitForInput) => break,
+            Ok(_) => host.clock += 16,
+            Err(_) => break,
+        }
+    }
+    if let Err(error) = &last {
+        anyhow::bail!("the retail title path stops before the Enter press: {error}");
+    }
+    // The stock title spends its first frames in the demo straight flow; the
+    // select action ends it (`DemoFlowEntry.moveBackFlowEntry` reads
+    // `InputControl.isSelectAction`), the released frames carry the black-in
+    // (`SystemTransition`, state only in the port), and the scrollbar then
+    // becomes active. One pressed frame, then a released hold, covers both
+    // stages.
+    let mut press = empty_input();
+    press.buttons_down = buttons::ENTER;
+    press.buttons_pressed = buttons::ENTER;
+    let mut frames = 0u32;
+    let mut step = |vm: &mut Box<dyn VmAdapter>,
+                    host: &mut TitleHost,
+                    input: InputFrame,
+                    frames: &mut u32|
+     -> Option<String> {
+        match vm.step(host, input, 64) {
+            Ok(_) => {
+                *frames += 1;
+                host.clock += 16;
+                None
+            }
+            Err(error) => Some(format!("{error:#}")),
+        }
+    };
+    // The scheduling step, then the pressed frame itself.
+    let mut stop = step(&mut vm, &mut host, press, &mut frames);
+    for index in 0..64 {
+        if stop.is_some() {
+            break;
+        }
+        let input = if index == 0 { press } else { empty_input() };
+        stop = step(&mut vm, &mut host, input, &mut frames);
+    }
+    // The second press opens the default entry (NewGame while no save
+    // exists); its black-out runs `FadeTransition.drawTransition` →
+    // `fillRange` at the full game area every frame.
+    let mut held = empty_input();
+    held.buttons_down = buttons::ENTER;
+    if stop.is_none() {
+        stop = step(&mut vm, &mut host, press, &mut frames);
+    }
+    for _ in 0..600 {
+        if stop.is_some() {
+            break;
+        }
+        stop = step(&mut vm, &mut host, held, &mut frames);
+    }
+    // Every submitted batch: the full-game-area fill must appear through the
+    // uploaded fill asset, with the transition's alpha carried as the tint.
+    let fill_asset = host
+        .uploads
+        .first()
+        .map(|upload| upload.3.relative().to_string());
+    let mut fill_alphas: Vec<u8> = host
+        .submitted
+        .iter()
+        .flatten()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                crysirror_core::state::Visual::Sprite(sprite)
+                    if Some(&sprite.asset.relative().to_string()) == fill_asset.as_ref()
+                        && sprite.bounds.x == 0
+                        && sprite.bounds.y == 0
+                        && sprite.bounds.width == 640
+                        && sprite.bounds.height == 480 =>
+                {
+                    Some(sprite.tint.0[3])
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    anyhow::ensure!(
+        !fill_alphas.is_empty(),
+        "the held Enter never drew the transition fill (frames={frames}, stop={stop:?})"
+    );
+    anyhow::ensure!(
+        host.uploads.len() == 1,
+        "the retail transition fill re-uploaded its asset {} time(s)",
+        host.uploads.len()
+    );
+    fill_alphas.sort_unstable();
+    fill_alphas.dedup();
+    println!("title_enter_frames={frames}");
+    println!("title_fill_alphas={fill_alphas:?}");
+    match &stop {
+        Some(stop) => {
+            let first = stop.lines().next().unwrap_or("");
+            println!("title_stop={first}");
+            // A stop must name the member or data it misses, not surface as an
+            // un-attributed script TypeError from a missing native member.
+            anyhow::ensure!(
+                !stop.contains("not a callable function"),
+                "the retail path stopped on an unattributed member lookup: {stop}"
+            );
+        }
+        None => println!("title_stop=none"),
+    }
     Ok(())
 }

@@ -169,6 +169,37 @@ mapped id answers its pressed/held bit, then delete this entry.
 | --- | --- | --- |
 | 2026-12-08 | Recorded while answering the three action/state rows: ids `0..=5` bind the host word, `6..=11` answer false, and the four mouse-wheel/movement latches hold for the session because the port never re-activates the device. | The id table above index 5 and the re-activation path. |
 
+## SATD-srpgstudio-base-data-lists
+
+**Scope and current location.** [`base_data`](src/script_js.rs)
+(`root.getBaseData()`) and its list members. The affected behaviour is a
+script reading one data-class list the port has not decoded.
+
+**Remaining work.** The base-data object answers `getCommandLayoutList` from
+the structurally addressed layout run. Two families it also answers are
+placeholders. (1) `getDifficultyList` fails by name: the title's new-game flow
+reaches it through `DifficultyFlowEntry._createDifficultyArray`
+(`scene\scene-title.js:665`, `getCount`/`getData(i)`/`isGlobalSwitchOn`), and
+the difficulty data class is not decoded; answering an empty list would tell
+the stock flow there is no difficulty, so the member refuses instead. (2) The
+five dictionary lists (`getRecollectionEventList`,
+`getCharacterDictionaryList`, `getWordDictionaryList`,
+`getGalleryDictionaryList`, `getMediaDictionaryList`) answer an empty list
+because their tables are not decoded either; `ExtraControl.isLaunchable` then
+skips the title's EXTRA item where the retail data would show it. The class
+loaders that fill these lists (the `0x45CE5A` chain before the project block,
+`SATD-srpgstudio-project-config`) are not read.
+
+**Closure evidence.** Decode the difficulty and dictionary data classes from
+the section, answer each list's `getCount`/`getData` from the decoded records,
+have a test read one record's fields, and the retail title reach
+`SceneController.initializeMetaSession` without the refusal; then delete this
+entry.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-08 | The fill/draw-chain leaf recorded it while taking the interactive title through `NewGame`: `getDifficultyList` was an absent member (the call surfaced as a bare script `TypeError`), so it now refuses by name. | The difficulty and dictionary data classes. |
+
 ## SATD-srpgstudio-project-fields
 
 **Scope and current location.** `Project` and `Session::new` in

@@ -1180,7 +1180,32 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| anyhow!("srpgstudio: BaseData.{name}: {error}"))?;
     }
+    // `DifficultyFlowEntry._createDifficultyArray` (`scene-title.js`) reads
+    // `getDifficultyList().getCount()/getData(i)` before the new-game session
+    // starts. The difficulty data class is not decoded, so the member fails by
+    // name instead of answering an empty list — an empty list would tell the
+    // stock flow there is no difficulty at all, a value the undecoded table
+    // does not establish (`SATD-srpgstudio-base-data-lists`).
+    let difficulty = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(base_difficulty_list),
+    )
+    .name(JsString::from("getDifficultyList"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getDifficultyList"), difficulty, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: BaseData.getDifficultyList: {error}"))?;
     Ok(object.into())
+}
+
+/// `getDifficultyList()`: the difficulty data class is not decoded.
+fn base_difficulty_list(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Err(js_err(
+        "srpgstudio: BaseData.getDifficultyList is Open (SATD-srpgstudio-base-data-lists); the \
+         difficulty data class is not decoded"
+            .to_string(),
+    ))
 }
 
 /// `getCommandLayoutList(type)`: the list object of one layout.
