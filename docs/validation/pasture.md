@@ -6,6 +6,39 @@ original program is never executed in any of them.
 
 ## 实现
 
+2026-12-07 — dialogue-sequencing page scheduler (08.18b).
+
+- `story::PageScheduler` implements the measured first-scene rows of the page
+  scheduler `0x315a0` and the presentation cursor (page base, line index,
+  boundary advance; the native revealed count is the whole line because the
+  typewriter is not ported). Dispatch key = the current page base
+  (`[obj+0x0c]`), never the record behind the boundary:
+  `0x488a78` -> `SceneEnd` (se site `0x315e9` = `sound\se\7.wav`, transition
+  word 1, overlay 440.0/510.0 scale 1.0), `0x488ad8` -> `NextPage(0x488ec8)`
+  (the `0x431120` load, then screen state 0 and hover 0), `0x488ec8` ->
+  `EffectOnly` (transition `0x10`, overlay 1207.0/299.0 scale 1.0). An
+  unlisted base fails as the named `Open` `dialogue-sequencing` with the page
+  base and the boundary record.
+- `Story::advance_line` dispatches at the boundary: a loaded page is reopened
+  from the same `game.exe` bytes and presents its first line; a scene-end or
+  effect-only row closes the page. The adapter applies a recorded effect after
+  the tick through `HostServices` (plays the se site on the shared mixer,
+  stores map screen state and clears the hover). The line and speaker name
+  draw through the native body `0x1ed90` (line boxes 122/544 and 120/542, name
+  boxes 230/670 and 232/672); a one-unit name or line outside the pool is read
+  in place with the same repertoire predicate.
+- Input: the confirm mask mirrors `0x38f47` (left press byte `0x4a3ff1` or
+  Ctrl key-up bytes `0x4a3d8a/8b`); whole-line presentation makes the Ctrl
+  release a plain confirm. The command bar uses the native gate
+  `0xc4bdf78 == 1 ∧ 0xc4bdf58 == 0`; the 08.16 delivery bridge stays while a
+  scripted page waits (README known difference).
+- Behaviour row erratum: `dialogue-sequencing` now anchors at `0x315a0` (the
+  scheduler) instead of the `0x42c9f` probe text-density anchor, and §4.3 of
+  the native reference follows.
+- Deferred/`Open`: the remaining ≈200 scheduler keys, transition rendering,
+  the kind 2/`0x0c`/`0x0d` argument meanings, and how the prologue's
+  `0x488ad8` load is reached from the intro row.
+
 2026-12-07 — in-game save/load screen (08.16).
 
 - `game` is new: the six-slot command bar (`0x42a0d0` update, `0x42bf10`
@@ -160,6 +193,12 @@ The tests use synthetic fixtures only. `tests/adapter.rs` builds a folder with
 the Pasture structural fingerprint and a synthetic executable to check the title
 selection and its refusal; no game file is copied into the repository.
 
+2026-12-07 — 08.18b rerun, same host and profile:
+`cargo test -p crysirror-pasture --release` → 87 passed, 2 ignored across the
+library and twelve test binaries; `--test story` 16 passed (including the
+three scheduler anchors and the `PRISON_GAME_DIR`-gated page tests), `--test
+game` 8 passed. The new scheduler tests were repeated ten times (see 行为).
+
 ## 行为
 
 2026-12-05 — `game.exe` 未执行: no debugger, tracer, emulator, screen capture or
@@ -195,6 +234,31 @@ command-bar hit/hover/dispatch geometry, the shared DATA screen's viewport,
 scroll stepping, confirmations and delete path, and the `system.dat[0]`
 tracking word are pinned by `tests/game.rs` against synthetic containers and a
 client Save double; no frame of the original screen was observed.
+
+2026-12-07 — page scheduler (08.18b), synthetic fixtures and the read-only
+`PRISON_GAME_DIR` byte gate; the original program was not executed:
+
+- `pasture_scene_scheduler_runs_intro_boundary` pins the row table and the
+  intro row: page `0x488a78` through its boundary dispatches `SceneEnd`, the
+  effect (se site `0x315e9`, transition 1, overlay 440/510/1.0) is recorded
+  once, the record behind the boundary reopens as its own page, and a
+  one-unit run outside the pool reads in place.
+- `pasture_scene_scheduler_loads_next_page` walks `0x488ad8` -> boundary ->
+  `NextPage(0x488ec8)`: the loaded page is rebuilt from the same bytes, its
+  first line and speaker present, the row's screen-state/hover stores are
+  recorded, and the loaded page's own boundary reaches the effect-only row
+  (transition `0x10`, overlay 1207/299/1.0) and closes the page.
+- `pasture_scene_scheduler_unknown_page_fails_by_name` drives a base outside
+  the rows (and the measured `0x488f58` key) into the named `Open`
+  `dialogue-sequencing` carrying the page base, the boundary record and
+  `0x315a0`; the presented line survives the failed dispatch and no effect is
+  recorded.
+- `pasture_command_bar_follows_native_gates` pins the draw gate
+  (`0xc4bdf78 == 1 ∧ 0xc4bdf58 == 0`): boot/title draw no bar, game mode with
+  script state 0 opens it, states 1–3 close it, and the load row's map
+  screen-state store is the only measured one.
+- Each new test ran ten times with the same result. Still not established: any
+  original frame, the transition render itself and the remaining page chain.
 
 Established by fixtures rather than observation: the `.tad` decode contract and
 its three named failures, the pool scan, the `system.dat` round trip, one tick

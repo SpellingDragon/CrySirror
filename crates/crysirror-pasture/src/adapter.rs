@@ -70,7 +70,7 @@ use crate::{
     },
     rules::{self, DayChange, GameState, OpenRecordHook, RecordHook, HUD_DAY_FORMAT},
     save::{self, SaveBlob, Slot},
-    story::{ScriptPage, Story, Style, INTRO_SCENE_RVA},
+    story::{read_text_by_id, read_text_run, ScriptPage, Story, Style, INTRO_SCENE_RVA},
     text::{self, TextTable},
     title::{DataDirection, DataOutcome, DataPointer, DataScreen, SlotList, TitleItem, TitleScreen},
     vm::{Machine, Tick, TickHooks},
@@ -113,6 +113,13 @@ const HUD_BOX: Rect = Rect {
 const HUD_SIZE_PX: u16 = 24;
 /// Straight-alpha white, the D2D brush the native text draw uses.
 const HUD_COLOR: Color = Color([255, 255, 255, 255]);
+
+/// Shared-mixer gain of a page scheduler `se` trigger, in milli-units.
+///
+/// The probe measures no per-site gain (the native source voices play at their
+/// default volume), so the port uses the shared model's full scale rather than
+/// inventing a per-site fade.
+const SE_GAIN_MILLI: u16 = 1000;
 
 /// Session configuration, as the launch plan writes it.
 #[derive(Clone, Debug, Deserialize)]
@@ -209,12 +216,16 @@ impl TickHooks for Stage {
         // pointer never carried inside the canvas is not polled at all
         // (`input::InputMap` reports no edges there).
         let edge = input.pressed & buttons::MOUSE_LEFT != 0;
-        // The scripted page's confirmation is the left-button byte the native
-        // body reads (0x4a3ff1): one edge advances one line, and crossing the
-        // page boundary fails by name with the page base the page scheduler
-        // 0x315a0 keys on, the boundary record and the next page-base
-        // candidate.
-        if edge && self.story.script().is_some() {
+        // The scripted page's confirmation mask (0x38f47-0x38f69): the left
+        // press byte (0x4a3ff1) or the Ctrl key-up bytes (0x4a3d8a/8b). The
+        // port presents whole lines, so the Ctrl release has no typewriter to
+        // complete and acts as a plain confirm, like the native body after the
+        // whole line is revealed.
+        let ctrl_released = input.released & buttons::CTRL != 0;
+        // One edge advances one line; crossing the page boundary runs the page
+        // scheduler 0x315a0 on the current page base, which either loads the
+        // row's next page, ends the scene or records an effect-only row.
+        if (edge || ctrl_released) && self.story.script().is_some() {
             self.story.advance_line()?;
             return Ok(());
         }
@@ -358,6 +369,37 @@ impl Screens {
         self.game
     }
 
+    /// The scheduler row's game screen-state store (`0xc4bdf5c`).
+    ///
+    /// The measured rows store `0` (the map screen); another word has no
+    /// measured scheduler writer (the DATA/settings words are stored by their
+    /// own paths, `0x42b50a` dispatch) and fails by name instead of guessing a
+    /// screen.
+    pub fn store_game_screen(&mut self, word: u32) -> Result<()> {
+        match word {
+            0 => {
+                self.game = GameScreen::Map;
+                Ok(())
+            }
+            other => bail!(
+                "the page scheduler stored game screen state {other:#x}: the measured rows \
+                 store 0 (map) and 0x42b50a dispatches 0x14/0x15 through their own paths"
+            ),
+        }
+    }
+
+    /// The native command-bar gate `0xc4bdf78 == 1 && 0xc4bdf58 == 0`
+    /// (draw body `0x42e230`/`0x42e23d`/`0x42e244`).
+    ///
+    /// The campaign word `0xc4bdf78` is set by the new-game/continue stores
+    /// (`0x83bb`, `0x85b2`), which the port represents with the game mode; the
+    /// script-state word `0xc4bdf58` is 1 while the page loader `0x431120`
+    /// holds a scripted page and 0 after the page scheduler `0x315a0` runs,
+    /// which the port reads from its open script page.
+    pub const fn command_bar_gate(&self, script_state: u32) -> bool {
+        matches!(self.screen, Screen::Game) && script_state == 0
+    }
+
     /// The command-bar object (`0xc4bdf88` hover).
     pub const fn bar(&self) -> &CommandBar {
         &self.bar
@@ -448,8 +490,9 @@ struct Session {
     /// The pool rebuilt from the user's executable; ids are segment RVAs.
     text: TextTable,
     /// The executable bytes the pool and the `.data` script records are read
-    /// from, kept so a campaign start rebuilds its page from the same bytes.
-    image: Vec<u8>,
+    /// from, kept so a campaign start rebuilds its page from the same bytes and
+    /// a scheduler row's `NextPage` reopens its page from them as well.
+    image: Arc<[u8]>,
     scene: Scene,
     /// The screen mode and the title/DATA screens (`0xc4bc2ec`).
     screens: Screens,
@@ -496,9 +539,12 @@ impl PastureVm {
     fn boot(&mut self, host: &mut dyn HostServices) -> Result<()> {
         let executable = VfsPath::new(Mount::Asset, &self.config.executable)
             .with_context(|| format!("Pasture executable {:?}", self.config.executable))?;
-        let image = host
+        // The scheduler's `NextPage` dispatch reopens a page from the same
+        // bytes the boot read, so the image is shared rather than copied.
+        let image: Arc<[u8]> = host
             .read(self.client, &executable)
-            .with_context(|| format!("read {}", self.config.executable))?;
+            .with_context(|| format!("read {}", self.config.executable))?
+            .into();
         let digest = text::exe_sha256(&image);
         let title = text::title_archive(&digest)?;
         let table = text::scan_pool(&image).context("rebuild the text pool")?;
@@ -583,6 +629,10 @@ impl PastureVm {
         if outcome == VmYield::BudgetExhausted {
             return Ok(outcome);
         }
+        // A page-boundary dispatch records its scheduler row's effect on the
+        // story; the adapter applies it right after the tick, exactly where the
+        // native boundary call runs the scheduler and writes the same globals.
+        apply_story_effect(host, self.client, machine, screens)?;
         let sampled = machine.hooks().sampled;
         let pressed = sampled.pressed & buttons::MOUSE_LEFT != 0;
         match screens.screen() {
@@ -645,7 +695,7 @@ impl PastureVm {
                 }
                 scene.finish(host)?;
             }
-            Screen::Game => draw_hud(machine.hooks(), screens, text, scene, host)?,
+            Screen::Game => draw_hud(machine.hooks(), screens, text, &**image, scene, host)?,
         }
         if machine.hooks().waiting() {
             return Ok(VmYield::WaitForInput);
@@ -726,18 +776,22 @@ fn start_or_continue(
     client: ClientId,
     machine: &mut Machine<Stage>,
     screens: &mut Screens,
-    image: &[u8],
+    image: &Arc<[u8]>,
 ) -> Result<()> {
     match start_game(host, client, &mut machine.hooks_mut().game)? {
         StartOutcome::Resumed(blob) => machine.hooks_mut().replace_system(blob.system)?,
         // The new-game arm loads the intro script table (`0x82b4` pushes the
         // VA `0x488a78`, `0x431120` stores it as `[obj+0x0c]` and sets
         // `0xc4bc338 = 1`); the page is rebuilt from the user's own
-        // executable bytes, never embedded.
+        // executable bytes, never embedded, and the scheduler keeps them so a
+        // page-boundary row can load its next page from the same file.
         StartOutcome::NewCampaign => {
             let page = ScriptPage::rebuild(image, INTRO_SCENE_RVA)
                 .context("rebuild the intro script page from game.exe .data")?;
-            machine.hooks_mut().story.open_page(page)?;
+            machine
+                .hooks_mut()
+                .story
+                .open_page(Arc::clone(image), page)?;
         }
     }
     screens.enter_game();
@@ -759,8 +813,44 @@ fn dialogue_style() -> TextStyle {
     }
 }
 
-/// The game frame for one admitted tick: the HUD, the script page line, then
-/// the screen the game state word (`0xc4bdf5c`) selects.
+/// Apply the effect a page-boundary dispatch recorded on the story.
+///
+/// The native scheduler runs inside the boundary call and writes the same
+/// globals: the row's `se` trigger (`0x431120` loads the page first, the intro
+/// row plays se 7 at `0x315e9`), the game screen-state store (`0xc4bdf5c`) and
+/// the command-bar hover store (`0xc4bdf88`). The transition words themselves
+/// stay recorded on the story: transition rendering is the delivery table's
+/// deferred step, so the port does not draw them.
+fn apply_story_effect(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+) -> Result<()> {
+    let Some(effect) = machine.hooks_mut().story.take_effect() else {
+        return Ok(());
+    };
+    if let Some(site) = effect.se_site {
+        audio::trigger(host, client, site, false, SE_GAIN_MILLI)
+            .with_context(|| format!("page scheduler se trigger {site:#06x}"))?;
+    }
+    if let Some(word) = effect.screen_state {
+        screens.store_game_screen(word)?;
+    }
+    if let Some(word) = effect.bar_hover {
+        ensure!(
+            word == 0,
+            "the measured page scheduler rows store command-bar hover 0 (0xc4bdf88); a row \
+             storing {word:#x} is unrecovered"
+        );
+        screens.bar_mut().clear();
+    }
+    Ok(())
+}
+
+/// The game frame for one admitted tick: the HUD, the script page line with
+/// its speaker name, then the screen the game state word (`0xc4bdf5c`)
+/// selects.
 ///
 /// The HUD is the native `DAY   %d` draw, formatted by the recorded
 /// `wsprintfW` site semantics; the dialogue line follows it, because the
@@ -769,13 +859,18 @@ fn dialogue_style() -> TextStyle {
 /// frame (`0x42e93d`/`0x42e947`). Everything is one command batch, which is
 /// what the native tick does.
 ///
-/// The delivery bridge draws the bar while the script page waits as well; the
-/// native gates (`0xc4bdf78 == 1`, script state 0) are relaxed until
-/// `dialogue-sequencing` lands (README known difference).
+/// The bar follows the native gate (`0xc4bdf78 == 1`, script state 0, draw
+/// body `0x42e230`–`0x42e244`) with one exception: while a scripted page waits,
+/// the 08.16 delivery bridge keeps the bar drawable so the save step can still
+/// reach the DATA screen (README known difference; removal belongs to the
+/// delivery-step rework). A line whose id is outside the pool (a one-unit run)
+/// is read from the executable's text sections by the same predicate instead
+/// of failing.
 fn draw_hud(
     stage: &Stage,
     screens: &Screens,
     text: &TextTable,
+    image: &[u8],
     scene: &mut Scene,
     host: &mut dyn HostServices,
 ) -> Result<()> {
@@ -795,24 +890,41 @@ fn draw_hud(
         },
     )?;
     if let Some(line) = stage.story.current_line() {
-        let segment = text.get(line.segment).with_context(|| {
-            format!(
-                "dialogue segment {:#010x} is not in the rebuilt pool",
-                line.segment
-            )
-        })?;
+        // A pool id resolves in the rebuilt table; a one-unit run outside the
+        // pool (e.g. 0x452464) is read in place, exactly as the native body
+        // dereferences the line pointer.
+        let direct;
+        let drawn = match text.get(line.segment) {
+            Some(segment) => segment.text(),
+            None => {
+                direct = read_text_by_id(image, line.segment).with_context(|| {
+                    format!(
+                        "dialogue segment {:#010x} is outside the rebuilt pool",
+                        line.segment
+                    )
+                })?;
+                &direct
+            }
+        };
+        let speaker = stage
+            .story
+            .current_speaker()
+            .map(|va| read_text_run(image, va))
+            .transpose()?;
         scene.draw(
             host,
             &NativeDraw::DialogueLine {
                 site: DIALOGUE_SITE,
-                text: segment.text(),
+                text: drawn,
+                speaker: speaker.as_deref(),
                 style: &dialogue_style(),
             },
         )?;
     }
+    let script_state = u32::from(stage.story.script().is_some());
     if let Some(data) = screens.data() {
         data.draw(scene, host, text)?;
-    } else {
+    } else if screens.command_bar_gate(script_state) || script_state != 0 {
         screens.bar().draw(scene, host)?;
     }
     scene.finish(host)

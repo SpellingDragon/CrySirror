@@ -285,7 +285,7 @@ functions: thousands of inlined call sites collapse into one row.
 | Text draw with `wsprintfW` formatting (151 sites): `DAY   %d`, `Pt  x%d    ->   %d`, ` %d%%`, `%d/3`, `%d.%dK`, `DATA  %d  -AUTOSAVE-` | `0x24e33`, `0x1f910`, `0x1dfc5`, `0x24270` | S |
 | Fixed-width wrapping (no `\n` or control code anywhere in the pool) and window layout | implied by the zero control-code census | M |
 | Choice/option menus (`选项`, `确定`, `取消`) | `0x2b990`, `0x2f7a0`, `0x17780` | M |
-| Dialogue display and per-scene text sequencing | text-heavy bodies, e.g. `0x42c9f` (8 refs), `0x10000a` (4), `0x1baa0` (4), `0xf1bd` (3), `0x421d5` (3) | L |
+| Dialogue display and per-scene text sequencing | page scheduler `0x315a0`, boundary `0x38f6f`; text-heavy bodies e.g. `0x42c9f` (8 refs), `0x10000a` (4), `0x1baa0` (4), `0xf1bd` (3), `0x421d5` (3) | L |
 
 ### 4.4 Game rules
 
@@ -605,12 +605,33 @@ Evidence:
   name with the record RVA, and text/name/label pointers must address a
   NUL-terminated UTF-16 run inside `.rdata`/`.trstr` whose units pass the pool
   repertoire predicate. The rebuilt step keeps kind, voice, argument, speaker
-  pointer and text id only — no text enters the repository. Crossing a page
-  boundary reports the named `Open` `dialogue-sequencing` with the page base
-  (the scheduler `0x315a0` key), the boundary record RVA and the next page-base
-  candidate; the page row table itself is 08.18b.
+  pointer and text id only — no text enters the repository.
+- Page scheduler (`story::PageScheduler`, 08.18b): the dispatch key is the
+  current page base (`[obj+0x0c]`), never the record behind the boundary.
+  `story::PAGE_ROWS` holds the measured first-scene rows: `0x488a78` →
+  `SceneEnd` (plays se 7 through the registered site `0x315e9`, stores
+  transition 1 after the effect-object clear, and anchors the overlay at
+  440.0/510.0 with scale 1.0), `0x488ad8` → `NextPage(0x488ec8)` (the
+  `0x431120` load, then screen state 0 at `0xc4bdf5c` and hover 0 at
+  `0xc4bdf88`), and `0x488ec8` → `EffectOnly` (transition `0x10`, overlay
+  1207.0/299.0 with scale 1.0). `Story::advance_line` dispatches at the
+  boundary: a load reopens the page from the same `game.exe` bytes and
+  presents its first line, a scene-end or effect-only row clears the page and
+  records the effect for the adapter. A base outside the rows is the named
+  `Open` `dialogue-sequencing` (the behaviour row anchors at `0x315a0`; the
+  boundary test is `0x38f6f`) carrying the page base and the boundary record.
+- Presentation and input: the scripted page reads the `0x38f47` confirmation
+  mask (the left press byte `0x4a3ff1` or the Ctrl key-up bytes
+  `0x4a3d8a/8b`); the port presents whole lines, so the Ctrl release is a
+  plain confirm. The line and speaker name draw through the native dialogue
+  draw body `0x1ed90` (line boxes 122/544 and 120/542; name boxes 230/670 and
+  232/672); a name or line outside the pool is read in place with the same
+  predicate. The command bar draws under the native gate `0xc4bdf78 == 1 ∧
+  0xc4bdf58 == 0` (`0x42e230`/`0x42e23d`/`0x42e244`), with the 08.16
+  delivery bridge kept while a scripted page waits (README known difference).
 - Still open ❓: the argument meanings of kinds 2/`0x0c`/`0x0d`; kinds 3–5,
   `0x0a`/`0x0b` and `0x0e`/`0x0f` occur in `.data` with no recovered handler
-  (named failure); the behaviour row `dialogue-sequencing` still carries the
-  probe anchor RVA `0x42c9f`, pending the 08.18b erratum to
-  `0x315a0`/`0x38f6f`.
+  (named failure); the remaining ≈200 scheduler keys of the page chain; how
+  the prologue's `0x488ad8` load is reached from the intro row (the session
+  circuit is not fully proven); the meanings of the effect-object words
+  `0xc4bdffc`, `0xc4be048` and `0xc4be050` beyond their recording.

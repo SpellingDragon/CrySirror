@@ -157,7 +157,7 @@ pub const BEHAVIOURS: [Behaviour; 27] = [
     Behaviour { name: "wsprintf-text-draw", rva: 0x24e33, size: S, status: Open },
     Behaviour { name: "fixed-width-wrapping", rva: 0, size: M, status: Open },
     Behaviour { name: "choice-menus", rva: 0x2b990, size: M, status: Open },
-    Behaviour { name: "dialogue-sequencing", rva: 0x42c9f, size: L, status: Open },
+    Behaviour { name: "dialogue-sequencing", rva: 0x315a0, size: L, status: Open },
     // §4.4 Game rules.
     Behaviour { name: "day-progression-autosave-hud", rva: 0x24e33, size: M, status: Implemented },
     Behaviour { name: "patient-records", rva: 0x27ce8, size: L, status: Open },

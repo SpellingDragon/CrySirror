@@ -271,8 +271,27 @@ pub const DIALOGUE_SIZE_PX: u16 = 28;
 /// The dialogue text colour (brush RVA `0x77e40` = white).
 pub const DIALOGUE_COLOR: Color = Color([255, 255, 255, 255]);
 
-/// The dialogue shadow colour (brush RVA `0x77e10` = black).
+/// The dialogue shadow colour (brush RVA `0x77e10` = `[0, 0, 0, 255]`).
 pub const DIALOGUE_SHADOW_COLOR: Color = Color([0, 0, 0, 255]);
+
+/// The speaker-name black pass box: the native name draw's shadow pass at
+/// `(230, 670, 1000, 40)` (design 08.18 §1; two pixels up-left of the white
+/// pass, the same offset the line pair uses).
+pub const DIALOGUE_NAME_SHADOW_BOX: Rect = Rect {
+    x: 230,
+    y: 670,
+    width: 1000,
+    height: 40,
+};
+
+/// The speaker-name white pass box: the native name draw at
+/// `(232, 672, 1000, 40)` (design 08.18 §1).
+pub const DIALOGUE_NAME_TEXT_BOX: Rect = Rect {
+    x: 232,
+    y: 672,
+    width: 1000,
+    height: 40,
+};
 
 /// Split one formatted message into the lines a fixed-width box shows.
 ///
@@ -398,13 +417,18 @@ pub enum NativeDraw<'a> {
     /// pointer from the script object and never formats it through a
     /// `wsprintfW` site, so the port does not format it either. The body draws
     /// the black pass first (box [`DIALOGUE_SHADOW_BOX`]) and the white pass
-    /// second (box [`DIALOGUE_TEXT_BOX`]).
+    /// second (box [`DIALOGUE_TEXT_BOX`]), then the same pair for the speaker
+    /// name at [`DIALOGUE_NAME_SHADOW_BOX`]/[`DIALOGUE_NAME_TEXT_BOX`] when the
+    /// page's speaker record carries one.
     DialogueLine {
         /// RVA of the native draw body; anything but [`DIALOGUE_SITE`] has no
         /// ported path and fails by name.
         site: u32,
         /// Raw pool text of the line on screen.
         text: &'a str,
+        /// Speaker name in force at the line (a stored UTF-16 run read in
+        /// place), if any.
+        speaker: Option<&'a str>,
         /// The white pass box, face size and colour; the shadow pass reuses
         /// the face and size at [`DIALOGUE_SHADOW_BOX`].
         style: &'a TextStyle,
@@ -627,7 +651,12 @@ impl Scene {
                 };
                 self.push_rows(style.bounds, &font, &lines, height, style, style.color)?;
             }
-            NativeDraw::DialogueLine { site, text, style } => {
+            NativeDraw::DialogueLine {
+                site,
+                text,
+                speaker,
+                style,
+            } => {
                 if *site != DIALOGUE_SITE {
                     bail!(
                         "Pasture dialogue draw behaviour at RVA {site:#x} has no ported path: \
@@ -651,6 +680,33 @@ impl Scene {
                     DIALOGUE_SHADOW_COLOR,
                 )?;
                 self.push_rows(style.bounds, &font, &lines, height, style, style.color)?;
+                // The speaker name is the same two-pass pair at its own box
+                // (name white (232,672,1000,40), shadow (230,670)); the name
+                // pointer is read in place by the caller, so the text arrives
+                // already resolved.
+                if let Some(speaker) = speaker {
+                    let Some((font, lines, height)) =
+                        prepare_text(host, self.client, *site, speaker, style)?
+                    else {
+                        return Ok(());
+                    };
+                    self.push_rows(
+                        DIALOGUE_NAME_SHADOW_BOX,
+                        &font,
+                        &lines,
+                        height,
+                        style,
+                        DIALOGUE_SHADOW_COLOR,
+                    )?;
+                    self.push_rows(
+                        DIALOGUE_NAME_TEXT_BOX,
+                        &font,
+                        &lines,
+                        height,
+                        style,
+                        style.color,
+                    )?;
+                }
             }
             NativeDraw::DataText { site, text, style } => {
                 data_text_site(*site)?;

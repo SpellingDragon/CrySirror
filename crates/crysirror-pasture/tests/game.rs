@@ -569,6 +569,46 @@ fn pasture_game_menu_opens_save_screen() {
 }
 
 #[test]
+fn pasture_command_bar_follows_native_gates() {
+    // The draw body's gate pair (0x42e230/0x42e23d/0x42e244): the campaign
+    // word 0xc4bdf78 is set by the new-game/continue stores (0x83bb/0x85b2),
+    // which the port represents with the game mode; the script-state word
+    // 0xc4bdf58 is 1 while the page loader 0x431120 holds a scripted page and
+    // 0 after the page scheduler 0x315a0 runs.
+    let mut screens = Screens::new();
+    assert!(!screens.command_bar_gate(0), "the boot mode draws no bar");
+    screens.enter_title();
+    assert!(!screens.command_bar_gate(0), "the title menu is not the bar");
+    screens.enter_game();
+    assert!(
+        screens.command_bar_gate(0),
+        "game mode with an idle script opens the gate"
+    );
+    for script_state in 1..=3 {
+        assert!(
+            !screens.command_bar_gate(script_state),
+            "a loaded script page closes the gate at script state {script_state}"
+        );
+    }
+
+    // The scheduler's load row stores map screen state 0 and clears the hover
+    // word (0xc4bdf5c/0xc4bdf88); an unmeasured screen-state word fails by
+    // name instead of mapping to an invented screen.
+    assert_eq!(screens.game_screen(), GameScreen::Map);
+    screens.store_game_screen(0).unwrap();
+    assert_eq!(screens.game_screen(), GameScreen::Map);
+    let error = screens.store_game_screen(0x14).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("0x14"), "{text}");
+    assert!(text.contains("0x42b50a"), "{text}");
+
+    // While a scripted page waits the native gate is closed; the 08.16
+    // delivery bridge keeps the bar drawable so the save step can reach the
+    // DATA screen (README known difference). The gate above stays the native
+    // predicate the draw path tests against the bridge.
+}
+
+#[test]
 fn pasture_game_menu_unknown_item_fails_by_name() {
     for index in [ITEMS, ITEMS + 1, 99, usize::MAX] {
         let error = CommandItem::from_index(index).expect_err("an index the loop never produces");

@@ -42,21 +42,26 @@
 //!   increments the index (`cmp …,0x16` at RVA `0x38f6f`); the boundary calls
 //!   the page scheduler RVA `0x315a0` with the script object only, so the
 //!   dispatch key is the *current page base* (`[obj+0x0c]`), not the record
-//!   behind the boundary. That scheduler's page row table is the named
-//!   `Open` of `dialogue-sequencing`, so reaching it reports the page base,
-//!   the boundary record and the candidate instead of skipping them (S8: the
-//!   owner requires the complete native behaviour, not a playable subset);
-//! * per-scene dialogue sequencing beyond the first page is not recovered. The
-//!   text-heavy bodies `0x42c9f`, `0x10000a`, `0x1baa0`, `0xf1bd` and `0x421d5`
-//!   (probe §4.3) stay the named `Open` [`open_scene`] failure, so reaching a
-//!   scene reports its RVA and behaviour name instead of skipping it.
+//!   behind the boundary. [`PageScheduler`] carries the measured first-scene
+//!   rows: `0x488a78` plays se 7, stores transition 1 with the 440/510
+//!   overlay and ends the scene, `0x488ad8` loads `0x488ec8` through
+//!   `0x431120`, and `0x488ec8` stores transition `0x10` with the 1207/299
+//!   anchor and ends the page. A base outside the row table is the named
+//!   `Open` of `dialogue-sequencing` carrying the page base and the boundary
+//!   record; the remaining page chain is unrecovered (S8: the owner requires
+//!   the complete native behaviour, not a playable subset);
+//! * per-scene dialogue sequencing beyond the implemented rows is not
+//!   recovered. The text-heavy bodies `0x42c9f`, `0x10000a`, `0x1baa0`,
+//!   `0xf1bd` and `0x421d5` (probe §4.3) stay the named `Open`
+//!   [`open_scene`] failure, so reaching a scene reports its RVA and
+//!   behaviour name instead of skipping it.
 //!
 //! The only presentation seam is [`TextService::layout`]: this module hands the
 //! shared shaper one [`TextRun`] and never shapes or rasterises a glyph itself.
 //! It is also handed no [`crysirror_core::service::HostServices`] handle, so no
 //! write path exists in this module at all.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::{
@@ -533,16 +538,16 @@ impl ScriptPage {
 /// reads the same pair (`docs/native-api/pasture.md` §8).
 const TEXT_SECTIONS: [&str; 2] = [".rdata", ".trstr"];
 
-/// Check that `va` addresses one NUL-terminated UTF-16LE run inside the
-/// readable text sections, every unit passing the pool's repertoire predicate.
+/// Read one NUL-terminated UTF-16LE run at pointer `va` and return its text.
 ///
 /// The native code dereferences text, speaker and label words as strings with
 /// no further table, so the pointer must be readable UTF-16 and nothing else:
 /// a word outside `.rdata`/`.trstr` (the BSS buffer `0xc4f7150` of record
 /// `0x088e38` is such a word) is a runtime pointer, not stored text, and fails
 /// by name. The one-unit runs are admitted: the measured line `0x452464` and
-/// name `0x452424` are single units, below the pool's two-unit admission.
-fn check_text_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<()> {
+/// name `0x452424` are single units, below the pool's two-unit admission, so
+/// the presentation reads them in place instead of through the pool.
+fn read_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<String> {
     let image_base = image.image_base();
     let rva = va.checked_sub(image_base).with_context(|| {
         format!("text pointer {va:#010x} is below the image base {image_base:#010x}")
@@ -561,23 +566,25 @@ fn check_text_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<()> {
             "text pointer {va:#010x} is not two-byte aligned inside {section}"
         );
         let mut at = offset;
-        let mut units = 0usize;
+        let mut text = String::new();
         while at + 2 <= data.len() {
             let unit = u16::from_le_bytes([data[at], data[at + 1]]);
             if unit == 0 {
                 ensure!(
-                    units > 0,
+                    !text.is_empty(),
                     "text pointer {va:#010x} points at an empty run inside {section}: a line, \
                      name or label carries at least one unit"
                 );
-                return Ok(());
+                return Ok(text);
             }
             ensure!(
                 crate::text::is_text_unit(unit),
                 "text pointer {va:#010x} carries unit {unit:#06x}, which is outside the pool's \
                  text repertoire"
             );
-            units += 1;
+            text.push(char::from_u32(u32::from(unit)).with_context(|| {
+                format!("text pointer {va:#010x} carries the non-scalar unit {unit:#06x}")
+            })?);
             at += 2;
         }
         bail!("text pointer {va:#010x} has no NUL terminator inside {section}");
@@ -588,35 +595,183 @@ fn check_text_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<()> {
     )
 }
 
-/// The named `Open` a page-boundary crossing reports.
-///
-/// The native boundary calls the page scheduler `0x315a0` with the script
-/// object only; its dispatch key is the current page base (`[obj+0x0c]`), and
-/// the record behind the boundary is only the next page-base candidate. The
-/// page row table (`0x488ad8 -> 0x488ec8` for the first scene) is the
-/// unrecovered `dialogue-sequencing` work, so the failure carries the page
-/// base, the boundary record and the candidate instead of skipping the stream.
-fn page_scheduler_open(page_rva: u32, boundary_rva: u32, next_rva: u32) -> anyhow::Error {
-    let row = crate::rules::behaviour("dialogue-sequencing")
-        .expect("the behaviour inventory carries the dialogue-sequencing row");
-    anyhow::anyhow!(
-        "Open: behaviour `{}` at RVA {:#x} is not implemented; the page boundary \
-         {boundary_rva:#010x} ends the page based at {page_rva:#010x}, which is the page \
-         scheduler 0x315a0 dispatch key ([obj+0x0c]); the record behind the boundary, \
-         {next_rva:#010x}, is only the next page-base candidate, and the page row table \
-         (0x488ad8 -> 0x488ec8 for the first scene) is not recovered",
-        row.name,
-        row.rva
-    )
+/// Check that `va` addresses one stored UTF-16 run (see [`read_run`]).
+fn check_text_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<()> {
+    read_run(image, exe_bytes, va).map(|_| ())
 }
 
-/// The story stage: presents one line or menu at a time and waits for input.
-#[derive(Debug)]
-pub struct Story {
-    style: Style,
-    page: Option<Page>,
-    menu: Option<Menu>,
-    script: Option<ScriptCursor>,
+/// Read the stored text run at pointer `va` (a `.rdata`/`.trstr` UTF-16 run).
+///
+/// This is the presentation-side entry for a speaker name and for a line whose
+/// id is outside the rebuilt pool: the measured name `0x452424` and line
+/// `0x452464` are single units below the pool's two-unit admission, and the
+/// native draw body reads their pointers in place.
+pub fn read_text_run(exe_bytes: &[u8], va: u32) -> Result<String> {
+    let image = PeImage::parse(exe_bytes)?;
+    read_run(&image, exe_bytes, va)
+}
+
+/// Read the stored text run addressed by a text id (pointer VA minus the image
+/// base), for a line step whose id is not in the rebuilt pool.
+pub fn read_text_by_id(exe_bytes: &[u8], segment: u32) -> Result<String> {
+    let image = PeImage::parse(exe_bytes)?;
+    let va = image.image_base().checked_add(segment).with_context(|| {
+        format!(
+            "text id {segment:#010x} overflows the image base {:#010x}",
+            image.image_base()
+        )
+    })?;
+    read_run(&image, exe_bytes, va)
+}
+
+/// One measured overlay anchor of a page-scheduler row (design 08.18 §1).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Overlay {
+    /// Anchor x (`0xc4bdfe4` = 440.0, `0xc4be030` = 1207.0).
+    pub x: f32,
+    /// Anchor y (`0xc4bdfe8` = 510.0, `0xc4be034` = 299.0).
+    pub y: f32,
+    /// Scale (`0xc4bdff4`/`0xc4be03c` = 1.0).
+    pub scale: f32,
+}
+
+/// The screen-control writes one page-scheduler row performs.
+///
+/// The transition renderer is unrecovered, so the port records these words
+/// (the delivery table's deferred transition step) instead of drawing them;
+/// the `se` trigger, the screen-state store and the hover store are applied by
+/// the adapter.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageEffect {
+    /// `call` RVA of the row's `se` trigger: the intro row's `push 7` at
+    /// `0x315ce` is the registered site `0x315e9` (`sound\se\7.wav`).
+    pub se_site: Option<u32>,
+    /// Transition word stored at `0xc4bdf6c` (measured `1` and `0x10`).
+    pub transition: Option<u32>,
+    /// Overlay anchor and scale the row stores.
+    pub overlay: Option<Overlay>,
+    /// Game screen-state word stored at `0xc4bdf5c` (measured `0`).
+    pub screen_state: Option<u32>,
+    /// Command-bar hover word stored at `0xc4bdf88` (measured `0`).
+    pub bar_hover: Option<u32>,
+}
+
+/// The base of the measured effect literals: a row that writes nothing.
+const NO_EFFECT: PageEffect = PageEffect {
+    se_site: None,
+    transition: None,
+    overlay: None,
+    screen_state: None,
+    bar_hover: None,
+};
+
+/// What a scheduler row leaves the script-state word (`0xc4bdf58`) as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptState {
+    /// A page loads (`0x431120` stores 1): the page continues on the row's
+    /// `next_page`.
+    Page,
+    /// The row ends the scene: the word stays at the scheduler's entry store 0
+    /// and the session returns to the map/command bar (intro `0x488a78`).
+    SceneEnd,
+    /// The row writes screen-control state only: the word stays 0 and the page
+    /// ends without a scene end (row `0x488ec8`).
+    EffectOnly,
+}
+
+/// One page-scheduler row (`0x315a0`), keyed on the page base.
+///
+/// The native dispatch is 203 `cmpl $<page VA>, %edx` cases over
+/// `edx = [obj+0x0c]` (RVA `0x315c6`–`0x35d09`); the rows below are the
+/// measured first-scene keys. A row's effect words come from the case's own
+/// instructions, and its `next_page` is the argument the case passes to the
+/// loader `0x431120`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PageRow {
+    /// Dispatch key: page base VA minus the image base.
+    pub page_rva: u32,
+    /// The screen-control writes the row performs.
+    pub effect: PageEffect,
+    /// The page the row loads through `0x431120`, if any.
+    pub next_page: Option<u32>,
+    /// What the row leaves the script-state word as.
+    pub script_state: ScriptState,
+}
+
+/// The implemented scheduler rows: the measured keys of the first scene chain.
+///
+/// `0x488a78` is the intro page (se 7, transition 1, overlay 440/510/1.0 after
+/// the effect-object clear at `0x315f5`) and ends the scene; `0x488ad8` loads
+/// `0x488ec8` and then stores screen state 0 and hover 0; `0x488ec8` stores
+/// transition `0x10` with the 1207/299/1.0 overlay. The chain's later bases
+/// (e.g. `0x488f58`, a kind-2 record) are not scheduler rows.
+pub const PAGE_ROWS: [PageRow; 3] = [
+    PageRow {
+        page_rva: 0x88a78,
+        effect: PageEffect {
+            se_site: Some(0x315e9),
+            transition: Some(1),
+            overlay: Some(Overlay {
+                x: 440.0,
+                y: 510.0,
+                scale: 1.0,
+            }),
+            ..NO_EFFECT
+        },
+        next_page: None,
+        script_state: ScriptState::SceneEnd,
+    },
+    PageRow {
+        page_rva: 0x88ad8,
+        effect: PageEffect {
+            screen_state: Some(0),
+            bar_hover: Some(0),
+            ..NO_EFFECT
+        },
+        next_page: Some(0x88ec8),
+        script_state: ScriptState::Page,
+    },
+    PageRow {
+        page_rva: 0x88ec8,
+        effect: PageEffect {
+            transition: Some(0x10),
+            overlay: Some(Overlay {
+                x: 1207.0,
+                y: 299.0,
+                scale: 1.0,
+            }),
+            ..NO_EFFECT
+        },
+        next_page: None,
+        script_state: ScriptState::EffectOnly,
+    },
+];
+
+/// What a page-boundary dispatch does next.
+///
+/// The native boundary calls the scheduler with the script object only; the
+/// row it reaches either loads a page for the same object (`0x431120`), ends
+/// the scene, or only writes screen-control state. The port never treats the
+/// record behind the boundary as the dispatch argument.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PageDispatch {
+    /// The row loads `base_rva`: the page continues there.
+    NextPage {
+        /// The page base the row loads.
+        base_rva: u32,
+        /// The row's effect, recorded for the adapter.
+        effect: PageEffect,
+    },
+    /// The row ends the scene: the session returns to the map/command bar.
+    SceneEnd {
+        /// The row's effect (the intro's se/overlay), recorded for the adapter.
+        effect: PageEffect,
+    },
+    /// The row writes screen-control state only and the page ends.
+    EffectOnly {
+        /// The row's effect, recorded for the adapter.
+        effect: PageEffect,
+    },
 }
 
 /// The scripted page on screen: the rebuilt page and the step index of the
@@ -627,6 +782,243 @@ struct ScriptCursor {
     index: usize,
 }
 
+/// The step behind the presented line, classified so the cursor borrow ends
+/// before a dispatch mutates the scheduler.
+enum NextStep {
+    Line,
+    Boundary,
+    Named { rva: u32, what: String },
+    Truncated,
+}
+
+/// The page scheduler (`0x315a0`) and the open page's cursor.
+///
+/// The scheduler holds the page base, the line index and the boundary advance
+/// of the presentation walk, and dispatches through the [`PAGE_ROWS`] table.
+/// The native revealed count (`0x38f07`) is not carried: the port presents
+/// each line whole, so the revealed length is always the full line (README
+/// known difference), and storing it would be a second truth.
+#[derive(Debug)]
+pub struct PageScheduler {
+    cursor: Option<ScriptCursor>,
+    image: Option<Arc<[u8]>>,
+    pending: Option<PageEffect>,
+}
+
+impl PageScheduler {
+    /// No page open, no executable bytes, no pending effect.
+    pub const fn new() -> Self {
+        Self {
+            cursor: None,
+            image: None,
+            pending: None,
+        }
+    }
+
+    /// Resolve the row a page boundary dispatches to.
+    ///
+    /// The key is the current page base (`[obj+0x0c]`). A base outside
+    /// [`PAGE_ROWS`] is the named `Open` of `dialogue-sequencing` carrying the
+    /// page base and the boundary record, exactly as the profile's remaining
+    /// page chain stays unrecovered.
+    pub fn dispatch(page_rva: u32, boundary_rva: u32) -> Result<PageDispatch> {
+        let Some(row) = PAGE_ROWS.iter().find(|row| row.page_rva == page_rva) else {
+            let behaviour = crate::rules::behaviour("dialogue-sequencing")
+                .expect("the behaviour inventory carries the dialogue-sequencing row");
+            let implemented: Vec<String> = PAGE_ROWS
+                .iter()
+                .map(|row| format!("{:#010x}", row.page_rva))
+                .collect();
+            bail!(
+                "Open: behaviour `{}` at RVA {:#x} is not implemented for page base \
+                 {page_rva:#010x}: the boundary record {boundary_rva:#010x} calls the page \
+                 scheduler 0x315a0 with the current page base as its key ([obj+0x0c]), and the \
+                 implemented rows key {implemented:?} — the remaining page chain is unrecovered",
+                behaviour.name,
+                behaviour.rva
+            );
+        };
+        match row.script_state {
+            ScriptState::Page => match row.next_page {
+                Some(base_rva) => Ok(PageDispatch::NextPage {
+                    base_rva,
+                    effect: row.effect,
+                }),
+                None => bail!(
+                    "page scheduler row {:#010x} declares a page but loads none: the row table \
+                     and the loader semantics disagree",
+                    row.page_rva
+                ),
+            },
+            ScriptState::SceneEnd => Ok(PageDispatch::SceneEnd { effect: row.effect }),
+            ScriptState::EffectOnly => Ok(PageDispatch::EffectOnly { effect: row.effect }),
+        }
+    }
+
+    /// Present `page` rebuilt from `image` (the user's own executable bytes):
+    /// the cursor starts on the page's first text line.
+    ///
+    /// A page without a text line has nothing to present and fails by name,
+    /// and the bytes are kept so a `NextPage` dispatch reopens the loaded page
+    /// from the same executable.
+    pub fn open(&mut self, image: Arc<[u8]>, page: ScriptPage) -> Result<()> {
+        let Some(index) = page.first_line() else {
+            bail!(
+                "script page at {:#010x} carries no text line: nothing to present",
+                page.base_rva()
+            );
+        };
+        self.cursor = Some(ScriptCursor { page, index });
+        self.image = Some(image);
+        self.pending = None;
+        Ok(())
+    }
+
+    /// The scripted page on screen, if any.
+    pub fn page(&self) -> Option<&ScriptPage> {
+        self.cursor.as_ref().map(|cursor| &cursor.page)
+    }
+
+    /// The text line on screen.
+    pub fn current_line(&self) -> Option<ScriptLine> {
+        let cursor = self.cursor.as_ref()?;
+        match cursor.page.steps().get(cursor.index)? {
+            PageStep::TextLine { segment, voice } => Some(ScriptLine {
+                segment: *segment,
+                voice: *voice,
+            }),
+            _ => None,
+        }
+    }
+
+    /// The speaker name in force at the presented line: the last speaker
+    /// record at or before it (`0` is the measured null pointer and clears the
+    /// name).
+    pub fn current_speaker(&self) -> Option<u32> {
+        let cursor = self.cursor.as_ref()?;
+        let step = cursor.page.steps()[..=cursor.index]
+            .iter()
+            .rev()
+            .find(|step| matches!(step, PageStep::Speaker { .. }))?;
+        match step {
+            PageStep::Speaker { name_va } if *name_va != 0 => Some(*name_va),
+            _ => None,
+        }
+    }
+
+    /// Take the effect the last boundary dispatch recorded, if the adapter has
+    /// not consumed it yet.
+    pub fn take_effect(&mut self) -> Option<PageEffect> {
+        self.pending.take()
+    }
+
+    /// Advances one line on a host confirmation edge.
+    ///
+    /// Returns the new line, or `None` when no scripted page is open or the
+    /// boundary ended it. The native body inspects the *next* record first and
+    /// only then increments the line index (`cmp …,0x16` at RVA `0x38f6f`);
+    /// crossing the page boundary dispatches the scheduler on the current page
+    /// base: a loaded page is rebuilt from the same executable and presents its
+    /// first line, a scene end or an effect-only row clears the page and
+    /// records the row's effect. A failed advance leaves the current line
+    /// untouched.
+    pub fn advance(&mut self) -> Result<Option<ScriptLine>> {
+        let Some(cursor) = self.cursor.as_ref() else {
+            return Ok(None);
+        };
+        let base_rva = cursor.page.base_rva();
+        let index = cursor.index;
+        let boundary_rva = cursor.page.boundary_rva();
+        let next = match cursor.page.steps().get(index + 1) {
+            Some(PageStep::TextLine { .. }) => NextStep::Line,
+            Some(PageStep::PageBoundary) => NextStep::Boundary,
+            Some(step) => NextStep::Named {
+                rva: cursor.page.record_rva(index + 1),
+                what: describe_step(step),
+            },
+            None => NextStep::Truncated,
+        };
+        match next {
+            NextStep::Line => {
+                let cursor = self
+                    .cursor
+                    .as_mut()
+                    .expect("the cursor was checked before the step was classified");
+                cursor.index = index + 1;
+                Ok(self.current_line())
+            }
+            NextStep::Boundary => match Self::dispatch(base_rva, boundary_rva)? {
+                PageDispatch::NextPage {
+                    base_rva: loaded,
+                    effect,
+                } => {
+                    let image = self.image.clone().with_context(|| {
+                        format!(
+                            "the page scheduler at {base_rva:#010x} has no executable bytes: a \
+                             page opens from the user's game.exe .data"
+                        )
+                    })?;
+                    let page = ScriptPage::rebuild(&image, loaded).with_context(|| {
+                        format!("reopen the page the scheduler row loaded at {loaded:#010x}")
+                    })?;
+                    let Some(first) = page.first_line() else {
+                        bail!(
+                            "script page at {loaded:#010x} (loaded by the scheduler row of \
+                             {base_rva:#010x}) carries no text line: nothing to present"
+                        );
+                    };
+                    self.cursor = Some(ScriptCursor {
+                        page,
+                        index: first,
+                    });
+                    self.pending = Some(effect);
+                    Ok(self.current_line())
+                }
+                PageDispatch::SceneEnd { effect } | PageDispatch::EffectOnly { effect } => {
+                    self.cursor = None;
+                    self.pending = Some(effect);
+                    Ok(None)
+                }
+            },
+            NextStep::Named { rva, what } => bail!(
+                "Open: script record {rva:#010x} after the presented line is {what}, whose \
+                 consumer body is the named `dialogue-sequencing` work; the line advance 0x38f6f \
+                 does not skip it"
+            ),
+            NextStep::Truncated => bail!(
+                "script page at {base_rva:#010x} ends without a page boundary: the rebuild \
+                 guarantees one before a page is opened"
+            ),
+        }
+    }
+}
+
+/// The named-`Open` description of a step the line advance cannot consume.
+fn describe_step(step: &PageStep) -> String {
+    match step {
+        PageStep::Speaker { .. } => "a speaker record".to_owned(),
+        PageStep::Command { kind, arg } => {
+            format!("a kind {kind:#x} command record (argument {arg:#x})")
+        }
+        PageStep::Choice { kind, labels } => format!(
+            "a kind {kind:#x} choice record with {} options",
+            labels.len()
+        ),
+        PageStep::TextLine { .. } | PageStep::PageBoundary => {
+            unreachable!("line and boundary steps are not named failures")
+        }
+    }
+}
+
+/// The story stage: presents one line or menu at a time and waits for input.
+#[derive(Debug)]
+pub struct Story {
+    style: Style,
+    page: Option<Page>,
+    menu: Option<Menu>,
+    scheduler: PageScheduler,
+}
+
 impl Story {
     /// A stage that presents in `style`; nothing is shown until [`Story::present`]
     /// or [`Story::open_menu`] runs.
@@ -635,7 +1027,7 @@ impl Story {
             style,
             page: None,
             menu: None,
-            script: None,
+            scheduler: PageScheduler::new(),
         }
     }
 
@@ -713,90 +1105,47 @@ impl Story {
         page || menu
     }
 
-    /// Presents the first text line of `page`, the scripted page the new-game
-    /// start loads (`0x488a78`), and keeps the page for
-    /// [`Story::advance_line`].
+    /// Presents the first text line of `page` rebuilt from `image`, the
+    /// scripted page the new-game start loads (`0x488a78`), and keeps the page
+    /// for [`Story::advance_line`].
     ///
     /// The whole line is presented at once; the native typewriter (one
     /// revealed unit per tick at RVA `0x38f07`) is a recorded known difference
-    /// of the port (README). A page without a text line has nothing to present
-    /// and fails by name.
-    pub fn open_page(&mut self, page: ScriptPage) -> Result<()> {
-        let Some(index) = page.first_line() else {
-            bail!(
-                "script page at {:#010x} carries no text line: nothing to present",
-                page.base_rva()
-            );
-        };
-        self.script = Some(ScriptCursor { page, index });
-        Ok(())
+    /// of the port (README). The executable bytes are kept so a scheduler
+    /// dispatch that loads the next page reopens it from the same file.
+    pub fn open_page(&mut self, image: Arc<[u8]>, page: ScriptPage) -> Result<()> {
+        self.scheduler.open(image, page)
     }
 
     /// The scripted page on screen, if any.
     pub fn script(&self) -> Option<&ScriptPage> {
-        self.script.as_ref().map(|cursor| &cursor.page)
+        self.scheduler.page()
     }
 
     /// The text line on screen.
     pub fn current_line(&self) -> Option<ScriptLine> {
-        let cursor = self.script.as_ref()?;
-        match cursor.page.steps().get(cursor.index)? {
-            PageStep::TextLine { segment, voice } => Some(ScriptLine {
-                segment: *segment,
-                voice: *voice,
-            }),
-            _ => None,
-        }
+        self.scheduler.current_line()
+    }
+
+    /// The speaker name in force at the presented line (a stored UTF-16 run
+    /// pointer), if any.
+    pub fn current_speaker(&self) -> Option<u32> {
+        self.scheduler.current_speaker()
+    }
+
+    /// Take the effect the last page-boundary dispatch recorded, if the
+    /// adapter has not consumed it yet.
+    pub fn take_effect(&mut self) -> Option<PageEffect> {
+        self.scheduler.take_effect()
     }
 
     /// Advances one line on a host input edge.
     ///
-    /// Returns the new line, or `None` when no scripted page is open. The
-    /// native body inspects the *next* record first and only then increments
-    /// the line index (`cmp …,0x16` at RVA `0x38f6f`); crossing the page
-    /// boundary is the named `Open` of [`page_scheduler_open`], and a failed
-    /// advance leaves the current line untouched. A step of another kind is
-    /// not skipped: its consumer body is named `Open` work as well.
+    /// Returns the new line, or `None` when no scripted page is open or the
+    /// boundary ended it. Crossing the page boundary runs the page scheduler
+    /// on the current page base ([`PageScheduler::advance`]).
     pub fn advance_line(&mut self) -> Result<Option<ScriptLine>> {
-        let Some(cursor) = self.script.as_mut() else {
-            return Ok(None);
-        };
-        let page = &cursor.page;
-        match page.steps().get(cursor.index + 1) {
-            Some(PageStep::TextLine { .. }) => cursor.index += 1,
-            Some(PageStep::PageBoundary) => {
-                return Err(page_scheduler_open(
-                    page.base_rva(),
-                    page.boundary_rva(),
-                    page.next_base_rva(),
-                ));
-            }
-            Some(step) => {
-                let rva = page.record_rva(cursor.index + 1);
-                let what = match step {
-                    PageStep::Speaker { .. } => "a speaker record".to_owned(),
-                    PageStep::Command { kind, arg } => {
-                        format!("a kind {kind:#x} command record (argument {arg:#x})")
-                    }
-                    PageStep::Choice { kind, labels } => format!(
-                        "a kind {kind:#x} choice record with {} options",
-                        labels.len()
-                    ),
-                    PageStep::TextLine { .. } | PageStep::PageBoundary => unreachable!(),
-                };
-                bail!(
-                    "Open: script record {rva:#010x} after the presented line is {what}, whose \
-                     consumer body is the named `dialogue-sequencing` work; the line advance \
-                     0x38f6f does not skip it"
-                );
-            }
-            None => bail!(
-                "script page at {:#010x} ends without a page boundary: the rebuild guarantees \
-                 one before a page is opened",
-                page.base_rva()
-            ),
-        }
-        Ok(self.current_line())
+        self.scheduler.advance()
     }
 }
 

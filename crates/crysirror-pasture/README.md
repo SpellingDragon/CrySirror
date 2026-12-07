@@ -163,10 +163,11 @@ those bytes into the port's `GameState` is the residual scope.
   byte) advances one line, and the line draws as the native pair: the black
   pass at box `(122,544,1080,40)` first, the white pass at box
   `(120,542,1080,40)` second, `SimHei` at 28 px.
-- `Open` rows, each failing by name and RVA: `dialogue-sequencing` (the scene
-  command stream the page boundary hands to the page scheduler `0x315a0`,
-  `0x488ad8` -> `0x488ec8` and its successors; crossing the first page's
-  boundary fails by name with the scene record RVA), `examination-flow`
+- `Open` rows, each failing by name and RVA: `dialogue-sequencing` (the
+  remaining keys of the page scheduler `0x315a0`; the measured first-scene
+  rows are implemented — `0x488a78` plays se 7 and ends the scene, `0x488ad8`
+  loads `0x488ec8`, `0x488ec8` stores transition `0x10` — and an unlisted page
+  base fails with its page base and boundary record), `examination-flow`
   (recorded in [`SATD.md`](SATD.md)), and the per-record update at `0x29480`.
   The imported `save.dat` keeps its unnamed spans as the named `Open` of
   `SATD-pasture-save-import`; they are not mapped into `GameState`.

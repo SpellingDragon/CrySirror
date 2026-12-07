@@ -23,10 +23,16 @@ use crysirror_core::{
 use crysirror_pasture::{
     render::{self, NativeDraw, PicTable, Scene, TextStyle},
     story::{
-        self, FormatValue, Line, Menu, MenuItem, PageStep, ScriptPage, Story, Style,
+        self, FormatValue, Line, Menu, MenuItem, Overlay, PageDispatch, PageEffect, PageScheduler,
+        PageStep, ScriptPage, Story, Style, PAGE_ROWS,
     },
     text::{self, TextTable},
 };
+
+/// Share one fixture image the way the adapter shares the boot bytes.
+fn shared(image: &[u8]) -> Arc<[u8]> {
+    Arc::from(image)
+}
 
 const IMAGE_BASE: u32 = 0x400000;
 const RDATA_VA: u32 = 0x1000;
@@ -560,7 +566,7 @@ fn test_story_replay_is_deterministic() {
         let page = ScriptPage::rebuild(&fixture.image, story::INTRO_SCENE_RVA)
             .expect("the same bytes rebuild the same page");
         let mut story = Story::new(style());
-        story.open_page(page.clone()).unwrap();
+        story.open_page(shared(&fixture.image), page.clone()).unwrap();
         let mut lines = vec![story.current_line().expect("a line is presented")];
         story.advance_line().unwrap();
         lines.push(story.current_line().expect("the second line is presented"));
@@ -619,13 +625,18 @@ fn pasture_story_intro_page_presents_two_lines() {
     // Opening the page presents its first line; the whole line is presented
     // (the native typewriter is the recorded known difference of the port).
     let mut story = Story::new(style());
-    story.open_page(page).unwrap();
+    story.open_page(shared(&fixture.image), page).unwrap();
     let first = story.current_line().expect("the first line is presented");
     assert_eq!(first.segment, fixture.first);
     assert_eq!(
         first.voice,
         story::VOICE_SENTINEL,
         "the -101 sentinel is silent, like every word <= 0"
+    );
+    assert_eq!(
+        story.current_speaker(),
+        Some(IMAGE_BASE + fixture.name),
+        "the speaker record names the line through the +0x10 pointer"
     );
 
     // One confirmation advances to the second line.
@@ -645,27 +656,36 @@ fn pasture_story_page_scene_record_fails_by_name() {
     let boundary = page.boundary_rva();
     let next_base = page.next_base_rva();
     let mut story = Story::new(style());
-    story.open_page(page).unwrap();
+    story.open_page(shared(&fixture.image), page).unwrap();
     story.advance_line().unwrap();
     assert_eq!(story.current_line().unwrap().segment, fixture.second);
 
     // The native boundary keys the page scheduler 0x315a0 on the current page
-    // base (`[obj+0x0c]`), not on the record behind the boundary: crossing it
-    // fails by name with the page base, the boundary record and the candidate.
+    // base (`[obj+0x0c]`), not on the record behind the boundary: the intro
+    // row ends the scene, so the page closes and the row effect is recorded.
+    assert_eq!(story.advance_line().unwrap(), None);
+    assert!(story.script().is_none(), "the scene-end row closes the page");
+    let effect = story.take_effect().expect("the scene-end row records its effect");
+    assert_eq!(effect.se_site, Some(0x315e9), "the intro row plays se 7");
+    assert_eq!(effect.transition, Some(1));
+    assert_eq!(boundary, story::INTRO_SCENE_RVA + 3 * story::SCRIPT_RECORD_BYTES as u32);
+
+    // A consumer step after the presented line still fails by name: a kind-2
+    // command record behind the line is never skipped by the line advance.
+    let mut image = fixture.image.clone();
+    write_record(&mut image, 2, 2, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap();
+    let mut story = Story::new(style());
+    story.open_page(shared(&image), page).unwrap();
     let error = story.advance_line().unwrap_err();
     let text = format!("{error:#}");
     assert!(text.contains("Open"), "{text}");
     assert!(text.contains("dialogue-sequencing"), "{text}");
-    assert!(
-        text.contains(&format!("{:#010x}", story::INTRO_SCENE_RVA)),
-        "the page base is the scheduler key: {text}"
-    );
-    assert!(text.contains(&format!("{boundary:#010x}")), "the boundary: {text}");
-    assert!(text.contains(&format!("{next_base:#010x}")), "the candidate: {text}");
-    assert!(text.contains("0x315a0"), "the page scheduler: {text}");
+    assert!(text.contains("kind 0x2 command record"), "{text}");
+    assert!(text.contains("0x00088aa8"), "the record RVA: {text}");
     assert_eq!(
         story.current_line().unwrap().segment,
-        fixture.second,
+        fixture.first,
         "a failed advance does not replace the current line"
     );
 
@@ -773,8 +793,15 @@ fn pasture_story_intro_page_real_file_parses() {
 
     // The page presents the two lines in record order.
     let mut story = Story::new(style());
-    story.open_page(page).unwrap();
+    story
+        .open_page(shared(&bytes), page)
+        .expect("the installed page opens with its executable bytes");
     assert_eq!(story.current_line().unwrap().segment, 0x56e48);
+    assert_eq!(
+        story.current_speaker(),
+        Some(0x452424),
+        "the measured one-unit name is read in place"
+    );
     story.advance_line().unwrap();
     assert_eq!(story.current_line().unwrap().segment, 0x56e80);
 }
@@ -1060,24 +1087,265 @@ fn pasture_scene_stream_decodes_choice_group() {
     );
 
     // The line advance reaches the text line through the gap-free step index;
-    // crossing a choice or command is named, never skipped.
+    // the line is the last step before the boundary, so the next advance runs
+    // the intro row of the page scheduler and ends the scene.
     let mut story = Story::new(style());
-    story.open_page(page).unwrap();
+    story.open_page(shared(&image), page).unwrap();
     assert_eq!(
         story.current_line().unwrap().segment,
         fixture.first,
         "the first text line follows the command steps"
     );
+    assert_eq!(story.advance_line().unwrap(), None);
+    assert!(story.script().is_none(), "the intro row ends the scene");
+    assert_eq!(
+        story.take_effect().unwrap().se_site,
+        Some(0x315e9),
+        "the boundary dispatch ran the intro row"
+    );
+}
+
+#[test]
+fn pasture_scene_scheduler_runs_intro_boundary() {
+    // The pure data row table: three measured first-scene keys, dispatch on
+    // the current page base ([obj+0x0c]) only.
+    assert_eq!(PAGE_ROWS.len(), 3);
+    assert_eq!(
+        PAGE_ROWS.iter().map(|row| row.page_rva).collect::<Vec<_>>(),
+        vec![0x88a78, 0x88ad8, 0x88ec8]
+    );
+    let intro = PageScheduler::dispatch(0x88a78, 0x88ac0).unwrap();
+    assert_eq!(
+        intro,
+        PageDispatch::SceneEnd {
+            effect: PageEffect {
+                se_site: Some(0x315e9),
+                transition: Some(1),
+                overlay: Some(Overlay {
+                    x: 440.0,
+                    y: 510.0,
+                    scale: 1.0
+                }),
+                screen_state: None,
+                bar_hover: None,
+            }
+        },
+        "the intro row plays se 7, stores transition 1 and the 440/510 overlay, and ends the scene"
+    );
+
+    // The intro page through its boundary: the scene ends, the effect is
+    // recorded once, and the candidate behind the boundary opens as its own
+    // page whose text line is consumable.
+    let fixture = page_fixture();
+    let page = ScriptPage::rebuild(&fixture.image, story::INTRO_SCENE_RVA).unwrap();
+    let mut story = Story::new(style());
+    story
+        .open_page(shared(&fixture.image), page)
+        .expect("the intro page opens with the executable bytes");
+    assert_eq!(story.current_line().unwrap().segment, fixture.first);
+    story.advance_line().unwrap();
+    assert_eq!(story.current_line().unwrap().segment, fixture.second);
+    assert_eq!(story.advance_line().unwrap(), None);
+    assert!(story.script().is_none(), "the scene-end row closes the page");
+    let PageDispatch::SceneEnd { effect } = intro else {
+        panic!("the intro row is a scene end");
+    };
+    assert_eq!(
+        story.take_effect(),
+        Some(effect),
+        "the record on the story is the row effect"
+    );
+    assert!(story.take_effect().is_none(), "the adapter takes the effect once");
+
+    // The one-unit name and line are read in place, not through the pool: the
+    // pool's two-unit admission never carries them.
+    assert_eq!(
+        story::read_text_run(&fixture.image, IMAGE_BASE + fixture.name).unwrap(),
+        "\u{3042}"
+    );
+    assert_eq!(
+        story::read_text_by_id(&fixture.image, fixture.name).unwrap(),
+        "\u{3042}"
+    );
+    let table = text::scan_pool(&fixture.image).expect("the fixture pool scans");
+    assert!(
+        table.get(fixture.name).is_none(),
+        "a one-unit run stays outside the rebuilt pool"
+    );
+
+    // The record behind the boundary is only the next page-base candidate:
+    // rebuilding it is the same `ScriptPage::rebuild` from the same bytes, and
+    // its first line is consumable.
+    let candidate = ScriptPage::rebuild(&fixture.image, story::INTRO_SCENE_RVA + 4 * story::SCRIPT_RECORD_BYTES as u32)
+        .expect("the candidate page rebuilds");
+    story
+        .open_page(shared(&fixture.image), candidate)
+        .expect("the candidate page opens");
+    assert_eq!(story.current_line().unwrap().segment, fixture.first);
+    assert_eq!(story.script().unwrap().base_rva(), 0x88ad8);
+}
+
+#[test]
+fn pasture_scene_scheduler_loads_next_page() {
+    // The load row: key 0x488ad8 loads 0x488ec8 through 0x431120 and then
+    // stores screen state 0 and hover 0; it is not a scene end.
+    assert_eq!(
+        PageScheduler::dispatch(0x88ad8, 0x88b08).unwrap(),
+        PageDispatch::NextPage {
+            base_rva: 0x88ec8,
+            effect: PageEffect {
+                se_site: None,
+                transition: None,
+                overlay: None,
+                screen_state: Some(0),
+                bar_hover: Some(0),
+            }
+        }
+    );
+
+    // A chain fixture: page 0x488ad8 (speaker, one line, boundary at
+    // 0x488b08) loads the page at 0x488ec8 (speaker, one line, boundary at
+    // 0x488f40) — the loaded base is 46 records from the intro grid origin,
+    // not the record behind the boundary (0x488b20).
+    let fixture = page_fixture();
+    let mut image = fixture.image.clone();
+    write_record(
+        &mut image,
+        4,
+        story::KIND_SPEAKER,
+        0,
+        IMAGE_BASE + fixture.name,
+        0,
+    );
+    write_record(
+        &mut image,
+        5,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.second,
+    );
+    write_record(&mut image, 6, story::KIND_PAGE_BREAK, 0, 0, 0);
+    write_record(
+        &mut image,
+        46,
+        story::KIND_SPEAKER,
+        0,
+        IMAGE_BASE + fixture.name,
+        0,
+    );
+    write_record(
+        &mut image,
+        47,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.first,
+    );
+    write_record(&mut image, 48, story::KIND_PAGE_BREAK, 0, 0, 0);
+
+    let page = ScriptPage::rebuild(&image, 0x88ad8).expect("the 0x488ad8 page decodes");
+    assert_eq!(page.boundary_rva(), 0x88b08);
+    assert_eq!(page.next_base_rva(), 0x88b20);
+    let mut story = Story::new(style());
+    story
+        .open_page(shared(&image), page)
+        .expect("the load page opens");
+    assert_eq!(story.current_line().unwrap().segment, fixture.second);
+
+    // The boundary dispatch rebuilds the loaded page from the same executable
+    // bytes and presents its first line.
+    let line = story.advance_line().unwrap().expect("the loaded page presents");
+    assert_eq!(line.segment, fixture.first);
+    assert_eq!(
+        story.script().unwrap().base_rva(),
+        0x88ec8,
+        "the loaded base comes from the scheduler row, not the boundary successor"
+    );
+    assert_eq!(story.current_speaker(), Some(IMAGE_BASE + fixture.name));
+    assert_eq!(
+        story.take_effect(),
+        Some(PageEffect {
+            se_site: None,
+            transition: None,
+            overlay: None,
+            screen_state: Some(0),
+            bar_hover: Some(0),
+        })
+    );
+
+    // The loaded page's own row is effect-only: transition 0x10 with the
+    // 1207/299 anchor, and the page ends without a scene end.
+    assert_eq!(story.advance_line().unwrap(), None);
+    assert!(story.script().is_none());
+    assert_eq!(
+        story.take_effect(),
+        Some(PageEffect {
+            se_site: None,
+            transition: Some(0x10),
+            overlay: Some(Overlay {
+                x: 1207.0,
+                y: 299.0,
+                scale: 1.0
+            }),
+            screen_state: None,
+            bar_hover: None,
+        })
+    );
+}
+
+#[test]
+fn pasture_scene_scheduler_unknown_page_fails_by_name() {
+    // A grid-aligned base the row table does not list: one text line and its
+    // boundary, so the page rebuilds and only the dispatch key is unknown.
+    let fixture = page_fixture();
+    let mut image = fixture.image.clone();
+    write_record(
+        &mut image,
+        20,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.first,
+    );
+    write_record(&mut image, 21, story::KIND_PAGE_BREAK, 0, 0, 0);
+    let base = story::INTRO_SCENE_RVA + 20 * story::SCRIPT_RECORD_BYTES as u32;
+    let page = ScriptPage::rebuild(&image, base).expect("the unknown-key page decodes");
+    let boundary = page.boundary_rva();
+    let mut story = Story::new(style());
+    story
+        .open_page(shared(&image), page)
+        .expect("the page opens");
     let error = story.advance_line().unwrap_err();
     let text = format!("{error:#}");
+    assert!(text.contains("Open"), "{text}");
     assert!(text.contains("dialogue-sequencing"), "{text}");
+    assert!(text.contains("0x315a0"), "the page scheduler: {text}");
     assert!(
-        text.contains(&format!(
-            "{:#010x}",
-            story::INTRO_SCENE_RVA + 8 * story::SCRIPT_RECORD_BYTES as u32
-        )),
+        text.contains(&format!("{base:#010x}")),
+        "the dispatch key is the page base: {text}"
+    );
+    assert!(
+        text.contains(&format!("{boundary:#010x}")),
         "the boundary record: {text}"
     );
+    assert_eq!(
+        story.current_line().unwrap().segment,
+        fixture.first,
+        "a failed dispatch does not replace the current line"
+    );
+    assert!(
+        story.take_effect().is_none(),
+        "a failed dispatch records no effect"
+    );
+
+    // The record behind the boundary is not the dispatch argument: the
+    // measured chain's 0x488f58 is a kind-2 record and no scheduler row.
+    let error = PageScheduler::dispatch(0x88f58, 0x88f40).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("dialogue-sequencing"), "{text}");
+    assert!(text.contains("0x00088f58"), "{text}");
+    assert!(text.contains("0x00088f40"), "{text}");
 }
 
 #[test]
@@ -1121,6 +1389,7 @@ fn pasture_story_dialogue_line_draws_native_box() {
             &NativeDraw::DialogueLine {
                 site: render::DIALOGUE_SITE,
                 text: "\u{3042}\u{3044}\u{3046}",
+                speaker: None,
                 style: &style,
             },
         )
@@ -1179,6 +1448,7 @@ fn pasture_story_dialogue_line_draws_native_box() {
             &NativeDraw::DialogueLine {
                 site: render::DIALOGUE_SITE,
                 text: &long,
+                speaker: None,
                 style: &style,
             },
         )
@@ -1236,6 +1506,7 @@ fn pasture_story_dialogue_line_draws_native_box() {
             &NativeDraw::DialogueLine {
                 site: 0x1f210,
                 text: "\u{3042}",
+                speaker: None,
                 style: &style,
             },
         )
@@ -1244,4 +1515,36 @@ fn pasture_story_dialogue_line_draws_native_box() {
     assert!(text.contains("0x1f210"), "the refused RVA: {text}");
     assert!(text.contains("no ported path"), "{text}");
     assert_eq!(host.batches.len(), 2, "a refused draw submits nothing");
+
+    // The speaker name is the same two-pass pair at its own measured boxes:
+    // the black pass at (230,670,1000,40) first, the white pass at
+    // (232,672,1000,40) second.
+    scene
+        .draw(
+            &mut host,
+            &NativeDraw::DialogueLine {
+                site: render::DIALOGUE_SITE,
+                text: "\u{3042}\u{3044}\u{3046}",
+                speaker: Some("\u{3042}"),
+                style: &style,
+            },
+        )
+        .unwrap();
+    scene.finish(&mut host).unwrap();
+    let name_batch = &host.batches[2];
+    assert_eq!(name_batch.len(), 4, "line pair then name pair");
+    let (_, name_shadow) = text_visual(&name_batch[2]);
+    let (_, name_white) = text_visual(&name_batch[3]);
+    assert_eq!(name_shadow.text, "\u{3042}");
+    assert_eq!(name_white.text, "\u{3042}");
+    assert_eq!(
+        name_shadow.bounds,
+        Rect { x: render::DIALOGUE_NAME_SHADOW_BOX.x, y: render::DIALOGUE_NAME_SHADOW_BOX.y, width: 1000, height: 35 }
+    );
+    assert_eq!(
+        name_white.bounds,
+        Rect { x: render::DIALOGUE_NAME_TEXT_BOX.x, y: render::DIALOGUE_NAME_TEXT_BOX.y, width: 1000, height: 35 }
+    );
+    assert_eq!(name_shadow.color, render::DIALOGUE_SHADOW_COLOR);
+    assert_eq!(name_white.color, render::DIALOGUE_COLOR);
 }
