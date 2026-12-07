@@ -63,6 +63,9 @@ use crate::event::DataSection;
 /// Debt id: the undecoded class lists before the project block, the unnamed
 /// extension words and the structures walked only to advance the cursor.
 pub const SATD_PROJECT_CONFIG: &str = "SATD-srpgstudio-project-config";
+/// Debt id: the project UI/text-UI records whose picture (graphics list) and
+/// font references are not decoded yet.
+pub const SATD_PROJECT_UI: &str = "SATD-srpgstudio-project-ui";
 
 /// Upper bound on one text field, matching [`crate::event`]'s bound.
 const MAX_TEXT_BYTES: u32 = 1 << 20;
@@ -750,4 +753,286 @@ impl<'a> Cursor<'a> {
         self.at = start + len as usize;
         Ok(text)
     }
+}
+
+/// One record of the project UI table (`project+0x450`, class `0x2BF`).
+///
+/// The record load `0x481620` reads the section in this order: the generic list
+/// loader (`0x48F120`, `0x48C6A0`) consumes the record id, then the load reads
+/// two words into `+0x18`/`+0x1C`, one word into `+0x20`, and two texts into
+/// `+0x0C` (display name) and `+0x10` (key). The key is the display-facing
+/// string `root.queryUI` resolves; the vtable of the class is `0x4E1458`.
+///
+/// `root.queryUI` (`0x4272D0`) resolves the key through `0x427140` and passes
+/// `+0x18` as `arg1`, `+0x1C` as `arg2` and `+0x20` as the list group to
+/// `0x423CB0`; `0x48E740` selects `project + group*4 + 0x520` for
+/// `arg2 >> 16 == 0` and `+0x55C` for `1`, and returns null for any other
+/// selector. `arg2 & 0xFFFF` indexes the list; `arg1 >> 16` selects the
+/// picture inside the graphics record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiRecord {
+    /// Record id the list loader stores at `+0x8`.
+    pub id: u32,
+    /// `+0x18`: picture selector in the high word (low word is zero in this
+    /// copy's records).
+    pub image: u32,
+    /// `+0x1C`: graphics-list selector in the high word, record index in the
+    /// low word.
+    pub graphics: u32,
+    /// `+0x20`: graphics-list group (0..=14).
+    pub group: u32,
+    /// `+0x0C`, decoded verbatim (the stored length may include a NUL).
+    pub display: String,
+    /// `+0x10`, the name `root.queryUI` resolves.
+    pub key: String,
+}
+
+impl UiRecord {
+    /// `arg1 >> 16`: the picture selector `0x48E740` asks the graphics record.
+    pub fn image_selector(&self) -> u32 {
+        self.image >> 16
+    }
+
+    /// `arg2 >> 16`: `0` selects `project+0x520`, `1` selects `project+0x55C`;
+    /// any other value makes `0x48E740` answer null.
+    pub fn graphics_selector(&self) -> u32 {
+        self.graphics >> 16
+    }
+
+    /// `arg2 & 0xFFFF`: the index `0x48E740` searches in the graphics list.
+    pub fn graphics_index(&self) -> u32 {
+        self.graphics & 0xFFFF
+    }
+}
+
+/// One record of the project text-UI table (`project+0x454`, class `0x2C0`).
+///
+/// The load `0x4816C0` reads one word into `+0x14`, one word into `+0x18`,
+/// two words into `+0x20`/`+0x24`, one word into `+0x28`, and two texts into
+/// `+0x0C` (display name) and `+0x10` (key). The `+0x18` word is byte-swapped
+/// by the loader before it is stored (the low three bytes become R, G, B), so
+/// [`Self::color_rgb`] is the value the object's `getColor` answers.
+/// `root.queryTextUI` (`0x427320`) answers the interface stored at record
+/// `+0x2C` (type library `IScriptInteropTextUI`: `getFont`, `getColor`,
+/// `getUIImage`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextUiRecord {
+    pub id: u32,
+    /// `+0x14`, meaning not established (the `getFont` handler is unread).
+    pub font: u32,
+    /// `+0x18`, the loader byte-swapped colour.
+    pub color: u32,
+    /// `+0x20`, meaning not established (the `getUIImage` handler is unread).
+    pub image_group: u32,
+    /// `+0x24`, meaning not established (the `getUIImage` handler is unread).
+    pub image: u32,
+    /// `+0x28`, meaning not established.
+    pub option: u32,
+    /// `+0x0C`, decoded verbatim.
+    pub display: String,
+    /// `+0x10`, the name `root.queryTextUI` resolves.
+    pub key: String,
+}
+
+impl TextUiRecord {
+    /// The post-swap colour `getColor` answers.
+    pub fn color_rgb(&self) -> u32 {
+        let value = self.color;
+        ((value & 0xFF) << 16) | (value & 0xFF00) | ((value >> 16) & 0xFF)
+    }
+}
+
+/// The two project drawing tables the title's draw layer reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectUi {
+    /// Offset of the UI table's count word inside the section.
+    pub ui_offset: usize,
+    /// UI records in storage order (the trailing empty-key sentinel included).
+    pub ui: Vec<UiRecord>,
+    /// Offset of the text-UI table's count word inside the section.
+    pub text_ui_offset: usize,
+    pub text_ui: Vec<TextUiRecord>,
+}
+
+impl ProjectUi {
+    /// The UI record `root.queryUI(key)` resolves, if this copy stores one.
+    pub fn ui_record(&self, key: &str) -> Option<&UiRecord> {
+        self.ui.iter().find(|record| record.key == key)
+    }
+
+    /// The text-UI record `root.queryTextUI(key)` resolves.
+    pub fn text_ui_record(&self, key: &str) -> Option<&TextUiRecord> {
+        self.text_ui.iter().find(|record| record.key == key)
+    }
+}
+
+/// Decode the project UI and text-UI tables of `section`.
+///
+/// Each record's id equals its index in the table (the loader stores the record
+/// index as the id), and the two tables are adjacent: the UI table's count, its
+/// records, then the text-UI count and its records. The decode scans every
+/// two-byte offset and accepts exactly one structurally complete pair; none or
+/// several fail by name.
+pub fn decode_project_ui(section: &DataSection) -> Result<ProjectUi> {
+    let bytes = section.bytes();
+    let mut found: Vec<ProjectUi> = Vec::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        if let Ok(candidate) = decode_ui_pair(bytes, at) {
+            if found
+                .last()
+                .is_none_or(|previous| previous.ui_offset != candidate.ui_offset)
+            {
+                found.push(candidate);
+            }
+            if found.len() > 1 {
+                break;
+            }
+        }
+        at += 2;
+    }
+    match found.len() {
+        1 => Ok(found.pop().expect("one candidate")),
+        0 => bail!(
+            "srpgstudio project: no complete UI/text-UI table pair in the {}-byte data \
+             section; the records are addressed by the class-0x2BF/0x2C0 loaders' grammar \
+             ({SATD_PROJECT_UI})",
+            bytes.len()
+        ),
+        _ => {
+            let offsets: Vec<String> = found
+                .iter()
+                .map(|candidate| format!("{:#x}", candidate.ui_offset))
+                .collect();
+            bail!(
+                "srpgstudio project: {} structurally complete UI/text-UI table pairs at {}; \
+                 the port refuses to pick one ({SATD_PROJECT_UI})",
+                found.len(),
+                offsets.join(", ")
+            )
+        }
+    }
+}
+
+/// Upper bound on one UI/text-UI table count.
+const MAX_UI_RECORDS: u32 = 4096;
+
+fn decode_ui_pair(bytes: &[u8], start: usize) -> Result<ProjectUi> {
+    let mut cursor = Cursor::new(bytes, start, true);
+    let ui_count = cursor.count("UI table count", MAX_UI_RECORDS)?;
+    if ui_count == 0 {
+        bail!("srpgstudio project: UI table at {start:#x} is empty");
+    }
+    let mut ui = Vec::new();
+    for index in 0..ui_count {
+        let id = cursor.word("UI record id")?;
+        let image = cursor.word("UI record image")?;
+        let graphics = cursor.word("UI record graphics")?;
+        let group = cursor.word("UI record group")?;
+        let display = cursor.text("UI record display name", false)?;
+        let key = cursor
+            .text("UI record key", false)?
+            .trim_end_matches('\0')
+            .to_string();
+        if id != index {
+            bail!(
+                "srpgstudio project: UI record {index} carries id {id}; the loader stores the \
+                 record index as the id"
+            );
+        }
+        if graphics >> 16 > 2 {
+            bail!(
+                "srpgstudio project: UI record {index} selects graphics {graphics:#x}, \
+                 outside the resolver's branches"
+            );
+        }
+        if group > 14 {
+            bail!(
+                "srpgstudio project: UI record {index} carries group {group}; the resolver \
+                 indexes 15 graphics lists"
+            );
+        }
+        if !ui_key(&key) {
+            bail!("srpgstudio project: UI record {index} key {key:?} is not an identifier");
+        }
+        if ui.iter().any(|record: &UiRecord| record.key == key) {
+            bail!("srpgstudio project: UI record {index} repeats key {key:?}");
+        }
+        ui.push(UiRecord {
+            id,
+            image,
+            graphics,
+            group,
+            display,
+            key,
+        });
+    }
+
+    let text_ui_offset = cursor.at;
+    let text_count = cursor.count("text-UI table count", MAX_UI_RECORDS)?;
+    if text_count == 0 {
+        bail!("srpgstudio project: text-UI table at {text_ui_offset:#x} is empty");
+    }
+    let mut text_ui = Vec::new();
+    for index in 0..text_count {
+        let id = cursor.word("text-UI record id")?;
+        let font = cursor.word("text-UI record font")?;
+        let color = cursor.word("text-UI record color")?;
+        let image_group = cursor.word("text-UI record image group")?;
+        let image = cursor.word("text-UI record image")?;
+        let option = cursor.word("text-UI record option")?;
+        let display = cursor.text("text-UI record display name", false)?;
+        let key = cursor
+            .text("text-UI record key", false)?
+            .trim_end_matches('\0')
+            .to_string();
+        if id != index {
+            bail!(
+                "srpgstudio project: text-UI record {index} carries id {id}; the loader stores \
+                 the record index as the id"
+            );
+        }
+        if color > 0x00FF_FFFF || image >> 16 > 2 {
+            bail!(
+                "srpgstudio project: text-UI record {index} carries color {color:#x} / image \
+                 {image:#x}, outside the record's domain"
+            );
+        }
+        if !ui_key(&key) {
+            bail!("srpgstudio project: text-UI record {index} key {key:?} is not an identifier");
+        }
+        if text_ui
+            .iter()
+            .any(|record: &TextUiRecord| record.key == key)
+        {
+            bail!("srpgstudio project: text-UI record {index} repeats key {key:?}");
+        }
+        text_ui.push(TextUiRecord {
+            id,
+            font,
+            color,
+            image_group,
+            image,
+            option,
+            display,
+            key,
+        });
+    }
+
+    Ok(ProjectUi {
+        ui_offset: start,
+        ui,
+        text_ui_offset,
+        text_ui,
+    })
+}
+
+/// Whether `key` reads as a UI key: an ASCII identifier, no NUL.
+fn ui_key(key: &str) -> bool {
+    let mut units = key.chars();
+    match units.next() {
+        Some(first) if first.is_ascii_alphabetic() || first == '_' => {}
+        _ => return false,
+    }
+    key.len() <= 128 && units.all(|unit| unit.is_ascii_alphanumeric() || unit == '_')
 }

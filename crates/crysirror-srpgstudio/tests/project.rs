@@ -310,3 +310,71 @@ fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {
     let plaintext = read_data_section(&mut file, &header, Some(&derive_data_schedule()))?;
     Ok(DataSection::open(plaintext, &material)?)
 }
+
+/// One project UI record: `{id, image, graphics, group, display, key}`.
+fn ui_record(
+    id: u32,
+    graphics: u32,
+    group: u32,
+    display: &str,
+    key: &str,
+) -> Vec<u8> {
+    let mut bytes = words(&[id, 0, graphics, group]);
+    bytes.extend_from_slice(&text(display));
+    bytes.extend_from_slice(&text(&format!("{key}\0")));
+    bytes
+}
+
+/// One project text-UI record:
+/// `{id, font, color, image group, image, option, display, key}`.
+fn text_ui_record(display: &str, key: &str) -> Vec<u8> {
+    let mut bytes = words(&[0, 0, 0x0000FF, 0, 0, 2]);
+    bytes.extend_from_slice(&text(display));
+    bytes.extend_from_slice(&text(&format!("{key}\0")));
+    bytes
+}
+
+#[test]
+fn srpg_project_ui_tables_decode_records() -> anyhow::Result<()> {
+    use crysirror_srpgstudio::project::decode_project_ui;
+
+    let mut body = (2u32).to_le_bytes().to_vec();
+    body.extend_from_slice(&ui_record(0, 0x0001_0000, 8, "カーソル", "cursor"));
+    body.extend_from_slice(&ui_record(1, 0x0002_0005, 14, "ロゴ", "gamelogo_frame"));
+    body.extend_from_slice(&(1u32).to_le_bytes());
+    body.extend_from_slice(&text_ui_record("見出し", "openingcommand_title"));
+    let section = data_section(&body)?;
+    let ui = decode_project_ui(&section)?;
+    assert_eq!(ui.ui_offset, 0x14);
+    assert_eq!(ui.ui.len(), 2);
+    let cursor = ui.ui_record("cursor").expect("the first key resolves");
+    assert_eq!(cursor.id, 0);
+    assert_eq!(cursor.graphics_selector(), 1);
+    assert_eq!(cursor.graphics_index(), 0);
+    assert_eq!(cursor.group, 8);
+    assert_eq!(cursor.display, "カーソル");
+    let logo = ui.ui_record("gamelogo_frame").expect("the logo key resolves");
+    assert_eq!(logo.graphics_selector(), 2, "the resolver's null branch");
+    assert_eq!(logo.graphics_index(), 5);
+    assert_eq!(logo.group, 14);
+    assert!(ui.ui_record("absent").is_none());
+    assert_eq!(ui.text_ui.len(), 1);
+    let text = ui
+        .text_ui_record("openingcommand_title")
+        .expect("the text-UI key resolves");
+    assert_eq!(text.font, 0);
+    assert_eq!(text.color, 0x0000FF);
+    assert_eq!(text.color_rgb(), 0xFF0000, "the loader swaps R and B");
+    assert_eq!(text.option, 2);
+    assert_eq!(text.display, "見出し");
+    assert!(ui.text_ui_record("absent").is_none());
+
+    // A cut inside the text-UI table fails by name.
+    let cut = &body[..body.len() - 4];
+    let truncated = data_section(cut)?;
+    let error = decode_project_ui(&truncated).expect_err("a truncated table fails");
+    let message = format!("{error:#}");
+    assert!(message.contains("UI"), "the failure names the tables: {message}");
+    println!("project_ui_fixture=ok");
+    Ok(())
+}

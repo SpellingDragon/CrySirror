@@ -1093,3 +1093,61 @@ decoded block read-only and prints `config_info_answers=67`.
   (`SATD-srpgstudio-project-config`); ❓ `isUnitCommandMovable`'s `+0x298` node
   key (design ❓5); ❓ the unbounded `isGameOptionOn` read is answered as a
   documented divergence (design ❓4).
+
+## The project UI and text-UI tables (2026-12-07)
+
+Appended by the title-draw leaf. Same copy (`game.exe` 1.316), same read-only
+static rule. Addresses are virtual addresses (image base `0x400000`).
+
+### Where the records are written
+
+`0x45CE5A`'s load chain fills `[0x503270]+0x444` through `+0x460` from eight
+class lists (`0x4946A0`: `0x2BC, 0x2BE, 0x2BD, 0x2BF, 0x2C0, 0x2C1, 0x2C2,
+0x2C2`). `root.queryUI`'s table is `+0x450` (class `0x2BF`); `root.queryTextUI`'s
+is `+0x454` (class `0x2C0`).
+
+| Class | Record size (factory) | Vtable / load | Section record |
+| --- | --- | --- | --- |
+| `0x2BF` UI | `0x28` (`0x48DB0E`) | `0x4E1458` / `0x481620` | `{id, image, graphics, group, display text, key text}` |
+| `0x2C0` text UI | `0x30` (`0x48DB43`) | `0x4E2170` / `0x4816C0` | `{id, font, color, image group, image, option, display text, key text}` |
+
+The generic list loader `0x48F120` reads the table count, then per record the
+id (`+0x8`) and calls the class's load. The UI load reads two words into
+`+0x18`/`+0x1C`, one into `+0x20`, then the display text (`+0x0C`) and the key
+(`+0x10`). The text-UI load reads `+0x14`, `+0x18`, a `+0x20`/`+0x24` pair,
+`+0x28`, then the two texts; it byte-swaps the `+0x18` word (R/B swap).
+
+On the retail copy the UI table starts at section `0x1486ADC` (count 30,
+records `mapcursor`..`gamelogo_frame`) and the text-UI table at `0x148730E`
+(count 42, records `default_window`..). Record ids equal their index.
+
+### How the resolver reads a UI record
+
+`0x4272D0` resolves the key through `0x427140` and calls `0x423CB0` with the
+record's `+0x18` (`arg1`), `+0x1C` (`arg2`) and `+0x20` (list group), which
+calls `0x48E740`: `arg2 >> 16` selects `project+group*4+0x520` (0) or `+0x55C`
+(1), `arg2 & 0xFFFF` indexes that class-`0x12E` list, and any other selector
+answers null. `arg1 >> 16` then picks the picture inside the graphics record.
+`gamelogo_frame`'s record is `{id 29, image 0, graphics 0x00020000, group 14,
+display ゲームロゴ}` — selector 2, so the native call answers null and the
+title's null branch draws no logo.
+
+`0x427320` answers the interface at text-UI record `+0x2C` (type library
+`IScriptInteropTextUI`: `getFont`, `getColor`, `getUIImage`).
+
+### Port state and evidence classes
+
+- UI/text-UI record decode: ✅ [`src/project.rs`](../../crates/crysirror-srpgstudio/src/project.rs)
+  `decode_project_ui` (synthetic fixture in `tests/project.rs`; the retail
+  tables decode at the offsets above).
+- `queryUI`: ✅ `Handled`; unknown keys and graphics selector 2 answer null,
+  selector 0/1 fails by name until the graphics lists are decoded.
+- `queryTextUI`: ✅ `Handled`; `getColor` answers the loader-swapped record
+  colour; ❓ `getFont` answers a fixed default face/size and `getUIImage`
+  answers null because the font list, the image reference and the graphics
+  lists are unread (`SATD-srpgstudio-project-ui`).
+- `drawAsyncEventData`: ✅ `Handled` with no output — the screen effect has no
+  `Visual` variant (ADR 0105) and no async event list is registered.
+- Retail behaviour: ✅ `tests/title.rs` `srpg_title_real_copy_commits_title_frame`
+  commits the title frame (`title_scene=0`, `title_draws=4`) from the title's
+  scrollbar text run.

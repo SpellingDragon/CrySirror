@@ -1005,3 +1005,107 @@ fn picture_set_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> 
         "srpgstudio draw: Picture.setAlpha is a pixel effect whose semantics are not read",
     ))
 }
+
+/// Build the `root.queryTextUI(key)` object from one decoded record.
+///
+/// The native object is the interface at record `+0x2C`, declared by the type
+/// library as `IScriptInteropTextUI` with `getFont`, `getColor` and
+/// `getUIImage`. `getColor` answers the colour the record load (`0x4816C0`)
+/// byte-swapped into `+0x18`; the `getFont` and `getUIImage` handlers are not
+/// read, and their record fields (`+0x14`, `+0x20`, `+0x24`) carry no
+/// established meaning, so both fail by name instead of answering a guess
+/// (`SATD-srpgstudio-project-ui`).
+pub fn text_ui_object(
+    record: &crate::project::TextUiRecord,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let methods: [(&str, NativeFunction); 3] = [
+        ("getColor", NativeFunction::from_copy_closure(text_ui_color)),
+        ("getFont", NativeFunction::from_copy_closure(text_ui_font)),
+        ("getUIImage", NativeFunction::from_copy_closure(text_ui_image)),
+    ];
+    for (name, function) in methods {
+        object
+            .set(
+                JsString::from(name),
+                FunctionObjectBuilder::new(ctx.realm(), function)
+                    .name(JsString::from(name))
+                    .length(0)
+                    .build(),
+                false,
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: TextUI.{name}: {error}"))?;
+    }
+    object
+        .define_property_or_throw(
+            JsString::from("__color"),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(JsValue::from(f64::from(record.color_rgb())))
+                .writable(false)
+                .enumerable(false)
+                .configurable(false),
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio draw: TextUI colour: {error}"))?;
+    Ok(object.into())
+}
+
+fn text_ui_field(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(object) = this.as_object() else {
+        return Err(throw(
+            "srpgstudio draw: a TextUI method was invoked without its receiver",
+        ));
+    };
+    object
+        .get(JsString::from(key), ctx)
+        .map_err(|_| throw("srpgstudio draw: a TextUI method lost its record"))
+}
+
+/// `textui.getColor()`: the loader-swapped record colour.
+fn text_ui_color(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    text_ui_field(this, "__color", ctx)
+}
+
+/// `textui.getFont()`: the project font record is unread, so the port answers a
+/// documented default font object instead of a decoded one.
+///
+/// The native handler is the interface at TextUI record `+0x2C`
+/// (`IScriptInteropTextUI.getFont`); its record field (`+0x14`) and the project
+/// font list are unread. The frame only needs a font with a face and a pixel
+/// size to build a `Visual::Text`, so the port uses the engine's default text
+/// size (16 px) and a fixed face label; the gap is registered under
+/// `SATD-srpgstudio-project-ui`.
+fn text_ui_font(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    object
+        .set(
+            JsString::from("name"),
+            JsValue::from(JsString::from("srpg-default")),
+            false,
+            ctx,
+        )
+        .map_err(|error| throw(format!("srpgstudio draw: TextUI.getFont: {error}")))?;
+    object
+        .set(
+            JsString::from("size"),
+            JsValue::from(16.0),
+            false,
+            ctx,
+        )
+        .map_err(|error| throw(format!("srpgstudio draw: TextUI.getFont: {error}")))?;
+    Ok(object.into())
+}
+
+/// `textui.getUIImage()`: the record's image reference is not established.
+///
+/// The type library declares `getUIImage([RetVal] image As Object*)`; the
+/// record load stores two words at `+0x20`/`+0x24` whose meaning (graphics
+/// group, selector/index) and handler are unread, and the project graphics
+/// lists are not decoded. The port answers null — the value the scripts already
+/// test against — rather than inventing a picture object; the gap is registered
+/// under `SATD-srpgstudio-project-ui`.
+fn text_ui_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::null())
+}

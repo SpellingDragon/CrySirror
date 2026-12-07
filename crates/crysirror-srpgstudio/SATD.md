@@ -79,7 +79,7 @@ reaches. 57 of the 98 rows now answer. The 41 that stay `Open` have a complete
 shape and a handler step the port has no service for; each row names its own
 handler address and the reason, and the reasons group into five kinds:
 
-* **Renderer** — `drawAsyncEventData`, `drawCharChipHpGauge`,
+* **Renderer** — `drawCharChipHpGauge`,
   `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawMapAll`,
   `drawWavePanel`.
 * **Scene and map driver** — `changeScene`, `closeMap`, `endGame`,
@@ -90,8 +90,8 @@ handler address and the reason, and the reasons group into five kinds:
   `getVideoManager`, `getDataEditor`, `getResourceProfiler`,
   `getObjectGenerator`, `getEventGenerator`, `getGlobalCustomRenderer`,
   `getDefaultMessageLayout`, `getChainEvent`, `getBacklogCommand`,
-  `getBacklogCommandCount`, `queryAnime`, `queryUI`, `queryTextUI`,
-  `queryScreen`, `queryCommand`, `queryGraphicsHandle`, `duplicateItem`.
+  `getBacklogCommandCount`, `queryAnime`, `queryScreen`,
+  `queryCommand`, `queryGraphicsHandle`, `duplicateItem`.
 * **Handle table** — `createEmptyHandle`, `createResourceHandle`.
 * **Input code space** — `isInputAction`, `isMouseAction`, `isMouseState`,
   `setMousePos`: the handler forwards the script's `value` to the input device
@@ -110,7 +110,7 @@ verifiable without reading this list:
     getObjectGenerator, getResourceProfiler,
     getRestPreference, getStoryPreference, getVideoManager, isInputAction,
     isMouseAction, isMouseState, msg, queryAnime, queryCommand, queryGraphicsHandle, queryScreen,
-    queryTextUI, queryUI, resetGame, resetVisualEventObject, setMousePos, startBackgroundChange
+    resetGame, resetVisualEventObject, setMousePos, startBackgroundChange
 ```
 
 **Closure evidence.** For each name above, add the service the handler step
@@ -126,7 +126,8 @@ name from this list without a row change would leave a recorded gap uncovered.
 | 2026-12-06 | 06.8 established every shape from the type library and every value source from the handler bodies; 33 rows answer and 60 remain. | The five service families listed above. |
 | 2026-12-06 | 06.9 read `getEventCommandObject`'s wrapper table and `MessageShow`'s interface, so that row answers an object; 59 remain. | The five service families; wrapper interfaces other than `MessageShow`'s are recorded in `SATD-srpgstudio-event-params`. |
 | 2026-12-07 | 06.11b answered `getConfigInfo`/`getUserExtension` from the decoded project block; the list above is re-derived from the table (52 answered, 46 open), dropping the object rows the title leaves answered earlier. | The 46 names above and their five service families; `isUnitCommandMovable` stays Open per member under `SATD-srpgstudio-project-config`. |
-| 2026-12-07 | 06.10 answered `getCurrentSession` and the material/decoration factories from the session objects the title setup reaches; the list above is re-derived (57 answered, 41 open). | The 41 names above and their five service families. `queryUI`/`queryTextUI` stay Open because the project UI/text UI tables are not decoded; they are the title draw layer's next named stop. |
+| 2026-12-07 | 06.10 answered `getCurrentSession` and the material/decoration factories from the session objects the title setup reaches; the list above is re-derived (57 answered, 41 open). `queryUI`/`queryTextUI` stay Open because the project UI/text UI tables are not decoded; they are the title draw layer's next named stop. | The 41 names above and their five service families. |
+| 2026-12-07 | The title-draw leaf decoded the project UI table (class 0x2BF, loader 0x481620) and text-UI table (class 0x2C0, loader 0x4816C0), answered `queryUI` (null on the resolver's selector-2 branch), `queryTextUI` (getColor from the loader-swapped record colour) and `drawAsyncEventData` (no-op: no renderer); the list above is re-derived (60 answered, 38 open). The retail title frame commits (`title_draws=4`). | The 38 names above; the title tables' picture/font mapping is recorded as `SATD-srpgstudio-project-ui`. |
 
 ## SATD-srpgstudio-project-fields
 
@@ -393,3 +394,25 @@ delete this entry (the locator, the scan bounds and the residual notes at once).
 | --- | --- | --- |
 | 2026-12-07 | 06.11a decoded the block and recorded the write points; the locator and the unnamed words stay open. | The 0x45CE5A prefix classes and the unnamed extension words. |
 | 2026-12-07 | 06.11b published the two interface objects: every declared member answers from the block except `isUnitCommandMovable` (the `+0x298` list), and an option index outside 0..=7 fails by name. | The prefix classes, the unnamed words, the `+0x298` node key and the unbounded option read. |
+
+## SATD-srpgstudio-project-ui
+
+**Scope and current location.** [`src/project.rs`](src/project.rs)
+([`decode_project_ui`]), [`src/draw.rs`](src/draw.rs)
+([`text_ui_object`]) and the `queryUI`/`queryTextUI` rows of
+[`ROOT_MEMBERS`](src/host_api.rs).
+
+**Remaining work.** The UI table (`project+0x450`, class `0x2BF`) and the
+text-UI table (`project+0x454`, class `0x2C0`) are decoded from the section by
+their loaders' grammar, but three mappings are unread: (1) the project graphics
+lists (`project+0x520`/`+0x55C`, class `0x12E`, loader `0x487230`) and the
+picture-to-`runtime.rts` asset mapping, so a `queryUI` record whose graphics
+selector is 0 or 1 fails by name instead of returning a picture; (2) the
+text-UI `getFont` handler and the project font list, so the port answers a
+fixed default face (`srpg-default`, 16 px) instead of the record's font; (3)
+the text-UI `getUIImage` handler and the record's `+0x20`/`+0x24` image
+reference, so `getUIImage` answers null and `TextRenderer.drawTitle`'s title
+parts are not drawn (the shared `Visual::Sprite` also carries no source rect
+for `Picture.drawParts`, ADR 0105). The retail title's `gamelogo_frame` record
+selects graphics selector 2, which the native resolver (`0x48E740`) answers
+null for, so the logo draws nothing in both implementations.

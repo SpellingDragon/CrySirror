@@ -57,7 +57,7 @@ use crate::{
         CommandObject, DataSection, Machine, PageList, VERSION_GATED_TAG, locate_page_list,
     },
     host_api::{self, RootMember, Status, Variant},
-    project::ProjectConfig,
+    project::{ProjectConfig, ProjectUi},
     scene::{self, Scene},
     script_js::{Js, JsString, JsValue, LoadReport, RootDispatch, SRPG_STUDIO_JS, ScriptContext},
 };
@@ -238,6 +238,10 @@ struct Session {
     /// `root.getUserExtension()` answer from (`06.11b`), or the reason the
     /// block could not be decoded; `None` until the data section is read.
     project_config: Option<std::result::Result<ProjectConfig, String>>,
+    /// The decoded project UI/text-UI tables `root.queryUI`/`root.queryTextUI`
+    /// resolve from, or the reason the tables could not be decoded; `None`
+    /// until the data section is read.
+    project_ui: Option<std::result::Result<ProjectUi, String>>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,
     /// `[0x502FB4]+0x56F8C -> +0xA4`: the event background state.
@@ -272,6 +276,7 @@ impl Session {
             skip_mode: false,
             layouts: None,
             project_config: None,
+            project_ui: None,
             exit_code: 0,
             background: 0,
             chain_slots: 0,
@@ -324,6 +329,24 @@ impl Session {
             Some(Ok(config)) => Ok(config),
             Some(Err(reason)) => {
                 bail!("srpgstudio: the project config block is not decoded: {reason}")
+            }
+        }
+    }
+
+    /// The project UI/text-UI tables the two query members resolve through.
+    ///
+    /// Each call re-reads the decoded tables; a session that has not read its
+    /// data section, or whose tables did not decode, fails by name instead of
+    /// answering an empty object.
+    fn project_ui(&self) -> Result<&ProjectUi> {
+        match &self.project_ui {
+            None => bail!(
+                "srpgstudio: the project UI tables are not decoded yet (the data section is \
+                 not read)"
+            ),
+            Some(Ok(ui)) => Ok(ui),
+            Some(Err(reason)) => {
+                bail!("srpgstudio: the project UI tables are not decoded: {reason}")
             }
         }
     }
@@ -612,6 +635,28 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().project_config = Some(project);
+        // The project UI/text-UI tables `root.queryUI`/`root.queryTextUI`
+        // resolve through (class 0x2BF / 0x2C0). A copy whose tables do not
+        // decode still boots; the two members fail with the decoder's reason.
+        let project_ui = match crate::project::decode_project_ui(&section) {
+            Ok(ui) => {
+                log::info!(
+                    "srpgstudio: project UI table at {:#x} ({} record(s), {} key(s)) and \
+                     text-UI table at {:#x} ({} record(s))",
+                    ui.ui_offset,
+                    ui.ui.len(),
+                    ui.ui.iter().filter(|record| !record.key.is_empty()).count(),
+                    ui.text_ui_offset,
+                    ui.text_ui.len()
+                );
+                Ok(ui)
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the project UI tables are not decoded: {error:#}");
+                Err(format!("{error:#}"))
+            }
+        };
+        self.session.borrow_mut().project_ui = Some(project_ui);
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",
@@ -1001,6 +1046,8 @@ impl RootDispatch for RootSurface {
                 Some(self.decoration(member, _args, ctx))
             }
             "querySoundHandle" => Some(self.sound_handle(_args, ctx)),
+            "queryUI" => Some(self.query_ui(_args, ctx)),
+            "queryTextUI" => Some(self.query_text_ui(_args, ctx)),
             _ => None,
         }
     }
@@ -1253,6 +1300,86 @@ impl RootSurface {
         crate::script_js::sound_handle(&key, ctx)
     }
 
+    /// `root.queryUI(key)`: the project UI record's picture, or null.
+    ///
+    /// The handler `0x4272D0` resolves the key through `0x427140` over the
+    /// project UI table (`project+0x450`, class `0x2BF`) and hands the record's
+    /// `+0x18`/`+0x1C`/`+0x20` to `0x423CB0`. An unknown key answers null (the
+    /// handler stores 0). `0x48E740` answers null for every graphics selector
+    /// other than 0 and 1, which is the branch `gamelogo_frame`'s record takes
+    /// (`0x00020000`: selector 2); the port follows the same branch. A selector
+    /// of 0 or 1 addresses one of the project graphics lists, whose picture and
+    /// asset mapping is not decoded, so that record fails by name.
+    fn query_ui(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("queryUI")
+            .context("srpgstudio: queryUI is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.queryUI is {:?}, not Handled",
+            row.status
+        );
+        let key = args
+            .first()
+            .map(|value| {
+                value
+                    .to_string(ctx)
+                    .map(|text| text.to_std_string_escaped())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let session = self.session.borrow();
+        let ui = session.project_ui()?;
+        let Some(record) = ui.ui_record(&key) else {
+            return Ok(JsValue::null());
+        };
+        match record.graphics_selector() {
+            0 | 1 => bail!(
+                "srpgstudio: root.queryUI(\"{key}\") addresses the graphics list group {} \
+                 selector {} index {} (record image selector {}); the project graphics lists \
+                 and their picture-to-asset mapping are not decoded ({})",
+                record.group,
+                record.graphics_selector(),
+                record.graphics_index(),
+                record.image_selector(),
+                crate::project::SATD_PROJECT_UI
+            ),
+            _ => Ok(JsValue::null()),
+        }
+    }
+
+    /// `root.queryTextUI(key)`: the project text-UI record's interface, or null.
+    ///
+    /// The handler `0x427320` resolves the key through `0x427140` over the
+    /// project text-UI table (`project+0x454`, class `0x2C0`) and answers the
+    /// interface at record `+0x2C` (type library `IScriptInteropTextUI`). The
+    /// port decodes the record and builds a fresh object: `getColor` answers
+    /// the loader-swapped record colour; `getFont` and `getUIImage` fail by
+    /// name until their record fields and the graphics lists are established.
+    fn query_text_ui(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("queryTextUI")
+            .context("srpgstudio: queryTextUI is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.queryTextUI is {:?}, not Handled",
+            row.status
+        );
+        let key = args
+            .first()
+            .map(|value| {
+                value
+                    .to_string(ctx)
+                    .map(|text| text.to_std_string_escaped())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let session = self.session.borrow();
+        let ui = session.project_ui()?;
+        let Some(record) = ui.text_ui_record(&key) else {
+            return Ok(JsValue::null());
+        };
+        draw::text_ui_object(record, ctx)
+    }
+
     /// `root.getBaseData()`: the base-data object.
     ///
     /// `CommandMixer.mixCommand` reads `getCommandLayoutList(type)` from it;
@@ -1450,6 +1577,11 @@ impl Session {
             "getBaseScene" => number(self.scenes.first().map_or(0, |scene| scene.scene_type)),
             // `0x425EA0`: the stored slot count minus one.
             "getChainEventCount" => number(self.chain_slots.wrapping_sub(1)),
+            // `0x426810`: the event layer is the screen effect and the async
+            // event list. The port models neither (the fade has no Visual
+            // variant, ADR 0105; no async event is registered), so the call
+            // draws nothing and answers Undefined.
+            "drawAsyncEventData" => Ok(Variant::Undefined),
             // `0x426120`: the background state against `0x64`.
             "isEventBackgroundVisible" => flag(self.background == BACKGROUND_VISIBLE),
             other => bail!(

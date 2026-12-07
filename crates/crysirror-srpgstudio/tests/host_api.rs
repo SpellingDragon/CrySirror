@@ -36,8 +36,12 @@ const SATD: &str = include_str!("../SATD.md");
 fn handled_member() -> &'static RootMember {
     ROOT_MEMBERS
         .iter()
-        .find(|member| member.status == Status::Handled)
-        .expect("at least one root member carries a complete contract")
+        .find(|member| {
+            member.status == Status::Handled
+                && member.result == ResultClass::Number
+                && member.args == &[0]
+        })
+        .expect("at least one number-returning root member carries a complete contract")
 }
 
 fn open_member() -> &'static RootMember {
@@ -78,8 +82,8 @@ fn srpg_root_call_dispatches_listed_member() {
         .filter(|member| member.status == Status::Handled)
         .count();
     assert_eq!(
-        handled, 57,
-        "the 98 exercised rows split into 57 answered rows and 41 whose handler \
+        handled, 60,
+        "the 98 exercised rows split into 60 answered rows and 38 whose handler \
          step the port cannot take; the answered set grew leaf by leaf (06.5's five \
          pinned getters, 06.8's handler reading, 06.9's command object, 06.10's \
          graphics manager and the session/material/decoration objects the title \
@@ -173,12 +177,12 @@ fn srpg_root_members_cover_exercised_surface() {
             .count(),
         "the walk visits every handled row"
     );
-    // The 98 exercised rows split into the 57 the type library and the handler
-    // bodies establish and the 41 whose handler step leaves the port (a
+    // The 98 exercised rows split into the 60 the type library and the handler
+    // bodies establish and the 38 whose handler step leaves the port (a
     // renderer, a scene driver, an object graph, a handle table or an input
     // code space). The numbers are the table's, not a target.
-    assert_eq!(open, 41, "rows whose handler step the port cannot take");
-    assert_eq!(handled, 57, "rows the type library and the handler establish");
+    assert_eq!(open, 38, "rows whose handler step the port cannot take");
+    assert_eq!(handled, 60, "rows the type library and the handler establish");
 }
 
 /// The class a `Long` return declares, spelled once for the table check below.
