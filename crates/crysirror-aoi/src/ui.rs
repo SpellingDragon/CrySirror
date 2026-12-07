@@ -28,6 +28,14 @@ use crysirror_core::state::Rect;
 
 /// Rows in the native ground record table (`ground + 0x33a0`, `0x1e8` each).
 pub const RECORD_SLOTS: usize = 500;
+/// `0x4010de`: the ground history table at `+0x2fe4` holds 500 line offsets
+/// (`rep stosd` of `-1` on the first append); the character area starts at
+/// `ground+4` and the write cursor `+0x2fe0` wraps at `0x2fda` bytes.
+pub const LOG_LINES: usize = 500;
+/// `0x401000`: markup text is cut into `0x30`-byte lines before the append.
+/// The adapter counts characters instead of GBK bytes (model; the native
+/// cut is a byte count).
+pub const LOG_LINE_CHARS: usize = 0x30;
 /// `_MTaskAgsexButtonEntrySp` call sites in `0x409f11`: `tit_a01`..`a05` plus
 /// the seven `_AgsDebugIs()` entries. The panel materialises all of them with
 /// `DataDefault`, so a slot the retail build does not fill stays a default row.
@@ -84,6 +92,11 @@ pub struct Ground {
     /// `ground + 0x3f588`: the 100-byte status message `0x81` copies
     /// (`0x423a1c` `_AoiStrncpy(..., 0x64)`).
     status: String,
+    /// `ground+4`..: the message history `0x4010de` appends (the `0x401000`
+    /// cutter strips `<`/`>` markup and splits at `0x30` units). The block
+    /// lives outside the `0x44450` save range, so a load keeps the session's
+    /// history — the native buffer is not a save field either.
+    log: Vec<String>,
     records: Vec<Record>,
 }
 
@@ -105,6 +118,7 @@ impl Default for Ground {
             at_47602: 0,
             bar_visible: [0; 9],
             status: String::new(),
+            log: Vec::new(),
             records: Vec::new(),
         }
     }
@@ -124,6 +138,78 @@ impl Ground {
         self.at_4704c = 0x0a;
         self.at_47298 = 2;
         self.at_475fc = 1;
+    }
+
+    /// `0x401000` + `0x4010de`: append one markup text to the session history.
+    ///
+    /// The cutter (1) strips `<`..`>` spans (`0x401041`–`0x401091` keeps a
+    /// depth counter, copying only depth-0 bytes) and (2) cuts the remaining
+    /// text every `0x30` units (`0x401091`) — the native cut counts bytes and
+    /// has no newline split; (3) `0x4010de` appends each piece through the
+    /// line table. The adapter keeps the same cut in characters, drops the
+    /// oldest line when the 500-line table is full (the native cursor wraps
+    /// and invalidates the overwritten entries) and additionally splits at
+    /// `\n` so a speaker marker stays its own row (adapter model).
+    pub fn append_log(&mut self, text: &str) -> usize {
+        let mut flat = String::with_capacity(text.len());
+        let mut depth = 0i32;
+        for ch in text.chars() {
+            match ch {
+                '<' => depth += 1,
+                '>' => depth = (depth - 1).max(0),
+                _ if depth == 0 => flat.push(ch),
+                _ => {}
+            }
+        }
+        let mut appended = 0;
+        for segment in flat.split('\n') {
+            let mut rest = segment;
+            while !rest.is_empty() {
+                let mut end = rest.len().min(LOG_LINE_CHARS);
+                while !rest.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end == 0 {
+                    break;
+                }
+                self.log.push(rest[..end].to_string());
+                rest = &rest[end..];
+                appended += 1;
+            }
+        }
+        while self.log.len() > LOG_LINES {
+            self.log.remove(0);
+        }
+        appended
+    }
+
+    /// The `MessageWnd` builder (`0x408859`): the speaker line first
+    /// (`@` + name, the `0x40179f` name marker), then each `0x30` line, then
+    /// the one-space spacer `0x446810` (`0x408c3c`). The option labels
+    /// (`work+0xc`) are not appended — they are window rows, not history.
+    pub fn append_message_log(&mut self, speaker: Option<&str>, lines: &[String]) {
+        if let Some(speaker) = speaker {
+            self.append_log(&format!("@{speaker}"));
+        }
+        for line in lines {
+            self.append_log(line);
+        }
+        if !lines.is_empty() {
+            self.append_log(" ");
+        }
+    }
+
+    /// The session history lines `LogWnd` pages through (`ground+0x2fe4`).
+    pub fn log(&self) -> &[String] {
+        &self.log
+    }
+
+    /// Rebuild a snapshot's history; the caller bounds the line count.
+    pub(crate) fn set_log(&mut self, log: Vec<String>) {
+        self.log = log;
+        while self.log.len() > LOG_LINES {
+            self.log.remove(0);
+        }
     }
 
     /// `ground + 0x3f588`: the 100-byte status message `0x81` copies.
@@ -214,12 +300,14 @@ impl Ground {
     }
 
     /// Rebuild a snapshot's ground block; the caller bounds the record count.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         state: [u8; 3],
         save_page: u32,
         scalars: [i32; 3],
         office: [u8; 11],
         status: String,
+        log: Vec<String>,
         records: Vec<Record>,
     ) -> Self {
         let mut bar_visible = [0u8; 9];
@@ -236,6 +324,7 @@ impl Ground {
             at_47602: office[1],
             bar_visible,
             status,
+            log,
             records,
         }
     }

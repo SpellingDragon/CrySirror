@@ -329,10 +329,10 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x26` | `0x403ad9` | handled | flag byte `= 0xff` |
 | `0x27` | `0x403b02` | handled | flag byte `= 0` |
 | `0x28` | `0x403b2b` | handled | `dest = _AoiRandom(a, b)` (deterministic local generator) |
-| `0x30` | `0x403d7c` | handled | `0x405d08`: append `<u>` + line + `</u>` to the message buffer |
+| `0x30` | `0x403d7c` | handled | `0x405d08`: append `<u>` + line + `\n` to the message buffer |
 | `0x31` | `0x403dea` | handled | `0x407af0` allocates the `MessageWnd` task from the accumulated buffer; `code_base+cursor-1` (`0x403df3`) is the restore address |
 | `0x32` | `0x403cf5` | handled | speaker into buffer A and the voice reference into the interpreter field |
-| `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the option text joins the buffer with `<u>` |
+| `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the label joins its own option buffer with `<u>` |
 | `0x38` | `0x4040dc` | handled | `0x402334(src, name, entry, 0)` opens a script frame |
 | `0x39` | `0x4041e8` | open | reopen the calling script (`0x401f90` → `0x402334`) |
 | `0x40` | `0x40428f` | open | `_AgsSoundBgmPlay@4` by track number; no asset path derivable |
@@ -524,15 +524,19 @@ copy (read-only), **未知** where not established.
   22,834 of them. `archive::Script::text` decodes GBK and the raw bytes stay in
   `Script::strings` (`aoi_real_message_heaps_decode_as_gbk`, gated on
   `AOI_CENSUS_GAME`).
-- `0x30 <str>` (`0x403d7c` -> `0x405d08`): append `<u>` + line + `</u>` to the
-  lazy message buffer. `0x32 <speaker> <voice>` (`0x403cf5`): the speaker joins
-  buffer A and the voice reference lands in the interpreter field. The retail
-  spelling is `!`-prefixed (`!EA0773` in `ev0002.txt`) and `voiceD.vfs` carries
-  `EA0773.aog`; `archive::Mount::voice_path` applies that data-measured naming
-  rule (loader code not decoded).
-- `0x33 <u32 restore address> <str> <v2> <v3>` (`0x403ee7`): append the option
-  text to the same buffer and push the restore address and the two tagged
-  values onto `interp+0xf0`/`+0x11c`/`+0x144` (three parallel arrays, bound 10:
+- `0x30 <str>` (`0x403d7c` -> `0x405d08`): append `<u>` + line + `\n` to the
+  lazy message buffer (`0x44648c`/`0x446490`; the closing `>` seen in the
+  03.13 note is the neighbouring failure string, not a tag). `0x32 <speaker>
+  <voice>` (`0x403cf5`): the speaker joins buffer A and the voice reference
+  lands in the interpreter field. The retail spelling is `!`-prefixed
+  (`!EA0773` in `ev0002.txt`) and `voiceD.vfs` carries `EA0773.aog`;
+  `archive::Mount::voice_path` applies that data-measured naming rule
+  (loader code not decoded).
+- `0x33 <u32 restore address> <str> <v2> <v3>` (`0x403ee7`): the label joins
+  its own option buffer (`[ebp-0x10]`, `<u>` + label + `\n` at
+  `0x403f26`–`0x403f56`), separate from the `0x30` line buffer
+  (`[ebp-0x14]`); the restore address and the two tagged values go onto
+  `interp+0xf0`/`+0x11c`/`+0x144` (three parallel arrays, bound 10:
   `0x403ff1` reads `interp+0x118 >= 0x0a`). Absent `v2`/`v3` take 0/1. The
   census layout `0x33 => [W,V,V]` was one tagged value short; both
   `census::layout` and `Machine::layout` now use `[W,V,V,V]`. Retail 306/306
@@ -544,10 +548,16 @@ copy (read-only), **未知** where not established.
   `0x407d14`, teardown `0x407ca4`, size `0xe4`) and the script task waits.
   Retail `pro00` has the `0x31` at `0x18d`, option targets `0x18e`/`0x1a0` and
   its fall-through at `0x18e`, so the confirmation continues at the follower.
-- `MessageWnd` (`0x407dd0`): `_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002`
-  confirms; `ground+0x47601` is the "text displayed" byte and `ground+7`
-  values 1..4 dispatch through `0x408816` (four targets and the restore
-  write-back point not decoded, 未知). `native::MessageTask` publishes each
+- `MessageWnd` (`0x407dd0`): two close readings coexist in the poll — the
+  early `_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002` pair at `0x407ea5` and
+  the `0x408484`–`0x4084aa` pair `_AgsKeyTrg & 0x401` /
+  `_AgsKeyCnt & 0x2000` / `_AgsKeyCnt & 0x2`; the adapter accepts the union
+  (03.20). The held Ctrl / right-button readings are the whole "skip"
+  mechanism — no separate skip state exists. `ground+0x47601` is the "text
+  displayed" byte; `ground+7` values 1..4 dispatch through `0x408816`
+  (decoded in 03.20 as the four text-speed modes, frame mod 1/2/5/8; the
+  reveal cursor is `work+0xe0`, the frame counter `work+0xdc`).
+  `native::MessageTask` publishes each
   buffered row through the shared text service (`Visual::Text` under
   `SIMPLE_TEXT_LAYOUT`, face `SimHei` from the 「黑体/宋体」 table at
   `AGS.dll:0x10027bf8/0x10027c08`); it does not port the GDI
@@ -571,9 +581,16 @@ copy (read-only), **未知** where not established.
   (`work+0x24..0x34`) are not decoded; rows are laid out as a bottom strip
   (x 16, width 608, first row y 336, 24 px per row) and the OfficeTarget strip
   at y 456. This is the adapter's model, like the panel hit extents.
-- Still open: the option hit geometry, `0x408816`'s four targets, the
-  typewriter reveal (`ground+0x47601` is set at open here), `0x405d08`'s
-  `&`/`s` markup handling, and the voice stop at teardown.
+- Still open: the native `mes_b02` row and `mes_b00` sheet rectangles (the
+  `_MTaskAgsexButtonRun` hit body stays behind the vtable, 03.11 §7; the
+  adapter's rows are a model), the writer of the `ground+7` speed selector
+  (the only store found is `0x423e15` in the `dragon.dat` writer, value 2),
+  the typewriter reveal itself (`ground+0x47601` is set at open and no
+  reveal timer runs), `0x405d08`'s `&`/`s` markup handling, and the voice
+  stop at teardown. The `0x408816` jump table is decoded (03.20): values 1..4
+  are the four text-speed modes `0x408129`/`0x4081f2`/`0x4082bb`/`0x40837f`,
+  which advance the reveal only on frames ≡ 0 mod 1/2/5/8 (`work+0xdc`
+  counter, `work+0xe0` reveal cursor).
 
 ## Syscall inventory (03.5)
 
@@ -975,10 +992,12 @@ static fact):
   button press. Touch has no right button or Esc, so the native `0x1002`
   return is the only return and a window opened on a touch-only host names
   that gap in the host log.
-- The snapshot schema is `AOIVMS6`: it carries the hundred-slot `GameSave`
-  page state (page, occupancy, ten row bands, ten page tabs), the
-  `SystemWnd` mode/volumes/exits and `ground+0x34`; `AOIVMS5` and older are
-  refused by name.
+- The snapshot schema is `AOIVMS7`: it adds the session history lines
+  (`0x4010de`, outside the `0x44450` save block) and the open `LogWnd`
+  (top line, visual ids) to the `AOIVMS6` hundred-slot `GameSave` page state
+  (page, occupancy, ten row bands, ten page tabs), the `SystemWnd`
+  mode/volumes/exits and `ground+0x34`; `AOIVMS6` and older are refused by
+  name. `AoiVm::snapshot_schema` reports 7.
 
 ### Input bit table (`_AgsKeyRun`, static)
 
@@ -1062,5 +1081,109 @@ absence, not a modelled feature. The delivery mapping reuses the nearest
 native path (`GameSave` 存/读 via the title `+0x08` load entry or the Office
 `ofc_c02`/`ofc_c03` pair) or stays a named skip; no adapter code is added
 for it (⊘ 冒充菜单).
+
+### Message window second batch: backlog, skip, choice, page, transition (static + adapted, 03.20)
+
+Static facts (read from the instruction bytes; VA = image base + RVA) and the
+adapter's surface for each delivery item of the second batch:
+
+- **backlog (`LogWnd`, `0x401217`)** — `_AgsTaskAllocChild(init=0x4012a3,
+  teardown=0x401253, 0x17c4, "LogWnd")` (name at `0x4450b4`); the caller
+  `0x407fe2` opens it with `ground+0x3f5ec`. Init `0x4012a3` stores
+  `+0x17a8=0`, `+0x17ac=0xa`, `+0x17b0=1`, `+0x17b4=0x14` (20 visible rows)
+  and creates `log_a00.iph` twice (`0x445054`/`0x445060`), `log_a01.iph`
+  (`0x44506c`), `log_a05.iph` (`0x445078`) and `log_a06.iph` (`0x445084`).
+  The history is the ground block's own table: `0x4010de` keeps 500 line
+  offsets at `ground+0x2fe4` (initialised to `-1` by `rep stosd`), the
+  character area starts at `ground+4`, the write cursor `ground+0x2fe0`
+  wraps at `0x2fda` and invalidates the overwritten rows; `0x401000` cuts
+  one text into `0x30`-byte pieces (a `<`/`>` depth counter strips markup;
+  there is **no** newline split). `0x408859` appends the window's text at
+  open: the speaker block (`@` + name + `\n`, `0x4467a8`/`0x4467ac`) plus
+  the `0x32` voice reference (`0x40894b`–`0x40895c`) via `0x401000` at
+  `0x40897c`, every `0x30` line at `0x408beb`, then the one-space spacer
+  `0x446810` at `0x408c3c`. The adapter keeps the same table shape
+  (`ui::Ground::append_log`: markup strip, 0x30-unit cut, oldest row
+  dropped at 500), splits at `\n` so the speaker marker stays its own row
+  and keeps the voice reference out of the visible rows (adapter model; the
+  native cut only counts bytes). `native::LogWnd` publishes the visible
+  `0x14` rows as shared-text nodes and pages the history.
+- **page (`LogWnd` scroll)** — the poll `0x401b19` scrolls the top row
+  `work+0x17c0` by: wheel (`_AgsKeyWheel`, `0x401c82`); the `log_a05`/
+  `log_a06` button hits `work+0x7e4`/`work+0x7e8` at `0x401ce3`/`0x401d21`
+  (one line each, arrow triggers `0x10`/`0x20` at `0x401bed`/`0x401c11`);
+  the `log_a03` page hits `work+0x7ec`/`work+0x7f0` at `0x401d63`/`0x401da4`
+  (`sub ecx, 0x14` at `0x401d7e`, `add ecx, 0x14` at `0x401dbf`). The
+  clamp is `_AgsexScroolBarPoint` (`0x10002f50`, `0..=total-visible`). The
+  adapter maps the host `PAGE_UP`/`PAGE_DOWN` to the two page buttons and
+  the AGS arrow bits to the one-line buttons (host-to-native key mapping is
+  the accepted model; `InputFrame` has no wheel channel). `log_a01`
+  (`work+0x7e0`, `0x401cc4`) chains the close animation `0x401e5d`; the
+  adapter closes at once. `_AgsKeyTrg & 0x1002` forces the close button hit
+  (`0x401bc7`).
+- **skip** — `0x408484`–`0x4084aa` (also inlined at `0x408052`–`0x408078`):
+  the normal close accepts `_AgsKeyTrg & 0x401` (left/Enter) or a held
+  `_AgsKeyCnt & 0x2000` (Ctrl) / `_AgsKeyCnt & 0x2` (right button). There
+  is no skip state, speed multiplier or timer: a held key closes each
+  window as it opens. The adapter widens `MessageTask::confirmed` by these
+  masks and logs nothing extra.
+- **choice (`0x4084cd`–`0x4087be`)** — the option labels live in their own
+  buffer (`0x33` appends `<u>` + label + `\n` at `0x403f26`–`0x403f56`),
+  and the window builds `mes_b00.iph` (`0x44675c`) as the sheet plus one
+  `mes_b02.iph` (`0x44676c`) row sprite per label (`work+0x7c[i]`), the
+  stack origin from `count*10` clamped `0..=0x1e0` (`0x408533`). A panel
+  hit on row `i` sends `i` to the parent (`_AgsTaskPearentMsg(i)`,
+  `0x4087e5`); the parent clamps `_AgsTaskCchildMsg` into `0..count-1`
+  (`0x402fe7`/`0x402ff1`, 0 when no message arrived) and resumes at
+  `interp+0xf0[i]` (`0x403006`). Absent `v2`/`v3` (0/1) write
+  `*(interp+0x11c[i]) += interp+0x144[i]` at `0x403051`–`0x40308a`; the
+  pointer space is not decoded and retail never uses it, so the adapter
+  warns by name instead of applying a delta. The native row rectangles are
+  not decoded (the hit body stays behind the vtable, 03.11 §7), so
+  `MessageTask::option_rows` is the model: `MESSAGE_WIDTH` wide, one line
+  high, stacked under the text rows.
+- **transition (`_AgsTerritoryChangeEffect`)** — `0x409d92` (title init) and
+  `0x41f1ac` (Office init) install `(0xb, 0xffff)`; `_AgsTerritoryChangeEffect`
+  (`0x100101b8`) writes the word pair at `territory+0xd0`/`+0xd2`.
+  `_AgsSpriteRun` (`0x1000f22a`) hands a non-zero effect to `0x10011ee0`,
+  which splits it as `10*family + digit` (`0x10011ef4`) and dispatches
+  family `0xa` to `0x10011fe9`: strength steps by the digit's rate (digit 1
+  -> rate 2 from the `0x10011ff1` table), capped at `0xf` (`0x100120a3`),
+  with a per-step sleep (30 ms for digit 1, `0x10012158`); `param 0xffff`
+  runs the fade to completion. `native::Transition` keeps the strength ramp
+  per host frame (no sleep) and paints the territory tint with
+  `alpha = strength*255/0xf`; only family `0xa` digit 1 is measured, every
+  other family or digit fails by name (`from_effect`). The adapter does not
+  model a cross-fade of two captured screens — the title's territory tint
+  carries the ramp.
+
+### No auto-advance mode exists (static, 2026-12-07)
+
+The delivery path's 自动/auto step has no native entry. The enumeration:
+
+- The `MessageWnd` poll `0x407dd0` reads only the ground block, `_AgsKeyTrg`
+  (`0x4420e0`), `_AgsKeyCnt` (`0x4420d8`) and `_AgsKeyWheel` (`0x442100`)
+  (`0x407dd9`–`0x407dfa`) — no frame clock (`_AgsFreamCountGet`) and no
+  timer/auto field; its work block is fully enumerated (sprites
+  `+0x24..+0x38`, sheet `+0x40`, line sprites `+0x54`, option rows `+0x7c`,
+  panel `+0xd0`, done `+0xd4`, row count `+0xd8`, frame counter `+0xdc`,
+  reveal cursor `+0xe0`).
+- The five panel sprites `mes_a03..a07` (`work+0x24..+0x34`) dispatch
+  exactly five handlers: `mes_a03` toggles the displayed byte
+  `ground+0x47601` (`0x407f62`), `mes_a04` runs `_CTaskWait(-1, 0x1c03, 0,
+  0)` (`0x407f97`), `mes_a05` opens `LogWnd` (`0x407fe2`), `mes_a06`
+  replays the voice (`0x407fff`) and `mes_a07` opens SystemWnd
+  (`0x424013(1)`, `0x40801c`) — none advances without input.
+- `ground+7` is the typewriter speed selector (`0x408043`/`0x408816`,
+  modes 1..4 advancing the reveal on frames ≡ 0 mod 1/2/5/8), not an auto
+  mode; its only writer in the image is `0x423e15` (the `dragon.dat`
+  writer storing 2), and no script opcode or window writes it.
+- The 352/352 script string heaps carry no auto-mode UI string: the
+  `自動`/`快进` hits sit inside dialogue sentences (`fe0001`, `ev1401`,
+  `ho2003`, `ow0001`, `zz0008`, `zz0052` …), not on a control label.
+
+Conclusion: the auto step is a named absence, like quick-save/quick-load.
+The adapter adds no auto state (⊘ 冒充自动模式); the delivery step maps
+onto repeated confirmations or stays a named skip.
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->

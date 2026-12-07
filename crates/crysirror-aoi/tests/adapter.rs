@@ -1691,10 +1691,11 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
     assert_eq!(message.restore(), RESTORE as u32, "code_base + cursor - 1");
     assert_eq!(
         message.markup(),
-        "<u>opt one</u><u>opt two</u><u>line one</u>",
-        "0x30/0x33 append `<u>`+line+`</u>` segments"
+        "<u>line one\n",
+        "0x30 appends `<u>`+line+newline; the 0x33 labels join the separate option buffer \
+         (`0x403d9d`/`0x403f26`)"
     );
-    assert_eq!(message.lines(), ["opt one", "opt two", "line one"]);
+    assert_eq!(message.lines(), ["line one"], "the 0x30 lines only");
     assert_eq!(
         message.choices().len(),
         2,
@@ -1722,8 +1723,8 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
             .iter()
             .map(|(text, _, _)| text.as_str())
             .collect::<Vec<_>>(),
-        ["opt one", "opt two", "line one"],
-        "the buffer rows reach the host through the shared text service"
+        ["line one", "opt one", "opt two"],
+        "the text rows and the option rows reach the host through the shared text service"
     );
     for (_, font, layout) in &texts {
         assert_eq!(
@@ -1860,6 +1861,626 @@ fn aoi_message_window_without_text_fails_by_name() {
         host.commands()
     );
     fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x05`, two `0x33` options and one `0x30` line, then a `0x31` window whose
+/// option targets run different audio commands:
+///
+/// * option 0 (`0x1a`) jumps to `0x29`: `0x41` stops BGM (channel 0);
+/// * option 1 (`0x1f`) jumps to `0x2f`: `0x42` plays SE 7 (channel 1).
+///
+/// Both paths end at the `0x06 0x06` pair at `0x3b`, so the resumed address
+/// is observable from the commands alone.
+fn choice_dispatch_fixture_code() -> Vec<u8> {
+    let mut code = vec![0x05u8];
+    for (target, text) in [(0x001au32, 0u16), (0x001f, 1)] {
+        code.push(0x33);
+        code.extend_from_slice(&target.to_le_bytes());
+        code.push(0x04);
+        code.extend_from_slice(&text.to_le_bytes());
+        code.push(0x01);
+        code.push(0x01);
+    }
+    code.push(0x30);
+    code.push(0x04);
+    code.extend_from_slice(&2u16.to_le_bytes());
+    assert_eq!(code.len(), 0x19, "the 0x31 starts at 0x19");
+    code.push(0x31);
+    assert_eq!(code.len(), 0x1a, "option 0 resumes at 0x1a");
+    code.push(0x02);
+    code.extend_from_slice(&0x0029u32.to_le_bytes());
+    assert_eq!(code.len(), 0x1f, "option 1 resumes at 0x1f");
+    code.push(0x02);
+    code.extend_from_slice(&0x002fu32.to_le_bytes());
+    assert_eq!(code.len(), 0x24, "the fall-through jump starts at 0x24");
+    code.push(0x02);
+    code.extend_from_slice(&0x003bu32.to_le_bytes());
+    assert_eq!(code.len(), 0x29, "the stop path starts at 0x29");
+    code.push(0x41);
+    code.push(0x02);
+    code.extend_from_slice(&0x003bu32.to_le_bytes());
+    assert_eq!(code.len(), 0x2f, "the play path starts at 0x2f");
+    code.push(0x42);
+    code.push(0x10);
+    code.extend_from_slice(&7u32.to_le_bytes());
+    code.push(0x02);
+    code.extend_from_slice(&0x003bu32.to_le_bytes());
+    assert_eq!(code.len(), 0x3a, "the shared terminator starts at 0x3b");
+    code.push(0x06);
+    code.push(0x06);
+    code.push(0x06);
+    code
+}
+
+const CHOICE_FIXTURE_STRINGS: [&str; 3] = ["opt one", "opt two", "line one"];
+
+fn left_tap(x: i32, y: i32) -> InputFrame {
+    InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        pointer_x: x,
+        pointer_y: y,
+    }
+}
+
+/// Boot one choice fixture and open its message window; the caller keeps the
+/// fixture directory for cleanup.
+fn open_choice_window(
+    tag: &str,
+) -> (
+    PathBuf,
+    Vec<u8>,
+    crysirror_aoi::archive::Mount,
+    Machine,
+    RecordingHost,
+) {
+    let code = choice_dispatch_fixture_code();
+    let strings = CHOICE_FIXTURE_STRINGS;
+    let dir = game_dir(tag, &code, &strings);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut machine = Machine::load(synthetic(&code, &strings)).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 16, &mount, CLIENT)
+            .expect("the script reaches its message window"),
+        VmYield::WaitForInput
+    );
+    (dir, code, mount, machine, host)
+}
+
+/// `0x4084cd`–`0x4087be`: each `0x33` label is its own panel row; a left
+/// press on row `i` sends `i` to the parent (`0x4087e5`) and the script
+/// resumes at `interp+0xf0[i]` (`0x403006`).
+#[test]
+fn aoi_message_choice_rows_resume_at_the_tapped_option() {
+    for (index, stop_expected) in [(0usize, true), (1, false)] {
+        let (dir, _code, mount, mut machine, mut host) =
+            open_choice_window(&format!("choice-{index}"));
+        let message = machine.message().expect("the window opened");
+        assert_eq!(
+            message.option_rows().len(),
+            2,
+            "one model row per 0x33 label"
+        );
+        let rows: Vec<String> = message
+            .choices()
+            .iter()
+            .map(|choice| choice.text.clone())
+            .collect();
+        assert_eq!(rows, ["opt one", "opt two"]);
+        let row = message.option_rows()[index];
+        host.take();
+        assert_eq!(
+            machine
+                .step(&mut host, left_tap(row.x + 2, row.y + 2), 16, &mount, CLIENT)
+                .expect("the row tap resumes the script"),
+            VmYield::Halted,
+            "the option target runs to the shared terminator"
+        );
+        assert!(machine.message().is_none(), "the window closed");
+        let stopped = host
+            .commands()
+            .iter()
+            .any(|command| matches!(command, Command::StopAudio { channel: 0 }));
+        let played = host.commands().iter().any(|command| {
+            matches!(
+                command,
+                Command::PlayAudio {
+                    channel: 1,
+                    ..
+                }
+            )
+        });
+        assert_eq!(
+            (stopped, played),
+            (stop_expected, !stop_expected),
+            "option {index} resumed at its own address; commands: {:?}",
+            host.commands()
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// `0x403ff1` (`interp+0x118 >= 0x0a`): the choice table holds ten entries;
+/// an eleventh `0x33` fails by name instead of growing the table.
+#[test]
+fn aoi_message_choice_table_over_the_limit_fails_by_name() {
+    let strings: Vec<String> = (0..11).map(|index| format!("opt {index}")).collect();
+    let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+    let mut code = vec![0x05u8];
+    for (index, _) in strings.iter().enumerate() {
+        code.push(0x33);
+        code.extend_from_slice(&(0x0100u32 + index as u32).to_le_bytes());
+        code.push(0x04);
+        code.extend_from_slice(&(index as u16).to_le_bytes());
+        code.push(0x01);
+        code.push(0x01);
+    }
+    let dir = game_dir("choice-limit", &code, &refs);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount");
+    let mut machine = Machine::load(synthetic(&code, &refs)).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 64, &mount, CLIENT)
+        .expect_err("an 11th choice must not enter the table");
+    let text = format!("{error:#}");
+    assert!(text.contains("11th choice"), "{text}");
+    assert!(text.contains("0x403ff1"), "the refusal cites the bound: {text}");
+    assert!(machine.message().is_none());
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x408484`–`0x4084aa`: a held skip key — `_AgsKeyCnt & 0x2000` (Ctrl) or
+/// `_AgsKeyCnt & 0x2` (right button) — closes the window with the clamped
+/// default index 0; no separate skip state exists.
+#[test]
+fn aoi_held_skip_keys_close_the_message_window() {
+    // Ctrl held: `_AgsKeyCnt & 0x2000`.
+    let (dir, _code, mount, mut machine, mut host) = open_choice_window("skip-ctrl");
+    let ctrl = InputFrame {
+        buttons_down: crysirror_aoi::native::MESSAGE_SKIP_CNT_MASK,
+        buttons_pressed: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    host.take();
+    assert_eq!(
+        machine
+            .step(&mut host, ctrl, 16, &mount, CLIENT)
+            .expect("the held Ctrl closes the window"),
+        VmYield::Halted,
+        "the default option 0 resumes at 0x1a and ends"
+    );
+    assert!(machine.message().is_none());
+    assert!(
+        host.commands()
+            .iter()
+            .any(|command| matches!(command, Command::StopAudio { channel: 0 })),
+        "the clamped default index 0 resumed: {:?}",
+        host.commands()
+    );
+    assert!(
+        !host.commands().iter().any(|command| matches!(
+            command,
+            Command::PlayAudio {
+                channel: 1,
+                ..
+            }
+        )),
+        "index 1 was not selected: {:?}",
+        host.commands()
+    );
+    fs::remove_dir_all(&dir).ok();
+
+    // Right button held: `_AgsKeyCnt & 0x2`.
+    let (dir, _code, mount, mut machine, mut host) = open_choice_window("skip-right");
+    let right = InputFrame {
+        buttons_down: crysirror_aoi::native::MESSAGE_SKIP_RIGHT_MASK as u64,
+        buttons_pressed: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    assert_eq!(
+        machine
+            .step(&mut host, right, 16, &mount, CLIENT)
+            .expect("the held right button closes the window"),
+        VmYield::Halted
+    );
+    assert!(machine.message().is_none());
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The skip masks are exactly `0x2000`/`0x2`: another held key (Shift,
+/// `_AgsKeyCnt & 0x200`) leaves the window up. The native close tests the
+/// three readings (`_AgsKeyTrg & 0x401`, `Cnt & 0x2000`, `Cnt & 0x2`), not
+/// any held key.
+#[test]
+fn aoi_held_shift_does_not_close_the_message() {
+    let (dir, _code, mount, mut machine, mut host) = open_choice_window("skip-shift");
+    let shift = InputFrame {
+        buttons_down: 1 << 9,
+        buttons_pressed: 0,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    host.take();
+    assert_eq!(
+        machine
+            .step(&mut host, shift, 16, &mount, CLIENT)
+            .expect("an unrelated hold is consumed"),
+        VmYield::WaitForInput
+    );
+    assert!(machine.message().is_some(), "the window stays up");
+    assert!(host.commands().is_empty(), "nothing was resumed");
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Build a message script with `lines` `0x30` rows and its `0x31` window.
+fn backlog_script(lines: usize) -> (Vec<u8>, Vec<String>) {
+    let strings: Vec<String> = (0..lines).map(|index| format!("line {index:02}")).collect();
+    let mut code = vec![0x05u8];
+    for index in 0..lines {
+        code.push(0x30);
+        code.push(0x04);
+        code.extend_from_slice(&(index as u16).to_le_bytes());
+    }
+    code.push(0x31);
+    (code, strings)
+}
+
+/// Boot a backlog fixture, open its message window and click the `mes_a05`
+/// log button; returns the machine with the `LogWnd` open.
+fn open_backlog_window(
+    tag: &str,
+    lines: usize,
+) -> (PathBuf, crysirror_aoi::archive::Mount, Machine, RecordingHost) {
+    let (code, strings) = backlog_script(lines);
+    let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+    let dir = game_dir(tag, &code, &refs);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut machine = Machine::load(synthetic(&code, &refs)).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 64, &mount, CLIENT)
+            .expect("the script reaches its message window"),
+        VmYield::WaitForInput
+    );
+    let button = crysirror_aoi::native::MESSAGE_LOG_BUTTON;
+    host.take();
+    assert_eq!(
+        machine
+            .step(
+                &mut host,
+                left_tap(button.x + 4, button.y + 4),
+                16,
+                &mount,
+                CLIENT
+            )
+            .expect("the log button opens 0x401217"),
+        VmYield::WaitForInput,
+        "the log window owns the frame"
+    );
+    (dir, mount, machine, host)
+}
+
+fn host_text_rows(host: &RecordingHost) -> Vec<String> {
+    host.commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some(run.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// `0x401217` (`LogWnd`): the `mes_a05` hit opens the session history, the
+/// first page shows `0x14` rows and the message window stays underneath; the
+/// `AOIVMS7` snapshot carries the open window and the history.
+#[test]
+fn aoi_backlog_window_pages_the_session_history() {
+    let (dir, _mount, mut machine, mut host) = open_backlog_window("backlog", 25);
+    assert_eq!(
+        machine.ground().log().len(),
+        26,
+        "25 0x30 rows plus the 0x446810 spacer"
+    );
+    assert_eq!(
+        machine.ground().log()[0], "line 00",
+        "0x408859 appends the window's rows at open"
+    );
+    let window = machine.log_window().expect("0x401217 opened");
+    assert_eq!(window.top(), 0);
+    assert_eq!(
+        window.visible().len(),
+        crysirror_aoi::native::LOG_VISIBLE_LINES
+    );
+    assert_eq!(window.visible()[0], "line 00");
+    let rows = host_text_rows(&host);
+    assert_eq!(
+        rows.len(),
+        crysirror_aoi::native::LOG_VISIBLE_LINES,
+        "one shared-text row per visible line: {rows:?}"
+    );
+    assert_eq!(rows[0], "line 00");
+    assert!(
+        machine.message().is_some(),
+        "the MessageWnd stays open under the log window"
+    );
+
+    // The AOIVMS7 snapshot carries the history and the open window.
+    let bytes = machine.snapshot();
+    let mut restored =
+        Machine::load(machine.script().clone()).expect("load the same script again");
+    restored
+        .restore(&bytes)
+        .expect("restore the mid-window snapshot");
+    let window = restored.log_window().expect("the log window survives");
+    assert_eq!(window.top(), 0);
+    assert_eq!(window.visible()[0], "line 00");
+    assert_eq!(restored.ground().log().len(), 26);
+
+    // The native close is `_AgsKeyTrg & 0x1002` (`0x401bc7`).
+    host.take();
+    let close = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    assert_eq!(
+        machine
+            .step(&mut host, close, 16, &_mount, CLIENT)
+            .expect("the right/Esc trigger closes the log window"),
+        VmYield::WaitForInput,
+        "the close frame belongs to the log window"
+    );
+    assert!(machine.log_window().is_none());
+    assert!(
+        machine.message().is_some(),
+        "the message window re-reads the next frame"
+    );
+    assert_eq!(
+        host.commands()
+            .iter()
+            .filter(|command| matches!(command, Command::RemoveVisual { .. }))
+            .count(),
+        crysirror_aoi::native::LOG_VISIBLE_LINES,
+        "the page rows leave the scene at 0x401253"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The log button is a left-press target: the same pointer without a trigger
+/// opens nothing.
+#[test]
+fn aoi_backlog_button_needs_a_left_press() {
+    let (code, strings) = backlog_script(3);
+    let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+    let dir = game_dir("backlog-no-press", &code, &refs);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount");
+    let mut machine = Machine::load(synthetic(&code, &refs)).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 32, &mount, CLIENT)
+            .expect("the message opens"),
+        VmYield::WaitForInput
+    );
+    let button = crysirror_aoi::native::MESSAGE_LOG_BUTTON;
+    let over = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0,
+        pointer_x: button.x + 4,
+        pointer_y: button.y + 4,
+    };
+    host.take();
+    assert_eq!(
+        machine
+            .step(&mut host, over, 16, &mount, CLIENT)
+            .expect("the idle frame is consumed"),
+        VmYield::WaitForInput
+    );
+    assert!(machine.log_window().is_none(), "no window without a press");
+    assert!(
+        host.commands().is_empty(),
+        "the idle frame submits nothing: {:?}",
+        host.commands()
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x401d7e`/`0x401dbf`: the `log_a03` page keys scroll `0x14` lines and
+/// the arrow keys scroll one line (`log_a05`/`log_a06`).
+#[test]
+fn aoi_backlog_page_keys_scroll_by_the_native_step() {
+    let (dir, mount, mut machine, mut host) = open_backlog_window("backlog-page", 45);
+    assert_eq!(machine.ground().log().len(), 46, "45 rows plus the spacer");
+    let page_down = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::PAGE_DOWN,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let page_up = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::PAGE_UP,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let line_down = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0020,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let line_up = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0010,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let top = |machine: &Machine| machine.log_window().expect("open").top();
+
+    machine
+        .step(&mut host, page_down, 16, &mount, CLIENT)
+        .expect("one page down");
+    assert_eq!(top(&machine), crysirror_aoi::native::LOG_PAGE_STEP);
+    assert_eq!(
+        machine.log_window().expect("open").visible()[0],
+        "line 20",
+        "the page lands on the native 0x14 step"
+    );
+    machine
+        .step(&mut host, page_up, 16, &mount, CLIENT)
+        .expect("one page up");
+    assert_eq!(top(&machine), 0);
+    machine
+        .step(&mut host, line_down, 16, &mount, CLIENT)
+        .expect("one line down");
+    assert_eq!(top(&machine), 1);
+    assert_eq!(machine.log_window().expect("open").visible()[0], "line 01");
+    machine
+        .step(&mut host, line_up, 16, &mount, CLIENT)
+        .expect("one line up");
+    assert_eq!(top(&machine), 0);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `_AgsexScroolBarPoint` (`0x10002f50`) clamps the top line to
+/// `0..=total-visible`; over-scrolling holds the edge and never shows more
+/// than `LOG_VISIBLE_LINES` rows.
+#[test]
+fn aoi_backlog_scroll_clamps_at_the_history_edges() {
+    let (dir, mount, mut machine, mut host) = open_backlog_window("backlog-clamp", 45);
+    let page_down = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::PAGE_DOWN,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let page_up = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::PAGE_UP,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    for _ in 0..3 {
+        machine
+            .step(&mut host, page_down, 16, &mount, CLIENT)
+            .expect("page down");
+        assert_eq!(
+            machine.log_window().expect("open").visible().len(),
+            crysirror_aoi::native::LOG_VISIBLE_LINES
+        );
+    }
+    assert_eq!(
+        machine.log_window().expect("open").top(),
+        26,
+        "46 history rows - 20 visible"
+    );
+    assert_eq!(machine.log_window().expect("open").visible()[0], "line 26");
+    for _ in 0..2 {
+        machine
+            .step(&mut host, page_up, 16, &mount, CLIENT)
+            .expect("page up");
+    }
+    assert_eq!(machine.log_window().expect("open").top(), 0);
+    machine
+        .step(&mut host, page_up, 16, &mount, CLIENT)
+        .expect("the top edge holds");
+    assert_eq!(machine.log_window().expect("open").top(), 0);
+    assert_eq!(machine.log_window().expect("open").visible()[0], "line 00");
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x409d92` installs `_AgsTerritoryChangeEffect(0xb, 0xffff)`; the family
+/// `0xa` fade ramps its strength by 2 per frame to `0xf` (`0x100120a3`) and
+/// the territory tint carries the alpha, so the scroll fades in over eight
+/// frames and holds.
+#[test]
+fn aoi_title_transition_ramps_the_territory_fade() {
+    let dir = title_menu_fixture("transition");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the boot hands over to the title"),
+        VmYield::WaitForInput
+    );
+    host.take();
+    let mut alphas = Vec::new();
+    while vm
+        .machine()
+        .title()
+        .map(crysirror_aoi::native::TitleTask::phase)
+        == Some(TitlePhase::Scroll)
+    {
+        assert!(
+            alphas.len() < 48,
+            "the scroll runs 0x1e0 px at 10 px per frame"
+        );
+        assert_eq!(
+            vm.step(&mut host, NO_INPUT, 8)
+                .expect("one scroll frame"),
+            VmYield::WaitForInput
+        );
+        let alpha = host
+            .commands()
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::PutVisual { node, .. } => match &node.visual {
+                    Visual::Sprite(sprite) if published_entry(sprite) == "tit_a00.iph" => {
+                        Some(sprite.tint.0[3])
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .expect("the scroll frame repaints the territory");
+        alphas.push(alpha);
+        host.take();
+    }
+    assert_eq!(alphas.len(), 48);
+    assert_eq!(alphas[0], 0, "strength 0 on the first frame");
+    assert_eq!(alphas[1], 34, "strength 2 of 0xf after one step");
+    assert_eq!(alphas[7], 238, "strength 14 of 0xf on the eighth frame");
+    assert_eq!(alphas[8], 255, "the ramp finished at 0xf");
+    assert!(
+        alphas.windows(2).all(|pair| pair[0] <= pair[1]),
+        "the fade never steps back: {alphas:?}"
+    );
+    assert!(
+        alphas[8..].iter().all(|&alpha| alpha == 255),
+        "the fade holds once finished: {alphas:?}"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Only family `0xa` digit 1 is measured (`0x10011ff1`/`0x10012011`); other
+/// effect words fail by name instead of guessing a fade.
+#[test]
+fn aoi_transition_rejects_unmeasured_effects() {
+    use crysirror_aoi::native::Transition;
+    let error = Transition::from_effect(0x14, 0xffff).expect_err("family 0x14 is not modelled");
+    let text = format!("{error:#}");
+    assert!(text.contains("family 0x14"), "{text}");
+    let error = Transition::from_effect(0x0c, 0xffff).expect_err("digit 2 is not measured");
+    let text = format!("{error:#}");
+    assert!(text.contains("digit 2"), "{text}");
+    let error = Transition::from_effect(-1, 0).expect_err("a negative effect word is refused");
+    let text = format!("{error:#}");
+    assert!(text.contains("negative"), "{text}");
 }
 
 /// The retail message heaps decode as GBK and the first-line references

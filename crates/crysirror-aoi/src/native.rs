@@ -234,6 +234,8 @@ pub struct TitleTask {
     /// `PointAdjust` frames executed, 48 when the scroll ends.
     scroll_frames: u32,
     dispatched: Option<MenuAction>,
+    /// `0x409d92`: `_AgsTerritoryChangeEffect(0xb, 0xffff)` after the paint.
+    transition: Transition,
 }
 
 impl TitleTask {
@@ -248,12 +250,14 @@ impl TitleTask {
         let frame = boot_title(mount, host, client, id)?;
         // `_AgsSoundBgmPlay(2)`, `_AgsTerritoryChangeEffect(0xb,0xffff)` and
         // `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)` are
-        // recorded without a dispatch: a BGM track has no derivable asset
-        // path, the transition catalogue is not modelled, and which entry
+        // recorded; the transition runs as [`Transition`] over the scroll
+        // frames, a BGM track has no derivable asset path and which entry
         // event plays which panel sound is not established.
+        let transition = Transition::from_effect(0xb, 0xffff)
+            .context("title init 0x409d92 territory change effect")?;
         log::warn!(
-            "aoi title: BGM track 2, transition 0xb and panel sounds se003.wav/se004a.wav \
-             are recorded without a dispatch"
+            "aoi title: BGM track 2 and panel sounds se003.wav/se004a.wav are recorded \
+             without a dispatch"
         );
         let asset = mount.asset_path(&frame.entry)?;
         Ok(Self {
@@ -269,6 +273,7 @@ impl TitleTask {
             },
             scroll_frames: 0,
             dispatched: None,
+            transition,
         })
     }
 
@@ -306,6 +311,7 @@ impl TitleTask {
             territory,
             scroll_frames,
             dispatched,
+            transition: Transition::from_progress(scroll_frames),
         }
     }
 
@@ -327,6 +333,10 @@ impl TitleTask {
             TitlePhase::Scroll => {
                 self.scroll_frames += 1;
                 self.territory.offset = self.scroll_frames as i32 * SCROLL_STEP;
+                // `0x10011fe9` family 0xa: the fade strength ramps over the
+                // first frames of the paint; the territory tint carries it.
+                let alpha = self.transition.alpha();
+                self.transition.step();
                 let node = VisualNode {
                     z: 0,
                     visual: Visual::Sprite(Sprite {
@@ -337,7 +347,7 @@ impl TitleTask {
                             width: self.territory.width,
                             height: self.territory.height,
                         },
-                        tint: Color([255, 255, 255, 255]),
+                        tint: Color([255, 255, 255, alpha]),
                     }),
                 };
                 host.submit(
@@ -1889,7 +1899,15 @@ impl SystemWndTask {
 /// `MessageWnd` confirmation masks (`0x407dd0`): `_AgsKeyTrg & 0x1403` or
 /// `_AgsKeyCnt & 0x1002` closes the window (03.13 design gate §5).
 pub const MESSAGE_TRG_MASK: u64 = 0x1403;
-pub const MESSAGE_CNT_MASK: u64 = 0x1002;/// `interp+0x118 >= 0x0a` (`0x403ff1`): the choice table holds ten entries.
+pub const MESSAGE_CNT_MASK: u64 = 0x1002;
+/// `0x408484`–`0x4084aa`: the normal close accepts `_AgsKeyTrg & 0x401`
+/// (left/Enter) or a held skip key — `_AgsKeyCnt & 0x2000` (Ctrl) and
+/// `_AgsKeyCnt & 0x2` (right button). This is the whole skip mechanism: no
+/// separate skip state exists; a held key closes each window as it opens.
+pub const MESSAGE_CLOSE_TRG_MASK: u64 = 0x401;
+pub const MESSAGE_SKIP_CNT_MASK: u64 = 0x2000;
+pub const MESSAGE_SKIP_RIGHT_MASK: u64 = 0x0002;
+/// `interp+0x118 >= 0x0a` (`0x403ff1`): the choice table holds ten entries.
 pub const CHOICE_LIMIT: usize = 10;
 
 /// AGS rasterizes text through GDI (`CreateFontA`/`ExtTextOutA`) with the
@@ -1917,6 +1935,38 @@ pub const STATUS_LEFT: i32 = 16;
 pub const STATUS_TOP: i32 = 456;
 pub const STATUS_WIDTH: u32 = 608;
 pub const STATUS_HEIGHT: u32 = 24;
+
+/// `0x4084cd`–`0x4087be`: the choice rows. The native panel builds
+/// `mes_b00.iph` (0x44675c) as the menu sheet and one `mes_b02.iph`
+/// (0x44676c) row sprite per label, stacked from a count-derived origin
+/// (`0x408533`: `y - count*10`, clamped `0..=0x1e0`), and adds each row with
+/// `_MTaskAgsexButtonEntrySp` (`0x408750`). A panel hit on row `i` sends
+/// `i` to the parent task (`0x4087e5`: `_AgsTaskPearentMsg(i)`) and frees the
+/// window. The adapter publishes the labels as shared-text rows under the
+/// decoded-row model below; the native row rectangle is not decoded (the
+/// panel hit body stays behind the vtable, 03.11 §7), so each row is
+/// `MESSAGE_WIDTH` wide and one line high, stacked under the text.
+pub const MESSAGE_LOG_BUTTON: Rect = Rect {
+    x: 552,
+    y: 312,
+    width: 88,
+    height: 24,
+};
+
+/// `0x401217`: the `LogWnd` task. Init `0x4012a3` slides two `log_a00.iph`
+/// copies in over five frames, renders the 500-line ground history in five
+/// 100-entry chunks, then polls `0x40191d`/`0x401b19`. Visible window: 20
+/// lines (`+0x17b4 = 0x14`), one line per wheel/arrow step, one page per
+/// `log_a03` hit (`0x401d7e`/`0x401dbf`: ±`0x14`); `log_a01` closes
+/// (`0x401cdd`), and a right/Esc trigger (`0x1002`) forces the close button
+/// hit (`0x401bc7`).
+pub const LOG_LEFT: i32 = 16;
+pub const LOG_TOP: i32 = 24;
+pub const LOG_WIDTH: u32 = 608;
+pub const LOG_LINE_HEIGHT: u32 = 24;
+pub const LOG_VISIBLE_LINES: usize = 20;
+/// `0x401d7e`/`0x401dbf`: the `log_a03` page keys scroll `0x14` lines.
+pub const LOG_PAGE_STEP: usize = 0x14;
 
 /// Resolve [`MESSAGE_FACE`] against the host catalogue. The game ships no
 /// font asset, so an unbound face draws with the host default after a logged
@@ -1959,22 +2009,30 @@ pub struct MessageTask {
     /// `code_base + cursor - 1` (`0x403df3`): the interpreter cursor is
     /// already past the opcode, so this is the `0x31` offset. The retail
     /// `pro00` has the `0x31` at `0x18d`, the first option target at `0x18e`
-    /// and the fall-through at `0x18e` too, so resuming at the follower is
-    /// the frozen "按恢复地址续跑".
+    /// and the fall-through at `0x18e` too, so confirming without a row hit
+    /// resumes at the follower — which the parent computes as the clamped
+    /// default index 0 (`0x402ff1`).
     restore: u32,
     /// `ground+0x47601`, "the text is displayed": the adapter renders the
-    /// whole buffer at open (no typewriter timing is established), so the
-    /// first confirmation closes the window.
+    /// whole buffer at open (no typewriter timing is established until the
+    /// `0x408816` speed table is applied), so the first skip/confirm closes
+    /// the window.
     displayed: bool,
-    /// Scene ids of the published rows, removed at teardown.
+    /// Scene ids of the published rows (speaker, lines and option labels),
+    /// removed at teardown.
     visuals: Vec<u32>,
-    /// Buffer markup, `<u>`+line+`</u>` segments in native order.
+    /// Buffer markup, `<u>`+line+`\n` segments in native order (`0x403d9d`:
+    /// `<u>` then the line then `\n`; the closing `>` seen in the frozen
+    /// 03.13 text is the neighbouring failure string, not a tag).
     markup: String,
     /// Display rows (the `<u>` wrappers stripped), for the shared text service.
     lines: Vec<String>,
     speaker: Option<String>,
     voice: Option<String>,
     choices: Vec<Choice>,
+    /// Model row rectangles of the `0x33` labels (see `MESSAGE_LOG_BUTTON`
+    /// block: native `mes_b02` row rectangles are not decoded).
+    option_rows: Vec<Rect>,
 }
 
 impl MessageTask {
@@ -1999,7 +2057,7 @@ impl MessageTask {
         }
         rows.extend(lines.iter().map(String::as_str));
         let face = resolve_message_face(host, client)?;
-        let mut visuals = Vec::with_capacity(rows.len());
+        let mut visuals = Vec::with_capacity(rows.len() + choices.len());
         for (index, row) in rows.iter().enumerate() {
             let id = *next_visual;
             *next_visual += 1;
@@ -2023,6 +2081,35 @@ impl MessageTask {
             };
             host.submit(client, &[Command::PutVisual { id, node }])?;
             visuals.push(id);
+        }
+        // `0x4084cd`: the option labels are their own rows, not part of the
+        // line buffer (`0x33` appends to `interp`-adjacent buffer `[ebp-0x10]`,
+        // `0x30` to `[ebp-0x14]`). The row stack starts under the text rows.
+        let mut option_rows = Vec::with_capacity(choices.len());
+        for (index, choice) in choices.iter().enumerate() {
+            let row = rows.len() as i32 + index as i32;
+            let rect = Rect {
+                x: MESSAGE_LEFT,
+                y: MESSAGE_FIRST_LINE_Y.saturating_add(row.saturating_mul(MESSAGE_LINE_HEIGHT)),
+                width: MESSAGE_WIDTH,
+                height: MESSAGE_LINE_HEIGHT as u32,
+            };
+            let id = *next_visual;
+            *next_visual += 1;
+            let node = VisualNode {
+                z: 10,
+                visual: Visual::Text(TextRun {
+                    text: choice.text.clone(),
+                    font: face.clone(),
+                    size_px: MESSAGE_FONT_SIZE,
+                    bounds: rect,
+                    color: Color([255, 230, 120, 255]),
+                    layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            visuals.push(id);
+            option_rows.push(rect);
         }
         if let Some(voice) = &voice {
             match mount.voice_path(voice) {
@@ -2052,6 +2139,7 @@ impl MessageTask {
             speaker,
             voice,
             choices,
+            option_rows,
         })
     }
 
@@ -2088,15 +2176,65 @@ impl MessageTask {
         &self.choices
     }
 
+    /// The model row rectangles the `0x33` labels occupy.
+    pub fn option_rows(&self) -> &[Rect] {
+        &self.option_rows
+    }
+
+    /// `0x4087be`: `_MTaskAgsexButtonRun` returns the row under a left press,
+    /// and the matching `work+0x7c[i]` sends the index to the parent.
+    pub fn hit_option(&self, input: &InputState) -> Option<usize> {
+        if input.trg() & 0x1 == 0 {
+            return None;
+        }
+        let (x, y) = input.mouse();
+        self.option_rows.iter().position(|row| {
+            x >= row.x
+                && y >= row.y
+                && x < row.x.saturating_add(row.width as i32)
+                && y < row.y.saturating_add(row.height as i32)
+        })
+    }
+
+    /// The option the parent resumes at. `0x402fe7` clamps `_AgsTaskCchildMsg`
+    /// (`0x100195e0` returns 0 when no child message was sent) into
+    /// `0..count-1`, so a window closed by confirm/cancel selects index 0.
+    pub fn choice(&self, index: usize) -> Option<&Choice> {
+        self.choices.get(index)
+    }
+
+    /// `0x407f85`/`0x407fe2`: a `work+0x2c` (`mes_a05`) hit opens `LogWnd`
+    /// (`0x401217`) on the ground history. The adapter's button extent is a
+    /// model (see [`MESSAGE_LOG_BUTTON`]).
+    pub fn log_requested(&self, input: &InputState) -> bool {
+        if input.trg() & 0x1 == 0 {
+            return false;
+        }
+        let (x, y) = input.mouse();
+        x >= MESSAGE_LOG_BUTTON.x
+            && y >= MESSAGE_LOG_BUTTON.y
+            && x < MESSAGE_LOG_BUTTON
+                .x
+                .saturating_add(MESSAGE_LOG_BUTTON.width as i32)
+            && y < MESSAGE_LOG_BUTTON
+                .y
+                .saturating_add(MESSAGE_LOG_BUTTON.height as i32)
+    }
+
     pub(crate) fn visuals(&self) -> &[u32] {
         &self.visuals
     }
 
-    /// `0x407dd0`: `_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002` confirms;
-    /// the `+0x14` gate lock swallows both readings through [`InputState`].
+    /// `0x407dd0`/`0x408484`: a trigger mask (`0x1403`, `0x401`) or a held
+    /// close key (`0x1002`, and the skip keys `0x2000` Ctrl / `0x2` right
+    /// button) confirms; the `+0x14` gate lock swallows every reading through
+    /// [`InputState`].
     pub fn confirmed(&self, input: &InputState) -> bool {
         self.displayed
-            && (input.trg() & MESSAGE_TRG_MASK != 0 || input.cnt() & MESSAGE_CNT_MASK != 0)
+            && (input.trg() & (MESSAGE_TRG_MASK | MESSAGE_CLOSE_TRG_MASK) != 0
+                || input.cnt() & (MESSAGE_CNT_MASK | MESSAGE_SKIP_CNT_MASK
+                    | MESSAGE_SKIP_RIGHT_MASK)
+                    != 0)
     }
 
     /// Teardown `0x407ca4`: the window's rows leave the scene.
@@ -2124,6 +2262,18 @@ impl MessageTask {
         voice: Option<String>,
         choices: Vec<Choice>,
     ) -> Self {
+        let text_rows = lines.len() + usize::from(speaker.is_some());
+        let option_rows = (0..choices.len())
+            .map(|index| {
+                let row = text_rows as i32 + index as i32;
+                Rect {
+                    x: MESSAGE_LEFT,
+                    y: MESSAGE_FIRST_LINE_Y.saturating_add(row.saturating_mul(MESSAGE_LINE_HEIGHT)),
+                    width: MESSAGE_WIDTH,
+                    height: MESSAGE_LINE_HEIGHT as u32,
+                }
+            })
+            .collect();
         Self {
             restore,
             displayed,
@@ -2133,9 +2283,251 @@ impl MessageTask {
             speaker,
             voice,
             choices,
+            option_rows,
         }
     }
 }
+
+/// One `LogWnd` frame's outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogTick {
+    /// The window stays up (scrolling or idle).
+    Stay,
+    /// `0x401bc7`/`0x401cdd`: right/Esc or the close key closed the window.
+    Close,
+}
+
+/// The `LogWnd` task `0x401217` allocates: init `0x4012a3`, teardown
+/// `0x401253`, size `0x17c4`.
+///
+/// The native window renders the session history (`ground+0x2fe4`) in five
+/// 100-entry chunks and polls `0x40191d`/`0x401b19`: wheel and the
+/// `log_a05`/`log_a06` keys scroll one line, the `log_a03` keys scroll
+/// [`LOG_PAGE_STEP`] lines, `log_a04` is the scrollbar handle, `log_a01`
+/// closes and a right/Esc trigger forces that close (`0x401bc7`). The
+/// `InputFrame` has no wheel channel, so the adapter maps the arrow keys to
+/// the one-line keys and the host page keys to `log_a03`; every step is
+/// clamped by `_AgsexScroolBarPoint` (`0x10002f50`: `0..=total-visible`).
+pub struct LogWnd {
+    lines: Vec<String>,
+    top: usize,
+    visuals: Vec<u32>,
+}
+
+impl LogWnd {
+    /// `0x401217(ground+0x3f5ec)`: page the history, top line first.
+    pub fn open(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        lines: Vec<String>,
+        next_visual: &mut u32,
+    ) -> Result<Self> {
+        let mut task = Self {
+            lines,
+            top: 0,
+            visuals: Vec::new(),
+        };
+        task.republish(host, client, next_visual)?;
+        Ok(task)
+    }
+
+    /// The first visible line (`work+0x17c0`).
+    pub fn top(&self) -> usize {
+        self.top
+    }
+
+    /// The lines the current page shows.
+    pub fn visible(&self) -> &[String] {
+        let end = self.lines.len().min(self.top.saturating_add(LOG_VISIBLE_LINES));
+        &self.lines[self.top.min(end)..end]
+    }
+
+    /// The scroll clamp: `_AgsexScroolBarPoint` keeps `0..=total-visible`.
+    fn scroll(&mut self, delta: isize) {
+        let max = self.lines.len().saturating_sub(LOG_VISIBLE_LINES);
+        let top = self.top as isize + delta;
+        self.top = top.clamp(0, max as isize) as usize;
+    }
+
+    fn republish(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        next_visual: &mut u32,
+    ) -> Result<()> {
+        if !self.visuals.is_empty() {
+            let batch: Vec<Command> = self
+                .visuals
+                .drain(..)
+                .map(|id| Command::RemoveVisual { id })
+                .collect();
+            host.submit(client, &batch)?;
+        }
+        let face = resolve_message_face(host, client)?;
+        let rows: Vec<String> = self.visible().to_vec();
+        for (index, line) in rows.iter().enumerate() {
+            let id = *next_visual;
+            *next_visual += 1;
+            let node = VisualNode {
+                z: 12,
+                visual: Visual::Text(TextRun {
+                    text: line.clone(),
+                    font: face.clone(),
+                    size_px: MESSAGE_FONT_SIZE,
+                    bounds: Rect {
+                        x: LOG_LEFT,
+                        y: LOG_TOP.saturating_add((index as i32).saturating_mul(LOG_LINE_HEIGHT as i32)),
+                        width: LOG_WIDTH,
+                        height: LOG_LINE_HEIGHT,
+                    },
+                    color: Color([230, 230, 230, 255]),
+                    layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            self.visuals.push(id);
+        }
+        Ok(())
+    }
+
+    /// One poll frame (`0x401b19`).
+    pub fn tick(
+        &mut self,
+        input: &InputState,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        next_visual: &mut u32,
+    ) -> Result<LogTick> {
+        if input.trg() & MESSAGE_CNT_MASK != 0 {
+            return Ok(LogTick::Close);
+        }
+        let mut delta = 0isize;
+        if input.trg() & 0x10 != 0 {
+            delta -= 1;
+        }
+        if input.trg() & 0x20 != 0 {
+            delta += 1;
+        }
+        if input.trg() & crysirror_core::service::buttons::PAGE_UP != 0 {
+            delta -= LOG_PAGE_STEP as isize;
+        }
+        if input.trg() & crysirror_core::service::buttons::PAGE_DOWN != 0 {
+            delta += LOG_PAGE_STEP as isize;
+        }
+        if delta != 0 {
+            self.scroll(delta);
+            self.republish(host, client, next_visual)?;
+        }
+        Ok(LogTick::Stay)
+    }
+
+    /// `0x401253` teardown: the rows leave the scene.
+    pub fn close(self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if self.visuals.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<Command> = self
+            .visuals
+            .iter()
+            .map(|id| Command::RemoveVisual { id: *id })
+            .collect();
+        Ok(host.submit(client, &batch)?)
+    }
+
+    /// Rebuild a snapshot's window; the caller supplies the stored rows.
+    pub(crate) fn from_parts(top: usize, visuals: Vec<u32>, lines: Vec<String>) -> Self {
+        let mut task = Self {
+            lines,
+            top,
+            visuals,
+        };
+        let max = task.lines.len().saturating_sub(LOG_VISIBLE_LINES);
+        task.top = task.top.min(max);
+        task
+    }
+
+    pub(crate) fn visuals(&self) -> &[u32] {
+        &self.visuals
+    }
+}
+
+/// `_AgsTerritoryChangeEffect(0xb, 0xffff)` (`0x100101b8` writes the word pair
+/// at `territory+0xd0`/`+0xd2`): the screen transition `0x409d92` and
+/// `0x41f1ac` install after painting their territory.
+///
+/// `_AgsSpriteRun` (`0x1000f22a`) hands a non-zero effect to `0x10011ee0`,
+/// which splits `effect` into `10*family + digit` (`0x10011ef4`) and
+/// dispatches family `0xa` to `0x10011fe9`. That handler cross-fades the two
+/// screens in up to `0xf` strength steps (`0x100120a3`), advancing by the
+/// digit's rate — digit 1 (`0xb`) takes rate 2 from the table at
+/// `0x10011ff1` — and sleeps the digit's delay between steps (`0x10012158`:
+/// `_AgsSleep(0)` until 30 ms elapsed for digit 1). `param 0xffff` runs the
+/// fade to completion (`0x10012119` only restarts the fill below 0xffff).
+/// The adapter keeps the strength ramp per host frame and paints the
+/// territory tint with [`Transition::alpha`]; it does not sleep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transition {
+    strength: u8,
+}
+
+impl Transition {
+    /// Decode an effect word. Only family `0xa` digit 1 (`0xb`) is measured;
+    /// the other families (`0x14`, `0x1e`, … `0x82`, `0xa0`.., `0x208`..) have
+    /// dispatcher targets but no decoded rate/delay rows, so they fail by
+    /// name instead of guessing a fade.
+    pub fn from_effect(effect: i32, param: u16) -> Result<Self> {
+        ensure!(
+            effect >= 0,
+            "transition effect {effect} is negative; 0x10011ef4 splits the word as 10*family+digit"
+        );
+        let digit = effect % 10;
+        let family = effect - digit;
+        ensure!(
+            family == 0xa,
+            "transition effect {effect:#x} is family {family:#x}; the adapter models family 0xa \
+             (0x10011f4f jump table) only"
+        );
+        ensure!(
+            digit == 1,
+            "transition effect {effect:#x} takes digit {digit}; only digit 1 (effect 0xb, rate 2, \
+             delay 30 ms at 0x10011ff1/0x10012011) is measured"
+        );
+        let _ = param;
+        Ok(Self { strength: 0 })
+    }
+
+    /// Restore the ramp position from the frames a title already ran.
+    pub fn from_progress(frames: u32) -> Self {
+        Self {
+            strength: (frames.saturating_mul(u32::from(TRANSITION_RATE)) as u8)
+                .min(TRANSITION_MAX_STRENGTH),
+        }
+    }
+
+    /// `0x1001209a`–`0x100120a3`: strength += rate, stop at `0xf`.
+    pub fn step(&mut self) -> bool {
+        self.strength = self
+            .strength
+            .saturating_add(TRANSITION_RATE)
+            .min(TRANSITION_MAX_STRENGTH);
+        self.finished()
+    }
+
+    pub fn finished(&self) -> bool {
+        self.strength >= TRANSITION_MAX_STRENGTH
+    }
+
+    /// The territory tint alpha for the current strength.
+    pub fn alpha(&self) -> u8 {
+        (u16::from(self.strength) * 255 / u16::from(TRANSITION_MAX_STRENGTH)) as u8
+    }
+}
+
+/// `0x10011ff1` rate table row for digit 1.
+pub const TRANSITION_RATE: u8 = 2;
+/// `0x100120a3`: the strength cap.
+pub const TRANSITION_MAX_STRENGTH: u8 = 0xf;
+
 
 /// `0x420290` (`OfficeTarget`): the `0x81` status message becomes a text
 /// sprite. AGS creates it through `_AgsSpriteCreatText` (GDI), which adopt

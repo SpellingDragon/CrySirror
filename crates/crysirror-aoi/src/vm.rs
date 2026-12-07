@@ -389,6 +389,8 @@ pub struct Machine {
     choices: Vec<Choice>,
     /// The `MessageWnd` task `0x31` allocated.
     message: Option<MessageTask>,
+    /// The `LogWnd` task `0x401217` a `mes_a05` hit allocated.
+    log_window: Option<crate::native::LogWnd>,
     /// Scene id of the `0x81` status node, re-published under one id.
     status_visual: Option<u32>,
     /// The ground work block: the record table and the scalars `GameStart`
@@ -549,6 +551,7 @@ impl Machine {
             voice: None,
             choices: Vec::new(),
             message: None,
+            log_window: None,
             status_visual: None,
             ground: Ground::default(),
             menu_ready: false,
@@ -689,6 +692,11 @@ impl Machine {
         self.message.as_ref()
     }
 
+    /// The `LogWnd` task while the history window is open (`0x401217`).
+    pub fn log_window(&self) -> Option<&crate::native::LogWnd> {
+        self.log_window.as_ref()
+    }
+
     /// The ground work block (`ground+0x33a0` record table, `+0x4704c`/
     /// `+0x47298`/`+0x475fc` and the title's `+0x19e`/`+0x1a1`/`+0x58`).
     pub fn ground(&self) -> &Ground {
@@ -771,6 +779,7 @@ impl Machine {
         self.office = None;
         self.wait = None;
         self.message = None;
+        self.log_window = None;
         self.message_text.clear();
         self.message_lines.clear();
         self.speaker = None;
@@ -1013,6 +1022,7 @@ impl Machine {
         self.stack.clear();
         self.wait = None;
         self.message = None;
+        self.log_window = None;
         self.message_text.clear();
         self.message_lines.clear();
         self.speaker = None;
@@ -1080,21 +1090,87 @@ impl Machine {
     ) -> Result<VmYield> {
         ensure!(!self.halted, "script already halted");
         self.input.pump(input);
+        if self.log_window.is_some() {
+            // `0x40191d`/`0x401b19`: the LogWnd owns the frame while it runs.
+            let tick = {
+                let window = self
+                    .log_window
+                    .as_mut()
+                    .expect("the log window was just checked");
+                window.tick(&self.input, host, client, &mut self.next_visual)?
+            };
+            match tick {
+                crate::native::LogTick::Stay => return Ok(VmYield::WaitForInput),
+                crate::native::LogTick::Close => {
+                    let window = self.log_window.take().expect("the log window was checked");
+                    window.close(host, client)?;
+                    // The close frame belongs to the log window; the message
+                    // window re-evaluates the next frame's edge triggers.
+                    return Ok(VmYield::WaitForInput);
+                }
+            }
+        }
         if self.message.is_some() {
             // `0x407dd0`: while the `MessageWnd` task runs, the script waits.
-            // A frame inside the confirmation masks closes the window
-            // (`0x407ca4` teardown) and the script continues from the `0x31`
-            // instruction's follower — the restore address's continuation.
-            let confirmed = self
-                .message
-                .as_ref()
-                .expect("the message was just checked")
-                .confirmed(&self.input);
-            if !confirmed {
+            // A `mes_a05` (log button) hit opens the `LogWnd` and leaves the
+            // window waiting (`0x407fe2`); a row hit sends its index to the
+            // parent (`0x4087e5`); confirm/cancel closes with the default
+            // index 0 (`0x402ff1` clamps `_AgsTaskCchildMsg`, which returns 0
+            // when no message was sent). The chosen option's address becomes
+            // the cursor (`0x403006`), i.e. the script continues at
+            // `interp+0xf0[i]`.
+            let (hit, confirmed, log_click) = {
+                let message = self.message.as_ref().expect("the message was just checked");
+                (
+                    message.hit_option(&self.input),
+                    message.confirmed(&self.input),
+                    message.log_requested(&self.input),
+                )
+            };
+            if log_click {
+                if self.ground.log().is_empty() {
+                    log::warn!(
+                        "aoi message: the log button was hit with no recorded history; \
+                         the window stays up (0x401217 would open an empty page)"
+                    );
+                } else {
+                    let lines = self.ground.log().to_vec();
+                    let task = crate::native::LogWnd::open(
+                        host,
+                        client,
+                        lines,
+                        &mut self.next_visual,
+                    )?;
+                    self.log_window = Some(task);
+                }
                 return Ok(VmYield::WaitForInput);
             }
+            let index = match (hit, confirmed) {
+                (Some(index), _) => Some(index),
+                (None, true) => Some(0),
+                (None, false) => None,
+            };
+            let Some(index) = index else {
+                return Ok(VmYield::WaitForInput);
+            };
             let message = self.message.take().expect("the message was just checked");
+            let choice = message.choice(index).cloned();
             message.close(host, client)?;
+            if let Some(choice) = choice {
+                self.frame_mut().pc = choice.address as usize;
+                if choice.v2 != 0 {
+                    // `0x403051`–`0x40308a` writes `*(interp+0x11c[i]) +=
+                    // interp+0x144[i]`; the pointer space behind `v2` is not
+                    // decoded and retail never uses it (306/306 0x33 are
+                    // absent/absent), so the delta is named, not guessed.
+                    log::warn!(
+                        "aoi message: option {index} carries v2={} v3={}; the native delta write \
+                         (0x403051) targets an undecoded pointer space and is not applied",
+                        choice.v2,
+                        choice.v3
+                    );
+                }
+            }
         }
         if self.wait.is_some() {
             let woken = self
@@ -1252,6 +1328,11 @@ impl Machine {
                          while one is open"
                     );
                     let restore = pc as u32;
+                    // `0x408859`: the builder appends the speaker line and the
+                    // 0x30 lines to the ground history when the window opens
+                    // (`0x40897c`/`0x408beb`), before any row is published.
+                    self.ground
+                        .append_message_log(self.speaker.as_deref(), &self.message_lines);
                     let task = MessageTask::open(
                         host,
                         client,
@@ -1284,7 +1365,10 @@ impl Machine {
                         "opcode 0x33 at unit {unit} (pc {pc:#06x}) appends an 11th choice; the \
                          interp table (interp+0x118) holds {CHOICE_LIMIT} entries (0x403ff1)"
                     );
-                    self.append_message_line(&line);
+                    // `0x403f26`–`0x403f56`: the label joins the separate
+                    // option buffer (`[ebp-0x10]`, `<u>`+label+`\n`), not the
+                    // 0x30 line buffer (`[ebp-0x14]`); the window builds it as
+                    // `mes_b02` rows (0x4084cd).
                     self.choices.push(Choice {
                         address,
                         v2,
@@ -1555,9 +1639,12 @@ impl Machine {
 
     /// `0x405d08`: append `<u>` + line + `</u>` to the message buffer.
     fn append_message_line(&mut self, line: &str) {
+        // `0x403d9d`/`0x403dd6`: `<u>` then the line then `\n` (0x44648c and
+        // 0x446490; the closing tag in the 03.13 note was the neighbouring
+        // failure string's '>' byte).
         self.message_text.push_str("<u>");
         self.message_text.push_str(line);
-        self.message_text.push_str("</u>");
+        self.message_text.push('\n');
         self.message_lines.push(line.to_string());
     }
 
@@ -1931,18 +2018,17 @@ impl Machine {
     ///
     /// Schema `AOIVMS6` added the hundred-slot `GameSave` page model (the ten
     /// page tabs, the `page*10 + row` selection and occupancy table) and the
-    /// `SystemWnd` mode/sound/exit state. `AOIVMS5` added the Office poll and
-    /// `GameSave` state: the c-bar keys, the open window's mode, page,
-    /// selected slot, occupancy bytes, the staged `0x44450` block and its
-    /// visual ids, plus the `+0x47601`/`+0x47602`/`+0x47606` ground bytes.
-    /// `AOIVMS4` added the message state (`0x30`/`0x32`/`0x33` buffer, speaker
-    /// and voice, the `0x33` table, the `MessageWnd` task and the `0x81`
-    /// status node id). `AOIVMS3` carried the ground block but no message
-    /// buffer; `AOIVMS2` kept the ground block inside the title task and
-    /// `AOIVMS1` predates the per-tick `_CTaskWait` predicate; all are refused
-    /// for the same reason: a snapshot is never reinterpreted.
+    /// `SystemWnd` mode/sound/exit state. `AOIVMS7` adds the `LogWnd` history:
+    /// the ground log lines (`0x4010de`, outside the `0x44450` save block) and
+    /// the open history window's top line/visual ids. `AOIVMS6` added the
+    /// hundred-slot `GameSave` page model; `AOIVMS5` the Office poll and
+    /// single-page save state; `AOIVMS4` the message state; `AOIVMS3` carried
+    /// the ground block but no message buffer; `AOIVMS2` kept the ground block
+    /// inside the title task and `AOIVMS1` predates the per-tick `_CTaskWait`
+    /// predicate; all are refused for the same reason: a snapshot is never
+    /// reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS6\0".to_vec();
+        let mut out = b"AOIVMS7\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -2004,6 +2090,10 @@ impl Machine {
             out.extend_from_slice(&record.attributes);
         }
         push_text(&mut out, self.ground.status());
+        out.extend_from_slice(&(self.ground.log().len() as u32).to_le_bytes());
+        for line in self.ground.log() {
+            push_text(&mut out, line);
+        }
         match &self.title {
             None => out.push(0),
             Some(title) => {
@@ -2166,6 +2256,17 @@ impl Machine {
                 out.extend_from_slice(&id.to_le_bytes());
             }
         }
+        match &self.log_window {
+            None => out.push(0),
+            Some(window) => {
+                out.push(1);
+                out.extend_from_slice(&(window.top() as u32).to_le_bytes());
+                out.extend_from_slice(&(window.visuals().len() as u32).to_le_bytes());
+                for id in window.visuals() {
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+            }
+        }
         out
     }
 
@@ -2173,10 +2274,11 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS6\0",
-            "not an aoi machine snapshot (schema AOIVMS6); an AOIVMS5 snapshot carried the \
-             Office poll and single-page GameSave state but not the hundred-slot page model, \
-             an AOIVMS4 snapshot carried the message state without those windows, an AOIVMS3 \
+            cursor.take(8)? == b"AOIVMS7\0",
+            "not an aoi machine snapshot (schema AOIVMS7); an AOIVMS6 snapshot carried the \
+             hundred-slot GameSave page model but not the LogWnd history, an AOIVMS5 snapshot \
+             carried the Office poll and single-page GameSave state but not that model, an \
+             AOIVMS4 snapshot carried the message state without those windows, an AOIVMS3 \
              snapshot carried the ground block but no message buffer, an AOIVMS2 snapshot kept \
              the ground block inside the title task and an AOIVMS1 snapshot predates the \
              per-tick `_CTaskWait` predicate; none is reinterpreted"
@@ -2267,12 +2369,23 @@ impl Machine {
             rows.push(crate::ui::Record { name, attributes });
         }
         let status = cursor.text()?;
+        let log_count = cursor.u32()? as usize;
+        ensure!(
+            log_count <= crate::ui::LOG_LINES,
+            "snapshot holds {log_count} history lines; the table holds {}",
+            crate::ui::LOG_LINES
+        );
+        let mut log = Vec::with_capacity(log_count);
+        for _ in 0..log_count {
+            log.push(cursor.text()?);
+        }
         let ground = crate::ui::Ground::from_parts(
             state,
             save_page,
             scalars,
             office_bytes,
             status,
+            log,
             rows,
         );
         let title = match cursor.byte()? {
@@ -2580,6 +2693,28 @@ impl Machine {
             1 => Some(cursor.u32()?),
             other => bail!("snapshot holds status visual flag {other}"),
         };
+        let log_window = match cursor.byte()? {
+            0 => None,
+            1 => {
+                let top = cursor.u32()? as usize;
+                let count = cursor.u32()? as usize;
+                ensure!(
+                    count <= crate::ui::LOG_LINES,
+                    "snapshot holds {count} log visuals; the history holds {}",
+                    crate::ui::LOG_LINES
+                );
+                let mut visuals = Vec::with_capacity(count);
+                for _ in 0..count {
+                    visuals.push(cursor.u32()?);
+                }
+                Some(crate::native::LogWnd::from_parts(
+                    top,
+                    visuals,
+                    ground.log().to_vec(),
+                ))
+            }
+            other => bail!("snapshot holds log window flag {other}"),
+        };
         ensure!(cursor.done(), "machine snapshot holds trailing bytes");
         // Validate every pc against the frame it belongs to before committing.
         for (frame, (pc, _)) in self.frames.iter().zip(&positions) {
@@ -2614,6 +2749,7 @@ impl Machine {
         self.choices = choices;
         self.message = message;
         self.status_visual = status_visual;
+        self.log_window = log_window;
         Ok(())
     }
 }
