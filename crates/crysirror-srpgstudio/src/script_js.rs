@@ -1535,6 +1535,368 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
     Ok(value)
 }
 
+/// `root.getCurrentSession()`: the game session object (`0x426660`).
+///
+/// The handler answers the session interface built at start-up (`0x409F3F`,
+/// wrapper vtable `0x4DEB70`); the stock `SetupControl.setup` reaches the
+/// session through `MapLayer.prepareMapLayer` → `UnitRangePanel.initialize`,
+/// which asks it for a map simulator, so a session object exists before a map
+/// does. The port holds no map (`root.openMap` answers false, so the demo entry
+/// degrades to `NotEnter`): [`Self::map`] is empty, and the map draw members
+/// answer no operation because there is no map set to draw. The scroll,
+/// turn and unit members of the interface belong to the map scene the port
+/// does not step ([`crate::adapter`] `SATD-srpgstudio-map-scene`), so they are
+/// not declared and fail through the object's `get` trap by name.
+pub fn game_session(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let simulator = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(session_create_map_simulator),
+    )
+    .name(JsString::from("createMapSimulator"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("createMapSimulator"), simulator, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: game session .createMapSimulator: {error}"))?;
+    let current = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(session_current_map_info),
+    )
+    .name(JsString::from("getCurrentMapInfo"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCurrentMapInfo"), current, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: game session .getCurrentMapInfo: {error}"))?;
+    for (name, function) in [
+        (
+            "drawMapSet",
+            NativeFunction::from_copy_closure(session_draw_map_set) as NativeFunction,
+        ),
+        (
+            "drawMapGrid",
+            NativeFunction::from_copy_closure(session_draw_map_grid),
+        ),
+        (
+            "drawUnitSet",
+            NativeFunction::from_copy_closure(session_draw_unit_set),
+        ),
+    ] {
+        let method = FunctionObjectBuilder::new(ctx.realm(), function)
+            .name(JsString::from(name))
+            .length(0)
+            .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: game session .{name}: {error}"))?;
+    }
+    Ok(declared_object(object, game_session_get, ctx))
+}
+
+/// The `get` trap of the game session object.
+fn game_session_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("game session", args, ctx)
+}
+
+/// `session.getCurrentMapInfo()`: no map is open, so the stock null branch
+/// applies (`CurrentMap.prepareMap` guards on it).
+fn session_current_map_info(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::null())
+}
+
+/// `session.createMapSimulator()`: a simulators state object.
+fn session_create_map_simulator(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    map_simulator(ctx).map_err(|error| js_err(format!("srpgstudio: {error:#}")))
+}
+
+/// One no-draw map member: the session carries no map, so the frame records no
+/// operation. The arguments are still consumed as the native method takes them.
+fn session_draw_no_map(
+    args: &[JsValue],
+    method: &str,
+    count: usize,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    if args.len() != count {
+        return Err(js_err(format!(
+            "srpgstudio: {method} takes {count} argument(s), got {}",
+            args.len()
+        )));
+    }
+    for index in 0..count {
+        js_int_arg(args, index, method, ctx)?;
+    }
+    Ok(JsValue::undefined())
+}
+
+fn session_draw_map_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    session_draw_no_map(args, "game session.drawMapSet", 2, ctx)
+}
+
+fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    session_draw_no_map(args, "game session.drawMapGrid", 2, ctx)
+}
+
+fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    session_draw_no_map(args, "game session.drawUnitSet", 5, ctx)
+}
+
+/// A map simulator: the configuration setters the store reaches, as state
+/// flags on the object.
+///
+/// `UnitRangePanel.initialize` (`singleton\singleton-currentmap.js:158`) calls
+/// `disableRestrictedPass`; `ScriptCall_GetUnitMoveCource`
+/// (`executive\executive-scriptcall.js:231`) calls `disableMapUnit`,
+/// `disableTerrain`, `disableMove` and `startSimulation`. The first four are
+/// configuration writes; `startSimulation` (the cost computation) is not
+/// decoded, so it fails by name like every other member outside this set.
+pub fn map_simulator(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for name in [
+        "disableMapUnit",
+        "disableTerrain",
+        "disableRestrictedPass",
+        "disableMove",
+    ] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |this, _args, name, ctx| {
+                    let name = name.to_string(ctx)?.to_std_string_escaped();
+                    let Some(object) = this.as_object() else {
+                        return Err(js_err(format!(
+                            "srpgstudio: map simulator .{name} was invoked without its receiver"
+                        )));
+                    };
+                    object
+                        .set(JsString::from(format!("__{name}")), JsValue::from(true), false, ctx)
+                        .map_err(|error| js_err(format!("srpgstudio: map simulator .{name}: {error}")))?;
+                    Ok(JsValue::undefined())
+                },
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: map simulator .{name}: {error}"))?;
+    }
+    let open = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, name, ctx| {
+                let name = name.to_string(ctx)?.to_std_string_escaped();
+                Err(js_err(format!(
+                    "srpgstudio: map simulator .{name} is Open: the simulation cost computation \
+                     is not decoded (SATD-srpgstudio-map-scene)"
+                )))
+            },
+            JsValue::from(JsString::from("startSimulation")),
+        ),
+    )
+    .name(JsString::from("startSimulation"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("startSimulation"), open, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: map simulator .startSimulation: {error}"))?;
+    Ok(declared_object(object, map_simulator_get, ctx))
+}
+
+/// The `get` trap of the map simulator object.
+fn map_simulator_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("map simulator", args, ctx)
+}
+
+/// A map-decoration object: `root.getHpDecoration`/`getSymbolDecoration`/
+/// `getIconDecoration`.
+///
+/// The native factories (`0x4659D0` for the HP and symbol decorations, the icon
+/// decoration at `0x426D60`) build an object whose `beginDecoration`…
+/// `endDecoration` pair accumulates shape requests that the engine then
+/// rasterises when the map layer is drawn. The port presents no map
+/// ([`crate::adapter`] `SATD-srpgstudio-map-scene`), so the object models the
+/// data half: every member checks its argument shape and appends the request to
+/// the object's `__ops` string; `endDecoration` marks the upload point. The
+/// rasterisation (the native half) is not done and is recorded.
+pub fn decoration_object(kind: &str, ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    object
+        .set(
+            JsString::from("__ops"),
+            JsValue::from(JsString::from("")),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: decoration .__ops: {error}"))?;
+    let members: [(&str, usize); 11] = [
+        ("beginDecoration", 0),
+        ("endDecoration", 0),
+        ("setFillColor", 2),
+        ("setStrokeInfo", 4),
+        ("addRectangle", 4),
+        ("addGauge", 3),
+        ("addHp", 3),
+        ("setLargeSize", 4),
+        ("addEllipse", 4),
+        ("addObjectType", 4),
+        ("setCounterMax", 1),
+    ];
+    for (name, arity) in members {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |this, args, capture, ctx| {
+                    let (kind, name, arity) = {
+                        let (kind, name, arity) = capture;
+                        let kind = kind.to_string(ctx)?.to_std_string_escaped();
+                        let name = name.to_string(ctx)?.to_std_string_escaped();
+                        (kind, name, arity.as_number().unwrap_or(0.0) as usize)
+                    };
+                    if args.len() != arity {
+                        return Err(js_err(format!(
+                            "srpgstudio: {kind}.{name} takes {arity} argument(s), got {}",
+                            args.len()
+                        )));
+                    }
+                    let mut rendered = name.clone();
+                    for index in 0..arity {
+                        let value = js_int_arg(args, index, &format!("{kind}.{name}"), ctx)?;
+                        rendered.push_str(if index == 0 { "(" } else { "," });
+                        rendered.push_str(&value.to_string());
+                    }
+                    if arity > 0 {
+                        rendered.push(')');
+                    }
+                    let Some(object) = this.as_object() else {
+                        return Err(js_err(format!(
+                            "srpgstudio: {kind}.{name} was invoked without its receiver"
+                        )));
+                    };
+                    let ops = object
+                        .get(JsString::from("__ops"), ctx)
+                        .ok()
+                        .and_then(|value| value.to_string(ctx).ok())
+                        .map(|value| value.to_std_string_escaped())
+                        .unwrap_or_default();
+                    object
+                        .set(
+                            JsString::from("__ops"),
+                            JsValue::from(JsString::from(format!("{ops}{rendered};"))),
+                            false,
+                            ctx,
+                        )
+                        .map_err(|error| js_err(format!("srpgstudio: {kind}.__ops: {error}")))?;
+                    Ok(JsValue::undefined())
+                },
+                (
+                    JsValue::from(JsString::from(kind)),
+                    JsValue::from(JsString::from(name)),
+                    JsValue::from(arity as f64),
+                ),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: {kind}.{name}: {error}"))?;
+    }
+    Ok(declared_object(object, decoration_get, ctx))
+}
+
+/// The `get` trap of a decoration object.
+fn decoration_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("map decoration", args, ctx)
+}
+
+/// `root.getMaterialManager()`: the material manager object (`0x426620`).
+///
+/// The handler copies the interface at `[0x5032B4]`. The stock Setup wrappers
+/// (`OT_AddStatus\AddStatusWindow.js:109`, `ステータスウィンドウ軍別色.js:104`)
+/// call `createImage(material, image)` to pre-build material pictures; the
+/// project material tables and their pixel resolution are not decoded, so the
+/// answer is an opaque image handle that carries the two ids and refuses every
+/// member by name. The voice entry points are the audio leaf's work
+/// (`SATD-srpgstudio-audio`).
+pub fn material_manager(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let create = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(material_create_image),
+    )
+    .name(JsString::from("createImage"))
+    .length(2)
+    .build();
+    object
+        .set(JsString::from("createImage"), create, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: MaterialManager.createImage: {error}"))?;
+    for name in ["voicePlay", "voiceStop"] {
+        open_member_method(
+            &object,
+            "MaterialManager",
+            name,
+            "the voice/material tables are not decoded (SATD-srpgstudio-audio)",
+            ctx,
+        )?;
+    }
+    Ok(declared_object(object, material_manager_get, ctx))
+}
+
+/// The `get` trap of the material manager object.
+fn material_manager_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("MaterialManager", args, ctx)
+}
+
+/// `materialManager.createImage(material, image)`: an opaque image handle.
+///
+/// Both arguments are texts: a material directory name and a file name inside
+/// it (`OT_AddStatus` + `window.png` in `OT_AddStatus\AddStatusWindow.js:77`).
+fn material_create_image(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "MaterialManager.createImage";
+    let mut names = [String::new(), String::new()];
+    for (index, slot) in names.iter_mut().enumerate() {
+        let value = args.get(index).cloned().unwrap_or_default();
+        *slot = value
+            .to_string(ctx)
+            .map(|text| text.to_std_string_escaped())
+            .map_err(|_| js_err(format!("srpgstudio: {method} takes a text at argument {}", index + 1)))?;
+    }
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for (key, value) in [
+        ("__material", names[0].clone()),
+        ("__image", names[1].clone()),
+    ] {
+        object
+            .define_property_or_throw(
+                JsString::from(key),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(JsValue::from(JsString::from(value)))
+                    .writable(false)
+                    .enumerable(false)
+                    .configurable(false),
+                ctx,
+            )
+            .map_err(|error| js_err(format!("srpgstudio: material image {key}: {error}")))?;
+    }
+    Ok(declared_object(object, material_image_get, ctx))
+}
+
+/// The `get` trap of a material image handle.
+fn material_image_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("material image", args, ctx)
+}
+
+
+
 thread_local! {
     /// `(music, sound, voice)` volume slots of the media manager.
     static MEDIA_VOLUMES: std::cell::RefCell<[f64; 3]> = const { std::cell::RefCell::new([255.0; 3]) };

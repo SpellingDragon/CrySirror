@@ -711,20 +711,27 @@ impl SrpgVm {
         Ok(None)
     }
 
-    /// The frame boundary after boot: one `changeScene` at start-up, then the
-    /// native move/draw order at every boundary.
+    /// The frame boundary after boot: `ScriptCall_Setup` once, one
+    /// `changeScene` at start-up, then the native move/draw order at every
+    /// boundary.
     ///
-    /// The scene stack resets to one title record and `ScriptCall_Enter(0, -1)`
-    /// runs once (`0x403660`'s reset, then its `0x46EF50` dispatch). Each 16 ms
-    /// boundary then calls `ScriptCall_Move(sceneType, commandType)` and the two
-    /// scene layers `ScriptCall_Draw(sceneType, 0, -1)` and
-    /// `ScriptCall_Draw(sceneType, 1, commandType)` (`0x404CD7`/`0x404E24`); the
-    /// draw list commits at most one visual diff per boundary. A frame whose
-    /// operations equal the previous frame is static, so the host gets
+    /// The native start-up runs `ScriptCall_Setup` (`0x44B486`) before the
+    /// window is shown; the stock `SetupControl.setup` (`executive\
+    /// executive-scriptcall.js:9`) sizes the graphics formats and initialises
+    /// the singleton controls (the map layer's `UnitRangePanel` asks the
+    /// current session for a map simulator). The scene stack then resets to one
+    /// title record and `ScriptCall_Enter(0, -1)` runs once (`0x403660`'s
+    /// reset, then its `0x46EF50` dispatch). Each 16 ms boundary then calls
+    /// `ScriptCall_Move(sceneType, commandType)` and the two scene layers
+    /// `ScriptCall_Draw(sceneType, 0, -1)` and
+    /// `ScriptCall_Draw(sceneType, 1, commandType)` (`0x404CD7`/`0x404E24`);
+    /// the draw list commits at most one visual diff per boundary. A frame
+    /// whose operations equal the previous frame is static, so the host gets
     /// `WaitForInput`; a frame that changes anything keeps the 16 ms cadence.
     fn present(&mut self, host: &mut dyn HostServices) -> Result<VmYield> {
         if !self.scene_entered {
             self.scene_entered = true;
+            self.run_hook(host, "Setup", &[])?;
             {
                 let mut session = self.session.borrow_mut();
                 scene::change_scene(&mut session.scenes, scene::TITLE_SCENE);
@@ -988,6 +995,11 @@ impl RootDispatch for RootSurface {
             "getSceneController" => Some(self.scene_controller(ctx)),
             "getConfigInfo" => Some(self.config_info(ctx)),
             "getUserExtension" => Some(self.user_extension(ctx)),
+            "getCurrentSession" => Some(self.current_session(ctx)),
+            "getMaterialManager" => Some(self.material_manager(ctx)),
+            "getHpDecoration" | "getSymbolDecoration" | "getIconDecoration" => {
+                Some(self.decoration(member, _args, ctx))
+            }
             "querySoundHandle" => Some(self.sound_handle(_args, ctx)),
             _ => None,
         }
@@ -1124,6 +1136,77 @@ impl RootSurface {
         let session = self.session.borrow();
         let config = session.project_config()?;
         crate::script_js::config_info(config, ctx)
+    }
+
+    /// `root.getCurrentSession()`: the game session object (`0x426660`).
+    ///
+    /// The handler copies the session interface constructed at start-up
+    /// (`0x409F3F`, wrapper vtable `0x4DEB70`) with `AddRef`. The port holds
+    /// that object with no map: `root.openMap` answers false, so the demo entry
+    /// degrades to `NotEnter` and the map layer draws nothing
+    /// (`SATD-srpgstudio-map-scene`).
+    fn current_session(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getCurrentSession")
+            .context("srpgstudio: getCurrentSession is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getCurrentSession is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::game_session(ctx)
+    }
+
+    /// `root.getMaterialManager()`: the material manager object (`0x426620`).
+    ///
+    /// The handler copies the interface at `[0x5032B4]`. The stock Setup
+    /// wrappers pre-build material images through it; the material tables are
+    /// not decoded, so `createImage` answers an opaque handle and the voice
+    /// entry points fail by name (SATD-srpgstudio-audio).
+    fn material_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getMaterialManager")
+            .context("srpgstudio: getMaterialManager is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getMaterialManager is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::material_manager(ctx)
+    }
+
+    /// `root.getHpDecoration`/`getSymbolDecoration`/`getIconDecoration`: the
+    /// map decoration objects.
+    ///
+    /// The handlers build a decoration through the project factory; the port
+    /// models the object's configuration half and presents no map to rasterise
+    /// it into (`SATD-srpgstudio-map-scene`). The declared argument shape is
+    /// enforced here because the object path bypasses [`host_api::call_root`].
+    fn decoration(
+        &self,
+        member: &str,
+        args: &[JsValue],
+        ctx: &mut ScriptContext,
+    ) -> Result<JsValue> {
+        let row = host_api::root_member(member)
+            .with_context(|| format!("srpgstudio: {member} is not in ROOT_MEMBERS"))?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.{member} is {:?}, not Handled",
+            row.status
+        );
+        ensure!(
+            row.args.contains(&args.len()),
+            "srpgstudio: root.{member} takes {:?} argument(s), got {}",
+            row.args,
+            args.len()
+        );
+        for (index, value) in args.iter().enumerate() {
+            ensure!(
+                value.as_number().is_some(),
+                "srpgstudio: root.{member} takes a long at argument {}, got {value:?}",
+                index + 1
+            );
+        }
+        crate::script_js::decoration_object(member, ctx)
     }
 
     /// `root.getUserExtension()`: the `IScriptUserExtension` object (`06.11b`).
@@ -1504,13 +1587,29 @@ mod tests {
             refused.to_string().contains("isSystemSettings"),
             "the refusal names the member: {refused}"
         );
-        // An `Open` row still refuses by name even though its class is declared.
-        let open = scope
-            .eval_code("root.getCurrentSession()")
-            .expect_err("an Open row answers nothing");
+        // The session object answers the members the Setup path and the title's
+        // map layer reach: a simulator whose configuration setters run, a null
+        // map info, and map draw calls that record no operation. The members of
+        // the map scene the port does not step fail by name.
+        let game_session = scope.eval_code("root.getCurrentSession()")?;
+        assert!(game_session.as_object().is_some(), "the session is an object");
+        scope.eval_code("root.getCurrentSession().createMapSimulator().disableRestrictedPass()")?;
+        let map = scope.eval_code("root.getCurrentSession().getCurrentMapInfo()")?;
+        assert!(map.is_null(), "the port opens no map");
+        scope.eval_code("root.getCurrentSession().drawMapSet(0, 0)")?;
+        let refused = scope
+            .eval_code("root.getCurrentSession().getTurnType()")
+            .expect_err("the map-scene members are not declared");
         assert!(
-            open.to_string().contains("getCurrentSession"),
-            "the refusal names the member: {open}"
+            refused.to_string().contains("getTurnType"),
+            "the refusal names the member: {refused}"
+        );
+        let refused = scope
+            .eval_code("root.getCurrentSession().createMapSimulator().startSimulation({}, 4)")
+            .expect_err("the simulation cost computation is not decoded");
+        assert!(
+            refused.to_string().contains("startSimulation"),
+            "the refusal names the member: {refused}"
         );
         let error = scope
             .eval_code("root.getAllResourceHandle()")
