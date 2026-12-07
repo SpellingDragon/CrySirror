@@ -41,7 +41,7 @@
 //! fills); before that install the Lua side has no handlers, as it has none in
 //! the original.
 
-use crate::bindings::{Bindings, MagicPath, ScriptSource};
+use crate::bindings::{Bindings, EventSlot, MagicPath, ScriptSource};
 use crate::host_map::{self, Route, State};
 use crate::pfs::Pack;
 use crate::save;
@@ -586,6 +586,12 @@ impl Machine {
         self.lua.global(name)
     }
 
+    /// The handler registered for one `e:setEventHandler` slot, if any, for
+    /// evidence and diagnostics.
+    pub fn event_handler(&self, slot: EventSlot) -> Option<&str> {
+        self.bindings.event_handler(slot)
+    }
+
     /// `scetween` tracks per message-container id, as the native maps at
     /// `[engine+0x3550]`..`[engine+0x3568]` hold them. The key is the
     /// container id current when the tag ran (`[engine+0x3450]`, empty before
@@ -624,6 +630,10 @@ impl Machine {
         self.now = host.now_ms();
         self.frame = self.frame.wrapping_add(1);
         self.bindings.advance(input, self.now, self.frame);
+        // The engine's frame tick fires the registered `onEnterFrame`
+        // callback once per tick (`0x14f68c`); `step` is that tick here, so
+        // the fire sits between sampling the frame and driving the stream.
+        self.fire_event(EventSlot::EnterFrame)?;
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
         let mut used = 0u32;
@@ -712,6 +722,44 @@ impl Machine {
         frame.at += 1;
         self.item_index += 1;
         Some(item)
+    }
+
+    /// Fires one registered event handler at its real engine seam.
+    ///
+    /// The native trigger looks the registered name up as a Lua global and
+    /// calls it with `(e, argument table)` (`0x146940` builds the table via
+    /// `0x1bc7a0`) and clears the slot only after a successful call
+    /// (`0x14f6d8` for `onEnterFrame`), so one registration fires at most
+    /// once. A missing or non-function global is the native error
+    /// 「指定されたfunctionが見つかりません」(`0x1bc9a6`), which the engine
+    /// logs while keeping the slot; this port fails the step by name instead
+    /// (fail-visible) and likewise keeps the registration — recovery is a
+    /// script fix or a re-registration.
+    ///
+    /// Only [`EventSlot::EnterFrame`] is connected in this leaf; the other
+    /// faces stay stored and are never fired here (⊘ invented events).
+    fn fire_event(&mut self, slot: EventSlot) -> Result<()> {
+        let Some(name) = self.bindings.event_handler(slot).map(str::to_owned) else {
+            return Ok(());
+        };
+        let function = self.lua.global(&name);
+        ensure!(
+            matches!(function, Value::Function(_)),
+            "{}: the registered handler `{name}` is not a Lua global function; the \
+             native trigger reports the missing function and keeps the slot \
+             (0x146940/0x1bc9a6)",
+            slot.name()
+        );
+        let arguments = self.lua.new_table();
+        self.lua
+            .call(
+                &function,
+                vec![self.bindings.object(), Value::Table(arguments)],
+                &mut self.bindings,
+            )
+            .with_context(|| format!("{}: registered handler `{name}` failed", slot.name()))?;
+        self.bindings.take_event_handler(slot);
+        Ok(())
     }
 
     fn run_lua_block(&mut self, item: &Located, bytes: &[u8]) -> Result<()> {

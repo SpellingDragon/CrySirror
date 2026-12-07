@@ -215,19 +215,35 @@ global `tags` in effect.
 ## SATD-artemis-event-callbacks
 
 **Scope and current location.** Rows for the `seton*`/`delon*` pairs
-(`setonclick` … `delondirchg`, 40 names) plus `e:setEventHandler`.
+(`setonclick` … `delondirchg`, 40 names) in `src/host_map.rs`, and the five
+`e:setEventHandler` trigger faces that stay stored but unwired: ClickWait,
+Save, Load, DebugSkip and InputEvent (`src/vm.rs`, `bindings::EventSlot`).
 
-**Detail.** Event registration is a native callback table with no shared
-counterpart; the per-event attribute grammar and dispatch order are
-unestablished. The adapter therefore cannot accept a registration and has no
-placeholder to store it in.
+**Detail.** The `e:setEventHandler` registration face (body 0x1c2f20) is
+closed: the eight table keys write seven engine string slots
+(`[CLua+0x20]+0x3970`..`+0x3a00`, `onClickWait`/`onClickWaitIn` sharing
+`+0x3988`), a registration calls nothing, and `Machine::step` fires
+`onEnterFrame` at its frame seam (`(e, empty table)`, one-shot). Five trigger
+faces remain unwired and are never fired by the adapter: their native trigger
+sites exist (click-wait 0x15c3eb/0x1559b9 and 0x155927, save 0x1cd42a, load
+0x1ce3d9, debugSkip 0x150f96), but the seams they need (`wait` versus the
+native click-wait state `[engine+0xb60]`, the `save`/`load` handlers, the
+`e:debugSkip` open row) are not connected to them, so firing would be an
+invented event. `onInputEvent` has no trigger site anywhere in `.text` ❓ —
+only registration, the property-id 0x54 serialization and teardown read the
+slot. The 40 `seton*`/`delon*` pairs stay Open: their per-event attribute
+grammar and dispatch order are unestablished.
 
-**Remaining work.** Establish the event vocabulary and the dispatch order, then
-map the events the UI framework actually registers onto `InputFrame` and the
-shared UI input surface.
+**Remaining work.** Wire each of the five faces to its seam when that seam
+lands, reusing `Machine::fire_event` (the save/load parameter table shape
+`{file=…}` and every trigger address are recorded in
+`docs/native-api/artemis.md`); establish the 40 pairs' event vocabulary;
+either find an `onInputEvent` trigger or keep the key documented as stored
+but dead.
 
-**Closure evidence.** Each registered event fired from a synthetic input frame
-and observed by the registering script.
+**Closure evidence.** Each registered event fired from its real seam and
+observed by the registering script; for `onInputEvent`, a cited trigger site
+or a recorded negative.
 
 ## SATD-artemis-explicit-unsupported
 

@@ -485,7 +485,7 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:restoreFontCache` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0408 | — | Fails visibly (Open) | native font cache container not established |
 | `e:getScriptBlock` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e041c | — | Fails visibly (Open) | script block model not established |
 | `e:bindSurface` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e042c | — | Fails visibly (Open) | surface binding lifecycle not established |
-| `e:setEventHandler` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0438 | — | Fails visibly (Open) | event handler model not established |
+| `e:setEventHandler` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0438; def 0x1bc061, body 0x1c2f20 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:unbindSurface` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0448 | — | Fails visibly (Open) | surface binding lifecycle not established |
 | `e:bindSurfaceAsync` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0458 | — | Fails visibly (Open) | surface binding lifecycle not established |
 | `e:isLoadingSurface` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e046c | — | Fails visibly (Open) | surface binding lifecycle not established |
@@ -606,7 +606,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `getScriptStack` | 0x3e03f8 | Open: script stack model |
 | `restoreFontCache` | 0x3e0408 | Open: native font-cache container |
 | `bindSurface` | 0x3e042c | Open: surface binding lifecycle |
-| `setEventHandler` | 0x3e0438 | Open: event handler model |
+| `setEventHandler` | 0x3e0438; def 0x1bc061, body 0x1c2f20 | Dispatched: 8 key literals write 7 engine slots; `onEnterFrame` fires at the step seam |
 | `isDown` | 0x3e04bc | Open: Artemis key-code table |
 | `isDownEdge` | 0x3e04b0 | Open: Artemis key-code table |
 | `isUpEdge` | 0x3e04d0 | Open: Artemis key-code table |
@@ -653,6 +653,7 @@ from what stays open.
 | --- | --- | --- | --- |
 | `e:setTagFilter` | name at `exe` 0x3e0394, pushed for `def` at RVA 0x1bc0c5 together with body 0x5c1640 at RVA 0x1bc0c0 | RVA 0x1c1640 | One argument. Its Lua type must be `LUA_TTABLE` (`cmp eax, 5`; otherwise the native message at 0x3e07ac fires). The table is kept on the `CLua` object at member `+0x24` by the luabind object assignment at RVA 0x1bb8e0. `system/adv/var.lua:31-32` installs the empty table `tags` before any handler exists and the framework fills that same table afterwards, so the object keeps a reference, not a snapshot; `tags` is assigned once in the whole script corpus and never rebound. |
 | `e:include` | name at `exe` 0x3e0308, pushed for `def` at RVA 0x1bc151 | RVA 0x1be150 | One string argument (`cmp eax, 4`). The entry is read from the pack and handed to the Lua loader; the body has no extension test, so `system/init.lua` can include `system/csv_windows.tbl` as Lua source. |
+| `e:setEventHandler` | name at `exe` 0x3e0438 (file offset; RVA 0x3e1838), pushed for `def` at RVA 0x1bc061 together with body 0x5c2f20 at RVA 0x1bc05c | RVA 0x1c2f20 | One argument, `LUA_TTABLE` required (`call 0x1c5db0`, `cmp eax, 5` at 0x1c2f64; otherwise the native message「setEventHandlerの引数が不正です」). The body walks the table and compares each string key against eight literals — `onEnterFrame` 0x1c3177, `onClickWait` 0x1c3259, `onClickWaitIn` 0x1c3339, `onClickWaitOut` 0x1c3419, `onSave` 0x1c34d1, `onLoad` 0x1c3589, `onInputEvent` 0x1c3641, `onDebugSkipOut` 0x1c36f9 — and stores each string value in one of seven `std::string` members of the script-engine object (`[CLua+0x20]`): `+0x3970`, `+0x3988`, `+0x39a0`, `+0x39b8`, `+0x39d0`, `+0x39e8`, `+0x3a00`; `onClickWait` and `onClickWaitIn` write the same slot (`+0x3988`). Unknown and non-string keys are skipped silently; a non-string value is the luabind conversion failure (0x1c6660 → 0x1c6738). No I/O, no function check, no callback at registration. The triggers look the name up as a Lua global and call it with `(e, argument table)`, clearing the slot only after success (one-shot): frame tick 0x14f68c (`onEnterFrame`), 0x15c3eb/0x1559b9 (`onClickWaitIn`), 0x155927 (`onClickWaitOut`), 0x1cd42a (`onSave`, `{file=…}`), 0x1ce3d9 (`onLoad`, `{file=…}`), 0x150f96 (`onDebugSkipOut`); `onInputEvent` has no trigger site in `.text` ❓. A missing function logs「指定されたfunctionが見つかりません」(0x1bc9a6) and keeps the slot. The shipped registration is `system/init.lua:219` (one 6-key table, called once). |
 
 **Not established.** The read site of `CLua` member `+0x24` inside the tag
 dispatcher was not isolated: the dispatcher keys its 146 names through a table

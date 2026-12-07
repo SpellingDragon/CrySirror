@@ -6,7 +6,7 @@
 //! `artemis_census`, see `docs/validation/artemis.md`).
 
 use anyhow::{anyhow, Result};
-use crysirror_artemis::bindings::{Bindings, Census, MagicPath, Route, ScriptSource};
+use crysirror_artemis::bindings::{Bindings, Census, EventSlot, MagicPath, Route, ScriptSource};
 use crysirror_artemis::host_map;
 use crysirror_artemis::pfs::{derive_pad, mount, Pack};
 use crysirror_artemis::vm::{Machine, SceneTween, SceneTweenParam};
@@ -347,6 +347,140 @@ fn test_bindings_set_magic_path_rejects_malformed_table() {
         bindings.magic_paths().is_empty(),
         "a refused table writes no key"
     );
+}
+
+/// `e:setEventHandler` (body 0x1c2f20) writes the eight literal keys into the
+/// seven engine slots (`[CLua+0x20]+0x3970`..`+0x3a00`); `onClickWait` and
+/// `onClickWaitIn` share `+0x3988`, and unknown or non-string keys are skipped
+/// silently like the native `next` loop skips them. An empty value clears its
+/// slot (zero-length `std::string` = not registered).
+#[test]
+fn test_bindings_set_event_handler_registers_named_slots() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function event_boot(engine)\n\
+              \te = engine\n\
+              \te:setEventHandler{\n\
+              \t\tonEnterFrame = \"tick\",\n\
+              \t\tonClickWait = \"wait_legacy\",\n\
+              \t\tonClickWaitIn = \"wait_start\",\n\
+              \t\tonClickWaitOut = \"wait_end\",\n\
+              \t\tonSave = \"store\",\n\
+              \t\tonLoad = \"restore\",\n\
+              \t\tonInputEvent = \"input_event\",\n\
+              \t\tonDebugSkipOut = \"exskip_end\",\n\
+              \t\tunknownEvent = \"ignored\",\n\
+              \t\t[1] = \"ignored\",\n\
+              \t}\n\
+              end\n",
+            "event_boot",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings)
+        .expect("definition");
+    let boot = lua.global("event_boot");
+    let event = bindings.object();
+    lua.call(&boot, vec![event], &mut bindings)
+        .expect("the eight literal keys are accepted");
+    assert_eq!(bindings.event_handler(EventSlot::EnterFrame), Some("tick"));
+    assert_eq!(
+        bindings.event_handler(EventSlot::ClickWaitIn),
+        Some("wait_start"),
+        "`onClickWait` and `onClickWaitIn` write one slot; the later literal wins \
+         (the native overwrite order is table-iteration order ❓)"
+    );
+    assert_eq!(bindings.event_handler(EventSlot::ClickWaitOut), Some("wait_end"));
+    assert_eq!(bindings.event_handler(EventSlot::Save), Some("store"));
+    assert_eq!(bindings.event_handler(EventSlot::Load), Some("restore"));
+    assert_eq!(bindings.event_handler(EventSlot::InputEvent), Some("input_event"));
+    assert_eq!(bindings.event_handler(EventSlot::DebugSkipOut), Some("exskip_end"));
+
+    // An empty value clears the slot; the other slots keep their names.
+    let chunk = lua
+        .compile(
+            b"function event_clear(engine)\n\
+              \tengine:setEventHandler{ onEnterFrame = \"\" }\n\
+              end\n",
+            "event_clear",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings)
+        .expect("definition");
+    let clear = lua.global("event_clear");
+    let event = bindings.object();
+    lua.call(&clear, vec![event], &mut bindings)
+        .expect("an empty value is a registration");
+    assert_eq!(
+        bindings.event_handler(EventSlot::EnterFrame),
+        None,
+        "the zero-length name clears the slot"
+    );
+    assert_eq!(bindings.event_handler(EventSlot::Save), Some("store"));
+}
+
+/// Registration refuses what the native body refuses: a non-table argument
+/// (`LUA_TTABLE` check `0x1c2f64`) and a non-string value for a known key
+/// (`0x1c6660` conversion). A refused table writes no slot at all — not even
+/// the valid keys that precede the bad one.
+#[test]
+fn test_bindings_set_event_handler_rejects_bad_arguments() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let probes: [(&[u8], &[&str]); 5] = [
+        (
+            b"function probe(engine)\n  engine:setEventHandler(\"tick\")\nend\n",
+            &["setEventHandler", "table"],
+        ),
+        (
+            b"function probe(engine)\n  engine:setEventHandler()\nend\n",
+            &["setEventHandler", "first argument"],
+        ),
+        (
+            b"function probe(engine)\n\
+              engine:setEventHandler{ onEnterFrame = \"fine\", onSave = 42 }\nend\n",
+            &["onSave", "number"],
+        ),
+        (
+            b"function probe(engine)\n  engine:setEventHandler{ onLoad = true }\nend\n",
+            &["onLoad", "boolean"],
+        ),
+        (
+            b"function probe(engine)\n\
+              engine:setEventHandler{ onInputEvent = string.char(255) }\nend\n",
+            &["onInputEvent", "UTF-8"],
+        ),
+    ];
+    for (source, needles) in probes {
+        let chunk = lua.compile(source, "probe").expect("compiles");
+        lua.call(&chunk, Vec::new(), &mut bindings)
+            .expect("definition");
+        let probe = lua.global("probe");
+        let event = bindings.object();
+        let error = lua
+            .call(&probe, vec![event], &mut bindings)
+            .expect_err("a refused registration is not a silent success");
+        let error = format!("{error:#}");
+        for needle in needles {
+            assert!(error.contains(needle), "expected `{needle}` in: {error}");
+        }
+    }
+    for slot in [
+        EventSlot::EnterFrame,
+        EventSlot::ClickWaitIn,
+        EventSlot::ClickWaitOut,
+        EventSlot::Save,
+        EventSlot::Load,
+        EventSlot::InputEvent,
+        EventSlot::DebugSkipOut,
+    ] {
+        assert_eq!(
+            bindings.event_handler(slot),
+            None,
+            "a refused table wrote a slot ({slot:?})"
+        );
+    }
 }
 
 #[test]

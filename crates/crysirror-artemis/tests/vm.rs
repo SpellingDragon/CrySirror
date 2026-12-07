@@ -12,6 +12,7 @@
 //! capability dispatch through `HostServices` and the 146 + 44 contract
 //! inventory in `host_map`.
 
+use crysirror_artemis::bindings::EventSlot;
 use crysirror_artemis::host_map::{self, Namespace, State};
 use crysirror_artemis::pfs::{Pack, derive_pad, mount};
 use crysirror_artemis::save;
@@ -551,6 +552,111 @@ fn test_vm_reboot_reaches_same_first_wait() {
     assert_eq!(first, VmYield::WaitUntil(NOW));
 }
 
+// ---- 07.16 the onEnterFrame frame seam ------------------------------------
+
+/// Reads a numeric Lua global the fixtures set to a counter value.
+fn counter(machine: &Machine, name: &str) -> i64 {
+    match machine.global(name) {
+        crysirror_lua::Value::Int(value) => value,
+        crysirror_lua::Value::Num(value) => value as i64,
+        other => panic!("`{name}` is {}, not a number", other.type_name()),
+    }
+}
+
+/// `Machine::step` fires a registered `onEnterFrame` once per step.
+///
+/// Registration performs no callback (the native body checks no function and
+/// calls nothing); the frame tick (`0x14f68c`) fires the handler on later
+/// ticks, and the slot is cleared only after a successful call
+/// (`0x14f6d8`), so the stream re-registers before each wait. A step that
+/// consumes several items still fires exactly once. A name with no global
+/// function is the native「指定されたfunction…」error (0x1bc9a6), raised here
+/// by name with the registration kept.
+#[test]
+fn test_vm_enter_frame_handler_runs_each_step() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function event_boot(engine)\n\
+\te = engine\n\
+\tframe_hits = 0\n\
+\tfunction synthetic_tick()\n\
+\t\tframe_hits = frame_hits + 1\n\
+\tend\n\
+end\n\
+function register_tick()\n\
+\te:setEventHandler{ onEnterFrame = \"synthetic_tick\" }\n\
+end\n\
+[/lua]\n\
+[calllua function=\"event_boot\"]\n\
+[calllua function=\"register_tick\"]\n\
+[wait]\n\
+[calllua function=\"register_tick\"]\n\
+[wt]\n\
+[wait]\n\
+[stop]\n",
+    );
+    let mut step_host = host();
+
+    // Step 1 registers; the registration itself fires nothing.
+    let first = machine.step(&mut step_host, Default::default(), 64).expect("first wait");
+    assert_eq!(first, VmYield::WaitForInput);
+    assert_eq!(counter(&machine, "frame_hits"), 0, "registration fired the handler");
+    assert_eq!(machine.event_handler(EventSlot::EnterFrame), Some("synthetic_tick"));
+
+    // Step 2 fires the handler once — not once per consumed item — then the
+    // stream re-registers for the next tick.
+    let second = machine.step(&mut step_host, Default::default(), 64).expect("second wait");
+    assert_eq!(second, VmYield::WaitForInput);
+    assert_eq!(counter(&machine, "frame_hits"), 1, "one step fired the handler twice");
+    assert_eq!(
+        machine.event_handler(EventSlot::EnterFrame),
+        Some("synthetic_tick"),
+        "the stream re-registers after the fire"
+    );
+
+    // Step 3 fires the re-registered handler once more; the successful call
+    // clears the slot and nothing re-registers, so the one-shot slot stays
+    // empty and the stream halts.
+    let third = machine.step(&mut step_host, Default::default(), 64).expect("halt");
+    assert_eq!(third, VmYield::Halted);
+    assert_eq!(counter(&machine, "frame_hits"), 2);
+    assert_eq!(machine.event_handler(EventSlot::EnterFrame), None, "the slot was not cleared");
+
+    // A registered name without a global function fails the step by slot and
+    // function name; the registration survives (native clears only on
+    // success), so the same stop repeats until the script is fixed.
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function event_boot(engine)\n\
+\te = engine\n\
+end\n\
+function register_missing()\n\
+\te:setEventHandler{ onEnterFrame = \"no_such_function\" }\n\
+end\n\
+[/lua]\n\
+[calllua function=\"event_boot\"]\n\
+[calllua function=\"register_missing\"]\n\
+[wait]\n\
+[stop]\n",
+    );
+    let mut missing_host = host();
+    let first = machine.step(&mut missing_host, Default::default(), 64).expect("first wait");
+    assert_eq!(first, VmYield::WaitForInput);
+    let error = machine
+        .step(&mut missing_host, Default::default(), 64)
+        .expect_err("a missing handler function fails the step by name");
+    let error = format!("{error:#}");
+    assert!(error.contains("onEnterFrame"), "{error}");
+    assert!(error.contains("no_such_function"), "{error}");
+    assert_eq!(
+        machine.event_handler(EventSlot::EnterFrame),
+        Some("no_such_function"),
+        "a failed trigger keeps the registration"
+    );
+}
+
 // ---- 07.5b the real boot ---------------------------------------------------
 
 /// One directory snapshot: every path under `root` with its length and
@@ -960,6 +1066,90 @@ fn test_real_boot_passes_magic_path_gate() {
     assert!(
         !stop.contains("setMagicPath"),
         "the boot still stops at the magic-path directive: {stop}"
+    );
+    if let Some(text) = stop.strip_prefix("error:") {
+        let located = text.contains(".lua\"")
+            || text.contains(".iet:")
+            || text.contains(".asb:")
+            || text.contains(".tbl\"");
+        let contract = text.contains(" is Open: ")
+            || text.contains(" is unsupported: ")
+            || text.contains("unknown tag");
+        assert!(
+            located || contract,
+            "the next stop names neither a script location nor a contract: {stop}"
+        );
+    }
+}
+
+/// Gated real boot that continues past the event-handler gate.
+///
+/// Leaf 07.16 recorded the stop: `system/init.lua:219` calls
+/// `e:setEventHandler{…}` while `host_map` kept it Open. With the registration
+/// table handled the boot has to advance past that instruction; the next stop
+/// is printed verbatim as
+/// `boot_passed_set_event_handler=<label>:<executed items>:<next stop>` and
+/// asserted only that the event-handler gate no longer stops the boot. The
+/// same read-only double check as the earlier probes proves the game
+/// directory unchanged.
+#[test]
+fn test_real_boot_passes_set_event_handler_gate() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_set_event_handler_gate: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut first_wait = None;
+    let mut stop = String::new();
+    for _ in 0..256 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
+                first_wait = Some(machine.position().1);
+            }
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_set_event_handler={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+
+    let wait_items = first_wait.expect("the boot reaches the first `[wt]`");
+    assert_eq!(wait_items, 5, "the first `[wt]` of `system/first.iet`");
+    assert!(!stop.is_empty(), "the probe reached no stop");
+    assert!(
+        !stop.contains("setEventHandler"),
+        "the boot still stops at the event-handler directive: {stop}"
     );
     if let Some(text) = stop.strip_prefix("error:") {
         let located = text.contains(".lua\"")
@@ -1397,12 +1587,13 @@ fn artemis_used_surface_contract_complete() {
     ];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
-        "setFlickSensitivity", "setMagicPath", "setTagFilter", "setUseMultiTouch", "var", "tag",
+        "setEventHandler", "setFlickSensitivity", "setMagicPath", "setTagFilter",
+        "setUseMultiTouch", "var", "tag",
     ];
     let open_methods = [
         "bindSurface", "convertEncoding", "debugSkip", "getScriptStack", "getScriptStatus",
         "getScriptWaitReason", "isDown", "isDownEdge", "isUpEdge", "overrideKey",
-        "restoreFontCache", "setEventHandler", "setScriptStatus", "file",
+        "restoreFontCache", "setScriptStatus", "file",
         "random", "debug",
     ];
 

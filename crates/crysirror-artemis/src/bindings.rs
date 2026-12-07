@@ -40,7 +40,10 @@
 //! compares a 200 ms window), `isFileExists` asks the mounted pack, `tag` /
 //! `enqueueTag` queue a native tag for the machine's queue, `setTagFilter`
 //! keeps the handler table the framework then fills (`system/adv/var.lua:31`),
-//! and the input methods read the [`InputFrame`] of the running step.
+//! `setEventHandler` stores handler names in seven VM-scope slots (the
+//! registration never calls them: [`crate::vm::Machine`] fires `onEnterFrame`
+//! at its step seam), and the input methods read the [`InputFrame`] of the
+//! running step.
 
 use crate::host_map;
 use crate::pfs::Pack;
@@ -132,6 +135,71 @@ pub enum MagicPath {
     Unknown { name: String, path: String },
 }
 
+/// One engine event slot `e:setEventHandler` writes.
+///
+/// The native body (`0x1c2f20`) walks its one table argument and stores up to
+/// seven `std::string` members of the script-engine object
+/// (`[CLua+0x20]+0x3970`..`+0x3a00`) from eight literal keys; `onClickWait`
+/// and `onClickWaitIn` both name `+0x3988`, so they share one slot.
+/// Registration performs no I/O, checks no function and calls nothing: each
+/// face looks its slot up when its own native trigger fires and clears it only
+/// after a successful call (one-shot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventSlot {
+    /// `onEnterFrame`, `+0x3970`; fired by the frame tick (`0x14f68c`).
+    EnterFrame,
+    /// `onClickWait` / `onClickWaitIn`, `+0x3988`; fired when the click-wait
+    /// state is entered (`0x15c3eb`/`0x1559b9`).
+    ClickWaitIn,
+    /// `onClickWaitOut`, `+0x39a0`; fired when the click-wait state is left
+    /// (`0x155927`).
+    ClickWaitOut,
+    /// `onSave`, `+0x39b8`; fired by the save routine (`0x1cd42a`) with a
+    /// `{file=…}` argument table.
+    Save,
+    /// `onLoad`, `+0x39d0`; fired by the load routine (`0x1ce3d9`) with a
+    /// `{file=…}` argument table.
+    Load,
+    /// `onInputEvent`, `+0x39e8`; no trigger site exists in `.text` — only
+    /// registration, serialization and teardown read the slot ❓.
+    InputEvent,
+    /// `onDebugSkipOut`, `+0x3a00`; fired when a debug skip stops
+    /// (`0x150f96`).
+    DebugSkipOut,
+}
+
+impl EventSlot {
+    /// The registration keys in the native body's compare order
+    /// (`onEnterFrame` at `0x1c3177` .. `onDebugSkipOut` at `0x1c36f9`).
+    ///
+    /// Two keys name one slot. When both are present `onClickWaitIn` is read
+    /// second and wins: the adapter settles the overwrite order the native
+    /// table iteration leaves undefined ❓.
+    pub const KEYS: [(&'static str, EventSlot); 8] = [
+        ("onEnterFrame", EventSlot::EnterFrame),
+        ("onClickWait", EventSlot::ClickWaitIn),
+        ("onClickWaitIn", EventSlot::ClickWaitIn),
+        ("onClickWaitOut", EventSlot::ClickWaitOut),
+        ("onSave", EventSlot::Save),
+        ("onLoad", EventSlot::Load),
+        ("onInputEvent", EventSlot::InputEvent),
+        ("onDebugSkipOut", EventSlot::DebugSkipOut),
+    ];
+
+    /// The event name the native trigger logs (`[Lua] onEnterFrame %s: %s`).
+    pub const fn name(self) -> &'static str {
+        match self {
+            EventSlot::EnterFrame => "onEnterFrame",
+            EventSlot::ClickWaitIn => "onClickWaitIn",
+            EventSlot::ClickWaitOut => "onClickWaitOut",
+            EventSlot::Save => "onSave",
+            EventSlot::Load => "onLoad",
+            EventSlot::InputEvent => "onInputEvent",
+            EventSlot::DebugSkipOut => "onDebugSkipOut",
+        }
+    }
+}
+
 /// Registered `CLua` methods on the shared Lua and the queue they feed.
 pub struct Bindings {
     source: Arc<dyn ScriptSource>,
@@ -177,6 +245,9 @@ pub struct Bindings {
     /// The `e:setMagicPath` name→prefix table (`std::map` at exe VA 0x8a6d80);
     /// `":name/rest"` paths resolve through it before any pack lookup.
     magic_paths: BTreeMap<String, String>,
+    /// Handlers registered by `e:setEventHandler`, keyed by slot. Only names
+    /// are stored; each face looks its name up when its own trigger fires.
+    event_handlers: BTreeMap<EventSlot, String>,
 }
 
 impl Bindings {
@@ -228,6 +299,7 @@ impl Bindings {
             global_capture: false,
             variables: BTreeMap::new(),
             magic_paths: BTreeMap::new(),
+            event_handlers: BTreeMap::new(),
         }
     }
 
@@ -328,6 +400,31 @@ impl Bindings {
     /// The `e:setMagicPath` table, for diagnostics and evidence tests.
     pub fn magic_paths(&self) -> &BTreeMap<String, String> {
         &self.magic_paths
+    }
+
+    /// Stores one `e:setEventHandler` entry; an empty `name` clears the slot,
+    /// which is the native zero-length `std::string` ("not registered").
+    pub fn set_event_handler(&mut self, slot: EventSlot, name: &str) {
+        if name.is_empty() {
+            self.event_handlers.remove(&slot);
+        } else {
+            self.event_handlers.insert(slot, name.to_string());
+        }
+    }
+
+    /// The handler registered for `slot`, if any.
+    pub fn event_handler(&self, slot: EventSlot) -> Option<&str> {
+        self.event_handlers.get(&slot).map(String::as_str)
+    }
+
+    /// Takes the handler out of `slot`.
+    ///
+    /// The native trigger clears its slot only after a successful call
+    /// (`0x14f6d8` for `onEnterFrame`), so one registration fires at most
+    /// once; a failed call keeps the registration (native「指定された
+    /// functionが見つかりません」, `0x1bc9a6`, skips the clear).
+    pub fn take_event_handler(&mut self, slot: EventSlot) -> Option<String> {
+        self.event_handlers.remove(&slot)
     }
 
     /// Resolve one script path through the magic table.
@@ -644,6 +741,53 @@ impl Host for Bindings {
                     extra.type_name()
                 );
                 self.set_magic_path(&name, &prefix)?;
+                Ok(Vec::new())
+            }
+            "setEventHandler" => {
+                let table = match args.first() {
+                    Some(Value::Table(table)) => *table,
+                    Some(other) => bail!(
+                        "e:setEventHandler takes the registration table as its first \
+                         argument, not a {} value (native body 0x1c2f20 checks LUA_TTABLE \
+                         at 0x1c2f64 and reports「setEventHandlerの引数が不正です」)",
+                        other.type_name()
+                    ),
+                    None => bail!(
+                        "e:setEventHandler takes the registration table as its first \
+                         argument (native body 0x1c2f20 checks LUA_TTABLE at 0x1c2f64)"
+                    ),
+                };
+                // The native body walks the table and compares each string key
+                // against eight literals (0x1c3177..0x1c36f9), skipping unknown
+                // and non-string keys silently. Reading exactly those literals
+                // is that skip, and `get_str` is a raw read like the native
+                // `next` loop (`__index` never runs there either). Values are
+                // collected before any slot is written, so a refused value
+                // leaves the previous registrations untouched.
+                let mut pending: Vec<(EventSlot, String)> = Vec::new();
+                for (key, slot) in EventSlot::KEYS {
+                    match lua.table(table)?.get_str(key) {
+                        Value::Nil => {}
+                        Value::Str(bytes) => {
+                            let name = String::from_utf8(bytes.to_vec()).with_context(|| {
+                                format!(
+                                    "e:setEventHandler: `{key}` is not UTF-8; the slot holds a \
+                                     handler name the trigger looks up"
+                                )
+                            })?;
+                            pending.push((slot, name));
+                        }
+                        other => bail!(
+                            "e:setEventHandler: `{key}` holds a {}, not the handler-name \
+                             string the native value conversion takes (0x1c6660); no slot is \
+                             written",
+                            other.type_name()
+                        ),
+                    }
+                }
+                for (slot, name) in pending {
+                    self.set_event_handler(slot, &name);
+                }
                 Ok(Vec::new())
             }
             "var" => {
