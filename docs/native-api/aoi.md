@@ -1031,9 +1031,36 @@ length/block-size 未知; `dragon.dat`/`dragon.red` field tables 未知.
 Touch has no right button or Esc: the `GameSave`/`SystemWnd` return is the
 native `_AgsKeyTrg & 0x1002` only, so a touch-only host cannot leave the
 windows until a host mapping exists (named at window open; delivery risk).
-The slot confirm/cancel key ids (`0x14`/`0x15`/`0x16`) and the page keys are
-not decoded: the adapter model is select-then-confirm with page 0 only, and
-the `sav_*` entry spellings follow the gate text, not a separate measurement
-(the `ofc_c*` spellings are measured: the retail rows carry `.iph`, 03.16).
+The slot confirm/cancel key ids (`0x14`/`0x15`/`0x16`) are not decoded: the
+adapter model is select-then-confirm over the ten page tabs and the
+hundred-slot table above. Both `sav_*` and `sys_*` entry spellings are
+measured (the retail rows carry `.iph`, 03.17).
+
+### No quick-save or quick-load entry exists (static, 2026-12-07)
+
+The delivery path's 快存/快读 step has no native UI to exercise. The
+enumeration behind that absence:
+
+- `0x421b10` is the only save/load task, and its decoded dispatch sites are
+  exactly two: the title poll `0x40a1a9` entry `+0x08` (`GameSave(0)`, load
+  only) and the Office poll `0x41fc80` keys `work+0x34`/`work+0x38`
+  (`GameSave(1)`/`GameSave(0)`). No third site, key or auto path dispatches
+  it.
+- The only other in-game window, SystemWnd `0x424013`, carries sound items
+  only (`0x424794`–`0x424dd9`; see above) — no save/load entry.
+- The 352/352 script string heaps carry no `sav_*`/`sys_*`/`dragon.sav`
+  reference and the 64 defined opcodes include no save/load op (03.15 §1
+  measurement), so no script-level quick-save can exist either.
+- The `chip.vfs` `sav_*` family is the complete set of save sprites (28 rows,
+  03.17) — there is no second quick-slot window hiding in the assets.
+- The `_AgsKeyRun` bit table has no dedicated quick-save key path: the save
+  windows read `0x1002`/`0x1403` and the poll handlers above branch only on
+  the listed keys.
+
+Conclusion: the quick-save/quick-load delivery step is recorded as a named
+absence, not a modelled feature. The delivery mapping reuses the nearest
+native path (`GameSave` 存/读 via the title `+0x08` load entry or the Office
+`ofc_c02`/`ofc_c03` pair) or stays a named skip; no adapter code is added
+for it (⊘ 冒充菜单).
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->
