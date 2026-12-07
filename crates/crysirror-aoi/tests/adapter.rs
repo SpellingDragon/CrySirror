@@ -969,6 +969,103 @@ fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// The native startup chains the `Title` task without running a script
+/// (`0x9d32` -> `0x409d47` -> `0x409d51`); `0x422d72` opens
+/// `pro.box/pro00.txt` only when the poll dispatches `GameStart`. A boot
+/// configuration that names that script therefore parks it: the title menu
+/// opens first and the dispatch is what executes `pro00`.
+///
+/// The fixture's `pro00` draws `game.iph`, so a startup replay would present
+/// that draw before the title; on the retail copy the same replay runs
+/// `0x38`-opened `pro03` into its `0x70` ground-record rows (delivery boot
+/// error). Both halves are pinned here without game data.
+#[test]
+fn aoi_game_start_script_waits_for_the_title_dispatch() {
+    let dir = title_menu_fixture("deferred-start");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "pro.box".to_string(),
+        entry: "pro00.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the native startup hands the session to the title"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        vm.machine().executed(),
+        0,
+        "the GameStart script must not execute before the title"
+    );
+    assert!(vm.machine().halted(), "the parked script owns no frame");
+    let title = vm.machine().title().expect("the title task runs");
+    assert_eq!(title.phase(), TitlePhase::Scroll);
+    let visuals: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite.asset.relative()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        visuals,
+        ["__aoi/test/tit_a00.iph"],
+        "the first frame is the title scroll paint, nothing from pro00"
+    );
+
+    let frames = drive_title_to_poll(&mut vm, &mut host);
+    assert_eq!(
+        frames, 50,
+        "48 scroll frames, one background frame and one assembly frame"
+    );
+    let press = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    assert_eq!(
+        vm.step(&mut host, press, 16)
+            .expect("the poll dispatches GameStart, which runs pro00"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        vm.machine().executed(),
+        2,
+        "pro00's advance and its 0x52 draw ran after the dispatch"
+    );
+    assert!(
+        vm.machine().office().is_some(),
+        "the GameStart chain allocated the Office task"
+    );
+    let visuals: Vec<String> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite.asset.relative().to_string()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        visuals.iter().any(|asset| asset == "__aoi/test/game.iph"),
+        "the dispatched GameStart ran pro00's draw: {visuals:?}"
+    );
+    eprintln!(
+        "aoi native: parked GameStart script, title menu after {frames} frames, then pro00 ran"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// The halted session still consumes pointer and keys (03.11 gate §4).
 ///
 /// A `0x07 <3>` wait is woken by a `_AgsKeyTrg` bit inside `0x1403` and by a
@@ -1853,5 +1950,98 @@ fn aoi_real_game_start_reaches_the_op_prompt() {
             .iter()
             .map(|choice| choice.address)
             .collect::<Vec<_>>()
+    );
+}
+
+/// The retail delivery configuration boots the title first: detection names
+/// the native `GameStart` script (`pro.box/pro00.txt`), which frame 2 of
+/// `GameStart` opens (`0x422d72`), not a startup script. The session hands
+/// over to the `Title` task, and the poll's dispatch runs `pro00`, whose
+/// `0x38` opens `pro03`; its three `0x70` ground-record rows then write the
+/// session table and the OP `MessageWnd` opens.
+///
+/// Before this pin the adapter replayed `pro00` at startup, `pro03` reached
+/// `0x70` before the title session existed and the boot died with the
+/// named "no title panel" refusal. Gated on `AOI_CENSUS_GAME`; the copy is
+/// read, never written.
+#[test]
+fn aoi_retail_boot_config_starts_at_the_title() {
+    let dir = match crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME")) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("{error}: skipping the retail boot-config replay");
+            return;
+        }
+    };
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "pro.box".to_string(),
+        entry: "pro00.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail copy");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 100_000)
+            .expect("the native startup hands the session to the title"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        vm.machine().executed(),
+        0,
+        "pro00 must not execute before the title"
+    );
+    assert!(vm.machine().halted());
+    let title = vm.machine().title().expect("the title task runs");
+    assert_eq!(title.phase(), TitlePhase::Scroll);
+    assert_eq!(title.territory().entry, "tit_a00.iph");
+    assert_eq!(
+        (title.territory().width, title.territory().height),
+        (640, 1440),
+        "the decoded title surface: {:?}",
+        title.territory()
+    );
+    let frames = drive_title_to_poll(&mut vm, &mut host);
+
+    let click = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    assert_eq!(
+        vm.step(&mut host, click, 100_000)
+            .expect("GameStart runs pro00/pro03 after the title session"),
+        VmYield::WaitForInput,
+        "the OP window owns the session"
+    );
+    assert_eq!(
+        vm.machine().ground().records().len(),
+        3,
+        "pro03's three 0x70 rows write the session ground table: {:?}",
+        vm.machine().ground().records()
+    );
+    let message = vm
+        .machine()
+        .message()
+        .expect("pro00 allocated the MessageWnd task");
+    assert_eq!(
+        message.restore(),
+        0x18d,
+        "pro00's 0x31 offset (code_base + cursor - 1)"
+    );
+    assert_eq!(
+        message
+            .choices()
+            .iter()
+            .map(|choice| choice.address)
+            .collect::<Vec<_>>(),
+        [0x18e, 0x1a0],
+        "the frozen OP options"
+    );
+    eprintln!(
+        "aoi native: retail boot config parked pro00, title after {frames} frames, then \
+         pro00/pro03 wrote {} ground rows and opened the window at {:#x}",
+        vm.machine().ground().records().len(),
+        message.restore()
     );
 }

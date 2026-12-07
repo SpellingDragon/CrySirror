@@ -53,9 +53,9 @@ could not be obtained statically is written as 未知.
 - Opcode `0x0A` carries a comparison whose operand layout depends on the first
   operand's tag; the exact rule is recorded in `census::ends`, not assumed.
 - The script header is `AOIEV8\0\0` + u32 code length + u32 string count, then
-  the code section followed by a NUL-terminated Shift-JIS string heap. The
+  the code section followed by a NUL-terminated GBK string heap. The
   declared string count matched the heap in 352/352 scripts.
-- Message text comes from the script string heap (31,273 non-ASCII Shift-JIS
+- Message text comes from the script string heap (31,273 non-ASCII GBK
   strings; the 10,113 ASCII strings are resource names such as `ev906a0.iph`).
   A separate text file and a text table in `dragon.sav` were not found: 未知
   for any other source.
@@ -89,10 +89,14 @@ classes are marked: **static** = read out of `Dragon.exe`/`AGS.dll`,
 
 ### The title frame is not a script draw (static)
 
-- The title is a native task: `0x409d32` → `0x409d51` calls
+- The title is a native task: `0x409d32` → `0x409d47` → `0x409d51` calls
   `_AgsTaskAllocChild@20(work, "Title", 0x60, 0x409d74, &out)` with a 96-byte
   work block; `0x409d74` deletes a territory and calls
-  `_AgsTerritoryChangeEffect@8(0xb, 0xffff)`.
+  `_AgsTerritoryChangeEffect@8(0xb, 0xffff)`. The startup body (`0x9d32`) only
+  calls `0x25049` (engine init) and installs `0x409d47` as the next frame; no
+  `0x402334` call exists on that path, so **no script runs before the title**.
+  The `Title` init frame (`0x409d92`) itself calls `_AgsTaskGroundWorkGet` and
+  `0x22db0` (the ground reset) before painting.
 - The title images live in that routine's literal pool
   (`0x469b4`–`0x46b44`): `tit_a00.iph` … `tit_a05.iph`, `tit_b00.iph` …
   `tit_b21.iph`, `logoani.iph`, `NC0101.aog`, `se003.wav`, `se004a.wav`,
@@ -109,10 +113,11 @@ classes are marked: **static** = read out of `Dragon.exe`/`AGS.dll`,
 
 - `0x422ce0` allocates a task: `_AgsTaskAllocChild@20(…, "GameStart", 4, 0x422d0e, &handle)`.
 - `0x422d72` (that task's body) calls `0x402334(work, "pro.box", 0, 0)`, the
-  shared script-open helper. So the first executed script is
-  `box.vfs/pro.box`, entry `pro00.txt`. Recorded as **推断** for the ordering
-  ("pro.box runs first because the GameStart task starts it"), not for the
-  call itself, which is direct.
+  shared script-open helper. So the first script the game opens is
+  `box.vfs/pro.box`, entry `pro00.txt` — opened by the title menu's
+  `GameStart` dispatch, after the startup already chained the `Title` task.
+  Recorded as **推断** for the ordering, not for the call itself, which is
+  direct.
 
 ### Script loader shape (static, matches the census)
 
@@ -155,7 +160,7 @@ handler addresses are in [the 03.4 section](#opcode-status-034).
 | `0x4a` | `0x40422c` → `0x405589` | copy a 24-byte record into script slot `op1` (bound 30, table `gw+0x3204`) |
 | `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | territory create/change (argument meaning unknown) |
 | `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` (draw) |
-| `0x30` `0x32` `0x35` `0x81` | `0x403d7c` … → `0x405d08` | `_AgsSpriteCreatFile@16` (load a sprite by name) |
+| `0x30` `0x32` `0x35` `0x81` | `0x403d7c` … → `0x405d08` | string-buffer append (message/status text); the SP.1 "load a sprite by name" reading is superseded by 03.13 |
 
 ### Stop point at SP.1 (behaviour, superseded by 03.4)
 
@@ -227,8 +232,10 @@ The four items below were closed by 03.4; see
   carries (recorded verbatim, not interpreted).
 - ~~未知: the unit of the `0x07` wait value~~ — 推断 (ms assumed), see 03.4.
 - 未知: the 24-byte script-slot record layout beyond its leading name pointer.
-- 未知: text encoding of the string heap (raw bytes are preserved; Shift-JIS
-  and GBK both decode the retail copy partially).
+- ~~未知: text encoding of the string heap~~ — measured in 03.13: all 31,273
+  non-ASCII strings of the 352 scripts decode with `encoding_rs::GBK` and zero
+  replacement errors, while Shift-JIS fails on 22,834 of them. `Script::text`
+  decodes GBK; the raw bytes stay in `Script::strings`.
 
 ## Archive and media layer (SP.2)
 
@@ -321,10 +328,10 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x26` | `0x403ad9` | handled | flag byte `= 0xff` |
 | `0x27` | `0x403b02` | handled | flag byte `= 0` |
 | `0x28` | `0x403b2b` | handled | `dest = _AoiRandom(a, b)` (deterministic local generator) |
-| `0x30` | `0x403d7c` | open | string operand into the engine task builder (`<u>`/`\n`) |
-| `0x31` | `0x403dea` | open | `0x407af0` allocates a child task from the accumulated strings |
-| `0x32` | `0x403cf5` | open | string operand; second string kept for the task |
-| `0x33` | `0x403ee7` | open | u32 + two strings; pushes onto the `ctx+0xf0` list (bound 10) |
+| `0x30` | `0x403d7c` | handled | `0x405d08`: append `<u>` + line + `</u>` to the message buffer |
+| `0x31` | `0x403dea` | handled | `0x407af0` allocates the `MessageWnd` task from the accumulated buffer; `code_base+cursor-1` (`0x403df3`) is the restore address |
+| `0x32` | `0x403cf5` | handled | speaker into buffer A and the voice reference into the interpreter field |
+| `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the option text joins the buffer with `<u>` |
 | `0x38` | `0x4040dc` | handled | `0x402334(src, name, entry, 0)` opens a script frame |
 | `0x39` | `0x4041e8` | open | reopen the calling script (`0x401f90` → `0x402334`) |
 | `0x40` | `0x40428f` | open | `_AgsSoundBgmPlay@4` by track number; no asset path derivable |
@@ -341,7 +348,7 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x64` | `0x404aca` | open | `0x4074b2(string, a..e)`; defined, unused by this game |
 | `0x65` | `0x404c05` | open | `0x407a25(u32)`; defined, unused by this game |
 | `0x66` | `0x404c32` | open | `0x407a3f(name)` sets a flag from the sprite table |
-| `0x70` | `0x404c9d` | handled | `0x4187c8`: create a ground row (name + three `_AoiMathLimit`-clamped attributes); refused by name before the title panel is assembled |
+| `0x70` | `0x404c9d` | handled | `0x4187c8`: create a ground row (name + three `_AoiMathLimit`-clamped attributes) in `ground+0x33a0`; the adapter refuses by name before the title session exists |
 | `0x71` | `0x404d8a` | handled | `0x4188d2`: count the ground rows carrying a name |
 | `0x72` | `0x404de8` | open | `0x41d630` with no operands: allocate the `MonsterSucceed` task; recorded |
 | `0x73` | `0x404df9` | open | `0x41ebb2(string)` |
@@ -351,13 +358,13 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x77` | `0x404f1e` | handled | `0x41894f`: read the three attributes by name (-1 when no row carries it) |
 | `0x78` | `0x404fe7` | open | `0x418a06(u32×3)` accumulates `+0x18`/`+0x14` and takes the maximum; defined, unused by this game |
 | `0x80` | `0x405090` | open | `0x423809` clears the `ctx+0x46e2c` table |
-| `0x81` | `0x40509a` | open | `0x423a1c(name)` stores a name in the work block |
+| `0x81` | `0x40509a` | handled | `0x405d08` append, then `0x423a1c` copies the 100-byte status message to `ground+0x3f588` |
 | `0xe0` | `0x40513b` | handled | `_AgsTaskFreeChildAll@4(0)` → drop the nested script frames |
 | `0xe1` | `0x40514f` | open | `_CTaskMoviePlay@16(name,0x1002,0,0)`: Indeo 5, no shared decoder (ADR 0105) |
 | `0xe2` | `0x405198` | open | `0x413440(value, name)` |
 | `0xe3` | `0x4051f5` | open | value form of `0x4051f5` |
 
-Status tally over the 52 listed defined opcodes: 27 handled, 25 open (24
+Status tally over the 52 listed defined opcodes: 32 handled, 20 open (19
 captured in `Machine::unmapped()`, the movie call `0xe1` refused by name);
 `0x63`/`0x64`/`0x65`/`0x71`/`0x78` are defined but unused by this game. The
 remaining 12 defined opcodes are unused as well, so they decode only if they
@@ -416,6 +423,35 @@ which is a native no-op, not a fabricated task.
 `0x39` (`0x4041e8`) calls `0x401f90(src, ctx)` for the name and reopens it; one
 occurrence in the whole copy, recorded.
 
+### The startup chain runs no script (static, 2026-12-07)
+
+`0x409d32` is the frame the startup installer `0x9bc5` chains
+(`_AgsTaskChangeNext(0x409d32)`): it calls `0x25049` and
+`_AgsTaskChangeNext(0x409d47)`; `0x409d47` calls `0x409d51`, which allocates
+the `Title` task. No `0x402334` (script open) appears on
+`0x9d32` → `0x9d47` → `0x9d51`, so `pro.box/pro00.txt` is **not** a startup
+script: it is opened by `GameStart` frame 2 (`0x422d72`) after the title menu
+dispatches `GameStart`. The adapter's boot configuration names that script
+(`native::BOOT_CONTAINER`/`BOOT_ENTRY`) and parks it
+(`vm::Machine::park_game_start`): the first `step` hands the session to the
+title, and the dispatch runs the script through `begin_new_game`. A
+configuration naming any other container/entry is a replay stand-in whose
+halt chains the title.
+
+### `0x70` writes the session ground table (static, 2026-12-07)
+
+`0x404c9d` evaluates `<name> <a1> <a2> <a3>` and calls `0x4187c8`:
+`_AgsTaskGroundWorkGet` (IAT `0x4420ec`) → scan the 500 × `0x1e8` rows at
+`ground+0x33a0` for the first free occupied byte → `0x167ab` copies the name
+into the row (name table `ground+0x47860`; an unknown name zeroes the row and
+returns 0, a silent native no-op) → `_AoiMathLimit` clamps the three
+attributes into `+0x1d9`/`+0x1da`/`+0x1db` → the visual's `+0x200` display
+byte is set. The handler reads no title-panel state; `0x71` (`0x4188d2`)
+counts rows by name and `0x77` (`0x41894f`) reads the three attributes (-1
+when absent) on the same block. The adapter's `menu_ready` refusal is a
+direct-replay guard (a replay that bypasses the native startup has no title
+session), not a native precondition of the opcode.
+
 ### `GameStart` is a three-frame task chain (static, 03.12)
 
 `0x422ce0(arg)` calls `_AgsTaskAllocChild@20(init=0x422d0e, teardown=0,
@@ -471,9 +507,68 @@ predicate: while `counter < v || v < 0`, a
 predicate increments a counter and no call site establishes a time factor.
 The adapter keeps `v`, the three masks and the counter in `vm::Machine`, yields
 `VmYield::WaitForInput` once per tick and re-evaluates the predicate at the top
-of every `step`; the state is part of the `AOIVMS2` snapshot. All 244 retail
+of every `step`; the state is part of the `AOIVMS4` snapshot. All 244 retail
 `0x07` instructions use an immediate, so no variable wait exists in this copy.
 The earlier "milliseconds assumed" reading is superseded by this section.
+
+### Message window and first line (static + behaviour, 03.13)
+
+Design gate: leaf 03.13 (frozen 2026-12-07). Classes as above: **static** from
+`Dragon.exe`/`AGS.dll`, **behaviour** from a run of this crate over the retail
+copy (read-only), **未知** where not established.
+
+- Encoding: all 31,273 non-ASCII string-heap strings of the 352 scripts decode
+  with `encoding_rs::GBK` and zero replacement errors; Shift-JIS fails on
+  22,834 of them. `archive::Script::text` decodes GBK and the raw bytes stay in
+  `Script::strings` (`aoi_real_message_heaps_decode_as_gbk`, gated on
+  `AOI_CENSUS_GAME`).
+- `0x30 <str>` (`0x403d7c` -> `0x405d08`): append `<u>` + line + `</u>` to the
+  lazy message buffer. `0x32 <speaker> <voice>` (`0x403cf5`): the speaker joins
+  buffer A and the voice reference lands in the interpreter field. The retail
+  spelling is `!`-prefixed (`!EA0773` in `ev0002.txt`) and `voiceD.vfs` carries
+  `EA0773.aog`; `archive::Mount::voice_path` applies that data-measured naming
+  rule (loader code not decoded).
+- `0x33 <u32 restore address> <str> <v2> <v3>` (`0x403ee7`): append the option
+  text to the same buffer and push the restore address and the two tagged
+  values onto `interp+0xf0`/`+0x11c`/`+0x144` (three parallel arrays, bound 10:
+  `0x403ff1` reads `interp+0x118 >= 0x0a`). Absent `v2`/`v3` take 0/1. The
+  census layout `0x33 => [W,V,V]` was one tagged value short; both
+  `census::layout` and `Machine::layout` now use `[W,V,V,V]`. Retail 306/306
+  are `(str, absent, absent)`, so the byte count is unchanged and all 352 code
+  sections still segment exactly.
+- `0x31` (`0x403dea`): the restore address is `code_base + cursor - 1`
+  (`0x403df3`); the interpreter cursor is already past the opcode, so this is
+  the `0x31` offset. `0x407af0` allocates the `MessageWnd` task (init
+  `0x407d14`, teardown `0x407ca4`, size `0xe4`) and the script task waits.
+  Retail `pro00` has the `0x31` at `0x18d`, option targets `0x18e`/`0x1a0` and
+  its fall-through at `0x18e`, so the confirmation continues at the follower.
+- `MessageWnd` (`0x407dd0`): `_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002`
+  confirms; `ground+0x47601` is the "text displayed" byte and `ground+7`
+  values 1..4 dispatch through `0x408816` (four targets and the restore
+  write-back point not decoded, 未知). `native::MessageTask` publishes each
+  buffered row through the shared text service (`Visual::Text` under
+  `SIMPLE_TEXT_LAYOUT`, face `SimHei` from the 「黑体/宋体」 table at
+  `AGS.dll:0x10027bf8/0x10027c08`); it does not port the GDI
+  `CreateFontA`/`ExtTextOutA` path. The game ships no font asset, so the host
+  catalogue supplies the CJK face — a named Android delivery risk.
+- `0x81 <str>` (`0x40509a`): `0x405d08` append, then `0x423a1c`
+  `_AoiStrncpy(ground+0x3f588, ptr, 0x64)`; `OfficeTarget` (`0x420259`/
+  `0x420290`) turns it into a `_AgsSpriteCreatText` sprite. The adapter keeps
+  the 100-byte string in `ui::Ground` and publishes a shared-text node under
+  one scene id.
+- Frozen first line (static + behaviour): on a new save (`flag 0x0006` clear)
+  `pro00`'s `0x18d` window shows the OP question with options `0x18e`/`0x1a0`;
+  with `flag 0x0006` set `ev0002.txt` opens and its first line is the speaker
+  "库" line backed by `!EA0773`. `aoi_real_game_start_reaches_the_op_prompt`
+  (gated) runs the retail `GameStart` chain into that window: restore `0x18d`,
+  options `[0x18e, 0x1a0]`, three rows.
+- Model geometry (native 未知): the `MessageWnd` rectangle and its five sprites
+  (`work+0x24..0x34`) are not decoded; rows are laid out as a bottom strip
+  (x 16, width 608, first row y 336, 24 px per row) and the OfficeTarget strip
+  at y 456. This is the adapter's model, like the panel hit extents.
+- Still open: the option hit geometry, `0x408816`'s four targets, the
+  typewriter reveal (`ground+0x47601` is set at open here), `0x405d08`'s
+  `&`/`s` markup handling, and the voice stop at teardown.
 
 ## Syscall inventory (03.5)
 
@@ -497,21 +592,21 @@ observable (debug-only output).
 | `_AgsFreamCountGet` | `_AgsFreamCountGet@0` | `0x4051f5` | Frame counter | Open | no host clock tie-in for 0xe3 yet | 0xe3 |
 | `_AgsHinstGet` | `_AgsHinstGet@0` | `0x405fec` | Instance handle | Open | window handle has no VM meaning | 0x52 0x53 |
 | `_AgsHwndGet` | `_AgsHwndGet@0` | `0x405fec` | Window handle | Open | window handle has no VM meaning | 0x52 0x53 |
-| `_AgsKeyCnt` | `_AgsKeyCnt@0` | `0x407af0` | Key hold count | Handled | `vm::Machine` input block `+0x2c`; the `+0x14` gate lock reads 0 | 0x31 |
-| `_AgsKeyTrg` | `_AgsKeyTrg@0` | `0x41ed84` | Key trigger state | Handled | `vm::Machine` input block `+0x28`; the `+0x14` gate lock reads 0 | 0x75 |
+| `_AgsKeyCnt` | `_AgsKeyCnt@0` | `0x407af0` | Key hold count | Handled | `vm::Machine` input block `+0x2c`; the `0x407dd0` MessageWnd confirm and the `+0x14` gate lock read the same word | 0x31 |
+| `_AgsKeyTrg` | `_AgsKeyTrg@0` | `0x41ed84` | Key trigger state | Handled | `vm::Machine` input block `+0x28`; the `0x407dd0` MessageWnd confirm and the `+0x14` gate lock read the same word | 0x31 0x75 |
 | `_AgsKeyWheel` | `_AgsKeyWheel@0` | `0x407af0` | Wheel delta | Open | `InputFrame` carries no wheel channel; recorded | 0x31 |
 | `_AgsSoundBgmPlay` | `_AgsSoundBgmPlay@4` | `0x40428f` | Play a BGM track by number | Open | track number has no derivable asset path; recorded | 0x40 |
 | `_AgsSoundBgmSet` | `_AgsSoundBgmSet@4` | `0x423a1c` | Set the BGM track | Open | track number has no derivable asset path | 0x81 |
 | `_AgsSoundBgmStop` | `_AgsSoundBgmStop@0` | `0x4042be` | Stop BGM | Handled | `Command::StopAudio` channel 0 | 0x41 |
 | `_AgsSoundBgmVolumeGet` | `_AgsSoundBgmVolumeGet@4` | `0x423a1c` | Read BGM volume | Open | volume state not modelled | 0x81 |
 | `_AgsSoundBgmVolumeSet` | `_AgsSoundBgmVolumeSet@8` | `0x423a1c` | Set BGM volume | Open | `Command::SetAudioGain` exists but the operand meaning is open | 0x81 |
-| `_AgsSoundWavePlayFile` | `_AgsSoundWavePlayFile@8` | `0x4042c9` | Play a wave file | Handled | `Command::PlayAudio` channel 1; a `se%03d.wav` one archive carries publishes `__aoi/<stem>/<entry>`, an unbacked name stays bare | 0x42 |
+| `_AgsSoundWavePlayFile` | `_AgsSoundWavePlayFile@8` | `0x4042c9` | Play a wave file | Handled | `Command::PlayAudio` channel 1; a `se%03d.wav` one archive carries publishes `__aoi/<stem>/<entry>`, an unbacked name stays bare; the `0x31` MessageWnd plays the `0x32` voice (`!stem` -> `<stem>.aog`) on the same channel | 0x31 0x42 |
 | `_AgsSoundWavePlayPermitOff` | `_AgsSoundWavePlayPermitOff@4` | `0x423a1c` | Close the wave play gate | Open | gate state not modelled | 0x81 |
 | `_AgsSoundWavePlayPermitOn` | `_AgsSoundWavePlayPermitOn@4` | `0x423a1c` | Open the wave play gate | Open | gate state not modelled | 0x81 |
 | `_AgsSoundWaveStop` | `_AgsSoundWaveStop@4` | `0x407af0` | Stop a wave channel | Open | channel ids of the native mixer are not mapped | 0x31 |
 | `_AgsSoundWaveVolumeSet` | `_AgsSoundWaveVolumeSet@8` | `0x423a1c` | Set wave volume | Open | volume state not modelled | 0x81 |
 | `_AgsSpriteCreatFile` | `_AgsSpriteCreatFile@16` | `0x405fec` | Create a sprite from a file | Handled | shared `aoi/iph` decode through `media::load_image` | 0x30 0x31 0x32 0x33 0x52 0x53 0x62 0x66 0x70 0x72 0x73 0x74 0x75 0x76 0x77 0x80 0x81 0xe2 |
-| `_AgsSpriteCreatText` | `_AgsSpriteCreatText@24` | `0x405fec` | Create a sprite from text | Open | text layout belongs to the shared text service; operands open | 0x52 0x53 |
+| `_AgsSpriteCreatText` | `_AgsSpriteCreatText@24` | `0x405fec` | Create a sprite from text | Open | the `0x31` message window publishes shared `Visual::Text` nodes; the native GDI sprite call itself and its dialogue-window caller stay open | 0x52 0x53 |
 | `_AgsSpriteDelete` | `_AgsSpriteDelete@4` | `0x405fec` | Delete a sprite | Open | no retained scene node to remove yet | 0x52 0x53 |
 | `_AgsSpriteDeleteLump` | `_AgsSpriteDeleteLump@8` | `0x405fec` | Delete a sprite range | Open | no retained scene node to remove yet | 0x52 0x53 |
 | `_AgsSpriteFullScreen` | `_AgsSpriteFullScreen@4` | `0x423a1c` | Full-screen sprite flag | Open | flag state not modelled | 0x81 |
@@ -603,9 +698,12 @@ rewritten, and a session that imports no save starts them zeroed.
   fields `0x70`/`0x71`/`0x77` touch: name (`+0x1c8`, exact compare) and the
   three `_AoiMathLimit`-clamped attributes (`+0x1d9`..`+0x1db`). `0x70` creates
   a row, `0x71` counts by name, `0x77` reads the attributes (-1 when absent).
-- The record table and the panel belong to the `Title` task's work block in this
-  adapter: a script `0x70`/`0x71`/`0x77` that arrives before the assembly
-  segment ran fails by name instead of touching a fabricated empty table.
+- The record table is the session's **ground work block** (`_AgsTaskGroundWorkGet`),
+  not the `Title` task's panel: `0x70`/`0x71`/`0x77` never read panel state
+  (see [the `0x70` section](#0x70-writes-the-session-ground-table-static-2026-12-07)).
+  The adapter's refusal when no title session has run is its direct-replay
+  guard — a replay that bypasses the native startup has no session ground —
+  not a native precondition of the opcode.
 - `_MTaskAgsexButtonRun`'s hit rectangle was not located (design gate §7), so
   the adapter tests the decoded `ImageSurface` extent stacked in entry order.
   This is a model, not the native geometry.

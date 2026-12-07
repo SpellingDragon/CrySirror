@@ -7,12 +7,17 @@
 //! as `Command::PutVisual` after the shared `aoi/iph` decoder ran, and audio as
 //! `Command::PlayAudio`/`StopAudio`.
 //!
-//! The boot path is the native one measured for SP.1: a configured boot script
-//! runs first, and once it runs off its code section [`AoiVm::step`] allocates
-//! [`crate::native::TitleTask`] and drives its four-segment chain one frame per
-//! call. A `GameStart` dispatch is the native three-frame chain (`0x422d0e`
-//! reset, `0x422d72` opens `pro.box/pro00.txt`, `0x422d62` allocates the
-//! `Office` task and frees `GameStart`); the [`crate::native::OfficeTask`]
+//! The boot path follows the native startup: `Dragon.exe`'s first task chain
+//! (`0x9d32` -> `0x409d47` -> `0x409d51`) allocates the [`crate::native::TitleTask`]
+//! without opening a script, and [`AoiVm::step`] drives its four-segment chain
+//! one frame per call. A configuration that names the native `GameStart`
+//! script (`pro.box/pro00.txt`, opened by `0x422d72`) is parked
+//! ([`crate::vm::Machine::park_game_start`]) until the title menu dispatches
+//! `GameStart`; any other configured script is replayed as the boot stand-in
+//! and the chain starts on the step that ends it. A `GameStart` dispatch is
+//! the native three-frame chain (`0x422d0e` reset, `0x422d72` opens
+//! `pro.box/pro00.txt`, `0x422d62` allocates the `Office` task and frees
+//! `GameStart`); the [`crate::native::OfficeTask`]
 //! init draws the in-game frame and its second frame opens the numeric slot
 //! script (`ev0000.box/ev0000.txt`). The first in-game text is the native
 //! `MessageWnd` (`0x31`, [`crate::native::MessageTask`]): the machine holds
@@ -45,7 +50,11 @@ pub const ENGINE_ID: &str = "aoi";
 pub struct Config {
     /// Game directory that holds the `*.vfs` archives. Read-only.
     pub root: String,
-    /// BOX8 container opened at boot (`0x402334` first argument).
+    /// BOX8 container (`0x402334` first argument). When this and `entry`
+    /// name the native `GameStart` script (`native::BOOT_CONTAINER`/
+    /// `BOOT_ENTRY`) the script is parked until the title menu dispatches
+    /// `GameStart`; any other pair is replayed as a boot script whose halt
+    /// chains the `Title` task.
     pub container: String,
     /// Entry inside that container (`0x4024b7` index 0 in the native boot).
     pub entry: String,
@@ -94,7 +103,18 @@ impl AoiVm {
         let script = mount
             .script(&config.container, &config.entry)
             .with_context(|| format!("boot script {}/{}", config.container, config.entry))?;
-        let machine = Machine::load(script)?;
+        let mut machine = Machine::load(script)?;
+        // The native startup task chain (`0x9d32` -> `0x409d47` -> `0x409d51`)
+        // chains the `Title` task before any script runs. A configuration that
+        // names the script `GameStart` frame 2 opens (`0x422d72`,
+        // `pro.box/pro00.txt`) is that payload, not a startup script: parking
+        // it makes the first step hand the session to the title, and the
+        // `GameStart` dispatch runs it through `begin_new_game`.
+        if config.container == crate::native::BOOT_CONTAINER
+            && config.entry == crate::native::BOOT_ENTRY
+        {
+            machine.park_game_start();
+        }
         Ok(Self {
             client,
             mount,
@@ -256,9 +276,10 @@ impl VmAdapter for AoiVm {
                 };
             }
             if !self.title_begun {
-                // The boot script ended where the native boot chains the
-                // `Title` task, so this is the one hand-over: the scroll paint
-                // goes out here and the session stays up.
+                // No script owns the session: the boot stand-in ended, or the
+                // native `GameStart` script was parked at startup. This is
+                // the one hand-over: the scroll paint goes out here and the
+                // session stays up.
                 self.machine
                     .begin_title(host, &self.mount, self.client)
                     .map_err(|error| {

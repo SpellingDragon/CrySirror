@@ -10,14 +10,21 @@ VFS version `0x0101`, BOX8 bodies as XOR-`0x5F` ciphertext and event scripts as
 
 ## Entry point
 
-`Dragon.exe` allocates the `GameStart` task at `0x422ce0`; its frame 2 body
-`0x422d72` calls `0x402334(work, "pro.box", 0, 0)`, so `GameStart` opens
-`box.vfs/pro.box`, entry `pro00.txt`. `native::game_start` opens exactly that
-pair and `adapter::AoiVm::dispatch` implements the three-frame chain: frame 1
+`Dragon.exe`'s startup task chain (`0x9d32` -> `0x409d47` -> `0x409d51`)
+allocates the native `Title` task without opening a script, and the title menu
+is the session's first face. `Dragon.exe` allocates the `GameStart` task at
+`0x422ce0` when the poll dispatches it; its frame 2 body `0x422d72` calls
+`0x402334(work, "pro.box", 0, 0)`, so `GameStart` opens `box.vfs/pro.box`,
+entry `pro00.txt`. `native::game_start` opens exactly that pair and
+`adapter::AoiVm::dispatch` implements the three-frame chain: frame 1
 (`0x422d0e`) resets the ground block and stores `+0x4704c=0x0a`,
 `+0x47298=2`, `+0x475fc=1`; frame 2 opens `pro00`; frame 3 (`0x422d62`)
 allocates the `Office` task. A `pro00` script that runs off its code section no
-longer ends the session.
+longer ends the session. A configuration that names this `GameStart` script
+(the retail detection config) parks it
+(`Machine::park_game_start`) so the title starts on the first step; any other
+configured script is replayed as a boot stand-in and the title starts on the
+step that ends it.
 
 The title is **not** a script draw: `0x409d32` allocates a native `Title` task
 whose body loads `tit_a00..a05.iph`, `tit_b00..b21.iph` and `logoani.iph` from
@@ -26,9 +33,8 @@ its literal pool, and no script string heap references any of them.
 `0x409d92` (640x1440 territory, `PointAdjust(0,n*10)` for 48 frames),
 background `0x409eaf`, assembly `0x409f11` (five title buttons and the twelve
 `_MTaskAgsexButtonEntrySp` panel slots) and poll `0x40a1a9` (hit entry
-dispatch). `adapter::AoiVm::step` starts the chain on the step that ends the
-boot script and then runs one segment frame per call, consuming the host
-`InputFrame` through `vm::Machine`'s AGS.dll input block.
+dispatch). `adapter::AoiVm::step` drives one segment frame per call, consuming
+the host `InputFrame` through `vm::Machine`'s AGS.dll input block.
 
 The `GameStart` poll dispatch runs the `pro00` script task, then allocates
 `native::OfficeTask`: init `0x41f1ac` draws the 640×480 `ofc_a00.iph`

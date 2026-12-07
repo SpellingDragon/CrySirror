@@ -28,7 +28,7 @@
 //! | `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | territory create/change (operand meaning open) |
 //! | `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` |
 //! | `0x60`..`0x66` | `0x404852`..`0x404c32` | text/asset calls into `0x407264`, `0x42354e`, `0x4237c8`, `0x4074b2`, `0x407a25`, `0x407a3f` |
-//! | `0x70` `0x71` `0x77` | `0x404c9d` `0x404d8a` `0x404f1e` | ground record table (`0x4187c8`/`0x4188d2`/`0x41894f`), title-menu state |
+//! | `0x70` `0x71` `0x77` | `0x404c9d` `0x404d8a` `0x404f1e` | ground record table (`0x4187c8`/`0x4188d2`/`0x41894f`) in the session work block |
 //! | `0x72`..`0x76` | `0x404de8`..`0x404eef` | menu/UI calls into `0x41d630`..`0x41ed84` (open) |
 //! | `0x80` `0x81` | `0x405090` `0x40509a` | `0x423809` table clear / `0x423a1c` 100-byte status message at `ground+0x3f588` |
 //! | `0xe0` | `0x40513b` | `_AgsTaskFreeChildAll@4(0)` |
@@ -395,9 +395,11 @@ pub struct Machine {
     ground: Ground,
     /// `true` once the `Title` assembly (`0x409f11`) ran in this session.
     ///
-    /// The record-table opcodes (`0x70`/`0x71`/`0x77`) act in a menu context
-    /// that the title build creates; the fact survives the title task itself
-    /// (it is freed on `GameStart`), because in-game scripts such as `pro01`
+    /// The adapter's direct-replay guard ([`Machine::menu`]) keys on it: the
+    /// native startup chains the `Title` task before any script runs, so a
+    /// replay that reaches `0x70`/`0x71`/`0x77` before this flag has no title
+    /// session behind it. The fact survives the title task itself (it is
+    /// freed on `GameStart`), because in-game scripts such as `pro01`/`pro03`
     /// reach `0x70` after the title handed over.
     menu_ready: bool,
     /// Scene id the next `PutVisual` takes; the title and office tasks reuse
@@ -583,14 +585,30 @@ impl Machine {
         self.frames.len()
     }
 
-    /// True once the outermost script frame ran off its code section.
+    /// True when no script task owns the session.
     ///
-    /// A native script task ending is not the session ending: before the title
+    /// That is the outermost script frame running off its code section, or a
+    /// boot selection parked by [`Machine::park_game_start`] because the
+    /// native startup chains the `Title` task before any script runs. A
+    /// native script task ending is not the session ending: before the title
     /// the adapter chains the `Title` task, and after the title menu the
     /// `Office` task keeps the session (03.12 removed the "halt means
     /// finished" exit).
     pub fn halted(&self) -> bool {
         self.halted
+    }
+
+    /// Park a boot selection that names the native `GameStart` script.
+    ///
+    /// The native startup task chain (`0x9d32` -> `0x409d47` ->
+    /// `0x409d51`) allocates the `Title` task without opening a script;
+    /// `0x422d72` opens `pro.box/pro00.txt` only when the title menu
+    /// dispatches `GameStart` (`0x40a1d9` push `-1`). Parking marks the frame
+    /// ended before its first instruction, so the adapter's first `step`
+    /// hands the session to the title and the `GameStart` dispatch runs the
+    /// script through [`Machine::begin_new_game`].
+    pub fn park_game_start(&mut self) {
+        self.halted = true;
     }
 
     /// Instructions executed across every frame.
@@ -672,11 +690,13 @@ impl Machine {
         &self.ground
     }
 
-    /// `0x409d51`: allocate the `Title` task after the boot script halted.
+    /// `0x409d51`: allocate the `Title` task.
     ///
-    /// Its first frame is the scroll segment's paint, so the caller yields
-    /// `WaitForInput` afterwards; each further `title_step` is one frame of
-    /// the four-segment chain.
+    /// The native startup task chain reaches it without running a script, and
+    /// the boot replay reaches it when its script halts; either way no script
+    /// task owns the session. Its first frame is the scroll segment's paint,
+    /// so the caller yields `WaitForInput` afterwards; each further
+    /// `title_step` is one frame of the four-segment chain.
     pub fn begin_title(
         &mut self,
         host: &mut dyn HostServices,
@@ -685,7 +705,7 @@ impl Machine {
     ) -> Result<()> {
         ensure!(
             self.halted,
-            "the title task starts only after the boot script halts"
+            "the title task starts only when no script task owns the session"
         );
         ensure!(self.title.is_none(), "the title task already started");
         let task = TitleTask::start(mount, host, client, self.next_visual)?;
@@ -1359,15 +1379,19 @@ impl Machine {
         })
     }
 
-    /// Gate for the record-table opcodes: the `Title` panel must have been
-    /// assembled in this session.
+    /// Gate for the record-table opcodes (`0x70`/`0x71`/`0x77`).
     ///
-    /// The record table itself is the session's ground block, and the fact
-    /// that the title assembly built the panel survives the title task's own
-    /// free (in-game `pro01` reaches `0x70` after `GameStart`). A script that
-    /// reaches `0x70`/`0x71`/`0x77` before the title assembly ran has no menu
-    /// context to act in; that is a named refusal, not a silent no-op and not
-    /// a fabricated empty table.
+    /// `0x70`'s handler (`0x4187c8`) takes the ground work block through
+    /// `_AgsTaskGroundWorkGet` (IAT `0x4420ec`) and writes the first free row
+    /// of the 500 x `0x1e8` table at `ground+0x33a0`; it reads no panel state
+    /// and returns 0 silently when the row name is not in the ground name
+    /// table (`0x167ab` -> `0x1681c`). The native session always has that
+    /// block because the startup chains the `Title` task (`0x409d51`) before
+    /// any script runs, and `menu_ready` records that the title assembly ran.
+    /// A script replay that reaches a record opcode before the title session
+    /// exists bypasses the native startup; writing the table there would
+    /// fabricate a session the native program never enters, so it is refused
+    /// by name (the direct-replay guard pinned by the adapter tests).
     fn menu(&self, opcode: u8, unit: u32, pc: usize) -> Result<()> {
         if self.menu_ready {
             return Ok(());
