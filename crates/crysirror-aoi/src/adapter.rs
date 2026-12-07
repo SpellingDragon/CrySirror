@@ -150,19 +150,59 @@ impl AoiVm {
             .is_some_and(|office| office.phase() == crate::native::OfficePhase::Waiting)
     }
 
+    /// `0x424794`..`0x424dd9`: apply one proven `SystemWnd` volume item.
+    ///
+    /// The window's slider geometry is not decoded (the `sys_b16/b17/b20/b21`
+    /// `EntrySp` rectangles stay open), so a host draws its own controls and
+    /// forwards the level here. Codes are
+    /// [`crate::native::SYSTEM_VOLUME_ITEMS`] (0 = BGM, 1 = SE); the level
+    /// clamps to the native `0..=0xf` (`0x42498a`) and the window emits
+    /// `Command::SetAudioGain` on the item's shared channel. An unknown code
+    /// fails by name.
+    pub fn set_system_sound_option(
+        &mut self,
+        host: &mut dyn HostServices,
+        code: u32,
+        value: u32,
+    ) -> crysirror_core::Result<u16> {
+        let result = (|| -> anyhow::Result<u16> {
+            let system = self
+                .machine
+                .office_mut()
+                .and_then(crate::native::OfficeTask::system_mut)
+                .context("0x424794: no SystemWnd is open")?;
+            system.set_sound_option(host, self.client, code, value)
+        })();
+        match result {
+            Ok(gain) => Ok(gain),
+            Err(error) => {
+                let text = format!("{error:#}");
+                self.last_error = Some(text);
+                Err(vm_error(error))
+            }
+        }
+    }
+
     /// One Office poll frame; records and maps the failure like `step`.
     fn office_step(
         &mut self,
         host: &mut dyn HostServices,
         input: Option<InputFrame>,
     ) -> crysirror_core::Result<VmYield> {
-        self.machine
+        let outcome = self
+            .machine
             .office_step(host, input, &self.mount, self.client)
             .map_err(|error| {
                 let text = format!("{error:#}");
                 self.last_error = Some(text);
                 vm_error(error)
-            })
+            })?;
+        // `0x425006`: the SystemWnd `sys_c02` question confirmed runs
+        // `_AgsexSystemEnd`; the session is over.
+        if outcome == VmYield::Halted {
+            self.finished = true;
+        }
+        Ok(outcome)
     }
 
     /// `0x40a1a9`: dispatch the poll segment's hit entry.
@@ -261,7 +301,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        5
+        6
     }
 
     fn step(

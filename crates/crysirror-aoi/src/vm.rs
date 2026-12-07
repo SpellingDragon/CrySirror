@@ -65,8 +65,9 @@ use crysirror_core::vm::VmYield;
 
 use crate::archive::{Mount, Script};
 use crate::native::{
-    CHOICE_LIMIT, Choice, MessageTask, OfficeHit, OfficeKey, OfficePhase, OfficeTask, SaveMode,
-    SaveTask, SaveTick, SystemWndTask, Territory, TitlePhase, TitleTask, TitleTick,
+    CHOICE_LIMIT, Choice, MessageTask, OfficeHit, OfficeKey, OfficePhase, OfficeTask, SYSTEM_EXITS,
+    SaveMode, SaveTask, SaveTick, SystemExit, SystemMode, SystemTick, SystemWndTask, Territory,
+    TitlePhase, TitleTask, TitleTick,
 };
 use crate::syscalls::{self, DrawCall};
 use crate::ui::{Ground, MenuAction, PANEL_SLOTS, RECORD_SLOTS};
@@ -679,6 +680,10 @@ impl Machine {
         self.office.as_ref()
     }
 
+    pub(crate) fn office_mut(&mut self) -> Option<&mut OfficeTask> {
+        self.office.as_mut()
+    }
+
     /// The `MessageWnd` task while `0x31`'s window is open.
     pub fn message(&self) -> Option<&MessageTask> {
         self.message.as_ref()
@@ -848,16 +853,35 @@ impl Machine {
             return self.save_ticket(ticket, host, mount, client);
         }
         // A `SystemWnd` window owns the frame while open (`0x424013`).
-        let returns = self
+        let system_tick = self
             .office
             .as_ref()
             .and_then(OfficeTask::system)
-            .is_some_and(|system| system.tick(&block));
-        if returns {
-            if let Some(system) = self.office.as_mut().and_then(OfficeTask::take_system) {
-                system.close(host, client)?;
+            .map_or(SystemTick::Waiting, |system| system.tick(&block));
+        match system_tick {
+            SystemTick::Waiting => {}
+            SystemTick::Close => {
+                if let Some(system) = self.office.as_mut().and_then(OfficeTask::take_system) {
+                    system.close(host, client)?;
+                }
+                return Ok(VmYield::WaitForInput);
             }
-            return Ok(VmYield::WaitForInput);
+            // `0x425032`: the confirmed 「要返回标题画面吗？」 question runs
+            // `_AgsTaskFreeChildAll(0)`; the session re-enters the title.
+            SystemTick::ReturnTitle => {
+                if let Some(system) = self.office.as_mut().and_then(OfficeTask::take_system) {
+                    system.close(host, client)?;
+                }
+                return self.return_to_title(host, mount, client);
+            }
+            // `0x425006`: the confirmed 「要结束游戏吗？」 question runs
+            // `_AgsexSystemEnd`; the session ends.
+            SystemTick::EndGame => {
+                if let Some(system) = self.office.as_mut().and_then(OfficeTask::take_system) {
+                    system.close(host, client)?;
+                }
+                return Ok(VmYield::Halted);
+            }
         }
         if self.office.as_ref().and_then(OfficeTask::system).is_some() {
             return Ok(VmYield::WaitForInput);
@@ -879,8 +903,13 @@ impl Machine {
                 Ok(VmYield::WaitForInput)
             }
             Some(OfficeHit::Key(OfficeKey::SystemWnd)) => {
-                let task =
-                    SystemWndTask::open(host, client, mount, &mut self.next_visual)?;
+                let task = SystemWndTask::open(
+                    host,
+                    client,
+                    mount,
+                    SystemMode::Office,
+                    &mut self.next_visual,
+                )?;
                 if let Some(office) = self.office.as_mut() {
                     office.set_system(task);
                 }
@@ -963,6 +992,38 @@ impl Machine {
                 Ok(VmYield::WaitForInput)
             }
         }
+    }
+
+    /// Return to the title after the `SystemWnd` `sys_c01` question.
+    ///
+    /// The native confirm (`0x42501d` `_AgsTaskFreeChildAll(0)`) frees the
+    /// game task tree of the SystemWnd frame. The decoded source does not
+    /// re-create the `Title` task (`0x409d51` has one caller, the boot
+    /// chain), so the re-entry is the adapter's model of the question text
+    /// 「要返回标题画面吗？」: drop the Office, the script frames and every
+    /// window, keep the ground block (no native clear is decoded) and start
+    /// the same four-segment `Title` chain the boot parks.
+    pub fn return_to_title(
+        &mut self,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<VmYield> {
+        self.office = None;
+        self.stack.clear();
+        self.wait = None;
+        self.message = None;
+        self.message_text.clear();
+        self.message_lines.clear();
+        self.speaker = None;
+        self.voice = None;
+        self.choices.clear();
+        self.status_visual = None;
+        self.frames.clear();
+        self.halted = true;
+        self.title = None;
+        self.begin_title(host, mount, client)?;
+        Ok(VmYield::WaitForInput)
     }
 
     /// `0x402472`: a `0xffff0000`-form script name resolved through the slot
@@ -2047,6 +2108,18 @@ impl Machine {
                     None => out.push(0),
                     Some(system) => {
                         out.push(1);
+                        out.push(system.mode().code());
+                        let (bgm, se) = system.volumes();
+                        out.push(bgm);
+                        out.push(se);
+                        out.extend_from_slice(&(system.exits().len() as u32).to_le_bytes());
+                        for (exit, rect) in system.exits() {
+                            out.push(exit.code());
+                            out.extend_from_slice(&rect.x.to_le_bytes());
+                            out.extend_from_slice(&rect.y.to_le_bytes());
+                            out.extend_from_slice(&rect.width.to_le_bytes());
+                            out.extend_from_slice(&rect.height.to_le_bytes());
+                        }
                         out.extend_from_slice(&(system.visuals().len() as u32).to_le_bytes());
                         for id in system.visuals() {
                             out.extend_from_slice(&id.to_le_bytes());
@@ -2421,6 +2494,35 @@ impl Machine {
                 let system = match cursor.byte()? {
                     0 => None,
                     1 => {
+                        let mode = SystemMode::from_code(cursor.byte()?)
+                            .context("snapshot holds an unknown system window mode")?;
+                        let bgm_volume = cursor.byte()?;
+                        let se_volume = cursor.byte()?;
+                        ensure!(
+                            bgm_volume <= 0x0f && se_volume <= 0x0f,
+                            "snapshot holds system volumes {bgm_volume}/{se_volume}; \
+                             0x42498a clamps to 0..=0xf"
+                        );
+                        let count = cursor.u32()? as usize;
+                        ensure!(
+                            count <= SYSTEM_EXITS.len(),
+                            "snapshot holds {count} system exit rects; the window binds {}",
+                            SYSTEM_EXITS.len()
+                        );
+                        let mut exits = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            let exit = SystemExit::from_code(cursor.byte()?)
+                                .context("snapshot holds an unknown system exit")?;
+                            exits.push((
+                                exit,
+                                crysirror_core::state::Rect {
+                                    x: cursor.i32()?,
+                                    y: cursor.i32()?,
+                                    width: cursor.u32()?,
+                                    height: cursor.u32()?,
+                                },
+                            ));
+                        }
                         let count = cursor.u32()? as usize;
                         ensure!(
                             count <= 64,
@@ -2430,7 +2532,13 @@ impl Machine {
                         for _ in 0..count {
                             visuals.push(cursor.u32()?);
                         }
-                        Some(SystemWndTask::from_parts(visuals))
+                        Some(SystemWndTask::from_parts(
+                            mode,
+                            exits,
+                            bgm_volume,
+                            se_volume,
+                            visuals,
+                        ))
                     }
                     other => bail!("snapshot holds system window flag {other}"),
                 };

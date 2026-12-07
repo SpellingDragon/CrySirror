@@ -926,42 +926,59 @@ static fact):
   `(0xe, 0xf + i*0x31)` positions and are only hittable while
   `ground+0x47606+i` shows them; a fresh session writes none of those bytes.
 - `native::SaveTask` decodes `sav_a00`/`sav_a01`, the mode background
-  (`sav_c00`/`sav_b00`), the ten slots `sav_%c01..c10`, `sav_%c11` and
-  `sav_%c12` through the shared `aoi/iph` decoder before publishing any node,
-  so a missing entry fails the whole window by name. Each read goes through
-  the shared bounded candidates (03.17): the gate text's bare spelling, then
-  the `.iph` spelling the retail archive carries; only when both miss does
-  the failure name the design-gate entry. Slot rectangles are the static
-  `0x421f23` positions `(0x142, i*0x2b + 0x2a)` with the decoded extents;
-  the other sprites sit at model positions.
-- The window state follows the frozen fields: page `0` after the page -1
-  snapshot step, `work+0xc` selected slot (-2 before a selection), the ten
-  occupancy bytes from slot-file existence, and `work+0x78` staging seeded
-  with the live block and replaced by the selected file (`0x422405`:
-  `HostServices::storage(client)` `dragon.sav` namespace first, the
-  read-only mount as fallback). A save confirm serialises the live ground
-  block (`0x4228ec` passes `ground+0x33a0`) through `save::SlotContainer`
-  into `dragon.sav/dragon%02d.dat`; a load confirm (`0x4228af`) copies the
-  staged block back, clears the script frames, stores `+0x475fc = 1` and
-  `+0x47602 = 1` (`GameStart(0)` frame 1) and allocates a fresh `Office`.
-  The `0x44450` image carries the modelled fields at their documented
-  offsets; bytes the adapter does not model are zero on write and the
-  record table's occupied rows are the leading non-empty names on read.
+  (`sav_c00`/`sav_b00`), the `sav_%c12` confirm key, the ten page tabs
+  `sav_%c01..c10` and ten copies of the `sav_%c11` row frame through the
+  shared `aoi/iph` decoder before publishing any node, so a missing entry
+  fails the whole window by name. Each read goes through the shared bounded
+  candidates (03.17): the gate text's bare spelling, then the `.iph` spelling
+  the retail archive carries; only when both miss does the failure name the
+  design-gate entry. Row bands use the static `0x421e59` positions
+  `(0x142, 0x2a + i*0x2b)`, one stride tall because the 312×132 frames
+  overlap; the page tabs stack in creation order along the top edge and the
+  other sprites sit at model positions (native `EntrySp` rectangles 未知).
+- The window state follows the frozen fields: the page starts at
+  `ground.save_page()` (`0x421f23` reads `ground+0x34`; a page outside the
+  ten-page table fails by name), a tab hit stores its index back into
+  `ground+0x34` (`0x4227c6`), `work+8` is the page-local row and `work+0xc`
+  the selected slot `page*10 + row` (`0x422354`, -2 before a selection). The
+  occupancy table is the hundred `work+0x10..work+0x74` bytes and the staged
+  `work+0x78` block starts as the live block and is replaced by the selected
+  file (`0x422405`: `HostServices::storage(client)` `dragon.sav` namespace
+  first, the read-only mount as fallback). A save confirm serialises the live
+  ground block (`0x4228ec` passes `ground+0x33a0`) through
+  `save::SlotContainer` into `dragon.sav/dragon%02d.dat`, the zero-based
+  `page*10 + row` (`0x4228ec` sprintf's `work+0xc` through `0x4491d8`); a
+  load confirm (`0x4228af`) copies the staged block back, clears the script
+  frames, stores `+0x475fc = 1` and `+0x47602 = 1` (`GameStart(0)` frame 1)
+  and allocates a fresh `Office`. The `0x44450` image carries the modelled
+  fields at their documented offsets; bytes the adapter does not model are
+  zero on write and the record table's occupied rows are the leading
+  non-empty names on read.
 - `native::SystemWndTask` shows the `0x424013` entry and first frame
   (`sys_a00` required, `sys_b00..b25`/`sys_c00..c02`/`sys_d00..d02` named
-  omissions) and returns on `0x1002`; every entry resolves through the same
-  bounded candidates (03.17), so a retail copy whose `sys_*` rows carry
-  `.iph` draws its first frame. The six `EntryBt` rectangles and the sound
-  items stay open.
-- Adapter models: a pointer press on a slot selects it and a second press
+  omissions), keeps the mode (`0x424013(1)` Office / `0x424013(0)` title),
+  the three exit sprites and the two proven volume levels, and returns on
+  `_AgsKeyTrg & 0x1002` or the `sys_c00` key; every entry resolves through the
+  same bounded candidates (03.17), so a retail copy whose `sys_*` rows carry
+  `.iph` draws its first frame. `AoiVm::set_system_sound_option` forwards the
+  proven BGM/SE volume items (0 = `_AgsSoundBgmVolumeGet/Set(-1, v)`,
+  1 = `_AgsSoundWaveVolumeSet(0x80000002, v)`) to `Command::SetAudioGain` on
+  channels 0/1 with the native `0..=0xf` clamp (`0x42498a`) and a linear
+  `v*1000/0xf` millivolt-style mapping; an unknown code fails by name. The
+  `sys_b*` on/off and source items and the `sys_d*` slider rectangles stay
+  open (below).
+- Adapter models: a pointer press on a row selects it and a second press
   confirms (the `+0x444d4`/`+0x444d0` key ids `0x14`/`0x15`/`0x16` are not
-  decoded); the page keys are not implemented (page 0 only). Touch has no
-  right button or Esc, so the native `0x1002` return is the only return and
-  a window opened on a touch-only host names that gap in the host log.
-- The snapshot schema is `AOIVMS5`: it adds the office-bar bytes to the
-  ground block, the c-bar entries, the `GameSave` mode/page/slot/selected/
-  occupancy/staged block/visual ids and the `SystemWnd` visual ids;
-  `AOIVMS4` and older are refused by name.
+  decoded); the tab and exit rectangles are the adapter's stacked-extent
+  model (the native `EntrySp` placement is unknown); the two yes/no message
+  boxes (`0x420630`, texts `0x44958c`/`0x4495a4`) are collapsed to the
+  button press. Touch has no right button or Esc, so the native `0x1002`
+  return is the only return and a window opened on a touch-only host names
+  that gap in the host log.
+- The snapshot schema is `AOIVMS6`: it carries the hundred-slot `GameSave`
+  page state (page, occupancy, ten row bands, ten page tabs), the
+  `SystemWnd` mode/volumes/exits and `ground+0x34`; `AOIVMS5` and older are
+  refused by name.
 
 ### Input bit table (`_AgsKeyRun`, static)
 
@@ -983,8 +1000,23 @@ wait mask).
 `_AgsSoundWavePlayPermitOn/Off` and `_AgsSoundCddaDriveGet`
 (`0x424794`–`0x424dd9`). No save/load item exists.
 The Office `ofc_c00` (`work+0x2c`, `0x424013(1)`) and the title `+0x0c`
-(`0x424013(0)`) both open this sound window; per-item behaviour is left to
-a later leaf.
+(`0x424013(0)`) both open this sound window.
+
+The three `sys_c00..c02` keys (bound at `0x4241a0`..`0x424296` to
+`work+0x80`/`+0x84`/`+0x88`, button ids `0xe2`/`0xe3`/`0xe4`) are the
+window's exits: `sys_c00` frees the task (`0x424f81`); `sys_c01` is the
+「要返回标题画面吗？」 question (`0x44958c`) on an Office-opened window, and
+the confirmed answer runs `_AgsTaskFreeChildAll(0)` (`0x42501d`–`0x425032`)
+while a title-opened window closes directly at `0x424fbd`; `sys_c02` asks
+「要结束游戏吗？」 (`0x4495a4`) and the confirmed answer runs
+`_AgsexSystemEnd` (`0x425006`). Both questions are native message-box tasks
+(`0x420630`, answer through `_AgsTaskCchildMsg`). Volume items: the
+`0x42493c`..`0x424aab` BGM slider reads/writes
+`_AgsSoundBgmVolumeGet/Set(-1, v)` and the `0x424b82` SE slider
+`_AgsSoundWaveVolumeGet/Set(0x80000002, v)`; `0x42498a` clamps to `0..=0xf`.
+The `sys_b*` source/on-off items (`_AgsSoundBgmGet/Set(0..2)`,
+`_AgsSoundWavePlayPermitOn/Off`) and the voice group (`0x80000001`) stay
+named below.
 
 ### Still open (named)
 

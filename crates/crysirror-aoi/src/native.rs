@@ -862,6 +862,10 @@ impl OfficeTask {
         self.system.as_ref()
     }
 
+    pub(crate) fn system_mut(&mut self) -> Option<&mut SystemWndTask> {
+        self.system.as_mut()
+    }
+
     pub(crate) fn set_system(&mut self, system: SystemWndTask) {
         self.system = Some(system);
     }
@@ -1478,29 +1482,163 @@ impl SaveTask {
 
 /// `0x424013` `SystemWnd`: the sound-settings window the `ofc_c00` key opens.
 ///
-/// This leaf implements the entry and the first frame: the init `0x424066`
-/// creates `sys_a00` (640×480, required), `sys_b00..b25`, `sys_c00..c02`
-/// (222×135) and `sys_d00..d02` (58×464). Entries resolve through
-/// `read_entry_candidates`: the bare gate spelling, then the retail `.iph`
-/// spelling; the optional `sys_b/c/d` entries stay named omissions when
-/// neither exists. Its return is `_AgsKeyTrg & 0x1002`
-/// (`0x4244b2`); the six `EntryBt` rectangles and the per-item poll
-/// (`0x424794`..`0x424dd9`) stay open for a later leaf and are named once.
+/// This leaf implements the entry, the first frame and the decoded per-item
+/// poll: the init `0x424066` creates `sys_a00` (640×480, required),
+/// `sys_b00..b25`, `sys_c00..c02` (222×135) and `sys_d00..d02` (58×464).
+/// Entries resolve through `read_entry_candidates`: the bare gate spelling,
+/// then the retail `.iph` spelling; the optional `sys_b/c/d` entries stay
+/// named omissions when neither exists. Its return is `_AgsKeyTrg & 0x1002`
+/// (`0x4244b2`; the same handler frees the three exit sprites).
+///
+/// The poll `0x424794`..`0x424dd9` carries:
+///
+/// * the three exit sprites `sys_c00`/`sys_c01`/`sys_c02` (`work+0x80`/
+///   `+0x84`/`+0x88`): a plain close, the `0x44958c` 「要返回标题画面吗？」
+///   question (Office-opened windows only; a title-opened one closes at
+///   `0x424fbd`) and the `0x4495a4` 「要结束游戏吗？」 question whose answer
+///   runs `_AgsexSystemEnd`;
+/// * the sound items: `_AgsSoundBgmGet/Set(0..2)` source tabs
+///   (`0x424794`..`0x424912`), `_AgsSoundBgmVolumeGet/Set(-1, v)`
+///   (`0x42493c`..`0x424aab`, the `0x42498a` clamp is `0..=0xf`),
+///   `_AgsSoundWavePlayPermitOn/Off` SE/voice switches
+///   (`0x424aab`..`0x424ddf`) and `_AgsSoundWaveVolumeGet/Set` on the
+///   `0x80000002` (SE) and `0x80000001` (voice) groups, all rendered through
+///   the `sys_d00..d02` slider handles.
 pub const SYSTEM_BACKGROUND: &str = "sys_a00";
 pub const SYSTEM_B_SIZE: usize = 26;
 pub const SYSTEM_C_SIZE: usize = 3;
 pub const SYSTEM_D_SIZE: usize = 3;
 
-/// One opened `SystemWnd` first frame.
-pub struct SystemWndTask {
-    visuals: Vec<u32>,
+/// Which `0x424013(arg)` entry opened the window: `arg != 0` is the Office
+/// (`work+0x2c`, `0x41fcf6`) and message-window (`0x40801e`) key; `arg == 0`
+/// the title poll's `+0x0c` entry (`0x40a209`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemMode {
+    Title,
+    Office,
 }
+
+impl SystemMode {
+    pub fn native(self) -> &'static str {
+        match self {
+            Self::Title => "SystemWnd 0x424013(0)",
+            Self::Office => "SystemWnd 0x424013(1)",
+        }
+    }
+
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Title => 0,
+            Self::Office => 1,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Title),
+            1 => Some(Self::Office),
+            _ => None,
+        }
+    }
+}
+
+/// The three exit sprites the `0x4241a0`..`0x424296` init binds
+/// (`work+0x80`/`+0x84`/`+0x88`, button ids 0xe2/0xe3/0xe4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemExit {
+    /// `sys_c00`: `_AgsTaskFree` (`0x424f81`).
+    Close,
+    /// `sys_c01`: title-opened windows close (`0x424fbd`); Office-opened
+    /// windows ask the `0x44958c` question and the confirmed answer calls
+    /// `_AgsTaskFreeChildAll(0)` (`0x425032`).
+    TitleExit,
+    /// `sys_c02`: the `0x4495a4` question; the confirmed answer calls
+    /// `_AgsexSystemEnd` (`0x425006`).
+    EndGame,
+}
+
+impl SystemExit {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Close => 1,
+            Self::TitleExit => 2,
+            Self::EndGame => 3,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Close),
+            2 => Some(Self::TitleExit),
+            3 => Some(Self::EndGame),
+            _ => None,
+        }
+    }
+}
+
+/// The three exit sprites, in creation order (`0x4241a0`..).
+pub const SYSTEM_EXITS: [(&str, SystemExit); 3] = [
+    ("sys_c00", SystemExit::Close),
+    ("sys_c01", SystemExit::TitleExit),
+    ("sys_c02", SystemExit::EndGame),
+];
+
+/// One frame's outcome of the `SystemWnd` window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemTick {
+    /// The window keeps the frame.
+    Waiting,
+    /// The close key or `_AgsKeyTrg & 0x1002`: the window returns.
+    Close,
+    /// `sys_c01` on an Office-opened window, question confirmed: the native
+    /// runs `_AgsTaskFreeChildAll(0)`; the adapter ends the game session and
+    /// re-enters the title chain (named model, see `Machine::return_to_title`).
+    ReturnTitle,
+    /// `sys_c02`, question confirmed: `_AgsexSystemEnd` ends the session.
+    EndGame,
+}
+
+/// One opened `SystemWnd` frame.
+pub struct SystemWndTask {
+    mode: SystemMode,
+    visuals: Vec<u32>,
+    /// The three exit sprites, stacked in creation order from the origin (the
+    /// native `EntrySp` placement is not decoded; this is the adapter's
+    /// touch model).
+    exits: Vec<(SystemExit, Rect)>,
+    /// `_AgsSoundBgmVolumeGet(-1)` (`0x42493c`), 0..=0xf. The host exposes no
+    /// volume getter, so a fresh window starts at the maximum and a save
+    /// snapshot carries the value it applied.
+    bgm_volume: u8,
+    /// `_AgsSoundWaveVolumeGet(0x80000002)` (`0x424b82`), 0..=0xf.
+    se_volume: u8,
+}
+
+/// The proven volume items of the `0x424794`..`0x424dd9` poll, as
+/// `(code, native reader/writer, shared channel)`. The BGM track runs on
+/// channel 0 and wave audio on channel 1 in this adapter (`0x41`/`0x42`), so
+/// the BGM and SE sliders map onto the shared `Command::SetAudioGain`; the
+/// voice group (`0x80000001`) has no second wave channel here and stays
+/// named.
+pub const SYSTEM_VOLUME_ITEMS: [(u32, &str, u32); 2] = [
+    (
+        0,
+        "_AgsSoundBgmVolumeGet/Set(-1)",
+        0,
+    ),
+    (
+        1,
+        "_AgsSoundWaveVolumeGet/Set(0x80000002)",
+        1,
+    ),
+];
 
 impl SystemWndTask {
     pub fn open(
         host: &mut dyn HostServices,
         client: ClientId,
         mount: &Mount,
+        mode: SystemMode,
         next_visual: &mut u32,
     ) -> Result<Self> {
         let mut wanted: Vec<String> = vec![SYSTEM_BACKGROUND.to_string()];
@@ -1542,6 +1680,8 @@ impl SystemWndTask {
         };
         host.submit(client, &[Command::PutVisual { id, node }])?;
         let mut visuals = vec![id];
+        let mut exits = Vec::with_capacity(SYSTEM_EXITS.len());
+        let mut exit_y = 0i32;
         let mut missing = Vec::new();
         for entry in &wanted[1..] {
             let Some((resolved, bytes)) = read_entry_candidates(mount, entry) else {
@@ -1553,6 +1693,21 @@ impl SystemWndTask {
                 .with_context(|| format!("SystemWnd asset {resolved}"))?;
             let surface = crate::media::load_image(&resolved, &bytes)
                 .with_context(|| format!("SystemWnd entry {resolved}"))?;
+            let exit = SYSTEM_EXITS
+                .iter()
+                .find(|(stem, _)| **stem == *entry)
+                .map(|(_, exit)| *exit);
+            // The three c keys stack in creation order from the origin (the
+            // native rectangles are the undecoded `EntrySp` placement); the
+            // other entries keep the origin.
+            let (x, y) = match exit {
+                Some(_) => {
+                    let y = exit_y;
+                    exit_y = exit_y.saturating_add(surface.height as i32);
+                    (0, y)
+                }
+                None => (0, 0),
+            };
             let id = *next_visual;
             *next_visual += 1;
             let node = VisualNode {
@@ -1560,8 +1715,8 @@ impl SystemWndTask {
                 visual: Visual::Sprite(Sprite {
                     asset,
                     bounds: Rect {
-                        x: 0,
-                        y: 0,
+                        x,
+                        y,
                         width: surface.width,
                         height: surface.height,
                     },
@@ -1570,6 +1725,17 @@ impl SystemWndTask {
             };
             host.submit(client, &[Command::PutVisual { id, node }])?;
             visuals.push(id);
+            if let Some(exit) = exit {
+                exits.push((
+                    exit,
+                    Rect {
+                        x,
+                        y,
+                        width: surface.width,
+                        height: surface.height,
+                    },
+                ));
+            }
         }
         if !missing.is_empty() {
             log::warn!(
@@ -1579,15 +1745,112 @@ impl SystemWndTask {
             );
         }
         log::warn!(
-            "aoi system: the six EntryBt rectangles and the per-item sound poll \
-             (0x424794..0x424dd9) are not modelled; the window shows its first frame"
+            "aoi system: the sys_b00..b25 switches and the sys_d00..d02 sliders are decoded \
+             (0x424794..0x424dd9) but only the BGM/SE volume items map onto shared channels; \
+             the source tabs and the SE/voice permits stay named"
         );
-        Ok(Self { visuals })
+        Ok(Self {
+            mode,
+            visuals,
+            exits,
+            bgm_volume: 0x0f,
+            se_volume: 0x0f,
+        })
     }
 
-    /// `0x4244b2`: `_AgsKeyTrg & 0x1002` returns the window.
-    pub fn tick(&self, input: &InputState) -> bool {
-        input.trg() & SAVE_RETURN_MASK != 0
+    pub fn mode(&self) -> SystemMode {
+        self.mode
+    }
+
+    /// The exit sprites this copy carries, with their touch rectangles.
+    pub fn exits(&self) -> &[(SystemExit, Rect)] {
+        &self.exits
+    }
+
+    /// The applied BGM / SE volumes, each 0..=0xf.
+    pub fn volumes(&self) -> (u8, u8) {
+        (self.bgm_volume, self.se_volume)
+    }
+
+    /// Apply one proven volume item: `0x42498a` clamps to `0..=0xf` and the
+    /// native `_AgsSoundBgmVolumeSet(-1, v)` / `_AgsSoundWaveVolumeSet(group,
+    /// v)` set the mixer level. The adapter maps the level onto the shared
+    /// `Command::SetAudioGain` of the item's channel with
+    /// `gain_milli = v * 1000 / 0xf` (linear; the native mixer curve is not
+    /// decoded). An unknown option code fails by name.
+    pub fn set_sound_option(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        code: u32,
+        value: u32,
+    ) -> Result<u16> {
+        let Some((_, native, channel)) = SYSTEM_VOLUME_ITEMS
+            .iter()
+            .find(|(known, _, _)| *known == code)
+        else {
+            bail!(
+                "0x424794: sound option code {code} is not modelled; the poll's volume items \
+                 are {} ({}) and {} ({})",
+                SYSTEM_VOLUME_ITEMS[0].0,
+                SYSTEM_VOLUME_ITEMS[0].1,
+                SYSTEM_VOLUME_ITEMS[1].0,
+                SYSTEM_VOLUME_ITEMS[1].1
+            );
+        };
+        let _ = native;
+        // `0x42498a`: `_AoiMathLimit(0, 0xf, value)`.
+        let level = value.min(0x0f) as u8;
+        match code {
+            0 => self.bgm_volume = level,
+            _ => self.se_volume = level,
+        }
+        let gain_milli = u16::from(level) * 1000 / 0x0f;
+        host.submit(
+            client,
+            &[Command::SetAudioGain {
+                channel: *channel,
+                gain_milli,
+            }],
+        )?;
+        Ok(gain_milli)
+    }
+
+    /// One frame of the window: `_AgsKeyTrg & 0x1002` or the `sys_c00` close
+    /// key closes it; `sys_c01`/`sys_c02` return their confirmed outcome.
+    ///
+    /// Both questions are native message-box tasks (`0x420630`; text
+    /// `0x44958c`/`0x4495a4`, answer through `_AgsTaskCchildMsg`); the adapter
+    /// takes the button press as the confirmed answer and names that model.
+    pub fn tick(&self, input: &InputState) -> SystemTick {
+        if input.trg() & SAVE_RETURN_MASK != 0 {
+            return SystemTick::Close;
+        }
+        if input.trg() & WAIT_TRG_MASK == 0 {
+            return SystemTick::Waiting;
+        }
+        let (x, y) = input.mouse();
+        let Some(exit) = self
+            .exits
+            .iter()
+            .find(|(_, rect)| {
+                x >= rect.x
+                    && y >= rect.y
+                    && x < rect.x.saturating_add(rect.width as i32)
+                    && y < rect.y.saturating_add(rect.height as i32)
+            })
+            .map(|(exit, _)| *exit)
+        else {
+            return SystemTick::Waiting;
+        };
+        match exit {
+            SystemExit::Close => SystemTick::Close,
+            // `0x424f95`: only an Office-opened window asks; `0x424fbd` frees
+            // a title-opened one directly.
+            SystemExit::TitleExit if self.mode == SystemMode::Office => SystemTick::ReturnTitle,
+            SystemExit::TitleExit => SystemTick::Close,
+            SystemExit::EndGame => SystemTick::EndGame,
+        }
     }
 
     pub(crate) fn visuals(&self) -> &[u32] {
@@ -1606,8 +1869,20 @@ impl SystemWndTask {
         Ok(host.submit(client, &batch)?)
     }
 
-    pub(crate) fn from_parts(visuals: Vec<u32>) -> Self {
-        Self { visuals }
+    pub(crate) fn from_parts(
+        mode: SystemMode,
+        exits: Vec<(SystemExit, Rect)>,
+        bgm_volume: u8,
+        se_volume: u8,
+        visuals: Vec<u32>,
+    ) -> Self {
+        Self {
+            mode,
+            visuals,
+            exits,
+            bgm_volume,
+            se_volume,
+        }
     }
 }
 

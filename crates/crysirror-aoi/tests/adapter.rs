@@ -3380,3 +3380,222 @@ fn aoi_save_page_out_of_range_fails_by_name() {
         "no half-drawn window: {:?}",
         host.commands()
     );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x424794`..`0x42498a`: the proven volume items reach the shared audio
+/// gain. `_AgsSoundBgmVolumeGet/Set(-1, v)` and
+/// `_AgsSoundWaveVolumeSet(0x80000002, v)` clamp to `0..=0xf`
+/// (`0x42498a`), and the adapter maps the level onto channel 0 (BGM) and
+/// channel 1 (wave) with `gain_milli = v * 1000 / 0xf`.
+#[test]
+fn aoi_system_window_applies_proven_sound_options() {
+    let (dir, mut vm, mut host) = boot_to_office("office-system-sound", &[], true, true);
+    let system_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::SystemWnd)
+        .map(|entry| entry.extent)
+        .expect("the SystemWnd key");
+    let (x, y) = rect_center(&system_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c00.iph hit opens SystemWnd");
+    let system = vm
+        .machine()
+        .office()
+        .and_then(|office| office.system())
+        .expect("the SystemWnd window opened");
+    assert_eq!(
+        system.mode(),
+        crysirror_aoi::native::SystemMode::Office,
+        "0x41fcf6 opens 0x424013(1)"
+    );
+    assert_eq!(
+        system.volumes(),
+        (0x0f, 0x0f),
+        "the adapter seeds the levels at the clamp top (no host volume getter)"
+    );
+    let gain = vm
+        .set_system_sound_option(&mut host, 0, 9)
+        .expect("the BGM volume item applies");
+    assert_eq!(gain, 600, "9 * 1000 / 0xf is 600 milli");
+    let gain = vm
+        .set_system_sound_option(&mut host, 1, 3)
+        .expect("the SE volume item applies");
+    assert_eq!(gain, 200);
+    let gain = vm
+        .set_system_sound_option(&mut host, 0, 0x63)
+        .expect("0x42498a clamps to 0xf");
+    assert_eq!(gain, 1000, "the clamped level is the maximum");
+    assert_eq!(
+        vm.machine()
+            .office()
+            .and_then(|office| office.system())
+            .map(|system| system.volumes()),
+        Some((0x0f, 3)),
+        "the applied levels stay on the window"
+    );
+    let gains: Vec<(u32, u16)> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::SetAudioGain {
+                channel,
+                gain_milli,
+            } => Some((*channel, *gain_milli)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        gains,
+        [(0, 600), (1, 200), (0, 1000)],
+        "each applied level reaches the shared gain of its channel"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// An option code the `0x424794`..`0x424dd9` poll does not carry fails by
+/// name instead of a silent no-op.
+#[test]
+fn aoi_system_window_unknown_option_fails_by_name() {
+    let (dir, mut vm, mut host) = boot_to_office("office-system-unknown", &[], true, true);
+    let system_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::SystemWnd)
+        .map(|entry| entry.extent)
+        .expect("the SystemWnd key");
+    let (x, y) = rect_center(&system_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c00.iph hit opens SystemWnd");
+    let error = vm
+        .set_system_sound_option(&mut host, 2, 8)
+        .expect_err("code 2 is not a proven volume item");
+    let text = format!("{error:?}");
+    assert!(
+        text.contains("sound option code 2") && text.contains("0x424794"),
+        "the failure names the code and the poll: {text}"
+    );
+    assert!(
+        vm.last_error()
+            .is_some_and(|recorded| recorded.contains("sound option code 2")),
+        "the session keeps the named failure: {:?}",
+        vm.last_error()
+    );
+    assert!(
+        host.commands()
+            .iter()
+            .all(|command| !matches!(command, Command::SetAudioGain { .. })),
+        "an unknown option emits no gain command"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x424f95`/`0x42501d`: an Office-opened `SystemWnd` carries `sys_c01`
+/// (`work+0x84`), whose confirm asks 「要返回标题画面吗？」 and calls
+/// `_AgsTaskFreeChildAll(0)`. The adapter ends the in-game session and
+/// re-enters the `Title` chain — the re-entry model is named because the
+/// decoded source only creates the title from the boot installer
+/// (`0x409d51`'s single caller).
+#[test]
+fn aoi_system_window_office_exit_returns_to_title() {
+    let (dir, mut vm, mut host) = boot_to_office("office-system-return", &[], true, true);
+    let system_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::SystemWnd)
+        .map(|entry| entry.extent)
+        .expect("the SystemWnd key");
+    let (x, y) = rect_center(&system_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c00.iph hit opens SystemWnd");
+    let exit = vm
+        .machine()
+        .office()
+        .and_then(|office| office.system())
+        .expect("the SystemWnd window opened")
+        .exits()
+        .iter()
+        .find(|(exit, _)| *exit == crysirror_aoi::native::SystemExit::TitleExit)
+        .map(|(_, rect)| *rect)
+        .expect("sys_c01 is bound");
+    let (x, y) = rect_center(&exit);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("sys_c01 returns to the title"),
+        VmYield::WaitForInput
+    );
+    assert!(
+        vm.machine().office().is_none(),
+        "the Office session is gone"
+    );
+    assert!(
+        vm.machine().has_title(),
+        "the Title chain owns the session again"
+    );
+    assert_eq!(
+        vm.machine().ground().save_page(),
+        0,
+        "the ground block (and its page) is kept, no native clear is decoded"
+    );
+    assert_eq!(vm.last_error(), None);
+    // The re-entered chain runs: the next step paints the scroll territory.
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the fresh Title scroll frame"),
+        VmYield::WaitForInput
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x424fc9`/`0x425006`: the `sys_c02` 「要结束游戏吗？」 confirm runs
+/// `_AgsexSystemEnd`; the session ends (`Halted`, and a finished session stays
+/// halted).
+#[test]
+fn aoi_system_window_end_game_halts_the_session() {
+    let (dir, mut vm, mut host) = boot_to_office("office-system-end", &[], true, true);
+    let system_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::SystemWnd)
+        .map(|entry| entry.extent)
+        .expect("the SystemWnd key");
+    let (x, y) = rect_center(&system_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c00.iph hit opens SystemWnd");
+    let exit = vm
+        .machine()
+        .office()
+        .and_then(|office| office.system())
+        .expect("the SystemWnd window opened")
+        .exits()
+        .iter()
+        .find(|(exit, _)| *exit == crysirror_aoi::native::SystemExit::EndGame)
+        .map(|(_, rect)| *rect)
+        .expect("sys_c02 is bound");
+    let (x, y) = rect_center(&exit);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("sys_c02 ends the session"),
+        VmYield::Halted
+    );
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8).expect("a finished session stays halted"),
+        VmYield::Halted
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
