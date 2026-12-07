@@ -407,6 +407,16 @@ therefore refused by name with its measured arguments and the
 `SATD-bishop-bsx-semantics` key; the block is the **named stop that needs the
 undecoded command table**, not a guessed effect.
 
+For the next step, the retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`;
+the `0x08 boot_end` guard; `0x1e(name[0] black, 1); 0x27(1, 5);
+0x1e(name[1] warning, 1); 0x27(26, 20); 0x35(0, 150); 0x1e(name[0], 1);
+0x27(1, 10)`. `boot_end` (0xeab) repeats `0x1e(black, 1); 0x27(0, 0)`, and
+`title` (0xefa) is three movs plus `0x37(name[2] title)`. Cross-reference: the
+`black` argument resolves to the `eyecatch_black.txt` timeline in `define.bsa`
+(fps 29.97, frames 0–150, opacity 0 → 100), which is where the boot body's
+`150` also appears — recorded as a pointer for the command-table work, not as
+an acted-on effect.
+
 ### Script opcodes
 
 **Ownership correction (design §02.10.6).** The 102-value catalogue below is
