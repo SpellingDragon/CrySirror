@@ -1091,6 +1091,17 @@ fn bishop_unknown_opcode_is_refused() {
     assert!(text.contains("DIV"), "{text}");
     assert!(text.contains("32-bit"), "width 64 reads as 32: {text}");
 
+    // A shift count past the operand width reaches an x86 pre-shift the
+    // handler leaves undefined; it is refused rather than zero-filled.
+    let text = refused(&program(&[ins(
+        0x28,
+        0,
+        0,
+        [Operand::reg(EAX_FULL, 8), Operand::imm(9, 8), NIL],
+    )]));
+    assert!(text.contains("shift count 9"), "{text}");
+    assert!(text.contains("8-bit"), "{text}");
+
     // A relocated slot needs the materialisation base at 0x7D98B0.
     let mut slot = Operand::mem(0, 0, 0, 0x100, 32);
     slot.reloc = true;

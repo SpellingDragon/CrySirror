@@ -225,7 +225,10 @@ still fails by name with its program counter.
 - slots carrying `reloc` need the materialisation base at 0x7D98B0 (the VM
   data segment), which is not bound;
 - IMUL records with slots 1/2 populated select the handler's two/three-
-  operand branches, outside the frozen one-operand catalogue.
+  operand branches, outside the frozen one-operand catalogue;
+- a SHL/SHR/SAR count above the operand width (possible because the handler
+  masks to %32) reaches an x86 pre-shift the design table leaves undefined, so
+  those records are refused instead of zero-filled.
 
 **Remaining work.** Decode `0x3A` and `0x3B..=0x5F` (flag/data operations,
 02.11b) and `0x60`, `0x61`, `0x65`, `0x66`, `0x231`, `0x232` (calls and

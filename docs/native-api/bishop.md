@@ -196,7 +196,7 @@ evaluates the control-and-basics range `0x00..=0x39` from that table:
 | 0x0D–0x1B | MOVS/STOS/LODS/CMPS/SCAS at byte/word/dword (0x754950) | Evaluated; cursors in r10/r11, 0xF2/0xF3 REP counted by ECX, CMPS/SCAS stop on ZF |
 | 0x1C–0x1F | STC/CLC/STD/CLD (0x754E2E/46/5E/76) | Evaluated on the `ctx+0x50` EFLAGS word |
 | 0x20/0x21 | CDQ/CMC (0x754E8E, 0x754EB1) | Evaluated |
-| 0x22–0x29 | RCR/RCL/SHL/SAR/ROL/ROR and the SHL alias (0x754EDC…0x755EB2) | Evaluated; count `(v1 & 0xFF) % 32`, CF/OF through the loop, SHL/SHR/SAR finish with the record's flag mask |
+| 0x22–0x29 | RCR/RCL/SHL/SAR/ROL/ROR and the SHL alias (0x754EDC…0x755EB2) | Evaluated; count `(v1 & 0xFF) % 32`, CF/OF through the loop, SHL/SHR/SAR finish with the record's flag mask; a count above the operand width is refused (the handler's x86 pre-shift is undefined there) |
 | 0x2A/0x2B | LOOP/JMP (0x756136, 0x756153) | Evaluated for immediate targets (slot 0 addend is the record index); a 0x2B host exit is refused by name |
 | 0x2C–0x39 | JZ/JNZ/JS/JNS/JP/JNP/JO/JNO/JL/JGE/JLE/JG/JB/JAE (0x7561D8…0x756402) | Evaluated from the EFLAGS word |
 

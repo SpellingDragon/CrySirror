@@ -1200,6 +1200,15 @@ impl Record {
         let mask = width_mask(width);
         let count = (raw_count & 0xff) % 32;
         let value = value & mask;
+        // The handler feeds the count to x86 shifts (SHL/SHR/SAR) whose
+        // pre-shift is undefined above the operand width; the mask is %32, so
+        // a narrow slot can carry such a count. Counts up to the width are
+        // well defined by the handler's two shifts and are evaluated below.
+        if matches!(self.op, 0x24 | 0x25 | 0x28 | 0x29) && count > u32::from(width) {
+            bail!(
+                "Bishop script pc 0x{pc:x}: shift count {count} exceeds the {width}-bit operand; the handler's pre-shift is undefined at that count (SATD-bishop-opcodes)"
+            );
+        }
         match self.op {
             0x22 => {
                 // RCR (0x754EDC): rotate right through CF.
