@@ -19,9 +19,10 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
 | Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
 | Syscall surface | `syscalls::draw_image` for `0x52`/`0x53` (shared `aoi/iph`), BGM/SE for `0x40`–`0x42`; territory `0x50`/`0x51` recorded as unmapped | draw returns a decoded `ImageSurface`; unmapped calls are listed, never dropped |
-| Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd`/`OmkMain` fail by name |
-| Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel, `0x41f74d` numeric slot script | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0; HUD/poll chain open |
+| Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd` open their windows (03.15), `OmkMain` fails by name |
+| Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel + the `ofc_c00/c02/c03` keys, `0x41f74d` numeric slot script, `0x41fbf9`/`0x41fc80` poll | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0 and runs the `0x41f8ba` tail; the poll dispatches `+0x2c` SystemWnd, `+0x34` save window, `+0x38` load window; HUD and hotspot segments open |
 | Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | 未知 — only size and head bytes are recorded | 未知 |
+| Slot files (`dragon.sav/dragon%02d.dat`) | `save::SlotContainer` (XOR `0x94`, 13-byte header, raw-copy blocks); `native::SaveTask` writes/reads through `HostServices::storage(client)` (`dragon.sav` namespace, read-only mount as fallback) | a save confirm writes the live `0x44450` ground block; a load stages the selected file and `0x4228af` copies it back and runs `GameStart(0)` |
 
 ### Denominators
 
@@ -493,9 +494,10 @@ size=0x240, "Office", &out)`.
   `ofc_b09`, so a missing `ofc_b*` is named and skipped; a missing
   `ofc_a00.iph` fails by name.
 
-Adapter status: the init frame and the numeric-slot second frame are
-implemented; the economy clamps, the HUD and the button poll chain stay open
-(`vm::Machine::office_second` records the poll chain once in the log).
+Adapter status: the init frame, the numeric-slot second frame and the
+`0x41f8ba` tail are implemented; `0x41fbf9`/`0x41fc80` poll the bar every
+frame from 03.15 (`vm::Machine::office_step`). The economy clamps, the HUD
+numbers and the expand/collapse slide stay open (named in the log).
 
 ### `0x07` wait unit (tick, 03.11)
 
@@ -507,7 +509,7 @@ predicate: while `counter < v || v < 0`, a
 predicate increments a counter and no call site establishes a time factor.
 The adapter keeps `v`, the three masks and the counter in `vm::Machine`, yields
 `VmYield::WaitForInput` once per tick and re-evaluates the predicate at the top
-of every `step`; the state is part of the `AOIVMS4` snapshot. All 244 retail
+of every `step`; the state is part of the `AOIVMS5` snapshot. All 244 retail
 `0x07` instructions use an immediate, so no variable wait exists in this copy.
 The earlier "milliseconds assumed" reading is superseded by this section.
 
@@ -716,18 +718,19 @@ rewritten, and a session that imports no save starts them zeroed.
 ### Still open (named)
 
 `0x73`–`0x76` semantics, `0x78`, the `+0x14` writer, the panel hit
-rectangle, the `entry+0x30` wait flags, and the `GameSave`/`SystemWnd`/
-`OmkMain` sub-tasks stay open; a call that reaches one fails by name or is
-captured in `Machine::unmapped()`, never silently skipped. The `_AgsKeyRun`
-key → bit table that was open here is frozen in
+rectangle, the `entry+0x30` wait flags, the `OmkMain` sub-task and the
+`SystemWnd`/`GameSave` per-item behaviour stay open; a call that reaches one
+fails by name or is captured in `Machine::unmapped()`, never silently
+skipped. The `_AgsKeyRun` key → bit table that was open here is frozen in
 [the save-entry section](#in-game-save-entry-and-slot-container-0315).
 
 ## In-game save entry and slot container (03.15)
 
 Design gate: `03-aoi-adapter` leaf 03.15 (frozen 2026-12-07). Classes as
 above: **static** from `Dragon.exe`/`AGS.dll`, **behaviour** from a run of
-this crate, **未知** where not established. This section freezes the decode
-half (03.15a); the button-bar poll and `SaveTask` are 03.15b.
+this crate, **未知** where not established. 03.15a froze the decode half;
+03.15b implements the button-bar poll and `SaveTask`, whose adapter models
+are named in the last subsection.
 
 ### The script layer has no save UI (static)
 
@@ -850,6 +853,62 @@ encoder output the native decoder accepts. `aoi_save_slot_container_
 roundtrips_the_ground_block` covers both forms byte-for-byte;
 `aoi_save_slot_container_rejects_foreign_header` names the refusals.
 
+### Adapter status (03.15b)
+
+Implemented in `native`/`vm`/`adapter` (adapter model notes follow each
+static fact):
+
+- `native::OfficeTask` builds the three c-bar keys in the init (the
+  `ofc_c02`/`ofc_c03` pair only when `ground+0x19e == 0`) and `vm::Machine::
+  office_step` runs one poll frame per engine frame once `office_second`
+  entered `Waiting`: the `0x41f8ba` tail clears `ground+0x47602`, the
+  `0x41fbf9`/`0x41fc80` poll hit-tests the bar, and a hit plus a `0x1403`
+  trigger dispatches `+0x2c`/`+0x34`/`+0x38` to `SystemWnd`/`GameSave(1)`/
+  `GameSave(0)`. A visible b row (`ground+0x47606+i`) reports `OfficeHit::Bar`
+  and stays recorded (the `0x41fe50` slide curve is 未知); the HUD
+  (`0x422e0a`), the `work+0x4c` hotspot (`0x41fd99`) and the expand/collapse
+  segments are named once in the log.
+- The c-bar hit geometry is the adapter's model: the decoded extents stacked
+  in creation order from `(0,0)` (the native `0x100119e5` rectangle stays
+  未知, as it does for the title panel). The b rows use their static
+  `(0xe, 0xf + i*0x31)` positions and are only hittable while
+  `ground+0x47606+i` shows them; a fresh session writes none of those bytes.
+- `native::SaveTask` decodes `sav_a00`/`sav_a01`, the mode background
+  (`sav_c00`/`sav_b00`), the ten slots `sav_%c01..c10`, `sav_%c11` and
+  `sav_%c12` through the shared `aoi/iph` decoder before publishing any node,
+  so a missing entry fails the whole window by name. Entry spellings follow
+  this gate's text (`sav_c00`, no `.iph`); the sibling `ofc_b%02d.iph`
+  format does not establish the `sav_*` extension, so a retail copy that
+  spells them differently fails by name instead of guessing. Slot
+  rectangles are the static `0x421f23` positions `(0x142, i*0x2b + 0x2a)`
+  with the decoded extents; the other sprites sit at model positions.
+- The window state follows the frozen fields: page `0` after the page -1
+  snapshot step, `work+0xc` selected slot (-2 before a selection), the ten
+  occupancy bytes from slot-file existence, and `work+0x78` staging seeded
+  with the live block and replaced by the selected file (`0x422405`:
+  `HostServices::storage(client)` `dragon.sav` namespace first, the
+  read-only mount as fallback). A save confirm serialises the live ground
+  block (`0x4228ec` passes `ground+0x33a0`) through `save::SlotContainer`
+  into `dragon.sav/dragon%02d.dat`; a load confirm (`0x4228af`) copies the
+  staged block back, clears the script frames, stores `+0x475fc = 1` and
+  `+0x47602 = 1` (`GameStart(0)` frame 1) and allocates a fresh `Office`.
+  The `0x44450` image carries the modelled fields at their documented
+  offsets; bytes the adapter does not model are zero on write and the
+  record table's occupied rows are the leading non-empty names on read.
+- `native::SystemWndTask` shows the `0x424013` entry and first frame
+  (`sys_a00` required, `sys_b00..b25`/`sys_c00..c02`/`sys_d00..d02` named
+  omissions) and returns on `0x1002`; the six `EntryBt` rectangles and the
+  sound items stay open.
+- Adapter models: a pointer press on a slot selects it and a second press
+  confirms (the `+0x444d4`/`+0x444d0` key ids `0x14`/`0x15`/`0x16` are not
+  decoded); the page keys are not implemented (page 0 only). Touch has no
+  right button or Esc, so the native `0x1002` return is the only return and
+  a window opened on a touch-only host names that gap in the host log.
+- The snapshot schema is `AOIVMS5`: it adds the office-bar bytes to the
+  ground block, the c-bar entries, the `GameSave` mode/page/slot/selected/
+  occupancy/staged block/visual ids and the `SystemWnd` visual ids;
+  `AOIVMS4` and older are refused by name.
+
 ### Input bit table (`_AgsKeyRun`, static)
 
 `_AgsKeyRun` (`0x100077ca`) polls `GetAsyncKeyState` (`0x10023310`) into
@@ -883,7 +942,12 @@ hotspot rectangle source and the four-item comparison semantics around
 "`0x409a5c` stores 0 at startup and no script writes it" 未知; the container
 sub-code bodies and the 13-byte header's second/third field meaning beyond
 length/block-size 未知; `dragon.dat`/`dragon.red` field tables 未知.
-Touch has no right button or Esc: the load window's return goes through the
-slot confirm or a host Esc mapping (a delivery risk carried by 03.15b).
+Touch has no right button or Esc: the `GameSave`/`SystemWnd` return is the
+native `_AgsKeyTrg & 0x1002` only, so a touch-only host cannot leave the
+windows until a host mapping exists (named at window open; delivery risk).
+The slot confirm/cancel key ids (`0x14`/`0x15`/`0x16`) and the page keys are
+not decoded: the adapter model is select-then-confirm with page 0 only, and
+the `sav_*`/`ofc_c*` entry spellings follow the gate text, not a separate
+measurement.
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->

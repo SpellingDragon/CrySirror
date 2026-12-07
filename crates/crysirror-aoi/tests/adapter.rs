@@ -3,19 +3,24 @@
 //! The fixture scripts are synthesized here; the inventory half reads
 //! `docs/native-api/aoi.md`, so the table and the code cannot drift apart.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 
 use crysirror_aoi::RecordingHost;
 use crysirror_aoi::adapter::Config;
 use crysirror_aoi::archive::Script;
 use crysirror_aoi::census::{BOX8_XOR_KEY, SCRIPT_MAGIC};
-use crysirror_aoi::native::TitlePhase;
+use crysirror_aoi::native::{OfficeKey, SaveMode, TitlePhase};
 use crysirror_aoi::save::{GROUND_BLOCK_LEN, SLOT_XOR_KEY, SlotContainer};
 use crysirror_aoi::syscalls::{INVENTORY, Status};
-use crysirror_aoi::ui::MenuAction;
+use crysirror_aoi::ui::{Ground, MenuAction};
 use crysirror_aoi::vm::{Machine, WAIT_CNT_MASK, WAIT_TRG_MASK};
-use crysirror_core::service::{InputFrame, SIMPLE_TEXT_LAYOUT};
+use crysirror_core::path::{Mount, VfsPath};
+use crysirror_core::service::{
+    ClientStorage, FileSystem, FontLibrary, HostServices, InputFrame, LogReceipt, SIMPLE_TEXT_LAYOUT,
+};
 use crysirror_core::state::{ClientId, Command, Sprite, Visual};
 use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_runtime::AdapterRegistry;
@@ -831,7 +836,7 @@ fn title_menu_fixture(tag: &str) -> PathBuf {
 }
 
 /// Boot a title fixture and step the chain until the poll segment runs.
-fn drive_title_to_poll(vm: &mut crysirror_aoi::AoiVm, host: &mut RecordingHost) -> u32 {
+fn drive_title_to_poll(vm: &mut crysirror_aoi::AoiVm, host: &mut dyn HostServices) -> u32 {
     let mut frames = 0;
     while vm
         .machine()
@@ -2246,4 +2251,642 @@ fn aoi_save_slot_container_rejects_foreign_header() {
         SlotContainer::decode(&xor94(&block(0x10))).expect_err("the auxiliary path is not ported");
     let text = format!("{error:#}");
     assert!(text.contains("auxiliary buffer"), "{text}");
+}
+
+/// A `RecordingHost` that also owns a client save namespace, the way a desktop
+/// host answers `HostServices::storage`. The map is shared through an `Arc`, so
+/// a test can read a slot file back after the adapter wrote it.
+#[derive(Default)]
+struct SaveHost {
+    inner: RecordingHost,
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+}
+
+impl SaveHost {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take(&mut self) -> Vec<Command> {
+        self.inner.take()
+    }
+
+    fn commands(&self) -> &[Command] {
+        self.inner.commands()
+    }
+
+    fn logs(&self) -> &[String] {
+        self.inner.logs()
+    }
+
+    fn files(&self) -> Arc<Mutex<BTreeMap<String, Vec<u8>>>> {
+        self.files.clone()
+    }
+}
+
+struct SaveStorage {
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+}
+
+impl ClientStorage for SaveStorage {
+    fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path.relative())
+            .cloned()
+            .ok_or(crysirror_core::Error::NotFound)
+    }
+
+    fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.relative().to_string(), data.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, path: &VfsPath) -> crysirror_core::Result<()> {
+        self.files.lock().unwrap().remove(path.relative());
+        Ok(())
+    }
+
+    fn list(&self, _mount: Mount, _dir: &str) -> crysirror_core::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+impl FileSystem for SaveHost {
+    fn read(&mut self, _client: ClientId, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        self.files
+            .lock()
+            .unwrap()
+            .get(path.relative())
+            .cloned()
+            .ok_or(crysirror_core::Error::NotFound)
+    }
+
+    fn write_atomic(
+        &mut self,
+        _client: ClientId,
+        path: &VfsPath,
+        data: &[u8],
+    ) -> crysirror_core::Result<()> {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(path.relative().to_string(), data.to_vec());
+        Ok(())
+    }
+}
+
+impl HostServices for SaveHost {
+    fn submit(&mut self, client: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
+        self.inner.submit(client, commands)
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.inner.now_ms()
+    }
+
+    fn font_library(
+        &mut self,
+        client: ClientId,
+    ) -> crysirror_core::Result<Arc<dyn FontLibrary>> {
+        self.inner.font_library(client)
+    }
+
+    fn append_log(
+        &mut self,
+        client: ClientId,
+        message: &str,
+    ) -> crysirror_core::Result<LogReceipt> {
+        self.inner.append_log(client, message)
+    }
+
+    fn storage(&mut self, _client: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+        Ok(Arc::new(SaveStorage {
+            files: self.files.clone(),
+        }))
+    }
+}
+
+/// The 03.15 fixture: the 03.12 main flow (halting boot script, title chain,
+/// `pro.box` with `pro00..pro03`, `ev0000.box`) plus the Office c-bar keys,
+/// every `sav_*` sprite of both `GameSave` windows and a `mut.box` whose
+/// `mut00.txt` writes a second ground row. `omit` drops named entries so the
+/// negative anchor can pin the named failure.
+fn office_save_fixture(tag: &str, omit: &[&str]) -> PathBuf {
+    let boot = [0x01u8];
+    let scroll = iph_body(2, 3, &[0x7c00u16; 6]);
+    let flat = iph_body(2, 2, &[0x7c00u16; 4]);
+    // pro00: `0x4a <0> <text "ev0000.box">`, `0x4a <1> <text "mut.box">`,
+    // `0x38 <entry 1> <absent>` (the current container's `pro01.txt`).
+    let mut pro00 = vec![0x4a, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00];
+    pro00.extend_from_slice(&[0x4a, 0x10, 0x01, 0x00, 0x00, 0x00, 0x04, 0x01, 0x00]);
+    pro00.extend_from_slice(&[0x38, 0x10, 0x01, 0x00, 0x00, 0x00, 0x01]);
+    let pro00 = script_body(&pro00, &["ev0000.box", "mut.box"]);
+    // pro01: `0x05`, `0x70 <text "row.before"> 1 2 3`,
+    // `0x81 <text "status.saved">`, `0x52 <text "pro01.iph"> 0 0 5`.
+    let mut pro01 = vec![0x05u8, 0x70, 0x04, 0x00, 0x00];
+    for value in [1u32, 2, 3] {
+        pro01.push(0x10);
+        pro01.extend_from_slice(&value.to_le_bytes());
+    }
+    pro01.extend_from_slice(&[0x81, 0x04, 0x01, 0x00]);
+    pro01.extend_from_slice(&[0x52, 0x04, 0x02, 0x00]);
+    for value in [0u32, 0, 5] {
+        pro01.push(0x10);
+        pro01.extend_from_slice(&value.to_le_bytes());
+    }
+    let pro01 = script_body(&pro01, &["row.before", "status.saved", "pro01.iph"]);
+    let pro02 = script_body(&[0x06], &[]);
+    let pro03 = script_body(&[0x06], &[]);
+    let pro_box = box_container_entries(&[
+        ("pro00.txt", pro00),
+        ("pro01.txt", pro01),
+        ("pro02.txt", pro02),
+        ("pro03.txt", pro03),
+    ]);
+    // mut00: `0x05`, `0x70 <text "row.after"> 4 3 2`,
+    // `0x81 <text "status.after">`, `0x06`.
+    let mut mut00 = vec![0x05u8, 0x70, 0x04, 0x00, 0x00];
+    for value in [4u32, 3, 2] {
+        mut00.push(0x10);
+        mut00.extend_from_slice(&value.to_le_bytes());
+    }
+    mut00.extend_from_slice(&[0x81, 0x04, 0x01, 0x00]);
+    mut00.push(0x06);
+    let mut00 = script_body(&mut00, &["row.after", "status.after"]);
+    let mut_box = box_container_entries(&[("mut00.txt", mut00)]);
+    // ev0000.txt: `0x05`, `0x52 <text "slot.iph"> 0 0 6`.
+    let mut event = vec![0x05, 0x52, 0x04, 0x00, 0x00];
+    for value in [0u32, 0, 6] {
+        event.push(0x10);
+        event.extend_from_slice(&value.to_le_bytes());
+    }
+    let event = script_body(&event, &["slot.iph"]);
+    let ev_box = box_container_entries(&[("ev0000.txt", event)]);
+    let c00 = iph_body(4, 5, &[0x7c00u16; 20]);
+    let c02 = iph_body(6, 3, &[0x7c00u16; 18]);
+    let c03 = iph_body(5, 4, &[0x7c00u16; 20]);
+    let sav = iph_body(4, 3, &[0x7c00u16; 12]);
+    let mut extra: Vec<(&str, &[u8])> = vec![
+        ("tit_a00.iph", &scroll),
+        ("tit_b00.iph", &flat),
+        ("tit_b01.iph", &flat),
+        ("tit_a01.iph", &flat),
+        ("tit_a02.iph", &flat),
+        ("tit_a03.iph", &flat),
+        ("tit_a04.iph", &flat),
+        ("pro.box", &pro_box),
+        ("ev0000.box", &ev_box),
+        ("mut.box", &mut_box),
+        ("pro01.iph", &flat),
+        ("slot.iph", &flat),
+        ("ofc_a00.iph", &flat),
+        ("ofc_c00", &c00),
+        ("ofc_c02", &c02),
+        ("ofc_c03", &c03),
+        ("sav_a00", &sav),
+        ("sav_a01", &sav),
+        ("sav_c00", &sav),
+        ("sav_c11", &sav),
+        ("sav_c12", &sav),
+        ("sav_b00", &sav),
+        ("sav_b11", &sav),
+        ("sav_b12", &sav),
+    ];
+    for entry in crysirror_aoi::native::OFFICE_PANEL {
+        extra.push((entry, &flat));
+    }
+    for index in 1..=10 {
+        extra.push((Box::leak(format!("sav_c{index:02}").into_boxed_str()), &sav));
+        extra.push((Box::leak(format!("sav_b{index:02}").into_boxed_str()), &sav));
+    }
+    let extra: Vec<(&str, &[u8])> = extra
+        .into_iter()
+        .filter(|(name, _)| !omit.contains(name))
+        .collect();
+    game_dir_with(tag, &boot, &[], &extra)
+}
+
+fn press(x: i32, y: i32) -> InputFrame {
+    InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0001,
+        pointer_x: x,
+        pointer_y: y,
+    }
+}
+
+fn right_click() -> InputFrame {
+    InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 0,
+        pointer_y: 0,
+    }
+}
+
+fn rect_center(rect: &crysirror_core::state::Rect) -> (i32, i32) {
+    (
+        rect.x + rect.width as i32 / 2,
+        rect.y + rect.height as i32 / 2,
+    )
+}
+
+/// Boot the fixture, run the title chain, dispatch `GameStart` and step until
+/// every script task halted; the Office poll chain owns the session.
+fn boot_to_office(tag: &str, omit: &[&str]) -> (PathBuf, crysirror_aoi::AoiVm, SaveHost) {
+    let dir = office_save_fixture(tag, omit);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = SaveHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the halting entry script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(&mut vm, &mut host);
+    let click = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    assert_eq!(
+        vm.step(&mut host, click, 64)
+            .expect("the title poll dispatches GameStart"),
+        VmYield::WaitForInput
+    );
+    let mut frames = 0;
+    while !vm.machine().halted() {
+        frames += 1;
+        assert!(frames < 20, "the script tasks have not halted");
+        vm.step(&mut host, NO_INPUT, 64)
+            .expect("a script frame after the hand-over");
+    }
+    assert_eq!(
+        vm.machine().office().map(|office| office.phase()),
+        Some(crysirror_aoi::native::OfficePhase::Waiting),
+        "the Office poll chain owns the session"
+    );
+    host.take();
+    (dir, vm, host)
+}
+
+/// `0x41fc80`: the `+0x34` hit (`ofc_c02`) opens `GameSave(1)`.
+///
+/// The fixture's Office init creates the three c-bar keys; a pointer press on
+/// `ofc_c02` plus a confirm trigger dispatches `0x421b10(1)`, whose window
+/// decodes every `sav_c*` sprite through the shared `aoi/iph` decoder and
+/// yields `WaitForInput`.
+#[test]
+fn aoi_office_save_button_opens_the_slot_window() {
+    let (dir, mut vm, mut host) = boot_to_office("office-save-open", &[]);
+    let office = vm.machine().office().expect("the Office task runs");
+    assert_eq!(
+        office.bar().len(),
+        3,
+        "ofc_c00/c02/c03 are created: {:?}",
+        office.bar()
+    );
+    assert!(office.bar_missing().is_empty(), "{:?}", office.bar_missing());
+    let save_key = office
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Save)
+        .expect("the save key is in the bar");
+    assert_eq!(save_key.sprite, "ofc_c02");
+    let (x, y) = rect_center(&save_key.extent);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the ofc_c02 hit opens GameSave(1)"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window opened");
+    assert_eq!(save.mode(), SaveMode::Save);
+    assert_eq!(save.page(), 0, "the page -1 snapshot step ran");
+    assert_eq!(save.selected(), -2, "no slot is selected yet");
+    assert_eq!(save.slots().len(), 10, "one page holds ten slots");
+    assert_eq!(
+        save.slots()[0].x, 0x142,
+        "0x421f23 places the slots at (0x142, i*0x2b + 0x2a)"
+    );
+    let visuals: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite.asset.relative()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    for entry in ["sav_a00", "sav_a01", "sav_c00", "sav_c11", "sav_c12"] {
+        assert!(
+            visuals.iter().any(|asset| asset.ends_with(&format!("/{entry}"))),
+            "{entry} reached the presenter: {visuals:?}"
+        );
+    }
+    assert!(
+        host.logs()
+            .iter()
+            .any(|line| line.contains("0x1002") && line.contains("touch")),
+        "the touch return trade-off is named: {:?}",
+        host.logs()
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x4228ec`/`0x4228af` through one gate: the `ofc_c02` key writes a slot to
+/// the client save namespace and the `ofc_c03` key loads it back.
+///
+/// Both windows come from the same Office bar. The save confirm serialises
+/// the live ground block (`0x4228ec` passes `ground+0x33a0`) through
+/// `save::SlotContainer` into `dragon.sav/dragon00.dat`; `mut00.txt` then
+/// adds a second row, and the load confirm (`0x4228af`) copies the staged
+/// block back, frees the script tasks and runs `GameStart(0)`, which stores
+/// `+0x475fc`/`+0x47602` and allocates a fresh `Office`.
+#[test]
+fn aoi_save_slot_roundtrip_restores_the_ground_block() {
+    let (dir, mut vm, mut host) = boot_to_office("office-save-roundtrip", &[]);
+    assert_eq!(
+        vm.machine().ground().records().len(),
+        1,
+        "pro01 wrote one ground row before Office: {:?}",
+        vm.machine().ground().records()
+    );
+    assert_eq!(vm.machine().ground().status(), "status.saved");
+    let save_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Save)
+        .map(|entry| entry.extent)
+        .expect("the save key");
+    let (x, y) = rect_center(&save_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c02 hit opens the save window");
+    let slot = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window opened")
+        .slots()[0];
+    let (sx, sy) = rect_center(&slot);
+    assert_eq!(
+        vm.step(&mut host, press(sx, sy), 8)
+            .expect("the first press selects the slot"),
+        VmYield::WaitForInput
+    );
+    assert_eq!(
+        vm.machine()
+            .office()
+            .and_then(|office| office.save())
+            .map(|save| save.selected()),
+        Some(0),
+        "work+0xc names the selected slot"
+    );
+    assert_eq!(
+        vm.step(&mut host, press(sx, sy), 8)
+            .expect("the second press confirms the save"),
+        VmYield::WaitForInput
+    );
+    let files = host.files();
+    let written = files
+        .lock()
+        .unwrap()
+        .get("dragon.sav/dragon00.dat")
+        .cloned()
+        .expect("the slot file is in the client save namespace");
+    let decoded = SlotContainer::decode(&written).expect("the written container decodes");
+    let saved = Ground::from_block(decoded.ground()).expect("the block image reads back");
+    assert_eq!(
+        saved.records(),
+        vm.machine().ground().records(),
+        "0x4228ec writes the live ground block"
+    );
+    assert_eq!(saved.status(), "status.saved");
+    assert_eq!(
+        vm.machine()
+            .office()
+            .and_then(|office| office.save())
+            .map(|save| save.occupancy()[0]),
+        Some(true),
+        "the written slot is occupied"
+    );
+    // `_AgsKeyTrg & 0x1002`: the right button returns the window.
+    vm.step(&mut host, right_click(), 8)
+        .expect("the right button returns the window");
+    assert!(
+        vm.machine()
+            .office()
+            .expect("the Office task stays")
+            .save()
+            .is_none(),
+        "the window teardown removed it"
+    );
+
+    // Mutate the live ground through a child script the slot table names
+    // (`0x402472`), the way the native opens one.
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT)
+        .expect("mount a second read-only copy of the fixture");
+    assert!(
+        vm.machine_mut()
+            .open_numeric_script(0xffff_0001, 0, &mount)
+            .expect("mut.box opens through slot 1")
+    );
+    let mut frames = 0;
+    while !vm.machine().halted() {
+        frames += 1;
+        assert!(frames < 10, "mut00 has not halted");
+        vm.step(&mut host, NO_INPUT, 64)
+            .expect("mut00 writes row.after and status.after");
+    }
+    assert_eq!(
+        vm.machine().ground().records().len(),
+        2,
+        "the live ground moved past the saved copy: {:?}",
+        vm.machine().ground().records()
+    );
+    assert_eq!(vm.machine().ground().status(), "status.after");
+
+    // The `ofc_c03` key opens `GameSave(0)`; the occupied slot stages the
+    // file's block and the confirm applies it.
+    let load_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Load)
+        .map(|entry| entry.extent)
+        .expect("the load key");
+    let (lx, ly) = rect_center(&load_key);
+    vm.step(&mut host, press(lx, ly), 8)
+        .expect("the ofc_c03 hit opens the load window");
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the load window opened");
+    assert_eq!(save.mode(), SaveMode::Load);
+    let live_block = vm
+        .machine()
+        .ground()
+        .to_block()
+        .expect("the live ground block serialises");
+    assert_eq!(
+        save.snapshot(),
+        live_block.as_slice(),
+        "the page -1 staging starts from the live block"
+    );
+    assert_ne!(
+        save.snapshot(),
+        decoded.ground(),
+        "the staged copy is not the slot the save window wrote earlier"
+    );
+    let slot = save.slots()[0];
+    let (sx, sy) = rect_center(&slot);
+    vm.step(&mut host, press(sx, sy), 8)
+        .expect("the first press stages the occupied slot");
+    assert_eq!(
+        vm.machine()
+            .office()
+            .and_then(|office| office.save())
+            .map(|save| save.snapshot().to_vec()),
+        Some(decoded.ground().to_vec()),
+        "0x422405 read the slot file"
+    );
+    // The AOIVMS5 snapshot carries the window's mode/page/slot/occupancy and
+    // the staged block.
+    let bytes = vm.snapshot().expect("snapshot the mid-window machine");
+    let mut restored =
+        Machine::load(vm.machine().script().clone()).expect("load the same script again");
+    restored
+        .restore(&bytes)
+        .expect("restore the mid-window snapshot");
+    let window = restored
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window survives the snapshot");
+    assert_eq!(window.mode(), SaveMode::Load);
+    assert_eq!(window.selected(), 0);
+    assert_eq!(window.occupancy()[0], true);
+    assert_eq!(window.snapshot().len(), GROUND_BLOCK_LEN);
+    assert_eq!(
+        window.snapshot(),
+        decoded.ground(),
+        "the restored window stages the same block"
+    );
+    assert_eq!(
+        vm.step(&mut host, press(sx, sy), 8)
+            .expect("the second press confirms the load"),
+        VmYield::WaitForInput
+    );
+    // `0x4228af`: the block is back, the script tasks ended, `GameStart(0)`
+    // stored its two bytes and allocated the next `Office`.
+    assert_eq!(
+        vm.machine().ground().records(),
+        saved.records(),
+        "the saved row is back and row.after is gone"
+    );
+    assert_eq!(vm.machine().ground().status(), "status.saved");
+    assert_eq!(vm.machine().ground().at_475fc(), 1, "0x422d0e arg 0");
+    assert_eq!(
+        vm.machine().ground().at_47602(),
+        0,
+        "0x422d0e arg 0 stored 1, then the fresh Office tail 0x41f8ba cleared it"
+    );
+    let office = vm.machine().office().expect("GameStart(0) allocated Office");
+    assert_eq!(
+        office.phase(),
+        crysirror_aoi::native::OfficePhase::Waiting,
+        "the fresh Office ran its init and second frames"
+    );
+    assert!(office.save().is_none(), "the load window is gone");
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A `GameSave` window whose copy lacks `sav_c00`/`sav_c01` fails by name.
+///
+/// The required sprites are decoded before any node is published, so a
+/// missing slot asset never opens an empty window and never leaves a half
+/// frame in the scene.
+#[test]
+fn aoi_save_window_without_slot_assets_fails_by_name() {
+    for missing in ["sav_c00", "sav_c01"] {
+        let (dir, mut vm, mut host) = boot_to_office(
+            &format!("office-save-missing-{missing}"),
+            &[missing],
+        );
+        let save_key = vm
+            .machine()
+            .office()
+            .expect("the Office task runs")
+            .bar()
+            .iter()
+            .find(|entry| entry.key == OfficeKey::Save)
+            .map(|entry| entry.extent)
+            .expect("the save key");
+        let (x, y) = rect_center(&save_key);
+        let error = vm
+            .step(&mut host, press(x, y), 8)
+            .expect_err("a save window without its slot assets must not open");
+        let text = format!("{error:#}");
+        assert!(
+            text.contains(missing),
+            "the failure names {missing}: {text}"
+        );
+        assert!(
+            text.contains("0x421b10"),
+            "the failure names the GameSave task: {text}"
+        );
+        assert!(
+            vm.machine()
+                .office()
+                .expect("the Office task stays")
+                .save()
+                .is_none(),
+            "no empty window opens"
+        );
+        let sav_visuals: Vec<&str> = host
+            .commands()
+            .iter()
+            .filter_map(|command| match command {
+                Command::PutVisual { node, .. } => match &node.visual {
+                    Visual::Sprite(sprite) => Some(sprite.asset.relative()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .filter(|asset| asset.contains("sav_"))
+            .collect();
+        assert!(
+            sav_visuals.is_empty(),
+            "no half window is presented: {sav_visuals:?}"
+        );
+        assert!(
+            vm.last_error()
+                .is_some_and(|recorded| recorded.contains(missing)),
+            "the session keeps the named failure: {:?}",
+            vm.last_error()
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
 }

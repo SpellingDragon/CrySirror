@@ -142,6 +142,29 @@ impl AoiVm {
         self.last_error.as_deref()
     }
 
+    /// True once the Office task reached its poll chain (`0x41fbf9` /
+    /// `0x41fc80`) and reads the input block every frame.
+    fn office_poll_live(&self) -> bool {
+        self.machine
+            .office()
+            .is_some_and(|office| office.phase() == crate::native::OfficePhase::Waiting)
+    }
+
+    /// One Office poll frame; records and maps the failure like `step`.
+    fn office_step(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: Option<InputFrame>,
+    ) -> crysirror_core::Result<VmYield> {
+        self.machine
+            .office_step(host, input, &self.mount, self.client)
+            .map_err(|error| {
+                let text = format!("{error:#}");
+                self.last_error = Some(text);
+                vm_error(error)
+            })
+    }
+
     /// `0x40a1a9`: dispatch the poll segment's hit entry.
     ///
     /// `GameStart` (`0x422ce0`) is the native three-frame chain: frame 1
@@ -238,7 +261,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        4
+        5
     }
 
     fn step(
@@ -253,7 +276,8 @@ impl VmAdapter for AoiVm {
         // A script task that ran off its code section does not end the
         // session any more (03.12): before the title it hands over to the
         // `Title` task, and after the title menu the `Office` task owns the
-        // session.
+        // session. From 03.15 the Office poll chain (`0x41fbf9`/`0x41fc80`)
+        // reads the same pumped input block every frame.
         if self.machine.halted() {
             if self.machine.has_title() {
                 // The `GameStart` script is over: the `Title` task owns the
@@ -290,6 +314,11 @@ impl VmAdapter for AoiVm {
                 self.title_begun = true;
                 return Ok(VmYield::WaitForInput);
             }
+            // 03.15: the Office poll chain (and an open window) owns the
+            // frame; the halted script tasks wait.
+            if self.office_poll_live() {
+                return self.office_step(host, Some(input));
+            }
             // 03.12: a script task's end is not the session's end.
             return Ok(VmYield::WaitForInput);
         }
@@ -311,11 +340,21 @@ impl VmAdapter for AoiVm {
                         vm_error(error)
                     })?;
                 self.title_begun = true;
+                return Ok(VmYield::WaitForInput);
+            }
+            if self.office_poll_live() {
+                self.office_step(host, None)?;
             }
             // A script that ran out after the title menu dispatched is the
             // script task ending, not the session: the `Office` task and the
             // ground block stay live.
             return Ok(VmYield::WaitForInput);
+        }
+        if self.office_poll_live() {
+            // The script frame consumed this frame's pump (`_AgsKeyRun` runs
+            // once per engine frame); the bar and any open window read the
+            // same block, so no second pump.
+            self.office_step(host, None)?;
         }
         Ok(outcome)
     }

@@ -65,8 +65,8 @@ use crysirror_core::vm::VmYield;
 
 use crate::archive::{Mount, Script};
 use crate::native::{
-    CHOICE_LIMIT, Choice, MessageTask, OfficePhase, OfficeTask, Territory, TitlePhase, TitleTask,
-    TitleTick,
+    CHOICE_LIMIT, Choice, MessageTask, OfficeHit, OfficeKey, OfficePhase, OfficeTask, SaveMode,
+    SaveTask, SaveTick, SystemWndTask, Territory, TitlePhase, TitleTask, TitleTick,
 };
 use crate::syscalls::{self, DrawCall};
 use crate::ui::{Ground, MenuAction, PANEL_SLOTS, RECORD_SLOTS};
@@ -792,7 +792,7 @@ impl Machine {
         client: ClientId,
     ) -> Result<()> {
         ensure!(self.office.is_none(), "the office task already started");
-        let task = OfficeTask::start(host, client, mount, &mut self.next_visual)?;
+        let task = OfficeTask::start(host, client, mount, &self.ground, &mut self.next_visual)?;
         self.office = Some(task);
         Ok(())
     }
@@ -802,13 +802,155 @@ impl Machine {
     /// It clamps the economy fields (not modelled), then calls
     /// `0x402334(work, 0xffff0000, 0, 0)`: the numeric name resolves through
     /// `0x402472` to `gw+0x3204 + id*0x18`, so `pro00`'s `0x4a 0
-    /// "ev0000.box"` makes this frame open `ev0000.box/ev0000.txt`. The HUD
-    /// and poll segments behind it stay open (design gate §7).
+    /// "ev0000.box"` makes this frame open `ev0000.box/ev0000.txt`. The frame
+    /// tail `0x41f8ba` then clears `ground+0x47602` and enters the poll
+    /// chain. The HUD and poll segments behind it stay open (design gate §7).
     pub fn office_second(&mut self, mount: &Mount) -> Result<bool> {
+        ensure!(self.office.is_some(), "no office task is running");
         let opened = self.open_numeric_script(0xffff_0000, 0, mount)?;
-        let office = self.office.as_mut().context("no office task is running")?;
-        office.enter_waiting(opened);
+        if let Some(office) = self.office.as_mut() {
+            office.enter_waiting(opened);
+            // `0x41f8ba`: the second frame's tail, not the poll's first frame.
+            office.tail(&mut self.ground);
+        }
         Ok(opened)
+    }
+
+    /// One frame of the Office poll chain (`0x41fbf9` / `0x41fc80`) and the
+    /// windows its keys open.
+    ///
+    /// The native `_AgsKeyRun` pumps the input block once per engine frame and
+    /// every reader (the script wait predicate, the bar poll, an open window)
+    /// reads the same block; `input` is therefore optional: a caller that
+    /// already stepped the script machine on this frame passes `None` and the
+    /// poll re-reads the pumped block.
+    pub fn office_step(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: Option<InputFrame>,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<VmYield> {
+        ensure!(self.office.is_some(), "no office task is running");
+        if let Some(frame) = input {
+            self.input.pump(frame);
+        }
+        let block = self.input;
+        // A `GameSave` window owns the frame while open (`0x421b10`).
+        let ticket = match self.office.as_mut() {
+            Some(office) => match office.save_mut() {
+                Some(save) => Some(save.tick(host, client, mount, &self.ground, &block)?),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(ticket) = ticket {
+            return self.save_ticket(ticket, host, mount, client);
+        }
+        // A `SystemWnd` window owns the frame while open (`0x424013`).
+        let returns = self
+            .office
+            .as_ref()
+            .and_then(OfficeTask::system)
+            .is_some_and(|system| system.tick(&block));
+        if returns {
+            if let Some(system) = self.office.as_mut().and_then(OfficeTask::take_system) {
+                system.close(host, client)?;
+            }
+            return Ok(VmYield::WaitForInput);
+        }
+        if self.office.as_ref().and_then(OfficeTask::system).is_some() {
+            return Ok(VmYield::WaitForInput);
+        }
+        // `0x41fc80`: the hit entry over the c keys and the visible b rows.
+        let hit = match self.office.as_ref() {
+            Some(office) => office.poll(&self.ground, &block),
+            None => None,
+        };
+        match hit {
+            None => Ok(VmYield::WaitForInput),
+            Some(OfficeHit::Bar(index)) => {
+                // The hit records `work+0x1e4` and chains the expand segment;
+                // the `_DTaskSpriteDirectionB` curve is not decoded.
+                log::warn!(
+                    "aoi office: bar row {index} chains the expand segment 0x41fe50; the slide \
+                     curve is not decoded and the hit stays recorded"
+                );
+                Ok(VmYield::WaitForInput)
+            }
+            Some(OfficeHit::Key(OfficeKey::SystemWnd)) => {
+                let task =
+                    SystemWndTask::open(host, client, mount, &mut self.next_visual)?;
+                if let Some(office) = self.office.as_mut() {
+                    office.set_system(task);
+                }
+                Ok(VmYield::WaitForInput)
+            }
+            Some(OfficeHit::Key(key)) => {
+                let mode = match key {
+                    OfficeKey::Save => SaveMode::Save,
+                    OfficeKey::Load => SaveMode::Load,
+                    OfficeKey::SystemWnd => {
+                        unreachable!("the SystemWnd key is handled above")
+                    }
+                };
+                let live = self
+                    .ground
+                    .to_block()
+                    .context("0x421b10: the page -1 snapshot")?;
+                let task =
+                    SaveTask::open(host, client, mount, mode, live, &mut self.next_visual)?;
+                if let Some(office) = self.office.as_mut() {
+                    office.set_save(task);
+                }
+                Ok(VmYield::WaitForInput)
+            }
+        }
+    }
+
+    /// Apply one `GameSave` window outcome.
+    fn save_ticket(
+        &mut self,
+        ticket: SaveTick,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<VmYield> {
+        match ticket {
+            SaveTick::Waiting | SaveTick::Saved { .. } => Ok(VmYield::WaitForInput),
+            SaveTick::Return => {
+                if let Some(save) = self.office.as_mut().and_then(OfficeTask::take_save) {
+                    save.close(host, client)?;
+                }
+                Ok(VmYield::WaitForInput)
+            }
+            SaveTick::Load { block } => {
+                if let Some(save) = self.office.as_mut().and_then(OfficeTask::take_save) {
+                    save.close(host, client)?;
+                }
+                // `0x4228af`: copy `work+0x78` back into `ground+0x33a0`,
+                // free the script tasks (`_AgsTaskFreeChildAll(0)`), then
+                // `GameStart(0)` whose frame 1 stores `+0x475fc`/`+0x47602`
+                // and whose frame 3 allocates a fresh `Office`.
+                self.office = None;
+                self.stack.clear();
+                self.wait = None;
+                self.halted = true;
+                self.ground = crate::ui::Ground::from_block(&block)
+                    .context("0x4228af: the staged block is not a 0x44450 ground block")?;
+                self.ground.game_start_loaded();
+                let task = OfficeTask::start(
+                    host,
+                    client,
+                    mount,
+                    &self.ground,
+                    &mut self.next_visual,
+                )?;
+                self.office = Some(task);
+                self.office_second(mount)?;
+                Ok(VmYield::WaitForInput)
+            }
+        }
     }
 
     /// `0x402472`: a `0xffff0000`-form script name resolved through the slot
@@ -1714,15 +1856,18 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS4` added the message state: the `0x30`/`0x32`/`0x33`
-    /// buffer, speaker and voice, the `0x33` choice table and the `MessageWnd`
-    /// task (`0x31`), plus the `0x81` status node id. `AOIVMS3` carried the
-    /// ground block but no message buffer and is refused by name; `AOIVMS2`
-    /// kept the ground block inside the title task and `AOIVMS1` predates the
-    /// per-tick `_CTaskWait` predicate; both are refused for the same reason:
-    /// a snapshot is never reinterpreted.
+    /// Schema `AOIVMS5` added the Office poll and `GameSave` state: the c-bar
+    /// keys, the open window's mode, page, selected slot, occupancy bytes, the
+    /// staged `0x44450` block and its visual ids, plus the `+0x47601`/
+    /// `+0x47602`/`+0x47606` ground bytes. `AOIVMS4` added the message state
+    /// (`0x30`/`0x32`/`0x33` buffer, speaker and voice, the `0x33` table, the
+    /// `MessageWnd` task and the `0x81` status node id). `AOIVMS3` carried the
+    /// ground block but no message buffer; `AOIVMS2` kept the ground block
+    /// inside the title task and `AOIVMS1` predates the per-tick `_CTaskWait`
+    /// predicate; all are refused for the same reason: a snapshot is never
+    /// reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS4\0".to_vec();
+        let mut out = b"AOIVMS5\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -1770,11 +1915,13 @@ impl Machine {
             }
         }
         // The ground work block: the `Title` bytes, the `0x422d0e` scalars,
-        // the record table and the `0x81` status message.
+        // the Office bytes (`+0x47601`/`+0x47602`/`+0x47606`), the record
+        // table and the `0x81` status message.
         out.extend_from_slice(&self.ground.state());
         for scalar in self.ground.scalars() {
             out.extend_from_slice(&scalar.to_le_bytes());
         }
+        out.extend_from_slice(&self.ground.office_bytes());
         out.extend_from_slice(&(self.ground.records().len() as u32).to_le_bytes());
         for record in self.ground.records() {
             push_text(&mut out, &record.name);
@@ -1829,6 +1976,61 @@ impl Machine {
                     push_text(&mut out, name);
                 }
                 out.push(u8::from(office.opened()));
+                out.extend_from_slice(&(office.bar().len() as u32).to_le_bytes());
+                for entry in office.bar() {
+                    out.push(entry.key.code());
+                    push_text(&mut out, &entry.sprite);
+                    out.extend_from_slice(&entry.extent.x.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.y.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.width.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.height.to_le_bytes());
+                }
+                out.extend_from_slice(&(office.bar_missing().len() as u32).to_le_bytes());
+                for name in office.bar_missing() {
+                    push_text(&mut out, name);
+                }
+                match office.save() {
+                    None => out.push(0),
+                    Some(save) => {
+                        out.push(1);
+                        out.push(save.mode().code());
+                        out.push(save.page() as u8);
+                        match save.slot() {
+                            None => out.push(0),
+                            Some(slot) => {
+                                out.push(1);
+                                out.push(slot);
+                            }
+                        }
+                        out.push(save.selected() as u8);
+                        for occupied in save.occupancy() {
+                            out.push(u8::from(*occupied));
+                        }
+                        out.extend_from_slice(&(save.snapshot().len() as u32).to_le_bytes());
+                        out.extend_from_slice(save.snapshot());
+                        out.extend_from_slice(&(save.slots().len() as u32).to_le_bytes());
+                        for rect in save.slots() {
+                            out.extend_from_slice(&rect.x.to_le_bytes());
+                            out.extend_from_slice(&rect.y.to_le_bytes());
+                            out.extend_from_slice(&rect.width.to_le_bytes());
+                            out.extend_from_slice(&rect.height.to_le_bytes());
+                        }
+                        out.extend_from_slice(&(save.visuals().len() as u32).to_le_bytes());
+                        for id in save.visuals() {
+                            out.extend_from_slice(&id.to_le_bytes());
+                        }
+                    }
+                }
+                match office.system() {
+                    None => out.push(0),
+                    Some(system) => {
+                        out.push(1);
+                        out.extend_from_slice(&(system.visuals().len() as u32).to_le_bytes());
+                        for id in system.visuals() {
+                            out.extend_from_slice(&id.to_le_bytes());
+                        }
+                    }
+                }
             }
         }
         // The message buffer (`0x30`/`0x32`/`0x33`) and the `MessageWnd` task
@@ -1876,11 +2078,12 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS4\0",
-            "not an aoi machine snapshot (schema AOIVMS4); an AOIVMS3 snapshot carried the \
-             ground block but no message buffer, an AOIVMS2 snapshot kept the ground block \
-             inside the title task and an AOIVMS1 snapshot predates the per-tick `_CTaskWait` \
-             predicate; none is reinterpreted"
+            cursor.take(8)? == b"AOIVMS5\0",
+            "not an aoi machine snapshot (schema AOIVMS5); an AOIVMS4 snapshot carried the \
+             message state but no Office poll or GameSave state, an AOIVMS3 snapshot carried \
+             the ground block but no message buffer, an AOIVMS2 snapshot kept the ground \
+             block inside the title task and an AOIVMS1 snapshot predates the per-tick \
+             `_CTaskWait` predicate; none is reinterpreted"
         );
         let frames = cursor.u32()? as usize;
         ensure!(
@@ -1947,6 +2150,8 @@ impl Machine {
         for scalar in &mut scalars {
             *scalar = cursor.i32()?;
         }
+        let mut office_bytes = [0u8; 11];
+        office_bytes.copy_from_slice(cursor.take(11)?);
         let records = cursor.u32()? as usize;
         ensure!(
             records <= RECORD_SLOTS,
@@ -1960,7 +2165,7 @@ impl Machine {
             rows.push(crate::ui::Record { name, attributes });
         }
         let status = cursor.text()?;
-        let ground = crate::ui::Ground::from_parts(state, scalars, status, rows);
+        let ground = crate::ui::Ground::from_parts(state, scalars, office_bytes, status, rows);
         let title = match cursor.byte()? {
             0 => None,
             1 => {
@@ -2067,8 +2272,117 @@ impl Machine {
                     absent.push(cursor.text()?);
                 }
                 let opened = cursor.byte()? != 0;
+                let bar_count = cursor.u32()? as usize;
+                ensure!(
+                    bar_count <= crate::native::OFFICE_KEYS.len(),
+                    "snapshot holds {bar_count} office bar entries; the bar holds {}",
+                    crate::native::OFFICE_KEYS.len()
+                );
+                let mut bar = Vec::with_capacity(bar_count);
+                for _ in 0..bar_count {
+                    let key = OfficeKey::from_code(cursor.byte()?)
+                        .context("snapshot holds an unknown office bar key")?;
+                    let sprite = cursor.text()?;
+                    let extent = crysirror_core::state::Rect {
+                        x: cursor.i32()?,
+                        y: cursor.i32()?,
+                        width: cursor.u32()?,
+                        height: cursor.u32()?,
+                    };
+                    bar.push(crate::native::OfficeBarEntry {
+                        key,
+                        sprite,
+                        extent,
+                    });
+                }
+                let bar_missing = cursor.u32()? as usize;
+                ensure!(
+                    bar_missing <= crate::native::OFFICE_KEYS.len(),
+                    "snapshot holds {bar_missing} missing office bar entries; the bar holds {}",
+                    crate::native::OFFICE_KEYS.len()
+                );
+                let mut bar_absent = Vec::with_capacity(bar_missing);
+                for _ in 0..bar_missing {
+                    bar_absent.push(cursor.text()?);
+                }
+                let save = match cursor.byte()? {
+                    0 => None,
+                    1 => {
+                        let mode = SaveMode::from_code(cursor.byte()?)
+                            .context("snapshot holds an unknown save mode")?;
+                        let page = cursor.byte()? as i8;
+                        let slot = match cursor.byte()? {
+                            0 => None,
+                            1 => Some(cursor.byte()?),
+                            other => bail!("snapshot holds slot flag {other}"),
+                        };
+                        let selected = cursor.byte()? as i8;
+                        let mut occupancy = [false; crate::save::SLOT_SLOTS];
+                        for occupied in &mut occupancy {
+                            *occupied = cursor.byte()? != 0;
+                        }
+                        let len = cursor.u32()? as usize;
+                        ensure!(
+                            len == crate::save::GROUND_BLOCK_LEN,
+                            "snapshot holds a {len}-byte staged block; a slot block is 0x44450"
+                        );
+                        let snapshot = cursor.take(len)?.to_vec();
+                        let count = cursor.u32()? as usize;
+                        ensure!(
+                            count <= crate::save::SLOT_SLOTS,
+                            "snapshot holds {count} save slot rects; a page holds {}",
+                            crate::save::SLOT_SLOTS
+                        );
+                        let mut slots = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            slots.push(crysirror_core::state::Rect {
+                                x: cursor.i32()?,
+                                y: cursor.i32()?,
+                                width: cursor.u32()?,
+                                height: cursor.u32()?,
+                            });
+                        }
+                        let count = cursor.u32()? as usize;
+                        ensure!(
+                            count <= 64,
+                            "snapshot holds {count} save window visual ids"
+                        );
+                        let mut visuals = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            visuals.push(cursor.u32()?);
+                        }
+                        Some(SaveTask::from_parts(
+                            mode, page, slot, selected, occupancy, snapshot, slots, visuals,
+                        ))
+                    }
+                    other => bail!("snapshot holds save window flag {other}"),
+                };
+                let system = match cursor.byte()? {
+                    0 => None,
+                    1 => {
+                        let count = cursor.u32()? as usize;
+                        ensure!(
+                            count <= 64,
+                            "snapshot holds {count} system window visual ids"
+                        );
+                        let mut visuals = Vec::with_capacity(count);
+                        for _ in 0..count {
+                            visuals.push(cursor.u32()?);
+                        }
+                        Some(SystemWndTask::from_parts(visuals))
+                    }
+                    other => bail!("snapshot holds system window flag {other}"),
+                };
                 Some(OfficeTask::from_parts(
-                    phase, territory, entries, absent, opened,
+                    phase,
+                    territory,
+                    entries,
+                    absent,
+                    bar,
+                    bar_absent,
+                    save,
+                    system,
+                    opened,
                 ))
             }
             other => bail!("snapshot holds office flag {other}"),

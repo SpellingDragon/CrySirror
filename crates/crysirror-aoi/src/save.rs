@@ -47,6 +47,35 @@
 //! `0x400`-clamped blocks, `0x434d40`).
 
 use anyhow::{Context, Result, ensure};
+use crysirror_core::path::{Mount, VfsPath};
+
+/// Directory the slot files live in (`0x4491d8`: `dragon.sav\dragon%02d.dat`).
+pub const SLOT_DIRECTORY: &str = "dragon.sav";
+
+/// The ten slots `sav_%c01..c10` address (`0x421f23`).
+pub const SLOT_SLOTS: usize = 10;
+
+/// Native file path of one slot (`dragon%02d.dat`), relative to the save
+/// namespace. The slot index is the `sav_%c01..c10` index, 0-based; the
+/// numbering the native `%02d` prints is not separately decoded.
+pub fn slot_entry(slot: usize) -> Result<String> {
+    ensure!(
+        slot < SLOT_SLOTS,
+        "save slot {slot} is outside the ten-slot page"
+    );
+    Ok(format!("{SLOT_DIRECTORY}/dragon{slot:02}.dat"))
+}
+
+/// Capability path of one slot in the client's writable save namespace.
+pub fn slot_path(slot: usize) -> Result<VfsPath> {
+    VfsPath::new(Mount::Save, &slot_entry(slot)?)
+        .with_context(|| format!("save slot {slot} capability path"))
+}
+
+/// Capability path of the `dragon.sav` directory itself.
+pub fn slot_directory() -> Result<VfsPath> {
+    VfsPath::new(Mount::Save, SLOT_DIRECTORY).context("dragon.sav capability path")
+}
 
 /// Per-byte XOR applied to the whole encoded container (`0x408e38` write,
 /// XOR `0x408fca` read).

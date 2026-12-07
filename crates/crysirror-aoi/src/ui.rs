@@ -53,7 +53,8 @@ pub struct Record {
 /// `Title` task borrows it while it runs; `vm::Machine` owns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ground {
-    /// `ground + 0x19e`: zero creates the second title button (`0x409f11`).
+    /// `ground + 0x19e`: zero creates the second title button (`0x409f11`)
+    /// and the two Office save/load keys (`0x41f330`).
     second_button: u8,
     /// `ground + 0x1a1`: non-zero creates the fifth title button.
     omake_button: u8,
@@ -66,6 +67,16 @@ pub struct Ground {
     at_47298: i32,
     /// `ground + 0x475fc`: the same frame stores `1`.
     at_475fc: i32,
+    /// `ground + 0x47601`: the `work+0x4c` hotspot gate (`0x41fd99`). Its
+    /// writer is not decoded; the byte is carried as read.
+    at_47601: u8,
+    /// `ground + 0x47602`: cleared by the `0x41f8ba` tail; `GameStart(0)`
+    /// frame 1 stores `1` (`0x422d0e`) and `0x41f74d` reads it.
+    at_47602: u8,
+    /// `ground + 0x47606 + i` (i < 9): whether the `0x41f8ba` tail shows
+    /// `ofc_b{i}` at `(0xe, 0xf + i*0x31)`. The writer is not decoded; a
+    /// loaded save carries the bytes.
+    bar_visible: [u8; 9],
     /// `ground + 0x3f588`: the 100-byte status message `0x81` copies
     /// (`0x423a1c` `_AoiStrncpy(..., 0x64)`).
     status: String,
@@ -85,6 +96,9 @@ impl Default for Ground {
             at_4704c: 0,
             at_47298: 0,
             at_475fc: 0,
+            at_47601: 0,
+            at_47602: 0,
+            bar_visible: [0; 9],
             status: String::new(),
             records: Vec::new(),
         }
@@ -94,10 +108,14 @@ impl Default for Ground {
 impl Ground {
     /// `0x422d0e` frame 1 (`arg == -1`): `0x422db0` clears the `0x11114`
     /// dwords from `ground+0x33a0` — the 500-row record table and the state
-    /// behind it — then stores `0x0a`/`2`/`1` at the three scalars.
+    /// behind it, which covers `+0x4704c`..`+0x4760e` — then stores
+    /// `0x0a`/`2`/`1` at the three scalars.
     pub fn reset_for_new_game(&mut self) {
         self.records.clear();
         self.status.clear();
+        self.at_47601 = 0;
+        self.at_47602 = 0;
+        self.bar_visible = [0; 9];
         self.at_4704c = 0x0a;
         self.at_47298 = 2;
         self.at_475fc = 1;
@@ -169,13 +187,26 @@ impl Ground {
         [self.at_4704c, self.at_47298, self.at_475fc]
     }
 
+    /// The Office bytes this model keeps (`+0x47601`, `+0x47602`,
+    /// `+0x47606..+0x4760e`), in address order.
+    pub(crate) fn office_bytes(&self) -> [u8; 11] {
+        let mut out = [0u8; 11];
+        out[0] = self.at_47601;
+        out[1] = self.at_47602;
+        out[2..].copy_from_slice(&self.bar_visible);
+        out
+    }
+
     /// Rebuild a snapshot's ground block; the caller bounds the record count.
     pub(crate) fn from_parts(
         state: [u8; 3],
         scalars: [i32; 3],
+        office: [u8; 11],
         status: String,
         records: Vec<Record>,
     ) -> Self {
+        let mut bar_visible = [0u8; 9];
+        bar_visible.copy_from_slice(&office[2..]);
         Self {
             second_button: state[0],
             omake_button: state[1],
@@ -183,6 +214,9 @@ impl Ground {
             at_4704c: scalars[0],
             at_47298: scalars[1],
             at_475fc: scalars[2],
+            at_47601: office[0],
+            at_47602: office[1],
+            bar_visible,
             status,
             records,
         }
@@ -223,6 +257,159 @@ impl Ground {
             .iter()
             .find(|row| row.name == name)
             .map(|row| row.attributes)
+    }
+
+    /// `ground + 0x47606 + i`: the `0x41f8ba` tail shows `ofc_b{i}` when the
+    /// byte is non-zero. A loaded save may carry the bytes; a session that
+    /// writes none reads them zeroed.
+    pub fn bar_visible(&self, i: usize) -> bool {
+        self.bar_visible.get(i).copied().unwrap_or(0) != 0
+    }
+
+    /// `ground + 0x47601`: the `0x41fd99` hotspot gate, carried as read.
+    pub fn at_47601(&self) -> u8 {
+        self.at_47601
+    }
+
+    /// `ground + 0x47602`: cleared by the `0x41f8ba` tail, stored as `1` by
+    /// `GameStart(0)` frame 1.
+    pub fn at_47602(&self) -> u8 {
+        self.at_47602
+    }
+
+    /// The `0x41f8ba` tail: clears `ground+0x47602`.
+    pub fn clear_47602(&mut self) {
+        self.at_47602 = 0;
+    }
+
+    /// `0x422d0e` frame 1 with `arg == 0` (a load): the block was copied back
+    /// by `0x4228af` first; this frame only stores `+0x475fc = 1` and
+    /// `+0x47602 = 1` before `0x422d62` allocates the `Office` task.
+    pub fn game_start_loaded(&mut self) {
+        self.at_475fc = 1;
+        self.at_47602 = 1;
+    }
+}
+
+/// One 0x1e8-byte row's name field (`+0x1c8`..`+0x1d8`, NUL-padded).
+const ROW_NAME_AT: usize = 0x1c8;
+/// The row's name field is 17 bytes: `+0x1d9` holds the first attribute.
+const ROW_NAME_LEN: usize = 0x11;
+/// The three `_AoiMathLimit` attribute bytes (`+0x1d9`..`+0x1db`).
+const ROW_ATTRIBUTES_AT: usize = 0x1d9;
+/// `ground+0x3f588` as an offset from `ground+0x33a0`.
+const STATUS_OFFSET: usize = 0x3f588 - 0x33a0;
+/// `0x423a1c` copies at most `0x64` bytes into the status field.
+const STATUS_LEN: usize = 0x64;
+
+/// Offsets of the scalars and Office bytes inside the `0x44450`-byte block
+/// (`ground+0x33a0` is block offset 0).
+const AT_4704C: usize = 0x4704c - 0x33a0;
+const AT_47298: usize = 0x47298 - 0x33a0;
+const AT_475FC: usize = 0x475fc - 0x33a0;
+const AT_47601: usize = 0x47601 - 0x33a0;
+
+impl Ground {
+    /// The `0x44450`-byte block image `0x408d60` writes and `0x408f3f` reads:
+    /// the fields this model keeps at their native offsets, every other byte
+    /// zero. The adapter does not keep the unmodelled bytes, so a save written
+    /// here covers the record table, the status message and the `+0x4704c`/
+    /// `+0x47298`/`+0x475fc`/`+0x47601`/`+0x47602`/`+0x47606` bytes only.
+    pub fn to_block(&self) -> Result<Vec<u8>> {
+        use crate::save::GROUND_BLOCK_LEN;
+        ensure!(
+            self.records.len() <= RECORD_SLOTS,
+            "the ground table holds {} rows; {RECORD_SLOTS} are saved",
+            self.records.len()
+        );
+        let mut block = vec![0u8; GROUND_BLOCK_LEN];
+        for (index, record) in self.records.iter().enumerate() {
+            let (name, _, errors) = encoding_rs::GBK.encode(&record.name);
+            ensure!(
+                !errors,
+                "ground record `{}` does not encode as GBK",
+                record.name
+            );
+            ensure!(
+                name.len() < ROW_NAME_LEN,
+                "ground record `{}` is {} GBK bytes; the +0x1c8 name field holds {}",
+                record.name,
+                name.len(),
+                ROW_NAME_LEN - 1
+            );
+            let row = index * 0x1e8;
+            block[row + ROW_NAME_AT..row + ROW_NAME_AT + name.len()].copy_from_slice(&name);
+            block[row + ROW_ATTRIBUTES_AT..row + ROW_ATTRIBUTES_AT + 3]
+                .copy_from_slice(&record.attributes);
+        }
+        let (status, _, errors) = encoding_rs::GBK.encode(&self.status);
+        ensure!(!errors, "the ground status does not encode as GBK");
+        ensure!(
+            status.len() <= STATUS_LEN,
+            "the ground status is {} bytes; 0x423a1c copies {STATUS_LEN}",
+            status.len()
+        );
+        block[STATUS_OFFSET..STATUS_OFFSET + status.len()].copy_from_slice(&status);
+        block[AT_4704C..AT_4704C + 4].copy_from_slice(&self.at_4704c.to_le_bytes());
+        block[AT_47298..AT_47298 + 4].copy_from_slice(&self.at_47298.to_le_bytes());
+        block[AT_475FC..AT_475FC + 4].copy_from_slice(&self.at_475fc.to_le_bytes());
+        block[AT_47601..AT_47601 + 11].copy_from_slice(&self.office_bytes());
+        Ok(block)
+    }
+
+    /// Read the modelled fields back from a `0x44450`-byte block image.
+    ///
+    /// The record table's occupied rows are the leading rows carrying a
+    /// non-empty name; the native occupied byte is not decoded, so a save
+    /// written by this adapter (leading rows, then zero padding) reads back
+    /// exactly. `+0x19e`/`+0x1a1`/`+0x58` are outside the copied range and
+    /// keep the live session's bytes.
+    pub fn from_block(block: &[u8]) -> Result<Self> {
+        use crate::save::GROUND_BLOCK_LEN;
+        ensure!(
+            block.len() == GROUND_BLOCK_LEN,
+            "a save slot block is 0x44450 bytes, not {}",
+            block.len()
+        );
+        let mut records = Vec::new();
+        for index in 0..RECORD_SLOTS {
+            let row = index * 0x1e8;
+            let field = &block[row + ROW_NAME_AT..row + ROW_NAME_AT + ROW_NAME_LEN];
+            let end = field
+                .iter()
+                .position(|byte| *byte == 0)
+                .unwrap_or(field.len());
+            if end == 0 {
+                break;
+            }
+            let name = encoding_rs::GBK.decode(&field[..end]).0.into_owned();
+            let mut attributes = [0u8; 3];
+            attributes.copy_from_slice(
+                &block[row + ROW_ATTRIBUTES_AT..row + ROW_ATTRIBUTES_AT + 3],
+            );
+            records.push(Record { name, attributes });
+        }
+        let field = &block[STATUS_OFFSET..STATUS_OFFSET + STATUS_LEN];
+        let end = field
+            .iter()
+            .position(|byte| *byte == 0)
+            .unwrap_or(field.len());
+        let status = encoding_rs::GBK.decode(&field[..end]).0.into_owned();
+        let scalar = |at: usize| {
+            i32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]])
+        };
+        let mut office = [0u8; 11];
+        office.copy_from_slice(&block[AT_47601..AT_47601 + 11]);
+        let mut ground = Self::default();
+        ground.records = records;
+        ground.status = status;
+        ground.at_4704c = scalar(AT_4704C);
+        ground.at_47298 = scalar(AT_47298);
+        ground.at_475fc = scalar(AT_475FC);
+        ground.at_47601 = office[0];
+        ground.at_47602 = office[1];
+        ground.bar_visible.copy_from_slice(&office[2..]);
+        Ok(ground)
     }
 }
 

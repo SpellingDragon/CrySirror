@@ -448,6 +448,98 @@ pub const OFFICE_PANEL_OFFSET_Y: i32 = 0x1e0;
 /// `0x4211c0(sprite, i + 0x28)` binds panel slot `i`.
 pub const OFFICE_PANEL_SLOT_BASE: u8 = 0x28;
 
+/// The `ofc_b` bar rows the `0x41fc80` poll compares with `work+4+i*4`
+/// (`i < 9`); the same sprites the init binds as `ofc_b00..b08`.
+pub const OFFICE_BAR_ROWS: usize = 9;
+/// `_AgsSpritePossSet(sprite, 0xe, 0xf + i*0x31)` (`0x41f8ba`).
+pub const OFFICE_BAR_X: i32 = 0xe;
+pub const OFFICE_BAR_Y: i32 = 0xf;
+pub const OFFICE_BAR_STEP: i32 = 0x31;
+
+/// The three c-bar keys the `0x41fc80` poll dispatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfficeKey {
+    /// `work+0x2c`, `ofc_c00` → `0x424013(1)` SystemWnd (sound settings).
+    SystemWnd,
+    /// `work+0x34`, `ofc_c02` → `0x421b10(1)` GameSave save window.
+    Save,
+    /// `work+0x38`, `ofc_c03` → `0x421b10(0)` GameSave load window.
+    Load,
+}
+
+impl OfficeKey {
+    /// Entry spelling of the design gate (`0x41f330`; the gate text spells the
+    /// c family like `ofc_b{i}` without the `.iph` suffix, which the adapter
+    /// keeps rather than guessing an extension).
+    pub fn entry(self) -> &'static str {
+        match self {
+            Self::SystemWnd => "ofc_c00",
+            Self::Save => "ofc_c02",
+            Self::Load => "ofc_c03",
+        }
+    }
+
+    /// `false` for the two keys `0x41f330` creates only when
+    /// `ground+0x19e == 0`.
+    pub fn conditional(self) -> bool {
+        !matches!(self, Self::SystemWnd)
+    }
+
+    pub fn native(self) -> &'static str {
+        match self {
+            Self::SystemWnd => "SystemWnd 0x424013(1)",
+            Self::Save => "GameSave 0x421b10(1)",
+            Self::Load => "GameSave 0x421b10(0)",
+        }
+    }
+
+    /// Snapshot code (1..=3).
+    pub fn code(self) -> u8 {
+        match self {
+            Self::SystemWnd => 1,
+            Self::Save => 2,
+            Self::Load => 3,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::SystemWnd),
+            2 => Some(Self::Save),
+            3 => Some(Self::Load),
+            _ => None,
+        }
+    }
+}
+
+/// The design gate's c-bar call sites, in creation order.
+pub const OFFICE_KEYS: [OfficeKey; 3] = [
+    OfficeKey::SystemWnd,
+    OfficeKey::Save,
+    OfficeKey::Load,
+];
+
+/// One created c-bar key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfficeBarEntry {
+    pub key: OfficeKey,
+    pub sprite: String,
+    /// The decoded surface placed at the model position (native rectangle ❓,
+    /// so the keys stack in creation order like the title panel).
+    pub extent: Rect,
+}
+
+/// Which `0x41fc80` dispatch a poll frame produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfficeHit {
+    /// A c-bar key: the window it opens.
+    Key(OfficeKey),
+    /// A visible b-bar row (`work+4+i*4`): the native hit records
+    /// `work+0x1e4 = i` and chains the expand segment `0x41fe50`, whose
+    /// `DirectionB` slide curve is not decoded.
+    Bar(usize),
+}
+
 /// One `ofc_b*` panel entry the init bound.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfficeEntry {
@@ -498,6 +590,15 @@ pub struct OfficeTask {
     /// `ofc_b00..b08` but no `ofc_b09`, so a missing `ofc_b*` is a named
     /// omission, not a failure.
     missing: Vec<String>,
+    /// The c-bar keys the init created (`0x41f330`); save/load only when
+    /// `ground+0x19e == 0`.
+    bar: Vec<OfficeBarEntry>,
+    /// c-bar entries the copy does not carry (named omission, like `ofc_b09`).
+    bar_missing: Vec<String>,
+    /// The `GameSave` window a `+0x34`/`+0x38` hit opened.
+    save: Option<SaveTask>,
+    /// The `SystemWnd` window a `+0x2c` hit opened (entry and first frame).
+    system: Option<SystemWndTask>,
     /// Whether the second frame's numeric slot script opened.
     opened: bool,
 }
@@ -512,6 +613,7 @@ impl OfficeTask {
         host: &mut dyn HostServices,
         client: ClientId,
         mount: &Mount,
+        ground: &Ground,
         next_id: &mut u32,
     ) -> Result<Self> {
         let bytes = mount
@@ -607,11 +709,81 @@ impl OfficeTask {
                 OFFICE_PANEL.len()
             );
         }
+        // `0x41f330`: `ofc_c00` unconditionally, `ofc_c02`/`ofc_c03` only when
+        // `ground+0x19e == 0`. Every c sprite also starts with possoffset
+        // `(0, 0x1e0)`; the poll's hit model stacks the decoded extents in
+        // creation order (native rectangle ❓), so the keys stay reachable.
+        let mut bar = Vec::new();
+        let mut bar_missing = Vec::new();
+        let mut cursor = 0i32;
+        for key in OFFICE_KEYS {
+            if key.conditional() && !ground.second_button_enabled() {
+                log::warn!(
+                    "aoi office: ground+0x19e != 0; the {} key ({}) is not created (0x41f330)",
+                    key.native(),
+                    key.entry()
+                );
+                continue;
+            }
+            let entry = key.entry();
+            let bytes = match mount.read(entry) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    bar_missing.push(entry.to_string());
+                    continue;
+                }
+            };
+            let asset = mount
+                .asset_path(entry)
+                .with_context(|| format!("Office bar asset {entry}"))?;
+            let surface = crate::media::load_image(entry, &bytes)
+                .with_context(|| format!("Office bar entry {entry}"))?;
+            let id = *next_id;
+            *next_id += 1;
+            let node = VisualNode {
+                z: 2,
+                visual: Visual::Sprite(Sprite {
+                    asset,
+                    bounds: Rect {
+                        x: 0,
+                        y: cursor,
+                        width: surface.width,
+                        height: surface.height,
+                    },
+                    tint: Color([255, 255, 255, 255]),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            bar.push(OfficeBarEntry {
+                key,
+                sprite: entry.to_string(),
+                extent: Rect {
+                    x: 0,
+                    y: cursor,
+                    width: surface.width,
+                    height: surface.height,
+                },
+            });
+            cursor = cursor.saturating_add(surface.height as i32);
+        }
+        if !bar_missing.is_empty() {
+            log::warn!(
+                "aoi office: the copy does not carry bar entr{} {}; the bar holds {}/{}",
+                if bar_missing.len() == 1 { "y" } else { "ies" },
+                bar_missing.join(", "),
+                bar.len(),
+                OFFICE_KEYS.len()
+            );
+        }
         Ok(Self {
             phase: OfficePhase::Second,
             territory,
             entries,
             missing,
+            bar,
+            bar_missing,
+            save: None,
+            system: None,
             opened: false,
         })
     }
@@ -632,29 +804,130 @@ impl OfficeTask {
         &self.missing
     }
 
+    /// The c-bar keys the init created.
+    pub fn bar(&self) -> &[OfficeBarEntry] {
+        &self.bar
+    }
+
+    /// c-bar entries the copy does not carry.
+    pub fn bar_missing(&self) -> &[String] {
+        &self.bar_missing
+    }
+
+    /// The `GameSave` window while one is open.
+    pub fn save(&self) -> Option<&SaveTask> {
+        self.save.as_ref()
+    }
+
+    pub(crate) fn save_mut(&mut self) -> Option<&mut SaveTask> {
+        self.save.as_mut()
+    }
+
+    pub(crate) fn set_save(&mut self, save: SaveTask) {
+        self.save = Some(save);
+    }
+
+    pub(crate) fn take_save(&mut self) -> Option<SaveTask> {
+        self.save.take()
+    }
+
+    /// The `SystemWnd` window while one is open.
+    pub fn system(&self) -> Option<&SystemWndTask> {
+        self.system.as_ref()
+    }
+
+    pub(crate) fn set_system(&mut self, system: SystemWndTask) {
+        self.system = Some(system);
+    }
+
+    pub(crate) fn take_system(&mut self) -> Option<SystemWndTask> {
+        self.system.take()
+    }
+
     /// Whether `0x41f74d` opened its numeric slot script.
     pub fn opened(&self) -> bool {
         self.opened
     }
 
-    /// `0x41f74d` chained to the button poll: the poll chain's segments are
-    /// not decoded (design gate §7), so the task idles instead of faking one.
+    /// `0x41f74d` chained to the tail `0x41f8ba` and the poll `0x41fc80`.
+    ///
+    /// The tail's established effects run in [`Self::tail`]; the segments
+    /// whose bodies are not decoded are named once here: the HUD numbers
+    /// (`0x422e0a`), the `work+0x4c` hotspot (`0x41fd99`, gate
+    /// `ground+0x47601`) and the expand/collapse slide
+    /// (`0x41fe50`/`0x41fa9f`, `_DTaskSpriteDirectionB/A`).
     pub(crate) fn enter_waiting(&mut self, opened: bool) {
         self.opened = opened;
         self.phase = OfficePhase::Waiting;
         log::warn!(
-            "aoi office: the HUD numbers (`0x422e0a`) and the button poll chain \
-             (`0x41fbf9` -> `0x41fc92`) are not modelled; the session idles after the \
-             second frame"
+            "aoi office: the HUD numbers (0x422e0a), the work+0x4c hotspot (0x41fd99) and \
+             the expand/collapse segments (0x41fe50/0x41fa9f) are not modelled; the bar \
+             polls 0x41fbf9 -> 0x41fc80"
         );
     }
 
+    /// The `0x41f8ba` tail: clear `ground+0x47602`. The visible `ofc_b{i}`
+    /// rows (`ground+0x47606+i`) are placed by the poll model, and the
+    /// collapse segment `0x41fa9f` is named by [`Self::enter_waiting`].
+    pub(crate) fn tail(&self, ground: &mut Ground) {
+        let cleared = ground.at_47602() != 0;
+        ground.clear_47602();
+        if cleared {
+            log::info!("aoi office: 0x41f8ba cleared ground+0x47602");
+        }
+    }
+
+    /// One `0x41fc80` poll frame: the hit entry under the pointer plus the
+    /// `0x1403` confirm trigger, exactly like the title panel's `0x409f11`
+    /// model. The c-bar keys are tested over the stacked decoded extents; the
+    /// b rows over their native `(0xe, 0xf + i*0x31)` positions and only
+    /// while `ground+0x47606+i` shows them.
+    pub fn poll(&self, ground: &Ground, input: &InputState) -> Option<OfficeHit> {
+        if input.trg() & WAIT_TRG_MASK == 0 {
+            return None;
+        }
+        let (x, y) = input.mouse();
+        for entry in &self.bar {
+            let inside = x >= entry.extent.x
+                && y >= entry.extent.y
+                && x < entry.extent.x.saturating_add(entry.extent.width as i32)
+                && y < entry.extent.y.saturating_add(entry.extent.height as i32);
+            if inside {
+                return Some(OfficeHit::Key(entry.key));
+            }
+        }
+        for (index, entry) in self.entries.iter().take(OFFICE_BAR_ROWS).enumerate() {
+            if !ground.bar_visible(index) {
+                continue;
+            }
+            let rect = Rect {
+                x: OFFICE_BAR_X,
+                y: OFFICE_BAR_Y.saturating_add((index as i32).saturating_mul(OFFICE_BAR_STEP)),
+                width: entry.extent.width,
+                height: entry.extent.height,
+            };
+            let inside = x >= rect.x
+                && y >= rect.y
+                && x < rect.x.saturating_add(rect.width as i32)
+                && y < rect.y.saturating_add(rect.height as i32);
+            if inside {
+                return Some(OfficeHit::Bar(index));
+            }
+        }
+        None
+    }
+
     /// Rebuild a snapshot's Office task; `vm::Machine::restore` validated it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         phase: OfficePhase,
         territory: u32,
         entries: Vec<OfficeEntry>,
         missing: Vec<String>,
+        bar: Vec<OfficeBarEntry>,
+        bar_missing: Vec<String>,
+        save: Option<SaveTask>,
+        system: Option<SystemWndTask>,
         opened: bool,
     ) -> Self {
         Self {
@@ -662,17 +935,583 @@ impl OfficeTask {
             territory,
             entries,
             missing,
+            bar,
+            bar_missing,
+            save,
+            system,
             opened,
         }
+    }
+}
+
+/// Which `0x421b10` window a slot key opens (`arg != 0` the save window reading
+/// `'c'`, `arg == 0` the load window reading `'b'`, `0x421be2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveMode {
+    /// `sav_c*`: the save window.
+    Save,
+    /// `sav_b*`: the load window.
+    Load,
+}
+
+impl SaveMode {
+    /// The `%c` half of `sav_%c%02d`.
+    pub fn letter(self) -> char {
+        match self {
+            Self::Save => 'c',
+            Self::Load => 'b',
+        }
+    }
+
+    pub fn native(self) -> &'static str {
+        match self {
+            Self::Save => "GameSave 0x421b10(1)",
+            Self::Load => "GameSave 0x421b10(0)",
+        }
+    }
+
+    /// Snapshot code (1..=2).
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Save => 1,
+            Self::Load => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Save),
+            2 => Some(Self::Load),
+            _ => None,
+        }
+    }
+}
+
+/// `_AgsKeyTrg & 0x1002` (`0x42275f`): the right button or Esc returns the
+/// `GameSave` window (`0x4244b2` is the same mask for `SystemWnd`). Touch
+/// delivers neither key, so the adapter keeps the native mask only and names
+/// the gap when a window opens (03.15 gate: the trade-off is named in-leaf).
+pub const SAVE_RETURN_MASK: u64 = 0x1002;
+
+/// `_AgsSpritePossSet(sav_%c01..c10)` (`0x421f23`): `(0x142, i*0x2b + 0x2a)`.
+pub const SAVE_SLOT_X: i32 = 0x142;
+pub const SAVE_SLOT_Y: i32 = 0x2a;
+pub const SAVE_SLOT_STEP: i32 = 0x2b;
+/// Model positions of the window's non-slot sprites (native rectangle ❓):
+/// the `sav_a00`/`sav_a01` title pair, the `sav_%c11` row band and the
+/// `sav_%c12` footer.
+pub const SAVE_TITLE_A: (i32, i32) = (0, 0);
+pub const SAVE_TITLE_B: (i32, i32) = (120, 0);
+pub const SAVE_ROWS: (i32, i32) = (8, 392);
+pub const SAVE_FOOTER: (i32, i32) = (500, 390);
+
+/// Where one decoded `GameSave` sprite is published.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SaveSpot {
+    Title(i32),
+    Background,
+    Slot(usize),
+    Rows,
+    Footer,
+}
+
+impl SaveSpot {
+    fn model_position(self) -> (i32, i32) {
+        match self {
+            Self::Title(0) => SAVE_TITLE_A,
+            Self::Title(_) => SAVE_TITLE_B,
+            Self::Background => (0, 0),
+            Self::Slot(index) => (
+                SAVE_SLOT_X,
+                SAVE_SLOT_Y.saturating_add((index as i32).saturating_mul(SAVE_SLOT_STEP)),
+            ),
+            Self::Rows => SAVE_ROWS,
+            Self::Footer => SAVE_FOOTER,
+        }
+    }
+
+    fn z(self) -> i32 {
+        match self {
+            Self::Background => 20,
+            Self::Slot(_) | Self::Rows => 21,
+            Self::Title(_) | Self::Footer => 22,
+        }
+    }
+}
+
+/// One frame's outcome of the `GameSave` window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveTick {
+    /// The window keeps the frame.
+    Waiting,
+    /// `_AgsKeyTrg & 0x1002`: the window returns.
+    Return,
+    /// A save confirm wrote a slot (`0x4228ec`).
+    Saved { slot: u8 },
+    /// A load confirm: `0x4228af` copies this block back into
+    /// `ground+0x33a0`, frees the script tasks and runs `GameStart(0)`.
+    Load { block: Vec<u8> },
+}
+
+/// The `0x421b10` `GameSave` window.
+///
+/// The window decodes its sprites through the shared `aoi/iph` decoder (a
+/// missing entry fails by name before any node is published, so a window is
+/// never half drawn), keeps the `0x421f23` page/slot state and drives the
+/// slot files through [`crate::save::SlotContainer`] over
+/// `HostServices::storage(client)`.
+///
+/// Two inputs stay adapter models because the native widgets are not decoded:
+/// a pointer press on a slot selects it, a second press confirms; the
+/// `+0x444d4`/`+0x444d0` key bindings (ids `0x14`/`0x15`/`0x16`) are not
+/// mapped beyond that.
+pub struct SaveTask {
+    mode: SaveMode,
+    /// `work+4`: the first page after the open's page -1 snapshot step.
+    page: i8,
+    /// `work+8`: the slot the last press selected.
+    slot: Option<u8>,
+    /// `work+0xc`: the selected slot, -2 before any selection.
+    selected: i8,
+    /// `work+0x10+slot`: whether the slot file exists.
+    occupancy: [bool; crate::save::SLOT_SLOTS],
+    /// `work+0x78`: the `0x44450`-byte block a load confirm copies back. The
+    /// page -1 step seeds it with the live ground block; selecting an occupied
+    /// slot in the load window replaces it with the file's block.
+    snapshot: Vec<u8>,
+    /// Decoded slot rectangles: the native `0x421f23` positions with the
+    /// decoded extents.
+    slots: Vec<Rect>,
+    /// Scene ids of the published sprites, removed at teardown.
+    visuals: Vec<u32>,
+}
+
+impl SaveTask {
+    /// `0x421b10`: decode every required sprite, publish the window and read
+    /// the ten occupancy bytes.
+    ///
+    /// `sav_a00`, `sav_a01`, the background, the ten slots, the row band and
+    /// the footer are required: the copy must carry them or the window fails
+    /// by name (never an empty window). The page -1 step snapshots the live
+    /// ground block into `work+0x78` (`0x421f23`).
+    pub fn open(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        mount: &Mount,
+        mode: SaveMode,
+        live_block: Vec<u8>,
+        next_visual: &mut u32,
+    ) -> Result<Self> {
+        ensure!(
+            live_block.len() == crate::save::GROUND_BLOCK_LEN,
+            "the page -1 snapshot takes the 0x44450 ground block, not {} bytes",
+            live_block.len()
+        );
+        let letter = mode.letter();
+        let mut wanted: Vec<(String, SaveSpot)> = vec![
+            ("sav_a00".to_string(), SaveSpot::Title(0)),
+            ("sav_a01".to_string(), SaveSpot::Title(1)),
+            (format!("sav_{letter}00"), SaveSpot::Background),
+            (format!("sav_{letter}11"), SaveSpot::Rows),
+            (format!("sav_{letter}12"), SaveSpot::Footer),
+        ];
+        for slot in 0..crate::save::SLOT_SLOTS {
+            wanted.push((format!("sav_{letter}{:02}", slot + 1), SaveSpot::Slot(slot)));
+        }
+        // Decode before publishing anything: a missing or undecodable entry
+        // fails the whole window by name, never a half-drawn frame.
+        let mut decoded = Vec::with_capacity(wanted.len());
+        for (entry, spot) in wanted {
+            let bytes = mount
+                .read(&entry)
+                .with_context(|| format!("{} window entry {entry}", mode.native()))?;
+            let asset = mount
+                .asset_path(&entry)
+                .with_context(|| format!("{} window asset {entry}", mode.native()))?;
+            let surface = crate::media::load_image(&entry, &bytes)
+                .with_context(|| format!("{} window entry {entry}", mode.native()))?;
+            ensure!(
+                surface.width > 0 && surface.height > 0,
+                "{} window entry {entry} decoded to an empty surface",
+                mode.native()
+            );
+            decoded.push((entry, asset, surface.width, surface.height, spot));
+        }
+        let mut visuals = Vec::with_capacity(decoded.len());
+        let mut slots = Vec::with_capacity(crate::save::SLOT_SLOTS);
+        for (_, asset, width, height, spot) in decoded {
+            let (x, y) = spot.model_position();
+            let id = *next_visual;
+            *next_visual += 1;
+            let node = VisualNode {
+                z: spot.z(),
+                visual: Visual::Sprite(Sprite {
+                    asset,
+                    bounds: Rect {
+                        x,
+                        y,
+                        width,
+                        height,
+                    },
+                    tint: Color([255, 255, 255, 255]),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            visuals.push(id);
+            if let SaveSpot::Slot(_) = spot {
+                slots.push(Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+            }
+        }
+        // `0x4228ec`/`0x408f3f` address `dragon.sav\dragon%02d.dat`; the
+        // occupancy bytes are the file existence in the save namespace with
+        // the read-only mount as fallback (`work+0x10+slot`).
+        let storage = host.storage(client).ok();
+        let mut occupancy = [false; crate::save::SLOT_SLOTS];
+        for (slot, row) in occupancy.iter_mut().enumerate() {
+            let path = crate::save::slot_path(slot)?;
+            let in_storage = storage
+                .as_ref()
+                .is_some_and(|storage| storage.read(&path).is_ok());
+            *row = in_storage || mount.read(path.relative()).is_ok();
+        }
+        host.append_log(
+            client,
+            "aoi save: the window returns on _AgsKeyTrg & 0x1002 (right button/Esc); touch \
+             devices deliver neither key, so no touch return exists until the host maps one",
+        )?;
+        Ok(Self {
+            mode,
+            page: 0,
+            slot: None,
+            selected: -2,
+            occupancy,
+            snapshot: live_block,
+            slots,
+            visuals,
+        })
+    }
+
+    pub fn mode(&self) -> SaveMode {
+        self.mode
+    }
+
+    /// `work+4`: the first page (the open's page -1 snapshot step ran).
+    pub fn page(&self) -> i8 {
+        self.page
+    }
+
+    /// `work+8`: the slot the last press selected.
+    pub fn slot(&self) -> Option<u8> {
+        self.slot
+    }
+
+    /// `work+0xc`: the selected slot, -2 before any selection.
+    pub fn selected(&self) -> i8 {
+        self.selected
+    }
+
+    /// `work+0x10+slot`: whether the slot file exists.
+    pub fn occupancy(&self) -> &[bool; crate::save::SLOT_SLOTS] {
+        &self.occupancy
+    }
+
+    /// `work+0x78`: the staged `0x44450` block.
+    pub fn snapshot(&self) -> &[u8] {
+        &self.snapshot
+    }
+
+    /// The ten slot rectangles (native positions, decoded extents).
+    pub fn slots(&self) -> &[Rect] {
+        &self.slots
+    }
+
+    pub(crate) fn visuals(&self) -> &[u32] {
+        &self.visuals
+    }
+
+    /// The slot under the pointer (`_AoiRectHitPoss`: boundaries included).
+    fn hit(&self, x: i32, y: i32) -> Option<usize> {
+        self.slots.iter().position(|rect| {
+            x >= rect.x
+                && y >= rect.y
+                && x < rect.x.saturating_add(rect.width as i32)
+                && y < rect.y.saturating_add(rect.height as i32)
+        })
+    }
+
+    /// One frame of the window: return on `0x1002`, else a pointer press
+    /// selects the hit slot and a second press confirms it.
+    ///
+    /// A save confirm serialises the live ground block (`0x4228ec` passes
+    /// `ground+0x33a0`, not `work+0x78`) and writes the container to the
+    /// client save namespace; a load confirm hands the staged block back to
+    /// the caller (`0x4228af`).
+    pub fn tick(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        mount: &Mount,
+        ground: &Ground,
+        input: &InputState,
+    ) -> Result<SaveTick> {
+        if input.trg() & SAVE_RETURN_MASK != 0 {
+            return Ok(SaveTick::Return);
+        }
+        if input.trg() & WAIT_TRG_MASK == 0 {
+            return Ok(SaveTick::Waiting);
+        }
+        let (x, y) = input.mouse();
+        let Some(index) = self.hit(x, y) else {
+            return Ok(SaveTick::Waiting);
+        };
+        if usize::try_from(self.selected).ok() != Some(index) {
+            self.selected = index as i8;
+            self.slot = Some(index as u8);
+            if self.mode == SaveMode::Load && self.occupancy[index] {
+                self.snapshot = Self::read_slot(host, client, mount, index)?;
+            }
+            return Ok(SaveTick::Waiting);
+        }
+        if self.mode == SaveMode::Load {
+            ensure!(
+                self.occupancy[index],
+                "0x422405: slot {} is empty; nothing is staged for 0x4228af",
+                index + 1
+            );
+            return Ok(SaveTick::Load {
+                block: self.snapshot.clone(),
+            });
+        }
+        let block = ground
+            .to_block()
+            .context("0x4228ec: serialise the 0x44450 ground block")?;
+        let file = crate::save::SlotContainer::encode(&block)
+            .context("0x408d60: encode the slot container")?;
+        let storage = host.storage(client).map_err(|error| {
+            anyhow::anyhow!("0x408d60 needs the client save namespace: {error}")
+        })?;
+        // The native writes into `dragon.sav`; an existing directory is fine.
+        let _ = storage.create_directory(&crate::save::slot_directory()?);
+        let path = crate::save::slot_path(index)?;
+        storage
+            .write_atomic(&path, &file)
+            .with_context(|| format!("0x408d60: write slot {} ({})", index + 1, path.relative()))?;
+        self.occupancy[index] = true;
+        Ok(SaveTick::Saved { slot: index as u8 })
+    }
+
+    /// `0x422405`: the selected slot's file, the save namespace first and the
+    /// read-only mount as fallback; the container must decode to the ground
+    /// block.
+    fn read_slot(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        mount: &Mount,
+        index: usize,
+    ) -> Result<Vec<u8>> {
+        let path = crate::save::slot_path(index)?;
+        let stored = host
+            .storage(client)
+            .ok()
+            .and_then(|storage| storage.read(&path).ok());
+        let file = match stored {
+            Some(bytes) => bytes,
+            None => mount.read(path.relative()).with_context(|| {
+                format!(
+                    "0x408f3f: slot {} ({}) is in neither the save namespace nor the \
+                     read-only mount",
+                    index + 1,
+                    path.relative()
+                )
+            })?,
+        };
+        let slot = crate::save::SlotContainer::decode(&file)
+            .with_context(|| format!("0x408f3f: slot {}", index + 1))?;
+        Ok(slot.ground().to_vec())
+    }
+
+    /// Teardown: the window's sprites leave the scene.
+    pub fn close(self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if self.visuals.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<Command> = self
+            .visuals
+            .iter()
+            .map(|id| Command::RemoveVisual { id: *id })
+            .collect();
+        Ok(host.submit(client, &batch)?)
+    }
+
+    /// Rebuild a snapshot's window; `vm::Machine::restore` validated it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        mode: SaveMode,
+        page: i8,
+        slot: Option<u8>,
+        selected: i8,
+        occupancy: [bool; crate::save::SLOT_SLOTS],
+        snapshot: Vec<u8>,
+        slots: Vec<Rect>,
+        visuals: Vec<u32>,
+    ) -> Self {
+        Self {
+            mode,
+            page,
+            slot,
+            selected,
+            occupancy,
+            snapshot,
+            slots,
+            visuals,
+        }
+    }
+}
+
+/// `0x424013` `SystemWnd`: the sound-settings window the `ofc_c00` key opens.
+///
+/// This leaf implements the entry and the first frame: the init `0x424066`
+/// creates `sys_a00` (640×480, required), `sys_b00..b25`, `sys_c00..c02`
+/// (222×135) and `sys_d00..d02` (58×464). Its return is `_AgsKeyTrg & 0x1002`
+/// (`0x4244b2`); the six `EntryBt` rectangles and the per-item poll
+/// (`0x424794`..`0x424dd9`) stay open for a later leaf and are named once.
+pub const SYSTEM_BACKGROUND: &str = "sys_a00";
+pub const SYSTEM_B_SIZE: usize = 26;
+pub const SYSTEM_C_SIZE: usize = 3;
+pub const SYSTEM_D_SIZE: usize = 3;
+
+/// One opened `SystemWnd` first frame.
+pub struct SystemWndTask {
+    visuals: Vec<u32>,
+}
+
+impl SystemWndTask {
+    pub fn open(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        mount: &Mount,
+        next_visual: &mut u32,
+    ) -> Result<Self> {
+        let mut wanted: Vec<String> = vec![SYSTEM_BACKGROUND.to_string()];
+        for index in 0..SYSTEM_B_SIZE {
+            wanted.push(format!("sys_b{index:02}"));
+        }
+        for index in 0..SYSTEM_C_SIZE {
+            wanted.push(format!("sys_c{index:02}"));
+        }
+        for index in 0..SYSTEM_D_SIZE {
+            wanted.push(format!("sys_d{index:02}"));
+        }
+        let bytes = mount
+            .read(SYSTEM_BACKGROUND)
+            .with_context(|| format!("SystemWnd background {SYSTEM_BACKGROUND}"))?;
+        let asset = mount
+            .asset_path(SYSTEM_BACKGROUND)
+            .with_context(|| format!("SystemWnd asset {SYSTEM_BACKGROUND}"))?;
+        let surface = crate::media::load_image(SYSTEM_BACKGROUND, &bytes)
+            .with_context(|| format!("SystemWnd background {SYSTEM_BACKGROUND}"))?;
+        ensure!(
+            surface.width > 0 && surface.height > 0,
+            "SystemWnd background {SYSTEM_BACKGROUND} decoded to an empty surface"
+        );
+        let id = *next_visual;
+        *next_visual += 1;
+        let node = VisualNode {
+            z: 30,
+            visual: Visual::Sprite(Sprite {
+                asset,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: surface.width,
+                    height: surface.height,
+                },
+                tint: Color([255, 255, 255, 255]),
+            }),
+        };
+        host.submit(client, &[Command::PutVisual { id, node }])?;
+        let mut visuals = vec![id];
+        let mut missing = Vec::new();
+        for entry in &wanted[1..] {
+            let bytes = match mount.read(entry) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    missing.push(entry.clone());
+                    continue;
+                }
+            };
+            let asset = mount
+                .asset_path(entry)
+                .with_context(|| format!("SystemWnd asset {entry}"))?;
+            let surface = crate::media::load_image(entry, &bytes)
+                .with_context(|| format!("SystemWnd entry {entry}"))?;
+            let id = *next_visual;
+            *next_visual += 1;
+            let node = VisualNode {
+                z: 31,
+                visual: Visual::Sprite(Sprite {
+                    asset,
+                    bounds: Rect {
+                        x: 0,
+                        y: 0,
+                        width: surface.width,
+                        height: surface.height,
+                    },
+                    tint: Color([255, 255, 255, 255]),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            visuals.push(id);
+        }
+        if !missing.is_empty() {
+            log::warn!(
+                "aoi system: the copy does not carry {} of the {} sys_b/c/d entries",
+                missing.len(),
+                wanted.len() - 1
+            );
+        }
+        log::warn!(
+            "aoi system: the six EntryBt rectangles and the per-item sound poll \
+             (0x424794..0x424dd9) are not modelled; the window shows its first frame"
+        );
+        Ok(Self { visuals })
+    }
+
+    /// `0x4244b2`: `_AgsKeyTrg & 0x1002` returns the window.
+    pub fn tick(&self, input: &InputState) -> bool {
+        input.trg() & SAVE_RETURN_MASK != 0
+    }
+
+    pub(crate) fn visuals(&self) -> &[u32] {
+        &self.visuals
+    }
+
+    pub fn close(self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if self.visuals.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<Command> = self
+            .visuals
+            .iter()
+            .map(|id| Command::RemoveVisual { id: *id })
+            .collect();
+        Ok(host.submit(client, &batch)?)
+    }
+
+    pub(crate) fn from_parts(visuals: Vec<u32>) -> Self {
+        Self { visuals }
     }
 }
 
 /// `MessageWnd` confirmation masks (`0x407dd0`): `_AgsKeyTrg & 0x1403` or
 /// `_AgsKeyCnt & 0x1002` closes the window (03.13 design gate §5).
 pub const MESSAGE_TRG_MASK: u64 = 0x1403;
-pub const MESSAGE_CNT_MASK: u64 = 0x1002;
-
-/// `interp+0x118 >= 0x0a` (`0x403ff1`): the choice table holds ten entries.
+pub const MESSAGE_CNT_MASK: u64 = 0x1002;/// `interp+0x118 >= 0x0a` (`0x403ff1`): the choice table holds ten entries.
 pub const CHOICE_LIMIT: usize = 10;
 
 /// AGS rasterizes text through GDI (`CreateFontA`/`ExtTextOutA`) with the

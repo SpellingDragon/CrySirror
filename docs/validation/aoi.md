@@ -38,8 +38,8 @@ Source implemented in this crate (nothing below is a behavior claim):
   the `0x4a` slot table (bound 0..29). The session `Ground` (record table,
   `+0x4704c`/`+0x47298`/`+0x475fc` scalars and the title's `+0x19e`/`+0x1a1`/
   `+0x58`) moved from the `Title` task to `vm::Machine`; snapshot schema
-  `AOIVMS4` carries it together with the 03.13 message state, `AOIVMS3` and
-  older are refused by name.
+  `AOIVMS5` carries it with the 03.13 message state, the 03.15 Office poll
+  and `GameSave` state; `AOIVMS4` and older are refused by name.
 - 03.13: `vm::Machine` implements the message path — `0x30` appends
   `<u>`+line+`</u>` to the buffer, `0x32` stores the speaker and voice, `0x33`
   pushes the restore address and the two tagged values onto the 10-entry
@@ -56,13 +56,33 @@ Source implemented in this crate (nothing below is a behavior claim):
 - `ui::{UiPanel, Ground}`: the title menu's twelve `_MTaskAgsexButtonEntrySp`
   slots and the 500-row record table; `0x70`/`0x71`/`0x77` act on the table and
   fail by name before the title panel is assembled.
+- 03.15a: `save::SlotContainer` decodes the `dragon%02d.dat` container (XOR
+  `0x94`, 13-byte header, stored form and raw-copy blocks) and encodes the
+  `0x400`-block raw fallback; compressed sub-codes and the auxiliary path
+  fail by name.
+- 03.15b: `native::OfficeTask` builds the `ofc_c00/c02/c03` keys and
+  `vm::Machine::office_step` runs the `0x41f8ba` tail once and the
+  `0x41fbf9`/`0x41fc80` poll every frame (hit test over the stacked c-key
+  extents and the visible b rows; `+0x2c`/`+0x34`/`+0x38` dispatch
+  SystemWnd/save/load). `native::SaveTask` decodes the `sav_*` sprites
+  before publishing any node, keeps the page/slot/selected/occupancy state,
+  writes a save confirm as the live `0x44450` ground block through
+  `HostServices::storage(client)` (`dragon.sav` namespace; the read-only
+  mount is the read fallback) and applies a load confirm via `0x4228af`
+  (`ground+0x33a0` restored, script frames cleared, `GameStart(0)` stores
+  `+0x475fc`/`+0x47602` and allocates the next `Office`).
+  `native::SystemWndTask` shows the `0x424013` entry and first frame. The
+  ground block image maps the modelled fields at their native offsets; the
+  adapter's save covers those fields only.
 
 Not implemented, and registered as such: Indeo 5 movie frames (ADR 0105),
-`dragon.sav` field layout, `0x73`–`0x76`/`0x78` semantics, the in-game button
-poll chain after `Office`'s second frame (`0x41fbf9`→`0x41fc92`), the economy
-clamps and HUD numbers of `0x41f74d`, the `GameSave`/`SystemWnd`/`OmkMain`
-sub-tasks, territory composition (`0x50`/`0x51`), the `MessageWnd` option hit
-geometry and the `0x408816` dispatch targets, the typewriter reveal byte
+`dragon.sav` field layout beyond the ten slot containers, `0x73`–`0x76`/`0x78`
+semantics, the office HUD numbers and the expand/collapse slide
+(`0x41fe50`/`0x41fa9f`, `_DTaskSpriteDirectionB/A`), the `work+0x4c` hotspot
+(`0x41fd99`), the economy clamps of `0x41f74d`, the `SystemWnd`/`GameSave`
+per-item behaviour (confirm/cancel key ids, page keys, slot numbering,
+`OmkMain`), territory composition (`0x50`/`0x51`), the `MessageWnd` option
+hit geometry and the `0x408816` dispatch targets, the typewriter reveal byte
 (`ground+0x47601` is set at open), and `0x405d08`'s `&`/`s` markup handling.
 
 ## 编译
@@ -222,6 +242,30 @@ Every entry below names the command that produced it. Measurements are from
   640x1440, 48 scroll frames, panel 4 of 12 slots after the entry script
   halted in 1 steps`). No game binary was executed and no device run was made.
 
+- 2026-12-07 — Office save entry and slot window (03.15b), headless synthetic:
+  `cargo test -p crysirror-aoi --release --test adapter -- --exact
+  aoi_office_save_button_opens_the_slot_window --nocapture` → the fixture's
+  title poll dispatches `GameStart`, the Office init creates `ofc_c00/c02/c03`,
+  a pointer press on `ofc_c02` (save key) plus a `0x1403` trigger opens
+  `GameSave(1)`, which decodes `sav_a00/a01`, `sav_c00`, `sav_c01..c10`,
+  `sav_c11`, `sav_c12` through the shared decoder and yields `WaitForInput`.
+- 2026-12-07 — save/load round trip through the client save namespace
+  (03.15b): the same fixture's save window writes `dragon.sav/dragon00.dat`
+  on the select-then-confirm input model; the test reads it back through
+  `HostServices::storage`, `save::SlotContainer::decode` yields the live
+  ground block, `mut.box` then adds a second row, and the load window
+  (`ofc_c03`) stages the file's block and `0x4228af` restores it
+  (`GameStart(0)` stores `+0x475fc`; the fresh `Office` second frame tail
+  clears `+0x47602`). Command: `cargo test -p crysirror-aoi --release --test
+  adapter -- --exact aoi_save_slot_roundtrip_restores_the_ground_block
+  --nocapture`.
+- 2026-12-07 — missing slot assets, named negative anchor (03.15b):
+  `aoi_save_window_without_slot_assets_fails_by_name` omits `sav_c00` (first)
+  and `sav_c01` (second) from the fixture and pins that the save key fails
+  with the entry name and `0x421b10` in the message, publishes no `sav_*`
+  node and leaves no empty window. Unobserved: no device run was made for
+  03.15b, and a slot file written by the original program is not decoded
+  (only the adapter's own image is read back), so loading one is 未观察.
 - 2026-12-05 — unobserved: the `.agf` image path (this copy carries no `.agf`
   file) is source implemented in the shared decoder and guarded by a synthetic
   fixture; it is **not** behavior observed. `0x07`'s wait unit, `0x52`'s three
