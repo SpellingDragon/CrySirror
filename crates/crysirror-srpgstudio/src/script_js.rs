@@ -1445,6 +1445,13 @@ pub fn external_data(ctx: &mut Context) -> Result<JsValue> {
         env.set(JsString::from(name), JsValue::from(0.0), false, ctx)
             .map_err(|error| anyhow!("srpgstudio: ExternalData.env.{name}: {error}"))?;
     }
+    // The startup-values plugin (`nt_環境_初期値設定`) runs a first-startup
+    // event through the event generator and then stores `isInitialStartup=false`
+    // in the user data. The port has no event system and no user-data store, so
+    // the session answers the already-initialised state; the first-startup
+    // event itself is Open (SATD-srpgstudio-user-data).
+    env.set(JsString::from("isInitialStartup"), JsValue::from(false), false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.env.isInitialStartup: {error}"))?;
     let shops = JsObject::with_object_proto(ctx.intrinsics());
     shops
         .set(JsString::from("length"), JsValue::from(0.0), false, ctx)
@@ -1475,5 +1482,170 @@ fn external_get_clear_point(_this: &JsValue, _args: &[JsValue], _ctx: &mut Conte
 fn external_set_clear_point(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let value = js_int_arg(args, 0, "ExternalData.setGameClearPoint", ctx)?;
     EXTERNAL_CLEAR_POINT.with(|slot| slot.set(i64::from(value)));
+    Ok(JsValue::undefined())
+}
+
+thread_local! {
+    /// The meta-session singleton, built once per script host thread.
+    static META_SESSION: std::cell::RefCell<Option<JsValue>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub const META_SESSION_JS: &str = "(function(){
+  if (globalThis.__p2a_metaSession) { return globalThis.__p2a_metaSession; }
+  var meta = {
+    _gold: 0,
+    _difficulty: { custom: {} },
+    _environment: {},
+    _variables: {},
+    _switches: {},
+    global: {},
+    getGold: function () { return this._gold; },
+    setGold: function (value) { this._gold = value; },
+    getDifficulty: function () { return this._difficulty; },
+    setDifficulty: function (value) { this._difficulty = value; },
+    getDefaultEnvironmentValue: function (key) { return this._environment[key]; },
+    setDefaultEnvironmentValue: function (key, value) { this._environment[key] = value; },
+    getVariableTable: function () { return this._variables; },
+    getGlobalSwitchTable: function () { return this._switches; },
+    isFirstSetup: function () { return false; },
+    getBonus: function () { return 0; },
+    setBonus: function (value) {},
+    getStockItemArray: function () { return []; },
+    getTotalPlayerList: function () { return []; }
+  };
+  globalThis.__p2a_metaSession = meta;
+  return meta;
+})()";
+
+/// `root.getMetaSession()`: the meta-session singleton (new-session defaults).
+///
+/// The object is built by [`META_SESSION_JS`] during the load phase (a nested
+/// `Context::eval` inside a native callback trips Boa 0.20's define opcode);
+/// this reader only fetches the global it installed.
+pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
+    let value = ctx
+        .global_object()
+        .get(JsString::from("__p2a_metaSession"), ctx)
+        .map_err(|error| anyhow!("srpgstudio: MetaSession global: {error}"))?;
+    if value.is_undefined() {
+        anyhow::bail!("srpgstudio: MetaSession was not constructed during load");
+    }
+    Ok(value)
+}
+
+thread_local! {
+    /// `(music, sound, voice)` volume slots of the media manager.
+    static MEDIA_VOLUMES: std::cell::RefCell<[f64; 3]> = const { std::cell::RefCell::new([255.0; 3]) };
+    static MEDIA_ACTIVE_MUSIC: std::cell::RefCell<(f64, f64)> = const { std::cell::RefCell::new((0.0, 0.0)) };
+}
+
+/// `root.getMediaManager()`: the media manager object.
+pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let mut set_volume = |name: &str, slot: usize| -> Result<()> {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, args, slot, ctx| {
+                    let value = js_int_arg(args, 0, "MediaManager.setVolume", ctx)?;
+                    let index = slot.as_number().unwrap_or(0.0) as usize;
+                    MEDIA_VOLUMES.with(|volumes| {
+                        if let Some(entry) = volumes.borrow_mut().get_mut(index) {
+                            *entry = f64::from(value);
+                        }
+                    });
+                    Ok(JsValue::undefined())
+                },
+                JsValue::from(slot as f64),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(1)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: MediaManager.{name}: {error}"))
+            .map(|_| ())
+    };
+    set_volume("setSoundVolume", 1)?;
+    set_volume("setMusicVolume", 0)?;
+    set_volume("setVoiceVolume", 2)?;
+
+    let handle = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(media_active_handle),
+    )
+    .name(JsString::from("getActiveMusicHandle"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getActiveMusicHandle"), handle, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: MediaManager.getActiveMusicHandle: {error}"))?;
+    let time = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(media_active_time),
+    )
+    .name(JsString::from("getActiveMusicTime"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getActiveMusicTime"), time, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: MediaManager.getActiveMusicTime: {error}"))?;
+    let set_time = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(media_set_active_time),
+    )
+    .name(JsString::from("setActiveMusicTime"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("setActiveMusicTime"), set_time, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: MediaManager.setActiveMusicTime: {error}"))?;
+
+    for name in [
+        "musicPlay",
+        "musicStop",
+        "soundPlay",
+        "soundStop",
+        "clearMusicCache",
+        "resetMusicList",
+    ] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, name, ctx| {
+                    let name = name
+                        .to_string(ctx)
+                        .map_err(|error| js_err(format!("MediaManager: {error}")))?
+                        .to_std_string_escaped();
+                    Err(js_err(format!(
+                        "srpgstudio: MediaManager.{name} is Open (SATD-srpgstudio-audio); the media pool is not wired",
+                    )))
+                },
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(1)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: MediaManager.{name}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+fn media_active_handle(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow().0)))
+}
+
+fn media_active_time(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow().1)))
+}
+
+fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let value = js_int_arg(args, 0, "MediaManager.setActiveMusicTime", ctx)?;
+    MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().1 = f64::from(value));
     Ok(JsValue::undefined())
 }

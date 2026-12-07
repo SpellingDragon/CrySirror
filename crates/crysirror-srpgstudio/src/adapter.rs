@@ -442,9 +442,11 @@ impl SrpgVm {
           try {
             count = (this._entryArray || []).length;
             info = (this._entryArray || []).map(function(en){
-              var src = 'n/a';
-              try { src = String(en.enterFlowEntry).replace(/\s+/g,' ').slice(0, 90); } catch(_) {}
-              return (en && typeof en.enterFlowEntry) + '{' + src + '}';
+              var keys = 'n/a';
+              try { keys = en ? Object.keys(en).slice(0, 12).join('|') : String(en); } catch(_) {}
+              var proto = 'n/a';
+              try { proto = Object.getPrototypeOf(en) ? Object.keys(Object.getPrototypeOf(en)).slice(0, 8).join('|') : 'null'; } catch(_) {}
+              return 'keys={' + keys + '} proto={' + proto + '}';
             }).join(' || ');
           } catch(_) {}
           throw new Error('P2A-sf-enter: ' + e + ' entries=' + count + ' fns=' + info);
@@ -506,6 +508,9 @@ impl SrpgVm {
 })();"#;
             if let Err(error) = js.eval_code(patch) {
                 eprintln!("P2A-PATCH-FAILED {error}");
+            }
+            if let Err(error) = js.eval_code(crate::script_js::META_SESSION_JS) {
+                eprintln!("P2A-META-FAILED {error}");
             }
         }
         self.js = Some(js);
@@ -908,6 +913,8 @@ impl RootDispatch for RootSurface {
             "getBaseData" => Some(self.base_data(ctx)),
             "getLoadSaveManager" => Some(self.load_save_manager(ctx)),
             "getExternalData" => Some(self.external_data(ctx)),
+            "getMetaSession" => Some(self.meta_session(ctx)),
+            "getMediaManager" => Some(self.media_manager(ctx)),
             _ => None,
         }
     }
@@ -973,6 +980,39 @@ impl RootSurface {
             row.status
         );
         crate::script_js::external_data(ctx)
+    }
+
+    /// `root.getMetaSession()`: the meta-session singleton.
+    ///
+    /// A state container many plugin units read and write (gold, variable and
+    /// switch tables, difficulty, the `global` scratch map). The port keeps it
+    /// in-memory with new-session defaults; user-data persistence is the save
+    /// leaf's work (SATD-srpgstudio-user-data).
+    fn meta_session(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getMetaSession")
+            .context("srpgstudio: getMetaSession is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getMetaSession is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::meta_session(ctx)
+    }
+
+    /// `root.getMediaManager()`: the media manager object.
+    ///
+    /// The title asks `setSoundVolume` while the demo entry fades; volumes are
+    /// stored, playback entry points fail by name until the media pool wiring
+    /// lands (SATD-srpgstudio-audio).
+    fn media_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getMediaManager")
+            .context("srpgstudio: getMediaManager is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getMediaManager is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::media_manager(ctx)
     }
 
     /// `root.getBaseData()`: the base-data object.
@@ -1047,6 +1087,9 @@ impl Session {
             "getRandomNumber" => number(self.random()),
             // `0x426F20`: the immediate `0x524`.
             "getScriptVersion" => number(0x524),
+            // `0x427B40`: no map scene exists in the port; the demo entry
+            // reads false and returns NotEnter (SATD-srpgstudio-map-scene).
+            "openMap" => flag(false),
             // `[0x503270]+offset`: the project record.
             "getLargeFaceWidth" => number(self.project.large_face[0]),
             "getLargeFaceHeight" => number(self.project.large_face[1]),
