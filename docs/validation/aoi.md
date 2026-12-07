@@ -38,9 +38,11 @@ Source implemented in this crate (nothing below is a behavior claim):
   the `0x4a` slot table (bound 0..29). The session `Ground` (record table,
   `+0x4704c`/`+0x47298`/`+0x475fc` scalars and the title's `+0x19e`/`+0x1a1`/
   `+0x58`) moved from the `Title` task to `vm::Machine`; snapshot schema
-  `AOIVMS6` carries it with the 03.13 message state, the 03.15 Office poll
-  and `GameSave` state, and the 03.19 save-page/SystemWnd state; `AOIVMS5`
-  and older are refused by name.
+  `AOIVMS8` carries it with the 03.13 message state plus the MessageWnd
+  owner frame (`0x31`/`0x33` addresses belong to the producing script frame),
+  the 03.15 Office poll and `GameSave` state, the 03.19 save-page/SystemWnd
+  state and the 03.20 session history plus `LogWnd`; `AOIVMS7` and older are
+  refused by name.
 - 03.13: `vm::Machine` implements the message path — `0x30` appends
   `<u>`+line+`</u>` to the buffer, `0x32` stores the speaker and voice, `0x33`
   pushes the restore address and the two tagged values onto the 10-entry
@@ -89,6 +91,18 @@ Source implemented in this crate (nothing below is a behavior claim):
   session (`_AgsexSystemEnd`). No quick-save/quick-load exists natively; the
   absence is recorded in `docs/native-api/aoi.md` from the enumerated
   dispatch sites, scripts and assets.
+- 03.20: the message-window second batch — `ui::Ground` keeps the session
+  history (`0x4010de`: 500 offsets at `ground+0x2fe4`, `0x30`-unit cuts via
+  `0x401000`, the 0x44450 save block untouched), `native::LogWnd` pages it
+  (`0x401217`; 20 visible rows, one-line and ±0x14 page steps, `0x1002`
+  close), `MessageTask` publishes the `0x33` labels as their own rows with
+  `hit_option`/`choice` resuming at `interp+0xf0[i]`, `confirmed` accepts
+  the `0x401`/`0x2000`/`0x2` skip-and-close masks, and `native::Transition`
+  ramps the `0xb` family-`0xa` fade into the title territory tint (rate 2,
+  cap `0xf`, no sleep). No auto-advance exists; the absence is recorded in
+  `docs/native-api/aoi.md` («No auto-advance mode exists») from the
+  MessageWnd poll reads, the five panel handlers, the `ground+7` speed
+  table and the script heaps.
 
 Not implemented, and registered as such: Indeo 5 movie frames (ADR 0105),
 `dragon.sav` field layout beyond the ten slot containers, `0x73`–`0x76`/`0x78`
@@ -97,9 +111,10 @@ semantics, the office HUD numbers and the expand/collapse slide
 (`0x41fd99`), the economy clamps of `0x41f74d`, the `GameSave`
 confirm/cancel key ids (`0x14`/`0x15`/`0x16`), the `SystemWnd` `sys_b*`
 source/on-off items and slider rectangles, `OmkMain`, territory composition
-(`0x50`/`0x51`), the `MessageWnd` option
-hit geometry and the `0x408816` dispatch targets, the typewriter reveal byte
-(`ground+0x47601` is set at open), and `0x405d08`'s `&`/`s` markup handling.
+(`0x50`/`0x51`), the native `mes_b02` option row rectangles and `mes_b00`
+sheet geometry, the `ground+7` speed-selector writer and the typewriter
+reveal itself (`ground+0x47601` is set at open), and `0x405d08`'s `&`/`s`
+markup handling.
 
 ## 编译
 
@@ -324,6 +339,30 @@ Every entry below names the command that produced it. Measurements are from
   This is a source-level absence, not an observed behavior: a device run
   cannot exercise a window that does not exist, so the delivery step maps
   onto the GameSave 存/读 path or stays a named skip.
+- 2026-12-07 — message window second batch (03.20), headless synthetic:
+  `aoi_backlog_window_pages_the_session_history` (the `mes_a05` click opens
+  `LogWnd`, 20 shared-text rows, snapshot roundtrip, `0x1002` close),
+  `aoi_backlog_button_needs_a_left_press`, `aoi_backlog_page_keys_scroll_by_the_native_step`
+  (`PAGE_DOWN` +0x14, `PAGE_UP` -0x14, arrows ±1) and
+  `aoi_backlog_scroll_clamps_at_the_history_edges` (top holds at
+  `0..=total-20`); `aoi_message_choice_rows_resume_at_the_tapped_option`
+  (row tap resumes at the option target; the two targets issue `0x41`/
+  `0x42` commands) and `aoi_message_choice_table_over_the_limit_fails_by_name`
+  (11th `0x33` names `0x403ff1`); `aoi_held_skip_keys_close_the_message_window`
+  (Ctrl/right hold, default index 0) and `aoi_held_shift_does_not_close_the_message`;
+  `aoi_title_transition_ramps_the_territory_fade` (tint alphas 0, 34, …,
+  238, then 255 from frame 9; monotone over the 48 scroll frames) and
+  `aoi_transition_rejects_unmeasured_effects` (family 0x14 / digit 2 /
+  negative named). All green in `cargo test -p crysirror-aoi --release
+  --test adapter` (47 tests); the retail copy was read only and no game
+  binary was executed.
+- 2026-12-07 — auto-advance absence (03.20), static: the delivery step has
+  no native entry — the MessageWnd poll reads keys/wheel only (no frame
+  clock), its five panel handlers are enumerated, `ground+7` is the
+  typewriter speed selector and the script heaps hold no auto label. The
+  enumeration is recorded in `docs/native-api/aoi.md` («No auto-advance
+  mode exists»); the delivery step maps onto repeated confirmations or
+  stays a named skip (⊘ 伪造自动模式).
 - 2026-12-05 — unobserved: the `.agf` image path (this copy carries no `.agf`
   file) is source implemented in the shared decoder and guarded by a synthetic
   fixture; it is **not** behavior observed. `0x07`'s wait unit, `0x52`'s three
