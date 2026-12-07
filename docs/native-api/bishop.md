@@ -251,6 +251,67 @@ unproven, so an argumented row refuses on arity instead of receiving
 fabricated values. `SATD-bishop-dispatch-seam` records the remaining host
 continuation and return-to-index gaps.
 
+### 六单元最小重写与视觉可用验收（02.10c）
+
+Mode: `adopt`; design gate §02.10.3. `LoadExScript` now registers the six
+units as rewritten native modules in
+[`units`](../../crates/crysirror-bishop/src/units/mod.rs); the retail bodies
+are in no shipped `data/` file, so this is a rewrite with its own minimal
+entry contract, not a recovery (`SATD-bishop-script-registry`).
+
+**Registry.** The six names are matched verbatim, in `boot.lua` order
+(`ScrollBar` with capital `B`, `CHInfoWindow`, `territory`, `training`,
+`day_result`, `check_achievement`). Each call returns the unit's entry table:
+a shared-VM Lua table of host functions (one id per entry) whose metatable
+`__index` is a host function that fails naming the unit, the unknown entry and
+the declared entries — an unknown entry never resolves to nil. A second
+`LoadExScript` of the same unit is **idempotent** (same table, same state):
+`Machine::boot` only flags `booted` on success, so a boot script that re-runs
+after a mid-boot failure must not be poisoned by its own earlier loads;
+`bishop_rewritten_units_reach_title_frame` pins it (`a == b` across two loads).
+An unknown unit name fails with the six names (`SATD-bishop-script-registry`).
+
+**Unit table.** 已实现 = the minimal rewrite serves the entry; `Open` = the
+design row is not reached by the minimal path (or its variable source/geometry
+is undecoded), the entry is declared and fails by name.
+
+| Unit | Responsibility (minimal rewrite) | Input → output | Shared boundary | Entry state | Visible failure |
+|---|---|---|---|---|---|
+| `ScrollBar` | message/dialogue scroll bar: range, position, drag/paging | range/position + `InputFrame` → scroll-offset event | shared text layout + shared input; ⊘ private scroll rendering | `show`, `place`, `set_range`, `scroll`, `offset` 已实现; wheel 待共享输入轴 | unknown parameter/method → named error, message window stays on its page |
+| `CHInfoWindow` | chapter info window: timed static text show/hide | UTF-16LE text + duration → shared text layer | shared text/layer commands | `show`, `hide` 已实现 | decode failure, empty body or unknown parameter → named error, window not shown (⊘ silent empty window) |
+| `territory` | territory/map panel | map variable + selection → panel layer + variable write | shared image/layer/input | `enter`, `select` `Open` | entering fails by name, ⊘ blank panel |
+| `training` | training menu | item table + selection → panel + variable write | shared text/input | `open`, `select` `Open` | ditto |
+| `day_result` | day-result screen | `#day`/`#result` → result panel | shared text/layer | `show` `Open` | ditto |
+| `check_achievement` | achievement check (no UI) | variable snapshot → boolean/event | adapter variable store | `check` `Open`; ⊘ `OriginalNoop` | unknown condition/entry → named `Open` |
+
+**Delivery path and its limit.** The shared command stream is the observable
+frame: `CHInfoWindow.show` submits `Command::PutVisual` with a shared
+`Visual::Text` (UTF-16LE decoded, `simple-horizontal-v1`), `hide`/timer expiry
+submits `RemoveVisual`, and `Machine::step` feeds its `InputFrame` to
+`ScrollBar` (primary-button drag over the placed track → integer offset
+event). The positive anchor drives this path on a synthetic fixture:
+`boot.lua` requests the six units (retail order), the fixture keeps the entry
+tables and calls the two implemented units, the boot tick ends at the title
+frame boundary (`VmYield::WaitUntil`) with one text command as the title
+frame, then a wait-loop record yields per tick and a drag moves the offset.
+The **retail** `boot.lua` only loads the units and never calls an entry, and
+the retail title composition sits in the compact record stream whose loader
+expansion is undecoded (`SATD-bishop-subset-arrival`) with every CALLHOST row
+`Open`, so no retail title frame is claimed; the delivery steps (`enter`,
+`first_line`) stay named per 05.12.
+
+**Failure keys.** Unknown/Open entry names →
+`SATD-bishop-unit-entries`; argument shapes, empty text and UTF-16LE decode →
+`SATD-bishop-unit-parameters`; wheel paging (the shared `InputFrame` has no
+wheel axis) → `SATD-bishop-unit-input`. The negative anchor
+`bishop_rewritten_units_unknown_entry_fails_by_name` pins every refusal.
+
+**Subset-table relation.** The 02.10b table above measures the *native* subset
+(five rows still `待实现`); 02.10c lands the adapter side of row 2 and the
+shared text/input paths of rows 12/13 for the rewrite's own entry surface, but
+the original unit bodies and their exact entry interface remain absent, so the
+native rows keep their status and the gaps stay registered.
+
 ### Lua dialect and library surface
 
 `boot.lua` is UTF-8 source in the Lua 5.1 dialect: `#result + 1`, `..`,

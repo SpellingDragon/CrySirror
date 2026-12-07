@@ -10,16 +10,22 @@
 //!
 //! Section one (`bishop_boot_lua_runs_on_shared_lua_vm`) also drives the record
 //! machine: after the boot script completes, the packed records reach the
-//! machine and fail by name with their program counter.
+//! machine and fail by name with their program counter. The two 02.10c
+//! anchors drive the six rewritten units through `LoadExScript` entry tables:
+//! `bishop_rewritten_units_reach_title_frame` (registration plus the visible
+//! title-frame command stream) and
+//! `bishop_rewritten_units_unknown_entry_fails_by_name` (every hole is a named
+//! refusal).
 
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, open_script_pack};
+use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
     BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, OPCODE_CATALOG,
     OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
-use crysirror_core::service::{FileSystem, HostServices, InputFrame};
-use crysirror_core::state::{ClientId, Command};
+use crysirror_core::service::{FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT};
+use crysirror_core::state::{ClientId, Command, Visual};
 use crysirror_core::vm::VmYield;
 use crysirror_lua::{Dialect, Lua, Value};
 
@@ -118,6 +124,9 @@ fn record(op: u32, target: u32, args: u32) -> Vec<u8> {
 struct FixtureHost {
     assets: Vec<(String, Vec<u8>)>,
     now: u64,
+    /// The shared command stream the machine submitted, in order: the
+    /// observable frame the 02.10c anchors inspect.
+    commands: Vec<Command>,
 }
 
 impl FixtureHost {
@@ -128,6 +137,7 @@ impl FixtureHost {
                 .map(|(name, bytes)| ((*name).to_string(), bytes.clone()))
                 .collect(),
             now: NOW,
+            commands: Vec::new(),
         }
     }
 }
@@ -154,7 +164,9 @@ impl FileSystem for FixtureHost {
 }
 
 impl HostServices for FixtureHost {
-    fn submit(&mut self, _: ClientId, _: &[Command]) -> crysirror_core::Result<()> {
+    fn submit(&mut self, client: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
+        assert_eq!(client, CLIENT);
+        self.commands.extend_from_slice(commands);
         Ok(())
     }
 
@@ -2459,4 +2471,314 @@ fn bishop_opcode_undecoded_effect_fails_by_name() {
     assert!(OPCODE_RANGES
         .iter()
         .any(|range| (range.low..=range.high).contains(&0x52)));
+}
+
+// ---- anchors: the six rewritten units (design §02.10.3) ---------------------
+
+/// The retail `boot.lua` shape after 02.10c: the six `LoadExScript` calls in
+/// their verbatim order, then the fixture keeps the returned entry tables and
+/// drives the two units with implemented minimal entries (the retail script
+/// discards the returns; the missing pack records are what would call them in
+/// the engine, so the fixture plays that caller).
+const BOOT_UNITS: &str = r#"
+math.randomseed( 0 );
+scroll		= LoadExScript( "ScrollBar" );
+info		= LoadExScript( "CHInfoWindow" );
+territory	= LoadExScript( "territory" );
+training	= LoadExScript( "training" );
+day_result	= LoadExScript( "day_result" );
+check		= LoadExScript( "check_achievement" );
+scroll.show( true );
+scroll.place( 80, 600, 16, 120 );
+scroll.set_range( 0, 3, 1 );
+boot_offset	= scroll.scroll( 1 );
+info.show( string.char( 0x54, 0x00, 0x49, 0x00, 0x54, 0x00, 0x4c, 0x00, 0x45, 0x00 ), 0 );
+"#;
+
+/// The UTF-16LE body of the fixture's info-window text (`TITLE`).
+const TITLE_UTF16LE: [i64; 10] = [0x54, 0x00, 0x49, 0x00, 0x54, 0x00, 0x4c, 0x00, 0x45, 0x00];
+
+/// A wait loop the title frame sits in: `0x2B` (JMP) to record 0, itself. The
+/// record machine consumes one budget unit per iteration and yields, so the
+/// frame stays observable while the host keeps presenting the tick.
+fn title_wait_loop() -> Vec<u8> {
+    program(&[ins(
+        0x2B,
+        0,
+        0,
+        [Operand::immediate(0, 32), NIL, NIL],
+    )])
+}
+
+/// The frame the command stream carries: one shared text visual with the
+/// fixture's decoded title text.
+fn assert_title_frame(commands: &[Command]) -> &crysirror_core::state::TextRun {
+    let [Command::PutVisual { node, .. }] = commands else {
+        panic!("expected one PutVisual title frame, got {commands:?}");
+    };
+    let Visual::Text(run) = &node.visual else {
+        panic!("expected a shared text visual, got {:?}", node.visual);
+    };
+    assert_eq!(run.text, "TITLE", "the UTF-16LE body decodes to the title text");
+    assert_eq!(
+        run.layout_profile, SIMPLE_TEXT_LAYOUT,
+        "the unit publishes through the shared text layout profile"
+    );
+    assert!(
+        run.bounds.width > 0 && run.bounds.height > 0,
+        "the frame carries a non-empty text range"
+    );
+    run
+}
+
+/// Anchor (α⁺): the six rewritten units register through `LoadExScript` with
+/// their verbatim names and the first frame after boot is an observable title
+/// frame — a shared text command stream the host presents — with the scroll
+/// bar and the timed info window following on the shared input/timer.
+#[test]
+fn bishop_rewritten_units_reach_title_frame() {
+    let (mut machine, mut host): (Machine, FixtureHost) =
+        machine_with(BOOT_UNITS, &title_wait_loop());
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the six units load and the fixture drives them");
+    assert_eq!(
+        yielded,
+        VmYield::WaitUntil(NOW + 16),
+        "boot ends on the title frame boundary"
+    );
+
+    // The registry: six verbatim names, in boot.lua call order.
+    let names = [
+        "ScrollBar",
+        "CHInfoWindow",
+        "territory",
+        "training",
+        "day_result",
+        "check_achievement",
+    ];
+    let chain: Vec<&str> = machine.boot_chain().iter().map(String::as_str).collect();
+    assert_eq!(chain, names.to_vec(), "every LoadExScript call is recorded");
+    assert_eq!(machine.units().loaded(), names.to_vec(), "all six units register");
+    assert_eq!(UNITS.map(Unit::script_name), names, "the registry names are verbatim");
+    assert_eq!(Unit::from_script_name("scrollbar"), None, "names are case-sensitive");
+
+    // The entry tables: ScrollBar and CHInfoWindow carry the implemented
+    // minimal entries; the other four declare `Open` entries only.
+    for unit in UNITS {
+        let implemented = unit
+            .entries()
+            .iter()
+            .filter(|entry| entry.status == EntryStatus::Implemented)
+            .count();
+        match unit {
+            Unit::ScrollBar => assert_eq!(implemented, 5, "ScrollBar entries"),
+            Unit::ChInfoWindow => assert_eq!(implemented, 2, "CHInfoWindow entries"),
+            Unit::Territory | Unit::Training | Unit::DayResult | Unit::CheckAchievement => {
+                assert_eq!(
+                    implemented,
+                    0,
+                    "`{}` promises no entry the minimal path cannot serve",
+                    unit.script_name()
+                );
+            }
+        }
+    }
+
+    // The title frame: one shared text visual, the frame the host presents
+    // after the boot script completes. This is a fixture-driven title path:
+    // the retail title composition sits in the compact record stream whose
+    // loader expansion is undecoded (`SATD-bishop-subset-arrival`), so no
+    // retail frame is claimed.
+    assert_title_frame(&host.commands);
+    assert_eq!(machine.units().info_text(), Some("TITLE"));
+    assert!(machine.units().info_visible());
+    assert!(machine.global("boot_offset").raw_eq(&Value::Int(1)));
+
+    // The title frame is the frame the machine waits in: the wait-loop record
+    // consumes the tick budget and yields.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 8)
+            .expect("the title wait loop yields"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(host.commands.len(), 1, "a still frame submits no new command");
+
+    // Pointer drag inside the placed track: the height ratio maps onto the
+    // range (y = 690 over 600..720 across positions 0..3 -> offset 2), the
+    // scroll-offset event the message window pages with.
+    let drag = InputFrame {
+        buttons_down: 1,
+        buttons_pressed: 1,
+        pointer_x: 88,
+        pointer_y: 690,
+    };
+    assert_eq!(
+        machine
+            .step(&mut host, drag, 8)
+            .expect("the drag tick runs"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.units().scroll_offset(), 2);
+    assert_eq!(machine.units().scroll_event(), Some(2));
+
+    // A second LoadExScript of a loaded unit is idempotent: same entry table,
+    // same state, the boot chain records the repeat.
+    let (mut machine, mut host) = machine_with(
+        r#"
+		a = LoadExScript( "ScrollBar" );
+		b = LoadExScript( "ScrollBar" );
+		boot_same = a == b;
+		"#,
+        &[],
+    );
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the idempotent second load runs");
+    assert!(
+        machine.global("boot_same").raw_eq(&Value::Bool(true)),
+        "the second load returns the same entry table"
+    );
+    assert_eq!(
+        machine
+            .boot_chain()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        vec!["ScrollBar", "ScrollBar"],
+        "both calls are recorded"
+    );
+    assert_eq!(machine.units().loaded(), vec!["ScrollBar"]);
+
+    // The timed info window hides on the owner clock: still visible one
+    // millisecond before the deadline, removed at it.
+    let timed = format!(
+        r#"
+		info = LoadExScript( "CHInfoWindow" );
+		info.show( string.char( {} ), 500 );
+		"#,
+        TITLE_UTF16LE
+            .iter()
+            .map(|value| format!("0x{value:02x}"))
+            .collect::<Vec<_>>()
+            .join( ", " )
+    );
+    let (mut machine, mut host) = machine_with(&timed, &title_wait_loop());
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the timed window boots");
+    assert!(machine.units().info_visible());
+    host.now = NOW + 499;
+    machine
+        .step(&mut host, InputFrame::default(), 8)
+        .expect("the tick before the deadline");
+    assert!(machine.units().info_visible(), "the window stays until 500 ms");
+    host.now = NOW + 500;
+    machine
+        .step(&mut host, InputFrame::default(), 8)
+        .expect("the deadline tick");
+    assert!(!machine.units().info_visible(), "the timed window hides at 500 ms");
+    assert_eq!(host.commands.len(), 2, "show + hide make two commands");
+    assert!(
+        matches!(&host.commands[1], Command::RemoveVisual { .. }),
+        "the hide removes the shared text layer: {:?}",
+        host.commands[1]
+    );
+}
+
+/// Anchor (α⁻): every hole of the rewritten units is a named refusal — an
+/// unknown unit name, an unknown entry, a declared `Open` entry, a wrong
+/// parameter and an undecodable/empty UTF-16LE body — and each names its SATD
+/// key instead of returning nil or drawing a blank panel.
+#[test]
+fn bishop_rewritten_units_unknown_entry_fails_by_name() {
+    const SATD: &str = include_str!("../SATD.md");
+    for key in [
+        "SATD-bishop-unit-entries",
+        "SATD-bishop-unit-parameters",
+        "SATD-bishop-unit-input",
+    ] {
+        assert!(SATD.contains(&format!("## {key}")), "SATD.md lacks `{key}`");
+    }
+
+    // Unknown unit name: case-sensitive verbatim match, the refusal lists the
+    // six names and the registry key.
+    let (mut machine, mut host) = machine_with(r#"LoadExScript( "scrollbar" );"#, &[]);
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("an unknown unit name is refused"),
+    );
+    assert!(text.contains("`scrollbar`"), "{text}");
+    assert!(text.contains("six rewritten units"), "{text}");
+    assert!(text.contains("ScrollBar"), "{text}");
+    assert!(text.contains("SATD-bishop-script-registry"), "{text}");
+    assert!(machine.units().loaded().is_empty(), "nothing registers");
+
+    // Unknown entry name: the metatable `__index` fails with the unit, the
+    // entry and the declared entries, never nil.
+    let (mut machine, mut host) = machine_with(
+        r#"local s = LoadExScript( "ScrollBar" ); s.no_such_entry();"#,
+        &[],
+    );
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("an unknown entry is refused"),
+    );
+    assert!(text.contains("`ScrollBar` has no entry `no_such_entry`"), "{text}");
+    assert!(text.contains("show, place, set_range, scroll, offset"), "{text}");
+    assert!(text.contains("SATD-bishop-unit-entries"), "{text}");
+    assert_eq!(machine.units().loaded(), vec!["ScrollBar"], "the load itself succeeded");
+
+    // A declared but unimplemented entry fails as `Open` with its purpose.
+    let (mut machine, mut host) =
+        machine_with(r#"LoadExScript( "territory" ).enter( 1 );"#, &[]);
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("an Open entry is refused"),
+    );
+    assert!(text.contains("`territory` entry `enter` is Open"), "{text}");
+    assert!(text.contains("not reached by the minimal path"), "{text}");
+    assert!(text.contains("SATD-bishop-unit-entries"), "{text}");
+
+    // A wrong parameter type is named before the window is shown.
+    let (mut machine, mut host) =
+        machine_with(r#"LoadExScript( "CHInfoWindow" ).show( 42, 0 );"#, &[]);
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("a wrong parameter is refused"),
+    );
+    assert!(text.contains("`CHInfoWindow` entry `show`"), "{text}");
+    assert!(text.contains("parameter `text`"), "{text}");
+    assert!(text.contains("SATD-bishop-unit-parameters"), "{text}");
+    assert!(!machine.units().info_visible(), "the window is not shown");
+    assert!(host.commands.is_empty(), "no frame is submitted");
+
+    // An odd UTF-16LE body and an empty body are refused by name too.
+    let (mut machine, mut host) =
+        machine_with(r#"LoadExScript( "CHInfoWindow" ).show( string.char( 0x54 ), 0 );"#, &[]);
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("an odd UTF-16LE body is refused"),
+    );
+    assert!(text.contains("odd text bytes"), "{text}");
+    assert!(text.contains("UTF-16LE"), "{text}");
+    assert!(text.contains("SATD-bishop-unit-parameters"), "{text}");
+
+    let (mut machine, mut host) =
+        machine_with(r#"LoadExScript( "CHInfoWindow" ).show( string.char(), 0 );"#, &[]);
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("an empty body is refused"),
+    );
+    assert!(text.contains("empty text"), "{text}");
+    assert!(text.contains("blank window"), "{text}");
+    assert!(text.contains("SATD-bishop-unit-parameters"), "{text}");
+    assert!(!machine.units().info_visible());
 }

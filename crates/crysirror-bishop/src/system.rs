@@ -38,6 +38,13 @@
 //! 630 stay `Open`. A reachable-sample subset is never passed off as the
 //! whole (D3).
 //!
+//! 02.10c landed the *rewritten* six units and their registry in
+//! [`crate::units`] (verbatim `LoadExScript` names, entry tables, shared
+//! text/input consumption); this table still measures the **native** subset,
+//! whose bodies and exact entry interface remain absent, so its row statuses
+//! are unchanged and the rewritten entry surface is documented in
+//! `docs/native-api/bishop.md` §02.10.3.
+//!
 //! ## Dispatch seam
 //!
 //! [`call_native`] carries the machine and host seam (design §02.10.2 item 5):

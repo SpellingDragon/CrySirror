@@ -6,9 +6,11 @@ through its `gap` field, and `tests/system.rs` checks the registration in both
 directions, so the inventory and this file cannot drift apart. The named keys
 (`SATD-bishop-save-body`, `SATD-bishop-dispatch-seam`, and the 02.10b
 `SATD-bishop-subset-arrival`, `SATD-bishop-variable-store`,
-`SATD-bishop-unit-bindings`) cover module seams and the six-unit subset that no
-single row owns; the pack/opcodes/native-calls/script-registry/save sections
-below are the VM-side registrations from 02.4.
+`SATD-bishop-unit-bindings`, plus the 02.10c `SATD-bishop-unit-entries`,
+`SATD-bishop-unit-parameters`, `SATD-bishop-unit-input`) cover module seams and
+the six-unit subset that no single row owns; the
+pack/opcodes/native-calls/script-registry/save sections below are the VM-side
+registrations from 02.4.
 
 Denominator: 638 rows — 580 distinct native targets from `op 0x60` immediate
 operands, 53 `op 0x60` records with a variable operand, and 5 host names or
@@ -236,17 +238,31 @@ consumption with the script wait/choice settle) and shared audio
 (`crysirror_audio` BGM/SE/voice). Row 12/13/15 of [`SUBSET`](src/system.rs).
 
 **Evidence.** The shared services exist and every image/layer capability is
-already bound (`image.rs`/`layout.rs`), but `vm::Machine::step` still discards
-its `InputFrame`, no text run is published and no audio request is submitted.
-The six unit bodies do not exist in the shipped data
+already bound (`image.rs`/`layout.rs`). 02.10c landed two of the three paths
+for the rewritten units: `CHInfoWindow.show/hide` publishes and removes a
+shared `Visual::Text` command through `HostServices::submit` (the host routes
+it to the shared text/layer services), and `Machine::step` delivers its
+`InputFrame` to `ScrollBar`, which turns a primary-button drag into a
+scroll-offset event. Audio is still unbound: no rewritten unit submits a
+BGM/SE/voice request, and the message window/choices are not part of the
+minimal rewrite. The six native unit bodies do not exist in the shipped data
 (`SATD-bishop-script-registry`), so the rewrite defines the entrances and must
 route them through the shared APIs; a private renderer, mixer or input loop is
-not an option (adopt, D6).
+not an option (adopt, D6). The wheel axis is missing from the shared frame
+(`SATD-bishop-unit-input`).
 
-**Retire when.** A rewritten unit publishes a text run through
-`crysirror_text`, consumes an `InputFrame` event into a script wait, and
-submits a BGM/SE/voice request through `crysirror_audio`, with each path
-anchored by a test.
+**Retire when.** A rewritten unit publishes a text run through the shared text
+path, consumes an `InputFrame` event into a script wait, and submits a
+BGM/SE/voice request through `crysirror_audio`, with each path anchored by a
+test. The text run is anchored
+(`bishop_rewritten_units_reach_title_frame`); the input path only reaches a
+scroll-offset event, not a script wait, and the audio path and the
+wait/choice settle are not anchored.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-07 | 02.10b registered the shared-binding gap for rows 12/13/15. | Text/input/audio bindings. |
+| 2026-12-07 | 02.10c bound the shared text command path (`CHInfoWindow`) and the shared input frame (`ScrollBar` drag) with one fixture anchor. | Audio, the message-window/choice settle and the wheel axis. |
 
 ## SATD-bishop-pack-directory
 
@@ -395,26 +411,104 @@ test, and an unlisted one still fails by name.
 
 ## SATD-bishop-script-registry
 
-**Scope and current location.** [`vm::Bridge`](src/vm.rs) dispatches the boot
-script's `LoadExScript` binding. The retail `boot.lua` requests `ScrollBar`,
-`CHInfoWindow`, `territory`, `training`, `day_result` and `check_achievement`;
-none of those unit bodies exist in the shipped `data/` (no entry in any `.bsa`,
-no occurrence in `data/bsxx.dat` in ASCII or UTF-16LE), so only the engine's own
-registry could supply them and the packed engine never exposes it.
+**Scope and current location.** [`vm::Bridge`](src/vm.rs) and
+[`units`](src/units/mod.rs) dispatch the boot script's `LoadExScript` binding.
+The retail `boot.lua` requests `ScrollBar`, `CHInfoWindow`, `territory`,
+`training`, `day_result` and `check_achievement`; none of those unit bodies
+exist in the shipped `data/` (no entry in any `.bsa`, no occurrence in
+`data/bsxx.dat` in ASCII or UTF-16LE), so only the engine's own registry could
+supply them and the packed engine never exposes it. The six names are matched
+verbatim (capital `B` in `ScrollBar`); the native bodies remain unrecovered.
 
-**Remaining work.** Locate the unit bodies (engine image, an undiscovered
-container, or an ARX/hook the census has not reached) or establish that the
-retail build injects them at run time. Until then `LoadExScript` fails by name
-and the start-up script stops at its call site instead of defining the two save
-tables.
+**Landed shape (02.10c).** The binding no longer refuses every unit: each of
+the six names loads the rewritten module from [`src/units`](src/units/mod.rs)
+into the machine registry and returns its entry table (a shared-VM Lua table
+of host functions with a metatable `__index` that fails by name). A second
+load is idempotent (same table, same state) because `Machine::boot` only flags
+`booted` on success, so a re-run of `boot.lua` after a mid-boot failure must
+not be poisoned by its own earlier `LoadExScript` calls. An unknown unit name
+fails naming the request and the six names. The retail-native unit bodies are
+still absent; the rewrite is design §02.10.3's own contract, not a recovery.
+
+**Remaining work.** The original native unit bodies (engine image, an
+undiscovered container, or a run-time injection) so the retail entry interface
+can replace the rewritten one and the per-unit open entries
+(`SATD-bishop-unit-entries`) can be served. Until then the rewrite defines the
+entry surface.
 
 **Closure evidence.** A boot of `data/embed.bsa` that reaches the end of
 `boot.lua` with all six units loaded, plus the same through the normal entry
-point.
+point: the first half is now pinned by
+`bishop_rewritten_units_reach_title_frame` on the synthetic fixture (the
+retail script stops at its own record stream,
+`SATD-bishop-subset-arrival`); the retail `data/embed.bsa` boot and the entry
+tables' native equivalents stay open.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | 02.4 ran the retail `boot.lua` on the shared Lua VM: the script reaches line 30 and fails on `LoadExScript( "ScrollBar" )` with the unit named. | Unit bodies and the registry that owns them. |
+| 2026-12-07 | 02.10c rewrote the six units and their registry: verbatim names, idempotent second load, entry tables with a named unknown-entry fallback, and the two fixture anchors. | The original native bodies, the four all-`Open` unit entry tables and the shared-binding gaps. |
+
+## SATD-bishop-unit-entries — rewritten unit entry surface
+
+**Scope.** [`units`](src/units/mod.rs): the declared entry tables of the six
+rewritten units and their unknown/Open-entry refusals.
+
+**Evidence.** The retail bodies are gone (`SATD-bishop-script-registry`), so
+the entry shape is the adapter's minimal contract from design §02.10.3:
+`ScrollBar` (`show`, `place`, `set_range`, `scroll`, `offset`) and
+`CHInfoWindow` (`show`, `hide`) are `Implemented`; `territory` (`enter`,
+`select`), `training` (`open`, `select`), `day_result` (`show`) and
+`check_achievement` (`check`) declare `Open` entries only, because the minimal
+path never reaches them and their variable source
+(`SATD-bishop-variable-store`) and panel geometry are undecoded. An unknown
+entry name is refused through the table's `__index` with the unit, the entry
+and the declared names; a declared `Open` entry is refused with its purpose.
+Nothing returns nil, an empty table or a blank panel. The interface itself is
+provisional: the design row marks the responsibilities as tentative until the
+record-level arrival set exists (`SATD-bishop-subset-arrival`).
+
+**Retire when.** The original bodies or the record-level arrival set fix the
+real entry names and signatures, and every declared entry is either served by
+a shared capability or proven absent from the minimal path.
+
+## SATD-bishop-unit-parameters — rewritten unit arguments and text decoding
+
+**Scope.** [`units`](src/units/mod.rs) argument parsing and
+[`ch_info_window::decode_utf16le`](src/units/ch_info_window.rs).
+
+**Evidence.** No retail call sites of the unit entries survive, so argument
+shapes are the declaration's own: `ScrollBar` takes integers/booleans, the
+info window takes the engine's UTF-16LE text bytes plus a millisecond
+duration. A wrong count or type, a negative duration, a non-positive track
+extent, an odd UTF-16LE byte count, an unpaired surrogate or an empty body is
+refused by name before any state changes or any shared command is submitted
+(the info window is not shown, ⊘ silent empty window). Lua number coercions
+(`Value::as_i64`, integral floats) follow the shared VM's own rule. The
+published `TextRun.font` is empty because no font asset is mounted: font
+resolution stays with the host text service, and the retail font choice is
+unproven.
+
+**Retire when.** The original bodies or a licensed observation fix the entry
+signatures and the text encoding contract, and the refusals can be replaced by
+the proven conversions.
+
+## SATD-bishop-unit-input — pointer and wheel input for the rewritten units
+
+**Scope.** [`units::scroll_bar::ScrollBar::tick`](src/units/scroll_bar.rs) and
+the `InputFrame` consumption in [`vm::Machine::step`](src/vm.rs).
+
+**Evidence.** The design row asks for drag **and wheel** paging, but the
+shared `crysirror_core::service::InputFrame` carries `buttons_down`,
+`buttons_pressed`, `pointer_x`, `pointer_y` only — there is no wheel axis.
+The rewrite consumes a primary-button drag inside the placed track (integer
+height ratio onto the range) into a scroll-offset event; wheel paging is not
+modelled rather than faked from key repeats. A unit never builds a private
+event loop or a second input queue.
+
+**Retire when.** The shared input frame grows a wheel axis (or an ADR 0105
+decision places one elsewhere), the scroll bar consumes it, and the path is
+anchored by a test.
 
 ## SATD-bishop-save
 
@@ -483,3 +577,4 @@ the keyframe interpolation.
 | 2026-12-05 | 02.4 added the script-pack, opcode, native-call, script-registry and save-binding registrations (five items above). | The seventeen items in total. |
 | 2026-12-06 | 02.6 registered the snapshot seam and the layout/keyframe gaps (two items above). | The nineteen items in total. |
 | 2026-12-07 | 02.10b landed the dispatch seam (`call_native` takes the machine and host; the record machine routes 0x60/0x231 through it), registered the six-unit subset's arrival, variable-store and shared-binding gaps, and re-scoped the dispatch-seam item to the host continuation and return-to-index contracts. | The host/native bindings, the dynamic targets, the subset arrival set and the six-unit rewrite. |
+| 2026-12-07 | 02.10c rewrote the six units and the registry (verbatim names, idempotent second load, named unknown-entry `__index`, shared text command path and shared input consumption), registered the `unit-entries`/`unit-parameters`/`unit-input` keys and re-scoped the script-registry and shared-binding items. | The original native unit bodies, the four all-`Open` entry tables, audio, the message-window settle and the wheel axis. |

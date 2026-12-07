@@ -84,6 +84,26 @@
 //! 0x60 target keeps its dynamic-id refusal (`SATD-bishop-009`), and `0x61`
 //! refuses with the value it would return to the host.
 //!
+//! ## Six-unit registry (design §02.10.3)
+//!
+//! `LoadExScript(name)` no longer refuses every unit: the six rewritten
+//! modules in [`crate::units`] are registered by their verbatim names
+//! (`ScrollBar`, `CHInfoWindow`, `territory`, `training`, `day_result`,
+//! `check_achievement`). The call records the name, loads the unit into
+//! [`Machine::units`] and returns the unit's **entry table**: a shared-VM Lua
+//! table of host functions (one id per entry) whose metatable `__index` is a
+//! host function that fails with the unit, the unknown entry and the declared
+//! entries, so an unknown entry never resolves to nil. A second load of the
+//! same unit is idempotent — same table, same state — because
+//! [`Machine::boot`] only flags `booted` on success, so a boot script that
+//! re-runs after a mid-boot failure must not be poisoned by its own earlier
+//! `LoadExScript` calls (`bishop_rewritten_units_reach_title_frame` pins the
+//! choice). An unknown unit name fails naming the request and the six names;
+//! it is not an empty table and not nil. The unit tables and state live
+//! together in [`crate::units::Units`], and every observable effect goes
+//! through shared commands (`HostServices::submit`) and the shared
+//! `InputFrame` — no unit owns a renderer, mixer, window or event loop.
+//!
 //! Everything else still fails by name with its program counter:
 //!
 //! - `0x00` redispatches in place and has no observed effect model;
@@ -101,11 +121,13 @@
 //!   implements the operand path (base cell [0x7D98B0]);
 //! - `0x233` has no handler and is refused as an unknown instruction.
 //!
-//! `SATD-bishop-opcodes` and `SATD-bishop-native-calls` track the gap;
-//! `SATD-bishop-script-registry` tracks the `LoadExScript` units, whose bodies
-//! are not in the shipped `data/` at all.
+//! `SATD-bishop-opcodes` and `SATD-bishop-native-calls` track the opcode gap;
+//! `SATD-bishop-script-registry` the absent native unit bodies,
+//! `SATD-bishop-unit-entries`/`-parameters`/`-input` the rewrite's provisional
+//! entry surface.
 
 use crate::script::{CODE_CHUNK, open_script_pack};
+use crate::units::{UNITS, Unit, Units};
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::{
     path::{Mount, VfsPath},
@@ -113,7 +135,7 @@ use crysirror_core::{
     state::ClientId,
     vm::VmYield,
 };
-use crysirror_lua::{Dialect, Lua, Value};
+use crysirror_lua::{Dialect, Lua, TableRef, Value};
 use crysirror_resource::{DecodeContext, FormatRegistry, read_all};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -214,6 +236,11 @@ pub struct Machine {
     lua: Lua,
     /// `LoadExScript` requests in call order.
     chain: Vec<String>,
+    /// The six rewritten units: load state and per-unit state.
+    units: Units,
+    /// `LoadExScript` entry tables, one per loaded unit (same table across
+    /// loads, so a second `LoadExScript` is idempotent).
+    unit_tables: BTreeMap<Unit, TableRef>,
     pack: Option<Arc<crate::script::ScriptPack>>,
     pc: usize,
     booted: bool,
@@ -242,6 +269,8 @@ impl Machine {
             config,
             lua,
             chain: Vec::new(),
+            units: Units::default(),
+            unit_tables: BTreeMap::new(),
             pack: None,
             pc: 0,
             booted: false,
@@ -264,6 +293,11 @@ impl Machine {
     /// The `LoadExScript` unit requests the boot script made, in call order.
     pub fn boot_chain(&self) -> &[String] {
         &self.chain
+    }
+
+    /// The six rewritten units: load state, scroll offset and info window.
+    pub fn units(&self) -> &Units {
+        &self.units
     }
 
     /// Byte offset of the next scene record inside the pack's `code` region.
@@ -302,11 +336,14 @@ impl Machine {
         input: InputFrame,
         budget: u32,
     ) -> Result<VmYield> {
-        // Input reaches the record machine with its input instructions (02.5).
-        let _ = input;
         if self.halted {
             return Ok(VmYield::Halted);
         }
+        // The rewritten units consume the owner tick: timed window expiry
+        // first, then pointer input into a scroll-offset event. Before boot no
+        // unit is loaded, so the call is a no-op.
+        let now = host.now_ms();
+        self.units.tick(self.client, input, now, host)?;
         let budget = u64::from(budget);
         if !self.booted {
             if let Some(yielded) = self.boot(host, budget)? {
@@ -436,10 +473,25 @@ impl Machine {
         let chunk = self.lua.load_any(&script, &name).with_context(|| {
             format!("Bishop boot script `{name}` is not a {PROFILE} Lua chunk")
         })?;
+        let now = host.now_ms();
+        let client = self.client;
         let run = {
-            let Machine { lua, chain, .. } = self;
+            let Machine {
+                lua,
+                chain,
+                units,
+                unit_tables,
+                ..
+            } = self;
             lua.budget = budget;
-            let mut bridge = Bridge { chain };
+            let mut bridge = Bridge {
+                chain,
+                units,
+                tables: unit_tables,
+                client,
+                now,
+                host,
+            };
             lua.call(&chunk, Vec::new(), &mut bridge)
         };
         if let Err(error) = run {
@@ -488,31 +540,114 @@ fn exhausted(error: &anyhow::Error) -> bool {
 }
 
 /// Lua host bindings the boot script reaches.
+///
+/// Ids 0–2 are the three named globals; `0x10 + unit` is a unit's
+/// unknown-entry `__index` fallback and `0x100 + unit*0x20 + entry` one entry
+/// host function (six units, at most 0x20 declared entries each).
 struct Bridge<'a> {
     chain: &'a mut Vec<String>,
+    units: &'a mut Units,
+    tables: &'a mut BTreeMap<Unit, TableRef>,
+    client: ClientId,
+    now: u64,
+    host: &'a mut dyn HostServices,
+}
+
+/// The unit index in `boot.lua` order; the host-id layout below uses it.
+fn unit_index(unit: Unit) -> u32 {
+    UNITS
+        .iter()
+        .position(|candidate| *candidate == unit)
+        .expect("every Unit is in UNITS") as u32
+}
+
+const UNIT_ENTRY_BASE: u32 = 0x100;
+const UNIT_ENTRY_STRIDE: u32 = 0x20;
+const UNIT_FALLBACK_BASE: u32 = 0x10;
+
+fn unit_entry_host_id(unit: Unit, entry: usize) -> u32 {
+    UNIT_ENTRY_BASE + unit_index(unit) * UNIT_ENTRY_STRIDE + entry as u32
+}
+
+fn unit_fallback_host_id(unit: Unit) -> u32 {
+    UNIT_FALLBACK_BASE + unit_index(unit)
+}
+
+/// The (unit, declared entry) a host id names, if it is in an entry range.
+fn unit_entry_from_host_id(id: u32) -> Option<(Unit, usize)> {
+    let offset = id.checked_sub(UNIT_ENTRY_BASE)?;
+    let unit = UNITS.get((offset / UNIT_ENTRY_STRIDE) as usize)?;
+    let entry = (offset % UNIT_ENTRY_STRIDE) as usize;
+    (entry < unit.entries().len()).then_some((*unit, entry))
+}
+
+/// The unit whose unknown-entry fallback a host id names.
+fn unit_fallback_from_host_id(id: u32) -> Option<Unit> {
+    let offset = id.checked_sub(UNIT_FALLBACK_BASE)?;
+    UNITS.get(offset as usize).copied()
+}
+
+impl Bridge<'_> {
+    /// Loads one unit into the registry and returns its entry table.
+    ///
+    /// The table is built once: the second `LoadExScript` returns the same
+    /// table (the idempotent choice, pinned by
+    /// `bishop_rewritten_units_reach_title_frame`) and only the call order
+    /// records the repeat.
+    fn load_unit(&mut self, lua: &mut Lua, unit: Unit) -> Result<TableRef> {
+        if let Some(table) = self.tables.get(&unit) {
+            return Ok(*table);
+        }
+        let table = lua.new_table();
+        for (index, entry) in unit.entries().iter().enumerate() {
+            let function = lua.host_function(unit_entry_host_id(unit, index));
+            lua.set_field(table, entry.name, function)?;
+        }
+        let meta = lua.new_table();
+        let fallback = lua.host_function(unit_fallback_host_id(unit));
+        lua.set_field(meta, "__index", fallback)?;
+        lua.table_mut(table)?.meta = Some(meta);
+        self.tables.insert(unit, table);
+        self.units.load(unit);
+        Ok(table)
+    }
 }
 
 impl crysirror_lua::Host for Bridge<'_> {
-    fn call(&mut self, _lua: &mut Lua, id: u32, args: Vec<Value>) -> Result<Vec<Value>> {
+    fn call(&mut self, lua: &mut Lua, id: u32, args: Vec<Value>) -> Result<Vec<Value>> {
         match id {
             LOAD_EXSCRIPT => {
                 let Some(Value::Str(name)) = args.first() else {
                     bail!("Bishop LoadExScript expects a unit name string");
                 };
                 let name = String::from_utf8_lossy(name).into_owned();
-                self.chain.push(name.clone());
-                // `boot.lua` requests ScrollBar, CHInfoWindow, territory,
-                // training, day_result and check_achievement; none of those unit
-                // bodies are in the shipped `data/` (not in any `.bsa`, not in
-                // `data/bsxx.dat`), so the engine's own registry is the only
-                // source and it is not readable. Returning nil would report a
-                // load that never happened.
-                bail!(
-                    "Bishop LoadExScript unit `{name}` has no readable body: the engine registry is not in `data/` (SATD-bishop-script-registry)"
-                )
+                let Some(unit) = Unit::from_script_name(&name) else {
+                    let names: Vec<&str> = UNITS.iter().map(|unit| unit.script_name()).collect();
+                    bail!(
+                        "Bishop LoadExScript unit `{name}` is not one of the six rewritten units ({}); names are matched verbatim (SATD-bishop-script-registry)",
+                        names.join(", ")
+                    );
+                };
+                self.chain.push(name);
+                let table = self.load_unit(lua, unit)?;
+                Ok(vec![Value::Table(table)])
             }
             OUTPUT_DATA => bail!("Bishop OutputData has no native contract yet (SATD-bishop-save)"),
             INPUT_DATA => bail!("Bishop InputData has no native contract yet (SATD-bishop-save)"),
+            id if unit_entry_from_host_id(id).is_some() => {
+                let (unit, entry) = unit_entry_from_host_id(id).expect("checked above");
+                self.units
+                    .call(unit, entry, &args, self.now, self.client, self.host)
+            }
+            id if unit_fallback_from_host_id(id).is_some() => {
+                let unit = unit_fallback_from_host_id(id).expect("checked above");
+                let name = match args.get(1) {
+                    Some(Value::Str(bytes)) => String::from_utf8_lossy(bytes).into_owned(),
+                    Some(other) => String::from_utf8_lossy(&other.display()).into_owned(),
+                    None => String::new(),
+                };
+                Err(crate::units::unknown_entry(unit, &name))
+            }
             other => bail!("unknown Bishop Lua host function id {other}"),
         }
     }
