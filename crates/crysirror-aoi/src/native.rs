@@ -2340,8 +2340,8 @@ pub enum LogTick {
 /// The `LogWnd` task `0x401217` allocates: init `0x4012a3`, teardown
 /// `0x401253`, size `0x17c4`.
 ///
-/// The native window renders the session history (`ground+0x2fe4`) in five
-/// 100-entry chunks and polls `0x40191d`/`0x401b19`: wheel and the
+/// The native window renders the session history (`ground+0x3f5ec`+`0x2fe4`
+/// in five 100-entry chunks and polls `0x40191d`/`0x401b19`: wheel and the
 /// `log_a05`/`log_a06` keys scroll one line, the `log_a03` keys scroll
 /// [`LOG_PAGE_STEP`] lines, `log_a04` is the scrollbar handle, `log_a01`
 /// closes and a right/Esc trigger forces that close (`0x401bc7`). The

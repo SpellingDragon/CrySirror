@@ -1448,10 +1448,6 @@ fn main_flow_fixture(tag: &str, with_office_entry: bool) -> PathBuf {
     }
     let event = script_body(&event, &["slot.iph"]);
     let ev_box = box_container_entries(&[("ev0000.txt", event)]);
-    // msg00: `0x05`, `0x30 <text "history line">`, `0x31` — one `0x31`
-    // window whose open appends the line to the ground history.
-    let msg00 = script_body(&[0x05u8, 0x30, 0x04, 0x00, 0x00, 0x31], &["history line"]);
-    let msg_box = box_container_entries(&[("msg00.txt", msg00)]);
     let mut extra: Vec<(&str, &[u8])> = vec![
         ("tit_a00.iph", &scroll),
         ("tit_b00.iph", &flat),
@@ -2676,6 +2672,87 @@ fn aoi_backlog_button_needs_a_left_press() {
         host.commands()
     );
     fs::remove_dir_all(&dir).ok();
+}
+
+/// The `mes_a05` hit rectangle is the `MESSAGE_LOG_BUTTON` model (canvas
+/// 552..640 x 312..336); a left press one pixel outside confirms the window
+/// instead of opening `0x401217` (`0x408052`: the close mask runs after the
+/// button dispatch chain).
+#[test]
+fn aoi_log_key_misses_just_outside_the_button_rect() {
+    let (code, strings) = backlog_script(3);
+    let refs: Vec<&str> = strings.iter().map(String::as_str).collect();
+    let dir = game_dir("backlog-outside", &code, &refs);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount");
+    let mut machine = Machine::load(synthetic(&code, &refs)).expect("load");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 32, &mount, CLIENT)
+            .expect("the message opens"),
+        VmYield::WaitForInput
+    );
+    assert!(machine.message().is_some());
+    let button = crysirror_aoi::native::MESSAGE_LOG_BUTTON;
+    let outside = left_tap(button.x - 1, button.y + button.height as i32 / 2);
+    machine
+        .step(&mut host, outside, 16, &mount, CLIENT)
+        .expect("the press confirms the message window");
+    assert!(
+        machine.log_window().is_none(),
+        "a press outside the rect opens nothing"
+    );
+    assert!(
+        machine.message().is_none(),
+        "the same press is the 0x1403 confirm"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The history struct `0x4010de` fills round-trips through the `0x44450`
+/// block at `+0x3f5ec`: the save image carries the lines, so a load restores
+/// the save-time history instead of the live one.
+#[test]
+fn aoi_ground_block_round_trips_the_history() {
+    let mut ground = Ground::default();
+    ground.append_log("第一行 (first)");
+    ground.append_log("second line");
+    ground.append_log(" ");
+    let block = ground.to_block().expect("the block serialises");
+    let saved = Ground::from_block(&block).expect("the block reads back");
+    assert_eq!(
+        saved.log(),
+        ground.log(),
+        "the characters, cursor and offset table survive the image"
+    );
+
+    let empty = Ground::default();
+    let restored = Ground::from_block(&empty.to_block().expect("empty block")).expect("empty read");
+    assert!(
+        restored.log().is_empty(),
+        "no append leaves the marker and table zeroed"
+    );
+
+    // A later append on the live ground must not leak into the saved image:
+    // the load restores the rows the image carried.
+    ground.append_log("third line");
+    let restored = Ground::from_block(&block).expect("the earlier image reads back");
+    assert_eq!(restored.log().len(), 3, "three saved lines, not the live four");
+}
+
+/// `0x422d0e` frame 1 (`arg == -1`) clears the `0x11114` dwords from
+/// `ground+0x33a0` (`0x422db0`), which covers the history struct at
+/// `ground+0x3f5ec`: a new game starts with an empty log.
+#[test]
+fn aoi_new_game_clears_the_history() {
+    let mut ground = Ground::default();
+    ground.append_log("stale line");
+    assert_eq!(ground.log(), ["stale line"]);
+    ground.reset_for_new_game();
+    assert!(
+        ground.log().is_empty(),
+        "0x422db0 clears the history together with the record table"
+    );
 }
 
 /// `0x401d7e`/`0x401dbf`: the `log_a03` page keys scroll `0x14` lines and
@@ -4612,17 +4689,48 @@ fn aoi_system_window_end_game_halts_the_session() {
     fs::remove_dir_all(&dir).ok();
 }
 
-/// `0x4228af`: a load keeps the session history and frees the child tree.
+/// `0x4228af`: a load restores the save-time history and frees the child
+/// tree.
 ///
-/// The ground history lives at `ground+4`.. with its line table at
-/// `ground+0x2fe4` (`0x4010de`), both below the `0x44450` block the load
-/// copies back into `ground+0x33a0`. A load therefore leaves the live
-/// history in place; the adapter used to replace the whole `Ground` and drop
-/// it, which left the `MessageWnd` log key (`0x407f85`/`0x407fe2`) with
-/// nothing to open.
+/// The history struct sits at `ground+0x3f5ec` — the appender `0x4010de`
+/// (`0x408976`) and `0x401217` (`0x407fe2`) both use that base, not `ground`:
+/// `+4` the characters, `+0x2fe0` the cursor, `+0x2fe4` the 500 offsets. The
+/// base is inside the `0x44450` image `0x4228af` copies back into
+/// `ground+0x33a0`, so a save carries the lines and a load restores the
+/// save-time set. The adapter's unmodelled bytes used to stay zero, clearing
+/// the table and leaving the `MessageWnd` log key (`0x407f85`/`0x407fe2`)
+/// with nothing to page.
 #[test]
-fn aoi_load_keeps_the_session_history() {
+fn aoi_load_restores_the_save_time_history() {
     let (dir, mut vm, mut host) = boot_to_office("office-load-history", &[], false, false);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT)
+        .expect("mount a second read-only copy of the fixture");
+    // Slot 2 (`pro00`'s third `0x4a`) opens a `0x30`+`0x31` window, which
+    // appends its line to the ground history when it opens.
+    let open_message = |vm: &mut crysirror_aoi::AoiVm, host: &mut SaveHost| {
+        assert!(
+            vm.machine_mut()
+                .open_numeric_script(0xffff_0002, 0, &mount)
+                .expect("msg.box opens through slot 2")
+        );
+        assert_eq!(
+            vm.step(host, NO_INPUT, 64).expect("the message window opens"),
+            VmYield::WaitForInput
+        );
+        assert!(vm.machine().message().is_some(), "0x31 opened a window");
+    };
+    open_message(&mut vm, &mut host);
+    assert_eq!(
+        vm.machine().ground().log(),
+        ["history line".to_string(), " ".to_string()],
+        "0x408859 appended the window's line and the 0x446810 spacer"
+    );
+    // A left press outside the log key confirms the window (index 0).
+    vm.step(&mut host, press(320, 240), 8)
+        .expect("the confirm closes the window");
+    assert!(vm.machine().message().is_none());
+
+    // Save with those two lines in the live block.
     let save_key = vm
         .machine()
         .office()
@@ -4654,28 +4762,17 @@ fn aoi_load_keeps_the_session_history() {
     };
     vm.step(&mut host, ctrl, 8)
         .expect("_AgsKeyTrg & 0x1002 returns the window");
+    let saved = vm.machine().ground().log().to_vec();
+    assert_eq!(saved.len(), 2, "the save block carries the two lines");
 
-    // Slot 2 (`pro00`'s third `0x4a`) opens a `0x30`+`0x31` window, which
-    // appends its line to the ground history when it opens.
-    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT)
-        .expect("mount a second read-only copy of the fixture");
-    assert!(
-        vm.machine_mut()
-            .open_numeric_script(0xffff_0002, 0, &mount)
-            .expect("msg.box opens through slot 2")
-    );
+    // A window opened after the save appends the same line again; the load
+    // must drop it and restore the save-time set.
+    open_message(&mut vm, &mut host);
     assert_eq!(
-        vm.step(&mut host, NO_INPUT, 64)
-            .expect("the message window opens"),
-        VmYield::WaitForInput
+        vm.machine().ground().log().len(),
+        4,
+        "the second window appended its own line"
     );
-    assert!(vm.machine().message().is_some(), "0x31 opened a window");
-    assert_eq!(
-        vm.machine().ground().log(),
-        ["history line".to_string(), " ".to_string()],
-        "0x408859 appended the window's line and the 0x446810 spacer"
-    );
-
     let load_key = vm
         .machine()
         .office()
@@ -4701,9 +4798,42 @@ fn aoi_load_keeps_the_session_history() {
         .expect("the second press applies the load");
     assert_eq!(
         vm.machine().ground().log(),
-        ["history line".to_string(), " ".to_string()],
-        "the history sits outside the 0x44450 block, so 0x4228af keeps it"
+        saved.as_slice(),
+        "the history struct sits inside the 0x44450 block, so 0x4228af \
+         restores the save-time lines"
     );
+    assert!(
+        vm.machine().message().is_none(),
+        "the load freed the open window with its task"
+    );
+
+    // The `mes_a05` log key pages the restored history (canvas 552..640 x
+    // 312..336; the delivered path taps this rect's centre).
+    open_message(&mut vm, &mut host);
+    let button = crysirror_aoi::native::MESSAGE_LOG_BUTTON;
+    let (bx, by) = rect_center(&button);
+    host.take();
+    vm.step(&mut host, press(bx, by), 16)
+        .expect("the log key opens 0x401217");
+    let window = vm.machine().log_window().expect("0x401217 opened");
+    assert_eq!(window.top(), 0);
+    assert_eq!(
+        window.visible(),
+        ["history line", " ", "history line", " "],
+        "the page rebuilds the save-time lines plus the window's own append"
+    );
+    let rows = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some(run.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 4, "one shared-text row per visible line");
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -4711,11 +4841,12 @@ fn aoi_load_keeps_the_session_history() {
 /// `backlog`) on the retail archives, gated on `AOI_CENSUS_GAME`.
 ///
 /// The r7c device run tapped the `MessageWnd` log key at canvas (596, 324)
-/// and measured change=0.0000: the load had emptied the history, so
-/// `Machine::step` kept the window up and opened no `LogWnd`. This replay
-/// pins the whole chain: the history survives the load, the stale window is
-/// freed with its task (`_AgsTaskFreeChildAll(0)`), the replay opens a fresh
-/// window, and the log key opens `0x401217` over the session history.
+/// and measured change=0.0000: the load left the history table zeroed, so
+/// `Machine::step` opened no `LogWnd`. This replay pins the whole chain: the
+/// staged block carries the save-time history (`ground+0x3f5ec` is inside the
+/// `0x44450` image), the load restores it, the stale window leaves with its
+/// task (`_AgsTaskFreeChildAll(0)`), the replay opens a fresh window, and the
+/// log key opens `0x401217` over the restored rows.
 #[test]
 fn aoi_retail_load_then_log_key_opens_the_history_window() {
     let Ok(dir) = crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME"))
@@ -4754,7 +4885,10 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
             .map(|entry| entry.extent)
             .expect("the c-bar key")
     };
-    // `save`: ofc_c02 -> slot 0 twice.
+    // `save`: ofc_c02 -> slot 0 twice. `0x4228ec` writes the live block on
+    // the second press, after the same tap's `0x1403` confirm advanced the
+    // script, so the block carries the history as of that frame
+    // (`ground+0x3f5ec` is inside the image).
     let (x, y) = rect_center(&key(OfficeKey::Save));
     vm.step(&mut host, press(x, y), 8).expect("ofc_c02");
     let slot = vm
@@ -4766,6 +4900,11 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
     let (sx, sy) = rect_center(&slot);
     vm.step(&mut host, press(sx, sy), 8).expect("slot select");
     vm.step(&mut host, press(sx, sy), 8).expect("slot confirm");
+    let saved_history: Vec<String> = vm.machine().ground().log().to_vec();
+    assert!(
+        !saved_history.is_empty(),
+        "the delivered save carries the OP prompt and intro rows"
+    );
     // `load`: Ctrl returns the window, ofc_c03 -> slot 0 twice.
     let ctrl = InputFrame {
         buttons_down: 0,
@@ -4786,9 +4925,12 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
     vm.step(&mut host, press(sx, sy), 8).expect("load select");
     let history = vm.machine().ground().log().len();
     vm.step(&mut host, press(sx, sy), 8).expect("load confirm");
-    assert!(
-        !vm.machine().ground().log().is_empty(),
-        "0x4228af kept the session history ({history} lines before the load)"
+    assert_eq!(
+        vm.machine().ground().log(),
+        saved_history.as_slice(),
+        "0x4228af restores the save-time history ({history} live lines before the load, \
+         {} saved)",
+        saved_history.len()
     );
     assert!(
         vm.machine().message().is_none(),
@@ -4824,4 +4966,8 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
         })
         .collect::<Vec<_>>();
     assert!(!rows.is_empty(), "the window published its visible rows");
+    assert_eq!(
+        rows[0], saved_history[0],
+        "the first page starts at the restored save-time line"
+    );
 }

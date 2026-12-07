@@ -1082,15 +1082,15 @@ impl Machine {
         if let Some(window) = self.log_window.take() {
             window.close(host, client)?;
         }
-        // `ground+0x34` (the save page) and the history at `ground+4`.. sit
-        // outside the copied block range, so the live session's page and
-        // history survive the load.
+        // `ground+0x34` (the save page) sits outside the copied block range,
+        // so the live session's page survives the load. The history struct is
+        // at `ground+0x3f5ec` (the `0x4010de`/`0x401217` base), inside the
+        // `0x44450` image: the block carries it and `from_block` restores the
+        // save-time lines, as `0x4228af` does natively.
         let page = self.ground.save_page();
-        let history = self.ground.log().to_vec();
         self.ground = crate::ui::Ground::from_block(&block)
             .context("0x4228af: the staged block is not a 0x44450 ground block")?;
         self.ground.set_save_page(page);
-        self.ground.set_log(history);
         self.ground.game_start_loaded();
         let task = OfficeTask::start(
             host,
@@ -1229,21 +1229,22 @@ impl Machine {
                 )
             };
             if log_click {
-                if self.ground.log().is_empty() {
+                // `0x407fe2` calls `0x401217` on the button-run hit with no
+                // history-size precondition; an empty table just pages nothing.
+                let lines = self.ground.log().to_vec();
+                if lines.is_empty() {
                     log::warn!(
-                        "aoi message: the log button was hit with no recorded history; \
-                         the window stays up (0x401217 would open an empty page)"
+                        "aoi message: the log button opened 0x401217 over an empty \
+                         history table"
                     );
-                } else {
-                    let lines = self.ground.log().to_vec();
-                    let task = crate::native::LogWnd::open(
-                        host,
-                        client,
-                        lines,
-                        &mut self.next_visual,
-                    )?;
-                    self.log_window = Some(task);
                 }
+                let task = crate::native::LogWnd::open(
+                    host,
+                    client,
+                    lines,
+                    &mut self.next_visual,
+                )?;
+                self.log_window = Some(task);
                 return Ok(VmYield::WaitForInput);
             }
             let index = match (hit, confirmed) {

@@ -980,14 +980,18 @@ static fact):
   `page*10 + row` (`0x4228ec` sprintf's `work+0xc` through `0x4491d8`); a
   load confirm (`0x4228af`) copies the staged block back, clears the script
   frames, stores `+0x475fc = 1` and `+0x47602 = 1` (`GameStart(0)` frame 1)
-  and allocates a fresh `Office`. Two fields sit outside the copied image and
-  therefore survive a load: the save page at `ground+0x34` and the session
-  history (`ground+4`.. with its 500 line offsets at `ground+0x2fe4`), so
-  `0x4228af` keeps the live history and the `LogWnd` still has rows to page.
-  `_AgsTaskFreeChildAll(0)` frees the whole child tree before the new game
-  start, so an open `MessageWnd`/`LogWnd` leaves the scene with its task
-  instead of staying up as a stale window. The `0x44450` image carries the
-  modelled
+  and allocates a fresh `Office`. Only the save page at `ground+0x34` sits
+  outside the copied image (the block starts at `ground+0x33a0`), so it
+  survives a load. The history is not outside: its struct base is
+  `ground+0x3f5ec` — `0x4010de` is called with that base from `0x408976` and
+  `0x407fe2` passes it to `0x401217`; `+4` is the character area, `+0x2fe0`
+  the cursor and `+0x2fe4` the 500 offsets. That base lies inside the
+  `0x44450` image, so the history is a save field: `0x4228ec` writes the
+  lines, `0x4228af` restores the save-time set, and `0x422db0`
+  (`GameStart(-1)`) clears it with the record table. `_AgsTaskFreeChildAll(0)`
+  frees the whole child tree before the new game start, so an open
+  `MessageWnd`/`LogWnd` leaves the scene with its task instead of staying up
+  as a stale window. The `0x44450` image carries the modelled
   fields at their documented offsets; bytes the adapter does not model are
   zero on write and the record table's occupied rows are the leading
   non-empty names on read.
@@ -1116,10 +1120,13 @@ adapter's surface for each delivery item of the second batch:
   `+0x17a8=0`, `+0x17ac=0xa`, `+0x17b0=1`, `+0x17b4=0x14` (20 visible rows)
   and creates `log_a00.iph` twice (`0x445054`/`0x445060`), `log_a01.iph`
   (`0x44506c`), `log_a05.iph` (`0x445078`) and `log_a06.iph` (`0x445084`).
-  The history is the ground block's own table: `0x4010de` keeps 500 line
-  offsets at `ground+0x2fe4` (initialised to `-1` by `rep stosd`), the
-  character area starts at `ground+4`, the write cursor `ground+0x2fe0`
-  wraps at `0x2fda` and invalidates the overwritten rows; `0x401000` cuts
+  The history is the ground block's own struct at `ground+0x3f5ec` (the
+  base `0x408976`/`0x407fe2` pass on): `0x4010de` keeps 500 line
+  offsets at `+0x2fe4` (initialised to `-1` by `rep stosd`), the
+  character area starts at `+4`, the write cursor `+0x2fe0`
+  wraps at `0x2fda` and invalidates the overwritten rows; because the base
+  lies inside the `0x44450` save image, `0x4228ec` saves the lines and
+  `0x4228af` restores the save-time set. `0x401000` cuts
   one text into `0x30`-byte pieces (a `<`/`>` depth counter strips markup;
   there is **no** newline split). `0x408859` appends the window's text at
   open: the speaker block (`@` + name + `\n`, `0x4467a8`/`0x4467ac`) plus

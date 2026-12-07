@@ -23,14 +23,16 @@
 //!   adapter tests the decoded extent stacked in entry order and publishes
 //!   that as a model, never as the native rectangle.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::state::Rect;
 
 /// Rows in the native ground record table (`ground + 0x33a0`, `0x1e8` each).
 pub const RECORD_SLOTS: usize = 500;
 /// `0x4010de`: the ground history table at `+0x2fe4` holds 500 line offsets
 /// (`rep stosd` of `-1` on the first append); the character area starts at
-/// `ground+4` and the write cursor `+0x2fe0` wraps at `0x2fda` bytes.
+/// `+4` and the write cursor `+0x2fe0` wraps at `0x2fda` bytes. All offsets
+/// are relative to `ground+0x3f5ec`, the base both the appender and
+/// `0x401217` receive, not `ground`.
 pub const LOG_LINES: usize = 500;
 /// `0x401000`: markup text is cut into `0x30`-byte lines before the append.
 /// The adapter counts characters instead of GBK bytes (model; the native
@@ -92,10 +94,13 @@ pub struct Ground {
     /// `ground + 0x3f588`: the 100-byte status message `0x81` copies
     /// (`0x423a1c` `_AoiStrncpy(..., 0x64)`).
     status: String,
-    /// `ground+4`..: the message history `0x4010de` appends (the `0x401000`
-    /// cutter strips `<`/`>` markup and splits at `0x30` units). The block
-    /// lives outside the `0x44450` save range, so a load keeps the session's
-    /// history — the native buffer is not a save field either.
+    /// `ground+0x3f5ec` (`+4`..): the message history `0x4010de` appends (the
+    /// `0x401000` cutter strips `<`/`>` markup and splits at `0x30` units).
+    /// The appender and `0x401217` both receive `ground+0x3f5ec` as the base
+    /// (`0x408976`/`0x407fe2`), not `ground`; that base sits inside the
+    /// `0x44450` save image, so the history is a save field: `0x4228ec`
+    /// writes it, `0x4228af` restores the save-time history and `0x422db0`
+    /// clears it with the rest of the block on a new game.
     log: Vec<String>,
     records: Vec<Record>,
 }
@@ -127,11 +132,12 @@ impl Default for Ground {
 impl Ground {
     /// `0x422d0e` frame 1 (`arg == -1`): `0x422db0` clears the `0x11114`
     /// dwords from `ground+0x33a0` — the 500-row record table and the state
-    /// behind it, which covers `+0x4704c`..`+0x4760e` — then stores
-    /// `0x0a`/`2`/`1` at the three scalars.
+    /// behind it, which covers `+0x4704c`..`+0x4760e` and the history struct
+    /// at `+0x3f5ec` — then stores `0x0a`/`2`/`1` at the three scalars.
     pub fn reset_for_new_game(&mut self) {
         self.records.clear();
         self.status.clear();
+        self.log.clear();
         self.at_47601 = 0;
         self.at_47602 = 0;
         self.bar_visible = [0; 9];
@@ -416,12 +422,28 @@ const AT_47298: usize = 0x47298 - 0x33a0;
 const AT_475FC: usize = 0x475fc - 0x33a0;
 const AT_47601: usize = 0x47601 - 0x33a0;
 
+/// `ground+0x3f5ec`, the base the history appender (`0x4010de`, called from
+/// `0x408976` with `ground+0x3f5ec`) and `0x401217` both use. Relative to it:
+/// `+0` is the initialised marker (`-1` on the first append, `0` before),
+/// `+4` the NUL-terminated character area, `+0x2fe0` the write cursor (wraps
+/// when `cursor + len + 1 >= 0x2fda`) and `+0x2fe4` the 500 line offsets
+/// (`-1` when unused). The whole struct lies inside the `0x44450` image
+/// copied by `0x4228af`/`0x422db0`, so a save carries the history.
+const LOG_OFFSET: usize = 0x3f5ec - 0x33a0;
+const LOG_CURSOR: usize = 0x2fe0;
+const LOG_TABLE: usize = 0x2fe4;
+const LOG_AREA: usize = 4;
+/// `0x401125`: a write that would reach `0x2fda` wraps the cursor to 0 and
+/// invalidates the offsets it overwrites; the adapter keeps the newest lines
+/// that fit this area.
+const LOG_AREA_END: usize = 0x2fda;
+
 impl Ground {
     /// The `0x44450`-byte block image `0x408d60` writes and `0x408f3f` reads:
     /// the fields this model keeps at their native offsets, every other byte
-    /// zero. The adapter does not keep the unmodelled bytes, so a save written
-    /// here covers the record table, the status message and the `+0x4704c`/
-    /// `+0x47298`/`+0x475fc`/`+0x47601`/`+0x47602`/`+0x47606` bytes only.
+    /// zero. Besides the record table and the status message, the block
+    /// carries `+0x4704c`/`+0x47298`/`+0x475fc`/`+0x47601`/`+0x47602`/
+    /// `+0x47606` and the history struct at `+0x3f5ec` (see [`LOG_OFFSET`]).
     pub fn to_block(&self) -> Result<Vec<u8>> {
         use crate::save::GROUND_BLOCK_LEN;
         ensure!(
@@ -461,7 +483,62 @@ impl Ground {
         block[AT_47298..AT_47298 + 4].copy_from_slice(&self.at_47298.to_le_bytes());
         block[AT_475FC..AT_475FC + 4].copy_from_slice(&self.at_475fc.to_le_bytes());
         block[AT_47601..AT_47601 + 11].copy_from_slice(&self.office_bytes());
+        self.write_log(&mut block)?;
         Ok(block)
+    }
+
+    /// `0x4010de`'s storage in the block: the oldest line first at ascending
+    /// character offsets, the table slot `500 - count + i` per line (the
+    /// native shift loop leaves the newest line in slot 499) and the cursor
+    /// after the last NUL. An empty log writes nothing: the native table is
+    /// only initialised to `-1` on the first append (`0x4010e6`).
+    fn write_log(&self, block: &mut [u8]) -> Result<()> {
+        if self.log.is_empty() {
+            return Ok(());
+        }
+        block[LOG_OFFSET..LOG_OFFSET + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        for index in 0..LOG_LINES {
+            let at = LOG_OFFSET + LOG_TABLE + index * 4;
+            block[at..at + 4].copy_from_slice(&(-1i32).to_le_bytes());
+        }
+        // Newest lines that fit the 0x2fda-byte area, then laid out oldest
+        // first. A native wrap drops every row whose offset the reset cursor
+        // overwrites; the surviving set is the newest rows that fit, modulo a
+        // row straddling the wrap byte.
+        let mut encoded: Vec<Vec<u8>> = Vec::new();
+        let mut used = 0usize;
+        for line in self.log.iter().rev() {
+            let (bytes, _, errors) = encoding_rs::GBK.encode(line);
+            ensure!(!errors, "the history line `{line}` does not encode as GBK");
+            ensure!(
+                bytes.len() + 1 < LOG_AREA_END,
+                "the history line is {} GBK bytes; the +4 area wraps at {LOG_AREA_END:#x}",
+                bytes.len()
+            );
+            if used + bytes.len() + 1 >= LOG_AREA_END {
+                break;
+            }
+            used += bytes.len() + 1;
+            encoded.push(bytes.into_owned());
+        }
+        encoded.reverse();
+        ensure!(
+            encoded.len() <= LOG_LINES,
+            "the history holds {} lines; the +0x2fe4 table holds {LOG_LINES}",
+            encoded.len()
+        );
+        let first = LOG_LINES - encoded.len();
+        let mut cursor = 0usize;
+        for (index, line) in encoded.iter().enumerate() {
+            let at = LOG_OFFSET + LOG_AREA + cursor;
+            block[at..at + line.len()].copy_from_slice(line);
+            let slot = LOG_OFFSET + LOG_TABLE + (first + index) * 4;
+            block[slot..slot + 4].copy_from_slice(&(cursor as u32).to_le_bytes());
+            cursor += line.len() + 1;
+        }
+        block[LOG_OFFSET + LOG_CURSOR..LOG_OFFSET + LOG_CURSOR + 4]
+            .copy_from_slice(&(cursor as u32).to_le_bytes());
+        Ok(())
     }
 
     /// Read the modelled fields back from a `0x44450`-byte block image.
@@ -470,7 +547,8 @@ impl Ground {
     /// non-empty name; the native occupied byte is not decoded, so a save
     /// written by this adapter (leading rows, then zero padding) reads back
     /// exactly. `+0x19e`/`+0x1a1`/`+0x58` are outside the copied range and
-    /// keep the live session's bytes.
+    /// keep the live session's bytes. The history struct is inside the range,
+    /// so the load restores the save-time lines (`0x4228af`).
     pub fn from_block(block: &[u8]) -> Result<Self> {
         use crate::save::GROUND_BLOCK_LEN;
         ensure!(
@@ -507,9 +585,11 @@ impl Ground {
         };
         let mut office = [0u8; 11];
         office.copy_from_slice(&block[AT_47601..AT_47601 + 11]);
+        let log = Self::read_log(block)?;
         let mut ground = Self::default();
         ground.records = records;
         ground.status = status;
+        ground.log = log;
         ground.at_4704c = scalar(AT_4704C);
         ground.at_47298 = scalar(AT_47298);
         ground.at_475fc = scalar(AT_475FC);
@@ -517,6 +597,48 @@ impl Ground {
         ground.at_47602 = office[1];
         ground.bar_visible.copy_from_slice(&office[2..]);
         Ok(ground)
+    }
+
+    /// `0x4010de`'s storage read back: table offset order is history order
+    /// (oldest first), `-1` means unused, and each offset addresses a
+    /// NUL-terminated GBK line in the `+4`..`+0x2fda` area. A block whose
+    /// marker is not `-1` never appended a line.
+    fn read_log(block: &[u8]) -> Result<Vec<String>> {
+        let marker = i32::from_le_bytes(
+            block[LOG_OFFSET..LOG_OFFSET + 4]
+                .try_into()
+                .expect("four marker bytes"),
+        );
+        if marker != -1 {
+            return Ok(Vec::new());
+        }
+        let mut log = Vec::new();
+        for index in 0..LOG_LINES {
+            let at = LOG_OFFSET + LOG_TABLE + index * 4;
+            let offset = i32::from_le_bytes(block[at..at + 4].try_into().expect("four offset bytes"));
+            if offset == -1 {
+                continue;
+            }
+            ensure!(
+                (0..LOG_AREA_END as i32).contains(&offset),
+                "0x4228af: history line {index} offsets {offset}; the +4 area ends at {LOG_AREA_END:#x}"
+            );
+            let start = LOG_OFFSET + LOG_AREA + offset as usize;
+            let limit = LOG_OFFSET + LOG_AREA + LOG_AREA_END;
+            let end = block[start..limit]
+                .iter()
+                .position(|byte| *byte == 0)
+                .with_context(|| {
+                    format!("0x4228af: history line {index} at +{offset:#x} has no NUL terminator")
+                })?;
+            let (text, _, errors) = encoding_rs::GBK.decode(&block[start..start + end]);
+            ensure!(
+                !errors,
+                "0x4228af: history line {index} at +{offset:#x} is not GBK text"
+            );
+            log.push(text.into_owned());
+        }
+        Ok(log)
     }
 }
 
