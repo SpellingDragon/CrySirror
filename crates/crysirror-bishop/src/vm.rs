@@ -39,18 +39,25 @@
 //!
 //! The engine dispatches `0x00..=0x39` through the table at 0x753B90 (58
 //! entries), `0x3A` and `0x3B..=0x4F` through 0x753C96 (21), `0x50` and
-//! `0x51..=0x5A` plus the chained `0x5B` through 0x753D08 (10), `0x5C..=0x5F`,
-//! `0x60`, `0x61`, `0x65`, `0x66` and `0x232` through the comparison chain,
-//! and `0x231` inline. `0x233` has no handler.
+//! `0x51..=0x5A` through 0x753D08 (10), the chained `0x5B` through the
+//! comparison chain (0x753CEA), `0x5C..=0x5F`, `0x60`, `0x61`, `0x65`, `0x66`
+//! and `0x232` through the comparison chain, and `0x231` inline. `0x233` has
+//! no handler.
 //!
-//! This module evaluates the control-and-basics range `0x00..=0x39` exactly as
-//! the design gate froze it (§02.10.5): DEC/INC/NOP/SHLD/SHRD/BSWAP/IDIV/DIV/
-//! IMUL/MUL/NEG/NOT, the string family `0x0D..=0x1B` with its REP prefixes,
-//! STC/CLC/STD/CLD/CDQ/CMC, the shifts and rotates `0x22..=0x29`, LOOP,
-//! JMP and Jcc `0x2C..=0x39`. The arithmetic family updates the virtual EFLAGS
-//! word at ctx+0x50 through the engine's mask grammar (select bits
-//! 0x1/0x2/0x4/0x8/0x10/0x80, force-clear 0x100..0x8000, force-set
-//! 0x10000..0x800000; helpers 0x75358C, 0x7539A8, 0x753538/0x753544).
+//! This module evaluates `0x00..=0x5F` exactly as the design gate froze it
+//! (§02.10.5): DEC/INC/NOP/SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the
+//! string family `0x0D..=0x1B` with its REP prefixes, STC/CLC/STD/CLD/CDQ/CMC,
+//! the shifts and rotates `0x22..=0x29`, LOOP, JMP and Jcc `0x2C..=0x3B`, the
+//! sixteen SETcc forms `0x3C..=0x4B`, ADC/ADD/SBB/SUB/CMP `0x4C..=0x50`,
+//! LEA/MOV `0x51`/`0x52`, MOVZX/MOVSX/XCHG/XOR/AND/TEST/OR `0x53..=0x59`,
+//! PUSH/POP `0x5A`/`0x5B` (including the `args` byte-1 SEH-chain sub-form of
+//! both) and PUSHF/POPF/PUSHSTATE/POPSTATE `0x5C..=0x5F`. The arithmetic and
+//! logic families update the virtual EFLAGS word at ctx+0x50 through the
+//! engine's mask grammar (select bits 0x1/0x2/0x4/0x8/0x10/0x80, force-clear
+//! 0x100..0x8000, force-set 0x10000..0x800000; helpers 0x75358C, 0x7539A8,
+//! 0x753538/0x753544). The stack pointer is dword 4 (ctx+0x10, per the entry
+//! thunk 0x757A34); PUSH/POP address the same sparse guest memory as the
+//! `0x8D` slots, and the SEH chain head is the engine's ctx+0x40 cell.
 //!
 //! Everything else still fails by name with its program counter:
 //!
@@ -61,10 +68,14 @@
 //!   (0x74D128/0x74D1A4) whose sign contract is unresolved;
 //! - a `0x2B` record through a non-immediate slot exits to the host, and the
 //!   host continuation contract is not decoded;
+//! - a `0x52` record with a non-zero `args` byte 1 loads or stores through
+//!   the x86 VM data segment (helpers 0x752980/0x752984, `fs:[address]`),
+//!   whose segment base is undetermined; address 0 aliases the ctx+0x40 SEH
+//!   head, but the rest cannot be resolved, so the form is refused;
 //! - slots that carry `reloc` need the engine's materialisation base
 //!   ([0x7D98B0]) and are refused until the data-segment leaf binds it;
-//! - `0x3A..=0x5F`, `0x60`, `0x61`, `0x65`, `0x66`, `0x231` and `0x232`
-//!   belong to the following leaves and stay dispatched-but-undecoded.
+//! - `0x60`, `0x61`, `0x65`, `0x66`, `0x231` and `0x232` belong to the
+//!   following leaf and stay dispatched-but-undecoded.
 //!
 //! `SATD-bishop-opcodes` and `SATD-bishop-native-calls` track the gap;
 //! `SATD-bishop-script-registry` tracks the `LoadExScript` units, whose bodies
@@ -107,11 +118,18 @@ const INPUT_DATA: u32 = 2;
 /// turns it into [`VmYield::BudgetExhausted`] so the host keeps the tick.
 const BUDGET_ERROR: &str = "instruction budget exhausted";
 
-// Register-file dword indices (ctx+0x00..0x3C). The string instructions use
-// r10/r11 as their ESI/EDI cursors (design §02.10.5, handler 0x754950).
+// Register-file dword indices (ctx+0x00..0x3C). The first eight dwords are the
+// x86 registers in pushal order (entry thunk 0x757A34); the string
+// instructions use r10/r11 as their ESI/EDI cursors (design §02.10.5, handler
+// 0x754950).
 const EAX: usize = 0;
 const ECX: usize = 1;
 const EDX: usize = 2;
+const EBX: usize = 3;
+const STACK_POINTER: usize = 4;
+const EBP: usize = 5;
+const ESI: usize = 6;
+const EDI: usize = 7;
 const STRING_SOURCE: usize = 10;
 const STRING_TARGET: usize = 11;
 const REGISTER_FILE: usize = 16;
@@ -405,11 +423,14 @@ impl crysirror_lua::Host for Bridge<'_> {
 }
 
 /// The record machine's mutable state: the sixteen-dword register file, the
-/// virtual EFLAGS word and the guest memory the `0x8D` slot form addresses.
+/// virtual EFLAGS word, the saved SEH chain head (ctx+0x40, the cell the 0x49
+/// PUSH/POP sub-form moves) and the guest memory the `0x8D` slot form
+/// addresses.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Core {
     registers: [u32; REGISTER_FILE],
     flags: u32,
+    seh_head: u32,
     memory: Memory,
 }
 
@@ -635,6 +656,25 @@ impl Core {
             _ => Ok(()),
         }
     }
+
+    /// `ESP -= bytes`, then the value at the new ESP (PUSH 0x757612 and
+    /// PUSHSTATE 0x75776C). The stack lives in the same guest memory the
+    /// `0x8D` slots address.
+    fn push(&mut self, value: u32, bytes: u8) {
+        let esp = self.registers[STACK_POINTER].wrapping_sub(u32::from(bytes));
+        self.registers[STACK_POINTER] = esp;
+        self.memory.write(esp, bytes, value);
+    }
+
+    /// The value at ESP, then `ESP += bytes` (POP 0x7576A1 and POPSTATE
+    /// 0x757820). Reading an address no record wrote fails by name rather
+    /// than returning a fabricated zero.
+    fn pop(&mut self, bytes: u8, pc: usize) -> Result<u32> {
+        let esp = self.registers[STACK_POINTER];
+        let value = self.memory.read(esp, bytes, pc)?;
+        self.registers[STACK_POINTER] = esp.wrapping_add(u32::from(bytes));
+        Ok(value)
+    }
 }
 
 fn effective_width(width: u8) -> u8 {
@@ -760,7 +800,7 @@ impl Record {
 
     /// Evaluates one record against the machine core.
     ///
-    /// The decoded `0x00..=0x39` range follows design §02.10.5; every other
+    /// The decoded `0x00..=0x5F` range follows design §02.10.5; every other
     /// form fails by name with its program counter instead of guessing an
     /// effect.
     fn execute(&self, core: &mut Core, pc: usize, rep_pending: &mut bool) -> Result<Flow> {
@@ -832,7 +872,54 @@ impl Record {
                     )
                 }
             }
-            0x2C..=0x39 => self.step_jcc(core),
+            0x2C..=0x3B => self.step_jcc(core),
+            0x3C..=0x4B => self.step_setcc(core, pc),
+            0x4C..=0x50 => self.step_arithmetic(core, pc),
+            0x51 => self.step_lea(core, pc),
+            0x52 => self.step_mov(core, pc),
+            0x53 | 0x54 => self.step_extend(core, pc),
+            0x55 => self.step_xchg(core, pc),
+            0x56..=0x59 => self.step_logic(core, pc),
+            0x5A => self.step_push(core, pc),
+            0x5B => self.step_pop(core, pc),
+            0x5C => {
+                // PUSHF (0x757736): push the ctx+0x50 EFLAGS word.
+                let flags = core.flags;
+                core.push(flags, 4);
+                Ok(Flow::Next)
+            }
+            0x5D => {
+                // POPF (0x757751): pop the ctx+0x50 EFLAGS word.
+                core.flags = core.pop(4, pc)?;
+                Ok(Flow::Next)
+            }
+            0x5E => {
+                // PUSHSTATE (0x75776C): EAX, ECX, EDX, EBX, the saved SP,
+                // EBP, ESI, EDI, four bytes each.
+                let saved = core.registers[STACK_POINTER];
+                for index in [EAX, ECX, EDX, EBX] {
+                    core.push(core.registers[index], 4);
+                }
+                core.push(saved, 4);
+                for index in [EBP, ESI, EDI] {
+                    core.push(core.registers[index], 4);
+                }
+                Ok(Flow::Next)
+            }
+            0x5F => {
+                // POPSTATE (0x757820): the pushes above in reverse order,
+                // then SP restored from the saved value.
+                core.registers[EDI] = core.pop(4, pc)?;
+                core.registers[ESI] = core.pop(4, pc)?;
+                core.registers[EBP] = core.pop(4, pc)?;
+                let saved = core.pop(4, pc)?;
+                core.registers[EBX] = core.pop(4, pc)?;
+                core.registers[EDX] = core.pop(4, pc)?;
+                core.registers[ECX] = core.pop(4, pc)?;
+                core.registers[EAX] = core.pop(4, pc)?;
+                core.registers[STACK_POINTER] = saved;
+                Ok(Flow::Next)
+            }
             NATIVE_CALL => bail!(
                 "Bishop script pc 0x{pc:x}: native call 0x{:08x} (args @0x{:x}) is not bound (SATD-bishop-native-calls)",
                 self.target,
@@ -1339,36 +1426,202 @@ impl Record {
         Ok(Flow::Next)
     }
 
-    /// Jcc 0x2C..=0x39, one handler per condition (0x7561D8..0x756402). The
+    /// Jcc 0x2C..=0x3B, one handler per condition (0x7561D8..0x75645A). The
     /// target is the record index in slot 0's addend.
     fn step_jcc(&self, core: &Core) -> Result<Flow> {
-        let zf = core.flags & FLAG_ZF != 0;
-        let sf = core.flags & FLAG_SF != 0;
-        let cf = core.flags & FLAG_CF != 0;
-        let pf = core.flags & FLAG_PF != 0;
-        let of = core.flags & FLAG_OF != 0;
-        let taken = match self.op {
-            0x2C => zf,             // JZ
-            0x2D => !zf,            // JNZ
-            0x2E => sf,             // JS
-            0x2F => !sf,            // JNS
-            0x30 => pf,             // JP
-            0x31 => !pf,            // JNP
-            0x32 => of,             // JO
-            0x33 => !of,            // JNO
-            0x34 => sf != of,       // JL
-            0x35 => sf == of,       // JGE
-            0x36 => zf || sf != of, // JLE
-            0x37 => !zf && sf == of, // JG
-            0x38 => cf,             // JB
-            0x39 => !cf,            // JAE
-            _ => unreachable!("jcc opcode range"),
-        };
-        Ok(if taken {
+        Ok(if condition(self.op - 0x2C, core) {
             Flow::Jump(self.slots[0].addend)
         } else {
             Flow::Next
         })
+    }
+
+    /// SETcc 0x3C..=0x4B, one handler per condition (0x756490..0x7569A6):
+    /// slot 0 receives 1 when its condition holds and 0 otherwise. The handler
+    /// queries the flag word through 0x7539C4 and writes through the slot
+    /// helper, so a nil or immediate slot discards the value.
+    fn step_setcc(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let value = u32::from(condition(self.op - 0x3C, core));
+        core.slot_write(self.slots[0], value, pc)?;
+        Ok(Flow::Next)
+    }
+
+    /// ADC (0x4C, 0x756A08), ADD (0x4D, 0x756BCF), SBB (0x4E, 0x756DC5),
+    /// SUB (0x4F, 0x756F86) and CMP (0x50, 0x757028): `v0 ± v1 ± CF` at slot
+    /// 0's width, written back except for CMP, then the record's flag mask
+    /// through the generic helper (addition mode for ADC/ADD, subtraction for
+    /// SBB/SUB/CMP; the helper's carry rule is `result < v0` / `result > v0`).
+    fn step_arithmetic(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let [left, right, _] = self.slots3(core, pc)?;
+        let mask = width_mask(effective_width(self.slots[0].width));
+        let carry = u32::from(core.flags & FLAG_CF != 0);
+        let (result, mode) = match self.op {
+            0x4C => ((left.wrapping_add(right).wrapping_add(carry)) & mask, Mode::Add),
+            0x4D => ((left.wrapping_add(right)) & mask, Mode::Add),
+            0x4E => ((left.wrapping_sub(right).wrapping_sub(carry)) & mask, Mode::Sub),
+            _ => ((left.wrapping_sub(right)) & mask, Mode::Sub),
+        };
+        if self.op != 0x50 {
+            core.slot_write(self.slots[0], result, pc)?;
+        }
+        core.update_flags(self.target, self.slots[0].width, mode, left, right, result);
+        Ok(Flow::Next)
+    }
+
+    /// LEA (0x51, 0x7570A0): slot 0 receives slot 1's address. The resolver
+    /// 0x753244 returns the computed address instead of the memory value for a
+    /// `0x8D` slot 1 of a `0x51` record (0x75334D–0x75335A), so no read
+    /// happens there; every other slot kind resolves normally.
+    fn step_lea(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        core.slot_value(self.slots[0], pc)?;
+        let value = if self.slots[1].kind == KIND_MEMORY {
+            core.slot_address(self.slots[1], pc)?
+        } else {
+            core.slot_value(self.slots[1], pc)?
+        };
+        core.slot_value(self.slots[2], pc)?;
+        core.slot_write(self.slots[0], value, pc)?;
+        Ok(Flow::Next)
+    }
+
+    /// MOV (0x52, 0x7570FA). With `args` byte 1 clear, slot 0 receives slot 1
+    /// through the resolver. A non-zero sub-form byte takes the handler's
+    /// indirect branch, which loads or stores through the x86 VM data segment
+    /// (helpers 0x752980/0x752984, `fs:[address]`); address 0 aliases the
+    /// ctx+0x40 SEH head, but the segment base is not determined, so that
+    /// branch is refused by name.
+    fn step_mov(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let sub_form = self.sub_form();
+        if sub_form != 0 {
+            bail!(
+                "Bishop script pc 0x{pc:x}: MOV sub-form byte 0x{sub_form:02x} (args 0x{:08x}) loads or stores through the x86 VM data segment (helpers 0x752980/0x752984, fs:[address]); the segment base is not determined (design §02.10.5) (SATD-bishop-opcodes)",
+                self.args
+            );
+        }
+        core.slot_value(self.slots[0], pc)?;
+        let value = core.slot_value(self.slots[1], pc)?;
+        core.slot_value(self.slots[2], pc)?;
+        core.slot_write(self.slots[0], value, pc)?;
+        Ok(Flow::Next)
+    }
+
+    /// MOVZX (0x53, 0x757240) and MOVSX (0x54, 0x7572D1): the source widens
+    /// into slot 0. The handler branches on the raw width bytes — a 16-bit
+    /// destination extends an 8-bit source, a 32-bit destination extends an
+    /// 8- or 16-bit source, and every other pair passes the resolved source
+    /// through unchanged. The 16-bit destination keeps its upper half zero
+    /// (the handler's `mov word` into a zeroed cell), so a full-dword slot
+    /// written at width 16 receives the 16-bit sign extension, not 32 bits.
+    fn step_extend(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        core.slot_value(self.slots[0], pc)?;
+        let value = core.slot_value(self.slots[1], pc)?;
+        core.slot_value(self.slots[2], pc)?;
+        let (dst, src) = (self.slots[0].width, self.slots[1].width);
+        let extended = match (self.op, dst, src) {
+            (0x53, 16, 8) | (0x53, 32, 8) => value & 0xff,
+            (0x53, 32, 16) => value & 0xffff,
+            (0x54, 16, 8) => u32::from((value as u8 as i8 as i16) as u16),
+            (0x54, 32, 8) => (value as u8 as i8) as i32 as u32,
+            (0x54, 32, 16) => (value as u16 as i16) as i32 as u32,
+            _ => value,
+        };
+        core.slot_write(self.slots[0], extended, pc)?;
+        Ok(Flow::Next)
+    }
+
+    /// XCHG (0x55, 0x757360): slot 0 and slot 1 swap through the write
+    /// helper, each at its own width (the handler's two enabled slot writes).
+    fn step_xchg(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let left = core.slot_value(self.slots[0], pc)?;
+        let right = core.slot_value(self.slots[1], pc)?;
+        core.slot_value(self.slots[2], pc)?;
+        core.slot_write(self.slots[0], right, pc)?;
+        core.slot_write(self.slots[1], left, pc)?;
+        Ok(Flow::Next)
+    }
+
+    /// XOR (0x56, 0x7573B4), AND (0x57, 0x757456), TEST (0x58, 0x7574F8) and
+    /// OR (0x59, 0x757570): a bitwise combine at slot 0's width, written back
+    /// except for TEST. The handlers call the flag helper in its subtraction
+    /// mode; the sample mask 0x811A force-clears CF and OF and selects
+    /// PF/ZF/SF, which the generic helper reproduces regardless of mode.
+    fn step_logic(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let [left, right, _] = self.slots3(core, pc)?;
+        let mask = width_mask(effective_width(self.slots[0].width));
+        let result = match self.op {
+            0x56 => left ^ right,
+            0x57 | 0x58 => left & right,
+            _ => left | right,
+        } & mask;
+        if self.op != 0x58 {
+            core.slot_write(self.slots[0], result, pc)?;
+        }
+        core.update_flags(self.target, self.slots[0].width, Mode::Sub, left, right, result);
+        Ok(Flow::Next)
+    }
+
+    /// PUSH (0x5A, 0x757612): `ESP -= width`, then the slot value. The
+    /// handler's `args` byte-1 sub-form (0x49 in the samples) skips the
+    /// resolver and pushes the saved SEH chain head at ctx+0x40 instead.
+    fn step_push(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        if self.sub_form() != 0 {
+            let saved = core.seh_head;
+            core.push(saved, 4);
+            return Ok(Flow::Next);
+        }
+        let [value, _, _] = self.slots3(core, pc)?;
+        core.push(value, bytes_for_width(self.slots[0].width));
+        Ok(Flow::Next)
+    }
+
+    /// POP (0x5B, 0x7576A1, reached through the comparison chain at
+    /// 0x753CEA): read at ESP into slot 0, then `ESP += width`. The `args`
+    /// byte-1 sub-form pops the value into the ctx+0x40 SEH chain head.
+    fn step_pop(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        if self.sub_form() != 0 {
+            core.seh_head = core.pop(4, pc)?;
+            return Ok(Flow::Next);
+        }
+        let value = core.pop(bytes_for_width(self.slots[0].width), pc)?;
+        core.slot_write(self.slots[0], value, pc)?;
+        Ok(Flow::Next)
+    }
+
+    /// `args` byte 1: the sub-form selector (0x49 = SEH chain cell in the
+    /// samples, design §02.10.5 record model).
+    fn sub_form(&self) -> u8 {
+        (self.args >> 8) as u8
+    }
+}
+
+/// The sixteen x86 condition codes shared by Jcc `0x2C..=0x3B` and SETcc
+/// `0x3C..=0x4B`, in handler order: 0 Z, 1 NZ, 2 S, 3 NS, 4 P, 5 NP, 6 O,
+/// 7 NO, 8 L, 9 GE, 10 LE, 11 G, 12 B, 13 AE, 14 BE, 15 A. Each handler
+/// queries the flag word through 0x7539C4 and combines the bits below.
+fn condition(code: u32, core: &Core) -> bool {
+    let zf = core.flags & FLAG_ZF != 0;
+    let sf = core.flags & FLAG_SF != 0;
+    let cf = core.flags & FLAG_CF != 0;
+    let pf = core.flags & FLAG_PF != 0;
+    let of = core.flags & FLAG_OF != 0;
+    match code {
+        0 => zf,
+        1 => !zf,
+        2 => sf,
+        3 => !sf,
+        4 => pf,
+        5 => !pf,
+        6 => of,
+        7 => !of,
+        8 => sf != of,
+        9 => sf == of,
+        10 => zf || sf != of,
+        11 => !zf && sf == of,
+        12 => cf,
+        13 => !cf,
+        14 => cf || zf,
+        15 => !cf && !zf,
+        _ => unreachable!("condition code"),
     }
 }
 
@@ -1382,13 +1635,15 @@ fn accumulator_accessor(bytes: u8) -> u32 {
 
 /// The opcode ranges the engine dispatches (census E21-6: tables at 0x753B90,
 /// 0x753C96, 0x753D08 plus the comparison chain; 0x60/0x232 from the record
-/// census E27-3/E27-4).
+/// census E27-3/E27-4). `0x5B` is the comparison chain's `cmp eax,0x5B;
+/// je 0x7576A1` entry (0x753CEA–0x753CF5), outside the three tables.
 const DISPATCH: &[(u32, u32)] = &[
     (0x00, 0x39),
     (0x3A, 0x3A),
     (0x3B, 0x4F),
     (0x50, 0x50),
     (0x51, 0x5A),
+    (0x5B, 0x5B),
     (0x5C, 0x5F),
     (0x60, 0x61),
     (0x65, 0x66),

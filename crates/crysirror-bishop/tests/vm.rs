@@ -239,12 +239,13 @@ impl crysirror_lua::Host for Silent {
 /// packed records reach the BSXScript machine and fail with their pc.
 #[test]
 fn bishop_boot_lua_runs_on_shared_lua_vm() {
-    // One record in the engine's dispatch census (0x5B is in no table) is
-    // enough to prove the machine reads the pack: it must name the opcode and
-    // the program counter, never decode it as something else.
+    // One record the engine's dispatcher never reaches (0x62 falls through the
+    // comparison chain back to the main loop) is enough to prove the machine
+    // reads the pack: it must name the opcode and the program counter, never
+    // decode it as something else.
     // The fixture hands the test the concrete machine the adapter boots, not a
     // test double: the annotation is the check.
-    let (mut machine, mut host): (Machine, FixtureHost) = machine_with(BOOT, &record(0x5B, 0, 0));
+    let (mut machine, mut host): (Machine, FixtureHost) = machine_with(BOOT, &record(0x62, 0, 0));
     let yielded = machine
         .step(&mut host, InputFrame::default(), 4_096)
         .expect("the synthetic boot script runs on the shared VM");
@@ -267,7 +268,7 @@ fn bishop_boot_lua_runs_on_shared_lua_vm() {
         .expect_err("an opcode outside every census table is never executed");
     let text = error_text(&error);
     assert!(text.contains("pc 0x0"), "{text}");
-    assert!(text.contains("0x5b"), "{text}");
+    assert!(text.contains("0x62"), "{text}");
     assert_eq!(machine.pc(), 0, "a refused record does not advance the pc");
 
     // The census native-call form names its target instead.
@@ -411,8 +412,15 @@ fn bishop_unsupported_bsx_profile_fails() {
 const EAX_FULL: u32 = 37;
 const ECX_FULL: u32 = 38;
 const EDX_FULL: u32 = 39;
-/// AL: byte 0 of dword 0.
+const EBX_FULL: u32 = 40;
+const ESP_FULL: u32 = 41;
+const EBP_FULL: u32 = 42;
+const ESI_FULL: u32 = 43;
+const EDI_FULL: u32 = 44;
+/// AL: byte 0 of dword 0; DL byte 0 of dword 2; SI the low word of dword 6.
 const AL: u32 = 1;
+const DL: u32 = 3;
+const SI: u32 = 27;
 /// r10/r11, the string cursors (dwords 10 and 11).
 const STRING_SOURCE_REG: u32 = 47;
 const STRING_TARGET_REG: u32 = 48;
@@ -602,6 +610,23 @@ fn jcc_case(op: u32, setup: Vec<Vec<u8>>) -> bool {
         "opcode 0x{op:02x}: the jump-target record is always reachable"
     );
     machine.registers()[12] == 1
+}
+
+/// Runs one SETcc after the setup records and reports the dword EAX it wrote.
+fn setcc_case(op: u32, setup: Vec<Vec<u8>>) -> u32 {
+    let mut records = setup;
+    records.push(ins(op, 0, 0, [Operand::reg(EAX_FULL, 32), NIL, NIL]));
+    run(&program(&records)).registers()[0]
+}
+
+/// MOV (0x52) in the plain sub-form: slot 0 receives slot 1.
+fn mov(slot0: Operand, slot1: Operand) -> Vec<u8> {
+    ins(0x52, 0, 0, [slot0, slot1, NIL])
+}
+
+/// MOV register ← immediate.
+fn mov_imm(target: Operand, value: u32) -> Vec<u8> {
+    mov(target, Operand::imm(value, target.width))
 }
 
 /// NEG of 0x80000000 sets OF: build EAX = 0x80000000 with BSWAP, then negate.
@@ -1057,10 +1082,30 @@ fn bishop_unknown_opcode_is_refused() {
     assert!(text.contains("pc 0x0"), "{text}");
     assert!(text.contains("unknown BSXScript instruction 0x62"), "{text}");
 
-    // 0x3A and up are dispatched by the engine but belong to 02.11b/02.11c.
-    let text = refused(&program(&[ins(0x3A, 0, 0, [NIL, NIL, NIL])]));
+    // 0x65/JECXZ is dispatched by the engine but belongs to 02.11c.
+    let text = refused(&program(&[ins(0x65, 0, 0, [NIL, NIL, NIL])]));
     assert!(text.contains("reaches an engine handler"), "{text}");
-    assert!(text.contains("0x3a"), "{text}");
+    assert!(text.contains("0x65"), "{text}");
+
+    // 0x52 with a non-zero sub-form byte loads or stores through the x86 VM
+    // data segment, whose FS base is not determined.
+    let text = refused(&program(&[ins(
+        0x52,
+        0,
+        0x4900,
+        [Operand::reg(EAX_FULL, 32), Operand::imm(0, 32), NIL],
+    )]));
+    assert!(text.contains("VM data segment"), "{text}");
+    assert!(text.contains("0x752980"), "{text}");
+
+    // A POP with ESP at zero address space no record wrote fails by name.
+    let text = refused(&program(&[ins(
+        0x5B,
+        0,
+        0,
+        [Operand::reg(EAX_FULL, 32), NIL, NIL],
+    )]));
+    assert!(text.contains("unmapped"), "{text}");
 
     // The table's open items: the 0x00 placeholder, BSWAP-16 and the 32-bit
     // signed divides.
@@ -1317,4 +1362,615 @@ fn bishop_string_family_repeats_and_stops() {
     assert_eq!(machine.registers()[10], 2);
     assert_eq!(machine.registers()[11], 0);
     assert_eq!(machine.flags(), 0, "CLD cleared DF");
+}
+
+// ---- anchors: the flag-and-data range 0x3A..=0x5F --------------------------
+
+/// ADC/ADD/SBB/SUB/CMP `0x4C..=0x50` follow the handler's flag helper: the
+/// addition mode carries out on `result < v0` (0x753845–0x7538C2), the
+/// subtraction mode borrows on `result > v0` (0x753947–0x75399F), ADC/SBB fold
+/// CF in, and CMP computes without writing back (0x757028 resolves the slots,
+/// subtracts, and calls the helper only). All five handlers (0x756A08/
+/// 0x756BCF/0x756DC5/0x756F86/0x757028) compute at slot 0's width and hand
+/// the record target mask to the helper unchanged.
+#[test]
+fn bishop_arithmetic_flags_follow_x86() {
+    let mask = 0x9F;
+
+    // ADD dword: 0xFFFFFFF0 + 0x20 wraps to 0x10 and carries out.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 0xFFFF_FFF0),
+        ins(
+            0x4D,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(0x20, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0x10);
+    assert_eq!(machine.flags(), CF, "carry out, no other flag");
+
+    // ADD byte: only AL changes; the upper dword bytes survive.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x1234_5600),
+        ins(
+            0x4D,
+            mask,
+            0,
+            [Operand::reg(AL, 8), Operand::imm(0x20, 8), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0x1234_5620);
+    assert_eq!(machine.flags(), 0);
+
+    // Byte overflow: 0x90 + 0x90 = 0x20 with CF and OF.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(AL, 8), 0x90),
+        ins(
+            0x4D,
+            mask,
+            0,
+            [Operand::reg(AL, 8), Operand::imm(0x90, 8), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0x20);
+    assert_eq!(machine.flags(), CF | OF);
+
+    // ADC folds CF in: STC then 0xFFFFFFFF + 0 + 1 wraps to zero.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 0xFFFF_FFFF),
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        ins(
+            0x4C,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(0, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0);
+    assert_eq!(
+        machine.flags(),
+        CF | PF | AF | ZF,
+        "carry, even parity, half-carry, zero"
+    );
+
+    // Without the carry the same operands keep CF clear.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 0xFFFF_FFFF),
+        ins(
+            0x4C,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(0, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0xFFFF_FFFF);
+    assert_eq!(machine.flags(), PF | SF, "no carry, even parity, sign");
+
+    // SUB dword: 0x10 - 0x20 borrows.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x10),
+        ins(
+            0x4F,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(0x20, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0xFFFF_FFF0);
+    assert_eq!(machine.flags(), CF | PF | SF, "borrow, even parity, sign");
+
+    // SBB folds CF in: STC then 0x10 - 0x0F - 1 = 0 without a borrow.
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x10),
+        ins(
+            0x4E,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(0x0F, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 0);
+    assert_eq!(machine.flags(), PF | AF | ZF, "no borrow, equal operands");
+
+    // SBB without the carry: 0x10 - 0x0F = 1 borrows into the half-carry only.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x10),
+        ins(
+            0x4E,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(0x0F, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 1);
+    assert_eq!(machine.flags(), AF);
+
+    // CMP computes the flags of 5 - 5 and leaves the slot alone.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 5),
+        ins(
+            0x50,
+            mask,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(5, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 5, "CMP does not write back");
+    assert_eq!(machine.flags(), PF | ZF);
+
+    // CMP with the branch mask 0x8 updates ZF only: the CF from STC survives.
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(EAX_FULL, 32), 5),
+        ins(
+            0x50,
+            0x8,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(5, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 5);
+    assert_eq!(machine.flags(), CF | ZF);
+}
+
+/// The record target mask selects which flags the helper rewrites (0x75358C):
+/// low bits 0x1/0x2/0x4/0x8/0x10/0x80 compute CF/PF/AF/ZF/SF/OF, 0x100..0x8000
+/// force-clear them and 0x10000..0x800000 force-set them, in the flag order
+/// CF, PF, AF, ZF, SF, ctx+0x100, DF, OF. Flags the mask does not mention keep
+/// their previous value.
+#[test]
+fn bishop_flag_mask_selects_updates() {
+    // Mask 0x8 (the CMP-before-branch form): only ZF is rewritten; CF from
+    // STC survives and 5 - 4 does not borrow.
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(ECX_FULL, 32), 5),
+        ins(
+            0x4F,
+            0x8,
+            0,
+            [Operand::reg(ECX_FULL, 32), Operand::imm(4, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.flags(), CF, "ZF cleared, CF untouched");
+
+    // Force-clear CF (0x100): the subtraction would borrow, but CF is forced
+    // clear and no other flag is selected.
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(ECX_FULL, 32), 0),
+        ins(
+            0x4F,
+            0x100,
+            0,
+            [Operand::reg(ECX_FULL, 32), Operand::imm(1, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[1], 0xFFFF_FFFF);
+    assert_eq!(machine.flags(), 0, "forced clear, nothing selected");
+
+    // Force-set CF (0x10000) together with the ZF select: 5 - 5 sets both.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ECX_FULL, 32), 5),
+        ins(
+            0x4F,
+            0x10008,
+            0,
+            [Operand::reg(ECX_FULL, 32), Operand::imm(5, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.flags(), CF | ZF);
+
+    // Force-clear DF (0x4000): STD then a masked subtraction drops DF.
+    let machine = run(&program(&[
+        ins(0x1E, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(ECX_FULL, 32), 5),
+        ins(
+            0x4F,
+            0x4000,
+            0,
+            [Operand::reg(ECX_FULL, 32), Operand::imm(4, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.flags(), 0, "DF cleared, nothing selected");
+
+    // The logic mask 0x811A force-clears CF and OF, selects PF/ZF/SF and
+    // leaves DF alone: 0xF0 ^ 0x0F = 0xFF (even parity, sign set).
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        ins(0x1E, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(AL, 8), 0xF0),
+        ins(
+            0x56,
+            0x811A,
+            0,
+            [Operand::reg(AL, 8), Operand::imm(0x0F, 8), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0] & 0xff, 0xFF);
+    assert_eq!(machine.flags(), PF | SF | DF, "CF/OF cleared, DF kept");
+
+    // AND 0x811A: 0xF0 & 0x0F is zero, so PF and ZF are set.
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        ins(0x1E, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(AL, 8), 0xF0),
+        ins(
+            0x57,
+            0x811A,
+            0,
+            [Operand::reg(AL, 8), Operand::imm(0x0F, 8), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0] & 0xff, 0);
+    assert_eq!(machine.flags(), PF | ZF | DF);
+
+    // TEST computes the same flags without writing back; OR writes back.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(AL, 8), 0x10),
+        ins(
+            0x58,
+            0x811A,
+            0,
+            [Operand::reg(AL, 8), Operand::imm(0x01, 8), NIL],
+        ),
+    ]));
+    assert_eq!(
+        machine.registers()[0] & 0xff,
+        0x10,
+        "TEST leaves the slot alone"
+    );
+    assert_eq!(machine.flags(), PF | ZF);
+    let machine = run(&program(&[
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        ins(0x1E, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(AL, 8), 0x10),
+        ins(
+            0x59,
+            0x811A,
+            0,
+            [Operand::reg(AL, 8), Operand::imm(0x01, 8), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0] & 0xff, 0x11);
+    assert_eq!(machine.flags(), PF | DF, "CF/OF cleared, DF kept");
+}
+
+/// The slot resolver 0x753244 reads the same bytes into the same operands on
+/// every step: register, memory (`refA + refB*stride + addend`, stride 0 as 1)
+/// and immediate slots, at the slot widths. LEA (0x51) takes the `0x8D`
+/// address without reading it (handlers 0x75334D–0x75335A), while MOV (0x52)
+/// resolves every slot before writing.
+#[test]
+fn bishop_slot_resolution_is_stable() {
+    let records = vec![
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x114),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x100),
+        mov_imm(Operand::reg(ECX_FULL, 32), 2),
+        mov_imm(Operand::reg(EDX_FULL, 32), 0x1122_3344),
+        // Seed [0x110] so the store below reads a mapped address first.
+        ins(0x5A, 0, 0, [Operand::reg(EAX_FULL, 32), NIL, NIL]),
+        // Store EDX at EAX + ECX*8 + 0 = 0x110.
+        mov(
+            Operand::mem(EAX_FULL, ECX_FULL, 8, 0, 32),
+            Operand::reg(EDX_FULL, 32),
+        ),
+        // Load it back through the same slot computation.
+        mov(
+            Operand::reg(ESI_FULL, 32),
+            Operand::mem(EAX_FULL, ECX_FULL, 8, 0, 32),
+        ),
+        // LEA returns the address 0x114, which no record wrote: a read would
+        // fail by name, so reaching the assertion proves it did not happen.
+        ins(
+            0x51,
+            0,
+            0,
+            [
+                Operand::reg(EBX_FULL, 32),
+                Operand::mem(EAX_FULL, ECX_FULL, 8, 4, 32),
+                NIL,
+            ],
+        ),
+        // A zero stride acts as one: 0x100 + 2*1 + 0 = 0x102.
+        ins(
+            0x51,
+            0,
+            0,
+            [
+                Operand::reg(EBP_FULL, 32),
+                Operand::mem(EAX_FULL, ECX_FULL, 0, 0, 32),
+                NIL,
+            ],
+        ),
+        // Byte and word reads stop at the slot width.
+        mov_imm(Operand::reg(EDX_FULL, 32), 0x1122_3300),
+        mov(
+            Operand::reg(DL, 8),
+            Operand::mem(EAX_FULL, ECX_FULL, 8, 0, 8),
+        ),
+        mov_imm(Operand::reg(ESI_FULL, 32), 0x1122_0000),
+        mov(
+            Operand::reg(SI, 16),
+            Operand::mem(EAX_FULL, ECX_FULL, 8, 0, 16),
+        ),
+    ];
+    let code = program(&records);
+    let (mut first, mut first_host) = booted(&code);
+    let (mut second, mut second_host) = booted(&code);
+    for step in 0..records.len() {
+        let one = first
+            .step(&mut first_host, InputFrame::default(), 1)
+            .expect("first machine resolves");
+        let two = second
+            .step(&mut second_host, InputFrame::default(), 1)
+            .expect("second machine resolves");
+        assert_eq!(one, two, "step {step}");
+        assert_eq!(first.registers(), second.registers(), "step {step}");
+    }
+    assert_eq!(
+        first
+            .step(&mut first_host, InputFrame::default(), 1)
+            .expect("the stream ends"),
+        VmYield::Halted
+    );
+    let registers = first.registers();
+    assert_eq!(registers[0], 0x100, "EAX refA");
+    assert_eq!(registers[1], 2, "ECX refB");
+    assert_eq!(registers[2], 0x1122_3344, "byte load into DL");
+    assert_eq!(registers[3], 0x114, "LEA took the 0x8D address");
+    assert_eq!(registers[4], 0x110, "PUSH moved ESP");
+    assert_eq!(registers[5], 0x102, "stride 0 acted as one");
+    assert_eq!(registers[6], 0x1122_3344, "word load into SI");
+    assert_eq!(first.flags(), 0, "no record here touches the flag word");
+}
+
+/// JBE/JA `0x3A`/`0x3B`, the sixteen SETcc forms `0x3C..=0x4B`, MOVZX/MOVSX
+/// `0x53`/`0x54`, XCHG `0x55`, PUSH/POP `0x5A`/`0x5B` (including the args-0x49
+/// SEH sub-form), PUSHF/POPF `0x5C`/`0x5D` and PUSHSTATE/POPSTATE `0x5E`/`0x5F`,
+/// each against the handler named in its block.
+#[test]
+fn bishop_flag_and_data_forms_evaluate() {
+    // 0x3A JBE (0x756424) and 0x3B JA (0x75645A), built from the same flag
+    // word the Jcc 0x2C..=0x39 cases read.
+    let cf_only: Vec<Vec<u8>> = vec![ins(0x1C, 0, 0, [NIL, NIL, NIL])];
+    let zf_only: Vec<Vec<u8>> = vec![ins(
+        0x50,
+        0x8,
+        0,
+        [Operand::reg(ECX_FULL, 32), Operand::imm(0, 32), NIL],
+    )];
+    let mut cf_zf = cf_only.clone();
+    cf_zf.extend(zf_only.clone());
+    assert!(jcc_case(0x3A, vec![]), "JBE falls through without CF/ZF");
+    assert!(!jcc_case(0x3A, cf_only.clone()), "JBE taken on CF");
+    assert!(!jcc_case(0x3A, zf_only.clone()), "JBE taken on ZF");
+    assert!(!jcc_case(0x3A, cf_zf.clone()), "JBE taken on CF and ZF");
+    assert!(!jcc_case(0x3B, vec![]), "JA taken without CF/ZF");
+    assert!(jcc_case(0x3B, cf_only.clone()), "JA falls through on CF");
+    assert!(jcc_case(0x3B, zf_only.clone()), "JA falls through on ZF");
+    assert!(jcc_case(0x3B, cf_zf), "JA falls through on CF and ZF");
+
+    // SETcc 0x3C..=0x4B: slot 0 receives 1 when the condition holds.
+    let none = || -> Vec<Vec<u8>> { vec![] };
+    let zf = || -> Vec<Vec<u8>> {
+        vec![ins(
+            0x50,
+            0x9F,
+            0,
+            [Operand::reg(ECX_FULL, 32), Operand::imm(0, 32), NIL],
+        )]
+    };
+    let cf = || -> Vec<Vec<u8>> { vec![ins(0x1C, 0, 0, [NIL, NIL, NIL])] };
+    let sign = || -> Vec<Vec<u8>> {
+        vec![ins(
+            0x50,
+            0x9F,
+            0,
+            [Operand::reg(ECX_FULL, 32), Operand::imm(1, 32), NIL],
+        )]
+    };
+    assert_eq!(setcc_case(0x3C, none()), 0, "SETZ (0x756490)");
+    assert_eq!(setcc_case(0x3C, zf()), 1, "SETZ");
+    assert_eq!(setcc_case(0x3D, zf()), 0, "SETNZ (0x7564DE)");
+    assert_eq!(setcc_case(0x3D, none()), 1, "SETNZ");
+    assert_eq!(setcc_case(0x3E, sign()), 1, "SETS (0x75652C)");
+    assert_eq!(setcc_case(0x3F, sign()), 0, "SETNS (0x75657A)");
+    assert_eq!(setcc_case(0x40, zf()), 1, "SETP (0x7565C8)");
+    assert_eq!(setcc_case(0x41, zf()), 0, "SETNP (0x756616)");
+    assert_eq!(setcc_case(0x42, negated_int_min()), 1, "SETO (0x756664)");
+    assert_eq!(setcc_case(0x43, negated_int_min()), 0, "SETNO (0x7566B2)");
+    assert_eq!(setcc_case(0x44, sign()), 1, "SETL (0x756700)");
+    assert_eq!(setcc_case(0x45, sign()), 0, "SETGE (0x756760)");
+    assert_eq!(setcc_case(0x46, sign()), 1, "SETLE (0x7567C0)");
+    assert_eq!(setcc_case(0x47, sign()), 0, "SETG (0x756834)");
+    assert_eq!(setcc_case(0x48, cf()), 1, "SETB (0x7568A8)");
+    assert_eq!(setcc_case(0x48, none()), 0, "SETB");
+    assert_eq!(setcc_case(0x49, cf()), 0, "SETAE (0x7568F6)");
+    assert_eq!(setcc_case(0x49, none()), 1, "SETAE");
+    assert_eq!(setcc_case(0x4A, cf()), 1, "SETBE (0x756944)");
+    assert_eq!(setcc_case(0x4B, cf()), 0, "SETA (0x7569A6)");
+    assert_eq!(setcc_case(0x4B, none()), 1, "SETA");
+
+    // Seed [0x110] = 0x80 as a byte through the stack, then extend it.
+    let seed = vec![
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x111),
+        mov_imm(Operand::reg(AL, 8), 0x80),
+        ins(0x5A, 0, 0, [Operand::reg(AL, 8), NIL, NIL]),
+    ];
+    // MOVZX (0x53, 0x757240) byte -> dword.
+    let mut records = seed.clone();
+    records.push(ins(
+        0x53,
+        0,
+        0,
+        [
+            Operand::reg(EDX_FULL, 32),
+            Operand::mem(ESP_FULL, 0, 0, 0, 8),
+            NIL,
+        ],
+    ));
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 0x80);
+    // MOVSX (0x54, 0x7572D1) byte -> dword sign-extends.
+    records.push(ins(
+        0x54,
+        0,
+        0,
+        [
+            Operand::reg(EDX_FULL, 32),
+            Operand::mem(ESP_FULL, 0, 0, 0, 8),
+            NIL,
+        ],
+    ));
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 0xFFFF_FF80);
+    // A 16-bit destination keeps the upper half zero (the handler's `mov word`
+    // into the zeroed resolver cell): 0xFF80, not 0xFFFFFF80.
+    records.pop();
+    records.push(ins(
+        0x54,
+        0,
+        0,
+        [
+            Operand::reg(EDX_FULL, 16),
+            Operand::mem(ESP_FULL, 0, 0, 0, 8),
+            NIL,
+        ],
+    ));
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 0xFF80);
+
+    // MOVZX into a word register leaves the other dword bytes alone.
+    let mut records = seed.clone();
+    records.push(mov_imm(Operand::reg(ESI_FULL, 32), 0x1122_0000));
+    records.push(ins(
+        0x53,
+        0,
+        0,
+        [
+            Operand::reg(SI, 16),
+            Operand::mem(ESP_FULL, 0, 0, 0, 8),
+            NIL,
+        ],
+    ));
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[6], 0x1122_0080);
+
+    // MOVZX dword <- word (0x53 with a 16-bit source).
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x112),
+        mov_imm(Operand::reg(21, 16), 0xFF80), // AX
+        ins(0x5A, 0, 0, [Operand::reg(21, 16), NIL, NIL]),
+        ins(
+            0x53,
+            0,
+            0,
+            [
+                Operand::reg(EDX_FULL, 32),
+                Operand::mem(ESP_FULL, 0, 0, 0, 16),
+                NIL,
+            ],
+        ),
+    ]));
+    assert_eq!(machine.registers()[2], 0xFF80);
+
+    // XCHG (0x55, 0x757360) swaps register slots ...
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(EAX_FULL, 32), 1),
+        mov_imm(Operand::reg(ECX_FULL, 32), 2),
+        ins(
+            0x55,
+            0,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::reg(ECX_FULL, 32), NIL],
+        ),
+    ]));
+    assert_eq!(machine.registers()[0], 2);
+    assert_eq!(machine.registers()[1], 1);
+
+    // ... and register against memory.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x114),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0xAABB_CCDD),
+        ins(0x5A, 0, 0, [Operand::reg(EAX_FULL, 32), NIL, NIL]),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x1122_3344),
+        ins(
+            0x55,
+            0,
+            0,
+            [
+                Operand::reg(EAX_FULL, 32),
+                Operand::mem(ESP_FULL, 0, 0, 0, 32),
+                NIL,
+            ],
+        ),
+        ins(0x5B, 0, 0, [Operand::reg(ECX_FULL, 32), NIL, NIL]),
+    ]));
+    assert_eq!(machine.registers()[0], 0xAABB_CCDD);
+    assert_eq!(machine.registers()[1], 0x1122_3344);
+    assert_eq!(machine.registers()[4], 0x114, "stack balanced");
+
+    // PUSH/POP byte width moves ESP by one byte.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x200),
+        mov_imm(Operand::reg(AL, 8), 0x7F),
+        ins(0x5A, 0, 0, [Operand::reg(AL, 8), NIL, NIL]),
+        ins(0x5B, 0, 0, [Operand::reg(DL, 8), NIL, NIL]),
+    ]));
+    assert_eq!(machine.registers()[2] & 0xff, 0x7F);
+    assert_eq!(machine.registers()[4], 0x200);
+
+    // The args byte-1 SEH sub-form moves the ctx+0x40 cell instead of a slot.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x200),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x1234_5678),
+        ins(0x5A, 0, 0, [Operand::reg(EAX_FULL, 32), NIL, NIL]),
+        ins(0x5B, 0, 0x4900, [NIL, NIL, NIL]), // SEH head <- [0x1FC]
+        ins(0x5A, 0, 0x4900, [NIL, NIL, NIL]), // [0x1FC] <- SEH head
+        ins(0x5B, 0, 0, [Operand::reg(ECX_FULL, 32), NIL, NIL]),
+    ]));
+    assert_eq!(machine.registers()[1], 0x1234_5678);
+    assert_eq!(machine.registers()[4], 0x200);
+
+    // PUSHF (0x757736) / POPF (0x757751) round-trip the ctx+0x50 word.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x200),
+        ins(0x1C, 0, 0, [NIL, NIL, NIL]),
+        ins(0x5C, 0, 0, [NIL, NIL, NIL]),
+        ins(0x1D, 0, 0, [NIL, NIL, NIL]),
+        ins(0x5D, 0, 0, [NIL, NIL, NIL]),
+    ]));
+    assert_eq!(machine.flags(), CF);
+    assert_eq!(machine.registers()[4], 0x200);
+
+    // PUSHSTATE (0x75776C) saves EAX, ECX, EDX, EBX, the saved SP, EBP, ESI
+    // and EDI; POPSTATE (0x757820) restores them and the saved SP.
+    let machine = run(&program(&[
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x300),
+        mov_imm(Operand::reg(EAX_FULL, 32), 1),
+        mov_imm(Operand::reg(ECX_FULL, 32), 2),
+        mov_imm(Operand::reg(EDX_FULL, 32), 3),
+        mov_imm(Operand::reg(EBX_FULL, 32), 4),
+        mov_imm(Operand::reg(EBP_FULL, 32), 5),
+        mov_imm(Operand::reg(ESI_FULL, 32), 6),
+        mov_imm(Operand::reg(EDI_FULL, 32), 7),
+        ins(0x5E, 0, 0, [NIL, NIL, NIL]),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x99),
+        mov_imm(Operand::reg(ECX_FULL, 32), 0x99),
+        mov_imm(Operand::reg(EDX_FULL, 32), 0x99),
+        mov_imm(Operand::reg(EBX_FULL, 32), 0x99),
+        mov_imm(Operand::reg(EBP_FULL, 32), 0x99),
+        mov_imm(Operand::reg(ESI_FULL, 32), 0x99),
+        mov_imm(Operand::reg(EDI_FULL, 32), 0x99),
+        ins(0x5F, 0, 0, [NIL, NIL, NIL]),
+    ]));
+    let registers = machine.registers();
+    assert_eq!(
+        &registers[..8],
+        &[1, 2, 3, 4, 0x300, 5, 6, 7],
+        "the state block restores all eight saved dwords and SP"
+    );
 }

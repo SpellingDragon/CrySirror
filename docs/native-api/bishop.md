@@ -183,7 +183,7 @@ chain. BSXScript is still not a Lua format — none of the four shared
 adapter, not in a shared profile.
 
 [`crates/crysirror-bishop/src/vm.rs`](../../crates/crysirror-bishop/src/vm.rs)
-evaluates the control-and-basics range `0x00..=0x39` from that table:
+evaluates `0x00..=0x5F` from that table:
 
 | Range | Opcodes | State |
 | --- | --- | --- |
@@ -198,23 +198,42 @@ evaluates the control-and-basics range `0x00..=0x39` from that table:
 | 0x20/0x21 | CDQ/CMC (0x754E8E, 0x754EB1) | Evaluated |
 | 0x22–0x29 | RCR/RCL/SHL/SAR/ROL/ROR and the SHL alias (0x754EDC…0x755EB2) | Evaluated; count `(v1 & 0xFF) % 32`, CF/OF through the loop, SHL/SHR/SAR finish with the record's flag mask; a count above the operand width is refused (the handler's x86 pre-shift is undefined there) |
 | 0x2A/0x2B | LOOP/JMP (0x756136, 0x756153) | Evaluated for immediate targets (slot 0 addend is the record index); a 0x2B host exit is refused by name |
-| 0x2C–0x39 | JZ/JNZ/JS/JNS/JP/JNP/JO/JNO/JL/JGE/JLE/JG/JB/JAE (0x7561D8…0x756402) | Evaluated from the EFLAGS word |
+| 0x2C–0x3B | JZ/JNZ/JS/JNS/JP/JNP/JO/JNO/JL/JGE/JLE/JG/JB/JAE/JBE/JA (0x7561D8…0x75645A) | Evaluated from the EFLAGS word |
+| 0x3C–0x4B | SETZ…SETA, sixteen conditions (0x756490…0x7569A6) | Evaluated; slot 0 receives 1 when the condition holds, 0 otherwise, at its own width |
+| 0x4C–0x50 | ADC/ADD/SBB/SUB/CMP (0x756A08, 0x756BCF, 0x756DC5, 0x756F86, 0x757028) | Evaluated; `v0 ± v1 ± CF` at slot 0's width, written back except CMP, flags through the record mask (samples 0x9F; CMP-before-branch 0x8) |
+| 0x51/0x52 | LEA/MOV (0x7570A0, 0x7570FA) | LEA evaluated (slot 0 ← slot 1's `0x8D` address, no read; resolver 0x75334D); MOV's plain sub-form evaluated; a non-zero `args` byte 1 (0x49 in the samples) loads or stores through the x86 VM data segment and is refused by name |
+| 0x53/0x54 | MOVZX/MOVSX (0x757240, 0x7572D1) | Evaluated; 16-bit destination extends an 8-bit source, 32-bit extends 8/16-bit; other width pairs pass the source through, and a 16-bit destination keeps its upper half zero (the handler's word store) |
+| 0x55 | XCHG (0x757360) | Evaluated; slot 0 ↔ slot 1, each at its own width |
+| 0x56–0x59 | XOR/AND/TEST/OR (0x7573B4, 0x757456, 0x7574F8, 0x757570) | Evaluated; written back except TEST, sample mask 0x811A force-clears CF/OF and selects PF/ZF/SF |
+| 0x5A/0x5B | PUSH/POP (0x757612, 0x7576A1) | Evaluated; ESP (dword 4) moves by the slot width over the guest memory; `args` byte 1 (0x49) moves the ctx+0x40 SEH chain head instead of a slot. 0x5B is the comparison chain's `cmp eax,0x5B; je 0x7576A1` entry (0x753CEA) |
+| 0x5C–0x5F | PUSHF/POPF/PUSHSTATE/POPSTATE (0x757736, 0x757751, 0x75776C, 0x757820) | Evaluated; PUSHF/POPF move the EFLAGS word, the state block saves EAX, ECX, EDX, EBX, the saved SP, EBP, ESI and EDI and restores them with SP |
+
+Note on the state block: the design row lists the pushed slots as
+"ESP、EBP、ESI、EDI、保存 SP、r9、r10、r11", reading the handler's
+base-relative offsets as context-relative ones. The handlers read the block
+base from `[ebp+0xc]`, and that base sits at ctx−0x10, so 0x75776C pushes
+base+0x10/0x14/0x18/0x1C then the saved SP then base+0x24/0x28/0x2C — that is
+EAX, ECX, EDX, EBX, the saved SP, EBP, ESI and EDI. The implementation and
+`bishop_flag_and_data_forms_evaluate` follow the handler bytes.
 
 The register model is the engine's: sixteen dwords at `ctx+0x00..0x3C`
 accessed through the 53-entry getter/setter tables (0x752AE2, 0x752E04 —
 0 is nil, 1–4 AL/CL/DL/BL, 5–8 AH/CH/DH/BH, 9–20 low bytes of dwords 4–15,
-21–36 low words, 37–52 full dwords), and the string instructions use dwords
-10/11 (r10/r11) as their ESI/EDI cursors. The flags word at `ctx+0x50` follows
-the helper 0x75358C grammar: select bits 0x1 CF, 0x2 PF, 0x4 AF, 0x8 ZF,
-0x10 SF, 0x80 OF; force-clear 0x100..0x8000; force-set 0x10000..0x800000.
-Slots carrying `reloc` need the materialisation base at 0x7D98B0 and are
-refused until the data-segment leaf binds it.
+21–36 low words, 37–52 full dwords), dwords 0–3 are EAX/ECX/EDX/EBX, dword 4
+is the stack pointer, dwords 5–7 are EBP/ESI/EDI, and the string instructions
+use dwords 10/11 (r10/r11) as their ESI/EDI cursors. The flags word at
+`ctx+0x50` follows the helper 0x75358C grammar: select bits 0x1 CF, 0x2 PF,
+0x4 AF, 0x8 ZF, 0x10 SF, 0x80 OF; force-clear 0x100..0x8000; force-set
+0x10000..0x800000. Slots carrying `reloc` need the materialisation base at
+0x7D98B0 and are refused until the data-segment leaf binds it; the same
+unbound base is why the `0x52` VM data-segment sub-form (helpers
+0x752980/0x752984, `fs:[address]`) is refused by name, with address 0 noted as
+the ctx+0x40 alias.
 
-The remaining `0x3A..=0x5F`, `0x60`/`0x61`, `0x65`/`0x66` and
-`0x231`/`0x232` values stay dispatched-but-undecoded (`SATD-bishop-opcodes`,
-leaves 02.11b/02.11c): every such record fails by name with its program
-counter, and the compact stream the loader expands into 0x48-byte records is
-still undecoded.
+The remaining `0x60`/`0x61`, `0x65`/`0x66` and `0x231`/`0x232` values stay
+dispatched-but-undecoded (`SATD-bishop-opcodes`, leaf 02.11c): every such
+record fails by name with its program counter, and the compact stream the
+loader expands into 0x48-byte records is still undecoded.
 
 ## Dynamic dispatch
 

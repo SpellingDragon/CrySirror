@@ -206,13 +206,19 @@ read-only with a recorded command and date.
 ## SATD-bishop-opcodes
 
 **Scope and current location.** [`vm::Record::execute`](src/vm.rs) evaluates
-the control-and-basics range `0x00..=0x39` exactly as the design gate froze it
-(design §02.10.5, handler table at 0x753B90): DEC/INC/NOP/SHLD/SHRD/BSWAP/
-IDIV/DIV/IMUL/MUL/NEG/NOT, the string family `0x0D..=0x1B` with the 0xF2/0xF3
-REP prefixes, STC/CLC/STD/CLD/CDQ/CMC, the shifts and rotates `0x22..=0x29`,
-LOOP, JMP and Jcc `0x2C..=0x39`, over the sixteen-dword register file, the
-`ctx+0x50` EFLAGS word and the 53-entry accessor table. Every other record
-still fails by name with its program counter.
+`0x00..=0x5F` exactly as the design gate froze it (design §02.10.5, handler
+tables at 0x753B90/0x753C96/0x753D08 plus the comparison chain): DEC/INC/NOP/
+SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the string family `0x0D..=0x1B`
+with the 0xF2/0xF3 REP prefixes, STC/CLC/STD/CLD/CDQ/CMC, the shifts and
+rotates `0x22..=0x29`, LOOP, JMP, Jcc `0x2C..=0x3B`, SETcc `0x3C..=0x4B`,
+ADC/ADD/SBB/SUB/CMP `0x4C..=0x50`, LEA/MOV `0x51`/`0x52`, MOVZX/MOVSX/XCHG/
+XOR/AND/TEST/OR `0x53..=0x59`, PUSH/POP `0x5A`/`0x5B` (including the `args`
+byte-1 SEH-chain sub-form) and PUSHF/POPF/PUSHSTATE/POPSTATE `0x5C..=0x5F`,
+over the sixteen-dword register file (dword 4 is ESP), the `ctx+0x50` EFLAGS
+word, the `ctx+0x40` SEH head and the 53-entry accessor table. `0x5B` is now
+dispatched through the comparison chain's `cmp eax,0x5B; je 0x7576A1` entry
+(0x753CEA); the earlier table census missed it. Every other record still fails
+by name with its program counter.
 
 **Named open items inside the decoded range** (registered, not guessed):
 
@@ -222,6 +228,11 @@ still fails by name with its program counter.
   whose sign contract is unresolved;
 - a `0x2B` record through a non-immediate slot exits to the host, and the host
   continuation contract is undecoded;
+- a `0x52` record with a non-zero `args` byte 1 loads or stores through the
+  x86 VM data segment (helpers 0x752980/0x752984, `fs:[address]`), whose
+  segment base is not determined; address 0 aliases the ctx+0x40 SEH head
+  (handler 0x757149/0x7571CE), but every other address needs the base, so the
+  sub-form is refused by name;
 - slots carrying `reloc` need the materialisation base at 0x7D98B0 (the VM
   data segment), which is not bound;
 - IMUL records with slots 1/2 populated select the handler's two/three-
@@ -230,12 +241,11 @@ still fails by name with its program counter.
   masks to %32) reaches an x86 pre-shift the design table leaves undefined, so
   those records are refused instead of zero-filled.
 
-**Remaining work.** Decode `0x3A` and `0x3B..=0x5F` (flag/data operations,
-02.11b) and `0x60`, `0x61`, `0x65`, `0x66`, `0x231`, `0x232` (calls and
-miscellaneous, 02.11c), including the 0x49 SEH sub-forms and the VM data
-segment. The static stream is a compact form the engine's loader expands into
-0x48 records; that expansion is also undecoded, so the retail
-`data/bsxx.dat` cannot run until it lands.
+**Remaining work.** Decode `0x60`, `0x61`, `0x65`, `0x66`, `0x231` and `0x232`
+(calls and miscellaneous, 02.11c) and, with the reloc/materialisation leaf,
+the VM data segment behind 0x52 and the reloc slots. The static stream is a
+compact form the engine's loader expands into 0x48 records; that expansion is
+also undecoded, so the retail `data/bsxx.dat` cannot run until it lands.
 
 **Closure evidence.** A synthetic stream that advances the program counter
 through each decoded class, with the retail container's first scene reaching a
@@ -245,6 +255,7 @@ wait through the normal entry point.
 | --- | --- | --- |
 | 2026-12-05 | 02.4 added the record decoder, the census dispatch table and pc-carrying refusals; no instruction effect is guessed. | Every opcode effect, the loader expansion and the operand-kind table. |
 | 2026-12-07 | 02.11a decoded `0x00..=0x39` from design §02.10.5: arithmetic, string+REP, flag and shift/rotate semantics, sixteen-dword registers, the EFLAGS mask grammar and the 53-entry accessor table; named refusals cover the open items above. | `0x3A..=0x5F`, `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x2B host exit and the loader expansion. |
+| 2026-12-07 | 02.11b decoded `0x3A..=0x5F` (Jcc/SETcc, ADC/ADD/SBB/SUB/CMP, LEA/MOV, MOVZX/MOVSX/XCHG/logic, PUSH/POP with the SEH sub-form, PUSHF/POPF and the state block) and added the missing `0x5B` POP to `DISPATCH`; the `0x52` VM data-segment sub-form is a new named refusal. | `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x52 VM data segment, the 0x2B host exit and the loader expansion. |
 
 ## SATD-bishop-native-calls
 
