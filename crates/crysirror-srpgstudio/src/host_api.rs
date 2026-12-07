@@ -51,8 +51,8 @@
 //!   value is invented.
 //! * [`Status::Open`] — the shape is known but the answer's source is not
 //!   reached: the handler leaves the port for a renderer, a scene driver, an
-//!   object graph, a handle table or an input code space the port does not
-//!   have. A call fails by name and names the recorded debt; it never reaches
+//!   object graph, a handle table or a cursor warp the port does not have. A
+//!   call fails by name and names the recorded debt; it never reaches
 //!   the adapter with a guessed value. Every such row is registered in
 //!   `SATD.md`.
 //! * [`Status::OriginalNoop`] — the retail default provably does nothing. Only
@@ -1010,9 +1010,9 @@ pub const ROOT_MEMBERS: &[RootMember] = &[
         ResultClass::Boolean,
         Dependency::Unset,
         "type library IRootItem slot 10 (vtable 0x0044) declares isInputAction(value As Long, [RetVal] result As Boolean*); shapes [1]; 9 call sites in 2 units; e.g. base\\base-scrollbar.js:34",
-        "handler 0x425CE0 forwards `value` to the input device's vtable +0x28 at [0x510550]; the port has no mapping from the engine's input codes to its host input",
-        Status::Open,
-        SATD_ROOT_OPEN,
+        "handler 0x425CE0 forwards `value` to the input device's vtable +0x28 at [0x510550] (0x458600) and stores EAX != 0 as VARIANT_BOOL; that table (15 dwords at device source +0x40) is cleared by the poll 0x458060 each tick and set by the pad source only on an up->down transition (0x45827e, 0x458352), while the mouse side 0x458ae0 keeps its own action table; the port answers its running frame's action word (the transition against the previous frame's held word, the frame's pressed word and the wheel edges queued since the previous frame) for the engine's InputType ids (0..=5: LEFT/UP/RIGHT/DOWN/BTN1/BTN2) and reads the rest (BTN3..BTN8) as not pressed, the unbound ids being recorded in SATD-srpgstudio-input-buttons",
+        Status::Handled,
+        "",
     ),
     root_row(
         "isInputState",
@@ -1060,9 +1060,9 @@ pub const ROOT_MEMBERS: &[RootMember] = &[
         ResultClass::Boolean,
         Dependency::Unset,
         "type library IRootItem slot 121 (vtable 0x0200) declares isMouseAction(value As Long, [RetVal] result As Boolean*); shapes [1]; 16 call sites in 4 units; e.g. screen\\screen-stockitemtrade.js:777",
-        "handler 0x425600 forwards `value` to the input device's vtable +0x30 at [0x510550]; the port has no mapping from the engine's mouse codes",
-        Status::Open,
-        SATD_ROOT_OPEN,
+        "handler 0x425600 forwards `value` to the input device's vtable +0x30 at [0x510550] (0x4586e0 reads the backend action table at +0x58); the mouse poll 0x458ae0 clears that table each tick, sets index 0 on a movement event (0x458c54), 1..=3 from the button events/latches (0x458b18) and 4/5 from the wheel sign (0x458bac); the port answers its running frame's action word for the MouseType ids (1..=5: LEFT/RIGHT/CENTER/DOWNWHEEL/UPWHEEL), index 0 from the pointer delta between frames, and the rest as not pressed",
+        Status::Handled,
+        "",
     ),
     root_row(
         "isMouseState",
@@ -1070,9 +1070,9 @@ pub const ROOT_MEMBERS: &[RootMember] = &[
         ResultClass::Boolean,
         Dependency::Unset,
         "type library IRootItem slot 122 (vtable 0x0204) declares isMouseState(value As Long, [RetVal] result As Boolean*); shapes [1]; 1 call site in 1 unit; e.g. メッセージ：キャンセルでの早送り禁止.js:78",
-        "handler 0x4255D0 forwards `value` to the input device's vtable +0x2C at [0x510550]; the port has no mapping from the engine's mouse codes",
-        Status::Open,
-        SATD_ROOT_OPEN,
+        "handler 0x4255D0 forwards `value` to the input device's vtable +0x2C at [0x510550] (0x4586a0 reads the backend state table at +0x1c) and stores EAX != 0 as VARIANT_BOOL; the poll 0x458ae0 keeps indices 1..=3 from the DirectInput button bits while index 0 and the wheel entries 4/5 latch on the first movement/wheel event until device re-activation clears the table (0x458440, which the port never reaches, so its latches hold for the session); the port answers its held word for 1..=3, its movement latch for 0 and its wheel latches for 4/5, reading any other id as not held",
+        Status::Handled,
+        "",
     ),
     root_row(
         "isOpeningEventSkip",

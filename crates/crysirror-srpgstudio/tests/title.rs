@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use crysirror_core::path::VfsPath;
 use crysirror_core::service::{
     FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState,
-    HostServices, InputFrame, SIMPLE_TEXT_LAYOUT,
+    HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, buttons,
 };
 use crysirror_core::state::{ClientId, Command, Limits, SceneState, VisualNode};
 use crysirror_core::vm::{VmAdapter, VmYield};
@@ -676,5 +676,163 @@ fn srpg_title_reboot_reaches_same_frame() -> anyhow::Result<()> {
     );
     println!("title_scene=0");
     println!("title_draws={}", visuals_a.len());
+    Ok(())
+}
+
+/// The text runs the last committed frame holds, sorted for comparison.
+fn visual_texts(host: &TitleHost) -> Vec<String> {
+    let (visuals, _) = host.visuals();
+    let mut texts: Vec<String> = visuals
+        .values()
+        .filter_map(|node| match &node.visual {
+            crysirror_core::state::Visual::Text(run) => Some(run.text.clone()),
+            _ => None,
+        })
+        .collect();
+    texts.sort();
+    texts
+}
+
+/// The input-action family the title's `InputControl.isSelectAction` wraps:
+/// one unit drawing a line per query, so the committed frame shows which
+/// answers were true.
+const INPUT_UNIT: &str = r#"
+function ScriptCall_Enter(sceneType, commandType) {
+    return 0;
+}
+
+function ScriptCall_Move(sceneType, commandType) {
+    return 800;
+}
+
+function ScriptCall_Draw(sceneType, layerNumber, commandType) {
+    if (layerNumber === 1) {
+        var manager = root.getGraphicsManager();
+        if (root.isInputAction(4)) {
+            manager.drawTextRange(0, 0, 100, 16, 1, 'ACT-ENTER', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isMouseAction(1)) {
+            manager.drawTextRange(0, 16, 100, 16, 1, 'ACT-MOUSE', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isMouseAction(0)) {
+            manager.drawTextRange(0, 32, 100, 16, 1, 'ACT-MOVED', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isMouseState(0)) {
+            manager.drawTextRange(0, 48, 100, 16, 1, 'STATE-MOVED', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isInputState(4)) {
+            manager.drawTextRange(0, 64, 100, 16, 1, 'STATE-ENTER', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isMouseAction(4)) {
+            manager.drawTextRange(0, 80, 100, 16, 1, 'ACT-WHEEL-DOWN', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isMouseState(4)) {
+            manager.drawTextRange(0, 96, 100, 16, 1, 'STATE-WHEEL-DOWN', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+        if (root.isInputAction(6)) {
+            manager.drawTextRange(0, 112, 100, 16, 1, 'ACT-BTN3', -1, 0xffffff, 255,
+                { name: 'srpg-ui', size: 16 });
+        }
+    }
+}
+"#;
+
+/// A pressed frame answers the action queries (keyboard and mouse) and the
+/// movement event; the held word stays empty because only the pressed word was
+/// given. The release clears the actions but keeps the movement state latch,
+/// the same asymmetry the device's state and action tables carry. A wheel
+/// press latches both its action and its state entry; `InputType.BTN3` (6) has
+/// no host surface, so a host key outside the mapped ids stays unanswered.
+#[test]
+fn srpg_title_input_actions_answer_the_pressed_frame() -> anyhow::Result<()> {
+    let unit = utf16(INPUT_UNIT);
+    let fixture = Fixture::new("input-actions", &[("base\\base-top.js", &unit)]);
+    let mut vm = Factory
+        .create(ClientId(1), &spec(fixture.dir()))
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let mut host = TitleHost::default();
+    assert_eq!(
+        settle(vm.as_mut(), &mut host)?,
+        VmYield::WaitForInput,
+        "the title settles before any input"
+    );
+    assert!(
+        visual_texts(&host).is_empty(),
+        "no query answers true before input: {:?}",
+        visual_texts(&host)
+    );
+
+    let mut press = empty_input();
+    // SPACE is a host key the engine's InputType table has no entry for; the
+    // BTN3 line below proves it stays unanswered.
+    press.buttons_pressed = buttons::ENTER | buttons::MOUSE_LEFT | buttons::SPACE;
+    press.pointer_x = 5;
+    press.pointer_y = 5;
+    // The first step after a settle only schedules the next 16 ms boundary.
+    let scheduled = vm
+        .step(&mut host, press, 64)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(
+        matches!(scheduled, VmYield::WaitUntil(_)),
+        "the press schedules the next frame: {scheduled:?}"
+    );
+    host.clock += 16;
+    // The frame-running step carries the pointer another cell, so this frame
+    // itself holds a movement event.
+    let mut press_frame = press;
+    press_frame.pointer_x = 6;
+    press_frame.pointer_y = 6;
+    let pressed_frame = vm
+        .step(&mut host, press_frame, 64)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(
+        matches!(pressed_frame, VmYield::WaitUntil(_)),
+        "the pressed frame commits and keeps the cadence: {pressed_frame:?}"
+    );
+    assert_eq!(
+        visual_texts(&host),
+        vec!["ACT-ENTER", "ACT-MOUSE", "ACT-MOVED", "STATE-MOVED"],
+        "the pressed frame answers the action family"
+    );
+
+    // A wheel press with no pointer delta: the action table answers the wheel
+    // and the state table latches the same entry; the keyboard/mouse actions of
+    // the previous frame are gone because that frame's pressed word is gone.
+    let mut wheel = empty_input();
+    wheel.buttons_pressed = buttons::WHEEL_DOWN;
+    wheel.pointer_x = 6;
+    wheel.pointer_y = 6;
+    host.clock += 16;
+    let wheel_frame = vm
+        .step(&mut host, wheel, 64)
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    assert!(
+        matches!(wheel_frame, VmYield::WaitUntil(_)),
+        "the wheel frame commits: {wheel_frame:?}"
+    );
+    assert_eq!(
+        visual_texts(&host),
+        vec!["ACT-WHEEL-DOWN", "STATE-MOVED", "STATE-WHEEL-DOWN"],
+        "the wheel answers its action and latches its state"
+    );
+
+    assert_eq!(
+        settle(vm.as_mut(), &mut host)?,
+        VmYield::WaitForInput,
+        "the title settles again after the release"
+    );
+    assert_eq!(
+        visual_texts(&host),
+        vec!["STATE-MOVED", "STATE-WHEEL-DOWN"],
+        "the release clears the actions and keeps the state latches"
+    );
+    println!("title_input_queries=8");
     Ok(())
 }

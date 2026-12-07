@@ -876,17 +876,14 @@ fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Resul
         diagnostics["event_commands"].as_u64().unwrap_or(0) > 0,
         "the addressed page carries commands: {diagnostics}"
     );
-    // 06.10's frame driver enters the title scene; with the project UI/text-UI
-    // tables and the graphics-list search decoded the title draw layer
-    // completes and the frame commits. A copy whose frame stops still names the
-    // member, so a stop is asserted by name instead of being swallowed: the
-    // next unsupplied member is the title move's `isInputAction` read.
-    if let Some(stopped) = stopped {
-        assert!(
-            stopped.contains("ScriptCall_Draw") || stopped.contains("isInputAction"),
-            "{stopped}"
-        );
-    }
+    // 06.10's frame driver enters the title scene; the project UI/text-UI
+    // tables, the graphics-list search and the input action family are
+    // answered, so the empty-input title frame settles instead of naming an
+    // unsupplied member. A stop would name its member, so it is not swallowed.
+    assert!(
+        stopped.is_none(),
+        "the empty-input title frame settles; the stop names its member: {stopped:?}"
+    );
     Ok(())
 }
 

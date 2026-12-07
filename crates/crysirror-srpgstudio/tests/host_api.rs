@@ -82,13 +82,12 @@ fn srpg_root_call_dispatches_listed_member() {
         .filter(|member| member.status == Status::Handled)
         .count();
     assert_eq!(
-        handled, 60,
-        "the 98 exercised rows split into 60 answered rows and 38 whose handler \
+        handled, 63,
+        "the 98 exercised rows split into 63 answered rows and 35 whose handler \
          step the port cannot take; the answered set grew leaf by leaf (06.5's five \
          pinned getters, 06.8's handler reading, 06.9's command object, 06.10's \
          graphics manager and the session/material/decoration objects the title \
-         frame reaches, the WIP object/input rows and 06.11b's two \
-         project-config interfaces)"
+         frame reaches, the project-config interfaces and the input action family)"
     );
     for member in ROOT_MEMBERS.iter().filter(|m| m.status == Status::Open) {
         let message = call_root(member.name, &vec![Variant::Undefined; 9], &mut |_, _| {
@@ -177,12 +176,12 @@ fn srpg_root_members_cover_exercised_surface() {
             .count(),
         "the walk visits every handled row"
     );
-    // The 98 exercised rows split into the 60 the type library and the handler
-    // bodies establish and the 38 whose handler step leaves the port (a
-    // renderer, a scene driver, an object graph, a handle table or an input
-    // code space). The numbers are the table's, not a target.
-    assert_eq!(open, 38, "rows whose handler step the port cannot take");
-    assert_eq!(handled, 60, "rows the type library and the handler establish");
+    // The 98 exercised rows split into the 63 the type library and the handler
+    // bodies establish and the 35 whose handler step leaves the port (a
+    // renderer, a scene driver, an object graph or a handle table). The numbers
+    // are the table's, not a target.
+    assert_eq!(open, 35, "rows whose handler step the port cannot take");
+    assert_eq!(handled, 63, "rows the type library and the handler establish");
 }
 
 /// The class a `Long` return declares, spelled once for the table check below.

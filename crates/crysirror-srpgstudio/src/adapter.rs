@@ -42,7 +42,7 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::{
     Error,
-    service::{HostServices, InputFrame},
+    service::{HostServices, InputFrame, buttons},
     state::ClientId,
     vm::{VmAdapter, VmYield},
 };
@@ -202,6 +202,32 @@ struct Session {
     pointer: [i32; 2],
     /// Held buttons of the host's last admitted input frame.
     buttons: u64,
+    /// Pressed buttons of the host's last admitted input step.
+    pressed: u64,
+    /// Held word of the input step that last ran a frame. The device's action
+    /// table is rebuilt by the poll (`0x458060`) from the up->down transition
+    /// the poll itself observes; between the port's frames no tick runs, so the
+    /// transition is taken against this word at the next frame.
+    prev_frame_buttons: u64,
+    /// Wheel edges seen since the previous frame. The poll (`0x458bac`) reads
+    /// the wheel as a delta, so an edge that arrives between frames has to
+    /// survive to the next one.
+    wheel_edges: u64,
+    /// The action word of the running frame: the transitions against
+    /// [`Self::prev_frame_buttons`], the frame's pressed word and the queued
+    /// wheel edges. `isInputAction`/`isMouseAction` answer from it.
+    frame_action: u64,
+    /// Whether the last admitted frame moved the pointer (`0x458c54` sets the
+    /// mouse action table's index 0 for a movement event).
+    pointer_moved: bool,
+    /// `[0x510550]+0x14` vtable `+0x2c` index 0: the movement state latches on
+    /// the first movement event and is only cleared when the device is
+    /// re-activated (`0x458440` zeroes the state table).
+    mouse_moved: bool,
+    /// The same state table's wheel entries (indices 5 and 4): set when a
+    /// wheel event arrives and cleared only by device re-activation.
+    wheel_up: bool,
+    wheel_down: bool,
     /// The stream behind `getRandomNumber` (`[0x503118]`).
     stream: u64,
     /// The game area the host presents (`[0x503108]` / `[0x503110]`).
@@ -265,6 +291,14 @@ impl Session {
         Self {
             pointer: [0, 0],
             buttons: 0,
+            pressed: 0,
+            prev_frame_buttons: 0,
+            wheel_edges: 0,
+            frame_action: 0,
+            pointer_moved: false,
+            mouse_moved: false,
+            wheel_up: false,
+            wheel_down: false,
             stream: STREAM_SEED,
             screen,
             project: Project::default(),
@@ -861,6 +895,14 @@ impl SrpgVm {
             scene::frame_target(&session.scenes)
                 .context("srpgstudio: the frame runs with an empty scene stack")?
         };
+        {
+            let mut session = self.session.borrow_mut();
+            session.frame_action = (session.buttons & !session.prev_frame_buttons)
+                | session.pressed
+                | session.wheel_edges;
+            session.prev_frame_buttons = session.buttons;
+            session.wheel_edges = 0;
+        }
         self.draw.borrow_mut().begin_frame();
         self.run_hook(host, "Move", &[scene_type, command_type])?;
         self.run_hook(host, "Draw", &[scene_type, 0, -1])?;
@@ -930,8 +972,16 @@ impl VmAdapter for SrpgVm {
     ) -> crysirror_core::Result<VmYield> {
         {
             let mut session = self.session.borrow_mut();
-            session.pointer = [input.pointer_x, input.pointer_y];
+            let pointer = [input.pointer_x, input.pointer_y];
+            session.pointer_moved = pointer != session.pointer;
+            session.mouse_moved |= session.pointer_moved;
+            session.pointer = pointer;
             session.buttons = input.buttons_down;
+            session.pressed = input.buttons_pressed;
+            session.wheel_edges |=
+                input.buttons_pressed & (buttons::WHEEL_DOWN | buttons::WHEEL_UP);
+            session.wheel_down |= input.buttons_pressed & buttons::WHEEL_DOWN != 0;
+            session.wheel_up |= input.buttons_pressed & buttons::WHEEL_UP != 0;
         }
         match self.boot(host, instruction_budget).map_err(port)? {
             Some(yielded) => Ok(yielded),
@@ -1010,7 +1060,7 @@ impl VmAdapter for SrpgVm {
 /// [`RootDispatch::call_root_object`]. The remaining `Open` rows reach no arm:
 /// [`host_api::call_root`] refuses them by name before this method runs, because
 /// their handler steps leave the port (a scene driver, an object graph, a handle
-/// table, an input code space) and answering them would mean inventing the
+/// table, a cursor warp) and answering them would mean inventing the
 /// value.
 struct RootSurface {
     session: Rc<RefCell<Session>>,
@@ -1453,6 +1503,25 @@ impl RootSurface {
     }
 }
 
+/// The host button one engine `InputType` id names.
+///
+/// The ids are the retail `singleton-inputcontrol.js` enum: 0..=3 are the four
+/// directions and 4/5 are BTN1/BTN2, which the port binds to Enter/Escape.
+/// BTN3..BTN8 (6..=11) have no host surface; a key the host never presses
+/// answers false, which is the query's own meaning and not a guessed answer
+/// (`SATD-srpgstudio-input-buttons`).
+fn input_key_mask(code: i32) -> u64 {
+    match code {
+        0 => buttons::LEFT,
+        1 => buttons::UP,
+        2 => buttons::RIGHT,
+        3 => buttons::DOWN,
+        4 => buttons::ENTER,
+        5 => buttons::ESCAPE,
+        _ => 0,
+    }
+}
+
 /// One `long` argument of a call.
 ///
 /// The engine's IDispatch converts a script number to a `long` by truncation, so
@@ -1513,16 +1582,56 @@ impl Session {
             // own meaning, not a guessed answer.
             "isInputState" => {
                 let code = long_arg(args, 0, member)?;
-                let mask = match code {
-                    0 => crysirror_core::service::buttons::LEFT,
-                    1 => crysirror_core::service::buttons::UP,
-                    2 => crysirror_core::service::buttons::RIGHT,
-                    3 => crysirror_core::service::buttons::DOWN,
-                    4 => crysirror_core::service::buttons::ENTER,
-                    5 => crysirror_core::service::buttons::ESCAPE,
-                    _ => 0,
-                };
+                let mask = input_key_mask(code);
                 flag(mask != 0 && self.buttons & mask != 0)
+            }
+            // `0x425CE0`: the device's action table for one engine key
+            // (vtable `+0x28`, `0x458600`). The poll `0x458060` clears the
+            // 15-dword action table each tick and the pad sources set an entry
+            // only on an up->down transition (`0x45827e`, `0x458352`); the
+            // port answers its running frame's action word, whose transition
+            // is taken against the previous frame's held word.
+            "isInputAction" => {
+                let code = long_arg(args, 0, member)?;
+                let mask = input_key_mask(code);
+                flag(mask != 0 && self.frame_action & mask != 0)
+            }
+            // `0x4255D0`: the mouse state table (vtable `+0x2c`, `0x4586a0`
+            // reads backend `+0x1c`). The mouse poll `0x458ae0` keeps button
+            // state from the DirectInput button bits and latches the movement
+            // and wheel entries; only device re-activation (`0x458440`)
+            // clears them.
+            "isMouseState" => {
+                let code = long_arg(args, 0, member)?;
+                let held = match code {
+                    1 => self.buttons & buttons::MOUSE_LEFT != 0,
+                    2 => self.buttons & buttons::MOUSE_RIGHT != 0,
+                    3 => self.buttons & buttons::MOUSE_MIDDLE != 0,
+                    _ => false,
+                };
+                flag(match code {
+                    0 => self.mouse_moved,
+                    4 => self.wheel_down,
+                    5 => self.wheel_up,
+                    _ => held,
+                })
+            }
+            // `0x425600`: the mouse action table (vtable `+0x30`, `0x4586e0`
+            // reads backend `+0x58`). The poll `0x458ae0` clears it each tick,
+            // sets index 0 on a movement event, indices 1..=3 from the button
+            // events/latches and 4/5 from the wheel sign; the port answers its
+            // running frame's action word, with MOV from the pointer delta.
+            "isMouseAction" => {
+                let code = long_arg(args, 0, member)?;
+                flag(match code {
+                    0 => self.pointer_moved,
+                    1 => self.frame_action & buttons::MOUSE_LEFT != 0,
+                    2 => self.frame_action & buttons::MOUSE_RIGHT != 0,
+                    3 => self.frame_action & buttons::MOUSE_MIDDLE != 0,
+                    4 => self.frame_action & buttons::WHEEL_DOWN != 0,
+                    5 => self.frame_action & buttons::WHEEL_UP != 0,
+                    _ => false,
+                })
             }
             // `[0x503270]+offset`: the project record.
             "getLargeFaceWidth" => number(self.project.large_face[0]),

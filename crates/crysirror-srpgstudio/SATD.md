@@ -72,12 +72,14 @@ instead of answering a guessed value.
 
 **Remaining work.** 06.8 decomposed the type library and read the handler body
 of every member, so each row states the class its `FUNCDESC` declares; 06.11b
-answered the last two object getters from the decoded project block, and 06.10
+answered the last two object getters from the decoded project block, 06.10
 answered the title setup surface (`getCurrentSession` and the material and
 decoration factories) from the session objects the stock `SetupControl.setup`
-reaches. 57 of the 98 rows now answer. The 41 that stay `Open` have a complete
-shape and a handler step the port has no service for; each row names its own
-handler address and the reason, and the reasons group into five kinds:
+reaches, and the input-action leaf answered the three device-table queries from
+the admitted input frame. 63 of the 98 rows now answer. The 35 that stay `Open`
+have a complete shape and a handler step the port has no service for; each row
+names its own handler address and the reason, and the reasons group into five
+kinds:
 
 * **Renderer** — `drawCharChipHpGauge`,
   `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawMapAll`,
@@ -93,30 +95,32 @@ handler address and the reason, and the reasons group into five kinds:
   `getBacklogCommandCount`, `queryAnime`, `queryScreen`,
   `queryCommand`, `queryGraphicsHandle`, `duplicateItem`.
 * **Handle table** — `createEmptyHandle`, `createResourceHandle`.
-* **Input code space** — `isInputAction`, `isMouseAction`, `isMouseState`,
-  `setMousePos`: the handler forwards the script's `value` to the input device
-  at `[0x510550]`, and the port has no map from the engine's input code enum to
-  its host input.
+* **Input device** — `setMousePos`: the handler `0x425520` forwards the
+  position to the input device at `[0x510550]` and then to the cursor calls at
+  `[0x4C5374]/[0x4C537C]`; the port warps no OS cursor and feeds no device
+  pointer, so the call stays unmodelled. The three action/state queries this
+  family also carried (`isInputAction`, `isMouseAction`, `isMouseState`) now
+  answer from the admitted frame; the ids they cannot bind are recorded in
+  `SATD-srpgstudio-input-buttons`.
 
 Each row also carries its handler's first foreign step, so the reason is
 verifiable without reading this list:
 
 ```
-    changeScene, closeMap, createEmptyHandle, createResourceHandle, drawAsyncEventData,
-    drawCharChipHpGauge, drawCharChipStateIcon, drawCharChipSymbol, drawFadeLight, drawMapAll,
-    drawWavePanel, duplicateItem, endEventCommand, endGame, getAnimePreference, getBacklogCommand,
-    getBacklogCommandCount, getChainEvent, getDataEditor,
-    getDefaultMessageLayout, getEventGenerator, getGlobalCustomRenderer,
-    getObjectGenerator, getResourceProfiler,
-    getRestPreference, getStoryPreference, getVideoManager, isInputAction,
-    isMouseAction, isMouseState, msg, queryAnime, queryCommand, queryGraphicsHandle, queryScreen,
-    resetGame, resetVisualEventObject, setMousePos, startBackgroundChange
+    changeScene, closeMap, createEmptyHandle, createResourceHandle, drawCharChipHpGauge,
+    drawCharChipStateIcon, drawCharChipSymbol, drawFadeLight, drawMapAll, drawWavePanel,
+    duplicateItem, endEventCommand, endGame, getAnimePreference, getBacklogCommand,
+    getBacklogCommandCount, getChainEvent, getDataEditor, getDefaultMessageLayout,
+    getEventGenerator, getGlobalCustomRenderer, getObjectGenerator, getResourceProfiler,
+    getRestPreference, getStoryPreference, getVideoManager, msg, queryAnime, queryCommand,
+    queryGraphicsHandle, queryScreen, resetGame, resetVisualEventObject, setMousePos,
+    startBackgroundChange
 ```
 
 **Closure evidence.** For each name above, add the service the handler step
 needs — the renderer for the draw rows, the scene driver for the map/scene rows,
 the object graph for the interface getters, a handle table for the two
-`create*` rows and the input code map for the four input rows — have the
+`create*` rows and a cursor service for `setMousePos` — have the
 adapter answer it from that service, and flip the row to `Handled`. Deleting a
 name from this list without a row change would leave a recorded gap uncovered.
 
@@ -128,6 +132,42 @@ name from this list without a row change would leave a recorded gap uncovered.
 | 2026-12-07 | 06.11b answered `getConfigInfo`/`getUserExtension` from the decoded project block; the list above is re-derived from the table (52 answered, 46 open), dropping the object rows the title leaves answered earlier. | The 46 names above and their five service families; `isUnitCommandMovable` stays Open per member under `SATD-srpgstudio-project-config`. |
 | 2026-12-07 | 06.10 answered `getCurrentSession` and the material/decoration factories from the session objects the title setup reaches; the list above is re-derived (57 answered, 41 open). `queryUI`/`queryTextUI` stay Open because the project UI/text UI tables are not decoded; they are the title draw layer's next named stop. | The 41 names above and their five service families. |
 | 2026-12-07 | The title-draw leaf decoded the project UI table (class 0x2BF, loader 0x481620) and text-UI table (class 0x2C0, loader 0x4816C0), answered `queryUI` (null on the resolver's selector-2 branch), `queryTextUI` (getColor from the loader-swapped record colour) and `drawAsyncEventData` (no-op: no renderer); the list above is re-derived (60 answered, 38 open). The retail title frame commits (`title_draws=4`). | The 38 names above; the title tables' picture/font mapping is recorded as `SATD-srpgstudio-project-ui`. |
+| 2026-12-08 | The input-action leaf answered `isInputAction`/`isMouseAction`/`isMouseState` from the admitted input frame (pressed word, held word, pointer delta, wheel latches; handlers `0x425CE0`/`0x425600`/`0x4255D0`, tables `0x458600`/`0x4586e0`/`0x4586a0`, polls `0x458060`/`0x458ae0`); the list above is re-derived (63 answered, 35 open). The engine ids with no host surface are recorded as `SATD-srpgstudio-input-buttons`. | The 35 names above; `setMousePos` and its cursor service. |
+
+## SATD-srpgstudio-input-buttons
+
+**Scope and current location.** `input_key_mask` and the `isInputAction`,
+`isMouseState` and `isMouseAction` arms of `Session::answer` in
+[`src/adapter.rs`](src/adapter.rs). The affected behaviour is a script query
+for an engine input id the port binds to no host button.
+
+**Remaining work.** The store's `InputType` enum
+(`singleton\singleton-inputcontrol.js:1`) names twelve ids: the four
+directions `0..=3`, `BTN1`/`BTN2` `4/5` and `BTN3`..`BTN8` `6..=11`. The rows
+forward the id to the input device's tables unchanged, and the port answers
+`0..=5` from the running frame's action word (LEFT/UP/RIGHT/DOWN/ENTER/ESCAPE)
+while every other id reads not pressed/held. The native source of the table
+entries above id 5 was not read: the binding members (`getKeyBinding`,
+`setKeyBinding`,
+`getGamepadBinding`, `setGamepadBinding`, `changeInputDevice`,
+`getInputDeviceType`) have no call site in this copy, so no script proves which
+physical input feeds them. The consequence is named rather than hidden:
+`InputControl.isOptionAction`/`isOptionAction2` (BTN3/BTN4),
+`isLeftPadAction`/`isRightPadAction` (BTN5/BTN6), `isSystemState` (BTN7) and
+`isStartAction`'s skip check (BTN8) answer false for every host input. The
+mouse side answers only `MouseType` ids `0..=5` (`MOV`, `LEFT`, `RIGHT`,
+`CENTER`, `DOWNWHEEL`, `UPWHEEL`) and reads any other id as not held. ❓ The
+device's id-to-input table and whether the game ever re-activates the device
+(`0x458440`) mid-session were not located.
+
+**Closure evidence.** Read the device's id table (the activation path around
+`0x458440` and the poll sites `0x45827e`/`0x458352`/`0x458b18`), map
+`BTN3`..`BTN8` onto host buttons, extend `input_key_mask`, add a test that each
+mapped id answers its pressed/held bit, then delete this entry.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-08 | Recorded while answering the three action/state rows: ids `0..=5` bind the host word, `6..=11` answer false, and the four mouse-wheel/movement latches hold for the session because the port never re-activates the device. | The id table above index 5 and the re-activation path. |
 
 ## SATD-srpgstudio-project-fields
 

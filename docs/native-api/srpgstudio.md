@@ -1258,3 +1258,77 @@ reported was its own refusal, not a native picture.
   host asset path for a resolved record; ❓ whether any Mod path fills the
   selector-1 array (no writer exists in `game.exe`; the `0x45D05A` mod check
   loads no graphics here).
+
+## The input action family (2026-12-08)
+
+Appended 2026-12-08 by the input-action leaf. Same copy (`game.exe` 1.316),
+same read-only rule: the image is only read, nothing is executed and nothing
+under the copy is written.
+
+### The handlers and the tables
+
+| Member | Handler | Table | What one entry answers |
+| --- | --- | --- | --- |
+| `isInputAction(value)` | `0x425CE0` forwards to the device vtable `+0x28` (`0x458600`) and stores `EAX != 0` | action table, 15 dwords at device source `+0x40`; the poll `0x458060` clears it each tick and the pad sources set an entry only on an up->down transition (`0x45827e`, `0x458352`) | a press this tick |
+| `isInputState(value)` | `0x425CB0` forwards to `+0x24` | state table (held word) | a held key |
+| `isMouseAction(value)` | `0x425600` forwards to `+0x30` (`0x4586e0` reads the backend action table at `+0x58`) | mouse action table; the poll `0x458ae0` clears it each tick, sets index 0 on a movement event (`0x458c54`), 1..=3 from the button events/latches (`0x458b18`) and 4/5 from the wheel sign (`0x458bac`) | a press or the movement event this tick |
+| `isMouseState(value)` | `0x4255D0` forwards to `+0x2C` (`0x4586a0` reads the backend state table at `+0x1c`) | mouse state table; 1..=3 from the DirectInput button bits, index 0 and the wheel entries 4/5 latch on the first movement/wheel event until device re-activation (`0x458440` zeroes the table) | a held button or a latched event |
+
+### The id space comes from the store
+
+`singleton\singleton-inputcontrol.js:1` declares `InputType` with twelve ids:
+`LEFT`/`UP`/`RIGHT`/`DOWN` `0..=3`, `BTN1`/`BTN2` `4/5`, `BTN3`..`BTN8`
+`6..=11` (`NONE -1`, `MOUSE -2` are script-side values). Its wrappers cover
+every query shape: `isSelectAction` = `isInputAction(BTN1)` or
+`isMouseAction(LEFT)`, `isCancelAction` = `isInputAction(BTN2)` or
+`isMouseAction(RIGHT)`, `isOptionAction`/`isOptionAction2` = BTN3/BTN4,
+`isLeftPadAction`/`isRightPadAction` = BTN5/BTN6, `isSystemState` =
+`isInputState(BTN7)` and `isStartAction` = `isInputAction(BTN8)` behind the
+skip gate. `singleton\singleton-mouse.js:1` declares `MouseType` with
+`MOV`/`LEFT`/`RIGHT`/`CENTER`/`DOWNWHEEL`/`UPWHEEL` `0..=5`; the scrollbar and
+bar controls test `MOV`, `LEFT` and the two wheel entries, and
+`MouseControl.moveAutoMouse` runs from `ScriptCall_Move` after the scene move.
+
+### The port's answers
+
+- `isInputAction` reads the running frame's action word: the up->down
+  transition against the previous frame's held word (the poll sees the
+  transition itself, so a key held across a boundary answers once), the
+  frame's `buttons_pressed` and the wheel edges queued since the previous
+  frame; ids `0..=5` map onto LEFT/UP/RIGHT/DOWN/ENTER/ESCAPE and
+  `BTN3`..`BTN8` read false (the device's id table above index 5 is unread;
+  `SATD-srpgstudio-input-buttons`).
+- `isInputState` reads `Session.buttons`, the admitted frame's
+  `buttons_down`; a key the host never holds answers false, which is the
+  query's own meaning.
+- `isMouseAction` index 0 answers the pointer delta between admitted steps;
+  1..=3 and 4/5 answer the same action word (`DOWNWHEEL` is index 4, `UPWHEEL`
+  index 5, the `MouseType` order).
+- `isMouseState` 1..=3 answers the held word; 0/4/5 answer latches set on the
+  first movement/wheel event. The port has no device re-activation path
+  (`0x458440` is never reached), so the latches hold for the session.
+
+### Behaviour evidence
+
+- Synthetic: `tests/title.rs` `srpg_title_input_actions_answer_the_pressed_frame`
+  — the pressed frame answers `ACT-ENTER`/`ACT-MOUSE`/`ACT-MOVED` with
+  `STATE-MOVED` latched; a wheel press answers `ACT-WHEEL-DOWN` and latches
+  `STATE-WHEEL-DOWN`; after the release only the two state latches remain; a
+  `SPACE` press never draws the `BTN3` line.
+- Retail: `tests/title.rs` `srpg_title_real_copy_commits_title_frame` — the
+  title frame commits (`title_scene=0`, `title_draws=4`) and settles; the
+  earlier `root.isInputAction is Open` stop on the `ScriptCall_Move` chain is
+  gone. A held `Enter` after the black-in selects the first command (observed
+  2026-12-08 through a temporary step probe, not a kept test) and the frame
+  advances until the draw layer stops by name:
+  `GraphicsManager.fillRange has no Visual variant in the shared scene model`
+  (ADR 0105) — the next gap on the path is the draw layer, not an input
+  member.
+
+### What stays open
+
+- ❓ The device's id-to-input table above index 5 (BTN3..BTN8) and where the
+  binding data lives; the six binding members have no call site in this copy.
+  Recorded as `SATD-srpgstudio-input-buttons`.
+- ❓ Whether the game ever re-activates the input device mid-session; if it
+  does, the port's movement and wheel latches would have to clear there.
