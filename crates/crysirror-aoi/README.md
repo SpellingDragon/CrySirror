@@ -112,7 +112,7 @@ matched case-insensitively after `\` → `/` normalisation.
 * `0x07` is `_CTaskWait@16(v,0x1403,0x2000,2)`: a per-tick predicate, not a
   clock deadline. `vm::Machine` yields `WaitForInput` per frame, wakes on a
   `(Trg&0x1403)||(Cnt&0x2000)||(TrgEx&2)` hit and keeps the budget, masks and
-  counter in the `AOIVMS4` snapshot. The `+0x14` input gate lock swallows the
+  counter in the `AOIVMS5` snapshot. The `+0x14` input gate lock swallows the
   whole block (keys 0, pointer -1) and `InputFrame` has no `_AgsKeyTrgEx`
   channel, so the third mask never fires.
 * The `MessageWnd` row geometry, the `0x33` option hit test and the
