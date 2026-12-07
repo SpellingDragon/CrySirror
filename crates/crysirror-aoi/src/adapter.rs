@@ -14,9 +14,12 @@
 //! reset, `0x422d72` opens `pro.box/pro00.txt`, `0x422d62` allocates the
 //! `Office` task and frees `GameStart`); the [`crate::native::OfficeTask`]
 //! init draws the in-game frame and its second frame opens the numeric slot
-//! script (`ev0000.box/ev0000.txt`). A script task running off its code
-//! section never ends the session; only `_AgsexSystemEnd` or a named failure
-//! does. No sub-task that has no host mapping is faked.
+//! script (`ev0000.box/ev0000.txt`). The first in-game text is the native
+//! `MessageWnd` (`0x31`, [`crate::native::MessageTask`]): the machine holds
+//! the `0x30`/`0x32`/`0x33` buffer and the confirm masks close the window and
+//! resume the script. A script task running off its code section never ends
+//! the session; only `_AgsexSystemEnd` or a named failure does. No sub-task
+//! that has no host mapping is faked.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -130,22 +133,28 @@ impl AoiVm {
     /// off its code section no longer ends the session: `Office` owns it.
     /// `_AgsexSystemEnd` ends the session; the other three slots have no host
     /// behaviour and fail by name.
+    ///
+    /// The poll input belongs to the title frame that dispatched; the native
+    /// GameStart frames run on later engine frames, so the chain steps with an
+    /// empty frame. Re-pumping the dispatching tap would let a `MessageWnd`
+    /// opened by `pro00` (or a fresh `0x07` wait) confirm on the same frame
+    /// that selected the title entry.
     fn dispatch(
         &mut self,
         action: crate::ui::MenuAction,
         host: &mut dyn HostServices,
-        input: InputFrame,
         budget: u32,
     ) -> crysirror_core::Result<VmYield> {
         match action {
             crate::ui::MenuAction::GameStart => {
                 let outcome = (|| -> anyhow::Result<VmYield> {
                     let script = crate::native::game_start(&self.mount)?;
+                    let idle = InputFrame::default();
                     // Frames 1 and 2: the new-game reset and the pro00 task.
                     self.machine.begin_new_game(script)?;
                     let _ =
                         self.machine
-                            .step(host, input, budget.max(1), &self.mount, self.client)?;
+                            .step(host, idle, budget.max(1), &self.mount, self.client)?;
                     // Frame 3: allocate `Office` (init `0x41f1ac` draws the
                     // first in-game frame) and free `GameStart`.
                     self.machine.begin_office(host, &self.mount, self.client)?;
@@ -154,7 +163,7 @@ impl AoiVm {
                     if opened {
                         let outcome = self.machine.step(
                             host,
-                            input,
+                            idle,
                             budget.max(1),
                             &self.mount,
                             self.client,
@@ -209,7 +218,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        3
+        4
     }
 
     fn step(
@@ -242,7 +251,7 @@ impl VmAdapter for AoiVm {
                 return match tick {
                     crate::native::TitleTick::Waiting => Ok(VmYield::WaitForInput),
                     crate::native::TitleTick::Dispatched(action) => {
-                        self.dispatch(action, host, input, budget)
+                        self.dispatch(action, host, budget)
                     }
                 };
             }
@@ -320,6 +329,8 @@ impl VmAdapter for AoiVm {
                 "at_475fc": self.machine.ground().at_475fc(),
             },
             "wait": self.machine.wait().map(|wait| wait.counter),
+            "message": self.machine.message().map(|message| message.restore()),
+            "message_rows": self.machine.message().map(|message| message.lines().len()),
             "error": self.last_error,
         }))
         .unwrap_or_default()

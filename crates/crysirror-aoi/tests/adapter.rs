@@ -14,7 +14,7 @@ use crysirror_aoi::native::TitlePhase;
 use crysirror_aoi::syscalls::{INVENTORY, Status};
 use crysirror_aoi::ui::MenuAction;
 use crysirror_aoi::vm::{Machine, WAIT_CNT_MASK, WAIT_TRG_MASK};
-use crysirror_core::service::InputFrame;
+use crysirror_core::service::{InputFrame, SIMPLE_TEXT_LAYOUT};
 use crysirror_core::state::{ClientId, Command, Sprite, Visual};
 use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_runtime::AdapterRegistry;
@@ -1504,4 +1504,354 @@ fn aoi_menu_command_before_panel_build_fails_visibly() {
         vm.last_error()
     );
     fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x30`/`0x33`/`0x31`: the message window publishes the buffered text
+/// through the shared text service, and the confirmation resumes the script.
+///
+/// The fixture is `0x05`, two `0x33` (a restore address, the option text and
+/// two absent values), `0x30` (the prompt line) and `0x31`; the opcode sits at
+/// `0x19`, so `code_base + cursor - 1` (`0x403df3`) names `0x19` and the
+/// script continues at the follower once the window closes. The rows reach
+/// the host as `Visual::Text` under the shared layout profile, never as
+/// adapter pixels.
+#[test]
+fn aoi_first_line_message_window_shows_prompt_and_advances() {
+    // 0x05; 0x33 <target 0x1a> <text 0> <absent> <absent>;
+    // 0x33 <target 0x1b> <text 1> <absent> <absent>; 0x30 <text 2>; 0x31;
+    // 0x06; 0x06.
+    let mut code = vec![0x05u8];
+    for (target, text) in [(0x001au32, 0u16), (0x001b, 1)] {
+        code.push(0x33);
+        code.extend_from_slice(&target.to_le_bytes());
+        code.push(0x04);
+        code.extend_from_slice(&text.to_le_bytes());
+        code.push(0x01);
+        code.push(0x01);
+    }
+    code.push(0x30);
+    code.push(0x04);
+    code.extend_from_slice(&2u16.to_le_bytes());
+    const RESTORE: usize = 0x19;
+    assert_eq!(
+        code.len(),
+        RESTORE,
+        "the 0x31 starts at the restore address"
+    );
+    code.push(0x31);
+    code.push(0x06);
+    code.push(0x06);
+
+    let strings = ["opt one", "opt two", "line one"];
+    let dir = game_dir("message", &code, &strings);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let script = synthetic(&code, &strings);
+    let mut machine = Machine::load(script).expect("load the message script");
+    let mut host = RecordingHost::new();
+
+    assert_eq!(
+        machine
+            .step(&mut host, NO_INPUT, 16, &mount, CLIENT)
+            .expect("the script reaches its message window"),
+        VmYield::WaitForInput,
+        "the window owns the frame until a confirmation"
+    );
+    let message = machine
+        .message()
+        .expect("0x31 allocated the MessageWnd task");
+    assert_eq!(message.restore(), RESTORE as u32, "code_base + cursor - 1");
+    assert_eq!(
+        message.markup(),
+        "<u>opt one</u><u>opt two</u><u>line one</u>",
+        "0x30/0x33 append `<u>`+line+`</u>` segments"
+    );
+    assert_eq!(message.lines(), ["opt one", "opt two", "line one"]);
+    assert_eq!(
+        message.choices().len(),
+        2,
+        "two 0x33 entries: {:?}",
+        message.choices()
+    );
+    assert_eq!(message.choices()[0].address, 0x001a);
+    assert_eq!(
+        (message.choices()[0].v2, message.choices()[0].v3),
+        (0, 1),
+        "absent v2/v3 take the native 0/1 defaults"
+    );
+    assert_eq!(message.choices()[1].address, 0x001b);
+    assert!(message.speaker().is_none() && message.voice().is_none());
+    let restore = message.restore();
+    let choices: Vec<u32> = message
+        .choices()
+        .iter()
+        .map(|choice| choice.address)
+        .collect();
+
+    let texts: Vec<(String, String, String)> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some((
+                    run.text.clone(),
+                    run.font.clone(),
+                    run.layout_profile.clone(),
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        texts
+            .iter()
+            .map(|(text, _, _)| text.as_str())
+            .collect::<Vec<_>>(),
+        ["opt one", "opt two", "line one"],
+        "the buffer rows reach the host through the shared text service"
+    );
+    for (_, font, layout) in &texts {
+        assert_eq!(font, crysirror_aoi::native::MESSAGE_FACE);
+        assert_eq!(layout, SIMPLE_TEXT_LAYOUT, "the shared simple layout");
+    }
+
+    // A pointer tap is `MK_LBUTTON` (1), inside the `0x1403` confirm mask.
+    let tap = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    assert_eq!(
+        machine
+            .step(&mut host, tap, 16, &mount, CLIENT)
+            .expect("the confirmation resumes the script"),
+        VmYield::Halted,
+        "the confirmation closes the window and the script runs on"
+    );
+    assert!(machine.message().is_none());
+    assert_eq!(
+        machine.pc(),
+        code.len(),
+        "the script continued past the restore address's instruction"
+    );
+    let removals = host
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::RemoveVisual { .. }))
+        .count();
+    assert_eq!(removals, texts.len(), "the window's rows leave the scene");
+    eprintln!(
+        "aoi message: window restore={restore:#x} rows={} choices={choices:?}",
+        texts.len()
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x31` with no accumulated text fails by name; no empty window opens.
+///
+/// The native `0x31` takes the buffer, speaker and voice handles the earlier
+/// instructions filled (`0x407b0d`–`0x407b21`); with none, a window would be
+/// a fabricated frame, so the machine names the opcode, the task and the
+/// empty buffer instead.
+#[test]
+fn aoi_message_window_without_text_fails_by_name() {
+    let code = [0x31u8];
+    let dir = game_dir("message-empty", &code, &[]);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut machine = Machine::load(synthetic(&code, &[])).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("0x31 must not fabricate an empty message window");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("0x31"),
+        "the refusal names the opcode: {text}"
+    );
+    assert!(
+        text.contains("MessageWnd"),
+        "the refusal names the task: {text}"
+    );
+    assert!(
+        text.contains("no accumulated text"),
+        "the refusal names the empty buffer: {text}"
+    );
+    assert!(machine.message().is_none());
+    assert!(
+        host.commands().is_empty(),
+        "no window is presented: {:?}",
+        host.commands()
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The retail message heaps decode as GBK and the first-line references
+/// resolve; the copy is read, never written.
+///
+/// Gated on `AOI_CENSUS_GAME`. No retail string is copied into this
+/// repository: the assertions are structural (no replacement characters, one
+/// fullwidth-space/fullwidth-question-mark prompt, the `!`-prefixed voice
+/// reference resolving to an `.aog` entry).
+#[test]
+fn aoi_real_message_heaps_decode_as_gbk() {
+    let dir = match crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME")) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("{error}: skipping the real message-heap replay");
+            return;
+        }
+    };
+    let mount =
+        crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the retail copy");
+
+    // `pro00.txt` carries the frozen OP prompt and its two options.
+    let pro00 = mount
+        .script("pro.box", "pro00.txt")
+        .expect("the boot script pro.box/pro00.txt");
+    let mut non_ascii = 0usize;
+    let mut prompt = false;
+    let mut containers = 0usize;
+    for index in 0..pro00.strings.len() as u32 {
+        let text = pro00.text(index).expect("every heap index resolves");
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "pro00 string {index} decodes with replacement characters"
+        );
+        if pro00.strings[index as usize].is_ascii() {
+            if text == "open.box" {
+                containers += 1;
+            }
+        } else {
+            non_ascii += 1;
+            if text.starts_with('\u{3000}') && text.ends_with('\u{FF1F}') {
+                prompt = true;
+            }
+        }
+    }
+    assert!(
+        non_ascii >= 3,
+        "the OP prompt and both options are non-ASCII: {non_ascii}"
+    );
+    assert!(prompt, "no fullwidth prompt string in pro00's heap");
+    assert_eq!(containers, 1, "the OP container name stays ASCII");
+
+    // `ev0000.box` entry 2 is `ev0002.txt`: speaker lines plus `!`-prefixed
+    // voice references the mount resolves to `.aog` entries.
+    let ev0002 = mount
+        .script_at("ev0000.box", 2)
+        .expect("ev0002.txt is entry 2 of ev0000.box");
+    let mut voice = None;
+    for index in 0..ev0002.strings.len() as u32 {
+        let text = ev0002.text(index).expect("every heap index resolves");
+        assert!(
+            !text.contains('\u{FFFD}'),
+            "ev0002 string {index} decodes with replacement characters"
+        );
+        if text.starts_with('!') {
+            voice.get_or_insert(text);
+        }
+    }
+    let voice = voice.expect("ev0002 carries voice references");
+    let path = mount
+        .voice_path(&voice)
+        .expect("the voice reference resolves");
+    assert!(
+        path.relative().starts_with("__aoi/") && path.relative().ends_with(".aog"),
+        "the voice resolves to its archived .aog entry: {}",
+        path.relative()
+    );
+    eprintln!(
+        "aoi message: pro00 non_ascii={non_ascii} prompt={prompt} ev0002 voice={} -> {}",
+        voice,
+        path.relative()
+    );
+}
+
+/// The retail `GameStart` chain reaches `pro00`'s `MessageWnd`: the frozen OP
+/// prompt stands with its two option restore addresses.
+///
+/// Gated on `AOI_CENSUS_GAME`; the copy is read, never written. The title
+/// chain runs first from `end000.box/end000.txt`, the first entry dispatches
+/// `GameStart`, and the same adapter step runs `pro00`/`pro03` into the `0x31`
+/// window. The prompt text itself is not copied into this repository; its
+/// decoded spelling is asserted structurally in
+/// `aoi_real_message_heaps_decode_as_gbk`.
+#[test]
+fn aoi_real_game_start_reaches_the_op_prompt() {
+    let dir = match crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME")) {
+        Ok(dir) => dir,
+        Err(error) => {
+            eprintln!("{error}: skipping the real OP-prompt replay");
+            return;
+        }
+    };
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "end000.box".to_string(),
+        entry: "end000.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail copy");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the halting boot script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(&mut vm, &mut host);
+    let click = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    let yielded = vm
+        .step(&mut host, click, 100_000)
+        .expect("GameStart runs pro00/pro03 into the 0x31 window");
+    assert_eq!(
+        yielded,
+        VmYield::WaitForInput,
+        "the window owns the session"
+    );
+    let message = vm
+        .machine()
+        .message()
+        .expect("pro00 allocated the MessageWnd task");
+    assert_eq!(
+        message.restore(),
+        0x18d,
+        "pro00's 0x31 offset (code_base + cursor - 1)"
+    );
+    assert_eq!(
+        message.choices().len(),
+        2,
+        "two 0x33 entries: {:?}",
+        message.choices()
+    );
+    assert_eq!(message.choices()[0].address, 0x18e);
+    assert_eq!(message.choices()[1].address, 0x1a0);
+    assert_eq!(
+        message.lines().len(),
+        3,
+        "two options and the prompt: {:?}",
+        message.lines()
+    );
+    assert!(
+        message
+            .lines()
+            .last()
+            .is_some_and(|line| line.starts_with('\u{3000}')),
+        "the prompt keeps its fullwidth opening space"
+    );
+    eprintln!(
+        "aoi message: retail GameStart reached the MessageWnd at restore {:#x}, {} rows, \
+         options {:?}",
+        message.restore(),
+        message.lines().len(),
+        message
+            .choices()
+            .iter()
+            .map(|choice| choice.address)
+            .collect::<Vec<_>>()
+    );
 }

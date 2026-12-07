@@ -39,6 +39,18 @@ HUD and button poll chain behind it stay open (named in the log). A menu
 dispatch either hands the session to `Office` (`GameStart`), ends it
 (`_AgsexSystemEnd`) or fails by name.
 
+The first in-game text is a native `MessageWnd` task: `0x30`/`0x32`/`0x33`
+fill the message buffer (text, speaker, voice and the `0x33` option table) and
+`0x31` allocates the window at `0x407af0` (init `0x407d14`, teardown
+`0x407ca4`) with `code_base + cursor - 1` as the restore address.
+`native::MessageTask` publishes the buffered rows through the shared text
+service and the `0x407dd0` confirmation masks
+(`_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002`) close it and resume the
+script; a `0x31` with no accumulated text fails by name. `0x81` copies a
+100-byte status message into `ground+0x3f588`, displayed as a shared-text
+node. The frozen first line is `pro00`'s OP question on a new save (options
+`0x18e`/`0x1a0`), or `ev0002.txt`'s speaker line when `flag 0x0006` is set.
+
 ## Mounts
 
 * `*.vfs` archives are mounted through the shared `aoi/vfs` reader in
@@ -72,15 +84,17 @@ The only native writer is the save pair `dragon.sav/dragon.dat` +
 
 ## Encoding policy
 
-Script string heaps are kept as raw bytes. The retail copy is Shift-JIS for the
-message text and ASCII for resource names; decoding decisions belong to the
-shared text service, so this crate never transcodes a name it resolves. Names are
+Script string heaps are kept as raw bytes. The retail copy's non-ASCII strings
+are GBK: all 31,273 of them decode with `encoding_rs::GBK` and zero
+replacement errors, while Shift-JIS fails on 22,834 (03.13 measurement).
+`archive::Script::text` decodes GBK for the shared text service and diagnostics;
+resource names are ASCII and are resolved without transcoding. Names are
 matched case-insensitively after `\` → `/` normalisation.
 
 ## Limits and remaining gaps
 
-* 26 of the 47 opcodes the retail scripts use dispatch with an established
-  effect; 21 are `Open` in their captured form — the operand layout is fixed and
+* 32 of the 47 opcodes the retail scripts use dispatch with an established
+  effect; 14 are `Open` in their captured form — the operand layout is fixed and
   the request lands in `Machine::unmapped()`, the instruction advances and the
   machine warns once per opcode, with nothing invented; 1 (`0xe1`,
   `_CTaskMoviePlay`) is `Open` and refuses by name because the frames are Indeo
@@ -92,9 +106,14 @@ matched case-insensitively after `\` → `/` normalisation.
 * `0x07` is `_CTaskWait@16(v,0x1403,0x2000,2)`: a per-tick predicate, not a
   clock deadline. `vm::Machine` yields `WaitForInput` per frame, wakes on a
   `(Trg&0x1403)||(Cnt&0x2000)||(TrgEx&2)` hit and keeps the budget, masks and
-  counter in the `AOIVMS2` snapshot. The `+0x14` input gate lock swallows the
+  counter in the `AOIVMS4` snapshot. The `+0x14` input gate lock swallows the
   whole block (keys 0, pointer -1) and `InputFrame` has no `_AgsKeyTrgEx`
   channel, so the third mask never fires.
+* The `MessageWnd` row geometry, the `0x33` option hit test and the
+  `0x408816` dispatch targets are not decoded: rows are published as a
+  documented bottom-strip model, and a confirmation continues at the `0x31`
+  instruction's follower. The `0x81` OfficeTarget sprite rectangle is a model
+  too.
 * `tools/native_api_inventory.py` has no `aoi` profile, so the dispatch tables in
   `docs/native-api/aoi.md` are maintained by hand and cross-checked by
   `tests/adapter.rs`. The generator itself fails on the upstream baseline

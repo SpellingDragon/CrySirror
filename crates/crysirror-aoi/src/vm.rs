@@ -20,7 +20,7 @@
 //! | `0x21`..`0x25` | `0x403762`..`0x403a27` | `+ - * / %`, `dest = *p2 op *p3` else `dest op= *p2` |
 //! | `0x26` `0x27` | `0x403ad9` `0x403b02` | flag byte `= 0xff` / `= 0` |
 //! | `0x28` | `0x403b2b` | `*op1 = _AoiRandom(*op2, *op3)` |
-//! | `0x30`..`0x33` | `0x403cf5`..`0x403ee7` | string operands into engine tasks |
+//! | `0x30`..`0x33` | `0x403cf5`..`0x403ee7` | message buffer: `0x30` `<u>`+line+`</u>`, `0x32` speaker+voice, `0x33` restore address + v2/v3 (bound 10), `0x31` allocates the `MessageWnd` at `code_base+cursor-1` |
 //! | `0x38` | `0x4040dc` | `0x402334(src, name, entry, 0)`: open a script |
 //! | `0x39` | `0x4041e8` | reopen the calling script (`0x401f90` → `0x402334`) |
 //! | `0x40` `0x41` `0x42` | `0x40428f` `0x4042be` `0x4042c9` | BGM play / stop / `se%03d.wav` |
@@ -30,7 +30,7 @@
 //! | `0x60`..`0x66` | `0x404852`..`0x404c32` | text/asset calls into `0x407264`, `0x42354e`, `0x4237c8`, `0x4074b2`, `0x407a25`, `0x407a3f` |
 //! | `0x70` `0x71` `0x77` | `0x404c9d` `0x404d8a` `0x404f1e` | ground record table (`0x4187c8`/`0x4188d2`/`0x41894f`), title-menu state |
 //! | `0x72`..`0x76` | `0x404de8`..`0x404eef` | menu/UI calls into `0x41d630`..`0x41ed84` (open) |
-//! | `0x80` `0x81` | `0x405090` `0x40509a` | `0x423809` table clear / `0x423a1c` name store |
+//! | `0x80` `0x81` | `0x405090` `0x40509a` | `0x423809` table clear / `0x423a1c` 100-byte status message at `ground+0x3f588` |
 //! | `0xe0` | `0x40513b` | `_AgsTaskFreeChildAll@4(0)` |
 //! | `0xe1` | `0x40514f` | `_CTaskMoviePlay@16(name, 0x1002, 0, 0)` |
 //! | `0xe2` `0xe3` | `0x405198` `0x4051f5` | `0x413440(value, name)` / `0x4051f5` value form |
@@ -64,7 +64,10 @@ use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
 
 use crate::archive::{Mount, Script};
-use crate::native::{OfficePhase, OfficeTask, Territory, TitlePhase, TitleTask, TitleTick};
+use crate::native::{
+    CHOICE_LIMIT, Choice, MessageTask, OfficePhase, OfficeTask, Territory, TitlePhase, TitleTask,
+    TitleTick,
+};
 use crate::syscalls::{self, DrawCall};
 use crate::ui::{Ground, MenuAction, PANEL_SLOTS, RECORD_SLOTS};
 
@@ -373,6 +376,20 @@ pub struct Machine {
     title: Option<TitleTask>,
     /// The native `Office` task once `GameStart` hands the session over.
     office: Option<OfficeTask>,
+    /// The message text buffer (`_AoiStringInit`): `0x30`/`0x33` append
+    /// `<u>`+line+`</u>` segments and `0x31` hands them to the window.
+    message_text: String,
+    /// The same lines without the `<u>` wrappers, for the shared text service.
+    message_lines: Vec<String>,
+    /// `0x32`: the speaker string (buffer A) and the voice reference.
+    speaker: Option<String>,
+    voice: Option<String>,
+    /// `interp+0xf0`/`+0x11c`/`+0x144`: the pending `0x33` table (bound 10).
+    choices: Vec<Choice>,
+    /// The `MessageWnd` task `0x31` allocated.
+    message: Option<MessageTask>,
+    /// Scene id of the `0x81` status node, re-published under one id.
+    status_visual: Option<u32>,
     /// The ground work block: the record table and the scalars `GameStart`
     /// frame 1 resets (the `Title` task borrows it while it runs).
     ground: Ground,
@@ -400,7 +417,7 @@ const TWO_VALUES: &[bool] = &[true, true];
 const THREE_VALUES: &[bool] = &[true, true, true];
 const FOUR_VALUES: &[bool] = &[true, true, true, true];
 const FIVE_VALUES: &[bool] = &[true, true, true, true, true];
-const U32_VALUE_VALUE: &[bool] = &[false, true, true];
+const U32_THREE_VALUES: &[bool] = &[false, true, true, true];
 
 fn layout(opcode: u8) -> Option<&'static [bool]> {
     let layout: &'static [bool] = match opcode {
@@ -412,7 +429,7 @@ fn layout(opcode: u8) -> Option<&'static [bool]> {
         0x20 | 0x2a | 0x32 | 0x34 | 0x38 | 0x4a | 0x50 | 0x53 | 0x66 | 0x71 | 0x74 | 0xe2 => {
             TWO_VALUES
         }
-        0x33 => U32_VALUE_VALUE,
+        0x33 => U32_THREE_VALUES,
         0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x28 | 0x29 | 0x5a | 0x62 | 0x63 | 0x78 => THREE_VALUES,
         0x52 | 0x70 | 0x77 => FOUR_VALUES,
         0x58 | 0x60 => FIVE_VALUES,
@@ -523,6 +540,13 @@ impl Machine {
             wait: None,
             title: None,
             office: None,
+            message_text: String::new(),
+            message_lines: Vec::new(),
+            speaker: None,
+            voice: None,
+            choices: Vec::new(),
+            message: None,
+            status_visual: None,
             ground: Ground::default(),
             menu_ready: false,
             next_visual: 1,
@@ -637,6 +661,11 @@ impl Machine {
         self.office.as_ref()
     }
 
+    /// The `MessageWnd` task while `0x31`'s window is open.
+    pub fn message(&self) -> Option<&MessageTask> {
+        self.message.as_ref()
+    }
+
     /// The ground work block (`ground+0x33a0` record table, `+0x4704c`/
     /// `+0x47298`/`+0x475fc` and the title's `+0x19e`/`+0x1a1`/`+0x58`).
     pub fn ground(&self) -> &Ground {
@@ -716,6 +745,13 @@ impl Machine {
         self.title = None;
         self.office = None;
         self.wait = None;
+        self.message = None;
+        self.message_text.clear();
+        self.message_lines.clear();
+        self.speaker = None;
+        self.voice = None;
+        self.choices.clear();
+        self.status_visual = None;
         self.stack.clear();
         self.frames = vec![Frame {
             script,
@@ -809,6 +845,22 @@ impl Machine {
     ) -> Result<VmYield> {
         ensure!(!self.halted, "script already halted");
         self.input.pump(input);
+        if self.message.is_some() {
+            // `0x407dd0`: while the `MessageWnd` task runs, the script waits.
+            // A frame inside the confirmation masks closes the window
+            // (`0x407ca4` teardown) and the script continues from the `0x31`
+            // instruction's follower — the restore address's continuation.
+            let confirmed = self
+                .message
+                .as_ref()
+                .expect("the message was just checked")
+                .confirmed(&self.input);
+            if !confirmed {
+                return Ok(VmYield::WaitForInput);
+            }
+            let message = self.message.take().expect("the message was just checked");
+            message.close(host, client)?;
+        }
         if self.wait.is_some() {
             let woken = self
                 .wait
@@ -923,6 +975,87 @@ impl Machine {
                     // `0x403b8e` calls `_AoiRandom@8(low, high)`.
                     let value = pseudo_random(low, high);
                     self.store_number(destination, value);
+                }
+                0x30 => {
+                    // `0x403d7c` -> `0x405d08`: append `<u>` + line + `</u>`
+                    // to the lazy text buffer.
+                    let index = self.operand(opcode, unit, pc)?;
+                    let line = self.text_of(index, "the message line", opcode, unit, pc)?;
+                    self.append_message_line(&line);
+                }
+                0x32 => {
+                    // `0x403cf5`: the speaker enters buffer A and the voice
+                    // reference lands in the interpreter field.
+                    let speaker = self.operand(opcode, unit, pc)?;
+                    let speaker = match speaker {
+                        Operand::Absent => None,
+                        other => Some(self.text_of(other, "the speaker", opcode, unit, pc)?),
+                    };
+                    let voice = self.operand(opcode, unit, pc)?;
+                    let voice = match voice {
+                        Operand::Absent => None,
+                        other => Some(self.text_of(other, "the voice", opcode, unit, pc)?),
+                    };
+                    self.speaker = speaker;
+                    self.voice = voice;
+                }
+                0x31 => {
+                    // `0x403dea`: `0x407af0` allocates the `MessageWnd` task
+                    // with `code_base + cursor - 1` (`0x403df3`) as the
+                    // restore address. The script task waits while the
+                    // window owns the frame; the next `step` polls the
+                    // confirmation masks.
+                    ensure!(
+                        !self.message_lines.is_empty(),
+                        "opcode 0x31 at unit {unit} (pc {pc:#06x}) allocates the MessageWnd task \
+                         (0x407af0, init 0x407d14) with no accumulated text; 0x30/0x33 must fill \
+                         the buffer first"
+                    );
+                    ensure!(
+                        self.message.is_none(),
+                        "opcode 0x31 at unit {unit} (pc {pc:#06x}) allocates a second MessageWnd \
+                         while one is open"
+                    );
+                    let restore = pc as u32;
+                    let task = MessageTask::open(
+                        host,
+                        client,
+                        mount,
+                        restore,
+                        std::mem::take(&mut self.message_text),
+                        std::mem::take(&mut self.message_lines),
+                        self.speaker.take(),
+                        self.voice.take(),
+                        std::mem::take(&mut self.choices),
+                        &mut self.next_visual,
+                    )?;
+                    self.message = Some(task);
+                    self.frame_mut().unit += 1;
+                    return Ok(VmYield::WaitForInput);
+                }
+                0x33 => {
+                    // `0x403ee7`: a u32 restore address plus three tagged
+                    // values appended to `interp+0xf0`/`+0x11c`/`+0x144`
+                    // (bound 10, `0x403ff1`); the option text joins the same
+                    // buffer with `<u>` markers.
+                    let address = self.read_u32()?;
+                    let text = self.operand(opcode, unit, pc)?;
+                    let line = self.text_of(text, "the choice text", opcode, unit, pc)?;
+                    let v2 =
+                        self.optional_number(opcode, unit, pc, "the second choice value", 0)?;
+                    let v3 = self.optional_number(opcode, unit, pc, "the third choice value", 1)?;
+                    ensure!(
+                        self.choices.len() < CHOICE_LIMIT,
+                        "opcode 0x33 at unit {unit} (pc {pc:#06x}) appends an 11th choice; the \
+                         interp table (interp+0x118) holds {CHOICE_LIMIT} entries (0x403ff1)"
+                    );
+                    self.append_message_line(&line);
+                    self.choices.push(Choice {
+                        address,
+                        v2,
+                        v3,
+                        text: line,
+                    });
                 }
                 0x38 => {
                     let entry = self.operand(opcode, unit, pc)?;
@@ -1076,6 +1209,27 @@ impl Machine {
                         self.store_number(destination, value);
                     }
                 }
+                0x81 => {
+                    // `0x40509a` -> `0x405d08`: append the text, then
+                    // `0x423a1c` copies 100 bytes to `ground+0x3f588`. The
+                    // OfficeTarget (`0x420259`/`0x420290`) sprite is modelled
+                    // as a shared-text node (its GDI `_AgsSpriteCreatText`
+                    // rectangle is not decoded).
+                    let index = self.operand(opcode, unit, pc)?;
+                    let message = self.text_of(index, "the status message", opcode, unit, pc)?;
+                    self.ground.set_status(&message);
+                    let status = self.ground.status().to_string();
+                    let id = match self.status_visual {
+                        Some(id) => id,
+                        None => {
+                            let id = self.next_visual;
+                            self.next_visual += 1;
+                            self.status_visual = Some(id);
+                            id
+                        }
+                    };
+                    crate::native::publish_status(host, client, &status, id)?;
+                }
                 // Opcodes whose operand layout the census fixes but whose native
                 // effect is not established: advance and record, never skip.
                 other => self.record_layout(other, unit, pc)?,
@@ -1162,6 +1316,29 @@ impl Machine {
             handler: handler(opcode),
             detail,
         });
+    }
+
+    /// `0x405d08`: append `<u>` + line + `</u>` to the message buffer.
+    fn append_message_line(&mut self, line: &str) {
+        self.message_text.push_str("<u>");
+        self.message_text.push_str(line);
+        self.message_text.push_str("</u>");
+        self.message_lines.push(line.to_string());
+    }
+
+    /// Decode an optional tagged number: absent takes the native default.
+    fn optional_number(
+        &mut self,
+        opcode: u8,
+        unit: u32,
+        pc: usize,
+        what: &str,
+        default: i32,
+    ) -> Result<i32> {
+        match self.operand(opcode, unit, pc)? {
+            Operand::Absent => Ok(default),
+            other => Ok(other.number(what, opcode, unit, pc)?.get()),
+        }
     }
 
     /// Resolve a `0x04` text operand against the current script's heap.
@@ -1513,15 +1690,15 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS3` moved the ground work block out of the `Title` task:
-    /// `GameStart` frame 1 resets it (`0x422d0e`) and the `Office` task outlives
-    /// the title, so the block is session state with the three `0x422d0e`
-    /// scalars. It also carries the session's "title panel assembled" fact
-    /// (`menu_ready`) and the `Office` task. `AOIVMS2` snapshots are refused by
-    /// name; `AOIVMS1` predates the per-tick `_CTaskWait` predicate and is
-    /// refused for the same reason.
+    /// Schema `AOIVMS4` added the message state: the `0x30`/`0x32`/`0x33`
+    /// buffer, speaker and voice, the `0x33` choice table and the `MessageWnd`
+    /// task (`0x31`), plus the `0x81` status node id. `AOIVMS3` carried the
+    /// ground block but no message buffer and is refused by name; `AOIVMS2`
+    /// kept the ground block inside the title task and `AOIVMS1` predates the
+    /// per-tick `_CTaskWait` predicate; both are refused for the same reason:
+    /// a snapshot is never reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS3\0".to_vec();
+        let mut out = b"AOIVMS4\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -1568,8 +1745,8 @@ impl Machine {
                 out.extend_from_slice(&wait.counter.to_le_bytes());
             }
         }
-        // The ground work block: the `Title` bytes, the `0x422d0e` scalars
-        // and the record table.
+        // The ground work block: the `Title` bytes, the `0x422d0e` scalars,
+        // the record table and the `0x81` status message.
         out.extend_from_slice(&self.ground.state());
         for scalar in self.ground.scalars() {
             out.extend_from_slice(&scalar.to_le_bytes());
@@ -1579,6 +1756,7 @@ impl Machine {
             push_text(&mut out, &record.name);
             out.extend_from_slice(&record.attributes);
         }
+        push_text(&mut out, self.ground.status());
         match &self.title {
             None => out.push(0),
             Some(title) => {
@@ -1629,6 +1807,44 @@ impl Machine {
                 out.push(u8::from(office.opened()));
             }
         }
+        // The message buffer (`0x30`/`0x32`/`0x33`) and the `MessageWnd` task
+        // (`0x31`). The window takes the buffer when it opens, so a snapshot
+        // mid-window carries the task's copy and the pending buffer is empty.
+        push_message_buffer(
+            &mut out,
+            &self.message_text,
+            &self.message_lines,
+            self.speaker.as_deref(),
+            self.voice.as_deref(),
+            &self.choices,
+        );
+        match &self.message {
+            None => out.push(0),
+            Some(message) => {
+                out.push(1);
+                out.extend_from_slice(&message.restore().to_le_bytes());
+                out.push(u8::from(message.displayed()));
+                out.extend_from_slice(&(message.visuals().len() as u32).to_le_bytes());
+                for id in message.visuals() {
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
+                push_message_buffer(
+                    &mut out,
+                    message.markup(),
+                    message.lines(),
+                    message.speaker(),
+                    message.voice(),
+                    message.choices(),
+                );
+            }
+        }
+        match self.status_visual {
+            None => out.push(0),
+            Some(id) => {
+                out.push(1);
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
         out
     }
 
@@ -1636,10 +1852,11 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS3\0",
-            "not an aoi machine snapshot (schema AOIVMS3); an AOIVMS2 snapshot kept the \
-             ground block inside the title task and an AOIVMS1 snapshot predates the \
-             per-tick `_CTaskWait` predicate; both are refused rather than reinterpreted"
+            cursor.take(8)? == b"AOIVMS4\0",
+            "not an aoi machine snapshot (schema AOIVMS4); an AOIVMS3 snapshot carried the \
+             ground block but no message buffer, an AOIVMS2 snapshot kept the ground block \
+             inside the title task and an AOIVMS1 snapshot predates the per-tick `_CTaskWait` \
+             predicate; none is reinterpreted"
         );
         let frames = cursor.u32()? as usize;
         ensure!(
@@ -1718,7 +1935,8 @@ impl Machine {
             attributes.copy_from_slice(cursor.take(3)?);
             rows.push(crate::ui::Record { name, attributes });
         }
-        let ground = crate::ui::Ground::from_parts(state, scalars, rows);
+        let status = cursor.text()?;
+        let ground = crate::ui::Ground::from_parts(state, scalars, status, rows);
         let title = match cursor.byte()? {
             0 => None,
             1 => {
@@ -1831,6 +2049,30 @@ impl Machine {
             }
             other => bail!("snapshot holds office flag {other}"),
         };
+        let (message_text, message_lines, speaker, voice, choices) =
+            read_message_buffer(&mut cursor)?;
+        let message = match cursor.byte()? {
+            0 => None,
+            1 => {
+                let restore = cursor.u32()?;
+                let displayed = cursor.byte()? != 0;
+                let count = cursor.u32()? as usize;
+                let mut visuals = Vec::with_capacity(count.min(256));
+                for _ in 0..count {
+                    visuals.push(cursor.u32()?);
+                }
+                let (markup, lines, speaker, voice, choices) = read_message_buffer(&mut cursor)?;
+                Some(MessageTask::from_parts(
+                    restore, displayed, visuals, markup, lines, speaker, voice, choices,
+                ))
+            }
+            other => bail!("snapshot holds message flag {other}"),
+        };
+        let status_visual = match cursor.byte()? {
+            0 => None,
+            1 => Some(cursor.u32()?),
+            other => bail!("snapshot holds status visual flag {other}"),
+        };
         ensure!(cursor.done(), "machine snapshot holds trailing bytes");
         // Validate every pc against the frame it belongs to before committing.
         for (frame, (pc, _)) in self.frames.iter().zip(&positions) {
@@ -1858,6 +2100,13 @@ impl Machine {
         self.ground = ground;
         self.title = title;
         self.office = office;
+        self.message_text = message_text;
+        self.message_lines = message_lines;
+        self.speaker = speaker;
+        self.voice = voice;
+        self.choices = choices;
+        self.message = message;
+        self.status_visual = status_visual;
         Ok(())
     }
 }
@@ -1904,6 +2153,93 @@ fn pseudo_random(low: i32, high: i32) -> i32 {
     state ^= state >> 7;
     state ^= state << 17;
     (i64::from(low) + (state % span as u64) as i64) as i32
+}
+
+/// Serialize one message buffer body: markup, display rows, speaker, voice
+/// and the `0x33` table. Used for the pending buffer and for an open
+/// `MessageWnd` task.
+fn push_message_buffer(
+    out: &mut Vec<u8>,
+    markup: &str,
+    lines: &[String],
+    speaker: Option<&str>,
+    voice: Option<&str>,
+    choices: &[Choice],
+) {
+    push_text(out, markup);
+    out.extend_from_slice(&(lines.len() as u32).to_le_bytes());
+    for line in lines {
+        push_text(out, line);
+    }
+    match speaker {
+        None => out.push(0),
+        Some(speaker) => {
+            out.push(1);
+            push_text(out, speaker);
+        }
+    }
+    match voice {
+        None => out.push(0),
+        Some(voice) => {
+            out.push(1);
+            push_text(out, voice);
+        }
+    }
+    out.extend_from_slice(&(choices.len() as u32).to_le_bytes());
+    for choice in choices {
+        out.extend_from_slice(&choice.address.to_le_bytes());
+        out.extend_from_slice(&choice.v2.to_le_bytes());
+        out.extend_from_slice(&choice.v3.to_le_bytes());
+        push_text(out, &choice.text);
+    }
+}
+
+/// Read one [`push_message_buffer`] body; the row count is not pre-allocated
+/// so a lying count fails on the first short read instead of reserving.
+fn read_message_buffer(
+    cursor: &mut Reader<'_>,
+) -> Result<(
+    String,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    Vec<Choice>,
+)> {
+    let markup = cursor.text()?;
+    let count = cursor.u32()? as usize;
+    let mut lines = Vec::new();
+    for _ in 0..count {
+        lines.push(cursor.text()?);
+    }
+    let speaker = match cursor.byte()? {
+        0 => None,
+        1 => Some(cursor.text()?),
+        other => bail!("snapshot holds speaker flag {other}"),
+    };
+    let voice = match cursor.byte()? {
+        0 => None,
+        1 => Some(cursor.text()?),
+        other => bail!("snapshot holds voice flag {other}"),
+    };
+    let count = cursor.u32()? as usize;
+    ensure!(
+        count <= CHOICE_LIMIT,
+        "snapshot holds {count} choices; the interp table holds {CHOICE_LIMIT}"
+    );
+    let mut choices = Vec::with_capacity(count);
+    for _ in 0..count {
+        let address = cursor.u32()?;
+        let v2 = cursor.i32()?;
+        let v3 = cursor.i32()?;
+        let text = cursor.text()?;
+        choices.push(Choice {
+            address,
+            v2,
+            v3,
+            text,
+        });
+    }
+    Ok((markup, lines, speaker, voice, choices))
 }
 
 fn push_text(out: &mut Vec<u8>, text: &str) {

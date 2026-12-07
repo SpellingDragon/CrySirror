@@ -66,6 +66,9 @@ pub struct Ground {
     at_47298: i32,
     /// `ground + 0x475fc`: the same frame stores `1`.
     at_475fc: i32,
+    /// `ground + 0x3f588`: the 100-byte status message `0x81` copies
+    /// (`0x423a1c` `_AoiStrncpy(..., 0x64)`).
+    status: String,
     records: Vec<Record>,
 }
 
@@ -82,6 +85,7 @@ impl Default for Ground {
             at_4704c: 0,
             at_47298: 0,
             at_475fc: 0,
+            status: String::new(),
             records: Vec::new(),
         }
     }
@@ -93,9 +97,28 @@ impl Ground {
     /// behind it — then stores `0x0a`/`2`/`1` at the three scalars.
     pub fn reset_for_new_game(&mut self) {
         self.records.clear();
+        self.status.clear();
         self.at_4704c = 0x0a;
         self.at_47298 = 2;
         self.at_475fc = 1;
+    }
+
+    /// `ground + 0x3f588`: the 100-byte status message `0x81` copies.
+    pub fn status(&self) -> &str {
+        &self.status
+    }
+
+    /// `0x423a1c`: `_AoiStrncpy(ground+0x3f588, ptr, 0x64)` — at most 100
+    /// bytes. The copy stops on a character boundary so a multibyte GBK
+    /// character is never split in the adapter's UTF-8 view.
+    pub fn set_status(&mut self, text: &str) {
+        const LIMIT: usize = 0x64;
+        let mut end = text.len().min(LIMIT);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        self.status.clear();
+        self.status.push_str(&text[..end]);
     }
 
     /// `ground + 0x4704c`, as `0x422d0e` frame 1 leaves it.
@@ -147,7 +170,12 @@ impl Ground {
     }
 
     /// Rebuild a snapshot's ground block; the caller bounds the record count.
-    pub(crate) fn from_parts(state: [u8; 3], scalars: [i32; 3], records: Vec<Record>) -> Self {
+    pub(crate) fn from_parts(
+        state: [u8; 3],
+        scalars: [i32; 3],
+        status: String,
+        records: Vec<Record>,
+    ) -> Self {
         Self {
             second_button: state[0],
             omake_button: state[1],
@@ -155,6 +183,7 @@ impl Ground {
             at_4704c: scalars[0],
             at_47298: scalars[1],
             at_475fc: scalars[2],
+            status,
             records,
         }
     }

@@ -202,7 +202,8 @@ pub const INVENTORY: &[Call] = &[
         0x407af0,
         "Key hold count",
         Handled,
-        "`vm::Machine` input block `+0x2c`; the `+0x14` gate lock reads 0",
+        "`vm::Machine` input block `+0x2c`; the `0x407dd0` MessageWnd confirm and the `+0x14` \
+         gate lock read the same word",
         "0x31",
     ),
     call(
@@ -211,8 +212,9 @@ pub const INVENTORY: &[Call] = &[
         0x41ed84,
         "Key trigger state",
         Handled,
-        "`vm::Machine` input block `+0x28`; the `+0x14` gate lock reads 0",
-        "0x75",
+        "`vm::Machine` input block `+0x28`; the `0x407dd0` MessageWnd confirm and the `+0x14` \
+         gate lock read the same word",
+        "0x31 0x75",
     ),
     call(
         "_AgsKeyWheel",
@@ -274,8 +276,9 @@ pub const INVENTORY: &[Call] = &[
         0x4042c9,
         "Play a wave file",
         Handled,
-        "`Command::PlayAudio` channel 1 with `se%03d.wav`",
-        "0x42",
+        "`Command::PlayAudio` channel 1 with `se%03d.wav`; the `0x31` MessageWnd plays the \
+         `0x32` voice (`!stem` -> `<stem>.aog`) on the same channel",
+        "0x31 0x42",
     ),
     call(
         "_AgsSoundWavePlayPermitOff",
@@ -328,7 +331,8 @@ pub const INVENTORY: &[Call] = &[
         0x405fec,
         "Create a sprite from text",
         Recorded,
-        "text layout belongs to the shared text service; operands open",
+        "the `0x31` message window publishes shared `Visual::Text` nodes; the native GDI sprite \
+         call itself and its dialogue-window caller stay open",
         "0x52 0x53",
     ),
     call(

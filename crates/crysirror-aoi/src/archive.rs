@@ -119,8 +119,9 @@ pub struct Script {
     pub code: Arc<[u8]>,
     /// String heap entries in native order, kept as raw bytes.
     ///
-    /// `Dragon.exe` points a `char*` table at these (`0x4028a0`); the encoding
-    /// is Shift-JIS for this profile but no transcoding decision is made here.
+    /// `Dragon.exe` points a `char*` table at these (`0x4028a0`). The retail
+    /// copy's non-ASCII strings are GBK (see [`Self::text`]); the raw bytes
+    /// stay here so no decision is lost.
     pub strings: Vec<Arc<[u8]>>,
 }
 
@@ -159,11 +160,17 @@ impl Script {
         })
     }
 
-    /// Lossy UTF-8 view of one heap entry, for names and diagnostics.
+    /// GBK view of one heap entry, for names, message text and diagnostics.
+    ///
+    /// The retail copy's non-ASCII strings are GBK: all 31,273 of them decode
+    /// with `encoding_rs::GBK` and zero replacement errors, while Shift-JIS
+    /// fails on 22,834 (03.13 measurement over the same read-only copy). The
+    /// raw bytes stay in [`Self::strings`]; this view is what the shared text
+    /// service receives.
     pub fn text(&self, index: u32) -> Option<String> {
         self.strings
             .get(index as usize)
-            .map(|raw| String::from_utf8_lossy(raw).into_owned())
+            .map(|raw| encoding_rs::GBK.decode(raw).0.into_owned())
     }
 
     /// File name of the BOX8 container this script was opened from.
@@ -296,6 +303,26 @@ impl Mount {
             Some(source) => self.mounted_path(name, source),
             None => VfsPath::new(Capability::Asset, &name.replace('\\', "/"))
                 .with_context(|| format!("audio path for {name}")),
+        }
+    }
+
+    /// Capability path for a `MessageWnd` voice reference (`0x32`'s second
+    /// string).
+    ///
+    /// The operand spells the voice channel marker `!` plus the wave stem
+    /// (`ev0002.txt` carries `!EA0773`); the retail `voiceD.vfs` holds the
+    /// same stem as `EA0773.aog` and no entry carries the `!` spelling. A
+    /// name without the marker is resolved as spelled through
+    /// [`Self::audio_path`]. This is the naming rule the retail data
+    /// exhibits; the loader code that applies it was not decoded (03.13).
+    pub fn voice_path(&self, name: &str) -> Result<VfsPath> {
+        match name.strip_prefix('!') {
+            Some(stem) => self
+                .audio_path(&format!("{stem}.aog"))
+                .with_context(|| format!("voice {name} as {stem}.aog")),
+            None => self
+                .audio_path(name)
+                .with_context(|| format!("voice {name}")),
         }
     }
 

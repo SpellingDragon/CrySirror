@@ -30,8 +30,10 @@
 
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::path::{Mount as Capability, VfsPath};
-use crysirror_core::service::HostServices;
-use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, Visual, VisualNode};
+use crysirror_core::service::{HostServices, SIMPLE_TEXT_LAYOUT};
+use crysirror_core::state::{
+    AudioVoice, ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode,
+};
 
 use crate::archive::Mount;
 use crate::ui::{Ground, MenuAction, UiPanel};
@@ -663,6 +665,268 @@ impl OfficeTask {
             opened,
         }
     }
+}
+
+/// `MessageWnd` confirmation masks (`0x407dd0`): `_AgsKeyTrg & 0x1403` or
+/// `_AgsKeyCnt & 0x1002` closes the window (03.13 design gate §5).
+pub const MESSAGE_TRG_MASK: u64 = 0x1403;
+pub const MESSAGE_CNT_MASK: u64 = 0x1002;
+
+/// `interp+0x118 >= 0x0a` (`0x403ff1`): the choice table holds ten entries.
+pub const CHOICE_LIMIT: usize = 10;
+
+/// AGS rasterizes text through GDI (`CreateFontA`/`ExtTextOutA`) with the
+/// 「黑体/宋体」 table at `AGS.dll:0x10027bf8/0x10027c08`; the game ships no
+/// font asset. The adapter hands the native face name to the shared text
+/// service, which resolves it against the host catalogue — no GDI port.
+/// Which of the two faces a draw picks is not decoded (03.13 design gate §7).
+pub const MESSAGE_FACE: &str = "SimHei";
+pub const MESSAGE_FONT_SIZE: u16 = 16;
+
+/// Model geometry for the undecoded `MessageWnd` rectangle (03.13 design gate
+/// §7 leaves the five sprites and their extents open): a bottom strip of the
+/// 640×480 screen, one 24 px row per buffered line. This is the adapter's
+/// model, not the native rectangle.
+pub const MESSAGE_LEFT: i32 = 16;
+pub const MESSAGE_WIDTH: u32 = 608;
+pub const MESSAGE_FIRST_LINE_Y: i32 = 336;
+pub const MESSAGE_LINE_HEIGHT: i32 = 24;
+
+/// `OfficeTarget` status strip (`0x420259`/`0x420290`), modelled the same way:
+/// the native `_AgsSpriteCreatText` rectangle is not decoded.
+pub const STATUS_LEFT: i32 = 16;
+pub const STATUS_TOP: i32 = 456;
+pub const STATUS_WIDTH: u32 = 608;
+pub const STATUS_HEIGHT: u32 = 24;
+
+/// One `0x33` option: the restore address and the two tagged values stored in
+/// `interp+0xf0`/`+0x11c`/`+0x144` (three parallel arrays, bound 10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Choice {
+    /// The u32 operand: the code address the option resumes at.
+    pub address: u32,
+    /// `interp+0x11c`, absent → 0.
+    pub v2: i32,
+    /// `interp+0x144`, absent → 1.
+    pub v3: i32,
+    /// Option text; `0x33` appends it to the shared buffer with `<u>` markers.
+    pub text: String,
+}
+
+/// The `MessageWnd` task `0x31` allocates: `0x407af0` with init `0x407d14`,
+/// teardown `0x407ca4`, size `0xe4`.
+///
+/// The window takes the accumulated text buffer, the speaker and voice
+/// strings and the `0x33` choice table when it opens; the confirmation masks
+/// close it and the script continues at the `0x31` instruction's follower.
+pub struct MessageTask {
+    /// `code_base + cursor - 1` (`0x403df3`): the interpreter cursor is
+    /// already past the opcode, so this is the `0x31` offset. The retail
+    /// `pro00` has the `0x31` at `0x18d`, the first option target at `0x18e`
+    /// and the fall-through at `0x18e` too, so resuming at the follower is
+    /// the frozen "按恢复地址续跑".
+    restore: u32,
+    /// `ground+0x47601`, "the text is displayed": the adapter renders the
+    /// whole buffer at open (no typewriter timing is established), so the
+    /// first confirmation closes the window.
+    displayed: bool,
+    /// Scene ids of the published rows, removed at teardown.
+    visuals: Vec<u32>,
+    /// Buffer markup, `<u>`+line+`</u>` segments in native order.
+    markup: String,
+    /// Display rows (the `<u>` wrappers stripped), for the shared text service.
+    lines: Vec<String>,
+    speaker: Option<String>,
+    voice: Option<String>,
+    choices: Vec<Choice>,
+}
+
+impl MessageTask {
+    /// `0x31`/`0x407af0`: publish the buffered rows through the shared text
+    /// service and play the `0x32` voice.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        mount: &Mount,
+        restore: u32,
+        markup: String,
+        lines: Vec<String>,
+        speaker: Option<String>,
+        voice: Option<String>,
+        choices: Vec<Choice>,
+        next_visual: &mut u32,
+    ) -> Result<Self> {
+        let mut rows: Vec<&str> = Vec::with_capacity(lines.len() + 1);
+        if let Some(speaker) = &speaker {
+            rows.push(speaker);
+        }
+        rows.extend(lines.iter().map(String::as_str));
+        let mut visuals = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            let id = *next_visual;
+            *next_visual += 1;
+            let y = MESSAGE_FIRST_LINE_Y
+                .saturating_add((index as i32).saturating_mul(MESSAGE_LINE_HEIGHT));
+            let node = VisualNode {
+                z: 10,
+                visual: Visual::Text(TextRun {
+                    text: (*row).to_string(),
+                    font: MESSAGE_FACE.to_string(),
+                    size_px: MESSAGE_FONT_SIZE,
+                    bounds: Rect {
+                        x: MESSAGE_LEFT,
+                        y,
+                        width: MESSAGE_WIDTH,
+                        height: MESSAGE_LINE_HEIGHT as u32,
+                    },
+                    color: Color([255, 255, 255, 255]),
+                    layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            visuals.push(id);
+        }
+        if let Some(voice) = &voice {
+            match mount.voice_path(voice) {
+                Ok(asset) => host.submit(
+                    client,
+                    &[Command::PlayAudio {
+                        channel: 1,
+                        voice: AudioVoice {
+                            asset,
+                            looping: false,
+                            gain_milli: 1000,
+                        },
+                    }],
+                )?,
+                Err(error) => log::warn!(
+                    "aoi message: voice {voice} does not resolve ({error:#}); the window opens \
+                     without it"
+                ),
+            }
+        }
+        Ok(Self {
+            restore,
+            displayed: true,
+            visuals,
+            markup,
+            lines,
+            speaker,
+            voice,
+            choices,
+        })
+    }
+
+    /// The `0x31` instruction offset the window resumes from.
+    pub fn restore(&self) -> u32 {
+        self.restore
+    }
+
+    /// `ground+0x47601`: the text is fully displayed.
+    pub fn displayed(&self) -> bool {
+        self.displayed
+    }
+
+    /// Buffer markup in native order (`<u>`+line+`</u>` per `0x30`/`0x33`).
+    pub fn markup(&self) -> &str {
+        &self.markup
+    }
+
+    /// Display rows the shared text service received.
+    pub fn lines(&self) -> &[String] {
+        &self.lines
+    }
+
+    pub fn speaker(&self) -> Option<&str> {
+        self.speaker.as_deref()
+    }
+
+    pub fn voice(&self) -> Option<&str> {
+        self.voice.as_deref()
+    }
+
+    /// The `0x33` table (three parallel native arrays, model in one row each).
+    pub fn choices(&self) -> &[Choice] {
+        &self.choices
+    }
+
+    pub(crate) fn visuals(&self) -> &[u32] {
+        &self.visuals
+    }
+
+    /// `0x407dd0`: `_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002` confirms;
+    /// the `+0x14` gate lock swallows both readings through [`InputState`].
+    pub fn confirmed(&self, input: &InputState) -> bool {
+        self.displayed
+            && (input.trg() & MESSAGE_TRG_MASK != 0 || input.cnt() & MESSAGE_CNT_MASK != 0)
+    }
+
+    /// Teardown `0x407ca4`: the window's rows leave the scene.
+    pub fn close(self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if self.visuals.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<Command> = self
+            .visuals
+            .iter()
+            .map(|id| Command::RemoveVisual { id: *id })
+            .collect();
+        Ok(host.submit(client, &batch)?)
+    }
+
+    /// Rebuild a snapshot's window; `vm::Machine::restore` validated it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_parts(
+        restore: u32,
+        displayed: bool,
+        visuals: Vec<u32>,
+        markup: String,
+        lines: Vec<String>,
+        speaker: Option<String>,
+        voice: Option<String>,
+        choices: Vec<Choice>,
+    ) -> Self {
+        Self {
+            restore,
+            displayed,
+            visuals,
+            markup,
+            lines,
+            speaker,
+            voice,
+            choices,
+        }
+    }
+}
+
+/// `0x420290` (`OfficeTarget`): the `0x81` status message becomes a text
+/// sprite. AGS creates it through `_AgsSpriteCreatText` (GDI), which adopt
+/// must not port; the adapter publishes a shared-text node under one scene id
+/// instead, so a second `0x81` replaces the first.
+pub fn publish_status(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    text: &str,
+    id: u32,
+) -> Result<()> {
+    let node = VisualNode {
+        z: 11,
+        visual: Visual::Text(TextRun {
+            text: text.to_string(),
+            font: MESSAGE_FACE.to_string(),
+            size_px: MESSAGE_FONT_SIZE,
+            bounds: Rect {
+                x: STATUS_LEFT,
+                y: STATUS_TOP,
+                width: STATUS_WIDTH,
+                height: STATUS_HEIGHT,
+            },
+            color: Color([255, 255, 255, 255]),
+            layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+        }),
+    };
+    Ok(host.submit(client, &[Command::PutVisual { id, node }])?)
 }
 
 /// Decode one title entry through the shared decoder and submit its node.
