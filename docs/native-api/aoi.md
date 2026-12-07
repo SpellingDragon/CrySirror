@@ -19,7 +19,8 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
 | Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
 | Syscall surface | `syscalls::draw_image` for `0x52`/`0x53` (shared `aoi/iph`), BGM/SE for `0x40`–`0x42`; territory `0x50`/`0x51` recorded as unmapped | draw returns a decoded `ImageSurface`; unmapped calls are listed, never dropped |
-| Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (opens `pro.box/pro00.txt`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd`/`OmkMain` fail by name |
+| Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd`/`OmkMain` fail by name |
+| Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel, `0x41f74d` numeric slot script | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0; HUD/poll chain open |
 | Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | 未知 — only size and head bytes are recorded | 未知 |
 
 ### Denominators
@@ -392,17 +393,73 @@ machine refuses it by name instead of picking one reading.
 ### `0x38`/`0x39` calling convention (static + behaviour)
 
 `0x402334(work, name, a, b)` is the shared script opener: when `name` carries
-`0xffff0000` it is a numeric id resolved through `0x402472`; otherwise
+`0xffff0000` it is a numeric id resolved through `0x402472` (`gw+0x3204 +
+id*0x18`, `_AoiMathLimit(0x1d,0,id)` accepts 0..29); otherwise
 `0x4024b7(work, name, a, out)` walks the BOX8 index at position `a` and returns
 the script body. `0x4040dc` passes `(src, op2_name, op1_number, 0)`, so
-`0x38 <entry index> <"container.box">` opens a script task. Of the 208 retail
-calls, 141 carry a container name and 67 omit it; when the name is absent the
-native passes the interpreter context as a `char*`, which no BOX8 open can
-resolve, so those are recorded and no task starts. Behaviour evidence: the entry
-script's `0x38` opens `box.vfs/open.box/open00.txt`.
+`0x38 <entry index> <"container.box">` opens a script task.
+
+**Correction (03.12, 2026-12-07):** the absent container operand is not an
+unresolvable pointer. `0x4040dc` passes the interpreter state block pointer as
+the name when the second operand is `0x01`; that block's first `0x18` bytes
+hold the container file name (`0x4028ec` `_AoiFilePathFileName` -> `0x4028fd`
+`strncpy` -> `0x4399f0`), copied into the child task's work block by
+`0x402334`. So `0x38 <idx> absent` opens **the current script's container**
+entry `<idx>`. Evidence chain `0x4040dc` -> `0x402334` -> `0x4024b7` ->
+`0x4399f0`; `pro00.txt`'s conditional opens (`pro.box` entries 3/2/1) and
+`open00.txt`'s `0x38 1 absent` (`open.box/open01.txt`) really open. The
+earlier "the name never resolves" reading is superseded.
+
+A zeroed or `*`-prefixed container name does not open (`0x40239a`–`0x4023b1`),
+which is a native no-op, not a fabricated task.
 
 `0x39` (`0x4041e8`) calls `0x401f90(src, ctx)` for the name and reopens it; one
 occurrence in the whole copy, recorded.
+
+### `GameStart` is a three-frame task chain (static, 03.12)
+
+`0x422ce0(arg)` calls `_AgsTaskAllocChild@20(init=0x422d0e, teardown=0,
+size=4, "GameStart", &out)` and stores `arg` in the task block. Frames:
+
+| Frame | RVA | Static behaviour | Adapter |
+| --- | --- | --- | --- |
+| 1 | `0x422d0e` | `arg != 0` (new game, `-1`): `0x422db0` clears the `0x11114` dwords from `ground+0x33a0` (the 500×`0x1e8` record table and the state behind it), stores `ground+0x4704c=0x0a`, `+0x47298=2`, `+0x475fc=1`, then `_AgsTaskChangeNext(0x422d72)`. `arg == 0` (load): only `+0x475fc=1`, `+0x47602=1`, next `0x422d62` (no script open) | `vm::Machine::begin_new_game` resets the session ground block and stores the three scalars |
+| 2 | `0x422d72` | `_AgsTaskGroundWorkGet`, then `0x402334(work, "pro.box", 0, 0)` opens `pro.box/pro00.txt` as a child task (`0x4024b7`, `_AgsTaskAllocChild("Event", 0x204)`), next `0x422d62` | `begin_new_game` replaces the script task with `pro00.txt` |
+| 3 | `0x422d62` | `call 0x41f175` allocates `Office`, then `_AgsTaskFree` frees `GameStart` (`0x422d6a`) | `vm::Machine::begin_office` |
+
+`pro00` running off its code section does **not** end the session: the
+`Office` task owns it and the ground block stays live. The earlier adapter
+model ("GameStart = read `pro00` and run it to `finished`") is superseded.
+
+### `Office` is the in-game main screen (static, 03.12)
+
+`0x41f175` calls `_AgsTaskAllocChild(init=0x41f1ac, teardown=0x41f19b,
+size=0x240, "Office", &out)`.
+
+- Init `0x41f1ac`: `_AgsTerritoryCreat(0x280,0x1e0)` (640×480) +
+  `_AgsTerritoryActiveSet` + `_AgsTerritoryPaint(..., "ofc_a00.iph")` +
+  `_AgsTerritoryChangeEffect(0xb,0xffff)`;
+  `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)` stored at
+  `work+0x1ec`; `ofc_b00..b09` (`0x448438` is `ofc_b%02d.iph`, i ∈ 0..9):
+  `_AgsSpriteCreatFile` → `work+4+i*4`, `_AgsSpritePossoffsetSet(sprite,0,0x1e0)`,
+  `_MTaskAgsexButtonEntrySp`, `0x4211c0(sprite,i+0x28)`; conditional
+  `ofc_c00..c08`/`ofc_a01..a03` state sprites; next `0x41f74d`.
+- Second frame `0x41f74d`: `0x42322b` clamps the economy fields
+  (`ground+0x46e64`/`+0x46e60` to `0..0xbebc200`, `+0x46e6c` to `0..0x3e8`);
+  when `ground+0x47602 == 0` it clears `ground+0x46f1c..` and two `0x50`-dword
+  tables; both branches then call `0x402334(ground+0x478b8 处句柄,
+  0xffff0000, 0, 0)`. `pro00.txt`'s `0x4a 0 "ev0000.box"` fills slot 0, so this
+  frame opens `ev0000.box` entry 0 = `ev0000.txt`. Next `0x41f8ba` (HUD
+  `0x422e0a` `%+010d`/`%+10d`, `_CTaskWait(0)`) and the button poll chain
+  (`0x41fbf9`→`0x41fc92`, `work+0x2c` → `0x424013(1)` `SystemWnd`).
+- `ofc_*` lives in `chip.vfs` (27 names, unique; `ofc_a00.iph` 244,716 B,
+  decodes to 640×480 16-bit). This retail copy carries `ofc_b00..b08` but no
+  `ofc_b09`, so a missing `ofc_b*` is named and skipped; a missing
+  `ofc_a00.iph` fails by name.
+
+Adapter status: the init frame and the numeric-slot second frame are
+implemented; the economy clamps, the HUD and the button poll chain stay open
+(`vm::Machine::office_second` records the poll chain once in the log).
 
 ### `0x07` wait unit (tick, 03.11)
 

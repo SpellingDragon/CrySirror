@@ -697,10 +697,14 @@ fn aoi_real_se_names_resolve_to_their_archive() {
 
 /// The same hand-over against the retail copy, gated on `AOI_CENSUS_GAME`.
 ///
-/// The copy is read, never written: the entry script is the native boot's
-/// `pro.box/pro00.txt` (`0x422d72`) and the title chain paints the first of
-/// the `Title` task's literal pool (`0x469b4`). Recorded dimensions:
-/// `docs/validation/aoi.md` — `tit_a00.iph`, 640x1440.
+/// The copy is read, never written. The boot script here is a retail script
+/// that ends immediately (`end000.box/end000.txt` is two `0x06`), because a
+/// 03.12 finding fixes `pro.box/pro00.txt` as the `GameStart` script, not a
+/// boot: the native startup chains the `Title` task without running a script,
+/// so the adapter's boot script only has to run off its code section. The
+/// title chain then paints the first of the `Title` task's literal pool
+/// (`0x469b4`). Recorded dimensions: `docs/validation/aoi.md` — `tit_a00.iph`,
+/// 640x1440.
 #[test]
 fn aoi_native_title_after_real_entry_halt() {
     let dir = match crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME")) {
@@ -712,8 +716,8 @@ fn aoi_native_title_after_real_entry_halt() {
     };
     let config = Config {
         root: dir.display().to_string(),
-        container: crysirror_aoi::native::BOOT_CONTAINER.to_string(),
-        entry: crysirror_aoi::native::BOOT_ENTRY.to_string(),
+        container: "end000.box".to_string(),
+        entry: "end000.txt".to_string(),
     };
     let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail copy");
     let mut host = RecordingHost::new();
@@ -820,6 +824,7 @@ fn title_menu_fixture(tag: &str) -> PathBuf {
             ("tit_a04.iph", &flat),
             ("pro.box", &pro_box),
             ("game.iph", &flat),
+            ("ofc_a00.iph", &flat),
         ],
     )
 }
@@ -921,34 +926,44 @@ fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
         .expect("the poll segment dispatches GameStart");
     assert_eq!(
         yielded,
-        VmYield::Halted,
-        "GameStart ran pro.box/pro00.txt to its end in the dispatch step"
+        VmYield::WaitForInput,
+        "03.12: the GameStart hand-over keeps the session alive, not {:?}",
+        yielded
     );
     assert!(
         vm.machine().script().label.contains("pro.box"),
         "the GameStart script is the one running: {}",
         vm.machine().script().label
     );
-    let last_visual = host
+    let visuals: Vec<String> = host
         .commands()
         .iter()
-        .rev()
-        .find_map(|command| match command {
+        .filter_map(|command| match command {
             Command::PutVisual { node, .. } => match &node.visual {
                 Visual::Sprite(sprite) => Some(sprite.asset.relative().to_string()),
                 _ => None,
             },
             _ => None,
-        });
-    assert_eq!(
-        last_visual.as_deref(),
-        Some("__aoi/test/game.iph"),
-        "GameStart's first frame reached the presenter"
+        })
+        .collect();
+    assert!(
+        visuals.iter().any(|asset| asset == "__aoi/test/game.iph"),
+        "GameStart's first frame reached the presenter: {visuals:?}"
+    );
+    assert!(
+        visuals
+            .iter()
+            .any(|asset| asset == "__aoi/test/ofc_a00.iph"),
+        "the Office init drew the in-game territory: {visuals:?}"
+    );
+    assert!(
+        vm.machine().office().is_some(),
+        "the GameStart chain allocated the Office task"
     );
     eprintln!(
-        "aoi native: first entry dispatched GameStart, {} drew {}",
+        "aoi native: first entry dispatched GameStart, {} drew {} and the office territory",
         vm.machine().script().label,
-        last_visual.as_deref().unwrap_or("none")
+        "__aoi/test/game.iph"
     );
     assert_eq!(vm.last_error(), None);
     fs::remove_dir_all(&dir).ok();
@@ -1121,7 +1136,8 @@ fn aoi_halted_input_consumes_pointer_and_key_masks() {
     assert_eq!(
         vm.step(&mut host, click, 16)
             .expect("the same click dispatches once the lock clears"),
-        VmYield::Halted
+        VmYield::WaitForInput,
+        "03.12: the GameStart hand-over keeps the session alive"
     );
     assert!(
         vm.machine().script().label.contains("pro.box"),
@@ -1131,13 +1147,319 @@ fn aoi_halted_input_consumes_pointer_and_key_masks() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// A BOX8 container holding several `AOIEV8` entries, in index order.
+fn box_container_entries(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = entries
+        .iter()
+        .map(|(_, body)| body.iter().map(|byte| byte ^ BOX8_XOR_KEY).collect())
+        .collect();
+    let mut container = Vec::new();
+    container.extend_from_slice(b"AOIBOX8\0");
+    put_u32(&mut container, entries.len() as u32);
+    container.extend_from_slice(&[0u8; 4]);
+    let mut offset = 16 + 24 * entries.len() as u32;
+    for ((entry, _), body) in entries.iter().zip(&bodies) {
+        let mut name = [0u8; 16];
+        name[..entry.len()].copy_from_slice(entry.as_bytes());
+        container.extend_from_slice(&name);
+        put_u32(&mut container, offset);
+        put_u32(&mut container, body.len() as u32);
+        offset += body.len() as u32;
+    }
+    for body in &bodies {
+        container.extend_from_slice(body);
+    }
+    container
+}
+
+/// The 03.12 fixture: a halting boot script, the title chain's entries, a
+/// four-entry `pro.box`, an `ev0000.box` and every `ofc_*` entry the Office
+/// frame names.
+///
+/// `pro00.txt` registers `ev0000.box` in slot 0 (`0x4a 0 "ev0000.box"`), then
+/// opens `pro.box` entry 1 with an absent container (`0x38 1 absent`), which
+/// is `pro01.txt` because the current script lives in `pro.box`.
+fn main_flow_fixture(tag: &str, with_office_entry: bool) -> PathBuf {
+    let boot = [0x01u8];
+    let scroll = iph_body(2, 3, &[0x7c00u16; 6]);
+    let flat = iph_body(2, 2, &[0x7c00u16; 4]);
+    // `0x4a <slot 0> <text 0 "ev0000.box">`, `0x38 <entry 1> <absent>`.
+    let mut pro00 = vec![0x4a, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00];
+    pro00.extend_from_slice(&[0x38, 0x10, 0x01, 0x00, 0x00, 0x00, 0x01]);
+    let pro00 = script_body(&pro00, &["ev0000.box"]);
+    // `0x05`, `0x52 <text 0 "pro01.iph"> <0> <0> <5>`: one draw, then the end.
+    let mut pro01 = vec![0x05, 0x52, 0x04, 0x00, 0x00];
+    for value in [0u32, 0, 5] {
+        pro01.push(0x10);
+        pro01.extend_from_slice(&value.to_le_bytes());
+    }
+    let pro01 = script_body(&pro01, &["pro01.iph"]);
+    let pro02 = script_body(&[0x06], &[]);
+    let pro03 = script_body(&[0x06], &[]);
+    let pro_box = box_container_entries(&[
+        ("pro00.txt", pro00),
+        ("pro01.txt", pro01),
+        ("pro02.txt", pro02),
+        ("pro03.txt", pro03),
+    ]);
+    // `ev0000.txt`: `0x05`, `0x52 <text 0 "slot.iph"> <0> <0> <6>`.
+    let mut event = vec![0x05, 0x52, 0x04, 0x00, 0x00];
+    for value in [0u32, 0, 6] {
+        event.push(0x10);
+        event.extend_from_slice(&value.to_le_bytes());
+    }
+    let event = script_body(&event, &["slot.iph"]);
+    let ev_box = box_container_entries(&[("ev0000.txt", event)]);
+    let mut extra: Vec<(&str, &[u8])> = vec![
+        ("tit_a00.iph", &scroll),
+        ("tit_b00.iph", &flat),
+        ("tit_b01.iph", &flat),
+        ("tit_a01.iph", &flat),
+        ("tit_a02.iph", &flat),
+        ("tit_a03.iph", &flat),
+        ("tit_a04.iph", &flat),
+        ("pro.box", &pro_box),
+        ("ev0000.box", &ev_box),
+        ("pro01.iph", &flat),
+        ("slot.iph", &flat),
+    ];
+    if with_office_entry {
+        extra.push(("ofc_a00.iph", &flat));
+    }
+    for entry in crysirror_aoi::native::OFFICE_PANEL {
+        extra.push((entry, &flat));
+    }
+    game_dir_with(tag, &boot, &[], &extra)
+}
+
+/// Boot a fixture, reach the title poll segment and clear the recorded title
+/// visuals so the dispatch step can be inspected alone.
+fn boot_to_poll(vm: &mut crysirror_aoi::AoiVm, host: &mut RecordingHost) {
+    assert_eq!(
+        vm.step(host, NO_INPUT, 8)
+            .expect("the halting entry script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(vm, host);
+    host.take();
+}
+
+/// `0x422ce0`: `GameStart` is a three-frame chain, and the session survives
+/// the `pro00` script ending.
+///
+/// The fixture's title poll dispatches `GameStart`; frame 1 resets the ground
+/// block, frame 2 opens `pro.box/pro00.txt`, frame 3 allocates `Office`. The
+/// `pro00` script registers `ev0000.box` in slot 0 and opens `pro01.txt`
+/// through an absent container (the current container, `pro.box`); the Office
+/// init paints the 640×480 territory with `ofc_a00.iph` and binds the
+/// `ofc_b00..b09` panel, and the Office second frame resolves `0xffff0000`
+/// through the slot table to `ev0000.box/ev0000.txt`. Every image reaches the
+/// host through the shared `aoi/iph` decoder, and the session stays up
+/// (`WaitForInput`) instead of halting.
+#[test]
+fn aoi_game_start_hands_over_to_office_and_first_scene() {
+    let dir = main_flow_fixture("main-flow", true);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    boot_to_poll(&mut vm, &mut host);
+
+    let click = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    let yielded = vm
+        .step(&mut host, click, 64)
+        .expect("the poll segment dispatches GameStart");
+    assert_eq!(
+        yielded,
+        VmYield::WaitForInput,
+        "the session survives the pro00 halt, not {:?}",
+        yielded
+    );
+    assert!(
+        !vm.machine().halted() || vm.machine().office().is_some(),
+        "the hand-over left the session with a task"
+    );
+
+    // Frame 1: the ground reset and the three stores.
+    let ground = vm.machine().ground();
+    assert!(
+        ground.records().is_empty(),
+        "0x422d0e clears the record table: {:?}",
+        ground.records()
+    );
+    assert_eq!(ground.at_4704c(), 0x0a, "ground+0x4704c");
+    assert_eq!(ground.at_47298(), 2, "ground+0x47298");
+    assert_eq!(ground.at_475fc(), 1, "ground+0x475fc");
+
+    // Frames 2 and 3 plus the Office second frame.
+    assert!(
+        vm.machine()
+            .opened()
+            .iter()
+            .any(|label| label.ends_with("pro.box/pro01.txt")),
+        "0x38 1 absent opened the current container's entry 1: {:?}",
+        vm.machine().opened()
+    );
+    assert!(
+        vm.machine()
+            .opened()
+            .iter()
+            .any(|label| label.ends_with("ev0000.box/ev0000.txt")),
+        "the numeric slot opened ev0000.box entry 0: {:?}",
+        vm.machine().opened()
+    );
+    assert!(
+        vm.machine()
+            .slots()
+            .get(&0)
+            .is_some_and(|name| name == "ev0000.box"),
+        "pro00's 0x4a wrote slot 0: {:?}",
+        vm.machine().slots()
+    );
+    let office = vm.machine().office().expect("the Office task runs");
+    assert_eq!(
+        office.phase(),
+        crysirror_aoi::native::OfficePhase::Waiting,
+        "the second frame chained to the (open) poll segment"
+    );
+    assert_eq!(
+        office.entries().len(),
+        crysirror_aoi::native::OFFICE_PANEL.len(),
+        "the init bound every ofc_b00..b09 panel entry"
+    );
+    assert!(office.opened(), "the second frame opened its slot script");
+    assert_eq!(office.entries()[0].slot, 0x28);
+    assert_eq!(
+        office.entries().last().map(|entry| entry.slot),
+        Some(0x31),
+        "0x4211c0 binds i + 0x28"
+    );
+
+    // The first in-game frame reached the presenter through the shared
+    // decoder, together with the slot script's and the absent-container
+    // script's draws.
+    let visuals: Vec<(String, u32, u32)> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some((
+                    sprite.asset.relative().to_string(),
+                    sprite.bounds.width,
+                    sprite.bounds.height,
+                )),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        visuals
+            .iter()
+            .any(|(asset, width, height)| asset == "__aoi/test/ofc_a00.iph"
+                && (*width, *height) == (640, 480)),
+        "the 640x480 territory carries ofc_a00.iph: {visuals:?}"
+    );
+    assert!(
+        visuals
+            .iter()
+            .any(|(asset, _, _)| asset == "__aoi/test/pro01.iph"),
+        "pro01.txt's draw reached the presenter: {visuals:?}"
+    );
+    assert!(
+        visuals
+            .iter()
+            .any(|(asset, _, _)| asset == "__aoi/test/slot.iph"),
+        "ev0000.txt's draw reached the presenter: {visuals:?}"
+    );
+    eprintln!(
+        "aoi native: GameStart handed over to Office, {} visuals, opened {:?}",
+        visuals.len(),
+        vm.machine().opened()
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A missing `ofc_a00.iph` fails by name, never as an empty session.
+///
+/// The hand-over freed the title task and started `pro00`; when the Office
+/// init cannot open the 640×480 territory entry, the dispatch step fails with
+/// the entry's name, no in-game visual is published, and the session ends
+/// (a second step is `Halted`, not a live empty loop).
+#[test]
+fn aoi_game_start_missing_office_entry_fails_by_name() {
+    let dir = main_flow_fixture("main-flow-missing", false);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    boot_to_poll(&mut vm, &mut host);
+
+    let click = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    let error = vm
+        .step(&mut host, click, 64)
+        .expect_err("a missing office territory entry must not open an empty session");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("ofc_a00.iph"),
+        "the failure names the missing entry: {text}"
+    );
+    // `pro00`'s own draws before the hand-over are real; no in-game Office
+    // frame (territory or panel) is published for the refused hand-over.
+    let office_visuals: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite.asset.relative()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .filter(|asset| asset.contains("ofc_") || asset.ends_with("/slot.iph"))
+        .collect();
+    assert!(
+        office_visuals.is_empty(),
+        "no office frame is published for a refused hand-over: {office_visuals:?}"
+    );
+    assert!(
+        vm.last_error()
+            .is_some_and(|recorded| recorded.contains("ofc_a00.iph")),
+        "the session keeps the named failure: {:?}",
+        vm.last_error()
+    );
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the session is over, not silently empty"),
+        VmYield::Halted
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+///
 /// A title menu command before the panel is assembled fails by name.
 ///
-/// `0x70` writes a ground record row (`ground+0x33a0`); the record table and
-/// the panel are the `Title` task's work block in this adapter, so a script
-/// that reaches the command before that task ran has no table to touch. The
-/// refusal names the opcode and the missing panel instead of inventing an
-/// empty table or advancing silently.
+/// `0x70` writes a ground record row (`ground+0x33a0`); the record table is
+/// the session's ground block but the opcode acts in a menu context the
+/// `Title` assembly creates, so a script that reaches the command before that
+/// task ran has no context to touch. The refusal names the opcode and the
+/// missing panel instead of inventing an empty table or advancing silently.
 #[test]
 fn aoi_menu_command_before_panel_build_fails_visibly() {
     // `0x70 <text 0> <imm 1> <imm 2> <imm 3>`.

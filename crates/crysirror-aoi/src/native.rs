@@ -1,9 +1,9 @@
-//! The native task layer above the scripts: `GameStart` and `Title`.
+//! The native task layer above the scripts: `GameStart`, `Title` and `Office`.
 //!
 //! `0x409d32` calls `_AgsTaskAllocChild@20(work, "Title", 0x60, 0x409d74, &out)`
 //! and the title images live in that routine's literal pool (`0x469b4`–`0x46b44`),
-//! which no script string heap references. This module reproduces the two
-//! native tasks that a boot needs, in the order the binary starts them:
+//! which no script string heap references. This module reproduces the native
+//! tasks that a boot needs, in the order the binary starts them:
 //!
 //! 1. `GameStart` — `0x422ce0` allocates the task and `0x422d72` calls
 //!    `0x402334(work, "pro.box", 0, 0)`, so [`game_start`] opens
@@ -13,7 +13,12 @@
 //!    scroll `0x409d92`, background `0x409eaf`, assembly `0x409f11` and poll
 //!    `0x40a1a9`. [`TitleTask`] is that chain: one segment step per host frame,
 //!    the scroll repainting the same `PutVisual` id with `PointAdjust(0, n*10)`
-//!    until `PointGetY >= 0x1e0` (480 px, 48 frames).
+//!    until `PointGetY >= 0x1e0` (480 px, 48 frames);
+//! 3. `Office` — `0x41f175` allocates it after `GameStart`'s third frame; the
+//!    init `0x41f1ac` draws the 640×480 territory with `ofc_a00.iph` and binds
+//!    the `ofc_b00..b09` panel, and `0x41f74d` opens the numeric slot script
+//!    (`pro00`'s `0x4a 0 "ev0000.box"` -> `ev0000.txt`). [`OfficeTask`] is
+//!    that task through its second frame.
 //!
 //! The assembly creates `tit_a01`..`a04`, adds `tit_a02` only when
 //! `ground+0x19e == 0` and `tit_a05` only when `ground+0x1a1 != 0`, and skips
@@ -23,7 +28,7 @@
 //! segment dispatches the hit entry's action; only `GameStart` and
 //! `_AgsexSystemEnd` have a host meaning here, the other three fail by name.
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::path::{Mount as Capability, VfsPath};
 use crysirror_core::service::HostServices;
 use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, Visual, VisualNode};
@@ -222,7 +227,6 @@ pub fn boot_title(
 /// The `Title` task's four-segment chain, one segment step per host frame.
 pub struct TitleTask {
     phase: TitlePhase,
-    ground: Ground,
     panel: UiPanel,
     territory: Territory,
     /// `PointAdjust` frames executed, 48 when the scroll ends.
@@ -252,7 +256,6 @@ impl TitleTask {
         let asset = mount.asset_path(&frame.entry)?;
         Ok(Self {
             phase: TitlePhase::Scroll,
-            ground: Ground::default(),
             panel: UiPanel::default(),
             territory: Territory {
                 id,
@@ -275,14 +278,6 @@ impl TitleTask {
         self.scroll_frames
     }
 
-    pub fn ground(&self) -> &Ground {
-        &self.ground
-    }
-
-    pub fn ground_mut(&mut self) -> &mut Ground {
-        &mut self.ground
-    }
-
     pub fn panel(&self) -> &UiPanel {
         &self.panel
     }
@@ -300,13 +295,11 @@ impl TitleTask {
         phase: TitlePhase,
         scroll_frames: u32,
         territory: Territory,
-        ground: Ground,
         panel: UiPanel,
         dispatched: Option<MenuAction>,
     ) -> Self {
         Self {
             phase,
-            ground,
             panel,
             territory,
             scroll_frames,
@@ -315,6 +308,10 @@ impl TitleTask {
     }
 
     /// Run one frame of the segment the chain is in.
+    ///
+    /// The ground block is the session's (`vm::Machine`), not the task's:
+    /// the assembly reads `ground+0x19e`/`+0x1a1` and the background
+    /// `ground+0x58`, exactly as `0x409f11`/`0x409eaf` read the shared block.
     pub fn tick(
         &mut self,
         input: &InputState,
@@ -322,6 +319,7 @@ impl TitleTask {
         mount: &Mount,
         client: ClientId,
         next_id: &mut u32,
+        ground: &mut Ground,
     ) -> Result<TitleTick> {
         match self.phase {
             TitlePhase::Scroll => {
@@ -354,7 +352,7 @@ impl TitleTask {
             }
             TitlePhase::Background => {
                 // `0x409eaf`: the pair is selected by ground+0x58 (0/1/2).
-                let entry = format!("tit_b{}0.iph", self.ground.scenery());
+                let entry = format!("tit_b{}0.iph", ground.scenery());
                 submit_entry(host, mount, client, &entry, 0, 0, 1, *next_id)?;
                 *next_id += 1;
                 self.phase = TitlePhase::Assemble;
@@ -362,14 +360,14 @@ impl TitleTask {
             }
             TitlePhase::Assemble => {
                 // `0x409f11`: scene backdrop, the five buttons, the panel.
-                let entry = format!("tit_b{}1.iph", self.ground.scenery());
+                let entry = format!("tit_b{}1.iph", ground.scenery());
                 submit_entry(host, mount, client, &entry, 0, 0, 1, *next_id)?;
                 *next_id += 1;
                 let mut cursor = 0i32;
                 for (entry, action) in TITLE_BUTTONS {
                     let enabled = match action {
-                        MenuAction::GameSave => self.ground.second_button_enabled(),
-                        MenuAction::OmkMain => self.ground.omake_button_enabled(),
+                        MenuAction::GameSave => ground.second_button_enabled(),
+                        MenuAction::OmkMain => ground.omake_button_enabled(),
                         _ => true,
                     };
                     if !enabled {
@@ -410,6 +408,259 @@ impl TitleTask {
                 self.dispatched = Some(action);
                 Ok(TitleTick::Dispatched(action))
             }
+        }
+    }
+}
+
+/// The `Office` task: the in-game main screen `0x41f175` allocates.
+///
+/// `0x41f175` calls `_AgsTaskAllocChild(init=0x41f1ac, teardown=0x41f19b,
+/// 0x240, "Office", &out)`. `0x41f1ac` creates the 640×480 territory, paints
+/// `ofc_a00.iph` into it, adds the `ofc_b00..b09` button sprites to the panel
+/// (`ofc_b%02d.iph`, `0x448438`) and chains to `0x41f74d`.
+///
+/// The second frame `0x41f74d` opens `0x402334(..., 0xffff0000, 0, 0)`, the
+/// numeric slot name resolved through `0x402472`; `pro00`'s `0x4a 0
+/// "ev0000.box"` therefore makes it open `ev0000.box/ev0000.txt`. The HUD and
+/// button-poll segments after it stay open (design gate §7): they are named
+/// once in the log, not faked.
+pub const OFFICE_WIDTH: u32 = 0x280;
+pub const OFFICE_HEIGHT: u32 = 0x1e0;
+/// Entry the init paints (`_AgsTerritoryPaint(..., "ofc_a00.iph")`).
+pub const OFFICE_BACKGROUND: &str = "ofc_a00.iph";
+/// `ofc_b%02d.iph` for `i` in `0..=9` (`0x448438`).
+pub const OFFICE_PANEL: [&str; 10] = [
+    "ofc_b00.iph",
+    "ofc_b01.iph",
+    "ofc_b02.iph",
+    "ofc_b03.iph",
+    "ofc_b04.iph",
+    "ofc_b05.iph",
+    "ofc_b06.iph",
+    "ofc_b07.iph",
+    "ofc_b08.iph",
+    "ofc_b09.iph",
+];
+/// `_AgsSpritePossoffsetSet(sprite, 0, 0x1e0)` applied to every panel sprite.
+pub const OFFICE_PANEL_OFFSET_Y: i32 = 0x1e0;
+/// `0x4211c0(sprite, i + 0x28)` binds panel slot `i`.
+pub const OFFICE_PANEL_SLOT_BASE: u8 = 0x28;
+
+/// One `ofc_b*` panel entry the init bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfficeEntry {
+    /// Panel slot `0x4211c0` bound (`i + 0x28`).
+    pub slot: u8,
+    pub sprite: String,
+    /// Decoded surface extent; the only geometry the shared decoder provides.
+    pub extent: Rect,
+}
+
+/// Which Office frame runs next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OfficePhase {
+    /// `0x41f1ac`: territory, background and panel.
+    Init,
+    /// `0x41f74d`: economy clamps, the numeric slot script, HUD and poll.
+    Second,
+    /// The button-poll chain (`0x41fbf9`...) stays open; the session idles.
+    Waiting,
+}
+
+impl OfficePhase {
+    pub fn code(self) -> u8 {
+        match self {
+            Self::Init => 0,
+            Self::Second => 1,
+            Self::Waiting => 2,
+        }
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        match code {
+            0 => Some(Self::Init),
+            1 => Some(Self::Second),
+            2 => Some(Self::Waiting),
+            _ => None,
+        }
+    }
+}
+
+/// The `Office` task's model: what its init drew and bound.
+pub struct OfficeTask {
+    phase: OfficePhase,
+    /// Scene id of the 640×480 territory the init created.
+    territory: u32,
+    entries: Vec<OfficeEntry>,
+    /// Panel entries the copy does not carry. The retail `chip.vfs` holds
+    /// `ofc_b00..b08` but no `ofc_b09`, so a missing `ofc_b*` is a named
+    /// omission, not a failure.
+    missing: Vec<String>,
+    /// Whether the second frame's numeric slot script opened.
+    opened: bool,
+}
+
+impl OfficeTask {
+    /// `0x41f1ac`: draw the territory and bind the present `ofc_b*` sprites.
+    ///
+    /// Fails by name when `ofc_a00.iph` is missing or undecodable: the frame
+    /// the game opens with must never be an empty session. `ofc_b*` entries
+    /// are optional (the retail copy lacks `ofc_b09`).
+    pub fn start(
+        host: &mut dyn HostServices,
+        client: ClientId,
+        mount: &Mount,
+        next_id: &mut u32,
+    ) -> Result<Self> {
+        let bytes = mount
+            .read(OFFICE_BACKGROUND)
+            .with_context(|| format!("Office territory entry {OFFICE_BACKGROUND}"))?;
+        let asset = mount
+            .asset_path(OFFICE_BACKGROUND)
+            .with_context(|| format!("Office territory asset {OFFICE_BACKGROUND}"))?;
+        let surface = crate::media::load_image(OFFICE_BACKGROUND, &bytes)
+            .with_context(|| format!("Office territory entry {OFFICE_BACKGROUND}"))?;
+        ensure!(
+            surface.width > 0 && surface.height > 0,
+            "Office territory entry {OFFICE_BACKGROUND} decoded to an empty surface"
+        );
+        let territory = *next_id;
+        *next_id += 1;
+        let node = VisualNode {
+            z: 0,
+            visual: Visual::Sprite(Sprite {
+                asset,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: OFFICE_WIDTH,
+                    height: OFFICE_HEIGHT,
+                },
+                tint: Color([255, 255, 255, 255]),
+            }),
+        };
+        host.submit(
+            client,
+            &[Command::PutVisual {
+                id: territory,
+                node,
+            }],
+        )?;
+        // `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)`,
+        // `_AgsTerritoryChangeEffect(0xb,0xffff)` and the conditional
+        // `ofc_a01..a03`/`ofc_c00..c08` status sprites are not modelled here;
+        // the first game frame does not depend on them (design gate §6).
+        log::warn!(
+            "aoi office: panel sounds se003.wav/se004a.wav, transition 0xb and the \
+             ofc_a*/ofc_c* status sprites are recorded without a dispatch"
+        );
+        let mut entries = Vec::new();
+        let mut missing = Vec::new();
+        for (index, entry) in OFFICE_PANEL.iter().enumerate() {
+            let bytes = match mount.read(entry) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    missing.push(entry.to_string());
+                    continue;
+                }
+            };
+            let asset = mount
+                .asset_path(entry)
+                .with_context(|| format!("Office panel asset {entry}"))?;
+            let surface = crate::media::load_image(entry, &bytes)
+                .with_context(|| format!("Office panel entry {entry}"))?;
+            let id = *next_id;
+            *next_id += 1;
+            let node = VisualNode {
+                z: 1,
+                visual: Visual::Sprite(Sprite {
+                    asset,
+                    bounds: Rect {
+                        x: 0,
+                        y: OFFICE_PANEL_OFFSET_Y,
+                        width: surface.width,
+                        height: surface.height,
+                    },
+                    tint: Color([255, 255, 255, 255]),
+                }),
+            };
+            host.submit(client, &[Command::PutVisual { id, node }])?;
+            entries.push(OfficeEntry {
+                slot: OFFICE_PANEL_SLOT_BASE.saturating_add(index as u8),
+                sprite: entry.to_string(),
+                extent: Rect {
+                    x: 0,
+                    y: OFFICE_PANEL_OFFSET_Y,
+                    width: surface.width,
+                    height: surface.height,
+                },
+            });
+        }
+        if !missing.is_empty() {
+            log::warn!(
+                "aoi office: the copy does not carry panel entr{} {}; the panel holds {}/{}",
+                if missing.len() == 1 { "y" } else { "ies" },
+                missing.join(", "),
+                entries.len(),
+                OFFICE_PANEL.len()
+            );
+        }
+        Ok(Self {
+            phase: OfficePhase::Second,
+            territory,
+            entries,
+            missing,
+            opened: false,
+        })
+    }
+
+    pub fn phase(&self) -> OfficePhase {
+        self.phase
+    }
+
+    pub fn territory(&self) -> u32 {
+        self.territory
+    }
+
+    pub fn entries(&self) -> &[OfficeEntry] {
+        &self.entries
+    }
+
+    pub fn missing(&self) -> &[String] {
+        &self.missing
+    }
+
+    /// Whether `0x41f74d` opened its numeric slot script.
+    pub fn opened(&self) -> bool {
+        self.opened
+    }
+
+    /// `0x41f74d` chained to the button poll: the poll chain's segments are
+    /// not decoded (design gate §7), so the task idles instead of faking one.
+    pub(crate) fn enter_waiting(&mut self, opened: bool) {
+        self.opened = opened;
+        self.phase = OfficePhase::Waiting;
+        log::warn!(
+            "aoi office: the HUD numbers (`0x422e0a`) and the button poll chain \
+             (`0x41fbf9` -> `0x41fc92`) are not modelled; the session idles after the \
+             second frame"
+        );
+    }
+
+    /// Rebuild a snapshot's Office task; `vm::Machine::restore` validated it.
+    pub(crate) fn from_parts(
+        phase: OfficePhase,
+        territory: u32,
+        entries: Vec<OfficeEntry>,
+        missing: Vec<String>,
+        opened: bool,
+    ) -> Self {
+        Self {
+            phase,
+            territory,
+            entries,
+            missing,
+            opened,
         }
     }
 }

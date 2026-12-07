@@ -165,6 +165,18 @@ impl Script {
             .get(index as usize)
             .map(|raw| String::from_utf8_lossy(raw).into_owned())
     }
+
+    /// File name of the BOX8 container this script was opened from.
+    ///
+    /// `0x4024b7` inlines that name into the first `0x18` bytes of the
+    /// interpreter state block (`0x4028ec` `_AoiFilePathFileName`, `0x4028fd`
+    /// `strncpy`, `0x4399f0`), which is what `0x4040dc` passes to `0x402334`
+    /// when `0x38`'s container operand is absent. The label carries the same
+    /// fact: its last path component before the entry.
+    pub fn container(&self) -> Option<&str> {
+        let (directory, _) = self.label.rsplit_once('/')?;
+        Some(directory.rsplit('/').next().unwrap_or(directory))
+    }
 }
 
 /// Where an entry came from, so a lookup failure names both sides.

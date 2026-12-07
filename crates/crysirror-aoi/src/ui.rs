@@ -44,7 +44,13 @@ pub struct Record {
     pub attributes: [u8; 3],
 }
 
-/// The title task's ground work block.
+/// The ground work block: the 500-row record table and the scalars the
+/// `GameStart` task writes into it.
+///
+/// The block is the session's, not the title task's: `0x422d0e` frame 1
+/// clears it at `ground+0x33a0` on a new game, the title assembly reads
+/// `+0x19e`/`+0x1a1`/`+0x58`, and `0x70`/`0x71`/`0x77` act on the table. The
+/// `Title` task borrows it while it runs; `vm::Machine` owns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Ground {
     /// `ground + 0x19e`: zero creates the second title button (`0x409f11`).
@@ -53,6 +59,13 @@ pub struct Ground {
     omake_button: u8,
     /// `ground + 0x58`: the scenery pair 0/1/2, derived from `+0x1ce`/`+0x1cf`.
     scenery: u8,
+    /// `ground + 0x4704c`: `0x422d0e` frame 1 stores `0x0a` on a new game.
+    /// No consumer is decoded in this leaf; the value is carried as written.
+    at_4704c: i32,
+    /// `ground + 0x47298`: the same frame stores `2`.
+    at_47298: i32,
+    /// `ground + 0x475fc`: the same frame stores `1`.
+    at_475fc: i32,
     records: Vec<Record>,
 }
 
@@ -66,8 +79,38 @@ impl Default for Ground {
             second_button: 0,
             omake_button: 0,
             scenery: 0,
+            at_4704c: 0,
+            at_47298: 0,
+            at_475fc: 0,
             records: Vec::new(),
         }
+    }
+}
+
+impl Ground {
+    /// `0x422d0e` frame 1 (`arg == -1`): `0x422db0` clears the `0x11114`
+    /// dwords from `ground+0x33a0` — the 500-row record table and the state
+    /// behind it — then stores `0x0a`/`2`/`1` at the three scalars.
+    pub fn reset_for_new_game(&mut self) {
+        self.records.clear();
+        self.at_4704c = 0x0a;
+        self.at_47298 = 2;
+        self.at_475fc = 1;
+    }
+
+    /// `ground + 0x4704c`, as `0x422d0e` frame 1 leaves it.
+    pub fn at_4704c(&self) -> i32 {
+        self.at_4704c
+    }
+
+    /// `ground + 0x47298`, as `0x422d0e` frame 1 leaves it.
+    pub fn at_47298(&self) -> i32 {
+        self.at_47298
+    }
+
+    /// `ground + 0x475fc`, as `0x422d0e` frame 1 leaves it.
+    pub fn at_475fc(&self) -> i32 {
+        self.at_475fc
     }
 }
 
@@ -97,12 +140,21 @@ impl Ground {
         [self.second_button, self.omake_button, self.scenery]
     }
 
+    /// The three `0x422d0e` scalars, in address order (`+0x4704c`,
+    /// `+0x47298`, `+0x475fc`).
+    pub(crate) fn scalars(&self) -> [i32; 3] {
+        [self.at_4704c, self.at_47298, self.at_475fc]
+    }
+
     /// Rebuild a snapshot's ground block; the caller bounds the record count.
-    pub(crate) fn from_state(state: [u8; 3], records: Vec<Record>) -> Self {
+    pub(crate) fn from_parts(state: [u8; 3], scalars: [i32; 3], records: Vec<Record>) -> Self {
         Self {
             second_button: state[0],
             omake_button: state[1],
             scenery: state[2],
+            at_4704c: scalars[0],
+            at_47298: scalars[1],
+            at_475fc: scalars[2],
             records,
         }
     }

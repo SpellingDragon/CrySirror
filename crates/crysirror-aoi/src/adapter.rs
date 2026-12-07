@@ -7,16 +7,16 @@
 //! as `Command::PutVisual` after the shared `aoi/iph` decoder ran, and audio as
 //! `Command::PlayAudio`/`StopAudio`.
 //!
-//! The boot path is the native one measured for SP.1: `0x422ce0` allocates the
-//! `GameStart` task and `0x422d72` calls `0x402334(work, "pro.box", 0, 0)`, so
-//! the configured container/entry pair is what a `crysirror play` boot opens.
-//! The title is a native task (`0x409d51`), not a script draw: once that script
-//! runs off its code section, [`AoiVm::step`] allocates [`crate::native::TitleTask`]
-//! and drives its four-segment chain (scroll, background, assembly, poll) one
-//! frame per call, consuming the host `InputFrame` through the machine's
-//! AGS.dll input block. A menu dispatch either opens the `GameStart` script in
-//! the same step, ends the session (`_AgsexSystemEnd`) or fails by name — no
-//! sub-task that has no host mapping is faked.
+//! The boot path is the native one measured for SP.1: a configured boot script
+//! runs first, and once it runs off its code section [`AoiVm::step`] allocates
+//! [`crate::native::TitleTask`] and drives its four-segment chain one frame per
+//! call. A `GameStart` dispatch is the native three-frame chain (`0x422d0e`
+//! reset, `0x422d72` opens `pro.box/pro00.txt`, `0x422d62` allocates the
+//! `Office` task and frees `GameStart`); the [`crate::native::OfficeTask`]
+//! init draws the in-game frame and its second frame opens the numeric slot
+//! script (`ev0000.box/ev0000.txt`). A script task running off its code
+//! section never ends the session; only `_AgsexSystemEnd` or a named failure
+//! does. No sub-task that has no host mapping is faked.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -121,10 +121,15 @@ impl AoiVm {
 
     /// `0x40a1a9`: dispatch the poll segment's hit entry.
     ///
-    /// `GameStart` (`0x422ce0`) opens `pro.box/pro00.txt` through the same
-    /// mount a script call uses and runs it in this step, so the first game
-    /// frame reaches the presenter; `_AgsexSystemEnd` ends the session. The
-    /// other three slots have no host behaviour and fail by name.
+    /// `GameStart` (`0x422ce0`) is the native three-frame chain: frame 1
+    /// (`0x422d0e`) resets the ground block, frame 2 (`0x422d72`) opens
+    /// `pro.box/pro00.txt` as the script task and frame 3 (`0x422d62`)
+    /// allocates the `Office` task and frees `GameStart`. The `Office` init
+    /// frame then draws the in-game screen and the second frame opens the
+    /// numeric slot script (`ev0000.box/ev0000.txt`). A script task running
+    /// off its code section no longer ends the session: `Office` owns it.
+    /// `_AgsexSystemEnd` ends the session; the other three slots have no host
+    /// behaviour and fail by name.
     fn dispatch(
         &mut self,
         action: crate::ui::MenuAction,
@@ -134,32 +139,46 @@ impl AoiVm {
     ) -> crysirror_core::Result<VmYield> {
         match action {
             crate::ui::MenuAction::GameStart => {
-                let script = crate::native::game_start(&self.mount).map_err(|error| {
-                    let text = format!("{error:#}");
-                    self.last_error = Some(text);
-                    vm_error(error)
-                })?;
-                self.machine = Machine::load(script).map_err(|error| {
-                    let text = format!("{error:#}");
-                    self.last_error = Some(text);
-                    vm_error(error)
-                })?;
-                let outcome = self
-                    .machine
-                    .step(host, input, budget.max(1), &self.mount, self.client)
-                    .map_err(|error| {
+                let outcome = (|| -> anyhow::Result<VmYield> {
+                    let script = crate::native::game_start(&self.mount)?;
+                    // Frames 1 and 2: the new-game reset and the pro00 task.
+                    self.machine.begin_new_game(script)?;
+                    let _ =
+                        self.machine
+                            .step(host, input, budget.max(1), &self.mount, self.client)?;
+                    // Frame 3: allocate `Office` (init `0x41f1ac` draws the
+                    // first in-game frame) and free `GameStart`.
+                    self.machine.begin_office(host, &self.mount, self.client)?;
+                    // `0x41f74d`: the numeric slot script.
+                    let opened = self.machine.office_second(&self.mount)?;
+                    if opened {
+                        let outcome = self.machine.step(
+                            host,
+                            input,
+                            budget.max(1),
+                            &self.mount,
+                            self.client,
+                        )?;
+                        if outcome == VmYield::Halted {
+                            return Ok(VmYield::WaitForInput);
+                        }
+                        return Ok(outcome);
+                    }
+                    Ok(VmYield::WaitForInput)
+                })();
+                match outcome {
+                    Ok(outcome) => Ok(outcome),
+                    Err(error) => {
                         let text = format!("{error:#}");
                         self.last_error = Some(text);
-                        vm_error(error)
-                    })?;
-                if outcome == VmYield::Halted {
-                    self.finished = true;
+                        // The title is gone once `GameStart` dispatched; a
+                        // hand-over that failed leaves no task to drive, so
+                        // the session ends with the named error instead of an
+                        // empty live session.
+                        self.finished = true;
+                        Err(vm_error(error))
+                    }
                 }
-                Ok(if self.finished {
-                    VmYield::Halted
-                } else {
-                    outcome
-                })
             }
             crate::ui::MenuAction::SystemEnd => {
                 self.finished = true;
@@ -190,7 +209,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        2
+        3
     }
 
     fn step(
@@ -202,28 +221,47 @@ impl VmAdapter for AoiVm {
         if self.finished {
             return Ok(VmYield::Halted);
         }
-        // The `GameStart` script is over: the `Title` task owns the session.
-        // One call is one frame of its chain, so the host pumps input at its
-        // own frame rate and the poll segment sees the same pointer/keys.
+        // A script task that ran off its code section does not end the
+        // session any more (03.12): before the title it hands over to the
+        // `Title` task, and after the title menu the `Office` task owns the
+        // session.
         if self.machine.halted() {
-            if !self.machine.has_title() {
-                self.finished = true;
-                return Ok(VmYield::Halted);
+            if self.machine.has_title() {
+                // The `GameStart` script is over: the `Title` task owns the
+                // session. One call is one frame of its chain, so the host
+                // pumps input at its own frame rate and the poll segment sees
+                // the same pointer/keys.
+                let tick = self
+                    .machine
+                    .title_step(host, input, &self.mount, self.client)
+                    .map_err(|error| {
+                        let text = format!("{error:#}");
+                        self.last_error = Some(text);
+                        vm_error(error)
+                    })?;
+                return match tick {
+                    crate::native::TitleTick::Waiting => Ok(VmYield::WaitForInput),
+                    crate::native::TitleTick::Dispatched(action) => {
+                        self.dispatch(action, host, input, budget)
+                    }
+                };
             }
-            let tick = self
-                .machine
-                .title_step(host, input, &self.mount, self.client)
-                .map_err(|error| {
-                    let text = format!("{error:#}");
-                    self.last_error = Some(text);
-                    vm_error(error)
-                })?;
-            return match tick {
-                crate::native::TitleTick::Waiting => Ok(VmYield::WaitForInput),
-                crate::native::TitleTick::Dispatched(action) => {
-                    self.dispatch(action, host, input, budget)
-                }
-            };
+            if !self.title_begun {
+                // The boot script ended where the native boot chains the
+                // `Title` task, so this is the one hand-over: the scroll paint
+                // goes out here and the session stays up.
+                self.machine
+                    .begin_title(host, &self.mount, self.client)
+                    .map_err(|error| {
+                        let text = format!("{error:#}");
+                        self.last_error = Some(text);
+                        vm_error(error)
+                    })?;
+                self.title_begun = true;
+                return Ok(VmYield::WaitForInput);
+            }
+            // 03.12: a script task's end is not the session's end.
+            return Ok(VmYield::WaitForInput);
         }
         let outcome = self
             .machine
@@ -233,27 +271,23 @@ impl VmAdapter for AoiVm {
                 self.last_error = Some(text);
                 vm_error(error)
             })?;
-        if outcome != VmYield::Halted {
-            return Ok(outcome);
+        if outcome == VmYield::Halted {
+            if !self.title_begun {
+                self.machine
+                    .begin_title(host, &self.mount, self.client)
+                    .map_err(|error| {
+                        let text = format!("{error:#}");
+                        self.last_error = Some(text);
+                        vm_error(error)
+                    })?;
+                self.title_begun = true;
+            }
+            // A script that ran out after the title menu dispatched is the
+            // script task ending, not the session: the `Office` task and the
+            // ground block stay live.
+            return Ok(VmYield::WaitForInput);
         }
-        if self.title_begun {
-            // A script that ran out after the title menu dispatched is the end
-            // of this session, not a second boot.
-            self.finished = true;
-            return Ok(VmYield::Halted);
-        }
-        // `GameStart` ended where the native boot chains the next task, so this
-        // is the one hand-over: the title task starts (its scroll paint goes
-        // out here) and the session stays up.
-        self.machine
-            .begin_title(host, &self.mount, self.client)
-            .map_err(|error| {
-                let text = format!("{error:#}");
-                self.last_error = Some(text);
-                vm_error(error)
-            })?;
-        self.title_begun = true;
-        Ok(VmYield::WaitForInput)
+        Ok(outcome)
     }
 
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
@@ -279,6 +313,12 @@ impl VmAdapter for AoiVm {
             "counters": self.machine.counters().len(),
             "flags": self.machine.flags().len(),
             "title": self.machine.title().map(|title| format!("{:?}", title.phase())),
+            "office": self.machine.office().map(|office| format!("{:?}", office.phase())),
+            "ground": {
+                "at_4704c": self.machine.ground().at_4704c(),
+                "at_47298": self.machine.ground().at_47298(),
+                "at_475fc": self.machine.ground().at_475fc(),
+            },
             "wait": self.machine.wait().map(|wait| wait.counter),
             "error": self.last_error,
         }))

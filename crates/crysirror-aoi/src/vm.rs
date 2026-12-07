@@ -64,9 +64,9 @@ use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
 
 use crate::archive::{Mount, Script};
-use crate::native::{Territory, TitlePhase, TitleTask, TitleTick};
+use crate::native::{OfficePhase, OfficeTask, Territory, TitlePhase, TitleTask, TitleTick};
 use crate::syscalls::{self, DrawCall};
-use crate::ui::{MenuAction, PANEL_SLOTS, RECORD_SLOTS};
+use crate::ui::{Ground, MenuAction, PANEL_SLOTS, RECORD_SLOTS};
 
 /// `_CTaskWait@16(v,0x1403,0x2000,2)`: the trigger mask (`_AgsKeyTrg`, `+0x28`).
 pub const WAIT_TRG_MASK: u64 = 0x1403;
@@ -371,7 +371,20 @@ pub struct Machine {
     wait: Option<Wait>,
     /// The native `Title` task once the boot script hands over.
     title: Option<TitleTask>,
-    /// Scene id the next `PutVisual` takes; the title territory reuses its id.
+    /// The native `Office` task once `GameStart` hands the session over.
+    office: Option<OfficeTask>,
+    /// The ground work block: the record table and the scalars `GameStart`
+    /// frame 1 resets (the `Title` task borrows it while it runs).
+    ground: Ground,
+    /// `true` once the `Title` assembly (`0x409f11`) ran in this session.
+    ///
+    /// The record-table opcodes (`0x70`/`0x71`/`0x77`) act in a menu context
+    /// that the title build creates; the fact survives the title task itself
+    /// (it is freed on `GameStart`), because in-game scripts such as `pro01`
+    /// reach `0x70` after the title handed over.
+    menu_ready: bool,
+    /// Scene id the next `PutVisual` takes; the title and office tasks reuse
+    /// the same counter so a scene id is never published twice.
     next_visual: u32,
 }
 
@@ -509,6 +522,9 @@ impl Machine {
             input: InputState::default(),
             wait: None,
             title: None,
+            office: None,
+            ground: Ground::default(),
+            menu_ready: false,
             next_visual: 1,
         })
     }
@@ -543,9 +559,12 @@ impl Machine {
         self.frames.len()
     }
 
-    /// True once the outermost frame ran off its code section, exactly as the
-    /// native `GameStart` task ends: the script is over and the session belongs
-    /// to whichever native task the boot allocated next.
+    /// True once the outermost script frame ran off its code section.
+    ///
+    /// A native script task ending is not the session ending: before the title
+    /// the adapter chains the `Title` task, and after the title menu the
+    /// `Office` task keeps the session (03.12 removed the "halt means
+    /// finished" exit).
     pub fn halted(&self) -> bool {
         self.halted
     }
@@ -613,6 +632,17 @@ impl Machine {
         self.title.is_some()
     }
 
+    /// The native `Office` task, once `GameStart` handed the session over.
+    pub fn office(&self) -> Option<&OfficeTask> {
+        self.office.as_ref()
+    }
+
+    /// The ground work block (`ground+0x33a0` record table, `+0x4704c`/
+    /// `+0x47298`/`+0x475fc` and the title's `+0x19e`/`+0x1a1`/`+0x58`).
+    pub fn ground(&self) -> &Ground {
+        &self.ground
+    }
+
     /// `0x409d51`: allocate the `Title` task after the boot script halted.
     ///
     /// Its first frame is the scroll segment's paint, so the caller yields
@@ -649,7 +679,116 @@ impl Machine {
         self.input.pump(input);
         let block = self.input;
         let title = self.title.as_mut().context("no title task is running")?;
-        title.tick(&block, host, mount, client, &mut self.next_visual)
+        let tick = title.tick(
+            &block,
+            host,
+            mount,
+            client,
+            &mut self.next_visual,
+            &mut self.ground,
+        )?;
+        if self
+            .title
+            .as_ref()
+            .is_some_and(|title| title.panel().assembled())
+        {
+            self.menu_ready = true;
+        }
+        Ok(tick)
+    }
+
+    /// `0x422ce0(-1)` frames 1 and 2: the new-game reset and the `pro00`
+    /// child script.
+    ///
+    /// Frame 1 (`0x422d0e`, `arg != 0`) clears `ground+0x33a0` and stores the
+    /// three scalars; frame 2 (`0x422d72`) calls `0x402334(work, "pro.box",
+    /// 0, 0)`, which starts `pro.box/pro00.txt` as a child task. The `Title`
+    /// task the poll dispatched from is freed (`0x40a1d9` `_AgsTaskFree`), so
+    /// it no longer exists and the session's ground block passes to the new
+    /// script task.
+    pub fn begin_new_game(&mut self, script: Script) -> Result<()> {
+        ensure!(
+            !script.code.is_empty(),
+            "{}: empty code section",
+            script.label
+        );
+        self.ground.reset_for_new_game();
+        self.title = None;
+        self.office = None;
+        self.wait = None;
+        self.stack.clear();
+        self.frames = vec![Frame {
+            script,
+            pc: 0,
+            unit: 0,
+        }];
+        self.halted = false;
+        Ok(())
+    }
+
+    /// `0x41f175` frame 3: allocate the `Office` task after `GameStart` frame
+    /// 3 and free `GameStart` itself (there is no `GameStart` object left in
+    /// this adapter; [`AoiVm::dispatch`] is it).
+    pub fn begin_office(
+        &mut self,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<()> {
+        ensure!(self.office.is_none(), "the office task already started");
+        let task = OfficeTask::start(host, client, mount, &mut self.next_visual)?;
+        self.office = Some(task);
+        Ok(())
+    }
+
+    /// `0x41f74d`: the second Office frame.
+    ///
+    /// It clamps the economy fields (not modelled), then calls
+    /// `0x402334(work, 0xffff0000, 0, 0)`: the numeric name resolves through
+    /// `0x402472` to `gw+0x3204 + id*0x18`, so `pro00`'s `0x4a 0
+    /// "ev0000.box"` makes this frame open `ev0000.box/ev0000.txt`. The HUD
+    /// and poll segments behind it stay open (design gate §7).
+    pub fn office_second(&mut self, mount: &Mount) -> Result<bool> {
+        let opened = self.open_numeric_script(0xffff_0000, 0, mount)?;
+        let office = self.office.as_mut().context("no office task is running")?;
+        office.enter_waiting(opened);
+        Ok(opened)
+    }
+
+    /// `0x402472`: a `0xffff0000`-form script name resolved through the slot
+    /// table `gw+0x3204`, clamped to `0..=29` by `_AoiMathLimit(0x1d, 0, id)`.
+    ///
+    /// `0x402334` then opens the slot name through `0x4024b7`; a zeroed or
+    /// `*`-prefixed slot name does not open (`0x40239a`–`0x4023b1`), which is
+    /// a native no-op rather than a fabricated script task.
+    pub fn open_numeric_script(&mut self, name: u32, entry: usize, mount: &Mount) -> Result<bool> {
+        ensure!(
+            name >> 16 == 0xffff,
+            "{name:#010x} is not a 0xffff0000-form numeric script name"
+        );
+        let slot = (name & 0xffff).min(29);
+        let Some(container) = self.slots.get(&slot).cloned() else {
+            return Ok(false);
+        };
+        if container.is_empty() || container.starts_with('*') {
+            return Ok(false);
+        }
+        let script = mount.script_at(&container, entry).with_context(|| {
+            format!(
+                "numeric script name {name:#010x} resolves to slot {slot} `{container}`, \
+                 entry {entry}"
+            )
+        })?;
+        let resume = self.frame().pc;
+        self.opened.push(script.label.clone());
+        self.stack.push(resume);
+        self.frames.push(Frame {
+            script,
+            pc: 0,
+            unit: 0,
+        });
+        self.halted = false;
+        Ok(true)
     }
 
     /// Run up to `budget` instructions or until a wait/halt.
@@ -902,16 +1041,16 @@ impl Machine {
                             other => other.number("a record attribute", opcode, unit, pc)?.get(),
                         };
                     }
-                    self.menu_mut(opcode, unit, pc)?
-                        .ground_mut()
-                        .insert(name, raw, opcode, unit, pc)?;
+                    self.menu(opcode, unit, pc)?;
+                    self.ground_mut().insert(name, raw, opcode, unit, pc)?;
                 }
                 0x71 => {
                     // `0x4188d2`: count the rows carrying this name.
                     let name = self.operand(opcode, unit, pc)?;
                     let name = self.text_of(name, "the record name", opcode, unit, pc)?;
                     let destination = self.operand(opcode, unit, pc)?;
-                    let count = self.menu(opcode, unit, pc)?.ground().count(&name);
+                    self.menu(opcode, unit, pc)?;
+                    let count = self.ground.count(&name);
                     self.store_number(destination, count as i32);
                 }
                 0x77 => {
@@ -924,7 +1063,8 @@ impl Machine {
                         self.operand(opcode, unit, pc)?,
                         self.operand(opcode, unit, pc)?,
                     ];
-                    let values = match self.menu(opcode, unit, pc)?.ground().attributes(&name) {
+                    self.menu(opcode, unit, pc)?;
+                    let values = match self.ground.attributes(&name) {
                         Some(attributes) => [
                             i32::from(attributes[0]),
                             i32::from(attributes[1]),
@@ -1042,32 +1182,28 @@ impl Machine {
         })
     }
 
-    /// The title menu the record opcodes act on.
+    /// Gate for the record-table opcodes: the `Title` panel must have been
+    /// assembled in this session.
     ///
-    /// The record table and the panel are the `Title` task's work block in this
-    /// adapter, so a script that reaches `0x70`/`0x71`/`0x77` before that task
-    /// assembled the panel has no table to touch. That is a named refusal, not
-    /// a silent no-op and not a fabricated empty table.
-    fn menu(&self, opcode: u8, unit: u32, pc: usize) -> Result<&TitleTask> {
-        match self.title.as_ref() {
-            Some(title) if title.panel().assembled() => Ok(title),
-            _ => bail!(
-                "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) is a title menu command, but \
-                 no title panel is assembled in this session (`_MTaskAgsexButtonEntrySp`, \
-                 ground+0x33a0)"
-            ),
+    /// The record table itself is the session's ground block, and the fact
+    /// that the title assembly built the panel survives the title task's own
+    /// free (in-game `pro01` reaches `0x70` after `GameStart`). A script that
+    /// reaches `0x70`/`0x71`/`0x77` before the title assembly ran has no menu
+    /// context to act in; that is a named refusal, not a silent no-op and not
+    /// a fabricated empty table.
+    fn menu(&self, opcode: u8, unit: u32, pc: usize) -> Result<()> {
+        if self.menu_ready {
+            return Ok(());
         }
+        bail!(
+            "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) is a title menu command, but \
+             no title panel is assembled in this session (`_MTaskAgsexButtonEntrySp`, \
+             ground+0x33a0)"
+        )
     }
 
-    fn menu_mut(&mut self, opcode: u8, unit: u32, pc: usize) -> Result<&mut TitleTask> {
-        match self.title.as_mut() {
-            Some(title) if title.panel().assembled() => Ok(title),
-            _ => bail!(
-                "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) is a title menu command, but \
-                 no title panel is assembled in this session (`_MTaskAgsexButtonEntrySp`, \
-                 ground+0x33a0)"
-            ),
-        }
+    fn ground_mut(&mut self) -> &mut Ground {
+        &mut self.ground
     }
 
     /// `0x0a`: two established forms, one named refusal.
@@ -1116,10 +1252,18 @@ impl Machine {
 
     /// `0x38`: `0x402334(src, name, entry, 0)` opens the box entry as a task.
     ///
-    /// 141 of the 208 retail calls name a container; the remaining 67 omit it,
-    /// and the native then passes the interpreter context pointer as the file
-    /// name (its first byte is never a valid container, so the open fails and
-    /// no task starts). Those are recorded instead of fabricated.
+    /// The container operand has three established forms (03.12 design gate):
+    ///
+    /// * a string (`0x04`) names the container directly;
+    /// * `0xffff0000`-form numbers resolve through `0x402472` to the slot
+    ///   table (`gw+0x3204 + id*0x18`, `id` clamped to `0..=29`);
+    /// * absent passes the interpreter state block (`0x4040dc` ->
+    ///   `0x402334`); its first `0x18` bytes hold the container file name
+    ///   (`0x4028fd`, `0x4399f0`), so the current script's container opens.
+    ///
+    /// A slot name whose first byte is `0x00` or `*` does not open, and a
+    /// non-numeric, non-string name is the interpreter context passed as a
+    /// `char*`: recorded, never fabricated.
     fn call_script(
         &mut self,
         opcode: u8,
@@ -1135,14 +1279,52 @@ impl Machine {
         };
         let container = match name {
             Operand::Text(index) => self.frame().script.text(index),
+            Operand::Number(number) => {
+                let raw = number.get() as u32;
+                if raw >> 16 == 0xffff {
+                    let slot = (raw & 0xffff).min(29);
+                    match self.slots.get(&slot).cloned() {
+                        Some(name) if !name.is_empty() && !name.starts_with('*') => Some(name),
+                        // `0x402334` reads the name's first byte: `0x00` or
+                        // `*` does not open, which is a native no-op.
+                        _ => return Ok(()),
+                    }
+                } else {
+                    self.record(
+                        opcode,
+                        unit,
+                        pc,
+                        format!(
+                            "script call with {:#010x}, which is neither a string nor a \
+                             0xffff0000-form slot name; the native dereferences it as a char*",
+                            number.get()
+                        ),
+                    );
+                    return Ok(());
+                }
+            }
+            Operand::Absent => match self.frame().script.container().map(str::to_string) {
+                Some(container) => Some(container),
+                None => {
+                    self.record(
+                        opcode,
+                        unit,
+                        pc,
+                        "script call with an absent container and no container name in the \
+                         interpreter state block"
+                            .to_string(),
+                    );
+                    return Ok(());
+                }
+            },
             other => {
                 self.record(
                     opcode,
                     unit,
                     pc,
                     format!(
-                        "script call without a container name ({}); the native passes the \
-                         interpreter context as a char*, which never resolves",
+                        "script call without a resolveable container name ({}); the native \
+                         passes the interpreter context as a char*, which never resolves",
                         other.describe()
                     ),
                 );
@@ -1331,13 +1513,15 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS2` adds the input gate lock, the installed wait (its
-    /// frame budget, three masks and counter) and the title task (phase,
-    /// scroll frames, territory, ground records and panel). `AOIVMS1`
-    /// snapshots are refused by name: the wait stopped being a host-clock
-    /// deadline in 03.11, so an old snapshot's `0x07` state has no meaning.
+    /// Schema `AOIVMS3` moved the ground work block out of the `Title` task:
+    /// `GameStart` frame 1 resets it (`0x422d0e`) and the `Office` task outlives
+    /// the title, so the block is session state with the three `0x422d0e`
+    /// scalars. It also carries the session's "title panel assembled" fact
+    /// (`menu_ready`) and the `Office` task. `AOIVMS2` snapshots are refused by
+    /// name; `AOIVMS1` predates the per-tick `_CTaskWait` predicate and is
+    /// refused for the same reason.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS2\0".to_vec();
+        let mut out = b"AOIVMS3\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -1371,6 +1555,7 @@ impl Machine {
         }
         out.push(u8::from(self.halted));
         out.extend_from_slice(&self.next_visual.to_le_bytes());
+        out.push(u8::from(self.menu_ready));
         out.push(u8::from(self.input.lock()));
         match &self.wait {
             None => out.push(0),
@@ -1382,6 +1567,17 @@ impl Machine {
                 }
                 out.extend_from_slice(&wait.counter.to_le_bytes());
             }
+        }
+        // The ground work block: the `Title` bytes, the `0x422d0e` scalars
+        // and the record table.
+        out.extend_from_slice(&self.ground.state());
+        for scalar in self.ground.scalars() {
+            out.extend_from_slice(&scalar.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.ground.records().len() as u32).to_le_bytes());
+        for record in self.ground.records() {
+            push_text(&mut out, &record.name);
+            out.extend_from_slice(&record.attributes);
         }
         match &self.title {
             None => out.push(0),
@@ -1396,13 +1592,6 @@ impl Machine {
                 out.extend_from_slice(&territory.width.to_le_bytes());
                 out.extend_from_slice(&territory.height.to_le_bytes());
                 out.extend_from_slice(&territory.offset.to_le_bytes());
-                let ground = title.ground();
-                out.extend_from_slice(&ground.state());
-                out.extend_from_slice(&(ground.records().len() as u32).to_le_bytes());
-                for record in ground.records() {
-                    push_text(&mut out, &record.name);
-                    out.extend_from_slice(&record.attributes);
-                }
                 let panel = title.panel();
                 out.push(u8::from(panel.assembled()));
                 out.extend_from_slice(&(panel.entries().len() as u32).to_le_bytes());
@@ -1418,6 +1607,28 @@ impl Machine {
                 out.push(title.dispatched().map_or(0, MenuAction::code));
             }
         }
+        match &self.office {
+            None => out.push(0),
+            Some(office) => {
+                out.push(1);
+                out.push(office.phase().code());
+                out.extend_from_slice(&office.territory().to_le_bytes());
+                out.extend_from_slice(&(office.entries().len() as u32).to_le_bytes());
+                for entry in office.entries() {
+                    out.push(entry.slot);
+                    push_text(&mut out, &entry.sprite);
+                    out.extend_from_slice(&entry.extent.x.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.y.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.width.to_le_bytes());
+                    out.extend_from_slice(&entry.extent.height.to_le_bytes());
+                }
+                out.extend_from_slice(&(office.missing().len() as u32).to_le_bytes());
+                for name in office.missing() {
+                    push_text(&mut out, name);
+                }
+                out.push(u8::from(office.opened()));
+            }
+        }
         out
     }
 
@@ -1425,9 +1636,10 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS2\0",
-            "not an aoi machine snapshot (schema AOIVMS2); an AOIVMS1 snapshot predates the \
-             per-tick `_CTaskWait` predicate and is refused rather than reinterpreted"
+            cursor.take(8)? == b"AOIVMS3\0",
+            "not an aoi machine snapshot (schema AOIVMS3); an AOIVMS2 snapshot kept the \
+             ground block inside the title task and an AOIVMS1 snapshot predates the \
+             per-tick `_CTaskWait` predicate; both are refused rather than reinterpreted"
         );
         let frames = cursor.u32()? as usize;
         ensure!(
@@ -1469,6 +1681,7 @@ impl Machine {
         }
         let halted = cursor.byte()? != 0;
         let next_visual = cursor.u32()?;
+        let menu_ready = cursor.byte()? != 0;
         let lock = cursor.byte()? != 0;
         let wait = match cursor.byte()? {
             0 => None,
@@ -1487,6 +1700,25 @@ impl Machine {
             }
             other => bail!("snapshot holds wait flag {other}"),
         };
+        let mut state = [0u8; 3];
+        state.copy_from_slice(cursor.take(3)?);
+        let mut scalars = [0i32; 3];
+        for scalar in &mut scalars {
+            *scalar = cursor.i32()?;
+        }
+        let records = cursor.u32()? as usize;
+        ensure!(
+            records <= RECORD_SLOTS,
+            "snapshot holds {records} ground records; the table holds {RECORD_SLOTS}"
+        );
+        let mut rows = Vec::with_capacity(records);
+        for _ in 0..records {
+            let name = cursor.text()?;
+            let mut attributes = [0u8; 3];
+            attributes.copy_from_slice(cursor.take(3)?);
+            rows.push(crate::ui::Record { name, attributes });
+        }
+        let ground = crate::ui::Ground::from_parts(state, scalars, rows);
         let title = match cursor.byte()? {
             0 => None,
             1 => {
@@ -1499,20 +1731,6 @@ impl Machine {
                 let width = cursor.u32()?;
                 let height = cursor.u32()?;
                 let offset = cursor.i32()?;
-                let mut state = [0u8; 3];
-                state.copy_from_slice(cursor.take(3)?);
-                let records = cursor.u32()? as usize;
-                ensure!(
-                    records <= RECORD_SLOTS,
-                    "snapshot holds {records} ground records; the table holds {RECORD_SLOTS}"
-                );
-                let mut rows = Vec::with_capacity(records);
-                for _ in 0..records {
-                    let name = cursor.text()?;
-                    let mut attributes = [0u8; 3];
-                    attributes.copy_from_slice(cursor.take(3)?);
-                    rows.push(crate::ui::Record { name, attributes });
-                }
                 let assembled = cursor.byte()? != 0;
                 let count = cursor.u32()? as usize;
                 ensure!(
@@ -1562,12 +1780,56 @@ impl Machine {
                         height,
                         offset,
                     },
-                    crate::ui::Ground::from_state(state, rows),
                     crate::ui::UiPanel::from_parts(entries, assembled),
                     dispatched,
                 ))
             }
             other => bail!("snapshot holds title flag {other}"),
+        };
+        let office = match cursor.byte()? {
+            0 => None,
+            1 => {
+                let phase = OfficePhase::from_code(cursor.byte()?)
+                    .context("snapshot holds an unknown office phase")?;
+                let territory = cursor.u32()?;
+                let count = cursor.u32()? as usize;
+                ensure!(
+                    count <= crate::native::OFFICE_PANEL.len(),
+                    "snapshot holds {count} office panel entries; the panel holds {}",
+                    crate::native::OFFICE_PANEL.len()
+                );
+                let mut entries = Vec::with_capacity(count);
+                for _ in 0..count {
+                    let slot = cursor.byte()?;
+                    let sprite = cursor.text()?;
+                    let extent = crysirror_core::state::Rect {
+                        x: cursor.i32()?,
+                        y: cursor.i32()?,
+                        width: cursor.u32()?,
+                        height: cursor.u32()?,
+                    };
+                    entries.push(crate::native::OfficeEntry {
+                        slot,
+                        sprite,
+                        extent,
+                    });
+                }
+                let missing = cursor.u32()? as usize;
+                ensure!(
+                    missing <= crate::native::OFFICE_PANEL.len(),
+                    "snapshot holds {missing} missing office entries; the panel holds {}",
+                    crate::native::OFFICE_PANEL.len()
+                );
+                let mut absent = Vec::with_capacity(missing);
+                for _ in 0..missing {
+                    absent.push(cursor.text()?);
+                }
+                let opened = cursor.byte()? != 0;
+                Some(OfficeTask::from_parts(
+                    phase, territory, entries, absent, opened,
+                ))
+            }
+            other => bail!("snapshot holds office flag {other}"),
         };
         ensure!(cursor.done(), "machine snapshot holds trailing bytes");
         // Validate every pc against the frame it belongs to before committing.
@@ -1590,9 +1852,12 @@ impl Machine {
         self.loaded = loaded;
         self.halted = halted;
         self.next_visual = next_visual;
+        self.menu_ready = menu_ready;
         self.input.set_lock(lock);
         self.wait = wait;
+        self.ground = ground;
         self.title = title;
+        self.office = office;
         Ok(())
     }
 }

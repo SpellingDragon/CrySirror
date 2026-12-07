@@ -19,8 +19,10 @@
 //! * [`syscalls`] — the script-reachable `AGS.dll` inventory with one status
 //!   per call, plus the shared image draw path;
 //! * [`adapter`] — the `aoi` factory and [`adapter::AoiVm`] adapter;
-//! * [`native`] — the `GameStart` and `Title` native tasks above the scripts,
-//!   the latter as its four-segment chain (scroll, background, assembly, poll);
+//! * [`native`] — the `GameStart`, `Title` and `Office` native tasks above the
+//!   scripts; the `Title` task is its four-segment chain (scroll, background,
+//!   assembly, poll), the `Office` task its init frame and the numeric-slot
+//!   second frame;
 //! * [`ui`] — the title menu's ground record table and `_MTaskAgsexButton`
 //!   panel (native data structures, shared commands only);
 //! * [`recording`] — a headless `HostServices` double for replay.
@@ -43,8 +45,10 @@ pub use census::{BOX8_MAGIC, BOX8_XOR_KEY, Census, OPCODE_DEFINED, SCRIPT_MAGIC}
 pub use crysirror_core::vm::VmYield;
 pub use media::{AudioCodec, DecodedAudio, load_image, open_audio};
 pub use native::{
-    BOOT_CONTAINER, BOOT_ENTRY, TITLE_ENTRIES, TitleFrame, TitlePhase, TitleTask, TitleTick,
-    boot_title, game_start,
+    BOOT_CONTAINER, BOOT_ENTRY, OFFICE_BACKGROUND, OFFICE_HEIGHT, OFFICE_PANEL,
+    OFFICE_PANEL_OFFSET_Y, OFFICE_PANEL_SLOT_BASE, OFFICE_WIDTH, OfficeEntry, OfficePhase,
+    OfficeTask, TITLE_ENTRIES, TitleFrame, TitlePhase, TitleTask, TitleTick, boot_title,
+    game_start,
 };
 pub use recording::RecordingHost;
 pub use syscalls::{Call, DrawCall, INVENTORY, Status};

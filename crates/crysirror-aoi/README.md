@@ -10,10 +10,14 @@ VFS version `0x0101`, BOX8 bodies as XOR-`0x5F` ciphertext and event scripts as
 
 ## Entry point
 
-`Dragon.exe` allocates the `GameStart` task at `0x422ce0`; its body `0x422d72`
-calls `0x402334(work, "pro.box", 0, 0)`, so the first executed script is
+`Dragon.exe` allocates the `GameStart` task at `0x422ce0`; its frame 2 body
+`0x422d72` calls `0x402334(work, "pro.box", 0, 0)`, so `GameStart` opens
 `box.vfs/pro.box`, entry `pro00.txt`. `native::game_start` opens exactly that
-pair and `adapter::AoiVm` boots it from a configured game directory.
+pair and `adapter::AoiVm::dispatch` implements the three-frame chain: frame 1
+(`0x422d0e`) resets the ground block and stores `+0x4704c=0x0a`,
+`+0x47298=2`, `+0x475fc=1`; frame 2 opens `pro00`; frame 3 (`0x422d62`)
+allocates the `Office` task. A `pro00` script that runs off its code section no
+longer ends the session.
 
 The title is **not** a script draw: `0x409d32` allocates a native `Title` task
 whose body loads `tit_a00..a05.iph`, `tit_b00..b21.iph` and `logoani.iph` from
@@ -24,10 +28,16 @@ background `0x409eaf`, assembly `0x409f11` (five title buttons and the twelve
 `_MTaskAgsexButtonEntrySp` panel slots) and poll `0x40a1a9` (hit entry
 dispatch). `adapter::AoiVm::step` starts the chain on the step that ends the
 boot script and then runs one segment frame per call, consuming the host
-`InputFrame` through `vm::Machine`'s AGS.dll input block. A menu dispatch either
-opens `pro.box/pro00.txt` (`GameStart`), ends the session (`_AgsexSystemEnd`) or
-fails by name; the title screen is the task the boot chains, not a script
-result.
+`InputFrame` through `vm::Machine`'s AGS.dll input block.
+
+The `GameStart` poll dispatch runs the `pro00` script task, then allocates
+`native::OfficeTask`: init `0x41f1ac` draws the 640×480 `ofc_a00.iph`
+territory and binds the `ofc_b00..b09` panel through the shared decoder, and
+second frame `0x41f74d` resolves the `0xffff0000` numeric name through the
+`0x4a` slot table (`gw+0x3204`, ids 0..29) to `ev0000.box/ev0000.txt`. The
+HUD and button poll chain behind it stay open (named in the log). A menu
+dispatch either hands the session to `Office` (`GameStart`), ends it
+(`_AgsexSystemEnd`) or fails by name.
 
 ## Mounts
 
@@ -44,6 +54,10 @@ result.
   archive carries is published as `__aoi/<stem>/<entry>`; a name no archive
   carries stays bare for the host root lookup; a name two archives carry is
   refused like `read`.
+* `0x38`'s absent container operand means the current script's container: the
+  native passes the interpreter state block (`0x4040dc`), whose first `0x18`
+  bytes hold the container file name (`0x4028fd`, `0x4399f0`). `0xffff0000`
+  numeric names resolve through the `0x4a` slot table (bound 0..29).
 
 ## Writable namespace
 
