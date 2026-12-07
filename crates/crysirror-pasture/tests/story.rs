@@ -13,7 +13,10 @@ use crysirror_core::{
     vm::VmYield,
 };
 use crysirror_pasture::{
-    story::{self, FormatValue, Line, Menu, MenuItem, Story, Style},
+    render::PicTable,
+    story::{
+        self, FormatValue, Line, Menu, MenuItem, PageStep, ScriptPage, Story, Style,
+    },
     text::{self, TextTable},
 };
 
@@ -21,12 +24,21 @@ const IMAGE_BASE: u32 = 0x400000;
 const RDATA_VA: u32 = 0x1000;
 const TRSTR_VA: u32 = 0x2000;
 const RELOC_VA: u32 = 0x3000;
-const RDATA_RAW: usize = 0x200;
+const RDATA_RAW: usize = 0x280;
 const TRSTR_RAW: usize = 0x400;
 const RELOC_RAW: usize = 0x500;
 const RDATA_SIZE: usize = 0x200;
 const TRSTR_SIZE: usize = 0x100;
 const RELOC_SIZE: usize = 0x10;
+/// `.data` placement of the record table: the fixture keeps the real table RVA
+/// (`0x88a78`) inside its own `.data` section.
+const DATA_VA: u32 = 0x88000;
+const DATA_RAW: usize = 0x600;
+const DATA_SIZE: usize = 0x2000;
+
+/// The aux word of the fixture's scene command records (the native semantics
+/// are unrecovered; the synthetic value only has to survive the rebuild).
+const AUX_VA: u32 = 0x412345;
 
 /// Segment ids of the synthetic pool, in discovery order.
 struct Pool {
@@ -104,6 +116,103 @@ fn push_segment(content: &mut Vec<u8>, segment: &str) -> u32 {
     }
     content.extend_from_slice(&[0, 0]);
     id
+}
+
+/// The intro-page fixture: two placeholder pool segments, one `pic\bg\1.tad`
+/// literal and the five `.data` records of the implemented archive's first
+/// page (scene command, two text lines, page boundary, next scene command).
+struct PageFixture {
+    image: Vec<u8>,
+    table: TextTable,
+    pics: PicTable,
+    first: u32,
+    second: u32,
+}
+
+fn page_fixture() -> PageFixture {
+    let mut content = Vec::new();
+    let first = push_segment(&mut content, "\u{3042}\u{3044}\u{3046}");
+    let second = push_segment(&mut content, "\u{3044}\u{3046}\u{3048}");
+    push_segment(&mut content, "pic\\bg\\1.tad");
+
+    let mut image = vec![0u8; DATA_RAW + DATA_SIZE];
+    image[..2].copy_from_slice(b"MZ");
+    image[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+    let pe = 0x80usize;
+    image[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    image[pe + 4..pe + 6].copy_from_slice(&0x14cu16.to_le_bytes());
+    image[pe + 6..pe + 8].copy_from_slice(&4u16.to_le_bytes());
+    image[pe + 20..pe + 22].copy_from_slice(&0xe0u16.to_le_bytes());
+
+    let optional = pe + 24;
+    image[optional..optional + 2].copy_from_slice(&0x10bu16.to_le_bytes());
+    image[optional + 28..optional + 32].copy_from_slice(&IMAGE_BASE.to_le_bytes());
+
+    let section = optional + 0xe0;
+    write_section(
+        &mut image[section..section + 40],
+        b".rdata",
+        RDATA_VA,
+        RDATA_SIZE,
+        RDATA_RAW,
+    );
+    write_section(
+        &mut image[section + 40..section + 80],
+        b".trstr",
+        TRSTR_VA,
+        TRSTR_SIZE,
+        TRSTR_RAW,
+    );
+    write_section(
+        &mut image[section + 80..section + 120],
+        b".reloc",
+        RELOC_VA,
+        RELOC_SIZE,
+        RELOC_RAW,
+    );
+    write_section(
+        &mut image[section + 120..section + 160],
+        b".data",
+        DATA_VA,
+        DATA_SIZE,
+        DATA_RAW,
+    );
+    image[RDATA_RAW..RDATA_RAW + content.len()].copy_from_slice(&content);
+
+    write_record(&mut image, 0, story::KIND_SCENE, 0, AUX_VA, 0);
+    write_record(
+        &mut image,
+        1,
+        story::KIND_TEXT,
+        story::VOICE_SENTINEL as u32,
+        0,
+        IMAGE_BASE + first,
+    );
+    write_record(&mut image, 2, story::KIND_TEXT, 0, 0, IMAGE_BASE + second);
+    write_record(&mut image, 3, story::KIND_PAGE_BREAK, 0, 0, 0);
+    write_record(&mut image, 4, story::KIND_SCENE, 0, AUX_VA, 0);
+
+    let table = text::scan_pool(&image).expect("the synthetic pool must scan");
+    assert_eq!(table.len(), 2, "the pic literal is not a pool segment");
+    let pics = PicTable::scan(&image).expect("the synthetic pic table must scan");
+    PageFixture {
+        image,
+        table,
+        pics,
+        first,
+        second,
+    }
+}
+
+/// Write one 24-byte record at `index` counted from the table base.
+fn write_record(image: &mut [u8], index: usize, kind: u32, voice: u32, aux: u32, text: u32) {
+    let rva = story::INTRO_SCENE_RVA + index as u32 * story::SCRIPT_RECORD_BYTES as u32;
+    let offset = DATA_RAW + (rva - DATA_VA) as usize;
+    image[offset..offset + 4].copy_from_slice(&kind.to_le_bytes());
+    image[offset + 0xc..offset + 0x10].copy_from_slice(&voice.to_le_bytes());
+    image[offset + 0x10..offset + 0x14].copy_from_slice(&aux.to_le_bytes());
+    image[offset + 0x14..offset + 0x18].copy_from_slice(&text.to_le_bytes());
 }
 
 /// The display rectangle: 16 px glyphs in a 64 px wide window, four per row.
@@ -318,4 +427,210 @@ fn test_story_replay_is_deterministic() {
 
     // The formatted values differ per day, so the sequence is not a constant.
     assert_ne!(first.2[0].text, first.2[1].text);
+
+    // The 08.15 page model replays the same records and the same line order
+    // from the same executable bytes.
+    let fixture = page_fixture();
+    let replay = |fixture: &PageFixture| {
+        let page = ScriptPage::rebuild(&fixture.image, &fixture.table, story::INTRO_SCENE_RVA)
+            .expect("the same bytes rebuild the same page");
+        let mut story = Story::new(style());
+        story.open_page(page.clone()).unwrap();
+        let mut lines = vec![story.current_line().expect("a line is presented")];
+        story.advance_line().unwrap();
+        lines.push(story.current_line().expect("the second line is presented"));
+        (page, lines)
+    };
+    let first_page = replay(&fixture);
+    let second_page = replay(&fixture);
+    assert_eq!(
+        first_page, second_page,
+        "same executable bytes, same records and line order"
+    );
+    assert_eq!(first_page.1.len(), 2);
+    assert_ne!(
+        first_page.1[0].segment, first_page.1[1].segment,
+        "the two lines are not the same segment"
+    );
+}
+
+// -- the 08.15 page-model anchors -------------------------------------------
+
+#[test]
+fn pasture_story_intro_page_presents_two_lines() {
+    let fixture = page_fixture();
+    let page = ScriptPage::rebuild(&fixture.image, &fixture.table, story::INTRO_SCENE_RVA)
+        .expect("the intro page rebuilds from the executable bytes");
+    assert_eq!(page.base_rva(), story::INTRO_SCENE_RVA);
+    assert_eq!(
+        page.steps(),
+        &[
+            PageStep::SceneCommand {
+                rva: story::INTRO_SCENE_RVA,
+                aux: AUX_VA
+            },
+            PageStep::TextLine {
+                segment: fixture.first,
+                voice: story::VOICE_SENTINEL
+            },
+            PageStep::TextLine {
+                segment: fixture.second,
+                voice: 0
+            },
+            PageStep::PageBoundary,
+        ],
+        "the page is the 24-byte record stream through the page boundary"
+    );
+    assert_eq!(
+        page.next_scene_rva(),
+        story::INTRO_SCENE_RVA + 4 * story::SCRIPT_RECORD_BYTES as u32,
+        "the record behind the boundary is the next scene command"
+    );
+
+    // Opening the page presents its first line; the whole line is presented
+    // (the native typewriter is the recorded known difference of the port).
+    let mut story = Story::new(style());
+    story.open_page(page).unwrap();
+    let first = story.current_line().expect("the first line is presented");
+    assert_eq!(first.segment, fixture.first);
+    assert_eq!(
+        first.voice,
+        story::VOICE_SENTINEL,
+        "the -101 sentinel is silent, like every word <= 0"
+    );
+
+    // One confirmation advances to the second line.
+    let second = story
+        .advance_line()
+        .unwrap()
+        .expect("a second line follows the first");
+    assert_eq!(second.segment, fixture.second);
+    assert_eq!(story.current_line().unwrap().segment, fixture.second);
+    assert_eq!(story.script().unwrap().steps().len(), 4);
+}
+
+#[test]
+fn pasture_story_page_scene_record_fails_by_name() {
+    let fixture = page_fixture();
+    let page = ScriptPage::rebuild(&fixture.image, &fixture.table, story::INTRO_SCENE_RVA).unwrap();
+    let next_scene = page.next_scene_rva();
+    let mut story = Story::new(style());
+    story.open_page(page).unwrap();
+    story.advance_line().unwrap();
+    assert_eq!(story.current_line().unwrap().segment, fixture.second);
+
+    // The record behind the page boundary is the page scheduler's dispatch
+    // key: crossing it fails by name with the record RVA, never silently.
+    let error = story.advance_line().unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("Open"), "{text}");
+    assert!(text.contains("dialogue-sequencing"), "{text}");
+    assert!(text.contains(&format!("{next_scene:#010x}")), "{text}");
+    assert!(text.contains("0x315a0"), "the page scheduler: {text}");
+    assert_eq!(
+        story.current_line().unwrap().segment,
+        fixture.second,
+        "a failed advance does not replace the current line"
+    );
+
+    // An unknown record kind fails by name with the record RVA (the record
+    // families 6/7/9 are option records outside this leaf's page shape).
+    let mut image = fixture.image.clone();
+    write_record(&mut image, 1, 7, 0, 0, IMAGE_BASE + fixture.first);
+    let error = ScriptPage::rebuild(&image, &fixture.table, story::INTRO_SCENE_RVA).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("kind 0x7"), "{text}");
+    assert!(text.contains("0x00088a90"), "the record RVA: {text}");
+
+    // A text pointer the rebuilt pool cannot resolve fails by name too.
+    let mut image = fixture.image.clone();
+    write_record(
+        &mut image,
+        1,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + 0x1fff,
+    );
+    let error = ScriptPage::rebuild(&image, &fixture.table, story::INTRO_SCENE_RVA).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("does not hold"), "{text}");
+    assert!(text.contains("0x00088a90"), "{text}");
+
+    // The boundary is required, and it must be followed by a scene command.
+    let mut image = fixture.image.clone();
+    for index in 0..story::PAGE_RECORD_LIMIT {
+        write_record(
+            &mut image,
+            index,
+            story::KIND_TEXT,
+            0,
+            0,
+            IMAGE_BASE + fixture.first,
+        );
+    }
+    let error = ScriptPage::rebuild(&image, &fixture.table, story::INTRO_SCENE_RVA).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("no page boundary"), "{text}");
+    assert!(text.contains("0x00088a78"), "{text}");
+
+    let mut image = fixture.image.clone();
+    write_record(&mut image, 4, story::KIND_TEXT, 0, 0, IMAGE_BASE + fixture.first);
+    let error = ScriptPage::rebuild(&image, &fixture.table, story::INTRO_SCENE_RVA).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("not a scene command"), "{text}");
+    assert!(text.contains("0x00088ad8"), "{text}");
+}
+
+#[test]
+fn pasture_story_intro_page_real_file_parses() {
+    let Some(dir) = std::env::var_os("PRISON_GAME_DIR") else {
+        eprintln!("pasture_story_intro_page_real_file_parses: no PRISON_GAME_DIR; not run");
+        return;
+    };
+    let path = std::path::PathBuf::from(&dir).join("game.exe");
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    // Read-only: the identity gate runs before any byte is read as a table.
+    text::verify_pool_identity(&bytes).expect("the installed game.exe is the implemented archive");
+    let table = text::scan_pool(&bytes).expect("the pool rebuilds");
+    let page = ScriptPage::rebuild(&bytes, &table, story::INTRO_SCENE_RVA)
+        .expect("the intro page rebuilds from the installed executable");
+
+    // The design's measured first scene: a scene command with aux 0x452424,
+    // two text lines (pool segments 0x56e48/0x56e80, silent), the 0x16 page
+    // boundary, then the next scene command at 0x488ad8.
+    assert_eq!(
+        page.steps(),
+        &[
+            PageStep::SceneCommand {
+                rva: 0x88a78,
+                aux: 0x452424
+            },
+            PageStep::TextLine {
+                segment: 0x56e48,
+                voice: 0
+            },
+            PageStep::TextLine {
+                segment: 0x56e80,
+                voice: 0
+            },
+            PageStep::PageBoundary,
+        ]
+    );
+    assert_eq!(page.next_scene_rva(), 0x88ad8);
+    for step in page.steps() {
+        if let PageStep::TextLine { segment, .. } = step {
+            assert!(
+                table.get(*segment).is_some(),
+                "segment {segment:#010x} resolves in the rebuilt pool"
+            );
+        }
+    }
+
+    // The page presents the two lines in record order.
+    let mut story = Story::new(style());
+    story.open_page(page).unwrap();
+    assert_eq!(story.current_line().unwrap().segment, 0x56e48);
+    story.advance_line().unwrap();
+    assert_eq!(story.current_line().unwrap().segment, 0x56e80);
 }

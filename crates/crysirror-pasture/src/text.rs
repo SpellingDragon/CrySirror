@@ -518,7 +518,12 @@ impl PeImage {
         ))
     }
 
-    fn read_u32(&self, exe_bytes: &[u8], rva: u32) -> Option<u32> {
+    /// The image base every `.data`/`.rdata` pointer word is stored against.
+    pub(crate) fn image_base(&self) -> u32 {
+        self.image_base
+    }
+
+    pub(crate) fn read_u32(&self, exe_bytes: &[u8], rva: u32) -> Option<u32> {
         let section = self.sections.iter().find(|section| {
             rva >= section.virtual_address
                 && ((rva - section.virtual_address) as usize)
