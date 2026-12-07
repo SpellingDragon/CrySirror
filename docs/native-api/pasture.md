@@ -651,7 +651,7 @@ the objdump addresses (VA = RVA + 0x400000); the design section quotes the RVAs.
 | 2 | backlog | **absent** | The story object `0xC4CF388` carries only the current pointers: name `+0x10`, line `+0x14` (store @ `0x43cb5f`), choice labels `+0x18`/`+0x1c`/`+0x20`/`+0x24`/`+0x28`. The line-pointer word `0xc4cf39c` has exactly 8 references (1 write, 7 reads: the two draw bodies and the story body), with no ring buffer or append. The story body (`0x436bd0`–`0x439130`) reads no wheel byte (`0x4a3ff7`/`0x4a3ff8`), no right press (`0x4a3ff2`) and no other key byte; the wheel readers are the boot/DATA/ward-screen/title bodies only. |
 | 3 | auto | **absent** | The line advance is exclusively the confirm mask `0x438f47`–`0x438f69`: the Ctrl key-up bytes `0x4a3d8a`/`0x4a3d8b`, the left press byte `0x4a3ff1` and the key latch `0x4a3df5`. No mode flag, timer or per-tick counter advances the script, and the window procedure has no key or button to toggle one (rows 1/2). |
 | 4 | skip | **present, implemented** | Ctrl key-up fills the revealed count to the line length (`0x438f0b`–`0x438f3f`) and the same bytes are a confirm (`0x438f47`). The port presents whole lines, so the Ctrl release is the confirm (`adapter::Stage::poll_input`, `buttons::CTRL`). |
-| 5 | config | **present, implemented** | Settings body update `0x42ec50`, draw `0x42f7a0`. Entries: command-bar slot 5 (`0x42a340` tests hover word 6; `0x42a3aa` stores screen state `0x15`; erratum to 08.16's "no dispatch") and title item 3 (menu state 4 @ `0x444095`). Words: `system.dat` slot 1 two-state (`0xc4ceaa4`), slots 2–4 volume 0..=100 (`0xc4ceaa8`); reset 80; three gain pairs `value/100`; geometry and `se` feedback sites pinned in `crate::settings`. Persistence difference: the native rewrites `system\system.dat` (1,044 B @ RVA `0x2ed6f`); the port keeps the words in the live `SystemTable` (snapshots carry it) and never writes the asset mount. |
+| 5 | config | **present, implemented** | Settings body update `0x42ec50`, draw `0x42f7a0`. Entries: command-bar slot 5 (`0x42a340` tests hover word 6; `0x42a3aa` stores screen state `0x15`; erratum to 08.16's "no dispatch") and title item 3 (menu state 4 @ `0x444095`). Words: `system.dat` slot 1 two-state (`0xc4ceaa4`), slots 2–4 volume 0..=100 (`0xc4ceaa8`); reset 80; geometry and `se` feedback sites pinned in `crate::settings`. The volumes are the gain words: every source-voice creation (`0x406fd0`) reads object 0/2/4's word from `0xc4ceaa8`/`0xc4ceaac`/`0xc4ceab0` (`0x4070a0`–`0x4070e2`) and applies `word / 100` (`0x476c30` = 100.0); the boot pass `0x440ed0` applies the same words to the six object pairs (`0x440f98`–`0x440fed`), and the change path applies them to the pairs (0,1)/(2,3)/(4,5) (RVA `0x2efff`, `0x2f02e`, track `0x2f231`/`0x2f257`, reset 0.8 at `0x2f40a`/`0x2f425`), each guarded by the object pointer (`0x42f004`/`0x42f02a`). The settings entry applies no gain — it only clears the object (`0x42a3aa`–`0x42a3e8`). The installed blob carries 0 in slots 0–4 (and 1 from slot 5), so a fresh session's gains are 0 until the sliders move. Persistence difference: the native rewrites `system\system.dat` (1,044 B @ RVA `0x2ed6f`); the port keeps the words in the live `SystemTable` (snapshots carry it) and never writes the asset mount. |
 | 6 | return_title | **present, implemented** | In-game settings: bottom-right button (arms @ `0x2f61c`, game mode only @ `0x2f2ee`) then the left button confirms (`0x2f4e1`–`0x2f4f9`: controller state 2, destination 0); the controller's post-fade switch stores screen mode 1 and clears the script state and title object (`0x40818f`–`0x408206`). A scripted end path exists too (game screen state `0x12`, fade `0x42b6dc`–`0x42b74c`), inside the unrecovered scene flow. The port runs the navigation through `Screens::enter_title`; the native fade is the deferred transition render. |
 | 7 | choice | **present, partially implemented** | Kinds 6–9 decode as 2–5 label records (08.18a). The hit loop (`0x4387de` kind 7; `0x438c31` kind 9) tests `x in [287.5, 992.5]` (`0x76d94`/`0x477010`), rows `y = 160 + 90 i +/- 35` (`0x76c9c`/`0x76c14`/`0x76b64`), stores the 1-based hover at `obj+0x8c`, and dispatches each option through a hard-coded per-page action (`0x4897b0`, `0x48ade8`, `0x48b2b0`, `0x488100`, `0x48fe70`, `0x48ff90`, `0x492348`, `0x494bc8`, `0x493f50`, `0x496380`, `0x49d010`, `0x49f788` — loading another script page or a controller destination). The per-page action table is unrecovered and the intro chain carries no 6–9 record, so a choice step stays the named `Open` of `dialogue-sequencing` (record RVA carried). |
 | 8 | page | **present, implemented** | The boundary test `0x438f6f` (`cmp …,0x16`) calls the page scheduler `0x4315a0` with the current page base; a loaded page reopens from the same bytes (08.18b). No page-back input exists: the story body reads no wheel or right press (row 2). The remaining ~200 page-base keys stay the named `Open` of `dialogue-sequencing`. |
@@ -668,6 +668,8 @@ objdump -d --start-address=0x436bd0 --stop-address=0x439130 "$EXE" | grep -cE '4
 objdump -d --start-address=0x42a330 --stop-address=0x42a3d0 "$EXE"   # slot 5 -> state 0x15 @ 0x42a3aa
 objdump -d --start-address=0x408180 --stop-address=0x408210 "$EXE"   # destination 0 -> mode 1 (title)
 objdump -d --start-address=0x42ec50 --stop-address=0x42f7a0 "$EXE"   # settings body
+objdump -d --start-address=0x406fd0 --stop-address=0x4070f8 "$EXE"   # voice creation reads slots 2-4
+objdump -d --start-address=0x440ed0 --stop-address=0x441030 "$EXE"   # boot pass applies the words
 objdump -d --start-address=0x4387b0 --stop-address=0x438f80 "$EXE"   # choice hit loop + per-page actions
 python3 - "$EXE" <<'PY'
 import struct, sys
@@ -680,9 +682,18 @@ for rva in (0x76d94, 0x76c9c, 0x76c14, 0x76b64, 0x76bc4, 0x76d7c, 0x76b30, 0x76e
     off = 0x4a800 + (rva - lo)
     print(hex(rva), struct.unpack_from('<f', b, off)[0])
 PY
-cd /tmp/wt-integration && cargo test -p crysirror-pasture --release --test game 2>&1 | tee /tmp/p2a-pri-game19.log | tail -1; grep -q 'test result: ok' /tmp/p2a-pri-game19.log && grep -qE '^test pasture_settings_(volume_sliders_follow_native_geometry|confirm_returns_title|miss_changes_nothing) \.\.\. ok' /tmp/p2a-pri-game19.log
+cd /tmp/wt-integration && cargo test -p crysirror-pasture --release --test game 2>&1 | tee /tmp/p2a-pri-game19.log | tail -1; grep -q 'test result: ok' /tmp/p2a-pri-game19.log && grep -qE '^test pasture_settings_(volume_sliders_follow_native_geometry|confirm_returns_title|miss_changes_nothing|gain_reads_the_native_word|unknown_word_fails_by_name) \.\.\. ok' /tmp/p2a-pri-game19.log
 ```
 
-The settings values, the choice hit rectangles and the destination-0 switch are
+The settings values (including the three gain words and their creation
+conversion), the choice hit rectangles and the destination-0 switch are
 established by these byte reads and by the synthetic fixtures of
 `tests/game.rs`; no frame of the original program was observed.
+
+Port correction (2026-12-08, round-4 device stop): the first in-game settings
+open failed with `settings volume bgm gain: not found` — `Command::SetAudioGain`
+rejects a channel with no live voice, and the port submitted all three words at
+the entry, which the native does not do. The words are read at each voice
+creation (`0x406fd0`) and at the boot pass (`0x440ed0`); the port now reads them
+at each trigger play and applies a settings change to live channels only, under
+the same non-null-object condition the native guards those calls with.

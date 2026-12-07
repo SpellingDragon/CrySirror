@@ -41,16 +41,20 @@
 //!   drawn on every game frame while `dialogue-sequencing` is open (README
 //!   delivery bridge).
 //! - **settings** — the settings body (`0x42ec50` update, `0x42f7a0` draw,
-//!   [`crate::settings`]) edits the five `system.dat` words (slot 1 two-state,
-//!   slots 2–4 volume 0..=100) and applies them as shared-mixer gains; a
-//!   confirmed in-game return hands the controller's destination 0 through
-//!   [`Screens::enter_title`] (the native fade itself is the deferred
+//!   [`crate::settings`]) edits the four `system.dat` words (slot 1 two-state,
+//!   slots 2–4 volume 0..=100). The volumes are the native gain words: every
+//!   trigger play carries its group's `word / 100` (the port reads them at the
+//!   play, like the native creation `0x406fd0`), and a settings change
+//!   updates only channels with a live voice (the native's null-object
+//!   guard). A confirmed in-game return hands the controller's destination 0
+//!   through [`Screens::enter_title`] (the native fade itself is the deferred
 //!   transition render). The title's item 3 opens the same screen in menu
 //!   state 4 (`0x444095`).
 //! - **render** — the `DAY   %d` HUD line through the shared text layout and the
 //!   shared scene commands, one submitted frame per admitted tick.
 //! - **audio** — the three native channel groups are the port's mixer channels;
-//!   the session starts them silent.
+//!   a play's gain is the group's live `system.dat` word / 100, so the session
+//!   is silent while the installed words are zero (retail slots 2–4 are 0).
 //! - **save** — a versioned [`SaveBlob`] carries the `system.dat` blob plus the
 //!   port section; the original-save entry admits `system.dat` bytes, and an
 //!   original `save.dat` is stored byte-for-byte through
@@ -79,7 +83,7 @@ use crate::{
     },
     rules::{self, DayChange, GameState, OpenRecordHook, RecordHook, HUD_DAY_FORMAT},
     save::{self, SaveBlob, Slot},
-    settings::{Settings, SettingsMode, SettingsOutcome, SettingsUpdate},
+    settings::{self, Settings, SettingsMode, SettingsOutcome, SettingsUpdate},
     story::{read_text_by_id, read_text_run, ScriptPage, Story, Style, INTRO_SCENE_RVA},
     text::{self, TextTable},
     title::{DataDirection, DataOutcome, DataPointer, DataScreen, SlotList, TitleItem, TitleScreen},
@@ -124,12 +128,13 @@ const HUD_SIZE_PX: u16 = 24;
 /// Straight-alpha white, the D2D brush the native text draw uses.
 const HUD_COLOR: Color = Color([255, 255, 255, 255]);
 
-/// Shared-mixer gain of a page scheduler `se` trigger, in milli-units.
+/// Gain arm for a trigger site outside the registered table, in milli-units.
 ///
-/// The probe measures no per-site gain (the native source voices play at their
-/// default volume), so the port uses the shared model's full scale rather than
-/// inventing a per-site fade.
-const SE_GAIN_MILLI: u16 = 1000;
+/// A play's real gain is its group's `system.dat` word / 100 (see
+/// [`trigger_gain`]); a site the profile does not register never plays,
+/// because `audio::trigger` rejects it by its RVA before any voice is made, so
+/// no submission carries this value.
+const DEFAULT_GAIN_MILLI: u16 = 1000;
 
 /// Session configuration, as the launch plan writes it.
 #[derive(Clone, Debug, Deserialize)]
@@ -719,11 +724,14 @@ impl PastureVm {
                         ),
                         // Item 3: menu state 4 (`0x444095`) opens the settings
                         // screen on the live `system.dat` words (design 08.19).
+                        // The entry applies no gain: the native stores the
+                        // words and every voice creation reads them
+                        // (`0x406fd0`), so there is no audio channel to touch
+                        // here.
                         TitleItem::Settings => {
                             let settings =
                                 Settings::from_table(machine.hooks().game.system())?;
                             screens.open_settings(settings);
-                            apply_settings_gains(host, self.client, screens)?;
                         }
                         // Item 4: `exit(0)` (`0x4440fe`).
                         TitleItem::Quit => screens.halt(),
@@ -895,7 +903,8 @@ fn apply_story_effect(
         return Ok(());
     };
     if let Some(site) = effect.se_site {
-        audio::trigger(host, client, site, false, SE_GAIN_MILLI)
+        let gain = trigger_gain(machine.hooks().game.system(), site)?;
+        audio::trigger(host, client, site, false, gain)
             .with_context(|| format!("page scheduler se trigger {site:#06x}"))?;
     }
     if let Some(word) = effect.screen_state {
@@ -1080,10 +1089,11 @@ fn route_game_ui(
                 }
                 Some(CommandDispatch::Settings) => {
                     // `0x42a3aa`: screen state 0x15 with the settings object
-                    // cleared and the live `system.dat` words loaded.
+                    // cleared and the live `system.dat` words loaded. Like the
+                    // title entry, the native applies no gain here; the words
+                    // are read at each voice creation.
                     let settings = Settings::from_table(machine.hooks().game.system())?;
                     screens.open_settings(settings);
-                    apply_settings_gains(host, client, screens)?;
                 }
                 None => {}
             }
@@ -1168,6 +1178,15 @@ fn apply_settings_update(
     screens: &mut Screens,
     update: SettingsUpdate,
 ) -> Result<()> {
+    // The native `se` sample of the reset button (`0x2f39e`) plays before the
+    // 0x50 stores (`0x2f3c2`), so it keeps the pre-change se word; the row
+    // (`0x2ef56`) and track (`0x2f175`) samples follow their word step. The
+    // voice samples are always after the step (`0x2ef2f` -> `0x2ef9e`,
+    // `0x2f14f` -> `0x2f1d7`).
+    let pre_se_gain = update
+        .changed
+        .then(|| settings::gain_milli(machine.hooks().game.system(), 1))
+        .transpose()?;
     if update.changed {
         if let Some(settings) = screens.settings() {
             settings.write_words(machine.hooks_mut().game.system_mut())?;
@@ -1175,11 +1194,20 @@ fn apply_settings_update(
         apply_settings_gains(host, client, screens)?;
     }
     if let Some(site) = update.se_site {
-        audio::trigger(host, client, site, false, SE_GAIN_MILLI)
+        let gain = match pre_se_gain {
+            Some(gain)
+                if site != settings::SLIDER_ROW_SE_SITE && site != settings::TRACK_SE_SITE =>
+            {
+                gain
+            }
+            _ => trigger_gain(machine.hooks().game.system(), site)?,
+        };
+        audio::trigger(host, client, site, false, gain)
             .with_context(|| format!("settings se trigger {site:#06x}"))?;
     }
     if let Some(site) = update.voice_site {
-        audio::trigger(host, client, site, false, SE_GAIN_MILLI)
+        let gain = trigger_gain(machine.hooks().game.system(), site)?;
+        audio::trigger(host, client, site, false, gain)
             .with_context(|| format!("settings voice sample {site:#06x}"))?;
     }
     match update.outcome {
@@ -1200,8 +1228,35 @@ fn apply_settings_update(
     Ok(())
 }
 
-/// Apply the three volume words as shared-mixer gains (native: value / 100 on
-/// the six channel objects' `+0x30` slot, RVA `0x2efff`/`0x2f02e`).
+/// The gain a trigger play carries: the native applies it at voice creation,
+/// reading the group's live `system.dat` word and dividing by 100
+/// (`0x406fd0`: objects 0/2/4 read slots 2/3/4 at `0x4070a0`–`0x4070e2`). The
+/// row's own group selects the word, so e.g. a settings sample replays at the
+/// volume the screen just wrote.
+fn trigger_gain(table: &SystemTable, site: u32) -> Result<u16> {
+    let Some(row) = audio::trigger_row(site) else {
+        // `audio::trigger` rejects a site outside its table by RVA before a
+        // voice is made; this value never reaches a submission.
+        return Ok(DEFAULT_GAIN_MILLI);
+    };
+    let group = match row.group {
+        Group::Bgm => 0,
+        Group::Se => 1,
+        Group::Voice => 2,
+    };
+    settings::gain_milli(table, group)
+}
+
+/// Apply the three volume words as shared-mixer gains (native: the changed
+/// word goes to both of the group's source-voice objects as `value / 100` —
+/// `divss` @ `0x2f008`/`0x2f02e`, `+0x30` calls @ `0x2f01b`/`0x2f041` — under
+/// the object-pointer guard at `0x42f004`/`0x42f02a`).
+///
+/// A group with no live voice has no native object to carry the change; its
+/// word is what the next voice creation reads (`0x406fd0`). The shared model
+/// states the same fact from the other side: `Command::SetAudioGain` fails
+/// `NotFound` for a channel with no voice, so only live channels are
+/// submitted.
 fn apply_settings_gains(
     host: &mut dyn HostServices,
     client: ClientId,
@@ -1211,6 +1266,9 @@ fn apply_settings_gains(
         return Ok(());
     };
     for (index, group) in Group::ALL.into_iter().enumerate() {
+        if !host.audio_playing(client, group.channel())? {
+            continue;
+        }
         audio::set_gain(host, client, group, settings.gain_milli(index))
             .with_context(|| format!("settings volume {} gain", group.dir()))?;
     }

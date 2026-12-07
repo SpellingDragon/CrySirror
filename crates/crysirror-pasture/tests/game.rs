@@ -1221,3 +1221,95 @@ fn pasture_settings_miss_changes_nothing() {
     corrupt.write_words(&mut table).unwrap();
     assert_eq!(table.word(VOLUME_SLOT).unwrap(), 0xffff_ffff);
 }
+
+#[test]
+fn pasture_settings_gain_reads_the_native_word() {
+    // The three gain words are `system.dat` slots 2–4: the change path reads
+    // `0xc4ceaa8 + 4 i` (0x2efff/0x2f02e on the object pairs (0,1)/(2,3)/(4,5),
+    // track 0x2f231/0x2f257, reset 0x2f40a/0x2f425), the boot pass reads the
+    // same words (0x440f98-0x440fed) and every voice creation reads object
+    // 0/2/4 from 0xc4ceaa8/0xc4ceaac/0xc4ceab0 (0x406fd0, 0x4070a0-0x4070e2).
+    // Every conversion divides by 100 (`divss 0x476c30`, read as 100.0).
+    let mut table = SystemTable::parse(&synthetic_system()).unwrap();
+    assert_eq!(settings::VOLUME_WORDS, 3, "the three native gain groups");
+    // The installed retail blob carries zero in slots 0..4 and one from slot 5
+    // (1,044 B at system\system.dat), so all three gains start at zero — not
+    // at full scale. The synthetic fixture shares the zero slots.
+    for group in 0..settings::VOLUME_WORDS {
+        assert_eq!(settings::gain_word(&table, group).unwrap(), 0, "installed word");
+        assert_eq!(
+            settings::gain_milli(&table, group).unwrap(),
+            0,
+            "word 0 divides to gain 0.0 (0x4070d3)"
+        );
+    }
+
+    table.set_word(VOLUME_SLOT, 40).unwrap();
+    table.set_word(VOLUME_SLOT + 1, 80).unwrap();
+    table.set_word(VOLUME_SLOT + 2, 100).unwrap();
+    assert_eq!(settings::gain_word(&table, 0).unwrap(), 40, "slot 2 is bgm");
+    assert_eq!(settings::gain_word(&table, 1).unwrap(), 80, "slot 3 is se");
+    assert_eq!(settings::gain_word(&table, 2).unwrap(), 100, "slot 4 is voice");
+    assert_eq!(settings::gain_milli(&table, 0).unwrap(), 400, "40 / 100");
+    assert_eq!(settings::gain_milli(&table, 1).unwrap(), 800, "80 / 100");
+    assert_eq!(settings::gain_milli(&table, 2).unwrap(), 1000, "100 / 100");
+    assert_eq!(settings::word_gain_milli(0), 0);
+    assert_eq!(settings::word_gain_milli(50), 500);
+    assert_eq!(settings::word_gain_milli(100), 1000);
+
+    // The screen object carries the same words and the same conversion.
+    let config = Settings::from_table(&table).unwrap();
+    assert_eq!(config.volumes(), [40, 80, 100]);
+    assert_eq!(config.gain_milli(0), 400);
+    assert_eq!(config.gain_milli(1), 800);
+    assert_eq!(config.gain_milli(2), 1000);
+
+    // A word the screen never changed can lie above 100: the native reader
+    // carries it (the change path clamps only on change) and converts it as a
+    // signed int, so `200` would play at 2.0 and a high-bit word at a negative
+    // gain. The shared model accepts only 0..=1000, so the conversion caps
+    // there instead of failing the trigger.
+    table.set_word(VOLUME_SLOT, 0xffff_ffff).unwrap();
+    assert_eq!(settings::gain_word(&table, 0).unwrap(), 0xffff_ffff);
+    assert_eq!(settings::gain_milli(&table, 0).unwrap(), 1000);
+    assert_eq!(settings::word_gain_milli(0xffff_ffff), 1000);
+}
+
+#[test]
+fn pasture_settings_unknown_word_fails_by_name() {
+    let table = SystemTable::parse(&synthetic_system()).unwrap();
+
+    // The native has exactly three gain words; there is no fourth and no
+    // absent-word state (system.dat is read whole at 0x40f1b), so an unknown
+    // group fails by name rather than defaulting a gain.
+    let error = settings::gain_word(&table, settings::VOLUME_WORDS)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("settings gain group 3"),
+        "the refusal names the group: {error}"
+    );
+    assert!(
+        error.contains("0xc4ceaa8"),
+        "the refusal lists the native words: {error}"
+    );
+    let error = settings::gain_milli(&table, usize::MAX)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("has no native SystemTable word"),
+        "the gain conversion carries the same refusal: {error}"
+    );
+
+    // An index past the 261-word blob fails by name as well, so neither the
+    // table nor the group lookup can silently read an absent word.
+    let error = table.word(data::SLOT_COUNT).unwrap_err().to_string();
+    assert!(
+        error.contains("out of range"),
+        "the slot read names its bound: {error}"
+    );
+    // Index 5 is a valid slot but not a gain word: the group bound is the
+    // three-volume block, not the whole blob.
+    assert!(table.word(VOLUME_SLOT + 3).is_ok());
+    assert!(settings::gain_word(&table, 3).is_err());
+}

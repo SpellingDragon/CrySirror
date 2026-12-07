@@ -6,13 +6,28 @@
 //! Evidence (static read of the installed binary; the program is never
 //! executed):
 //!
-//! * The screen edits five `system.dat` words: a two-state word at slot 1
+//! * The screen edits four `system.dat` words: a two-state word at slot 1
 //!   (`0xc4ceaa4`; the two radio buttons at RVA `0x2ec90`–`0x2edda` write 0 or
 //!   1 and call the audio engine object's `+0x28`/`+0x2c` slots) and three
 //!   volumes at slots 2–4 (`0xc4ceaa8 + 4 i`). Every change rewrites the whole
 //!   1,044-byte blob (`0x414` bytes from `0xc4ceaa0`, RVA `0x2ed6f`–`0x2ed91`);
 //!   the port keeps the same words in its live [`crate::data::SystemTable`] and
 //!   never writes the read-only asset mount.
+//! * The three volumes are the native gain words. Every voice creation reads
+//!   the group's word and applies `word / 100` to the source voice's `+0x30`
+//!   gain slot: the six audio objects `0xc4bbe00[0..6]` are created per play
+//!   by `0x406fd0`, and objects 0/2/4 read `0xc4ceaa8`/`0xc4ceaac`/
+//!   `0xc4ceab0` (`0x4070a0`–`0x4070e2`). The boot pass `0x440ed0` applies
+//!   the same words to the six object pairs once the two data files are read
+//!   (`0x440f98`–`0x440fed`), under a null-object guard. The settings entry
+//!   itself (`0x42a3aa`) applies no gain: it only clears the screen object,
+//!   because every gain is re-read at the next creation. The port therefore
+//!   never submits a gain for a channel with no live voice; the words are
+//!   read at each trigger play through [`gain_milli`] and a settings change
+//!   updates only the live channels. Each feedback sample carries the word
+//!   its native creation read: the reset sample precedes the 0x50 stores
+//!   (`0x2f39e` < `0x2f3c2`, so it keeps the pre-reset se word), while the
+//!   row (`0x2ef56`) and track (`0x2f175`) samples follow their word step.
 //! * The three volumes are `0..=100` (`cmpl $0x64` at RVA `0x2efb9`/`0x2f3c2`):
 //!   the `-`/`+` buttons step by 10 guarded to `0 < v` and `v < 100`
 //!   (`0x2eeb8`/`0x2eecc`), the track maps the click x to
@@ -49,7 +64,7 @@
 //!   (`0x44c914`). The container art (`pic\menu\sys.tad` etc.) behind the
 //!   controls is the known difference of this leaf (crate README).
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use crysirror_core::{
     service::HostServices,
     state::Rect,
@@ -71,6 +86,9 @@ pub const VALUE_SITE: u32 = 0x30635;
 pub const RADIO_SLOT: usize = 1;
 /// First `system.dat` slot of the three volumes (`0xc4ceaa8`).
 pub const VOLUME_SLOT: usize = 2;
+/// The three volume words are the three native gain groups (`0xc4ceaa8`–
+/// `0xc4ceab0`).
+pub const VOLUME_WORDS: usize = 3;
 /// The reset value (`0x50` @ RVA `0x2f3c2`).
 pub const RESET_VALUE: u32 = 0x50;
 /// The largest volume (`cmpl $0x64` @ RVA `0x2efb9`).
@@ -199,6 +217,50 @@ pub enum SettingsOutcome {
     ReturnTitle,
 }
 
+/// The gain word of native group `index` out of the live table: group 0 is
+/// bgm (slot 2), 1 se (slot 3), 2 voice (slot 4).
+///
+/// The three groups are the even source-voice objects of `0xc4bbe00`: the
+/// creation body `0x406fd0` reads object 0 from `0xc4ceaa8`, object 2 from
+/// `0xc4ceaac` and object 4 from `0xc4ceab0` (`0x4070a0`–`0x4070e2`), and the
+/// settings change path applies the word to the pairs (0,1)/(2,3)/(4,5).
+/// A fourth group has no native word. The native never meets an absent word
+/// (`system.dat` is read whole, `0x40f1b`), so the lookup fails by name
+/// instead of defaulting one.
+pub fn gain_word(table: &SystemTable, index: usize) -> Result<u32> {
+    if index >= VOLUME_WORDS {
+        bail!(
+            "settings gain group {index} has no native SystemTable word: the three gain groups \
+             are slots {VOLUME_SLOT}..{} (0xc4ceaa8/0xc4ceaac/0xc4ceab0, voice creation \
+             0x406fd0)",
+            VOLUME_SLOT + VOLUME_WORDS - 1
+        );
+    }
+    table
+        .word(VOLUME_SLOT + index)
+        .with_context(|| format!("settings gain word {index}"))
+}
+
+/// One volume word as a shared-mixer gain (0..=1000 milli-units): the native
+/// divides the word by 100 (the `0x476c30` = 100.0 divisor at `0x4070d3`,
+/// `0x42f008`/`0x42f02e`, `0x42f244`, and the register-held 100.0 at
+/// `0x42f222`/`0x440fb4`; reset writes the 0.8 literal `0x3f4ccccd`). A word
+/// the screen never changed can lie outside `0..=100` (the native clamps only
+/// on change) and the native converts it as a signed int, so e.g. `200` plays
+/// at 2.0 and a high-bit word at a negative gain; the shared model accepts
+/// only 0..=1000, so the port caps there and the trigger still plays. A
+/// corrupt word is fixed by the next settings change, not by a play failure.
+pub const fn word_gain_milli(word: u32) -> u16 {
+    let capped = if word > VOLUME_MAX { VOLUME_MAX } else { word };
+    (capped * 10) as u16
+}
+
+/// The shared-mixer gain of native group `index` from the live table: what a
+/// trigger play and a settings change carry (`word / 100`).
+pub fn gain_milli(table: &SystemTable, index: usize) -> Result<u16> {
+    Ok(word_gain_milli(gain_word(table, index)?))
+}
+
 /// The settings screen object (`0xc4beba4` region plus the hover words
 /// `0xc4bdf3c`–`0xc4bdf54`).
 ///
@@ -208,7 +270,7 @@ pub enum SettingsOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     radio: u32,
-    volumes: [u32; 3],
+    volumes: [u32; VOLUME_WORDS],
     /// Radio hover, 1-based (`0xc4bdf50`).
     radio_hover: u32,
     /// `-`/`+` hover, 1-based (`0xc4bdf44`).
@@ -222,16 +284,16 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// Read the five words out of the live table, every hover cleared (the
+    /// Read the four words out of the live table, every hover cleared (the
     /// native entry arms clear `0xc4bdf3c`/`0xc4bdf4c`/`0xc4bdf50`/`0xc4bdf54`
     /// at `0x42a3c2`–`0x42a3da` and `0x44409a`–`0x4440c9`).
     pub fn from_table(table: &SystemTable) -> Result<Self> {
         Ok(Self {
             radio: table.word(RADIO_SLOT).context("settings radio word")?,
             volumes: [
-                table.word(VOLUME_SLOT)?,
-                table.word(VOLUME_SLOT + 1)?,
-                table.word(VOLUME_SLOT + 2)?,
+                gain_word(table, 0)?,
+                gain_word(table, 1)?,
+                gain_word(table, 2)?,
             ],
             radio_hover: 0,
             trim_hover: 0,
@@ -247,11 +309,11 @@ impl Settings {
     }
 
     /// The three volume words (slots 2–4, bgm/se/voice).
-    pub const fn volumes(&self) -> [u32; 3] {
+    pub const fn volumes(&self) -> [u32; VOLUME_WORDS] {
         self.volumes
     }
 
-    /// Write the five words back into the live table. The blob is the same
+    /// Write the four words back into the live table. The blob is the same
     /// `system.dat` array every other writer addresses; nothing is clamped
     /// here, because the update clamps on change and a table word the screen
     /// never touched is carried verbatim.
@@ -263,13 +325,11 @@ impl Settings {
         Ok(())
     }
 
-    /// The gain the shared mixer applies for one slider (0..=100 → 0..=1000
-    /// milli-units; the native divides by 100 for the audio slot). A table word
-    /// the screen never changed can lie outside the domain (the native clamps
-    /// only on change), so the value is capped at [`VOLUME_MAX`] before the
-    /// conversion: the shared model rejects gains above 1000.
+    /// The shared-mixer gain of one slider (0..=100 → 0..=1000 milli-units,
+    /// see [`word_gain_milli`]). A table word the screen never changed can lie
+    /// outside the domain, so the conversion caps at the shared model's 1000.
     pub fn gain_milli(&self, slider: usize) -> u16 {
-        (self.volumes[slider].min(VOLUME_MAX) * 10) as u16
+        word_gain_milli(self.volumes[slider])
     }
 
     /// One update tick in the native order (RVA `0x2ec50`): radios, the three
