@@ -1415,7 +1415,7 @@ fn trace_enabled() -> bool {
 }
 
 #[cfg(test)]
-mod case_fold_tests {
+mod sub_parameter_tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::sync::Arc;
