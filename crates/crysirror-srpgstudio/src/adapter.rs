@@ -199,6 +199,8 @@ struct Project {
 struct Session {
     /// Pointer position of the host's last admitted input frame (`[0x510550]`).
     pointer: [i32; 2],
+    /// Held buttons of the host's last admitted input frame.
+    buttons: u64,
     /// The stream behind `getRandomNumber` (`[0x503118]`).
     stream: u64,
     /// The game area the host presents (`[0x503108]` / `[0x503110]`).
@@ -249,6 +251,7 @@ impl Session {
     fn new(screen: [u32; 2]) -> Self {
         Self {
             pointer: [0, 0],
+            buttons: 0,
             stream: STREAM_SEED,
             screen,
             project: Project::default(),
@@ -457,6 +460,23 @@ impl SrpgVm {
   if (typeof DemoFlowEntry !== 'undefined') {
     wrap(DemoFlowEntry, 'enterFlowEntry', 'P2A-demo-enter');
     wrap(DemoFlowEntry, '_completeMemberData', 'P2A-demo-complete');
+    wrap(DemoFlowEntry, 'moveFlowEntry', 'P2A-demo-move');
+  }
+  if (typeof DemoMapEvent !== 'undefined') {
+    wrap(DemoMapEvent, 'moveDemoMapEvent', 'P2A-dmem-move');
+    wrap(DemoMapEvent, '_moveBlackout', 'P2A-dmem-blackout');
+    wrap(DemoMapEvent, '_startMap', 'P2A-dmem-start');
+  }
+  if (typeof StraightFlow !== 'undefined') {
+    wrap(StraightFlow, 'moveStraightFlow', 'P2A-sf-move');
+  }
+  if (typeof TitleScene !== 'undefined') {
+    wrap(TitleScene, 'moveSceneCycle', 'P2A-ts-move');
+    wrap(TitleScene, '_moveFlow', 'P2A-ts-flow');
+    wrap(TitleScene, '_moveCommonAnimation', 'P2A-ts-anim');
+  }
+  if (typeof SceneManager !== 'undefined') {
+    wrap(SceneManager, 'moveSceneManagerCycle', 'P2A-sm-move');
   }
   if (typeof DataConfig !== 'undefined') {
     wrap(DataConfig, 'getDemoMapId', 'P2A-demomapid');
@@ -765,7 +785,11 @@ impl VmAdapter for SrpgVm {
         input: InputFrame,
         instruction_budget: u32,
     ) -> crysirror_core::Result<VmYield> {
-        self.session.borrow_mut().pointer = [input.pointer_x, input.pointer_y];
+        {
+            let mut session = self.session.borrow_mut();
+            session.pointer = [input.pointer_x, input.pointer_y];
+            session.buttons = input.buttons_down;
+        }
         match self.boot(host, instruction_budget).map_err(port)? {
             Some(yielded) => Ok(yielded),
             None => self.present(host).map_err(port),
@@ -915,6 +939,8 @@ impl RootDispatch for RootSurface {
             "getExternalData" => Some(self.external_data(ctx)),
             "getMetaSession" => Some(self.meta_session(ctx)),
             "getMediaManager" => Some(self.media_manager(ctx)),
+            "getSceneController" => Some(self.scene_controller(ctx)),
+            "querySoundHandle" => Some(self.sound_handle(_args, ctx)),
             _ => None,
         }
     }
@@ -1015,6 +1041,49 @@ impl RootSurface {
         crate::script_js::media_manager(ctx)
     }
 
+    /// `root.getSceneController()`: the scene controller object.
+    ///
+    /// The title asks for its background image. The project scene table is
+    /// not decoded yet, so the answer is null — the stock `ScrollBackground`
+    /// null branch draws nothing, and the title's own panel visuals still
+    /// commit. The game-session entry points fail by name
+    /// (SATD-srpgstudio-scene-table).
+    fn scene_controller(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getSceneController")
+            .context("srpgstudio: getSceneController is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getSceneController is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::scene_controller(ctx)
+    }
+
+    /// `root.querySoundHandle(key)`: a handle naming the key.
+    ///
+    /// The project sound table is not decoded, so existence cannot be judged;
+    /// the handle carries the key for the media manager's log and state
+    /// (SATD-srpgstudio-audio).
+    fn sound_handle(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("querySoundHandle")
+            .context("srpgstudio: querySoundHandle is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.querySoundHandle is {:?}, not Handled",
+            row.status
+        );
+        let key = args
+            .first()
+            .map(|value| {
+                value
+                    .to_string(ctx)
+                    .map(|text| text.to_std_string_escaped())
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        crate::script_js::sound_handle(&key, ctx)
+    }
+
     /// `root.getBaseData()`: the base-data object.
     ///
     /// `CommandMixer.mixCommand` reads `getCommandLayoutList(type)` from it;
@@ -1090,6 +1159,23 @@ impl Session {
             // `0x427B40`: no map scene exists in the port; the demo entry
             // reads false and returns NotEnter (SATD-srpgstudio-map-scene).
             "openMap" => flag(false),
+            // `0x425CB0`: the input device's held state for one engine key.
+            // The engine's `InputType` ids map onto the host button word;
+            // a key the host never presses reads false, which is the query's
+            // own meaning, not a guessed answer.
+            "isInputState" => {
+                let code = long_arg(args, 0, member)?;
+                let mask = match code {
+                    0 => crysirror_core::service::buttons::LEFT,
+                    1 => crysirror_core::service::buttons::UP,
+                    2 => crysirror_core::service::buttons::RIGHT,
+                    3 => crysirror_core::service::buttons::DOWN,
+                    4 => crysirror_core::service::buttons::ENTER,
+                    5 => crysirror_core::service::buttons::ESCAPE,
+                    _ => 0,
+                };
+                flag(mask != 0 && self.buttons & mask != 0)
+            }
             // `[0x503270]+offset`: the project record.
             "getLargeFaceWidth" => number(self.project.large_face[0]),
             "getLargeFaceHeight" => number(self.project.large_face[1]),

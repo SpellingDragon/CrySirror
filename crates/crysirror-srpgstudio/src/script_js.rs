@@ -1611,23 +1611,29 @@ pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
         "clearMusicCache",
         "resetMusicList",
     ] {
+        // No mixer is attached: playback requests update the manager's state
+        // (the active handle) and produce no audio (SATD-srpgstudio-audio).
         let method = FunctionObjectBuilder::new(
             ctx.realm(),
             NativeFunction::from_copy_closure_with_captures(
-                |_this, _args, name, ctx| {
+                |_this, args, name, ctx| {
                     let name = name
                         .to_string(ctx)
                         .map_err(|error| js_err(format!("MediaManager: {error}")))?
                         .to_std_string_escaped();
-                    Err(js_err(format!(
-                        "srpgstudio: MediaManager.{name} is Open (SATD-srpgstudio-audio); the media pool is not wired",
-                    )))
+                    if name == "musicPlay" {
+                        let handle = media_handle_identity(args.first(), ctx).unwrap_or(0.0);
+                        MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().0 = handle);
+                    } else if name == "musicStop" {
+                        MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().0 = 0.0);
+                    }
+                    Ok(JsValue::undefined())
                 },
                 JsValue::from(JsString::from(name)),
             ),
         )
         .name(JsString::from(name))
-        .length(1)
+        .length(2)
         .build();
         object
             .set(JsString::from(name), method, false, ctx)
@@ -1635,6 +1641,59 @@ pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
     }
     Ok(object.into())
 }
+
+thread_local! {
+    /// Handle ids for [`sound_handle`]; the key travels to the media manager
+    /// state only (no audio output yet).
+    static SOUND_HANDLES: std::cell::RefCell<std::collections::BTreeMap<String, f64>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// `root.querySoundHandle(key)`: a handle object naming the key.
+pub fn sound_handle(key: &str, ctx: &mut Context) -> Result<JsValue> {
+    let id = SOUND_HANDLES.with(|slot| {
+        let mut handles = slot.borrow_mut();
+        let next = handles.len() as f64 + 1.0;
+        *handles.entry(key.to_string()).or_insert(next)
+    });
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    object
+        .set(JsString::from("__p2a_id"), JsValue::from(id), false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: SoundHandle id: {error}"))?;
+    // The handle's identity is its key's stable id; methods that the stock
+    // call sites use on a handle are `getName` only in editors, the runtime
+    // passes it back to the media manager.
+    let identity = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(media_handle_get_id),
+    )
+    .name(JsString::from("getId"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getId"), identity, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: SoundHandle.getId: {error}"))?;
+    Ok(object.into())
+}
+
+fn media_handle_identity(value: Option<&JsValue>, ctx: &mut Context) -> Result<f64> {
+    let Some(value) = value else { return Ok(0.0) };
+    if !value.is_object() {
+        return Ok(0.0);
+    }
+    let id = value
+        .as_object()
+        .and_then(|object| object.get(JsString::from("__p2a_id"), ctx).ok())
+        .and_then(|value| value.as_number())
+        .unwrap_or(0.0);
+    Ok(id)
+}
+
+fn media_handle_get_id(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(0.0))
+}
+
+
 
 fn media_active_handle(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::from(MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow().0)))
@@ -1648,4 +1707,63 @@ fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
     let value = js_int_arg(args, 0, "MediaManager.setActiveMusicTime", ctx)?;
     MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().1 = f64::from(value));
     Ok(JsValue::undefined())
+}
+
+/// `root.getSceneController()`: the scene controller object.
+pub fn scene_controller(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let background = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(scene_background_image),
+    )
+    .name(JsString::from("getSceneBackgroundImage"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getSceneBackgroundImage"), background, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: SceneController.getSceneBackgroundImage: {error}"))?;
+    for name in [
+        "newGame",
+        "startNewMap",
+        "completeGame",
+        "initializeMetaSession",
+        "getNextMapId",
+        "getRestSaveType",
+        "isActivatedFromSaveFile",
+        "isCompletedSaveFlag",
+        "isEndingEventExecuted",
+        "isMapVictoryDisplayable",
+        "notifyBattleStart",
+        "notifyBattleEnd",
+        "getRecollectionTestEventId",
+    ] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, name, ctx| {
+                    let name = name
+                        .to_string(ctx)
+                        .map_err(|error| js_err(format!("SceneController: {error}")))?
+                        .to_std_string_escaped();
+                    Err(js_err(format!(
+                        "srpgstudio: SceneController.{name} is Open (SATD-srpgstudio-scene-table); the game-session tables are not decoded",
+                    )))
+                },
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: SceneController.{name}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+/// The background image of one scene type; the scene table is not decoded, so
+/// the stock null branch applies (nothing to scroll).
+fn scene_background_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::null())
 }
