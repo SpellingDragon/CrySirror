@@ -26,7 +26,7 @@ through the script call sites, because the engine binary is packed (see
 | --- | --- | --- |
 | `boot.lua` source, `split`/`Store*`/`Restore*` | Shared `crysirror-lua` (`compile` front end, `Dialect::Lua51`) | Native `math`, `os`, `string` results; no host coroutine crossing. |
 | `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. |
-| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,009 label names; waits are recorded per instruction once the stream is decoded. |
+| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); instruction operands are decoded for length only and the label/offset transfer semantics stay ❓ (02.10e). |
 | `.layout` panels, buttons, fonts | Shared GlyphRun / retained UI / Layers | `base`, `"description font"`, `"category button"` keys; `max_state`, `pos`, `hit_region`. |
 | `*_anim_sc.txt` timelines | Shared animation over Layers | `<layer fps begin end continue count>` with `<frame no opacity pos …>`. |
 | `.bsg` / `.gsa` images, `BSS-Composition` layers | Shared `ImageDecoder` / `DecoderRegistry` | Decode is independent of this VM; layer spans compose through shared operations. |
@@ -40,7 +40,7 @@ through the script call sites, because the engine binary is packed (see
 | --- | --- | --- | --- |
 | `bishop-bsa-v3` | Header `BSArc` + `c` @4, version i16 @8 = 3, index offset u32 @0xC; entries are 12 bytes (name offset u32 relative to the name area, data offset u32, size u32) and the NUL-terminated names follow the entry array | 15 sample archives (`embed.bsa` count 1, `define.bsa` 37, `sesys.bsa` 4) | Recognised ✅ |
 | `bishop-bsa-v1` | Version 1 with 0x28-byte entries and fixed 0x20-byte names | GARbro `ArcFormats/Bishop/ArcBSA.cs` | Not reached by this sample; read path belongs to domain task 02.2 |
-| `bishop-bsx-3.3` | Header `BSXScript 3.3\0` at 0x00; SHA-256 `2693ce5050e619f9…` | `data/bsxx.dat`, 4,573,162 B | Container decoded ✅; instruction semantics open ❓ |
+| `bishop-bsx-3.3` | Header `BSXScript 3.3\0` at 0x00; SHA-256 `2693ce5050e619f9…` | `data/bsxx.dat`, 4,573,162 B | Container, label table and instruction lengths decoded ✅ (02.10d); operand/flow semantics open ❓ (02.10e) |
 | `bishop-canvas-d3d9` | `Canvas.dll` exports `?InitDIB@Canvas@@IAE_NHH@Z`, `?Render@Canvas@@QAE_NXZ`, `?ResizeScreen@Canvas@@QAEJHH@Z`; delay-load `d3d9.dll`; `Direct3DCreate9` present; GDI fallback imports `StretchDIBits`, `GetDC` | `data/Canvas.dll`, 397,312 B, PE32 x86, timestamp 1,389,172,944 | Boundary recognised ✅; pixel path unobserved |
 | `bishop-packed` | 8 sections; 6 with all-zero names and characteristics `0xE0000040` (read+write+execute); entry RVA 0xbd9700 inside `.data`; whole-file entropy 7.9949; section-0 entropy 7.9996; the import table resolves one representative function per DLL (four for `kernel32.dll`); zero engine/Lua strings | `kkmp.exe` 9,737,216 B, SHA-256 `03abd735f4d2e844…`; `kkmp.exe.org` SHA-256 `107bfb99454cdcdc…` | Recognised ✅; packer identity not established |
 
@@ -69,22 +69,29 @@ Startup order (static evidence, no execution observed):
    then `LoadExScript` for `ScrollBar`, `CHInfoWindow`, `territory`, `training`,
    `day_result`, `check_achievement`, then the `CommonData`/`PrivateData`
    store/restore helpers are defined.
-5. `data/bsxx.dat` supplies the scene flow. Its label table begins
-   `init_variable, init_position, boot, boot_end, title, opening` and continues
-   through `L00_001 … L07_010`, so the first compiled entry is `boot` and
-   `boot_end` closes it (❓ ordering inferred from the name table; not observed).
+5. `data/bsxx.dat` supplies the scene flow as a **single-byte-opcode bytecode**
+   program (design §02.10.6). Its label table begins `init_variable`(0),
+   `init_position`(1), `boot`(2), `boot_end`(3), `title`(4), `opening`(5),
+   `L00_001`(6) and continues through `L07_010` (2,010 names, no duplicates).
+   The label graph is `boot`(2) → `boot_end`(3) as the only edge out of boot,
+   `title`(4)/`opening`(5) with **zero** label-edge references, and
+   `opening`(5) → `L00_001`(6); `prologue`(17) → `main`(18) with `main`'s
+   self-loop. `boot → boot_end → title → first scene` is therefore not a
+   static chain: the engine selects `title`/`opening` itself, and that
+   selection rule (name / fixed id / external event) is not recovered ❓
+   (`SATD-bishop-subset-arrival`).
 
-Execution model, recorded as far as the static data allows:
+Execution model, recorded as far as the static data allows (02.10d/02.10e):
 
 | Aspect | Evidence | Level |
 | --- | --- | --- |
-| Script container | One file, 4,573,162 B, header `BSXScript 3.3\0`, payload starts at 0x400 | ✅ |
-| Header fields | +0x10 `0x400`, +0x14 3, +0x18 86, +0x1C 1, +0x20 `0xA8`, +0x24 0, +0x28 10, +0x2C `0x100` | ✅ values |
-| Header field meaning | +0x10 matches the first payload offset; +0x20 matches the end of the two index tables; the rest are unassigned | ⚠️ |
-| Directory | Table A: 10 × (offset, size) at 0x30; table B: 5 × (offset, size) at 0x80; both end at 0xA8 | ✅ |
-| Directory consistency | Entries 2–14 chain with 0/4/6/8/12-byte gaps; entry 1 and entry 15 do not fit the (offset, size) reading | ✅ measured, meaning open |
-| Record table @0xA8 | 2-byte tag `03 01` followed by an incrementing id, repeated to the end of the header | ✅ |
-| Instruction stream | 0x400–0x169369 = 1,478,505 B; markers `00 12` ×39,476, `04 01` ×50,675, `01 01` ×49,657, `03 01` ×6,523; byte histogram dominated by `00` ×871,061 and `01` ×183,200 | ✅ counts; opcode meanings open |
+| Script container | One file, 4,573,162 B, header `BSXScript 3.3\0`; `@0x2C` code offset `0x100`, `@0x30` code length `0x169369`; code block `[0x100, 0x169469)` | ✅ |
+| Header fields | +0x10 `0x400` ❓, +0x14 3, +0x18 `0x56`, +0x1C 1, +0x20 `0xA8`, +0x24 0, +0x28 `0xA`, +0x2C `0x100`, +0x30 `0x169369`, +0x34 `0x90DE` | ✅ values; `@0x10` and `@0x34` meanings ⚠️ |
+| Descriptors | 14 × (u32 offset, u32 size) at 0x38..0xA8; [0] label index `(0x169470, 0x3ED0 = 2,010×8)`, [1] label names `(0x16D340, 0xF934)`; descriptors 2–13 are the object/variable/message tables | ✅ measured; last size `0x2E73E6` leaves the file ❓ |
+| Label table | 2,010 × (u32 code offset, u32 name offset); name offsets count UTF-16 code units from 0x16D340; every entry is a `0x38 <id>` marker on an instruction boundary (2,010/2,010, identity) | ✅ |
+| Instruction stream | Linear decode of `[0x100, 0x169469)`: 128,338 instructions, 46 opcode values, 0 unknown, end exactly 0x169469 | ✅ |
+| Instruction lengths | `0x00/0x01/0x02/0x0A/0x0B` 1; `0x03–0x09` 5; `0x0C–0x19` 18; `0x1A–0x1C`/`0x3D` 12; `0x1D = 4×v2+v1+6`; `0x1E–0x32`/`0x3F–0x41` 1; `0x33` 13; `0x34/0x36/0x38` 5; `0x35/0x37/0x39` 1; `0x3A–0x3C` 18; `0x3E = 5 + 4×n` | ✅ lengths (tool cross-check); operand semantics mostly ❓ |
+| Operand shapes | `0x34`'s u32 is `0xFFFFFFFF` in 43/43 sample occurrences; `0x36`'s u32 is a label-range value (0x745–0x7D7, 82 occurrences) plus one `0xFFFFFFFF`; `0x33` is op + three u32; `0x1D` v2 ∈ {0,1,2} | ✅ measured; meanings ❓ |
 | Compression / encryption | Global entropy 5.7672, opening 64 KiB blocks 2.5–3.0, closing blocks ≈6.8; strings decode directly, so the payload is neither compressed nor encrypted | ✅ |
 | Bytecode dialect | `\x1bLua\x51`, `\x1bLua\x53`, `\x1bLJ` each ×0; ASCII `function`, `local `, `return` each ×0 | ✅ |
 | Wait and choice model | `#select_value` / `#select_type` variables and `#result` in `is animeted #result , 1` imply a choice/settle wait | ❓ |
@@ -186,17 +193,21 @@ subset is never passed off as the whole inventory (D3).
    in the 2,010-pair label table at 0x169470 (names at 0x16D340, offsets in
    UTF-16 code units).
 
-**Arrival verdict.** The label pairs hold byte offsets into the 1,478,505-byte
-compact code stream (0x400–0x169369). That stream is what the engine loader
-expands into 0x48-byte records, and both the expansion and therefore the
-record span of every label are undecoded (`SATD-bishop-native-calls`,
-`SATD-bishop-subset-arrival`); 02.8 is final and executes no script. Per-target
-arrival on the minimal path is therefore unproven for every census id: this
-leaf promotes none of the 580 immediate + 53 variable rows, and no census row
-changes status — the three complete string contracts stay `Handled`, the other
-630 stay `Open` under their existing keys. What the shipped data does prove is
-the ① call surface, the record form and the 102-value catalogue (02.11a–c),
-which are the implemented rows below.
+**Arrival verdict.** The label pairs are offsets into the 1,478,505-byte code
+block `0x100–0x169469`, which is a **single-byte-opcode bytecode** stream, not
+the source of the 0x48-byte records (design §02.10.6: the record program is the
+Enigma protection shell's statically resident start-up VM). The boot path's
+label-edge arrival set is `{boot, boot_end}`; `title`/`opening` carry zero
+label-edge references and are selected by the engine, whose rule is ❓
+(`SATD-bishop-subset-arrival`). The 580 immediate + 53 variable `op 0x60`
+targets are that Enigma VM's call surface, not a BSXScript host-call form —
+`data/bsxx.dat` carries no host-call shape — so per-target arrival on this
+program is unproven for every census id: this leaf promotes none of the 580
+immediate + 53 variable rows, and no census row changes status — the three
+complete string contracts stay `Handled`, the other 630 stay `Open` under
+their existing keys. What the shipped data does prove is the ① call surface,
+the record form and the 102-value catalogue (02.11a–c), which are the
+implemented rows below.
 
 **Subset table.** Status: 已实现 = adapter or shared code serves the row;
 待实现 = the six units need it and the rewrite (02.10c) owns it; `Open` = not
@@ -225,6 +236,13 @@ reached (or arrival unproven), nothing implemented or promised.
 Rows 1–16 are the design §02.10.2 entries in order (row 6 is its item 6 split
 into the three complete leaves and the remaining `rtl-string-op` rows); row 17
 adds the dynamic half of criterion ②. Counts: 6 已实现, 7 待实现, 4 `Open`.
+
+**Attribution (02.10d, design §02.10.6).** Rows 3–4's "0x48-byte record" is
+the Enigma protection-shell VM's statically resident record program, **not**
+`data/bsxx.dat`: the container is a single-byte-opcode bytecode stream whose
+decode/execution is the `### BSXScript program` table above. Rows 3–4 stay
+`已实现` for that record VM; the bytecode program lands the label/marker decode
+and refuses every unproven opcode (`SATD-bishop-bsx-semantics`).
 
 **共享能力映射（adopt 边界）.** Every unit binds through a shared API; the
 engine's policy stays in the adapter. The table rows above carry the same
@@ -295,10 +313,10 @@ tables and calls the two implemented units, the boot tick ends at the title
 frame boundary (`VmYield::WaitUntil`) with one text command as the title
 frame, then a wait-loop record yields per tick and a drag moves the offset.
 The **retail** `boot.lua` only loads the units and never calls an entry, and
-the retail title composition sits in the compact record stream whose loader
-expansion is undecoded (`SATD-bishop-subset-arrival`) with every CALLHOST row
-`Open`, so no retail title frame is claimed; the delivery steps (`enter`,
-`first_line`) stay named per 05.12.
+the retail title composition sits in the `data/bsxx.dat` bytecode whose
+operand and flow semantics are undecoded (`SATD-bishop-bsx-semantics`) with
+every CALLHOST row `Open`, so no retail title frame is claimed; the delivery
+steps (`enter`, `first_line`) stay named per 05.12.
 
 **Failure keys.** Unknown/Open entry names →
 `SATD-bishop-unit-entries`; argument shapes, empty text and UTF-16LE decode →
@@ -322,7 +340,36 @@ shared `crysirror-lua` `compile` front end covers this text, and the Lua 5.1
 number/`arg`/`__len` rules (`Dialect::Lua51`) are the dialect the adapter must
 select.
 
+### BSXScript program (02.10d/02.10e)
+
+The `data/bsxx.dat` program is a **single-byte-opcode bytecode** (design
+§02.10.6), decoded by [`script::BsxProgram`](../../crates/crysirror-bishop/src/script.rs)
+and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
+
+| Aspect | Fact | Level |
+| --- | --- | --- |
+| Container | signature `BSXScript 3.3\0`; `@0x2C` code offset `0x100`, `@0x30` code length `0x169369`; 14 descriptors at 0x38 | ✅ |
+| Label table | 2,010 × `(code offset, name offset)` at 0x169470; names at 0x16D340 in UTF-16 **code units**; entry = `0x38 <id>` on a boundary | ✅ (2,010/2,010) |
+| Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
+| Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
+| Executed | `0x38` marker only (identity, one per label); every other opcode fails by name with its code offset | 已落地 |
+| Refused | 18-byte operator family (`0x0C–0x19`/`0x3A–0x3C`, `0x12` mov), `0x1A–0x1C`/`0x3D`, `0x1E–0x32` flow, `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0A/0x0B`, `0x35/0x37/0x39/0x3F–0x41`, and the transfer semantics of `0x03/0x07/0x08/0x09` and `0x04/0x05/0x06` | ❓ `SATD-bishop-bsx-semantics` |
+| Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`) | ❓ `SATD-bishop-subset-arrival` |
+
+The label/offset operands stay decoded, validated and exposed as graph facts
+(`BsxProgram::label_edges`, `label_closure`; a may-reach closure over label
+operands only). They are not executed: their distinct transfer semantics are
+unrecovered, and an unconditional-jump reading would make the boot body's
+instructions after its `0x08` edge unreachable.
+
 ### Script opcodes
+
+**Ownership correction (design §02.10.6).** The 102-value catalogue below is
+the **Enigma protection-shell record VM** — its 0x48-byte record program is
+statically resident in the packed engine, not decoded from `data/bsxx.dat`.
+BSXScript's own opcode space is the single-byte table above. The 02.11a–c
+implementation stays valid for the record VM; it does not describe the
+bytecode program.
 
 The instruction catalogue is the design gate's freeze in
 `openspec/changes/unsupported-engines/changes/02-bishop-adapter/design.md`
@@ -447,14 +494,15 @@ whose segment base is not determined, with address 0 noted as the ctx+0x40
 alias. The call and misc handlers materialise their host pointers with that
 same base cell's value (0x5FD000, see above), which is not an operand read.
 
-Every value the engine dispatches is now decoded and graded `已证语义`
+Every value the Enigma record VM dispatches is decoded and graded `已证语义`
 (design §02.10.5, 102 reachable values). The local ❓ shapes — the `0x00`
 placeholder, the 16-bit BSWAP gap, the 32-bit divides, the `0x2B`
 non-immediate host exit, the `0x52` data segment, the `0x55` XCHG naming and
 the `0x61` host continuation — stay named refusals until their
 supplementary-evidence items land. The wider gaps are the host/native target
-bindings (`SATD-bishop-native-calls`), the reloc/data segment and the compact
-stream the loader expands into 0x48-byte records. `0x233` has no handler: the
+bindings (`SATD-bishop-native-calls`), the reloc/data segment and — a
+different VM — the `data/bsxx.dat` bytecode semantics
+(`SATD-bishop-bsx-semantics`). `0x233` has no handler: the
 chain 0x753D5E–0x753D86's `sub eax,0x1CC` covers only `0x232` and the tail
 `jmp 0x753B36` loops back, so a `0x233` record is refused as an unknown
 instruction.
@@ -466,7 +514,7 @@ into one table.
 
 | Namespace | Shape | Sample | Count |
 | --- | --- | --- | --- |
-| Script labels | `[A-Za-z0-9_]+`, NUL-terminated UTF-16LE | `init_variable`, `boot`, `boot_end`, `title`, `opening`, `L00_001_select`, `L07_010` | 2,009 |
+| Script labels | `[A-Za-z0-9_]+`, NUL-terminated UTF-16LE | `init_variable`, `boot`, `boot_end`, `title`, `opening`, `L00_001_select`, `L07_010` | 2,010 |
 | Resources and objects | NUL-terminated UTF-16LE; `bg…`, `bgm…`, `map_…`, `eyecatch_…`, `place*_bar*` | `bg01004ab`, `bgm02`, `map_base1b`, `staffroll`, `ActionType1` | 18,208 strings |
 | Script variables | `#name`, plus one `@name` object | `#day`, `#time`, `#result`, `#select_value`, `#nanako.progres`, `@museum_state` | 167 `#` / 1 `@` |
 | Expression operators | Infix/prefix fragments embedded as UTF-16LE strings | `random <set>`, `random #w,5`, `is animeted #result , 1` | 4 fragments |

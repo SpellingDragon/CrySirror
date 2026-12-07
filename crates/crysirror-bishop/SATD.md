@@ -7,8 +7,9 @@ directions, so the inventory and this file cannot drift apart. The named keys
 (`SATD-bishop-save-body`, `SATD-bishop-dispatch-seam`, and the 02.10b
 `SATD-bishop-subset-arrival`, `SATD-bishop-variable-store`,
 `SATD-bishop-unit-bindings`, plus the 02.10c `SATD-bishop-unit-entries`,
-`SATD-bishop-unit-parameters`, `SATD-bishop-unit-input`) cover module seams and
-the six-unit subset that no single row owns; the
+`SATD-bishop-unit-parameters`, `SATD-bishop-unit-input` and the 02.10e
+`SATD-bishop-bsx-semantics`) cover module seams and the six-unit subset that
+no single row owns; the
 pack/opcodes/native-calls/script-registry/save sections below are the VM-side
 registrations from 02.4.
 
@@ -193,24 +194,34 @@ rather than receiving fabricated values.
 and the 0x231 return contract are decoded, and a record reaches a complete
 native contract through the seam in `tests/vm.rs`.
 
-## SATD-bishop-subset-arrival — minimal-path arrival set
+## SATD-bishop-subset-arrival — minimal-path arrival set and engine entry selection
 
-**Scope.** The 02.10b subset judgement: which `op 0x60` targets the labels
-`boot` → `boot_end` → `title` → first scene actually reach.
+**Scope.** The boot path's arrival set in `data/bsxx.dat` and the engine's
+selection of the `title`/`opening` entries (design §02.10.6).
 
-**Evidence.** The 2,010-label table at 0x169470 holds `(code offset, name
-offset)` pairs whose code offsets are byte offsets into the 1,478,505-byte
-compact code stream (0x400–0x169369): `boot` 0xd8c, `boot_end` 0xeab, `title`
-0xefa, `opening` 0xf48, `L00_001` 0x37a97. The stream is the loader's source
-for the 0x48-byte records, and that expansion is undecoded, so neither the
-records inside a label span nor the records a jump reaches can be enumerated.
-02.8 is final and executes no script, so no run supplies the set either. All
-580 immediate + 53 variable census rows therefore stay `Open`; no sample
-subset is promoted (D3).
+**Evidence.** The 2,010-pair label table at 0x169470 is decoded (02.10d): an
+entry is `(code offset, name offset)` into the code block
+`[0x100, 0x169469)`, the name offset counts UTF-16 code units from 0x16D340,
+and every entry is a `0x38 <id>` marker on an instruction boundary
+(2,010/2,010). The label graph over the `0x03`/`0x07`/`0x08`/`0x09` label
+operands is `boot`(2) → `boot_end`(3) as the only edge out of `boot`;
+`title`(4) and `opening`(5) have **zero** label-edge references;
+`opening`(5) → `L00_001`(6). So `boot → boot_end → title → first scene` is
+**not** a static label chain: after `boot_end` the engine selects
+`title`/`opening` itself. The selection rule (name, fixed id or external
+event) is not recovered — the interpreter and its dispatch tables are not in
+the readable image (design §02.10.6 ❓). The adapter therefore selects the
+start/`title`/`opening` entries by their exact label names (a documented
+seam, not a claim about the engine's rule). The 580 immediate + 53 variable
+`op 0x60` targets are the Enigma record VM's call surface (design §02.10.6),
+not a BSXScript host-call form: `data/bsxx.dat` carries no host-call shape,
+so that census is not an arrival set of this program. 02.8 is final and
+executes no script, so no run supplies the set.
 
-**Retire when.** The loader expansion and the label→record mapping are decoded
-(or a licensed run observes the minimal path), so the subset's reached ids are
-named and only they are implemented.
+**Retire when.** The engine's entry-selection rule and the bytecode's
+opcode/operand semantics are recovered (or a licensed run observes the
+minimal path), so the title/opening entries and the reached `op 0x60` ids can
+be named without the adapter seam.
 
 ## SATD-bishop-variable-store — script variables and object fields
 
@@ -264,28 +275,31 @@ wait/choice settle are not anchored.
 | 2026-12-07 | 02.10b registered the shared-binding gap for rows 12/13/15. | Text/input/audio bindings. |
 | 2026-12-07 | 02.10c bound the shared text command path (`CHInfoWindow`) and the shared input frame (`ScrollBar` drag) with one fixture anchor. | Audio, the message-window/choice settle and the wheel axis. |
 
-## SATD-bishop-pack-directory
+## SATD-bishop-pack-directory — container header remnants and descriptor meanings
 
-**Scope and current location.** [`script::open_script_pack`](src/script.rs)
-reads the magic, the table header and the scenario stream of a `BSXScript 3.3`
-container. The two directory tables (10 pairs at 0x30, 5 at 0x80, ending at the
-header's 0xA8) and the name tables are **not** decoded.
+**Scope and current location.** [`script::BsxProgram`](src/script.rs) decodes
+the container: signature/version, `@0x2C` code offset, `@0x30` code length, the
+14 `(offset, size)` descriptors at 0x38, the 2,010-entry label index, the
+UTF-16LE name area, the instruction length table and the label mapping
+(02.10d). [`script::open_script_pack`](src/script.rs) keeps the 02.4 profile
+gate over the same code region.
 
-**Remaining work.** Decode the directory. In the retail `data/bsxx.dat` the
-first pair is `(0x169369, 0x90DE)` — the stream end and the 37,086 instruction
-offsets of the table at 0x205AC0 — while the last pair `(0x229E40, 0x2E73E6)`
-leaves the 4,573,162-byte file, so the pairs are not all `(offset, size)` spans.
-Assign a meaning to each of the 15 pairs and to the header fields 0x14/0x18/
-0x1C/0x24/0x28/0x2C. Link the 2,010 label names (pairs at 0x169470, UTF-16 pool
-at 0x16D340) and the 18,209 object-name offsets (0x17CC80) to stream ranges.
+**Remaining work.** The fields `@0x10` (`0x400`), `@0x14` (`3`), `@0x18`
+(`0x56`), `@0x1C` (`1`), `@0x24` (`0`), `@0x28` (`0xA`) and descriptors 2–13
+(object index/names, variable/character/message tables) have no assigned
+meaning here; the last descriptor's size (`0x2E73E6`) leaves the sample file,
+so its span is recorded but not enforced. `0x1D` variants beyond
+`v2 ∈ {0,1,2}` and the `0x3E` payload stay under
+`SATD-bishop-bsx-semantics`.
 
-**Closure evidence.** A test that resolves a label name to its stream range in a
-synthetic container, and the same resolution reproduced on the retail container
-read-only with a recorded command and date.
+**Closure evidence.** A test that resolves a label name to its stream range in
+a synthetic container, and the same resolution reproduced on the retail
+container read-only with a recorded command and date.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | 02.4 exposed the scenario stream (`code`) and refused every other profile by name; the stream end is taken from the first directory pair, which measures 1,478,505 bytes on the retail container. | The directory, header-field and name-table meanings above. |
+| 2026-12-07 | 02.10d decoded the label index/name area, the instruction lengths and the label mapping; the code base is 0x100 (not 0x400), the header carries 14 descriptors, and the label-name offsets are UTF-16 code units. | The header-field and descriptor meanings above. |
 
 ## SATD-bishop-opcodes
 
@@ -364,13 +378,14 @@ handler" census line is corrected.
 
 **Remaining work.** The VM data-segment leaf (reloc operands and the 0x52
 `args` byte-1 form) and the host-continuation contracts of `0x61` and the
-`0x2B` non-immediate path. The static stream is a compact form the engine's
-loader expands into 0x48 records; that expansion is also undecoded, so the
-retail `data/bsxx.dat` cannot run until it lands.
+`0x2B` non-immediate path. The record form is the Enigma protection shell's
+statically resident start-up VM (design §02.10.6), not a loader expansion of
+`data/bsxx.dat`: the bytecode program's own operand/flow semantics stay under
+`SATD-bishop-bsx-semantics`.
 
-**Closure evidence.** A synthetic stream that advances the program counter
-through each decoded class, with the retail container's first scene reaching a
-wait through the normal entry point.
+**Closure evidence.** A synthetic record stream that advances the program
+counter through each decoded class; the retail bytecode program is a different
+VM (`SATD-bishop-bsx-semantics`) and supplies no record stream.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
@@ -379,6 +394,38 @@ wait through the normal entry point.
 | 2026-12-07 | 02.11b decoded `0x3A..=0x5F` (Jcc/SETcc, ADC/ADD/SBB/SUB/CMP, LEA/MOV, MOVZX/MOVSX/XCHG/logic, PUSH/POP with the SEH sub-form, PUSHF/POPF and the state block) and added the missing `0x5B` POP to `DISPATCH`; the `0x52` VM data-segment sub-form is a new named refusal. | `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x52 VM data segment, the 0x2B host exit and the loader expansion. |
 | 2026-12-07 | 02.11c decoded the call and misc range: CALLHOST `0x60` (0x90 target materialisation, slot 1 token push), RET/YIELD `0x61` (value named, continuation refused), JECXZ-16/32 `0x65`/`0x66`, PUSHARG+JMP `0x232` (token push, raw-index jump) and the inline NATIVECALL `0x231` (target + base, args at record+8), and moved `0x233` out of `DISPATCH`. | The 0x61 host continuation, the 0x2B non-immediate exit, native/host target bindings, the reloc/data segment and the loader expansion. |
 | 2026-12-07 | 02.10a graded the ten `DISPATCH` ranges (all `已证语义`) and catalogued all 102 values with handler RVA or round evidence; the eight ❓ shapes and the `未解码` gaps are pinned by `OPCODE_RANGES`/`OPCODE_CATALOG`/`UNDISPATCHED_GAPS` and the catalogue test. | The ❓ supplementary evidence (0x00, 0x06, 0x07/0x08, 0x2b, 0x52, 0x55, 0x61), the reloc/data segment, the host/native bindings and the loader expansion. |
+
+## SATD-bishop-bsx-semantics — BSXScript bytecode operand and flow semantics
+
+**Scope.** [`vm::Machine`](src/vm.rs) over [`script::BsxProgram`](src/script.rs):
+the `BSXScript 3.3` single-byte-opcode stream (design §02.10.6, 02.10d/02.10e).
+The decoder lands the container, the label table/name area, the length table
+(`0x1D = 4×v2 + v1 + 6`, `0x3E = 5 + 4×n`, the fixed lengths) and the label
+mapping; the executor lands the `0x38` marker and refuses every other opcode
+by name with its code offset and this key.
+
+**Evidence.** The sample decodes 128,338 instructions over 46 opcode values
+with 0 unknown and ends exactly at block end 0x169469; the label entries and
+the `0x38` identity are 2,010/2,010. The sample fixes operand *shapes* only:
+`0x34`'s u32 is `0xFFFFFFFF` in all 43 occurrences; `0x36`'s u32 is a
+label-range value (0x745–0x7D7, 82 occurrences) plus one `0xFFFFFFFF`; `0x33`
+is op + three u32. The 18-byte operator family's operand layout
+(`0x0C`–`0x19`/`0x3A`–`0x3C`, `0x12` mov), `0x1A`–`0x1C`/`0x3D`, the
+`0x1E`–`0x32` single-byte flow family, the `0x33`/`0x34`/`0x36`/`0x3E`
+payload meanings and the four label-edge opcodes' distinct transfer semantics
+(goto/jump/call/condition) are not recovered: the interpreter and its
+dispatch tables are not in the readable image (suspected PlayDRM dark zone
+0x852000–0xAF2000, ❓). The Enigma record VM's 102-value catalogue is a
+different VM (design §02.10.6) and supplies none of these semantics. The
+transfer forms `0x03`/`0x07`/`0x08`/`0x09` and the offset forms
+`0x04`/`0x05`/`0x06` are decoded and validated as graph facts
+(`BsxProgram::label_edges`, `label_closure`) but refused at execution, because
+treating them as unconditional jumps is contradicted by the boot body's
+instructions after its `0x08` edge.
+
+**Retire when.** The operator layouts, the flow family and the transfer
+semantics are proven from the interpreter (or a licensed run), and each
+named refusal becomes an evaluated effect with a fixture anchor.
 
 ## SATD-bishop-native-calls
 
@@ -440,8 +487,8 @@ entry surface.
 `boot.lua` with all six units loaded, plus the same through the normal entry
 point: the first half is now pinned by
 `bishop_rewritten_units_reach_title_frame` on the synthetic fixture (the
-retail script stops at its own record stream,
-`SATD-bishop-subset-arrival`); the retail `data/embed.bsa` boot and the entry
+retail `data/bsxx.dat` program's operand semantics stay undecoded,
+`SATD-bishop-bsx-semantics`); the retail `data/embed.bsa` boot and the entry
 tables' native equivalents stay open.
 
 | Date | Change | Remaining scope |
@@ -466,7 +513,8 @@ entry name is refused through the table's `__index` with the unit, the entry
 and the declared names; a declared `Open` entry is refused with its purpose.
 Nothing returns nil, an empty table or a blank panel. The interface itself is
 provisional: the design row marks the responsibilities as tentative until the
-record-level arrival set exists (`SATD-bishop-subset-arrival`).
+bytecode arrival set and the engine's entry-selection rule are decoded
+(`SATD-bishop-subset-arrival`).
 
 **Retire when.** The original bodies or the record-level arrival set fix the
 real entry names and signatures, and every declared entry is either served by
@@ -578,3 +626,5 @@ the keyframe interpolation.
 | 2026-12-06 | 02.6 registered the snapshot seam and the layout/keyframe gaps (two items above). | The nineteen items in total. |
 | 2026-12-07 | 02.10b landed the dispatch seam (`call_native` takes the machine and host; the record machine routes 0x60/0x231 through it), registered the six-unit subset's arrival, variable-store and shared-binding gaps, and re-scoped the dispatch-seam item to the host continuation and return-to-index contracts. | The host/native bindings, the dynamic targets, the subset arrival set and the six-unit rewrite. |
 | 2026-12-07 | 02.10c rewrote the six units and the registry (verbatim names, idempotent second load, named unknown-entry `__index`, shared text command path and shared input consumption), registered the `unit-entries`/`unit-parameters`/`unit-input` keys and re-scoped the script-registry and shared-binding items. | The original native unit bodies, the four all-`Open` entry tables, audio, the message-window settle and the wheel axis. |
+| 2026-12-07 | 02.10d decoded the `BSXScript 3.3` program (`BsxProgram`: 14 descriptors, label index/name area, instruction lengths, 0x38 marker mapping) and corrected the code base to 0x100; re-scoped `SATD-bishop-pack-directory` to the unassigned header fields/descriptors and re-scoped `SATD-bishop-subset-arrival` to the engine entry-selection rule (the boot path reaches `boot_end`; title/opening have zero label edges; the 580+53 record census is the Enigma VM's call surface). | The unassigned header fields/descriptor meanings and the entry-selection rule. |
+| 2026-12-07 | 02.10e landed the bytecode executor's proven form (the `0x38` marker, label/offset graph facts, entry selection by name) and registered `SATD-bishop-bsx-semantics` for the 18-byte operator family, the single-byte flow family, the payload families and the label/offset transfer semantics. | Every non-marker opcode effect and the engine's own entry-selection rule. |

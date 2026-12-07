@@ -1,23 +1,23 @@
 // SPDX-License-Identifier: MIT
-//! Synthetic fixtures for the Bishop start-up sequence and the BSXScript
-//! record machine.
+//! Synthetic fixtures for the Bishop start-up sequence, the `BSXScript 3.3`
+//! bytecode program and the Enigma record VM.
 //!
 //! Everything here is built by the test: a one-entry `embed.bsa` carrying a
 //! `boot.lua` whose shape mirrors the shipped one (`math.randomseed`, the key
-//! constants, `split`, `CommonData`/`PrivateData`), and a `BSXScript 3.3`
-//! container whose payload is a record stream. No game data is stored in the
-//! repository, and the retail `data/` is never read.
+//! constants, `split`, `CommonData`/`PrivateData`), a `BSXScript 3.3` container
+//! in the frozen §02.10.6 layout (0xA8 header, 14 descriptors, code block at
+//! 0x100, label index, UTF-16 name area), and record streams for the Enigma
+//! seam. No game data is stored in the repository, and the retail `data/` is
+//! never read.
 //!
-//! Section one (`bishop_boot_lua_runs_on_shared_lua_vm`) also drives the record
-//! machine: after the boot script completes, the packed records reach the
-//! machine and fail by name with their program counter. The two 02.10c
-//! anchors drive the six rewritten units through `LoadExScript` entry tables:
-//! `bishop_rewritten_units_reach_title_frame` (registration plus the visible
-//! title-frame command stream) and
-//! `bishop_rewritten_units_unknown_entry_fails_by_name` (every hole is a named
-//! refusal).
+//! Section one (`bishop_boot_lua_runs_on_shared_lua_vm`) also drives the
+//! record seam: after the boot script completes, the install program reaches
+//! the record machine and fails by name with its program counter. The two
+//! 02.10c anchors drive the six rewritten units through `LoadExScript` entry
+//! tables; the 02.10d/02.10e anchors decode the bytecode program, execute its
+//! label markers and refuse every unproven opcode by name.
 
-use crysirror_bishop::script::{CODE_CHUNK, PROFILE, open_script_pack};
+use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_script_pack};
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
     BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, OPCODE_CATALOG,
@@ -28,6 +28,7 @@ use crysirror_core::service::{FileSystem, HostServices, InputFrame, SIMPLE_TEXT_
 use crysirror_core::state::{ClientId, Command, Visual};
 use crysirror_core::vm::VmYield;
 use crysirror_lua::{Dialect, Lua, Value};
+use std::collections::BTreeSet;
 
 const CLIENT: ClientId = ClientId(11);
 const NOW: u64 = 7_000;
@@ -78,30 +79,76 @@ fn put(value: u32, out: &mut [u8], at: usize) {
     out[at..at + 4].copy_from_slice(&value.to_le_bytes());
 }
 
-/// A `BSXScript 3.3` container: magic, the table header, the two directory
-/// tables ending at 0xA8, then the stream at 0x400.
+/// A `BSXScript 3.3` container in the frozen §02.10.6 layout: the 0xA8-byte
+/// header (14 descriptors at 0x38), the code block at 0x100, the label index
+/// and the UTF-16LE name area after it.
 ///
-/// Pair 0 carries the stream end and the record count, exactly as the sample
-/// records it (`0x169369 = 0x400 + 1,478,505`, count 37,086). The remaining
-/// pairs are not decoded by `open_script_pack` and stay zero here.
-fn build_pack(version: &[u8], code: &[u8]) -> Vec<u8> {
-    let payload_start = 0x400usize;
-    let directory_end = 0xA8usize;
-    let mut out = vec![0u8; payload_start];
+/// `labels` are `(name, code offset)` in id order; the id is the index. Every
+/// label entry must point at a `0x38 <id>` marker, as the decoder enforces.
+fn build_program(version: &[u8], code: &[u8], labels: &[(&str, u32)]) -> Vec<u8> {
+    let code_offset = 0x100usize;
+    let index_offset = code_offset + code.len();
+    let names_offset = index_offset + labels.len() * 8;
+    let mut out = vec![0u8; names_offset];
     out[..10].copy_from_slice(b"BSXScript ");
     out[10..10 + version.len()].copy_from_slice(version);
-    put(payload_start as u32, &mut out, 0x10);
+    put(0x400, &mut out, 0x10);
     put(3, &mut out, 0x14);
     put(0x56, &mut out, 0x18);
     put(1, &mut out, 0x1C);
-    put(directory_end as u32, &mut out, 0x20);
+    put(0xA8, &mut out, 0x20);
     put(0, &mut out, 0x24);
     put(0xA, &mut out, 0x28);
-    put(0x100, &mut out, 0x2C);
-    put((payload_start + code.len()) as u32, &mut out, 0x30);
-    put((code.len() / RECORD_LEN) as u32, &mut out, 0x34);
-    out.extend_from_slice(code);
+    put(code_offset as u32, &mut out, 0x2C);
+    put(code.len() as u32, &mut out, 0x30);
+    put(0, &mut out, 0x34);
+    // Descriptor 0: the label index; descriptor 1: the UTF-16LE name area.
+    put(index_offset as u32, &mut out, 0x38);
+    put((labels.len() * 8) as u32, &mut out, 0x3C);
+    put(names_offset as u32, &mut out, 0x40);
+
+    let mut names = Vec::new();
+    let mut name_offsets = Vec::with_capacity(labels.len());
+    for (name, _) in labels {
+        name_offsets.push((names.len() / 2) as u32);
+        for unit in name.encode_utf16() {
+            names.extend_from_slice(&unit.to_le_bytes());
+        }
+        names.extend_from_slice(&[0, 0]);
+    }
+    put(names.len() as u32, &mut out, 0x44);
+
+    out[code_offset..code_offset + code.len()].copy_from_slice(code);
+    for (id, (_, code_off)) in labels.iter().enumerate() {
+        put(*code_off, &mut out, index_offset + 8 * id);
+        put(name_offsets[id], &mut out, index_offset + 8 * id + 4);
+    }
+    out.extend_from_slice(&names);
     out
+}
+
+// ---- bytecode fixtures (design §02.10.6) -----------------------------------
+
+/// One `0x38 <id>` label marker.
+fn marker(id: u32) -> Vec<u8> {
+    let mut bytes = vec![0x38];
+    bytes.extend_from_slice(&id.to_le_bytes());
+    bytes
+}
+
+/// One 5-byte label/offset operand instruction.
+fn operand(op: u8, value: u32) -> Vec<u8> {
+    let mut bytes = vec![op];
+    bytes.extend_from_slice(&value.to_le_bytes());
+    bytes
+}
+
+/// The 18-byte operator form (`0x12` mov in the sample): a length with an
+/// unproven operand layout.
+fn operator_18(op: u8) -> Vec<u8> {
+    let mut bytes = vec![op];
+    bytes.extend_from_slice(&[0u8; 17]);
+    bytes
 }
 
 /// One record in the census form: `op` @0, `target` @4, `args` @8, then three
@@ -182,9 +229,10 @@ fn config() -> Config {
     }
 }
 
-/// A machine whose boot volume carries `boot` and whose pack carries `code`.
+/// A machine whose boot volume carries `boot` and whose synthetic
+/// `data/bsxx.dat` carries `code`.
 fn machine_with(boot: &str, code: &[u8]) -> (Machine, FixtureHost) {
-    machine_with_pack(boot, build_pack(b"3.3", code))
+    machine_with_pack(boot, build_program(b"3.3", code, &[]))
 }
 
 fn machine_with_pack(boot: &str, pack: Vec<u8>) -> (Machine, FixtureHost) {
@@ -249,13 +297,13 @@ impl crysirror_lua::Host for Silent {
 // ---- the five frozen anchors ----------------------------------------------
 
 /// The boot script runs on the shared Lua VM in the profile dialect, then the
-/// packed records reach the BSXScript machine and fail with their pc.
+/// Enigma record program reaches the record machine and fails with its pc.
 #[test]
 fn bishop_boot_lua_runs_on_shared_lua_vm() {
     // One record the engine's dispatcher never reaches (0x62 falls through the
     // comparison chain back to the main loop) is enough to prove the machine
-    // reads the pack: it must name the opcode and the program counter, never
-    // decode it as something else.
+    // reads the record stream: it must name the opcode and the program
+    // counter, never decode it as something else.
     // The fixture hands the test the concrete machine the adapter boots, not a
     // test double: the annotation is the check.
     let (mut machine, mut host): (Machine, FixtureHost) = machine_with(BOOT, &record(0x62, 0, 0));
@@ -275,7 +323,7 @@ fn bishop_boot_lua_runs_on_shared_lua_vm() {
     assert!(matches!(machine.global("CommonData"), Value::Table(_)));
     assert!(machine.global("KEY_A").raw_eq(&Value::Int(0x41)));
 
-    // The scene stream then fails by name with its pc.
+    // The record stream then fails by name with its pc.
     let error = machine
         .step(&mut host, InputFrame::default(), 4_096)
         .expect_err("an opcode outside every census table is never executed");
@@ -308,7 +356,7 @@ fn bishop_budget_exhaustion_yields() {
         .expect("budget exhaustion is reported as a yield");
     assert_eq!(yielded, VmYield::BudgetExhausted);
     assert!(!machine.halted());
-    assert_eq!(machine.pc(), 0, "the scene stream was never admitted");
+    assert_eq!(machine.pc(), 0, "the stream was never admitted");
     // Deterministic: the same allowance reports the same yield again.
     assert_eq!(
         machine
@@ -376,10 +424,10 @@ fn bishop_machine_reboot_reaches_same_boot_state() {
         (fresh.dialect(), fresh.boot_chain().to_vec(), fresh.pc(), fresh.halted()),
         before
     );
-    // With no records the scene stream reports the end of the script.
+    // With no records the record stream reports the end of the program.
     let ended = first
         .step(&mut first_host, InputFrame::default(), 4_096)
-        .expect("an empty scene stream ends the script");
+        .expect("an empty record stream ends the program");
     assert_eq!(ended, VmYield::Halted);
 }
 
@@ -387,11 +435,12 @@ fn bishop_machine_reboot_reaches_same_boot_state() {
 /// container entry point and through a machine boot.
 #[test]
 fn bishop_unsupported_bsx_profile_fails() {
-    let pack = open_script_pack(&build_pack(b"3.3", &[])).expect("the supported profile opens");
+    let pack = open_script_pack(&build_program(b"3.3", &[], &[]))
+        .expect("the supported profile opens");
     assert_eq!(pack.profile, PROFILE);
     assert_eq!(pack.chunk(CODE_CHUNK), Some(&[][..]));
 
-    let error = open_script_pack(&build_pack(b"3.2", &[]))
+    let error = open_script_pack(&build_program(b"3.2", &[], &[]))
         .expect_err("an unclassified BSXScript version is refused");
     let text = error_text(&error);
     assert!(text.contains("unsupported BSXScript profile 3.2"), "{text}");
@@ -403,7 +452,7 @@ fn bishop_unsupported_bsx_profile_fails() {
         "{error:#}"
     );
 
-    let (mut machine, mut host) = machine_with_pack(BOOT, build_pack(b"3.2", &[]));
+    let (mut machine, mut host) = machine_with_pack(BOOT, build_program(b"3.2", &[], &[]));
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 4_096)
@@ -2586,17 +2635,17 @@ fn bishop_rewritten_units_reach_title_frame() {
     }
 
     // The title frame: one shared text visual, the frame the host presents
-    // after the boot script completes. This is a fixture-driven title path:
-    // the retail title composition sits in the compact record stream whose
-    // loader expansion is undecoded (`SATD-bishop-subset-arrival`), so no
+    // after the boot script completes. This is a fixture-driven title path: the
+    // retail title composition sits in the `data/bsxx.dat` bytecode whose
+    // operand semantics are undecoded (`SATD-bishop-bsx-semantics`), so no
     // retail frame is claimed.
     assert_title_frame(&host.commands);
     assert_eq!(machine.units().info_text(), Some("TITLE"));
     assert!(machine.units().info_visible());
     assert!(machine.global("boot_offset").raw_eq(&Value::Int(1)));
 
-    // The title frame is the frame the machine waits in: the wait-loop record
-    // consumes the tick budget and yields.
+    // The title frame is the frame the machine waits in: the record seam's
+    // wait loop consumes the tick budget and yields.
     assert_eq!(
         machine
             .step(&mut host, InputFrame::default(), 8)
@@ -2782,3 +2831,203 @@ fn bishop_rewritten_units_unknown_entry_fails_by_name() {
     assert!(text.contains("SATD-bishop-unit-parameters"), "{text}");
     assert!(!machine.units().info_visible());
 }
+
+// ---- anchors: the BSXScript program (design §02.10.6; 02.10d/02.10e) --------
+
+/// The real-shaped label table: ids 0–6 with `boot`/`boot_end`/`title`/
+/// `opening`/`L00_001` at the sample's relative positions.
+const TITLE_LABELS: [(&str, u32); 7] = [
+    ("init_variable", 0),
+    ("init_position", 5),
+    ("boot", 10),
+    ("boot_end", 20),
+    ("title", 25),
+    ("opening", 30),
+    ("L00_001", 40),
+];
+
+/// The matching code: five markers, the boot→boot_end `0x08` edge and the
+/// opening→L00_001 `0x09` edge (the sample's only two edges of the minimal
+/// graph).
+fn title_code() -> Vec<u8> {
+    program(&[
+        marker(0),
+        marker(1),
+        marker(2),
+        operand(0x08, 3),
+        marker(3),
+        marker(4),
+        marker(5),
+        operand(0x09, 6),
+        marker(6),
+    ])
+}
+
+
+/// Anchor (α⁺): the container decodes into the frozen layout — 2,010-entry
+/// mapping rule, instruction boundaries, the label names area and the two
+/// label-graph edges; every label entry is its own `0x38 <id>` marker.
+#[test]
+fn bishop_bsx_program_maps_labels_to_marker_entries() {
+    let program =
+        BsxProgram::open(&build_program(b"3.3", &title_code(), &TITLE_LABELS))
+            .expect("the synthetic program decodes");
+    assert_eq!(program.code_offset(), 0x100, "the sample's code base");
+    assert_eq!(program.code().len(), 45);
+    assert_eq!(program.labels().len(), 7);
+    let boot = program.label(2).expect("label 2 is boot");
+    assert_eq!(boot.name, "boot");
+    assert_eq!(boot.code_offset, 10);
+    assert_eq!(program.label_named("opening").map(|label| label.id), Some(5));
+    assert_eq!(
+        program.label_named("L00_001").map(|label| label.code_offset),
+        Some(40)
+    );
+    assert_eq!(program.label_named("no_such_label"), None);
+
+    assert_eq!(program.instructions().len(), 9);
+    assert_eq!(
+        program.instruction_at(10).map(|instruction| (instruction.op, instruction.length)),
+        Some((0x38, 5))
+    );
+    assert_eq!(program.instruction_at(15).map(|instruction| instruction.op), Some(0x08));
+    assert_eq!(program.instruction_at(16), None, "0x10 is not a boundary");
+    for label in program.labels() {
+        let instruction = program
+            .instruction_at(label.code_offset)
+            .expect("every label entry is an instruction boundary");
+        assert_eq!(instruction.op, 0x38, "label {} entry is a marker", label.id);
+        assert_eq!(
+            program.instruction_operand(instruction),
+            Some(label.id),
+            "the marker's operand is the label's own id"
+        );
+    }
+
+    assert_eq!(
+        program.label_edges(),
+        &[
+            BsxEdge {
+                op: 0x08,
+                at: 15,
+                target: 3,
+            },
+            BsxEdge {
+                op: 0x09,
+                at: 35,
+                target: 6,
+            },
+        ]
+    );
+    // boot(2) → boot_end(3) is the only label edge out of boot; title(4) and
+    // opening(5) carry zero label-edge references.
+    assert_eq!(program.label_closure(2).unwrap(), BTreeSet::from([2, 3]));
+    assert_eq!(program.label_closure(4).unwrap(), BTreeSet::from([4]));
+    assert_eq!(program.label_closure(5).unwrap(), BTreeSet::from([5, 6]));
+    assert!(!program
+        .label_edges()
+        .iter()
+        .any(|edge| matches!(edge.target, 4 | 5)));
+}
+
+/// Anchor (α⁻): a byte outside the frozen length table is never skipped or
+/// guessed; the decoder names the opcode and its code offset.
+#[test]
+fn bishop_bsx_unlisted_opcode_fails_by_name() {
+    let mut code = marker(0);
+    code.push(0x62);
+    let error = BsxProgram::open(&build_program(
+        b"3.3",
+        &code,
+        &[("boot", 0)],
+    ))
+    .expect_err("an opcode outside the length table is refused");
+    let text = error_text(&error);
+    assert!(text.contains("opcode 0x62"), "{text}");
+    assert!(text.contains("code offset 0x5"), "{text}");
+    assert!(text.contains("length table"), "{text}");
+}
+
+/// A label entry that is not an instruction boundary fails by name (the
+/// mapping rule is `label id → boundary → 0x38 <id>`).
+#[test]
+fn bishop_bsx_program_misaligned_label_fails_by_name() {
+    let mut code = marker(0);
+    code.extend(operand(0x04, 0));
+    let error = BsxProgram::open(&build_program(
+        b"3.3",
+        &code,
+        &[("boot", 7)],
+    ))
+    .expect_err("a label inside an instruction is refused");
+    let text = error_text(&error);
+    assert!(text.contains("label 0"), "{text}");
+    assert!(text.contains("0x7"), "{text}");
+    assert!(text.contains("instruction boundary"), "{text}");
+}
+
+/// The variable-length forms decode with the frozen formulas: `0x1D =
+/// 4×v2 + v1 + 6` for v2 0/1/2, `0x3E = 5 + 4×n`, and the fixed 13/5-byte
+/// payloads (`0x33`, `0x34`/`0x36` with the `0xFFFFFFFF` sentinel).
+#[test]
+fn bishop_bsx_lengths_cover_variable_forms() {
+    let mut code = marker(0);
+    // 0x1D v2 = 0: op + variant + one u32.
+    code.extend([0x1D, 0x00]);
+    code.extend_from_slice(&1u32.to_le_bytes());
+    // 0x1D v2 = 1: op + variant + two u32.
+    code.extend([0x1D, 0x01]);
+    code.extend_from_slice(&0x2Bu32.to_le_bytes());
+    code.extend_from_slice(&3u32.to_le_bytes());
+    // 0x1D v2 = 2 (the sample's shape): op + variant + 8 bytes + count + 4×n.
+    code.extend([0x1D, 0x02]);
+    code.extend_from_slice(&[0u8; 8]);
+    code.extend_from_slice(&1u32.to_le_bytes());
+    code.extend_from_slice(&0x073Eu32.to_le_bytes());
+    // 0x3E with n = 2: 5 + 4×2.
+    code.extend([0x3E]);
+    code.extend_from_slice(&2u32.to_le_bytes());
+    code.extend_from_slice(&1u32.to_le_bytes());
+    code.extend_from_slice(&2u32.to_le_bytes());
+    // 0x33: 13 bytes.
+    code.extend([0x33]);
+    code.extend_from_slice(&[0u8; 12]);
+    // 0x34 and 0x36 carry the 0xFFFFFFFF sentinel.
+    code.extend(operand(0x34, 0xFFFF_FFFF));
+    code.extend(operand(0x36, 0xFFFF_FFFF));
+
+    let program = BsxProgram::open(&build_program(b"3.3", &code, &[("boot", 0)]))
+        .expect("the variable-length forms decode");
+    let lengths: Vec<(u8, u32)> = program
+        .instructions()
+        .iter()
+        .map(|instruction| (instruction.op, instruction.length))
+        .collect();
+    assert_eq!(
+        lengths,
+        vec![
+            (0x38, 5),
+            (0x1D, 6),
+            (0x1D, 10),
+            (0x1D, 18),
+            (0x3E, 13),
+            (0x33, 13),
+            (0x34, 5),
+            (0x36, 5),
+        ]
+    );
+}
+
+/// The sample never shows a `0x1D` variant outside 0..=2 and the decoder does
+/// not extrapolate one.
+#[test]
+fn bishop_bsx_message_variant_three_fails_by_name() {
+    let mut code = marker(0);
+    code.extend([0x1D, 0x03]);
+    let error = BsxProgram::open(&build_program(b"3.3", &code, &[("boot", 0)]))
+        .expect_err("variant 3 is outside the frozen set");
+    let text = error_text(&error);
+    assert!(text.contains("message variant 3"), "{text}");
+    assert!(text.contains("code offset 0x5"), "{text}");
+}
+

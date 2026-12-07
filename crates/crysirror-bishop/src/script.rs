@@ -1,37 +1,62 @@
 // SPDX-License-Identifier: MIT
 //! Bishop `BSXScript` containers (`bishop-bsx-3.3`).
 //!
-//! `data/bsxx.dat` (4,573,162 B in the sample, SHA-256 `2693ce50…`) is the one
+//! `data/bsxx.dat` (4,573,162 B in the sample, SHA-256 `2693ce50…`) is the
 //! compiled script container the engine loads. It is **not** a Lua chunk: the
-//! file carries no `\x1bLua\x51`/`\x1bLua\x53`/`\x1bLJ` signature, no plain
+//! file carries no `\x1bLua\x51`/`\x1bLua\x53`/`\x1bLJ` signature and no plain
 //! `function`/`local` text, and every Lua front end rejects it. `boot.lua` is
 //! the only Lua source in the engine; it lives in `data/embed.bsa` and runs on
 //! the shared `crysirror_lua` VM (see [`crate::vm`]).
 //!
-//! ## Layout
+//! ## Layout (design §02.10.6, byte-level ✅)
 //!
-//! | Offset | Content | Evidence |
-//! | --- | --- | --- |
-//! | 0x00 | `BSXScript 3.3\0\0\0` | census E21-5/E27-6 |
-//! | 0x10 | payload start (`0x400`) | census E27-6, header values |
-//! | 0x14 | `3`; 0x18 `0x56`; 0x1C `1`; 0x24 `0`; 0x28 `0xA`; 0x2C `0x100` | measured, meaning unassigned |
-//! | 0x20 | directory end (`0xA8`) | the next two tables end here |
-//! | 0x30 | 10 × (u32, u32); 0x80 → `0xA8` 5 × (u32, u32) | measured; the pairs are **not** all spans |
-//! | payload start | the scenario stream, ending at the first directory offset (`0x169369`) | measured: `0x169369 = 0x400 + 1,478,505` |
+//! | Offset | Content |
+//! | --- | --- |
+//! | 0x00 | `BSXScript 3.3\0` (NUL-padded to 0x10) |
+//! | 0x10 | `0x400`; meaning unassigned ❓ |
+//! | 0x14 `3`, 0x18 `0x56`, 0x1C `1`, 0x24 `0`, 0x28 `0xA` | measured; meaning unassigned |
+//! | 0x20 | `0xA8`: the fixed header's end |
+//! | 0x2C | code offset (`0x100` in the sample) |
+//! | 0x30 | code length (`0x169369` in the sample) |
+//! | 0x34 | `0x90DE` = 37,086; the text-string count (⚠️ by position) |
+//! | 0x38..0xA8 | 14 × (u32 offset, u32 size) descriptors |
 //!
-//! The two directory tables are *not* decoded: in the sample the first pair is
-//! `(0x169369, 0x90DE)` — the stream end and the 37,086-entry instruction
-//! offset count of the table at `0x205AC0` — while the last pair
-//! `(0x229E40, 0x2E73E6)` leaves the 4,573,162-byte file. Reading them as
-//! `(offset, size)` spans is therefore wrong, and the name tables (2,010 label
-//! names, 18,209 object-name offsets) have no decoded link from a name to a
-//! stream range. `SATD-bishop-pack-directory` records the gap; this module
-//! exposes only the region the machine executes.
+//! Descriptor 0 is the 2,010-entry label index (`0x169470`, `0x3ED0` = 2,010 ×
+//! 8) and descriptor 1 the UTF-16LE name area (`0x16D340`, `0xF934`). A label
+//! entry is `(u32 code offset, u32 name offset)`; the name offset counts UTF-16
+//! **code units** from the name-area start. Descriptor 13's recorded size
+//! (`0x2E73E6`) leaves the sample file and its meaning is unassigned ❓, so its
+//! span is not enforced here.
+//!
+//! The code block is a **single-byte-opcode bytecode** stream, not the 0x48-byte
+//! record program: in the sample a linear decode of `[0x100, 0x169469)` yields
+//! 128,338 instructions over 46 opcode values with no unknown value, ending
+//! exactly at the block end. The 0x48-byte records belong to the Enigma
+//! protection-shell VM (design §02.10.6; [`crate::vm`] keeps that record seam).
+//!
+//! ## Instruction lengths (design §02.10.6, cross-checked with BSXScript_Tool)
+//!
+//! Fixed: `0x00`/`0x01`/`0x02`/`0x0A`/`0x0B` 1 byte; `0x03`–`0x09` 5 (the
+//! label/offset family); `0x0C`–`0x19` 18 (the operator family incl. `0x12`
+//! mov); `0x1A`–`0x1C`/`0x3D` 12; `0x33` 13; `0x34`/`0x36`/`0x38` 5;
+//! `0x35`/`0x37`/`0x39` 1; `0x3A`–`0x3C` 18; `0x1E`–`0x32`/`0x3F`–`0x41` 1.
+//! Variable: `0x1D` is `4×v2 + v1 + 6` with `v2 = code[+1] ∈ {0,1,2}` and
+//! `v1 = 4 × u32(code+10)` only when `v2 > 1`; `0x3E` is `5 + 4 × u32(code+1)`.
+//! Any other byte fails by name.
+//!
+//! ## Label mapping (interface constant, design §02.10.6)
+//!
+//! `label id i → label_index[i].0 → code-block offset`; the target must be an
+//! instruction boundary whose first instruction is `0x38 <i>` (identity in the
+//! sample: 2,010/2,010). Label operands (`0x03`/`0x07`/`0x08`/`0x09`) must stay
+//! under the label count; code-offset operands (`0x04`/`0x05`/`0x06`) must lie
+//! on an instruction boundary. Every violation fails by name.
 //!
 //! Only `bishop-bsx-3.3` is accepted. Any other header version fails by name so
-//! an unclassified container never reaches the record machine.
+//! an unclassified container never reaches the machine.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use std::collections::BTreeSet;
 
 /// The one container profile with evidence in this sample.
 pub const PROFILE: &str = "bishop-bsx-3.3";
@@ -39,15 +64,32 @@ pub const PROFILE: &str = "bishop-bsx-3.3";
 pub const CODE_CHUNK: &str = "code";
 
 const MAGIC: &[u8] = b"BSXScript ";
-const HEADER_LEN: usize = 16;
+const HEADER_LEN: usize = 0x10;
 const SUPPORTED_VERSION: &str = "3.3";
-const TABLE_HEADER_LEN: usize = 0x30;
-const DIRECTORY_START: usize = 0x30;
-const PAIR_LEN: usize = 8;
-/// `u32` @0x10: first byte of the scenario stream.
-const PAYLOAD_START_FIELD: usize = 0x10;
-/// `u32` @0x20: end of the two directory tables.
-const DIRECTORY_END_FIELD: usize = 0x20;
+/// End of the fixed header, the 14 descriptors included (design §02.10.6).
+pub const HEADER_END: usize = 0xA8;
+const CODE_OFFSET_FIELD: usize = 0x2C;
+const CODE_LENGTH_FIELD: usize = 0x30;
+const DESCRIPTOR_START: usize = 0x38;
+const DESCRIPTOR_COUNT: usize = 14;
+const DESCRIPTOR_LEN: usize = 8;
+const LABEL_INDEX_DESCRIPTOR: usize = 0;
+const LABEL_NAMES_DESCRIPTOR: usize = 1;
+/// The last descriptor's recorded size leaves the sample file (❓ design
+/// §02.10.6); it is the only descriptor whose span is not enforced.
+const UNASSIGNED_DESCRIPTOR: usize = 13;
+const LABEL_ENTRY_LEN: usize = 8;
+
+/// The label-marker opcode: its `u32` operand is the label id.
+pub const MARKER: u8 = 0x38;
+/// Label-edge opcodes: the `u32` operand is a label id.
+pub const LABEL_EDGE_OPS: [u8; 4] = [0x03, 0x07, 0x08, 0x09];
+/// Code-offset opcodes: the `u32` operand is a code-block offset.
+pub const OFFSET_OPS: [u8; 3] = [0x04, 0x05, 0x06];
+/// Message opcode (`0x1D`), the nested variable-length form.
+pub const MESSAGE: u8 = 0x1D;
+/// List opcode (`0x3E`), `5 + 4 × n`.
+pub const LIST: u8 = 0x3E;
 
 /// One named region of a script container.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,13 +116,274 @@ impl ScriptPack {
     }
 }
 
+/// One label of the decode table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BsxLabel {
+    /// The label id (the entry's index in the label table).
+    pub id: u32,
+    /// The NUL-terminated UTF-16LE name.
+    pub name: String,
+    /// The entry instruction's byte offset inside the code block.
+    pub code_offset: u32,
+}
+
+/// One decoded instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsxInstruction {
+    /// Byte offset inside the code block.
+    pub offset: u32,
+    /// The single-byte opcode.
+    pub op: u8,
+    /// The instruction's full length in bytes.
+    pub length: u32,
+}
+
+/// One label-graph edge planted by `0x03`/`0x07`/`0x08`/`0x09`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsxEdge {
+    /// The opcode that plants the edge.
+    pub op: u8,
+    /// The instruction's byte offset inside the code block.
+    pub at: u32,
+    /// The target label id.
+    pub target: u32,
+}
+
+/// A decoded `bishop-bsx-3.3` program (design §02.10.6).
+///
+/// Opening decodes the whole code block and validates the label mapping, so an
+/// instruction boundary, a label entry and any label/offset operand are known
+/// before the machine runs. Operand *semantics* beyond those shapes are not
+/// claimed here: the interpreter lives in [`crate::vm`] and refuses every
+/// unproven opcode by name.
+#[derive(Clone, Debug)]
+pub struct BsxProgram {
+    code: Vec<u8>,
+    code_offset: u32,
+    descriptors: Vec<(u32, u32)>,
+    labels: Vec<BsxLabel>,
+    instructions: Vec<BsxInstruction>,
+    edges: Vec<BsxEdge>,
+    /// Per label: the target ids of the edges planted inside that label's span.
+    edges_from: Vec<Vec<u32>>,
+}
+
+impl BsxProgram {
+    /// Opens a `BSXScript 3.3` container and decodes its program.
+    pub fn open(bytes: &[u8]) -> Result<Self> {
+        let version = profile(bytes)?;
+        ensure!(
+            version == SUPPORTED_VERSION,
+            "unsupported BSXScript profile {version}"
+        );
+        ensure!(
+            bytes.len() >= HEADER_END,
+            "BSXScript table header is truncated"
+        );
+        let code_offset = field(bytes, CODE_OFFSET_FIELD);
+        let code_length = field(bytes, CODE_LENGTH_FIELD) as usize;
+        let code_start = code_offset as usize;
+        ensure!(
+            code_start >= HEADER_END,
+            "BSXScript code offset 0x{code_offset:x} overlaps the {HEADER_END:#x}-byte table header"
+        );
+        let code_end = code_start
+            .checked_add(code_length)
+            .context("BSXScript code extent overflows")?;
+        ensure!(
+            code_end <= bytes.len(),
+            "BSXScript code block 0x{code_start:x}..0x{code_end:x} leaves the {}-byte container",
+            bytes.len()
+        );
+
+        let mut descriptors = Vec::with_capacity(DESCRIPTOR_COUNT);
+        for index in 0..DESCRIPTOR_COUNT {
+            let at = DESCRIPTOR_START + index * DESCRIPTOR_LEN;
+            let offset = field(bytes, at) as usize;
+            let size = field(bytes, at + 4) as usize;
+            ensure!(
+                offset <= bytes.len(),
+                "BSXScript descriptor {index} offset 0x{offset:x} leaves the {}-byte container",
+                bytes.len()
+            );
+            if index != UNASSIGNED_DESCRIPTOR {
+                let end = offset
+                    .checked_add(size)
+                    .with_context(|| format!("BSXScript descriptor {index} span overflows"))?;
+                ensure!(
+                    end <= bytes.len(),
+                    "BSXScript descriptor {index} span 0x{offset:x}..0x{end:x} leaves the {}-byte container",
+                    bytes.len()
+                );
+            }
+            descriptors.push((offset as u32, size as u32));
+        }
+
+        let (label_offset, label_size) = descriptors[LABEL_INDEX_DESCRIPTOR];
+        ensure!(
+            label_size as usize % LABEL_ENTRY_LEN == 0,
+            "BSXScript label table 0x{label_size:x} is not a whole number of {LABEL_ENTRY_LEN}-byte entries"
+        );
+        let label_count = label_size as usize / LABEL_ENTRY_LEN;
+        let (names_offset, names_size) = descriptors[LABEL_NAMES_DESCRIPTOR];
+        let names_start = names_offset as usize;
+        let names_end = names_start + names_size as usize;
+
+        let code = bytes[code_start..code_end].to_vec();
+        let (instructions, boundaries) = decode_instructions(&code)?;
+
+        let mut labels = Vec::with_capacity(label_count);
+        for id in 0..label_count {
+            let entry = label_offset as usize + id * LABEL_ENTRY_LEN;
+            let code_off = field(bytes, entry);
+            let name_off = field(bytes, entry + 4);
+            let name = label_name(bytes, names_start, names_end, name_off)
+                .with_context(|| format!("BSXScript label {id} name"))?;
+            labels.push(BsxLabel {
+                id: id as u32,
+                name,
+                code_offset: code_off,
+            });
+        }
+        validate_labels(&code, &labels, &instructions, &boundaries)?;
+        let edges = collect_edges(&code, &instructions, &boundaries, labels.len())?;
+        let edges_from = edges_from_labels(&labels, &edges);
+
+        Ok(Self {
+            code,
+            code_offset,
+            descriptors,
+            labels,
+            instructions,
+            edges,
+            edges_from,
+        })
+    }
+
+    /// The container's `@0x2C` code offset (the sample's `0x100`).
+    pub fn code_offset(&self) -> u32 {
+        self.code_offset
+    }
+
+    /// The decoded code block.
+    pub fn code(&self) -> &[u8] {
+        &self.code
+    }
+
+    /// The 14 `(offset, size)` descriptors, in header order.
+    pub fn descriptors(&self) -> &[(u32, u32)] {
+        &self.descriptors
+    }
+
+    /// The label table, in id order.
+    pub fn labels(&self) -> &[BsxLabel] {
+        &self.labels
+    }
+
+    /// The label with this id, if the table carries it.
+    pub fn label(&self, id: u32) -> Option<&BsxLabel> {
+        self.labels.get(id as usize)
+    }
+
+    /// The label with this exact name, if the table carries it.
+    pub fn label_named(&self, name: &str) -> Option<&BsxLabel> {
+        self.labels.iter().find(|label| label.name == name)
+    }
+
+    /// The decoded instruction list, in stream order.
+    pub fn instructions(&self) -> &[BsxInstruction] {
+        &self.instructions
+    }
+
+    /// The instruction at a code-block offset, if one starts there.
+    pub fn instruction_at(&self, offset: u32) -> Option<&BsxInstruction> {
+        self.instructions
+            .binary_search_by_key(&offset, |instruction| instruction.offset)
+            .ok()
+            .map(|index| &self.instructions[index])
+    }
+
+    /// The instruction's `u32` operand (the 5-byte label/offset forms).
+    pub fn instruction_operand(&self, instruction: &BsxInstruction) -> Option<u32> {
+        (instruction.length >= 5).then(|| read_u32(&self.code, instruction.offset as usize + 1))
+    }
+
+    /// The label-graph edges, in stream order.
+    pub fn label_edges(&self) -> &[BsxEdge] {
+        &self.edges
+    }
+
+    /// The labels reachable from `id` by following label-graph edges
+    /// (`0x03`/`0x07`/`0x08`/`0x09`) inside label spans, `id` included.
+    ///
+    /// This is a *may-reach* closure over the decoded label operands, not an
+    /// execution: the four opcodes' transfer semantics and the `0x04`–`0x06`
+    /// offset branches stay undecoded (design §02.10.6 ❓,
+    /// `SATD-bishop-bsx-semantics`), so the closure follows label operands only
+    /// and never offset operands.
+    pub fn label_closure(&self, id: u32) -> Result<BTreeSet<u32>> {
+        ensure!(
+            (id as usize) < self.labels.len(),
+            "Bishop BSXScript label {id} is outside the {}-label table",
+            self.labels.len()
+        );
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            if !seen.insert(current) {
+                continue;
+            }
+            for &target in &self.edges_from[current as usize] {
+                if !seen.contains(&target) {
+                    stack.push(target);
+                }
+            }
+        }
+        Ok(seen)
+    }
+}
+
 /// Opens a `BSXScript` container and exposes the executable region.
 ///
-/// The stream ends where the first directory pair begins; that pair's first
-/// field is `0x169369` in the sample, exactly `0x400 + 1,478,505`, the census
-/// extent of the scenario stream. A container without directory pairs uses the
-/// end of the file.
+/// The 02.4 profile gate: only `bishop-bsx-3.3` opens and the returned chunk is
+/// the code block `[0x2C, 0x2C + 0x30)`. Decoding the block is
+/// [`BsxProgram::open`]'s job; this view never claims the bytes are aligned.
 pub fn open_script_pack(bytes: &[u8]) -> Result<ScriptPack> {
+    let version = profile(bytes)?;
+    ensure!(
+        version == SUPPORTED_VERSION,
+        "unsupported BSXScript profile {version}"
+    );
+    ensure!(
+        bytes.len() >= HEADER_END,
+        "BSXScript table header is truncated"
+    );
+    let code_offset = field(bytes, CODE_OFFSET_FIELD) as usize;
+    let code_length = field(bytes, CODE_LENGTH_FIELD) as usize;
+    ensure!(
+        code_offset >= HEADER_END,
+        "BSXScript code offset 0x{code_offset:x} overlaps the {HEADER_END:#x}-byte table header"
+    );
+    let code_end = code_offset
+        .checked_add(code_length)
+        .context("BSXScript code extent overflows")?;
+    ensure!(
+        code_end <= bytes.len(),
+        "BSXScript code block 0x{code_offset:x}..0x{code_end:x} leaves the {}-byte container",
+        bytes.len()
+    );
+    let code = bytes[code_offset..code_end].to_vec();
+    Ok(ScriptPack {
+        profile: PROFILE,
+        chunks: vec![ScriptChunk {
+            name: CODE_CHUNK.to_string(),
+            bytes: code,
+        }],
+    })
+}
+
+/// The header version text, checked for the signature and the NUL framing.
+fn profile(bytes: &[u8]) -> Result<&str> {
     ensure!(bytes.len() >= HEADER_LEN, "BSXScript header is truncated");
     ensure!(
         bytes.starts_with(MAGIC),
@@ -92,53 +395,238 @@ pub fn open_script_pack(bytes: &[u8]) -> Result<ScriptPack> {
         .iter()
         .position(|&byte| byte == 0)
         .context("BSXScript version field is not NUL-terminated")?;
-    let version = std::str::from_utf8(&version[..end]).context("BSXScript version is not ASCII")?;
-    ensure!(
-        version == SUPPORTED_VERSION,
-        "unsupported BSXScript profile {version}"
-    );
-    ensure!(
-        bytes.len() >= TABLE_HEADER_LEN,
-        "BSXScript table header is truncated"
-    );
-    let payload_start = field(bytes, PAYLOAD_START_FIELD) as usize;
-    let directory_end = field(bytes, DIRECTORY_END_FIELD) as usize;
-    ensure!(
-        (TABLE_HEADER_LEN..=bytes.len()).contains(&payload_start),
-        "BSXScript payload start 0x{payload_start:x} leaves the {}-byte container",
-        bytes.len()
-    );
-    ensure!(
-        (DIRECTORY_START..=bytes.len()).contains(&directory_end),
-        "BSXScript directory end 0x{directory_end:x} leaves the {}-byte container",
-        bytes.len()
-    );
-    ensure!(
-        (directory_end - DIRECTORY_START) % PAIR_LEN == 0,
-        "BSXScript directory extent 0x{:x} is not a whole number of {PAIR_LEN}-byte pairs",
-        directory_end - DIRECTORY_START
-    );
-    let code_end = if directory_end > DIRECTORY_START {
-        let first = field(bytes, DIRECTORY_START) as usize;
-        ensure!(
-            (payload_start..=bytes.len()).contains(&first),
-            "BSXScript code region 0x{payload_start:x}..0x{first:x} leaves the {}-byte container",
-            bytes.len()
-        );
-        first
-    } else {
-        bytes.len()
+    std::str::from_utf8(&version[..end]).context("BSXScript version is not ASCII")
+}
+
+/// Decodes the whole code block into instruction lengths.
+fn decode_instructions(code: &[u8]) -> Result<(Vec<BsxInstruction>, BTreeSet<u32>)> {
+    let mut instructions = Vec::new();
+    let mut boundaries = BTreeSet::new();
+    let mut at = 0usize;
+    while at < code.len() {
+        let op = code[at];
+        let length = instruction_length(code, at)?;
+        boundaries.insert(at as u32);
+        instructions.push(BsxInstruction {
+            offset: at as u32,
+            op,
+            length: length as u32,
+        });
+        at += length;
+    }
+    Ok((instructions, boundaries))
+}
+
+/// One instruction's length, or a named refusal.
+fn instruction_length(code: &[u8], at: usize) -> Result<usize> {
+    let op = code[at];
+    let rest = code.len() - at;
+    let length = match op {
+        MESSAGE => {
+            ensure!(
+                rest >= 2,
+                "Bishop BSXScript message 0x1d at code offset 0x{at:x} is truncated (variant byte)"
+            );
+            let variant = code[at + 1];
+            ensure!(
+                variant <= 2,
+                "Bishop BSXScript message variant {variant} at code offset 0x{at:x} is outside 0..=2 (design §02.10.6)"
+            );
+            let payload = if variant > 1 {
+                ensure!(
+                    rest >= 14,
+                    "Bishop BSXScript message 0x1d variant {variant} at code offset 0x{at:x} is truncated (count at +10)"
+                );
+                usize::try_from(read_u32(code, at + 10))
+                    .ok()
+                    .and_then(|count| count.checked_mul(4))
+                    .context("Bishop BSXScript message payload overflows")?
+            } else {
+                0
+            };
+            4 * usize::from(variant) + payload + 6
+        }
+        LIST => {
+            ensure!(
+                rest >= 5,
+                "Bishop BSXScript list 0x3e at code offset 0x{at:x} is truncated (count)"
+            );
+            usize::try_from(read_u32(code, at + 1))
+                .ok()
+                .and_then(|count| count.checked_mul(4))
+                .and_then(|payload| payload.checked_add(5))
+                .context("Bishop BSXScript list payload overflows")?
+        }
+        0x1E..=0x32 | 0x3F..=0x41 => 1,
+        _ => match fixed_length(op) {
+            Some(length) => length,
+            None => bail!(
+                "Bishop BSXScript opcode 0x{op:02x} at code offset 0x{at:x} is not in the length table (design §02.10.6)"
+            ),
+        },
     };
-    let code = bytes[payload_start..code_end].to_vec();
-    Ok(ScriptPack {
-        profile: PROFILE,
-        chunks: vec![ScriptChunk {
-            name: CODE_CHUNK.to_string(),
-            bytes: code,
-        }],
+    ensure!(
+        length <= rest,
+        "Bishop BSXScript instruction 0x{op:02x} at code offset 0x{at:x} needs 0x{length:x} bytes, 0x{rest:x} remain"
+    );
+    Ok(length)
+}
+
+/// The fixed length table of design §02.10.6.
+fn fixed_length(op: u8) -> Option<usize> {
+    Some(match op {
+        0x00 | 0x01 | 0x02 | 0x0A | 0x0B => 1,
+        0x03..=0x09 => 5,
+        0x0C..=0x19 => 18,
+        0x1A..=0x1C => 12,
+        0x33 => 13,
+        0x34 | 0x36 | 0x38 => 5,
+        0x35 | 0x37 | 0x39 => 1,
+        0x3A..=0x3C => 18,
+        0x3D => 12,
+        _ => return None,
     })
+}
+
+/// Validates the label mapping rule (design §02.10.6, interface constant).
+fn validate_labels(
+    code: &[u8],
+    labels: &[BsxLabel],
+    instructions: &[BsxInstruction],
+    boundaries: &BTreeSet<u32>,
+) -> Result<()> {
+    for label in labels {
+        ensure!(
+            (label.code_offset as usize) < code.len(),
+            "Bishop BSXScript label {} `{}` entry 0x{:x} leaves the 0x{:x}-byte code block",
+            label.id,
+            label.name,
+            label.code_offset,
+            code.len()
+        );
+        ensure!(
+            boundaries.contains(&label.code_offset),
+            "Bishop BSXScript label {} `{}` entry 0x{:x} is not an instruction boundary",
+            label.id,
+            label.name,
+            label.code_offset
+        );
+        let at = label.code_offset as usize;
+        ensure!(
+            code[at] == MARKER,
+            "Bishop BSXScript label {} `{}` entry 0x{:x} is opcode 0x{:02x}, not the 0x38 marker",
+            label.id,
+            label.name,
+            label.code_offset,
+            code[at]
+        );
+        let marker = read_u32(code, at + 1);
+        ensure!(
+            marker == label.id,
+            "Bishop BSXScript label {} `{}` marker at 0x{:x} carries label {marker}, not {}",
+            label.id,
+            label.name,
+            label.code_offset,
+            label.id
+        );
+    }
+    for instruction in instructions.iter().filter(|instruction| instruction.op == MARKER) {
+        let marker = read_u32(code, instruction.offset as usize + 1);
+        ensure!(
+            (marker as usize) < labels.len()
+                && labels[marker as usize].code_offset == instruction.offset,
+            "Bishop BSXScript label marker 0x38 {marker} at code offset 0x{:x} does not match the label table (design §02.10.6)",
+            instruction.offset
+        );
+    }
+    Ok(())
+}
+
+/// Collects the label-graph edges and validates the label/offset operands.
+fn collect_edges(
+    code: &[u8],
+    instructions: &[BsxInstruction],
+    boundaries: &BTreeSet<u32>,
+    label_count: usize,
+) -> Result<Vec<BsxEdge>> {
+    let mut edges = Vec::new();
+    for instruction in instructions {
+        if LABEL_EDGE_OPS.contains(&instruction.op) {
+            let target = read_u32(code, instruction.offset as usize + 1);
+            ensure!(
+                (target as usize) < label_count,
+                "Bishop BSXScript opcode 0x{:02x} at code offset 0x{:x} targets label {target}, outside the {label_count}-label table",
+                instruction.op,
+                instruction.offset
+            );
+            edges.push(BsxEdge {
+                op: instruction.op,
+                at: instruction.offset,
+                target,
+            });
+        } else if OFFSET_OPS.contains(&instruction.op) {
+            let target = read_u32(code, instruction.offset as usize + 1);
+            ensure!(
+                boundaries.contains(&target),
+                "Bishop BSXScript opcode 0x{:02x} at code offset 0x{:x} targets 0x{target:x}, not an instruction boundary",
+                instruction.op,
+                instruction.offset
+            );
+        }
+    }
+    Ok(edges)
+}
+
+/// Groups the edges by the label whose span contains them.
+fn edges_from_labels(labels: &[BsxLabel], edges: &[BsxEdge]) -> Vec<Vec<u32>> {
+    let mut ordered: Vec<(u32, usize)> = labels
+        .iter()
+        .map(|label| (label.code_offset, label.id as usize))
+        .collect();
+    ordered.sort_unstable();
+    let mut per_label = vec![Vec::new(); labels.len()];
+    for edge in edges {
+        let position = ordered.partition_point(|&(offset, _)| offset <= edge.at);
+        if position == 0 {
+            continue;
+        }
+        let id = ordered[position - 1].1;
+        per_label[id].push(edge.target);
+    }
+    per_label
+}
+
+/// One NUL-terminated UTF-16LE label name at a code-unit offset.
+fn label_name(bytes: &[u8], start: usize, end: usize, unit_offset: u32) -> Result<String> {
+    let offset = usize::try_from(unit_offset)
+        .ok()
+        .and_then(|units| units.checked_mul(2))
+        .context("Bishop BSXScript name offset overflows")?;
+    let mut at = start
+        .checked_add(offset)
+        .context("Bishop BSXScript name offset overflows")?;
+    let mut units = Vec::new();
+    loop {
+        ensure!(
+            at + 2 <= end,
+            "Bishop BSXScript name at code unit {unit_offset:#x} leaves the {}-byte name area",
+            end - start
+        );
+        let unit = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        at += 2;
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    String::from_utf16(&units)
+        .with_context(|| format!("Bishop BSXScript name at code unit {unit_offset:#x} is not valid UTF-16"))
 }
 
 fn field(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+}
+
+fn read_u32(code: &[u8], at: usize) -> u32 {
+    u32::from_le_bytes([code[at], code[at + 1], code[at + 2], code[at + 3]])
 }
