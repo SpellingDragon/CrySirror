@@ -41,7 +41,7 @@
 //! fills); before that install the Lua side has no handlers, as it has none in
 //! the original.
 
-use crate::bindings::{Bindings, ScriptSource};
+use crate::bindings::{Bindings, MagicPath, ScriptSource};
 use crate::host_map::{self, Route, State};
 use crate::pfs::Pack;
 use crate::save;
@@ -951,18 +951,36 @@ impl Machine {
         Ok(())
     }
 
+    /// Resolve one pack path through the `e:setMagicPath` table.
+    ///
+    /// The script layer writes `name→prefix` (`system/init.lua:530`) and
+    /// addresses entries as `":name/rest"`; a name the table does not hold
+    /// fails the consumer by name with both the key and the original path.
+    fn resolve_pack_path(&self, tag: &Tag, file: &str) -> Result<String> {
+        match self.bindings.resolve_magic_path(file) {
+            MagicPath::Plain(plain) => Ok(plain),
+            MagicPath::Resolved(resolved) => Ok(resolved),
+            MagicPath::Unknown { name, path } => bail!(
+                "{}: tag `{}`: magic path name `{name}` is not bound (path `{path}`); \
+                 the script must call e:setMagicPath before the tag runs",
+                tag.origin(),
+                tag.name
+            ),
+        }
+    }
+
     fn create_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(&["id", "file", "left", "top", "alpha", "visible", "path"])?;
         if let Some(path) = tag.attr("path") {
             bail!(
-                "{}: tag `lyc`: `path=\"{path}\"` is an asset-prefix directive and its \
-                 resolution is Open (`e:setMagicPath`); name the entry explicitly instead",
+                "{}: tag `lyc`: `path=\"{path}\"` is an asset-prefix directive whose \
+                 native meaning is not established; put the magic prefix into `file`",
                 tag.origin()
             );
         }
         let id = u32::try_from(tag.required_int("id")?)
             .with_context(|| format!("{}: tag `lyc`: `id` out of range", tag.origin()))?;
-        let file = tag.required_attr("file")?.into_owned();
+        let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
         let bytes = self
             .pack
             .open(&file)
@@ -1025,6 +1043,7 @@ impl Machine {
             _ => VOICE_CHANNEL,
         };
         let file = tag.required_attr("file")?.into_owned();
+        let file = self.resolve_pack_path(tag, &file)?;
         let bytes = self.pack.open(&file).with_context(|| {
             format!(
                 "{}: tag `{}`: the pack holds no `{file}`",

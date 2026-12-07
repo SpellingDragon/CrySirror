@@ -6,7 +6,7 @@
 //! `artemis_census`, see `docs/validation/artemis.md`).
 
 use anyhow::{anyhow, Result};
-use crysirror_artemis::bindings::{Bindings, Census, Route, ScriptSource};
+use crysirror_artemis::bindings::{Bindings, Census, MagicPath, Route, ScriptSource};
 use crysirror_artemis::host_map;
 use crysirror_artemis::pfs::{derive_pad, mount, Pack};
 use crysirror_artemis::vm::{Machine, SceneTween, SceneTweenParam};
@@ -238,6 +238,115 @@ fn test_bindings_unlisted_tag_fails_visibly() {
     assert_eq!(bindings.route(&lua, "noSuchTag"), Route::Unknown);
     // The stream-level dispatch point that fails on such a name is pinned by
     // `tests/vm.rs` (`test_vm_unknown_tag_fails_with_source_location`).
+}
+
+/// `e:setMagicPath{name, prefix}` fills the table `":name/rest"` paths resolve
+/// through (native body 0x1bfef0; resolver 0x1aac10; process map VA 0x8a6d80).
+///
+/// The two-string table writes both entries; the resolver keeps a `\` tail
+/// normalised, answers a bare name with the prefix, passes plain paths
+/// untouched and keeps an unbound name's key and path. `isFileExists` answers
+/// false — not an error — for both the resolved-but-absent and unbound forms.
+#[test]
+fn test_bindings_set_magic_path_registers_prefix_table() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function magic_boot(engine)\n\
+              \te = engine\n\
+              \te:setMagicPath{\"bg\", \"image/bg\"}\n\
+              \te:setMagicPath{\"se\", \"sound/se\"}\n\
+              \tknown = e:isFileExists(\":bg/gone\")\n\
+              \tunknown = e:isFileExists(\":zz/gone\")\n\
+              end\n",
+            "magic_boot",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings)
+        .expect("definition");
+    let boot = lua.global("magic_boot");
+    let event = bindings.object();
+    lua.call(&boot, vec![event], &mut bindings)
+        .expect("the two-string table writes both entries");
+    assert_eq!(
+        bindings.magic_paths(),
+        &BTreeMap::from([
+            ("bg".to_string(), "image/bg".to_string()),
+            ("se".to_string(), "sound/se".to_string()),
+        ]),
+        "the table carries exactly the written pairs"
+    );
+    assert_eq!(
+        bindings.resolve_magic_path(":bg/bg18a"),
+        MagicPath::Resolved("image/bg/bg18a".into()),
+        "prefix + separator + remainder (0x1aad34)"
+    );
+    assert_eq!(
+        bindings.resolve_magic_path(":bg"),
+        MagicPath::Resolved("image/bg".into()),
+        "a bare name resolves to the prefix"
+    );
+    assert_eq!(
+        bindings.resolve_magic_path("script/00.ast"),
+        MagicPath::Plain("script/00.ast".into()),
+        "a path without the marker is untouched"
+    );
+    assert_eq!(
+        bindings.resolve_magic_path(":zz/rest"),
+        MagicPath::Unknown {
+            name: "zz".into(),
+            path: ":zz/rest".into()
+        },
+        "an unbound name keeps both the key and the path"
+    );
+    assert!(
+        !lua.global("known").truthy(),
+        "the resolved entry is not in the pack, so the answer is false"
+    );
+    assert!(
+        !lua.global("unknown").truthy(),
+        "an unbound name answers false, never an error (0x1aad2c)"
+    );
+}
+
+/// Malformed tables fail by name and write nothing (native body checks
+/// `LUA_TTABLE` at 0x1bff31 and converts exactly two strings).
+#[test]
+fn test_bindings_set_magic_path_rejects_malformed_table() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let probes: [(&[u8], &str); 3] = [
+        (
+            b"function probe(engine)\n  e = engine\n  e:setMagicPath(\"bg\")\nend\n",
+            "not a",
+        ),
+        (
+            b"function probe(engine)\n  e = engine\n  e:setMagicPath{\"bg\", \"image/bg\", 1}\nend\n",
+            "third element",
+        ),
+        (
+            b"function probe(engine)\n  e = engine\n  e:setMagicPath{\"bg\"}\nend\n",
+            "prefix",
+        ),
+    ];
+    for (source, needle) in probes {
+        let chunk = lua.compile(source, "probe").expect("compiles");
+        lua.call(&chunk, Vec::new(), &mut bindings)
+            .expect("definition");
+        let probe = lua.global("probe");
+        let event = bindings.object();
+        let error = lua
+            .call(&probe, vec![event], &mut bindings)
+            .expect_err("a malformed table is refused, not a nil");
+        let error = format!("{error:#}");
+        assert!(error.contains("setMagicPath"), "{error}");
+        assert!(error.contains(needle), "{error}");
+    }
+    assert!(
+        bindings.magic_paths().is_empty(),
+        "a refused table writes no key"
+    );
 }
 
 #[test]

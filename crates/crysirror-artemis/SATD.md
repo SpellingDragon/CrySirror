@@ -70,8 +70,9 @@ documented property vocabulary (30 names from `left` to `layermode`) has no
 shared mapping yet, tweens and the anime player have no shared model, the
 surface-binding lifecycle (async load, queue, completion) is unestablished and
 the native PNG comment container was not located. `lyc`'s `path=":bg/"`
-asset-prefix directive is refused with the `e:setMagicPath` reason rather than
-guessed.
+attribute keeps its own named refusal; magic prefixed paths written into
+`file` (`":name/rest"`) resolve through the `e:setMagicPath` table (resolver
+RVA 0x1aac10, process map VA 0x8a6d80; 07.15).
 
 **Remaining work.** Map the property vocabulary onto shared Sprite/Layer
 attributes and animation; establish the surface-binding lifecycle; decide
@@ -171,14 +172,15 @@ mapped code, and the wait grammars exercised.
 **Scope and current location.** `Host::call` in `src/vm.rs`; rows
 `e:getScriptStatus`, `e:setScriptStatus`, `e:getScriptWaitReason`,
 `e:setScriptStack`, `e:getScriptStack`, `e:getScriptBlock`,
-`e:convertEncoding`, `e:setMagicPath`, `e:setEventFilter`,
+`e:convertEncoding`, `e:setEventFilter`,
 `e:setLogFilter`, `e:debugSkip`. (`e:setTagFilter` left this row in 07.5b:
 its body is RVA 0x1c1640 and its state is the `CLua` member `+0x24`, see
-`docs/native-api/artemis.md`.)
+`docs/native-api/artemis.md`; `e:setMagicPath` left this row in 07.15: body
+RVA 0x1bfef0, the `":name/rest"` resolver is RVA 0x1aac10.)
 
 **Detail.** The script status/stack/block model, the wait-reason vocabulary,
-the native charset conversion matrix, the asset-prefix directive
-(`setMagicPath`) and the two remaining filter hooks have no static evidence.
+the native charset conversion matrix and the two remaining filter hooks have
+no static evidence.
 The framework probes several of them, which is why an unlisted method returns
 nil and a listed `Open` method fails by name.
 

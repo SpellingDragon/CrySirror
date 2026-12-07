@@ -473,7 +473,7 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:isFileExists` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0348 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:convertEncoding` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0358 | — | Fails visibly (Open) | charset conversion matrix not established |
 | `e:enqueueTag` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0368 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `e:setMagicPath` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0374 | — | Fails visibly (Open) | asset-prefix directive semantics not established |
+| `e:setMagicPath` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:setEventFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0384 | — | Fails visibly (Open) | filter semantics not established |
 | `e:setTagFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0394; def 0x1bc0c5, body 0x1c1640 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:getScriptStatus` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03a4 | — | Fails visibly (Open) | script status model not established |
@@ -599,7 +599,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `tag` | `exe` 0x3d7068 + script usage | Handled |
 | `debugSkip` | 0x3e0328 | Open: debug channel |
 | `convertEncoding` | 0x3e0358 | Open: charset matrix |
-| `setMagicPath` | 0x3e0374 | Open: asset-prefix directive |
+| `setMagicPath` | 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | Dispatched: `":name/rest"` resolves through the name→prefix table |
 | `getScriptStatus` | 0x3e03a4 | Open: script status model |
 | `getScriptWaitReason` | 0x3e03c4 | Open: wait-reason vocabulary |
 | `setScriptStatus` | 0x3e03d8 | Open: script status model |

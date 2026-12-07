@@ -121,6 +121,17 @@ pub enum Route {
     Unknown,
 }
 
+/// One script path after the `e:setMagicPath` table had its say.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MagicPath {
+    /// No leading `:`: the path is used as written.
+    Plain(String),
+    /// `:name/rest` with `name` in the table: prefix + separator + remainder.
+    Resolved(String),
+    /// `:name/rest` with an unbound `name`; the native resolver fails it.
+    Unknown { name: String, path: String },
+}
+
 /// Registered `CLua` methods on the shared Lua and the queue they feed.
 pub struct Bindings {
     source: Arc<dyn ScriptSource>,
@@ -163,6 +174,9 @@ pub struct Bindings {
     /// (`s.clickskip = "0"`). That default is an inference from the framework's
     /// own guards, recorded in `SATD.md`.
     variables: BTreeMap<String, Vec<u8>>,
+    /// The `e:setMagicPath` name→prefix table (`std::map` at exe VA 0x8a6d80);
+    /// `":name/rest"` paths resolve through it before any pack lookup.
+    magic_paths: BTreeMap<String, String>,
 }
 
 impl Bindings {
@@ -213,6 +227,7 @@ impl Bindings {
             touch_hold: false,
             global_capture: false,
             variables: BTreeMap::new(),
+            magic_paths: BTreeMap::new(),
         }
     }
 
@@ -284,6 +299,57 @@ impl Bindings {
     /// The native variable table, for the save writer and evidence tests.
     pub fn variables(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.variables
+    }
+
+    /// One `e:setMagicPath` entry: the native table takes exactly two strings,
+    /// a name and a prefix (`body 0x1bfef0`: `LUA_TTABLE` check at `0x1bff31`,
+    /// two `LUA_TSTRING` conversions, write into the process map at
+    /// `0x1c050f`). An empty prefix erases the name (`erase` at `0x1c054e`).
+    pub fn set_magic_path(&mut self, name: &str, prefix: &str) -> Result<()> {
+        ensure!(
+            !name.is_empty(),
+            "e:setMagicPath: the name must not be empty; the native parser never \
+             resolves a bare `:/...` path (0x1aac43)"
+        );
+        ensure!(
+            !name.contains(['/', '\\', ':']),
+            "e:setMagicPath: name `{name}` contains a path separator or colon; the \
+             native resolver ends the name at `/`, `\\` or NUL (0x1aac43), so the \
+             entry could never be reached"
+        );
+        if prefix.is_empty() {
+            self.magic_paths.remove(name);
+        } else {
+            self.magic_paths.insert(name.to_string(), prefix.to_string());
+        }
+        Ok(())
+    }
+
+    /// The `e:setMagicPath` table, for diagnostics and evidence tests.
+    pub fn magic_paths(&self) -> &BTreeMap<String, String> {
+        &self.magic_paths
+    }
+
+    /// Resolve one script path through the magic table.
+    ///
+    /// The native resolver (`0x1aac10`) recognises `":" + name` where the name
+    /// ends at `/`, `\\` or the string end and answers the mapped prefix plus
+    /// the separator and remainder (`0x1aad34`). The port keeps pack paths
+    /// `/`-separated, so a `\\` tail is normalised.
+    pub fn resolve_magic_path(&self, path: &str) -> MagicPath {
+        let Some(rest) = path.strip_prefix(':') else {
+            return MagicPath::Plain(path.to_string());
+        };
+        let end = rest.find(['/', '\\']).unwrap_or(rest.len());
+        let name = &rest[..end];
+        let tail = rest[end..].replace('\\', "/");
+        match self.magic_paths.get(name) {
+            Some(prefix) => MagicPath::Resolved(format!("{prefix}{tail}")),
+            None => MagicPath::Unknown {
+                name: name.to_string(),
+                path: path.to_string(),
+            },
+        }
     }
 
     /// Reads one native variable as bytes; an unset name answers `"0"`.
@@ -529,7 +595,56 @@ impl Host for Bindings {
                     Some(value) => path_arg(value, "isFileExists")?,
                     None => bail!("CLua `isFileExists` needs a path"),
                 };
-                Ok(vec![Value::Bool(self.resolve(&path).is_some())])
+                // `0x1bfe20`: the native body resolves the magic form first and
+                // answers false when the name is unbound (`0x1aad2c` miss ->
+                // `sete` inverted); only a plain path keeps the candidate walk.
+                let exists = match self.resolve_magic_path(&path) {
+                    MagicPath::Plain(plain) => self.resolve(&plain).is_some(),
+                    MagicPath::Resolved(resolved) => self.source.has_script(&resolved),
+                    MagicPath::Unknown { .. } => false,
+                };
+                Ok(vec![Value::Bool(exists)])
+            }
+            "setMagicPath" => {
+                let table = match args.first() {
+                    Some(Value::Table(table)) => *table,
+                    Some(other) => bail!(
+                        "e:setMagicPath takes a table {{name, prefix}}, not a {} value \
+                         (native body 0x1bfef0 checks LUA_TTABLE at 0x1bff31)",
+                        other.type_name()
+                    ),
+                    None => bail!(
+                        "e:setMagicPath takes a table {{name, prefix}} as its first argument"
+                    ),
+                };
+                let element = |index: i64| -> Result<Value> {
+                    Ok(lua.table(table)?.get(&Value::Int(index)))
+                };
+                let name = match element(1)? {
+                    Value::Str(bytes) => String::from_utf8(bytes.to_vec())
+                        .context("e:setMagicPath: the name is not UTF-8")?,
+                    other => bail!(
+                        "e:setMagicPath: table element 1 is {}, not the name string",
+                        other.type_name()
+                    ),
+                };
+                let prefix = match element(2)? {
+                    Value::Str(bytes) => String::from_utf8(bytes.to_vec())
+                        .context("e:setMagicPath: the prefix is not UTF-8")?,
+                    other => bail!(
+                        "e:setMagicPath: table element 2 is {}, not the prefix string",
+                        other.type_name()
+                    ),
+                };
+                let extra = element(3)?;
+                ensure!(
+                    extra.is_nil(),
+                    "e:setMagicPath: the table holds a third element ({}); the native \
+                     reader takes exactly two strings",
+                    extra.type_name()
+                );
+                self.set_magic_path(&name, &prefix)?;
+                Ok(Vec::new())
             }
             "var" => {
                 let Some(Value::Str(bytes)) = args.first() else {

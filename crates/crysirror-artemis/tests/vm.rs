@@ -893,6 +893,89 @@ fn test_real_boot_passes_var_gate() {
     }
 }
 
+/// Gated real boot that continues past the magic-path gate.
+///
+/// Leaf 07.15 recorded the stop: `system/init.lua:530` reached `e:setMagicPath`
+/// while `host_map` kept it Open. With the table handled the boot has to
+/// advance past that instruction; the next stop is printed verbatim as
+/// `boot_passed_set_magic_path=<label>:<executed items>:<next stop>` and
+/// asserted only that the magic-path gate no longer stops the boot. The same
+/// read-only double check as the earlier probes proves the game directory
+/// unchanged.
+#[test]
+fn test_real_boot_passes_magic_path_gate() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_magic_path_gate: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut first_wait = None;
+    let mut stop = String::new();
+    for _ in 0..256 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
+                first_wait = Some(machine.position().1);
+            }
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_set_magic_path={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+
+    let wait_items = first_wait.expect("the boot reaches the first `[wt]`");
+    assert_eq!(wait_items, 5, "the first `[wt]` of `system/first.iet`");
+    assert!(!stop.is_empty(), "the probe reached no stop");
+    assert!(
+        !stop.contains("setMagicPath"),
+        "the boot still stops at the magic-path directive: {stop}"
+    );
+    if let Some(text) = stop.strip_prefix("error:") {
+        let located = text.contains(".lua\"")
+            || text.contains(".iet:")
+            || text.contains(".asb:")
+            || text.contains(".tbl\"");
+        let contract = text.contains(" is Open: ")
+            || text.contains(" is unsupported: ")
+            || text.contains("unknown tag");
+        assert!(
+            located || contract,
+            "the next stop names neither a script location nor a contract: {stop}"
+        );
+    }
+}
+
 // ---- 07.5 capability dispatch and the contract inventory -------------------
 /// Boot stream mirroring `system/first.iet`: `[lua]` definitions, the
 /// `system_initlua`/`system_loadinglua` chain, one capability tag of every
@@ -1314,12 +1397,12 @@ fn artemis_used_surface_contract_complete() {
     ];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
-        "setFlickSensitivity", "setTagFilter", "setUseMultiTouch", "var", "tag",
+        "setFlickSensitivity", "setMagicPath", "setTagFilter", "setUseMultiTouch", "var", "tag",
     ];
     let open_methods = [
         "bindSurface", "convertEncoding", "debugSkip", "getScriptStack", "getScriptStatus",
         "getScriptWaitReason", "isDown", "isDownEdge", "isUpEdge", "overrideKey",
-        "restoreFontCache", "setEventHandler", "setMagicPath", "setScriptStatus", "file",
+        "restoreFontCache", "setEventHandler", "setScriptStatus", "file",
         "random", "debug",
     ];
 
