@@ -149,46 +149,79 @@ percent range becomes a validated conversion).
 
 ## SATD-artemis-input-keys
 
-**Scope and current location.** `src/engine` `Host::call` in `src/vm.rs`; rows
-`e:isDown`, `e:isDownEdge`, `e:isUpEdge`, `e:overrideKey`, `@`, `rt`, `avoid`,
-`unison`, `keyconfig`, `mouse`, `rclick`, `uidel`, `slider`, `reset`.
+**Scope and current location.** `src/bindings.rs` (`isDown`/`isDownEdge`/
+`isUpEdge`/`overrideKey` in `Host::call`, the `released`/`key_overrides`
+state), `src/host_map.rs` `KEY_BINDINGS`/`key_button`, and the `wait`/`@`
+branch of `src/vm.rs`. The still-open rows are `rt`, `avoid`, `unison`,
+`keyconfig`, `mouse`, `rclick`, `uidel`, `slider` and `reset`.
 
-**Detail.** Code-free input is mapped from `InputFrame`: `e:isPush` (any
-press), `e:isDecide` (Enter/Space/mouse-left), `e:getMousePoint`,
-`e:getTouchPoint`, `e:getTouchCount` and the four `setUse*` switches. Anything
-taking an Artemis key code is open because the code table is not established,
-as are the input-wait grammar of `@`/`rt`/`avoid`/`unison`, the key
-configuration and pointer modes, and the reset semantics.
+**Detail.** The key state (`in.isDown` RVA 0x143680; bodies
+0x1c4110/0x1c4190/0x1c4210 through input-object vtable +0x10/+0x14/+0x18) is
+indexed by Win32 virtual-key codes: `system/csv_windows.tbl` `advkey.def` binds
+exactly `1,2,8,13,17,18,27,32-40,112-121` to VK values, which fixes the code
+space as VK. `KEY_BINDINGS` maps that set restricted to codes with a shared
+`buttons` bit, plus the wheel codes `136`/`137` (the game's `HUP`/`HDW`); down
+is `buttons_down`, down edge `buttons_pressed`, up edge the previous step's
+down mask minus the current one. Codes without a shared bit — `124`/`125`, the
+touch/flick codes `139,140,143,151-154` and the pad block `256-307` — answer
+false and log; VK codes the title's scripts never pass (letters, `VK_TAB`) are
+likewise unbound. `e:overrideKey` (body 0x1c4860) writes `(status & 0x3e) | 1`
+state words for key codes `0..=0x13f` (bit 2 down, bit 3 down edge, bit 4 up
+edge), one key or the whole range; a word whose bit 2 is clear suppresses the
+shared input of that key. The words last for the step that wrote them: only
+the writer and the constructor's clear are visible in `.text` (the input-poll
+rewrite of `[engine+0x1f58]` was not isolated), so `Bindings::advance` clears
+them — a recorded boundary, not an established native lifetime. `@`/`wait`
+enter status 1 through the status writer and fire the click-wait events (see
+`SATD-artemis-event-callbacks`).
 
-**Remaining work.** Recover the key-code table from the key configuration
-reader, then map codes onto the shared `buttons` set; establish the wait
-grammars.
+**Remaining work.** Establish the `rt` real-time wait grammar, the
+`avoid`/`unison` input-wait grammar, the key configuration model and the
+pointer/widget modes; isolate the native input-poll writer to replace the
+per-step override lifetime; add a shared multi-touch/flick source for the
+synthesised codes.
 
 **Closure evidence.** A key-by-key table with an input frame driving each
-mapped code, and the wait grammars exercised.
+mapped code (ENTER is exercised by
+`artemis_key_queries_read_the_shared_input_frame`), the wait grammars
+exercised, and an override observed over consecutive native frames.
 
 ## SATD-artemis-script-status
 
-**Scope and current location.** `Host::call` in `src/vm.rs`; rows
-`e:getScriptStatus`, `e:setScriptStatus`, `e:getScriptWaitReason`,
-`e:setScriptStack`, `e:getScriptStack`, `e:getScriptBlock`,
-`e:convertEncoding`, `e:setEventFilter`,
-`e:setLogFilter`, `e:debugSkip`. (`e:setTagFilter` left this row in 07.5b:
-its body is RVA 0x1c1640 and its state is the `CLua` member `+0x24`, see
-`docs/native-api/artemis.md`; `e:setMagicPath` left this row in 07.15: body
-RVA 0x1bfef0, the `":name/rest"` resolver is RVA 0x1aac10.)
+**Scope and current location.** `Host::call` in `src/bindings.rs` and the
+machine seam in `src/vm.rs`; rows `e:getScriptStatus`, `e:setScriptStatus`,
+`e:getScriptWaitReason`, `e:setScriptStack`, `e:getScriptStack`, `e:debugSkip`
+(handled), `e:convertEncoding` and `e:getScriptBlock` (Open), and
+`e:setEventFilter`/`e:setLogFilter` (registration only).
 
-**Detail.** The script status/stack/block model, the wait-reason vocabulary,
-the native charset conversion matrix and the two remaining filter hooks have
-no static evidence.
-The framework probes several of them, which is why an unlisted method returns
-nil and a listed `Open` method fails by name.
+**Detail.** The status pair is the two cells `[engine+0xb60]`/`[engine+0xb64]`
+(bodies 0x1c1700/0x1c17e0); a transition into or out of 1 fires the click-wait
+events through the status writer 0x1558a0, and the `stop`/`exit` handlers
+write 3/14. `e:getScriptWaitReason` (0x1c1830) builds the five-field table
+(`time`, `textTween`, `textClearTween`, `sound`, `video`); the adapter's waits
+drive none of the five sources, so the honest answer is an empty table.
+`e:getScriptStack` (0x1c1b20) reports one `{index, file, reservedCommands}`
+table per machine frame bottom-up; `reservedCommands` is empty because the
+adapter keeps no per-frame reserved-command queue. `e:setScriptStack`
+(0x5c23d0) applies the last entry's `index` when its `file` names the running
+frame and refuses a different file by name (the native body only records the
+cells at `+0xab0`/`+0xac8`). `e:debugSkip` (0x1bea40) fast-forwards the
+running frame to `index`/`label` and fires the one-shot `onDebugSkipOut`; the
+native skip executes commands in skip mode, this adapter does not dispatch
+them. `e:setEventFilter`/`e:setLogFilter` (bodies 0x1c1680/0x1c16c0) require a
+function and store it on `CLua+0x2c`/`+0x34`; the native dispatchers that
+consume the slots are not modelled.
 
-**Remaining work.** Read each accessor in the executable; the wait-reason
-vocabulary is the one the `[wt]` model most needs.
+**Remaining work.** `e:getScriptBlock` (body 0x5c2830) returns
+`{command, line, parameter}` from the engine block map at `+0xa74` by
+file+index; the adapter item stream keeps no native command ordinal map, so
+the row stays Open. `e:convertEncoding` needs the shipped charset conversion
+matrix. The filter consumers need the native event/log dispatch sites, and the
+wait-reason fields need the tween/sound/video waits before they can be driven.
 
-**Closure evidence.** Accessor semantics recorded per method, and the wait
-reason observed for each implemented wait path.
+**Closure evidence.** A block read back byte-comparable for a file+index pair,
+a conversion round trip from the shipped tables, a cited filter dispatch site
+(or an observed invocation), and each wait reason observed from its wait path.
 
 ## SATD-artemis-tag-handler-source
 
@@ -215,35 +248,36 @@ global `tags` in effect.
 ## SATD-artemis-event-callbacks
 
 **Scope and current location.** Rows for the `seton*`/`delon*` pairs
-(`setonclick` … `delondirchg`, 40 names) in `src/host_map.rs`, and the five
-`e:setEventHandler` trigger faces that stay stored but unwired: ClickWait,
-Save, Load, DebugSkip and InputEvent (`src/vm.rs`, `bindings::EventSlot`).
+(`setonclick` … `delondirchg`, 40 names) in `src/host_map.rs`, and the two
+`e:setEventHandler` trigger faces that stay stored but unwired: Load and
+InputEvent (`src/vm.rs`, `bindings::EventSlot`).
 
 **Detail.** The `e:setEventHandler` registration face (body 0x1c2f20) is
 closed: the eight table keys write seven engine string slots
 (`[CLua+0x20]+0x3970`..`+0x3a00`, `onClickWait`/`onClickWaitIn` sharing
-`+0x3988`), a registration calls nothing, and `Machine::step` fires
-`onEnterFrame` at its frame seam (`(e, empty table)`, one-shot). Five trigger
-faces remain unwired and are never fired by the adapter: their native trigger
-sites exist (click-wait 0x15c3eb/0x1559b9 and 0x155927, save 0x1cd42a, load
-0x1ce3d9, debugSkip 0x150f96), but the seams they need (`wait` versus the
-native click-wait state `[engine+0xb60]`, the `save`/`load` handlers, the
-`e:debugSkip` open row) are not connected to them, so firing would be an
-invented event. `onInputEvent` has no trigger site anywhere in `.text` ❓ —
-only registration, the property-id 0x54 serialization and teardown read the
-slot. The 40 `seton*`/`delon*` pairs stay Open: their per-event attribute
-grammar and dispatch order are unestablished.
+`+0x3988`), a registration calls nothing, and every face fires one-shot (the
+slot clears after the handler returns). Four trigger faces are wired to their
+native seams: `onEnterFrame` at the step seam (0x14f68c), `onClickWaitIn`/
+`onClickWaitOut` on the click-wait status transitions through the writer
+0x1558a0 (0x15c3eb/0x1559b9 and 0x155927), `onSave` with `{file=…}` before
+the save containers are written (0x1cd42a) and `onDebugSkipOut` after the
+fast-forward (0x150f00). `onLoad` stays stored but unwired because the
+adapter's `load` handler is a deliberate refusal (SATD-artemis-native-save);
+`onInputEvent` has no trigger site anywhere in `.text` ❓ — only registration,
+the property-id 0x54 serialization and teardown read the slot. The 40
+`seton*`/`delon*` pairs stay Open: their per-event attribute grammar and
+dispatch order are unestablished.
 
-**Remaining work.** Wire each of the five faces to its seam when that seam
-lands, reusing `Machine::fire_event` (the save/load parameter table shape
-`{file=…}` and every trigger address are recorded in
-`docs/native-api/artemis.md`); establish the 40 pairs' event vocabulary;
-either find an `onInputEvent` trigger or keep the key documented as stored
-but dead.
+**Remaining work.** Wire `onLoad` when the native `load` path lands; either
+find an `onInputEvent` trigger or keep the key documented as stored but dead;
+establish the 40 pairs' event vocabulary and dispatch order.
 
 **Closure evidence.** Each registered event fired from its real seam and
-observed by the registering script; for `onInputEvent`, a cited trigger site
-or a recorded negative.
+observed by the registering script (the click-wait, save and debug-skip cases
+are exercised by `artemis_click_wait_fires_the_registered_events`,
+`artemis_save_fires_the_registered_on_save` and
+`artemis_debug_skip_fast_forwards_and_fires_out`); for `onInputEvent`, a cited
+trigger site or a recorded negative.
 
 ## SATD-artemis-explicit-unsupported
 

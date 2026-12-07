@@ -50,7 +50,7 @@ use crate::pfs::Pack;
 use crate::script;
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::service::{buttons, InputFrame};
-use crysirror_lua::value::TableRef;
+use crysirror_lua::value::{FuncRef, TableRef};
 use crysirror_lua::{Host, Lua, Value};
 use crysirror_resource::Archive;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -248,6 +248,36 @@ pub struct Bindings {
     /// Handlers registered by `e:setEventHandler`, keyed by slot. Only names
     /// are stored; each face looks its name up when its own trigger fires.
     event_handlers: BTreeMap<EventSlot, String>,
+    /// Buttons down in the previous step; `e:isUpEdge` is the difference
+    /// between that mask and the current one.
+    released: u64,
+    /// `e:overrideKey` state words (`[engine+0x1f58]`, one dword per key code
+    /// `0..=0x13f`). A nonzero word gates the shared input of the same key:
+    /// bit 2 = down, bit 3 = down edge, bit 4 = up edge (`in.isDown` RVA
+    /// 0x143680 reads exactly those bits; `overrideKey` body 0x1c4860 stores
+    /// `(status & 0x3e) | 1`, or 0 when `status` is absent). The words last
+    /// for the step that wrote them: `advance` clears them, the recorded
+    /// boundary for the input poll writer that is not visible in `.text`.
+    key_overrides: BTreeMap<i64, i32>,
+    /// The native script status (`[engine+0xb60]`) and its previous value
+    /// (`[engine+0xb64]`), written by `e:setScriptStatus` and internally by
+    /// the `stop` (3) and `exit` (14) handlers.
+    script_status: i64,
+    script_status_previous: i64,
+    /// `e:setEventFilter` / `e:setLogFilter` function slots (`CLua+0x2c` and
+    /// `+0x34`). Registration stores the function; no native consumer is
+    /// modelled here (SATD-artemis-script-filters).
+    event_filter: Option<FuncRef>,
+    log_filter: Option<FuncRef>,
+    /// Snapshot of the machine frame stack `(source, item cursor)` for
+    /// `e:getScriptStack`, refreshed by the machine before each Lua call.
+    script_stack: Vec<(String, usize)>,
+    /// `e:setScriptStack` request `(file, index)`; the machine applies it
+    /// after the Lua call returns because the cells select its frame cursor.
+    pending_stack_set: Option<(Option<String>, Option<i64>)>,
+    /// `e:debugSkip` request `(index, label)`; the machine resolves the
+    /// target against its own frames and fires `onDebugSkipOut`.
+    pending_debug_skip: Option<(Option<i64>, Option<String>)>,
 }
 
 impl Bindings {
@@ -300,6 +330,15 @@ impl Bindings {
             variables: BTreeMap::new(),
             magic_paths: BTreeMap::new(),
             event_handlers: BTreeMap::new(),
+            released: 0,
+            key_overrides: BTreeMap::new(),
+            script_status: 0,
+            script_status_previous: 0,
+            event_filter: None,
+            log_filter: None,
+            script_stack: Vec::new(),
+            pending_stack_set: None,
+            pending_debug_skip: None,
         }
     }
 
@@ -309,10 +348,77 @@ impl Bindings {
     }
 
     /// Samples the running step: input, host clock and frame counter.
+    ///
+    /// The release edge is the previous step's `buttons_down` minus the
+    /// current one. The native key state keeps a per-key `4` (released)
+    /// event (`in.isDown` family, RVA 0x143680), so a release is observed
+    /// for exactly the step after the button went up.
     pub fn advance(&mut self, input: InputFrame, now: u64, frame: u64) {
+        self.released = self.input.buttons_down & !input.buttons_down;
         self.input = input;
         self.now = now;
         self.frame = frame;
+        // `e:overrideKey` words last for the step that wrote them. The native
+        // input poll that rewrites `[engine+0x1f58]` on fresh device input was
+        // not isolated (only the `overrideKey` writer and the constructor's
+        // clear are visible in `.text`), and the framework re-issues the
+        // override every frame it wants to block input, so a per-step
+        // lifetime is the recorded boundary (SATD-artemis-input-keys).
+        self.key_overrides.clear();
+    }
+
+    /// The script status cell (`[engine+0xb60]`).
+    pub fn script_status(&self) -> i64 {
+        self.script_status
+    }
+
+    /// Writes the status cell exactly as `e:setScriptStatus` (body 0x1c17e0)
+    /// does: `[engine+0xb64]` gets the old value, `[engine+0xb60]` the new.
+    ///
+    /// The call itself fires nothing; the click-wait events belong to the
+    /// status writer 0x1558a0, which the machine's own wait paths use. This
+    /// method reports the transition so the machine can fire them there.
+    pub fn set_script_status(&mut self, value: i64) -> Option<EventSlot> {
+        let previous = self.script_status;
+        self.script_status_previous = previous;
+        self.script_status = value;
+        if previous != 1 && value == 1 {
+            Some(EventSlot::ClickWaitIn)
+        } else if previous == 1 && value != 1 {
+            Some(EventSlot::ClickWaitOut)
+        } else {
+            None
+        }
+    }
+
+    /// The previous status value the native keeps at `[engine+0xb64]`.
+    pub fn script_status_previous(&self) -> i64 {
+        self.script_status_previous
+    }
+
+    /// Replaces the frame-stack snapshot `e:getScriptStack` reports.
+    pub fn set_script_stack(&mut self, stack: Vec<(String, usize)>) {
+        self.script_stack = stack;
+    }
+
+    /// Takes one `e:setScriptStack` request.
+    pub fn take_pending_stack_set(&mut self) -> Option<(Option<String>, Option<i64>)> {
+        self.pending_stack_set.take()
+    }
+
+    /// Takes one `e:debugSkip` request.
+    pub fn take_pending_debug_skip(&mut self) -> Option<(Option<i64>, Option<String>)> {
+        self.pending_debug_skip.take()
+    }
+
+    /// The function `e:setEventFilter` stored, if any.
+    pub fn event_filter(&self) -> Option<FuncRef> {
+        self.event_filter
+    }
+
+    /// The function `e:setLogFilter` stored, if any.
+    pub fn log_filter(&self) -> Option<FuncRef> {
+        self.log_filter
     }
 
     /// The `e` event object to pass to `[calllua]` functions.
@@ -831,6 +937,290 @@ impl Host for Bindings {
                 };
                 self.install_tag_filter(*table);
                 Ok(Vec::new())
+            }
+            "isDown" | "isDownEdge" | "isUpEdge" => {
+                // Body 0x1c4110/0x1c4190/0x1c4210: require one number (type 3),
+                // convert it to the key code and ask the input object's
+                // vtable (+0x10/+0x14/+0x18). The input object (in.isDown RVA
+                // 0x143680) walks the nearest nonzero key-state word at or
+                // below the code and then the per-key event slot: down is
+                // `state & 4` with event 1..=3, down edge `state & 8` with
+                // event 1, up edge `state & 16` with event 4.
+                let code = Self::number_arg(args, &name)?;
+                let mask = host_map::key_button(code);
+                let forced = self
+                    .key_overrides
+                    .range(..=code)
+                    .next_back()
+                    .map(|(_, word)| *word)
+                    .filter(|word| *word != 0);
+                let answer = match name.as_str() {
+                    "isDown" => {
+                        mask.is_some_and(|mask| self.input.buttons_down & mask != 0)
+                            && forced.is_none_or(|word| word & 0x4 != 0)
+                    }
+                    "isDownEdge" => {
+                        mask.is_some_and(|mask| self.input.buttons_pressed & mask != 0)
+                            && forced.is_none_or(|word| word & 0x8 != 0)
+                    }
+                    _ => {
+                        mask.is_some_and(|mask| self.released & mask != 0)
+                            && forced.is_none_or(|word| word & 0x10 != 0)
+                    }
+                };
+                if mask.is_none() {
+                    // Engine-synthesised codes (touch/flick/pad) have no shared
+                    // button; the frame is the only input source, so the answer
+                    // is "not pressed" and the code is logged for evidence.
+                    log::debug!(
+                        target: "crysirror_artemis",
+                        "e:{name}({code}): no shared button publishes this key code"
+                    );
+                }
+                Ok(vec![Value::Bool(answer)])
+            }
+            "overrideKey" => {
+                // Body 0x1c4860: one table (type 5) holding optional `key` and
+                // `status` numbers. A `status` writes `(status & 0x3e) | 1`
+                // into the input state word (all keys when `key` is absent);
+                // an absent `status` writes 0. A single `key` above 0x13f is
+                // ignored, exactly like the body's `cmp ecx, 0x13f; ja`.
+                let table = match args.first() {
+                    Some(Value::Table(table)) => *table,
+                    Some(other) => bail!(
+                        "e:overrideKey takes a table {{key=…, status=…}}, not a {} value \
+                         (native body 0x1c4860 checks LUA_TTABLE at 0x1c489c)",
+                        other.type_name()
+                    ),
+                    None => bail!(
+                        "e:overrideKey takes a table {{key=…, status=…}} (native body 0x1c4860)"
+                    ),
+                };
+                let mut key: Option<i64> = None;
+                let mut status: Option<i64> = None;
+                let mut cursor = Value::Nil;
+                while let Some((next, value)) = lua.table(table)?.next(&cursor)? {
+                    cursor = next.clone();
+                    let Some(name) = next.as_bytes() else {
+                        continue;
+                    };
+                    match name {
+                        b"key" => {
+                            key = Some(value.as_i64().ok_or_else(|| {
+                                anyhow::anyhow!("e:overrideKey: `key` is not a number")
+                            })?)
+                        }
+                        b"status" => {
+                            status = Some(value.as_i64().ok_or_else(|| {
+                                anyhow::anyhow!("e:overrideKey: `status` is not a number")
+                            })?)
+                        }
+                        _ => {}
+                    }
+                }
+                match status {
+                    Some(status) => {
+                        let word = ((status as i32) & 0x3e) | 1;
+                        match key {
+                            Some(key) if (0..=0x13f).contains(&key) => {
+                                self.key_overrides.insert(key, word);
+                            }
+                            Some(_) => {}
+                            None => {
+                                for key in 0..=0x13f {
+                                    self.key_overrides.insert(key, word);
+                                }
+                            }
+                        }
+                    }
+                    None => match key {
+                        Some(key) if (0..=0x13f).contains(&key) => {
+                            self.key_overrides.remove(&key);
+                        }
+                        Some(_) => {}
+                        None => self.key_overrides.clear(),
+                    },
+                }
+                Ok(Vec::new())
+            }
+            "getScriptStatus" => Ok(vec![Value::Int(self.script_status)]),
+            "setScriptStatus" => {
+                // Body 0x1c17e0: one number (type 3); `[engine+0xb64]` gets the
+                // old status and `[engine+0xb60]` the new one.
+                let value = Self::number_arg(args, &name)?;
+                self.set_script_status(value);
+                Ok(Vec::new())
+            }
+            "getScriptWaitReason" => {
+                // Body 0x1c1830 builds a table from five engine cells:
+                // `time` = [engine+0xacc] (when byte +0xad0 is set),
+                // `textTween` = true (+0xad1), `textClearTween` = true
+                // (+0xad2), `sound` = value at +0xad4 (+0xad3), `video` =
+                // value at +0xaf4 (+0xaf0). The adapter's waits are the frame
+                // wait and the queue wait; none of the five native sources is
+                // driven, so the honest table is empty (SATD-artemis-script-wait-reason).
+                Ok(vec![Value::Table(lua.new_table())])
+            }
+            "getScriptStack" => {
+                // Body 0x1c1b20 walks the engine stack map ([engine+0xb68],
+                // base +0xb74, count +0xb78) bottom-up and appends one table
+                // per frame: `index` (the frame's current command ordinal),
+                // `file` and `reservedCommands`. The adapter keeps no
+                // per-frame reserved-command queue, so that list is empty.
+                let stack = lua.new_table();
+                for (position, (file, cursor)) in self.script_stack.iter().enumerate() {
+                    let entry = lua.new_table();
+                    lua.set_field(entry, "index", Value::Int(*cursor as i64))?;
+                    lua.set_field(entry, "file", Value::bytes(file.as_bytes()))?;
+                    let reserved = lua.new_table();
+                    lua.set_field(entry, "reservedCommands", Value::Table(reserved))?;
+                    lua.table_mut(stack)?
+                        .set(&Value::Int(position as i64 + 1), Value::Table(entry))?;
+                }
+                Ok(vec![Value::Table(stack)])
+            }
+            "setScriptStack" => {
+                // Body 0x5c23d0: one table (type 5); each table entry may hold
+                // a `file` string and an `index` number, and the last value of
+                // each wins (the body writes the two current-position cells
+                // [engine+0xab0]/[engine+0xac8]). The machine applies the
+                // request to its current frame after the call returns.
+                let table = match args.first() {
+                    Some(Value::Table(table)) => *table,
+                    Some(other) => bail!(
+                        "e:setScriptStack takes a table of {{file=…, index=…}} entries, not a \
+                         {} value (native body 0x5c23d0 checks LUA_TTABLE at 0x1c240f)",
+                        other.type_name()
+                    ),
+                    None => bail!(
+                        "e:setScriptStack takes a table of {{file=…, index=…}} entries \
+                         (native body 0x5c23d0)"
+                    ),
+                };
+                let mut file: Option<String> = None;
+                let mut index: Option<i64> = None;
+                let mut cursor = Value::Nil;
+                while let Some((next, value)) = lua.table(table)?.next(&cursor)? {
+                    cursor = next.clone();
+                    let Value::Table(entry) = value else {
+                        continue;
+                    };
+                    if let Value::Str(bytes) = lua.table(entry)?.get_str("file") {
+                        file = Some(
+                            String::from_utf8(bytes.to_vec())
+                                .context("e:setScriptStack: `file` is not UTF-8")?,
+                        );
+                    }
+                    if let Some(number) = lua.table(entry)?.get_str("index").as_i64() {
+                        index = Some(number);
+                    }
+                }
+                self.pending_stack_set = Some((file, index));
+                Ok(Vec::new())
+            }
+            "debugSkip" => {
+                // Body 0x1bea40: one table (type 5) holding `index` or
+                // `label`; the body stores the target at [engine+0x33d0] and
+                // the script interpreter at 0x150f00 clears it and fires
+                // `onDebugSkipOut` (slot +0x3a00) once the skip completes.
+                let table = match args.first() {
+                    Some(Value::Table(table)) => *table,
+                    Some(other) => bail!(
+                        "e:debugSkip takes a table {{index=…}} or {{label=…}}, not a {} value \
+                         (native body 0x1bea40 checks LUA_TTABLE at 0x1bea7f)",
+                        other.type_name()
+                    ),
+                    None => bail!(
+                        "e:debugSkip takes a table {{index=…}} or {{label=…}} (native body 0x1bea40)"
+                    ),
+                };
+                let mut index: Option<i64> = None;
+                let mut label: Option<String> = None;
+                let mut cursor = Value::Nil;
+                while let Some((next, value)) = lua.table(table)?.next(&cursor)? {
+                    cursor = next.clone();
+                    let Some(name) = next.as_bytes() else {
+                        continue;
+                    };
+                    match name {
+                        b"index" => {
+                            index = Some(value.as_i64().ok_or_else(|| {
+                                anyhow::anyhow!("e:debugSkip: `index` is not a number")
+                            })?)
+                        }
+                        b"label" => {
+                            if let Value::Str(bytes) = &value {
+                                label = Some(
+                                    String::from_utf8(bytes.to_vec())
+                                        .context("e:debugSkip: `label` is not UTF-8")?,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                ensure!(
+                    index.is_some() || label.is_some(),
+                    "e:debugSkip: one of `index` or `label` is required (native body 0x1bea40 \
+                     reports the argument error at file 0x7e1a60)"
+                );
+                self.pending_debug_skip = Some((index, label));
+                Ok(Vec::new())
+            }
+            "setEventFilter" | "setLogFilter" => {
+                // Bodies 0x1c1680/0x1c16c0 require LUA_TFUNCTION (type 6) and
+                // store the function on the `CLua` object (+0x2c / +0x34).
+                // The native consumer of those slots is not part of this
+                // adapter, so registration is the whole implemented contract
+                // (SATD-artemis-script-filters).
+                let body = if name == "setEventFilter" { 0x1c1680 } else { 0x1c16c0 };
+                let function = match args.first() {
+                    Some(Value::Function(function)) => *function,
+                    Some(other) => bail!(
+                        "e:{name} takes a Lua function, not a {} value (native body {body:#x} \
+                         checks LUA_TFUNCTION)",
+                        other.type_name()
+                    ),
+                    None => bail!("e:{name} takes a Lua function (native body {body:#x})"),
+                };
+                if name == "setEventFilter" {
+                    self.event_filter = Some(function);
+                } else {
+                    self.log_filter = Some(function);
+                }
+                Ok(Vec::new())
+            }
+            "file" => {
+                // Body 0x1bfc40: one string (type 4), resolved through the
+                // `e:setMagicPath` table (resolver 0x1aac10) and then read
+                // whole from the pack. The native body logs「指定されたファイルが
+                // 見つかりません」and answers nil when the entry is absent, so a
+                // successful answer is the entry's bytes and a miss is nil.
+                let path = match args.first() {
+                    Some(value) => path_arg(value, "file")?,
+                    None => bail!("CLua `file` needs the path as its first argument"),
+                };
+                let resolved = match self.resolve_magic_path(&path) {
+                    MagicPath::Plain(plain) => plain,
+                    MagicPath::Resolved(resolved) => resolved,
+                    MagicPath::Unknown { name, path } => {
+                        log::debug!(
+                            target: "crysirror_artemis",
+                            "e:file(`{path}`): magic name `{name}` is not bound"
+                        );
+                        return Ok(vec![Value::Nil]);
+                    }
+                };
+                match self.source.read_script(&resolved) {
+                    Ok(bytes) => Ok(vec![Value::bytes(&bytes)]),
+                    Err(error) => {
+                        log::debug!(
+                            target: "crysirror_artemis",
+                            "e:file(`{resolved}`): {error}; the native body answers nil"
+                        );
+                        Ok(vec![Value::Nil])
+                    }
+                }
             }
             "isPush" => Ok(vec![Value::Bool(self.input.buttons_pressed != 0)]),
             "isDecide" => {

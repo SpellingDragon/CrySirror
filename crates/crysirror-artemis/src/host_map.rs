@@ -222,7 +222,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "debugprint", route: Route::Open("debug channel semantics not established") },
     Entry { name: "debugreload", route: Route::Open("debug channel semantics not established") },
     Entry { name: "dialog", route: Route::Open("dialog host surface not established") },
-    Entry { name: "caption", route: Route::Open("window caption ownership not established") },
+    Entry { name: "caption", route: Route::Open("the `data=` path (literal 0x7d7d6c) writes the OS window title through the window object, and HostServices publishes no window-caption surface; the other five literals (varname/textfield/textfieldsize/message/title) are status-bar modes") },
     Entry { name: "statusbar", route: Route::Open("status-bar host surface not established") },
     Entry { name: "openbrowser", route: Route::Unsupported("external browser process") },
     Entry { name: "keyconfig", route: Route::Open("key configuration model not established") },
@@ -236,7 +236,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "reset", route: Route::Open("native reset semantics not established") },
     Entry { name: "slider", route: Route::Open("UI widget model not established") },
     Entry { name: "uidel", route: Route::Open("UI widget model not established") },
-    Entry { name: "@", route: Route::Open("click-wait grammar not established") },
+    Entry { name: "@", route: Route::Input },
     Entry { name: "wait", route: Route::Input },
     Entry { name: "rt", route: Route::Open("real-time wait grammar not established") },
     Entry { name: "scein", route: Route::Unsupported("PS Vita SCE platform API") },
@@ -560,27 +560,95 @@ pub fn system_query(key: &str) -> Option<&'static SystemQuery> {
     SYSTEM_QUERIES.iter().find(|query| query.key == key)
 }
 
+/// One Artemis key code and the shared [`crysirror_core::service::buttons`]
+/// bit that publishes it.
+///
+/// The Artemis key state (`in.isDown` RVA 0x143680, reached from `e:isDown`
+/// body 0x1c4110 through the input object vtable slot +0x10) is indexed by
+/// Windows virtual-key codes for keys and by engine-assigned codes for wheels
+/// and synthetic touch/flick events. The evidence for the VK identity is the
+/// shipped key table: `system/csv_windows.tbl` `advkey.def` binds exactly
+/// `1,2,8,13,17,18,27,32-40,112-121` to Win32's VK_LBUTTON, VK_RBUTTON,
+/// VK_BACK, VK_RETURN, VK_CONTROL, VK_MENU, VK_ESCAPE, VK_SPACE, the arrow
+/// block and VK_F1..VK_F10. That exact match fixes the code space as Win32
+/// virtual-key codes; the table below binds the codes the shipped game names
+/// (the `advkey.def` set restricted to codes with a shared bit) plus the two
+/// wheel codes. VK codes outside that set (letters, `VK_TAB`, `VK_F11`/`12`)
+/// are VK-identical but unobserved in this title, so they are left unbound and
+/// answer false with the logged note, like the synthesised events.
+/// `136`/`137` are the engine's wheel codes (the game
+/// names them `HUP`/`HDW`). Codes without a shared bit — `124`/`125`, the
+/// touch/flick codes `139,140,143,151-154` and the pad block `256-307` — are
+/// engine-synthesised events the shared `InputFrame` does not publish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyBinding {
+    /// Artemis key code as the scripts pass it (`e:isDown(18)`).
+    pub code: i64,
+    /// Shared button bit, `crysirror_core::service::buttons`.
+    pub button: u64,
+    /// The key's name for the reason strings and documentation.
+    pub name: &'static str,
+}
+
+/// Established key-code → shared-button bindings, in code order.
+pub const KEY_BINDINGS: &[KeyBinding] = &[
+    KeyBinding { code: 1, button: crysirror_core::service::buttons::MOUSE_LEFT, name: "VK_LBUTTON" },
+    KeyBinding { code: 2, button: crysirror_core::service::buttons::MOUSE_RIGHT, name: "VK_RBUTTON" },
+    KeyBinding { code: 8, button: crysirror_core::service::buttons::BACKSPACE, name: "VK_BACK" },
+    KeyBinding { code: 13, button: crysirror_core::service::buttons::ENTER, name: "VK_RETURN" },
+    KeyBinding { code: 17, button: crysirror_core::service::buttons::CTRL, name: "VK_CONTROL" },
+    KeyBinding { code: 18, button: crysirror_core::service::buttons::ALT, name: "VK_MENU" },
+    KeyBinding { code: 27, button: crysirror_core::service::buttons::ESCAPE, name: "VK_ESCAPE" },
+    KeyBinding { code: 32, button: crysirror_core::service::buttons::SPACE, name: "VK_SPACE" },
+    KeyBinding { code: 33, button: crysirror_core::service::buttons::PAGE_UP, name: "VK_PRIOR" },
+    KeyBinding { code: 34, button: crysirror_core::service::buttons::PAGE_DOWN, name: "VK_NEXT" },
+    KeyBinding { code: 37, button: crysirror_core::service::buttons::LEFT, name: "VK_LEFT" },
+    KeyBinding { code: 38, button: crysirror_core::service::buttons::UP, name: "VK_UP" },
+    KeyBinding { code: 39, button: crysirror_core::service::buttons::RIGHT, name: "VK_RIGHT" },
+    KeyBinding { code: 40, button: crysirror_core::service::buttons::DOWN, name: "VK_DOWN" },
+    KeyBinding { code: 112, button: crysirror_core::service::buttons::F1, name: "VK_F1" },
+    KeyBinding { code: 113, button: crysirror_core::service::buttons::F2, name: "VK_F2" },
+    KeyBinding { code: 114, button: crysirror_core::service::buttons::F3, name: "VK_F3" },
+    KeyBinding { code: 115, button: crysirror_core::service::buttons::F4, name: "VK_F4" },
+    KeyBinding { code: 116, button: crysirror_core::service::buttons::F5, name: "VK_F5" },
+    KeyBinding { code: 117, button: crysirror_core::service::buttons::F6, name: "VK_F6" },
+    KeyBinding { code: 118, button: crysirror_core::service::buttons::F7, name: "VK_F7" },
+    KeyBinding { code: 119, button: crysirror_core::service::buttons::F8, name: "VK_F8" },
+    KeyBinding { code: 120, button: crysirror_core::service::buttons::F9, name: "VK_F9" },
+    KeyBinding { code: 121, button: crysirror_core::service::buttons::F10, name: "VK_F10" },
+    KeyBinding { code: 136, button: crysirror_core::service::buttons::WHEEL_UP, name: "engine HUP" },
+    KeyBinding { code: 137, button: crysirror_core::service::buttons::WHEEL_DOWN, name: "engine HDW" },
+];
+
+/// The shared button bit for one Artemis key code.
+pub fn key_button(code: i64) -> Option<u64> {
+    KEY_BINDINGS
+        .iter()
+        .find(|binding| binding.code == code)
+        .map(|binding| binding.button)
+}
+
 /// The contiguous `CLua` bound-method name table: 44 names at 0x3e0308.
 pub const CLUA_METHODS: &[Entry] = &[
     Entry { name: "include", route: Route::Control },
     Entry { name: "setHttpResponse", route: Route::Unsupported("network response injection") },
-    Entry { name: "debugSkip", route: Route::Open("debug channel semantics not established") },
+    Entry { name: "debugSkip", route: Route::Control },
     Entry { name: "now", route: Route::Control },
     Entry { name: "getFrameNumber", route: Route::Control },
     Entry { name: "isFileExists", route: Route::Control },
     Entry { name: "convertEncoding", route: Route::Open("charset conversion matrix not established") },
     Entry { name: "enqueueTag", route: Route::Control },
     Entry { name: "setMagicPath", route: Route::Control },
-    Entry { name: "setEventFilter", route: Route::Open("filter semantics not established") },
+    Entry { name: "setEventFilter", route: Route::Control },
     Entry { name: "setTagFilter", route: Route::Control },
-    Entry { name: "getScriptStatus", route: Route::Open("script status model not established") },
-    Entry { name: "setLogFilter", route: Route::Open("filter semantics not established") },
-    Entry { name: "getScriptWaitReason", route: Route::Open("wait-reason vocabulary not established") },
-    Entry { name: "setScriptStatus", route: Route::Open("script status model not established") },
-    Entry { name: "setScriptStack", route: Route::Open("script stack model not established") },
-    Entry { name: "getScriptStack", route: Route::Open("script stack model not established") },
+    Entry { name: "getScriptStatus", route: Route::Control },
+    Entry { name: "setLogFilter", route: Route::Control },
+    Entry { name: "getScriptWaitReason", route: Route::Control },
+    Entry { name: "setScriptStatus", route: Route::Control },
+    Entry { name: "setScriptStack", route: Route::Control },
+    Entry { name: "getScriptStack", route: Route::Control },
     Entry { name: "restoreFontCache", route: Route::Open("native font cache container not established") },
-    Entry { name: "getScriptBlock", route: Route::Open("script block model not established") },
+    Entry { name: "getScriptBlock", route: Route::Open("body 0x5c2830 returns the block command table (command/line/parameter) for file+index from the engine block map at +0xa74; the adapter's item stream keeps no native command ordinal map") },
     Entry { name: "bindSurface", route: Route::Open("surface binding lifecycle not established") },
     Entry { name: "setEventHandler", route: Route::Control },
     Entry { name: "unbindSurface", route: Route::Open("surface binding lifecycle not established") },
@@ -589,10 +657,10 @@ pub const CLUA_METHODS: &[Entry] = &[
     Entry { name: "clearSurfaceLoadQueue", route: Route::Open("surface binding lifecycle not established") },
     Entry { name: "isPush", route: Route::Input },
     Entry { name: "loadPngComments", route: Route::Open("native PNG comment container not established") },
-    Entry { name: "isDownEdge", route: Route::Open("Artemis key-code table not established") },
-    Entry { name: "isDown", route: Route::Open("Artemis key-code table not established") },
+    Entry { name: "isDownEdge", route: Route::Input },
+    Entry { name: "isDown", route: Route::Input },
     Entry { name: "isDecide", route: Route::Input },
-    Entry { name: "isUpEdge", route: Route::Open("Artemis key-code table not established") },
+    Entry { name: "isUpEdge", route: Route::Input },
     Entry { name: "getTouchCount", route: Route::Input },
     Entry { name: "getMousePoint", route: Route::Input },
     Entry { name: "setUseMultiTouch", route: Route::Input },
@@ -600,7 +668,7 @@ pub const CLUA_METHODS: &[Entry] = &[
     Entry { name: "setFlickSensitivity", route: Route::Input },
     Entry { name: "setUseTouchHold", route: Route::Input },
     Entry { name: "setUseGlobalCapture", route: Route::Input },
-    Entry { name: "overrideKey", route: Route::Open("Artemis key-code table not established") },
+    Entry { name: "overrideKey", route: Route::Input },
     Entry { name: "callShellExecute", route: Route::Unsupported("external process") },
     Entry { name: "initNis", route: Route::Unsupported("NIS middleware") },
     Entry { name: "dumpMemoryStatus", route: Route::Open("native memory report not established") },
@@ -612,7 +680,7 @@ pub const CLUA_METHODS: &[Entry] = &[
 pub const OFF_TABLE_METHODS: &[Entry] = &[
     Entry { name: "var", route: Route::Control },
     Entry { name: "tag", route: Route::Control },
-    Entry { name: "file", route: Route::Open("`e:file` path resolution not established") },
+    Entry { name: "file", route: Route::Control },
     Entry { name: "random", route: Route::Open("native random stream and range not established") },
     Entry { name: "debug", route: Route::Open("debug channel semantics not established") },
 ];
@@ -733,30 +801,30 @@ pub const USED_SURFACE: &[UsedName] = &[
     UsedName { namespace: Namespace::Tag, name: "wait", evidence: "exe 0x3d7154; handler 0x15c480" },
     UsedName { namespace: Namespace::Method, name: "bindSurface", evidence: "exe 0x3e042c" },
     UsedName { namespace: Namespace::Method, name: "convertEncoding", evidence: "exe 0x3e0358" },
-    UsedName { namespace: Namespace::Method, name: "debugSkip", evidence: "exe 0x3e0328" },
+    UsedName { namespace: Namespace::Method, name: "debugSkip", evidence: "exe 0x3e0328; def 0x1bc13d, body 0x1bea40" },
     UsedName { namespace: Namespace::Method, name: "enqueueTag", evidence: "exe 0x3e0368" },
     UsedName { namespace: Namespace::Method, name: "getMousePoint", evidence: "exe 0x3e04ec" },
-    UsedName { namespace: Namespace::Method, name: "getScriptStack", evidence: "exe 0x3e03f8" },
-    UsedName { namespace: Namespace::Method, name: "getScriptStatus", evidence: "exe 0x3e03a4" },
-    UsedName { namespace: Namespace::Method, name: "getScriptWaitReason", evidence: "exe 0x3e03c4" },
+    UsedName { namespace: Namespace::Method, name: "getScriptStack", evidence: "exe 0x3e03f8; def 0x1bc089, body 0x1c1b20" },
+    UsedName { namespace: Namespace::Method, name: "getScriptStatus", evidence: "exe 0x3e03a4; def 0x1bc0a7, body 0x1c1700" },
+    UsedName { namespace: Namespace::Method, name: "getScriptWaitReason", evidence: "exe 0x3e03c4; def 0x1bc093, body 0x1c1830" },
     UsedName { namespace: Namespace::Method, name: "getTouchCount", evidence: "exe 0x3e04dc" },
     UsedName { namespace: Namespace::Method, name: "include", evidence: "exe 0x3e0308; def 0x1bc151" },
-    UsedName { namespace: Namespace::Method, name: "isDown", evidence: "exe 0x3e04bc" },
-    UsedName { namespace: Namespace::Method, name: "isDownEdge", evidence: "exe 0x3e04b0" },
+    UsedName { namespace: Namespace::Method, name: "isDown", evidence: "exe 0x3e04bc; def 0x1bc312, body 0x1c4110" },
+    UsedName { namespace: Namespace::Method, name: "isDownEdge", evidence: "exe 0x3e04b0; def 0x1bc308, body 0x1c4190" },
     UsedName { namespace: Namespace::Method, name: "isFileExists", evidence: "exe 0x3e0348" },
-    UsedName { namespace: Namespace::Method, name: "isUpEdge", evidence: "exe 0x3e04d0" },
+    UsedName { namespace: Namespace::Method, name: "isUpEdge", evidence: "exe 0x3e04d0; def 0x1bc2fe, body 0x1c4210" },
     UsedName { namespace: Namespace::Method, name: "now", evidence: "exe 0x3e0334" },
-    UsedName { namespace: Namespace::Method, name: "overrideKey", evidence: "exe 0x3e0558" },
+    UsedName { namespace: Namespace::Method, name: "overrideKey", evidence: "exe 0x3e0558; def 0x1bc2ae, body 0x1c4860" },
     UsedName { namespace: Namespace::Method, name: "restoreFontCache", evidence: "exe 0x3e0408" },
     UsedName { namespace: Namespace::Method, name: "setEventHandler", evidence: "exe 0x3e0438; def 0x1bc061, body 0x1c2f20" },
     UsedName { namespace: Namespace::Method, name: "setFlickSensitivity", evidence: "exe 0x3e0520" },
     UsedName { namespace: Namespace::Method, name: "setMagicPath", evidence: "exe 0x3e0374; def 0x1bc0ed, body 0x1bfef0" },
-    UsedName { namespace: Namespace::Method, name: "setScriptStatus", evidence: "exe 0x3e03d8" },
+    UsedName { namespace: Namespace::Method, name: "setScriptStatus", evidence: "exe 0x3e03d8; def 0x1bc09d, body 0x1c17e0" },
     UsedName { namespace: Namespace::Method, name: "setTagFilter", evidence: "exe 0x3e0394; def 0x1bc0c5/0x1c1640" },
     UsedName { namespace: Namespace::Method, name: "setUseMultiTouch", evidence: "exe 0x3e04fc" },
     UsedName { namespace: Namespace::Method, name: "var", evidence: "script usage only; the 44-name table omits it" },
     UsedName { namespace: Namespace::Method, name: "tag", evidence: "exe 0x3d7068; script usage only" },
-    UsedName { namespace: Namespace::Method, name: "file", evidence: "exe 0x3d7668; script usage only" },
+    UsedName { namespace: Namespace::Method, name: "file", evidence: "exe 0x3d7668; def 0x1bc0fc, body 0x1bfc40" },
     UsedName { namespace: Namespace::Method, name: "random", evidence: "script usage only; the 44-name table omits it" },
     UsedName { namespace: Namespace::Method, name: "debug", evidence: "exe 0x3d70a8; script usage only" },
 ];

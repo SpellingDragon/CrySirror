@@ -486,6 +486,9 @@ pub struct Machine {
     input: InputFrame,
     /// A `[wt]` yielded for queued work; the next step drains it first.
     waiting: bool,
+    /// A click wait (`[wait]`/`[@]`) yielded `WaitForInput`; the next step
+    /// leaves status 1 before the stream resumes.
+    click_wait: bool,
     halted: bool,
 }
 
@@ -545,6 +548,7 @@ impl Machine {
             frame: 0,
             input: InputFrame::default(),
             waiting: false,
+            click_wait: false,
             halted: false,
         })
     }
@@ -592,6 +596,11 @@ impl Machine {
         self.bindings.event_handler(slot)
     }
 
+    /// The native script status cell (`[engine+0xb60]`).
+    pub fn script_status(&self) -> i64 {
+        self.bindings.script_status()
+    }
+
     /// `scetween` tracks per message-container id, as the native maps at
     /// `[engine+0x3550]`..`[engine+0x3568]` hold them. The key is the
     /// container id current when the tag ran (`[engine+0x3450]`, empty before
@@ -634,6 +643,14 @@ impl Machine {
         // callback once per tick (`0x14f68c`); `step` is that tick here, so
         // the fire sits between sampling the frame and driving the stream.
         self.fire_event(EventSlot::EnterFrame)?;
+        self.drain_host_requests()?;
+        // A click wait that yielded `WaitForInput` on the previous step leaves
+        // status 1 when the stream resumes; the native status writer 0x1558a0
+        // fires `onClickWaitOut` on that transition.
+        if self.click_wait {
+            self.click_wait = false;
+            self.set_script_status(0)?;
+        }
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
         let mut used = 0u32;
@@ -736,9 +753,22 @@ impl Machine {
     /// (fail-visible) and likewise keeps the registration — recovery is a
     /// script fix or a re-registration.
     ///
-    /// Only [`EventSlot::EnterFrame`] is connected in this leaf; the other
-    /// faces stay stored and are never fired here (⊘ invented events).
+    /// Fires one registered event handler with an empty argument table.
     fn fire_event(&mut self, slot: EventSlot) -> Result<()> {
+        self.fire_event_with(slot, None)
+    }
+
+    /// Fires one registered event handler with an optional `file` argument.
+    ///
+    /// The native triggers are connected per face: `onEnterFrame` at the step
+    /// seam (`0x14f68c`), `onClickWaitIn`/`onClickWaitOut` on the script-status
+    /// transitions into and out of 1 (`0x1558a0` cases, fired by this
+    /// machine's wait paths), `onSave` before the `save` tag writes
+    /// (`0x1cd42a`, `{file=…}`) and `onDebugSkipOut` after a `debugSkip`
+    /// fast-forward (`0x150f00`). `onLoad` stays unwired because the native
+    /// `load` handler is a deliberate refusal here, and `onInputEvent` has no
+    /// trigger site in `.text` (SATD-artemis-event-callbacks).
+    fn fire_event_with(&mut self, slot: EventSlot, file: Option<&str>) -> Result<()> {
         let Some(name) = self.bindings.event_handler(slot).map(str::to_owned) else {
             return Ok(());
         };
@@ -751,6 +781,11 @@ impl Machine {
             slot.name()
         );
         let arguments = self.lua.new_table();
+        if let Some(file) = file {
+            self.lua
+                .set_field(arguments, "file", Value::bytes(file.as_bytes()))?;
+        }
+        self.sync_host_state();
         self.lua
             .call(
                 &function,
@@ -762,6 +797,107 @@ impl Machine {
         Ok(())
     }
 
+    /// Publishes the frame stack to the binding layer before a Lua call, so
+    /// `e:getScriptStack` reports the same cursors the machine is using.
+    fn sync_host_state(&mut self) {
+        let stack: Vec<(String, usize)> = self
+            .frames
+            .iter()
+            .map(|frame| (frame.source.clone(), frame.at))
+            .collect();
+        self.bindings.set_script_stack(stack);
+    }
+
+    /// Applies the requests a Lua call left behind: `e:setScriptStack` and
+    /// `e:debugSkip` select machine state the host layer cannot edit itself.
+    fn drain_host_requests(&mut self) -> Result<()> {
+        for _ in 0..16 {
+            let mut progress = false;
+            if let Some((file, index)) = self.bindings.take_pending_stack_set() {
+                self.apply_stack_set(file, index)?;
+                progress = true;
+            }
+            if let Some((index, label)) = self.bindings.take_pending_debug_skip() {
+                self.apply_debug_skip(index, label)?;
+                progress = true;
+            }
+            if !progress {
+                return Ok(());
+            }
+        }
+        bail!("e:setScriptStack/e:debugSkip requests did not settle after 16 rounds")
+    }
+
+    /// Writes the script status and fires the click-wait transition event of
+    /// the native status writer (0x1558a0).
+    fn set_script_status(&mut self, value: i64) -> Result<()> {
+        if let Some(slot) = self.bindings.set_script_status(value) {
+            self.fire_event(slot)?;
+            self.drain_host_requests()?;
+        }
+        Ok(())
+    }
+
+    /// `e:setScriptStack{entry, …}`: the body (0x5c23d0) writes the last
+    /// entry's `file` into `[engine+0xab0]` and its `index` into
+    /// `[engine+0xac8]`. The adapter's frame identity is the executing source,
+    /// so a different file is refused by name instead of silently recorded.
+    fn apply_stack_set(&mut self, file: Option<String>, index: Option<i64>) -> Result<()> {
+        if file.is_none() && index.is_none() {
+            return Ok(());
+        }
+        let frame = self
+            .frames
+            .last_mut()
+            .context("e:setScriptStack: no script frame is running")?;
+        if let Some(file) = file {
+            ensure!(
+                file == frame.source,
+                "e:setScriptStack: `{file}` is not the running frame `{}`; the native body \
+                 (0x5c23d0) only records the current file at +0xab0 and never loads a script",
+                frame.source
+            );
+        }
+        if let Some(index) = index {
+            ensure!(
+                index >= 0 && index as usize <= frame.items.len(),
+                "e:setScriptStack: index {index} is outside the running frame ({} items)",
+                frame.items.len()
+            );
+            frame.at = index as usize;
+        }
+        Ok(())
+    }
+
+    /// `e:debugSkip{index=…}` / `{label=…}`: the body (0x1bea40) resolves the
+    /// target into `[engine+0x33d0]`; the interpreter skips to it and fires
+    /// `onDebugSkipOut` when the skip completes (0x150f00). The adapter
+    /// fast-forwards the running frame to the same cursor (a target past the
+    /// frame end, like the framework's `index=99999`, lands on the frame end).
+    fn apply_debug_skip(&mut self, index: Option<i64>, label: Option<String>) -> Result<()> {
+        let frame = self
+            .frames
+            .last_mut()
+            .context("e:debugSkip: no script frame is running")?;
+        let target = if let Some(index) = index {
+            ensure!(index >= 0, "e:debugSkip: index {index} is negative");
+            (index as usize).min(frame.items.len())
+        } else if let Some(label) = label {
+            *frame.labels.get(&label).with_context(|| {
+                format!(
+                    "e:debugSkip: label `{label}` names no label in `{}` (native body \
+                     0x1bea40 reports the missing label at file 0x7e1a60)",
+                    frame.source
+                )
+            })?
+        } else {
+            return Ok(());
+        };
+        frame.at = target;
+        self.fire_event(EventSlot::DebugSkipOut)?;
+        self.drain_host_requests()
+    }
+
     fn run_lua_block(&mut self, item: &Located, bytes: &[u8]) -> Result<()> {
         let chunk = match item.line {
             Some(line) => format!("{}:{line}", item.source),
@@ -771,9 +907,11 @@ impl Machine {
             .lua
             .compile(bytes, &chunk)
             .with_context(|| format!("{chunk}: shared Lua rejected the `[lua]` block"))?;
+        self.sync_host_state();
         self.lua
             .call(&function, Vec::new(), &mut self.bindings)
             .with_context(|| format!("{chunk}: `[lua]` block failed"))?;
+        self.drain_host_requests()?;
         Ok(())
     }
 
@@ -877,6 +1015,10 @@ impl Machine {
             }
             "stop" | "exit" | "EXIT" => {
                 tag.only(&[])?;
+                // The native handlers write their status through the same
+                // cells: `stop` (0x157690) sets 3 at 0x157726, `exit`
+                // (0x157f40) sets 14 at 0x157f82.
+                self.set_script_status(if tag.name == "stop" { 3 } else { 14 })?;
                 self.halted = true;
                 Ok(Some(VmYield::Halted))
             }
@@ -889,6 +1031,7 @@ impl Machine {
                     "{}: `[calllua function=\"{name}\"]` is not a Lua function",
                     tag.origin()
                 );
+                self.sync_host_state();
                 self.lua
                     .call(
                         &function,
@@ -898,13 +1041,22 @@ impl Machine {
                     .with_context(|| {
                         format!("{}: `[calllua function=\"{name}\"]` failed", tag.origin())
                     })?;
+                self.drain_host_requests()?;
                 Ok(None)
             }
-            "wait" => {
+            // The native click wait: `[@]` handler 0x15c320 and the `wait`
+            // branch of 0x15c480 both enter status 1 through the status
+            // writer 0x1558a0, which fires `onClickWaitIn`; leaving 1 fires
+            // `onClickWaitOut`. Neither handler reads an attribute for an
+            // immediate click (the script queue supplies `time` separately).
+            "wait" | "@" => {
                 tag.only(&[])?;
+                self.set_script_status(1)?;
                 if self.input.buttons_pressed == 0 {
+                    self.click_wait = true;
                     return Ok(Some(VmYield::WaitForInput));
                 }
+                self.set_script_status(0)?;
                 Ok(None)
             }
             "lyc" => {
@@ -1036,36 +1188,25 @@ impl Machine {
         let uploaded = host
             .upload_encoded_image(self.client, id, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
-        let left = tag.int("left")?.unwrap_or(0);
-        let top = tag.int("top")?.unwrap_or(0);
-        let alpha = tag.int("alpha")?.unwrap_or(255);
-        ensure!(
-            (0..=255).contains(&alpha),
-            "{}: tag `lyc`: `alpha` {alpha} is outside 0..=255",
-            tag.origin()
-        );
-        let visible = tag.int("visible")?.unwrap_or(1) != 0;
         let z = i32::try_from(id)
             .with_context(|| format!("{}: tag `lyc`: `id` too large", tag.origin()))?;
         self.layers.insert(id, Layer { z });
-        if visible {
-            let bounds = Rect {
-                x: i32::try_from(left).unwrap_or(0),
-                y: i32::try_from(top).unwrap_or(0),
-                width: uploaded.size[0],
-                height: uploaded.size[1],
-            };
-            let node = VisualNode {
-                z,
-                visual: Visual::Sprite(Sprite {
-                    asset: uploaded.path,
-                    bounds,
-                    tint: Color([255, 255, 255, alpha as u8]),
-                }),
-            };
-            host.submit(self.client, &[Command::PutVisual { id, node }])
-                .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
-        }
+        let bounds = Rect {
+            x: 0,
+            y: 0,
+            width: uploaded.size[0],
+            height: uploaded.size[1],
+        };
+        let node = VisualNode {
+            z,
+            visual: Visual::Sprite(Sprite {
+                asset: uploaded.path,
+                bounds,
+                tint: Color([255, 255, 255, 255]),
+            }),
+        };
+        host.submit(self.client, &[Command::PutVisual { id, node }])
+            .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
         Ok(())
     }
 
@@ -1442,6 +1583,12 @@ impl Machine {
     /// registered in `SATD.md`, so this writer does not fabricate them.
     fn write_save(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(host_map::SAVE_ATTRIBUTES)?;
+        // The native save routine fires `onSave` from inside the variable
+        // manager's save entry (0x1cd42a) with `{file=…}` before the
+        // containers are written; the registration is one-shot.
+        let file = tag.attr("file").map(|value| value.into_owned()).unwrap_or_default();
+        self.fire_event_with(EventSlot::Save, Some(&file))?;
+        self.drain_host_requests()?;
         let mut data = Vec::new();
         let mut global = Vec::new();
         let mut system = Vec::new();
@@ -1703,6 +1850,7 @@ impl Machine {
     /// `tags.wt`) counts as consumed: the script did its work.
     fn call_lua_tag(&mut self, handler: Value, tag: &Tag) -> Result<bool> {
         let command = self.command_table(tag)?;
+        self.sync_host_state();
         let returned = self
             .lua
             .call(
@@ -1713,6 +1861,7 @@ impl Machine {
             .with_context(|| {
                 format!("{}: Lua handler `tags.{}` failed", tag.origin(), tag.name)
             })?;
+        self.drain_host_requests()?;
         Ok(match returned.first() {
             Some(Value::Bool(value)) => *value,
             Some(Value::Int(value)) => *value != 0,

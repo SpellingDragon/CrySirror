@@ -11,7 +11,7 @@ use crysirror_artemis::host_map;
 use crysirror_artemis::pfs::{derive_pad, mount, Pack};
 use crysirror_artemis::vm::{Machine, SceneTween, SceneTweenParam};
 use crysirror_core::path::VfsPath;
-use crysirror_core::service::{FileSystem, HostServices};
+use crysirror_core::service::{buttons, FileSystem, HostServices, InputFrame};
 use crysirror_core::state::ClientId;
 use crysirror_core::vm::VmYield;
 use crysirror_lua::{Dialect, Lua};
@@ -868,4 +868,314 @@ fn artemis_scetween_follows_the_native_handler() {
         assert!(error.contains("ease"), "{error}");
         assert!(error.contains("0x15e2c0"), "{error}");
     }
+}
+
+// ---- the CLua batch: input keys, status, filters, file and stack ----------
+
+fn call_probe(lua: &mut Lua, bindings: &mut Bindings, name: &str) {
+    let function = lua.global(name);
+    let event = bindings.object();
+    lua.call(&function, vec![event], bindings)
+        .unwrap_or_else(|error| panic!("{name}: {error:#}"));
+}
+
+fn global_text(lua: &Lua, name: &str) -> String {
+    String::from_utf8(
+        lua.global(name)
+            .as_bytes()
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default(),
+    )
+    .expect("UTF-8 global")
+}
+
+/// `e:isDown` family: VK_RETURN (13) maps to the shared `ENTER` bit; the
+/// release edge is the previous step's down mask minus the current one.
+#[test]
+fn test_bindings_key_queries_read_the_input_frame() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \te = engine\n\
+              \tdown = e:isDown(13)\n\
+              \tedge = e:isDownEdge(13)\n\
+              \tup = e:isUpEdge(13)\n\
+              \tpad = e:isDown(260)\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+
+    let mut input = InputFrame::default();
+    input.buttons_down = buttons::ENTER;
+    input.buttons_pressed = buttons::ENTER;
+    bindings.advance(input, 0, 1);
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert!(lua.global("down").truthy(), "ENTER down");
+    assert!(lua.global("edge").truthy(), "ENTER just pressed");
+    assert!(!lua.global("up").truthy(), "no release edge");
+    assert!(!lua.global("pad").truthy(), "code 260 has no shared button");
+
+    bindings.advance(InputFrame::default(), 0, 2);
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert!(!lua.global("down").truthy(), "released");
+    assert!(lua.global("up").truthy(), "release edge");
+    assert!(!lua.global("edge").truthy(), "no new press");
+
+    // A key outside the shared set is not an error: the frame is the only
+    // input source, so the probe answers false and does not fail the call.
+    assert!(
+        bindings.diagnostics().is_empty(),
+        "key probes are not unknown-method probes: {:?}",
+        bindings.diagnostics()
+    );
+}
+
+/// `e:overrideKey` writes the native state word `(status & 0x3e) | 1`; a word
+/// whose bit 2 is clear suppresses `isDown` for the whole key range (absent
+/// `key`) or for one key (body 0x1c4860, input state 0x143680).
+#[test]
+fn test_bindings_override_key_gates_the_frame() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \te = engine\n\
+              \te:overrideKey{ status=32 }\n\
+              \tsuppressed = e:isDown(13)\n\
+              \texplicit_zero = e:isDown(13)\n\
+              \te:overrideKey{}\n\
+              \trestored = e:isDown(13)\n\
+              \te:overrideKey{ key=999 }\n\
+              end\n\
+              function probe_hold(engine)\n\
+              \theld = engine:isDown(13)\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+
+    let mut input = InputFrame::default();
+    input.buttons_down = buttons::ENTER;
+    input.buttons_pressed = buttons::ENTER;
+    bindings.advance(input, 0, 1);
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert!(!lua.global("suppressed").truthy(), "status 32 clears bit 2");
+    assert!(
+        !lua.global("explicit_zero").truthy(),
+        "an explicit status=0 writes word 1, whose down bit is clear"
+    );
+    assert!(
+        lua.global("restored").truthy(),
+        "an absent status writes word 0, removing the override"
+    );
+
+    // The words last for the step that wrote them; a later `advance` drops
+    // them even though the function button is still held.
+    bindings.advance(input, 0, 2);
+    call_probe(&mut lua, &mut bindings, "probe_hold");
+    assert!(lua.global("held").truthy(), "the override did not expire with its step");
+
+    // A malformed argument is refused by name and changes no state.
+    let chunk = lua
+        .compile(
+            b"function bad(engine)\n  engine:overrideKey(\"x\")\nend\n",
+            "bad",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    let bad = lua.global("bad");
+    let event = bindings.object();
+    let error = lua
+        .call(&bad, vec![event], &mut bindings)
+        .expect_err("a non-table is refused");
+    let error = format!("{error:#}");
+    assert!(error.contains("overrideKey"), "{error}");
+    assert!(error.contains("0x1c4860"), "{error}");
+}
+
+/// `e:getScriptStatus` / `e:setScriptStatus` are one integer cell; the call
+/// itself fires no event (native body 0x1c17e0 writes the two cells directly).
+#[test]
+fn test_bindings_script_status_round_trips() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \ts0 = engine:getScriptStatus()\n\
+              \tengine:setScriptStatus(4)\n\
+              \ts1 = engine:getScriptStatus()\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert_eq!(lua.global("s0").as_i64(), Some(0));
+    assert_eq!(lua.global("s1").as_i64(), Some(4));
+    assert_eq!(bindings.script_status(), 4);
+
+    // `getScriptWaitReason` is a table (body 0x1c1830 builds one from five
+    // native cells the adapter's waits never drive).
+    let chunk = lua
+        .compile(
+            b"function reason(engine)\n  kind = type(engine:getScriptWaitReason())\nend\n",
+            "reason",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    call_probe(&mut lua, &mut bindings, "reason");
+    assert_eq!(global_text(&lua, "kind"), "table");
+}
+
+/// `e:setEventFilter` / `e:setLogFilter` take a function (native type 6) and
+/// store it on the two `CLua` slots; anything else is the native argument
+/// error.
+#[test]
+fn test_bindings_filters_store_functions_only() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \tengine:setEventFilter(function() return true end)\n\
+              \tengine:setLogFilter(function(text) return text end)\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert!(bindings.event_filter().is_some());
+    assert!(bindings.log_filter().is_some());
+
+    for call in [
+        "function bad(engine)\n  engine:setEventFilter(1)\nend\n",
+        "function bad(engine)\n  engine:setLogFilter(\"x\")\nend\n",
+    ] {
+        let chunk = lua.compile(call.as_bytes(), "bad").expect("compiles");
+        lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+        let bad = lua.global("bad");
+        let event = bindings.object();
+        let error = lua
+            .call(&bad, vec![event], &mut bindings)
+            .expect_err("a non-function is refused");
+        let error = format!("{error:#}");
+        assert!(error.contains("setEventFilter") || error.contains("setLogFilter"));
+        assert!(error.contains("function"), "{error}");
+    }
+}
+
+/// `e:file` reads the exact pack entry (after magic-path resolution) and
+/// answers nil for a miss, the native body's logged miss (0x1bfc40).
+#[test]
+fn test_bindings_file_reads_pack_entries() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \te = engine\n\
+              \tcontent = e:file(\"system/extra.lua\")\n\
+              \tmissing = e:file(\"system/missing.lua\")\n\
+              \te:setMagicPath{\"sys\", \"system\"}\n\
+              \tmagic = e:file(\":sys/extra.lua\")\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    call_probe(&mut lua, &mut bindings, "probe");
+    let content = global_text(&lua, "content");
+    assert!(content.contains("extra_loaded"), "content: {content}");
+    assert!(lua.global("missing").is_nil(), "a miss answers nil");
+    assert_eq!(global_text(&lua, "magic"), content, "magic path resolves");
+}
+
+/// `e:getScriptStack` reports the machine snapshot; `e:setScriptStack` leaves
+/// a `(file, index)` request for the machine and refuses a non-table.
+#[test]
+fn test_bindings_script_stack_snapshot_and_request() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    bindings.set_script_stack(vec![("system/first.iet".to_string(), 5)]);
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \tlocal ss = engine:getScriptStack()\n\
+              \tn = table.maxn(ss)\n\
+              \tfile = ss[n].file\n\
+              \tindex = ss[n].index\n\
+              \tengine:setScriptStack{ { file=\"system/first.iet\", index=9 } }\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert_eq!(lua.global("n").as_i64(), Some(1));
+    assert_eq!(global_text(&lua, "file"), "system/first.iet");
+    assert_eq!(lua.global("index").as_i64(), Some(5));
+    assert_eq!(
+        bindings.take_pending_stack_set(),
+        Some((Some("system/first.iet".to_string()), Some(9)))
+    );
+
+    let chunk = lua
+        .compile(
+            b"function bad(engine) engine:setScriptStack(1) end\n",
+            "bad",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    let bad = lua.global("bad");
+    let event = bindings.object();
+    let error = lua
+        .call(&bad, vec![event], &mut bindings)
+        .expect_err("a non-table is refused");
+    let error = format!("{error:#}");
+    assert!(error.contains("0x5c23d0"), "{error}");
+}
+
+/// `e:debugSkip` leaves a target request `(index, label)`; an empty table is
+/// the native argument error at file 0x7e1a60.
+#[test]
+fn test_bindings_debug_skip_requests_a_target() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function probe(engine)\n\
+              \tengine:debugSkip{ label=\"last\" }\n\
+              end\n",
+            "probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    call_probe(&mut lua, &mut bindings, "probe");
+    assert_eq!(
+        bindings.take_pending_debug_skip(),
+        Some((None, Some("last".to_string())))
+    );
+
+    let chunk = lua
+        .compile(
+            b"function bad(engine) engine:debugSkip{} end\n",
+            "bad",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    let bad = lua.global("bad");
+    let event = bindings.object();
+    let error = lua
+        .call(&bad, vec![event], &mut bindings)
+        .expect_err("an empty table is refused");
+    let error = format!("{error:#}");
+    assert!(error.contains("index") && error.contains("label"), "{error}");
 }

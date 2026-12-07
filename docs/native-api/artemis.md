@@ -295,7 +295,7 @@ The capability mapping is per route:
 | `debugprint` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70b0 | — | Fails visibly (Open) | debug channel semantics not established |
 | `debugreload` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70bc | — | Fails visibly (Open) | debug channel semantics not established |
 | `dialog` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70c8 | — | Fails visibly (Open) | dialog host surface not established |
-| `caption` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70d0 | — | Fails visibly (Open) | window caption ownership not established |
+| `caption` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70d0 | — | Fails visibly (Open) | the `data=` path (literal 0x7d7d6c) writes the OS window title through the window object and `HostServices` publishes no caption surface; the other five literals (`varname`/`textfield`/`textfieldsize`/`message`/`title`) are status-bar modes |
 | `statusbar` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70d8 | — | Fails visibly (Open) | status-bar host surface not established |
 | `openbrowser` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70e4 | — | Refused visibly | external browser process |
 | `keyconfig` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70f0 | — | Fails visibly (Open) | key configuration model not established |
@@ -309,7 +309,7 @@ The capability mapping is per route:
 | `reset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7138 | — | Fails visibly (Open) | native reset semantics not established |
 | `slider` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7140 | — | Fails visibly (Open) | UI widget model not established |
 | `uidel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7148 | — | Fails visibly (Open) | UI widget model not established |
-| `@` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7150 | — | Fails visibly (Open) | click-wait grammar not established |
+| `@` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7150; handler 0x15c320; status writer 0x1558a0 | adapter VM state: click wait enters script status 1, fires `onClickWaitIn` and yields `WaitForInput`; the resume leaves 1 and fires `onClickWaitOut` | Dispatched | the handler reads no attribute for an immediate click (the script queue supplies `time` separately) |
 | `wait` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7154 | `InputFrame` | Dispatched | — |
 | `rt` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d715c | — | Fails visibly (Open) | real-time wait grammar not established |
 | `scein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7160 | — | Refused visibly | PS Vita SCE platform API |
@@ -467,23 +467,23 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | --- | --- | --- | --- | --- | --- | --- |
 | `e:include` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0308 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:setHttpResponse` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0318 | — | Refused visibly | network response injection |
-| `e:debugSkip` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0328 | — | Fails visibly (Open) | debug channel semantics not established |
+| `e:debugSkip` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0328; def 0x1bc13d, body 0x1bea40 | adapter VM state: `index`/`label` target, fast-forward and one-shot `onDebugSkipOut` | Dispatched | a target past the frame end lands on the frame end; the native skip executes commands in skip mode, this adapter fast-forwards without dispatching |
 | `e:now` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0334 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:getFrameNumber` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0338 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:isFileExists` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0348 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:convertEncoding` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0358 | — | Fails visibly (Open) | charset conversion matrix not established |
 | `e:enqueueTag` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0368 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:setMagicPath` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `e:setEventFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0384 | — | Fails visibly (Open) | filter semantics not established |
+| `e:setEventFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0384; def 0x1bc0bb, body 0x1c1680 | adapter control flow over shared `crysirror-lua`: stores the function at `CLua+0x2c` | Dispatched | the native event dispatcher that consumes the slot is not modelled |
 | `e:setTagFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0394; def 0x1bc0c5, body 0x1c1640 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `e:getScriptStatus` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03a4 | — | Fails visibly (Open) | script status model not established |
-| `e:setLogFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03b4 | — | Fails visibly (Open) | filter semantics not established |
-| `e:getScriptWaitReason` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03c4 | — | Fails visibly (Open) | wait-reason vocabulary not established |
-| `e:setScriptStatus` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03d8 | — | Fails visibly (Open) | script status model not established |
-| `e:setScriptStack` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03e8 | — | Fails visibly (Open) | script stack model not established |
-| `e:getScriptStack` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03f8 | — | Fails visibly (Open) | script stack model not established |
+| `e:getScriptStatus` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03a4; def 0x1bc0a7, body 0x1c1700 | adapter VM state: the status cell `[engine+0xb60]` | Dispatched | — |
+| `e:setLogFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03b4; def 0x1bc0b1, body 0x1c16c0 | adapter control flow over shared `crysirror-lua`: stores the function at `CLua+0x34` | Dispatched | the native log dispatcher that consumes the slot is not modelled |
+| `e:getScriptWaitReason` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03c4; def 0x1bc093, body 0x1c1830 | adapter VM state: table of the five native reason fields (`time`/`textTween`/`textClearTween`/`sound`/`video`); none is driven by the adapter waits, so the table is empty | Dispatched | native tween/sound/video reason sources |
+| `e:setScriptStatus` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03d8; def 0x1bc09d, body 0x1c17e0 | adapter VM state: writes `[engine+0xb64]`/`[engine+0xb60]` | Dispatched | — |
+| `e:setScriptStack` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03e8; def 0x1bc07f, body 0x5c23d0 | adapter VM state: applies the last entry's `index` to the running frame when its `file` matches | Dispatched | the body only writes the `+0xab0`/`+0xac8` cells; a different file is refused instead of recorded |
+| `e:getScriptStack` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e03f8; def 0x1bc089, body 0x1c1b20 | adapter VM state: one `{index, file, reservedCommands}` table per frame, bottom-up | Dispatched | `reservedCommands` is empty: the adapter keeps no per-frame reserved-command queue |
 | `e:restoreFontCache` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0408 | — | Fails visibly (Open) | native font cache container not established |
-| `e:getScriptBlock` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e041c | — | Fails visibly (Open) | script block model not established |
+| `e:getScriptBlock` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e041c; def 0x1bc075, body 0x5c2830 | — | Fails visibly (Open) | the body returns `{command, line, parameter}` for a `file`+`index` looked up in the engine block map at `+0xa74`; the adapter item stream keeps no native command ordinal map |
 | `e:bindSurface` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e042c | — | Fails visibly (Open) | surface binding lifecycle not established |
 | `e:setEventHandler` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0438; def 0x1bc061, body 0x1c2f20 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:unbindSurface` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0448 | — | Fails visibly (Open) | surface binding lifecycle not established |
@@ -492,10 +492,10 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:clearSurfaceLoadQueue` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0480 | — | Fails visibly (Open) | surface binding lifecycle not established |
 | `e:isPush` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0498 | `InputFrame` | Dispatched | — |
 | `e:loadPngComments` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04a0 | — | Fails visibly (Open) | native PNG comment container not established |
-| `e:isDownEdge` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04b0 | — | Fails visibly (Open) | Artemis key-code table not established |
-| `e:isDown` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04bc | — | Fails visibly (Open) | Artemis key-code table not established |
+| `e:isDownEdge` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04b0; def 0x1bc308, body 0x1c4190 | `InputFrame` (`buttons_pressed`) | Dispatched | engine-synthesised codes without a shared bit answer false |
+| `e:isDown` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04bc; def 0x1bc312, body 0x1c4110 | `InputFrame` (`buttons_down`) plus the `overrideKey` state words | Dispatched | engine-synthesised codes without a shared bit answer false |
 | `e:isDecide` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04c4 | `InputFrame` | Dispatched | — |
-| `e:isUpEdge` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04d0 | — | Fails visibly (Open) | Artemis key-code table not established |
+| `e:isUpEdge` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04d0; def 0x1bc2fe, body 0x1c4210 | `InputFrame` release edge (previous down minus current down) | Dispatched | engine-synthesised codes without a shared bit answer false |
 | `e:getTouchCount` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04dc | `InputFrame` | Dispatched | — |
 | `e:getMousePoint` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04ec | `InputFrame` | Dispatched | — |
 | `e:setUseMultiTouch` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e04fc | `InputFrame` | Dispatched | — |
@@ -503,7 +503,7 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:setFlickSensitivity` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0520 | `InputFrame` | Dispatched | — |
 | `e:setUseTouchHold` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0534 | `InputFrame` | Dispatched | — |
 | `e:setUseGlobalCapture` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0544 | `InputFrame` | Dispatched | — |
-| `e:overrideKey` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0558 | — | Fails visibly (Open) | Artemis key-code table not established |
+| `e:overrideKey` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0558; def 0x1bc2ae, body 0x1c4860 | `InputFrame` gating: `(status & 0x3e) | 1` state words, all keys or one key | Dispatched | words last for the step that wrote them; the input-poll rewrite of `[engine+0x1f58]` is not isolated |
 | `e:callShellExecute` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0564 | — | Refused visibly | external process |
 | `e:initNis` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0578 | — | Refused visibly | NIS middleware |
 | `e:dumpMemoryStatus` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0580 | — | Fails visibly (Open) | native memory report not established |
@@ -511,7 +511,7 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:callOeAPI` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e05c8 | — | Refused visibly | platform API |
 | `e:var` | CLua bound method | `artemis-lua51-luabind` | script usage only; the static table omits it | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:tag` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d7068 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `e:file` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d7668 | — | Fails visibly (Open) | `e:file` path resolution not established |
+| `e:file` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d7668; def 0x1bc0fc, body 0x1bfc40 | pack entry bytes after `e:setMagicPath` resolution | Dispatched | a miss answers nil (the native body logs and answers nil); save-directory reads need a host filesystem surface |
 | `e:random` | CLua bound method | `artemis-lua51-luabind` | script usage only; the static table omits it | — | Fails visibly (Open) | native random stream and range not established |
 | `e:debug` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d70a8 | — | Fails visibly (Open) | debug channel semantics not established |
 
@@ -563,7 +563,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 
 | Used native tag | Evidence (handler RVA) | State |
 | --- | --- | --- |
-| `@` | 0x15c320 | Open: click-wait grammar |
+| `@` | 0x15c320 | Handled: click wait through script status 1 and the click-wait events |
 | `call` | 0x157ad0 | Handled |
 | `calllua` | 0x158080 | Handled |
 | `dialog` | 0x1590d0 | Open: dialog host surface |
@@ -597,21 +597,21 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `setUseMultiTouch` | 0x3e04fc | Handled |
 | `var` | script usage only; the table omits it | Handled |
 | `tag` | `exe` 0x3d7068 + script usage | Handled |
-| `debugSkip` | 0x3e0328 | Open: debug channel |
+| `debugSkip` | 0x3e0328 | Handled: `index`/`label` target, fast-forward and one-shot `onDebugSkipOut`; a target past the frame end lands on the frame end |
 | `convertEncoding` | 0x3e0358 | Open: charset matrix |
 | `setMagicPath` | 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | Dispatched: `":name/rest"` resolves through the name→prefix table |
-| `getScriptStatus` | 0x3e03a4 | Open: script status model |
-| `getScriptWaitReason` | 0x3e03c4 | Open: wait-reason vocabulary |
-| `setScriptStatus` | 0x3e03d8 | Open: script status model |
-| `getScriptStack` | 0x3e03f8 | Open: script stack model |
+| `getScriptStatus` | 0x3e03a4 | Handled: the `[engine+0xb60]` cell |
+| `getScriptWaitReason` | 0x3e03c4 | Handled: the five-field reason table; the adapter's waits drive none of the sources, so it is empty |
+| `setScriptStatus` | 0x3e03d8 | Handled: writes `[engine+0xb64]`/`[engine+0xb60]`; the status transitions fire the click-wait events |
+| `getScriptStack` | 0x3e03f8 | Handled: one `{index, file, reservedCommands}` table per frame, bottom-up; `reservedCommands` is empty |
 | `restoreFontCache` | 0x3e0408 | Open: native font-cache container |
 | `bindSurface` | 0x3e042c | Open: surface binding lifecycle |
-| `setEventHandler` | 0x3e0438; def 0x1bc061, body 0x1c2f20 | Dispatched: 8 key literals write 7 engine slots; `onEnterFrame` fires at the step seam |
-| `isDown` | 0x3e04bc | Open: Artemis key-code table |
-| `isDownEdge` | 0x3e04b0 | Open: Artemis key-code table |
-| `isUpEdge` | 0x3e04d0 | Open: Artemis key-code table |
-| `overrideKey` | 0x3e0558 | Open: Artemis key-code table |
-| `file` | `exe` 0x3d7668 + script usage | Open: `e:file` path resolution |
+| `setEventHandler` | 0x3e0438; def 0x1bc061, body 0x1c2f20 | Dispatched: 8 key literals write 7 engine slots; `onEnterFrame` fires at the step seam, `onClickWaitIn`/`onClickWaitOut` on the click-wait status transitions, `onSave` (`{file=…}`) before the save write, `onDebugSkipOut` after a skip; `onLoad` stays stored (the `load` handler is a refusal) and `onInputEvent` has no trigger site in `.text` ❓ |
+| `isDown` | 0x3e04bc | Handled: `InputFrame` down plus the `overrideKey` words; a code without a shared bit answers false |
+| `isDownEdge` | 0x3e04b0 | Handled: `InputFrame` pressed mask and the `overrideKey` words |
+| `isUpEdge` | 0x3e04d0 | Handled: previous down minus current down and the `overrideKey` words |
+| `overrideKey` | 0x3e0558 | Handled: `(status & 0x3e) | 1` words for one key or the whole `0..=0x13f` range; the words last for the step that wrote them |
+| `file` | `exe` 0x3d7668 + script usage | Handled: pack entry bytes after `e:setMagicPath` resolution; a miss answers nil |
 | `random` | script usage only; the table omits it | Open: native random stream |
 | `debug` | `exe` 0x3d70a8 + script usage | Open: debug channel |
 

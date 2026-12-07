@@ -404,6 +404,12 @@ fn host() -> Host {
     }
 }
 
+/// A second recording host for tests that boot several machines in one scope,
+/// where the `host` function name is shadowed by the first local binding.
+fn fresh_host() -> Host {
+    host()
+}
+
 fn boot_machine(script: &str) -> (tempfile::TempDir, Machine) {
     let (dir, pack) = mount_entries(&[
         ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
@@ -1321,10 +1327,25 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(row.entry.route.reason().is_some());
     }
-    let wait_reason = inventory
-        .find(Namespace::Method, "getScriptWaitReason")
-        .expect("getScriptWaitReason");
-    assert_eq!(wait_reason.entry.route.state(), State::Open);
+    // The script-status family is decided; `getScriptBlock` keeps its named
+    // boundary because the native block map's command ordinals are not the
+    // adapter's item cursors.
+    for name in [
+        "getScriptStatus",
+        "setScriptStatus",
+        "getScriptWaitReason",
+        "getScriptStack",
+        "setScriptStack",
+        "debugSkip",
+    ] {
+        let row = inventory.find(Namespace::Method, name).expect(name);
+        assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
+    }
+    let block = inventory
+        .find(Namespace::Method, "getScriptBlock")
+        .expect("getScriptBlock");
+    assert_eq!(block.entry.route.state(), State::Open);
+    assert!(block.entry.route.reason().unwrap_or_default().contains("0x5c2830"));
 }
 
 #[test]
@@ -1432,13 +1453,13 @@ fn test_vm_open_contract_fails_visibly() {
 
     // An `e:` method whose contract is Open fails with the method name.
     let (_dir, mut machine) = boot_machine(
-        "*first\n[lua]\nfunction open_probe(engine)\n  engine:getScriptStatus()\nend\n[/lua]\n[calllua function=\"open_probe\"]\n",
+        "*first\n[lua]\nfunction open_probe(engine)\n  engine:convertEncoding(\"a\")\nend\n[/lua]\n[calllua function=\"open_probe\"]\n",
     );
     let error = machine
         .step(&mut host, Default::default(), 64)
         .expect_err("an Open method must fail");
     let text = format!("{error:#}");
-    assert!(text.contains("e:getScriptStatus"), "{text}");
+    assert!(text.contains("e:convertEncoding"), "{text}");
     assert!(text.contains("Open"), "{text}");
 
     // A shared-codec rejection names the pack entry it came from. The adapter
@@ -1579,21 +1600,21 @@ fn artemis_used_surface_contract_complete() {
     // The frozen state of every used name. A route change has to pass through
     // this table, so a silent widening or a silent drop fails here.
     let handled_tags = [
-        "call", "calllua", "exit", "flip", "jump", "lyc", "lydel", "return", "seplay",
+        "@", "call", "calllua", "exit", "flip", "jump", "lyc", "lydel", "return", "seplay",
         "sestop", "stop", "wait",
     ];
     let open_tags = [
-        "@", "dialog", "if", "lyprop", "lytweendel", "reset", "tag",
+        "dialog", "if", "lyprop", "lytweendel", "reset", "tag",
     ];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
         "setEventHandler", "setFlickSensitivity", "setMagicPath", "setTagFilter",
         "setUseMultiTouch", "var", "tag",
+        "debugSkip", "getScriptStack", "getScriptStatus", "getScriptWaitReason",
+        "isDown", "isDownEdge", "isUpEdge", "overrideKey", "setScriptStatus", "file",
     ];
     let open_methods = [
-        "bindSurface", "convertEncoding", "debugSkip", "getScriptStack", "getScriptStatus",
-        "getScriptWaitReason", "isDown", "isDownEdge", "isUpEdge", "overrideKey",
-        "restoreFontCache", "setScriptStatus", "file",
+        "bindSurface", "convertEncoding", "restoreFontCache",
         "random", "debug",
     ];
 
@@ -1654,7 +1675,7 @@ fn artemis_used_surface_contract_complete() {
     }
 
     // Every Open used tag names what is missing, so a caller sees the gap.
-    for name in ["@", "dialog", "if", "lyprop", "lytweendel", "reset", "tag"] {
+    for name in ["dialog", "if", "lyprop", "lytweendel", "reset", "tag"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
@@ -2160,6 +2181,468 @@ fn test_real_boot_passes_save_gate() {
         assert!(
             *modified <= stamp,
             "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+}
+
+// ---- the CLua batch: input keys, script status, filters and events --------
+
+/// Reads a boolean Lua global (helpers above only read counters).
+fn truth(machine: &Machine, name: &str) -> bool {
+    match machine.global(name) {
+        crysirror_lua::Value::Bool(value) => value,
+        crysirror_lua::Value::Int(value) => value != 0,
+        crysirror_lua::Value::Num(value) => value != 0.,
+        _ => false,
+    }
+}
+
+/// `e:isDown` / `e:isDownEdge` / `e:isUpEdge` map Artemis key codes onto the
+/// shared `InputFrame`: VK codes for keys (`13` = VK_RETURN, `system/adv/
+/// vsync.lua:25`), `1` = VK_LBUTTON. The release edge is the previous step's
+/// down mask minus the current one, mirroring the native per-key `4` event.
+#[test]
+fn artemis_key_queries_read_the_shared_input_frame() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function probe()\n\
+\tenter_down = e:isDown(13)\n\
+\tenter_edge = e:isDownEdge(13)\n\
+\tenter_up = e:isUpEdge(13)\n\
+\talt_down = e:isDown(18)\n\
+\tpad_probe = e:isDown(260)\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"probe\"]\n\
+[wait]\n\
+[calllua function=\"probe\"]\n\
+[stop]\n";
+
+    // A fresh frame with VK_RETURN pressed: down and down edge, no release.
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = host();
+    let mut input = crysirror_core::service::InputFrame::default();
+    input.buttons_down = crysirror_core::service::buttons::ENTER;
+    input.buttons_pressed = crysirror_core::service::buttons::ENTER;
+    let halt = machine.step(&mut host, input, 64).expect("the wait passes");
+    assert_eq!(halt, VmYield::Halted);
+    assert!(truth(&machine, "enter_down"), "ENTER is down");
+    assert!(truth(&machine, "enter_edge"), "ENTER was just pressed");
+    assert!(!truth(&machine, "enter_up"), "no release edge on a press");
+    assert!(!truth(&machine, "alt_down"), "ALT is not down");
+    assert!(
+        !truth(&machine, "pad_probe"),
+        "code 260 has no shared button; the answer is not pressed"
+    );
+
+    // Down without a press keeps `isDown` true past a wait; the next frame
+    // releases the key and `isUpEdge` observes it exactly once.
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host2 = fresh_host();
+    let mut held = crysirror_core::service::InputFrame::default();
+    held.buttons_down = crysirror_core::service::buttons::ENTER;
+    let wait = machine.step(&mut host2, held, 64).expect("the wait yields");
+    assert_eq!(wait, VmYield::WaitForInput);
+    assert!(truth(&machine, "enter_down"), "held ENTER stays down");
+    assert!(!truth(&machine, "enter_edge"), "held ENTER has no new edge");
+    assert!(!truth(&machine, "enter_up"));
+
+    let halt = machine
+        .step(&mut host2, Default::default(), 64)
+        .expect("resume and stop");
+    assert_eq!(halt, VmYield::Halted);
+    assert!(!truth(&machine, "enter_down"), "released means not down");
+    assert!(!truth(&machine, "enter_edge"), "no new press");
+    assert!(truth(&machine, "enter_up"), "the release edge is observed once");
+}
+
+/// `e:overrideKey` stores the native state word `(status & 0x3e) | 1` and a
+/// zero word suppresses the shared input for that key. `overrideKey{status=0}`
+/// clears the whole table; `status=32` writes `0x21`, whose bit 2 is clear
+/// (body 0x1c4860, input object 0x143680).
+#[test]
+fn artemis_override_key_gates_the_shared_input() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function probe()\n\
+\tbefore = e:isDown(13)\n\
+\te:overrideKey{ status=32 }\n\
+\tsuppressed = e:isDown(13)\n\
+\te:overrideKey{}\n\
+\tcleared = e:isDown(13)\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"probe\"]\n\
+[wait]\n\
+[stop]\n",
+    );
+    let mut host = host();
+    let mut input = crysirror_core::service::InputFrame::default();
+    input.buttons_down = crysirror_core::service::buttons::ENTER;
+    input.buttons_pressed = crysirror_core::service::buttons::ENTER;
+    machine.step(&mut host, input, 64).expect("the wait yields");
+    assert!(truth(&machine, "before"), "ENTER is down before the override");
+    assert!(
+        !truth(&machine, "suppressed"),
+        "status=32 writes a word whose down bit (4) is clear"
+    );
+    assert!(
+        truth(&machine, "cleared"),
+        "a per-key status=0 clears the word, restoring the frame state"
+    );
+}
+
+/// The click-wait seam: `[wait]` writes status 1 and fires `onClickWaitIn`
+/// (0x1558a0); resuming fires `onClickWaitOut`. The handler also observes
+/// `e:getScriptWaitReason` as a table (the five native flags are never set by
+/// the adapter's waits, so it is empty).
+#[test]
+fn artemis_click_wait_fires_the_registered_events() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function start()\n\
+\te:setEventHandler{\n\
+\t\tonClickWaitIn = \"click_in\",\n\
+\t\tonClickWaitOut = \"click_out\",\n\
+\t}\n\
+end\n\
+function click_in(e, p)\n\
+\tclick_in_seen = 1\n\
+\treason_type = type(e:getScriptWaitReason())\n\
+end\n\
+function click_out() click_out_seen = 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"start\"]\n\
+[wait]\n\
+[stop]\n",
+    );
+    let mut host = host();
+    let first = machine.step(&mut host, Default::default(), 64).expect("wait");
+    assert_eq!(first, VmYield::WaitForInput);
+    assert!(flag(&machine, "click_in_seen"), "onClickWaitIn did not fire");
+    assert_eq!(
+        machine.global("reason_type").as_bytes().map(|b| b.to_vec()),
+        Some(b"table".to_vec()),
+        "getScriptWaitReason must answer a table"
+    );
+    assert_eq!(machine.script_status(), 1, "the click wait holds status 1");
+    assert_eq!(machine.event_handler(EventSlot::ClickWaitIn), None, "one-shot");
+
+    let mut input = crysirror_core::service::InputFrame::default();
+    input.buttons_pressed = crysirror_core::service::buttons::ENTER;
+    let halt = machine.step(&mut host, input, 64).expect("resume and stop");
+    assert_eq!(halt, VmYield::Halted);
+    assert!(flag(&machine, "click_out_seen"), "onClickWaitOut did not fire");
+    assert_eq!(machine.script_status(), 3, "the [stop] handler writes 3");
+}
+
+/// `e:getScriptStatus` / `e:setScriptStatus` are the two cells the body
+/// 0x1c17e0/0x1c1700 names: `[engine+0xb60]` and `[engine+0xb64]`.
+#[test]
+fn artemis_script_status_cells_round_trip() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function probe()\n\
+\tinitial = e:getScriptStatus()\n\
+\te:setScriptStatus(7)\n\
+\twritten = e:getScriptStatus()\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"probe\"]\n\
+[stop]\n",
+    );
+    let mut host = host();
+    let halt = machine
+        .step(&mut host, Default::default(), 64)
+        .expect("the stream halts");
+    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(counter(&machine, "initial"), 0, "the chain starts at RUN");
+    assert_eq!(counter(&machine, "written"), 7);
+    assert_eq!(machine.script_status(), 3, "`[stop]` writes status 3 (0x157726)");
+}
+
+/// `e:getScriptStack` reports the frame stack bottom-up with the frame's
+/// current cursor; `e:setScriptStack` sets that cursor when the entry names
+/// the running frame (body 0x5c23d0 records `[engine+0xab0]`/`+0xac8`).
+#[test]
+fn artemis_script_stack_reports_and_seeks_the_frame() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[call label=\"sub\"]\n\
+[stop]\n\
+*sub\n\
+[lua]\n\
+function show(engine)\n\
+\te = engine\n\
+\tlocal ss = e:getScriptStack()\n\
+\tstack_depth = table.maxn(ss)\n\
+\ttop_file = ss[stack_depth].file\n\
+\ttop_index = ss[stack_depth].index\n\
+end\n\
+[/lua]\n\
+[calllua function=\"show\"]\n\
+[stop]\n",
+    );
+    let mut host_a = host();
+    let mut depth = None;
+    for _ in 0..8 {
+        match machine.step(&mut host_a, Default::default(), 64) {
+            Ok(VmYield::Halted) | Ok(VmYield::WaitForInput) | Ok(VmYield::WaitUntil(_)) => {
+                depth = Some(counter(&machine, "stack_depth"));
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {}
+            Err(error) => panic!("{error:#}"),
+        }
+    }
+    assert_eq!(depth, Some(2), "the boot frame plus the [call] frame");
+    assert_eq!(
+        machine
+            .global("top_file")
+            .as_bytes()
+            .map(|b| b.to_vec()),
+        Some(b"system/first.iet".to_vec())
+    );
+    assert!(counter(&machine, "top_index") >= 1);
+
+    // The positive anchor: a matching file+index seeks the running frame and
+    // the snapshot reports the new cursor. A different file is the negative
+    // anchor below.
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function rewind() e:setScriptStack{ { file=\"system/first.iet\", index=5 } } end\n\
+function readback()\n\
+\tlocal ss = e:getScriptStack()\n\
+\trewound = ss[table.maxn(ss)].index\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"rewind\"]\n\
+[lua]\nskipped_by_set_stack = 1\n[/lua]\n\
+[lua]\nlanded_via_set_stack = 1\n[/lua]\n\
+[calllua function=\"readback\"]\n\
+[stop]\n",
+    );
+    let mut host = host();
+    machine
+        .step(&mut host, Default::default(), 64)
+        .expect("the rewind is applied after the call");
+    assert!(
+        !flag(&machine, "skipped_by_set_stack"),
+        "setScriptStack did not move the cursor"
+    );
+    assert!(
+        flag(&machine, "landed_via_set_stack"),
+        "setScriptStack skipped past the target block"
+    );
+    assert!(counter(&machine, "rewound") >= 1);
+
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function bad() e:setScriptStack{ { file=\"system/other.iet\", index=1 } } end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"bad\"]\n\
+[stop]\n",
+    );
+    let mut host_c = fresh_host();
+    let error = machine
+        .step(&mut host_c, Default::default(), 64)
+        .expect_err("a different file is a named boundary");
+    let text = format!("{error:#}");
+    assert!(text.contains("system/other.iet"), "{text}");
+    assert!(text.contains("0x5c23d0"), "{text}");
+}
+
+/// `e:debugSkip{label=…}` fast-forwards the running frame to the label and
+/// fires the one-shot `onDebugSkipOut` (native target cell 0x33d0, trigger
+/// 0x150f00). The skipped block never runs.
+#[test]
+fn artemis_debug_skip_fast_forwards_and_fires_out() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function arm()\n\
+\te:setEventHandler{ onDebugSkipOut = \"skip_out\" }\n\
+end\n\
+function skip() e:debugSkip{ label=\"tail\" } end\n\
+function skip_out() skip_out_seen = 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"arm\"]\n\
+[calllua function=\"skip\"]\n\
+[lua]\nskipped = 1\n[/lua]\n\
+[stop]\n\
+*tail\n\
+[lua]\narrived = 1\n[/lua]\n\
+[stop]\n",
+    );
+    let mut host = host();
+    let halt = machine
+        .step(&mut host, Default::default(), 64)
+        .expect("the skip completes and the tail stops");
+    assert_eq!(halt, VmYield::Halted);
+    assert!(!flag(&machine, "skipped"), "the skipped block ran");
+    assert!(flag(&machine, "arrived"), "the stream did not reach the label");
+    assert!(flag(&machine, "skip_out_seen"), "onDebugSkipOut did not fire");
+    assert_eq!(machine.event_handler(EventSlot::DebugSkipOut), None, "one-shot");
+
+    // No target at all is the native argument error (file 0x7e1a60).
+    let (_dir, mut machine) = boot_machine(
+        "*top\n[lua]\nfunction boot(engine) e = engine end\nfunction skip() e:debugSkip{} end\n[/lua]\n\
+         [calllua function=\"boot\"]\n[calllua function=\"skip\"]\n[stop]\n",
+    );
+    let mut host_b = fresh_host();
+    let error = machine
+        .step(&mut host_b, Default::default(), 64)
+        .expect_err("an empty debugSkip fails by name");
+    let text = format!("{error:#}");
+    assert!(text.contains("debugSkip"), "{text}");
+    assert!(text.contains("index") && text.contains("label"), "{text}");
+}
+
+/// The native `save` routine fires `onSave` with `{file=…}` before writing
+/// (0x1cd42a), and the one-shot registration clears on success.
+#[test]
+fn artemis_save_fires_the_registered_on_save() {
+    let script = b"*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function arm() e:setEventHandler{ onSave = \"note_save\" } end\n\
+function note_save(e, p) saved_file = p.file end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"arm\"]\n\
+[lua]\ne:tag{\"save\", file=\"slot7.dat\"}\n[/lua]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    for _ in 0..8 {
+        match machine
+            .step(&mut host, Default::default(), 256)
+            .expect("the save succeeds")
+        {
+            VmYield::Halted | VmYield::WaitForInput => break,
+            _ => continue,
+        }
+    }
+    assert_eq!(
+        machine.global("saved_file").as_bytes().map(|b| b.to_vec()),
+        Some(b"slot7.dat".to_vec()),
+        "onSave did not receive the file argument"
+    );
+    assert!(host.save.get("savedata/slot7.dat").is_some(), "the slot was not written");
+    assert_eq!(machine.event_handler(EventSlot::Save), None, "one-shot");
+}
+
+/// Gated real boot that continues past the CLua Open batch.
+///
+/// The 07.16 probe stopped at `system/adv/vsync.lua:14: e:isDown is Open`. With
+/// the key queries, the script-status family, the filters, `e:file`, `@` and
+/// the four wired event faces implemented, the next stop is printed verbatim
+/// as `boot_passed_artemis_open_batch=<label>:<executed items>:<next stop>`
+/// and asserted only to be a named outcome — never one of the batch methods.
+#[test]
+fn test_real_boot_passes_artemis_open_batch() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_artemis_open_batch: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_artemis_open_batch={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+    assert!(!stop.is_empty(), "the probe reached no stop");
+    for open in [
+        "e:isDown ",
+        "e:isDownEdge",
+        "e:isUpEdge",
+        "e:setScriptStatus",
+        "e:getScriptStatus",
+        "e:getScriptWaitReason",
+        "e:getScriptStack",
+        "e:setScriptStack",
+        "e:debugSkip",
+        "e:file ",
+        "e:setEventFilter",
+        "e:setLogFilter",
+        "e:overrideKey",
+    ] {
+        assert!(
+            !stop.contains(open),
+            "the boot still stops at `{open}`: {stop}"
+        );
+    }
+    if let Some(text) = stop.strip_prefix("error:") {
+        let located = text.contains(".lua\"")
+            || text.contains(".iet:")
+            || text.contains(".asb:")
+            || text.contains(".tbl\"");
+        let contract = text.contains(" is Open: ")
+            || text.contains(" is unsupported: ")
+            || text.contains("unknown tag");
+        assert!(
+            located || contract,
+            "the next stop names neither a script location nor a contract: {stop}"
         );
     }
 }
