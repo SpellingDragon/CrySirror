@@ -998,6 +998,50 @@ argument (`decode_project_config(section, tag)`); the adapter has the parsed
 header (`SrpgVm::read_data`). The design gate's one-argument sketch omitted
 this input.
 
+### The two host objects (06.11b)
+
+`root.getConfigInfo()` and `root.getUserExtension()` answer Boa objects built
+fresh from the session's decoded block on every call (no global singleton).
+Every declared member is a method; the object's `get` trap refuses a name
+outside its interface's table with the interface name, so a typo cannot read
+as `undefined`. Index arguments are the script's `long` (Boa numbers are
+truncated, as the engine's IDispatch does). `Session::read_data` decodes the
+block once with the SDTS header tag; a copy whose block does not decode still
+boots, and the two members fail with the decoder's named reason.
+
+`IScriptConfigInfo` (vtable `0x4DEF94`, 15 entries: IUnknown/IDispatch 7 + 8
+methods at slots 7..14):
+
+| Slot | Member | Answer |
+| ---: | --- | --- |
+| 7 | `getWindowTitle()` | text `+0x2D8`, verbatim (stored NUL included) |
+| 8 | `getGameTitle()` | text `+0x2DC` |
+| 9 | `getStaffRollString()` | text `+0x2E0` |
+| 10 | `getMaxValue(idx)` | `+0x310+idx*4`; `idx` outside `0..=6` answers `0` (the native out-of-range branch) |
+| 11 | `getMaxParameter(idx)` | `+0x32C+idx*4` (the unwritten `[0x503080]` override table does not change the answer, ❓8); outside `0..=0xA` answers `0` |
+| 12 | `getBattleValue(idx)` | `+0x358+idx*4`; outside `0..=3` answers `0` |
+| 13 | `isGameOptionOn(idx)` | `+0x2F0+idx*4 != 0`; only `0..=7` is answered — the native read has no bound, so a higher (or negative) index fails by name (❓4) |
+| 14 | `getResolutionIndex()` | `+0x368` |
+
+`IScriptUserExtension` (vtable `0x4DF144`, 40 entries: 7 + 33 methods at slots
+7..39), all from the decoded extension block:
+
+| Slot | Member | Answer |
+| ---: | --- | --- |
+| 7 | `getVoiceCategoryName()` | text `+0x388` |
+| 8, 9, 10, 11, 12, 14, 15, 16 | `getVoiceExtIndex` / `getCriticalFactor` / `getEffectiveFactor` / `getSupportRange` / `getExperienceRate` / `getDemoMapId` / `getLowExperienceFactor` / `getHighExperienceFactor` | numbers `+0x38C`, `+0x3A0`, `+0x3A4`, `+0x3AC`, `+0x42C`, `+0x3D0`, `+0x3FC`, `+0x400` |
+| 13, 18..24, 27..39 | the 21 named boolean getters (`isDemoMapSoundEnabled`, `isMotionGraphicsEnabled`, `isWeaponInfinity`, `isGuestTradeEnabled`, `isFullItemTransportable`, `isFixedExperience`, `isClassLimitEnabled`, `isSkillInvocationBonusEnabled`, `isLeaderGameOver`, `isWeaponLostDisplayable`, `isDropTrophyLinked`, `isAggregationVisible`, `isSkillAnimeEnabled`, `isMessageUnitNameDisplayable`, `isAllyBattleFixed`, `isFullDopingEnabled`, `isWeaponLevelDisplayable`, `isBuildDisplayable`, `isAIDamageZeroAllowed`, `isAIHitZeroAllowed`, `isTurnDamageFinishAllowed`) | `word != 0`, the native `neg`/`sbb` VARIANT_BOOL |
+| 17 | `isUserOptionOn(idx)` | `0x4293F0`'s 27-slot table (`+0x390,394,39C,3A8,3B4,3B8,3BC,3C0,3C4,3C8,3CC,3DC,3E0,3E4,3E8,3F0,3F4,3F8,404,408,40C,410,414,41C,420,3EC,428`); outside `0..=0x1A` answers FALSE |
+| 25 | `isUnitCommandMovable(id)` | **Open per member**: the `+0x298` linked list is not decoded (❓5); the call fails by name (`SATD-srpgstudio-project-config`) |
+| 26 | `isCounterattackAllowed()` | constant TRUE (`0x429680` reads no field) |
+
+The retail caller is `DataConfig.initSingleton` (`singleton\singleton-wrapper.js`),
+run from `SetupControl.setup` inside `ScriptCall_Setup`: it reads eight game
+options, 27 user options, seven max values, 11 max parameters, four battle
+values and the named extension getters. `tests/host_api.rs`
+(`SRPG_CENSUS_GAME`) runs that store function against the retail units and the
+decoded block read-only and prints `config_info_answers=67`.
+
 ### Evidence classes
 
 - Write points, gates and defaults: ✅ static read (`0x494160`, `0x474860`,
@@ -1006,8 +1050,14 @@ this input.
 - Segment extent and values: ✅ byte-level agreement with the decrypted retail
   plaintext (offset `0x148432E`, end `0x14844E2`; the following `0x4949A0`
   sizes read `144,144`).
+- Member tables: ✅ static read of the two handler bodies (`0x426700`/`0x426720`),
+  the constructors (`0x40A03D`/`0x40A091`) and the method bodies
+  (`0x428EA0..0x4298A0`), 2026-12-07.
 - Port behaviour: ✅ `tests/project.rs` (synthetic 0x524 and 0x300 sections,
-  truncation, gated retail run).
+  truncation, gated retail run); ✅ `tests/host_api.rs` (both objects, the
+  bounded indexes, the undeclared-member refusal, the gated Setup path).
 - Unresolved: ❓ the class lists before the block, the unnamed extension words
   (design ❓7) and the `+0x36C`/`0x195`/`0x1FE` structure meanings stay open
-  (`SATD-srpgstudio-project-config`).
+  (`SATD-srpgstudio-project-config`); ❓ `isUnitCommandMovable`'s `+0x298` node
+  key (design ❓5); ❓ the unbounded `isGameOptionOn` read is answered as a
+  documented divergence (design ❓4).

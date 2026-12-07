@@ -43,6 +43,7 @@ use crysirror_core::service::HostServices;
 
 use crate::archive::sdts::{Store, read_record};
 use crate::event::{AccessorAnswer, CommandObject};
+use crate::project::{ProjectConfig, UserExtension};
 
 /// Name of the global host object.
 pub const ROOT: &str = "root";
@@ -1766,4 +1767,392 @@ pub fn scene_controller(ctx: &mut Context) -> Result<JsValue> {
 /// the stock null branch applies (nothing to scroll).
 fn scene_background_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::null())
+}
+
+/// `root.getConfigInfo()`: the `IScriptConfigInfo` object.
+///
+/// One method per declared member of the interface's vtable (slots 7..14,
+/// `0x428EA0..0x4292B0`, `docs/native-api/srpgstudio.md` §06.11): the three
+/// title texts are answered verbatim (the stored length may include the
+/// trailing NUL the retail titles carry), the three bounded index getters
+/// answer the native out-of-range value `0` past their bounds, `isGameOptionOn`
+/// answers only the eight decoded option words (an index outside `0..=7` fails
+/// by name, because the native read at `0x429280` has no bound and would read
+/// adjacent project fields — design question 4), and `getResolutionIndex`
+/// answers the one resolution word.
+pub fn config_info(config: &ProjectConfig, ctx: &mut Context) -> Result<JsValue> {
+    let interface = "IScriptConfigInfo";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        interface,
+        "getWindowTitle",
+        JsValue::from(JsString::from(config.window_title.clone())),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getGameTitle",
+        JsValue::from(JsString::from(config.game_title.clone())),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getStaffRollString",
+        JsValue::from(JsString::from(config.staff_roll_string.clone())),
+        ctx,
+    )?;
+    // `0x4291A0` / `0x4291E0` / `0x429240`: idx <= 6 / 0xA / 3, else out = 0.
+    bounded_number_method(
+        &object,
+        interface,
+        "getMaxValue",
+        config.max_values.map(|word| f64::from(word as i32)),
+        ctx,
+    )?;
+    bounded_number_method(
+        &object,
+        interface,
+        "getMaxParameter",
+        config.max_parameters.map(|word| f64::from(word as i32)),
+        ctx,
+    )?;
+    bounded_number_method(
+        &object,
+        interface,
+        "getBattleValue",
+        config.battle_values.map(|word| f64::from(word as i32)),
+        ctx,
+    )?;
+    game_option_method(&object, config.game_options, ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getResolutionIndex",
+        JsValue::from(f64::from(config.resolution_index as i32)),
+        ctx,
+    )?;
+    Ok(declared_object(object, config_info_get, ctx))
+}
+
+/// The named numeric getters of `IScriptUserExtension`, in slot order:
+/// `(member, project offset)`. Each body (slot 8..16, `0x4292D0..0x4293D0`)
+/// stores the 4-byte project word into its out parameter.
+const EXTENSION_NUMBERS: &[(&str, u32)] = &[
+    ("getVoiceExtIndex", 0x38C),
+    ("getCriticalFactor", 0x3A0),
+    ("getEffectiveFactor", 0x3A4),
+    ("getSupportRange", 0x3AC),
+    ("getExperienceRate", 0x42C),
+    ("getDemoMapId", 0x3D0),
+    ("getLowExperienceFactor", 0x3FC),
+    ("getHighExperienceFactor", 0x400),
+];
+
+/// The named boolean getters of `IScriptUserExtension`, in slot order:
+/// `(member, project offset)`. Each body neg/sbbs the word into a 2-byte
+/// VARIANT_BOOL (e.g. `isMessageUnitNameDisplayable`, `0x429740`, reads
+/// `+0x3E4`; `isAllyBattleFixed`, `0x429760`, reads `+0x3E8`).
+const EXTENSION_FLAGS: &[(&str, u32)] = &[
+    ("isDemoMapSoundEnabled", 0x3B0),
+    ("isMotionGraphicsEnabled", 0x390),
+    ("isWeaponInfinity", 0x394),
+    ("isGuestTradeEnabled", 0x39C),
+    ("isFullItemTransportable", 0x3A8),
+    ("isFixedExperience", 0x3B4),
+    ("isClassLimitEnabled", 0x3B8),
+    ("isSkillInvocationBonusEnabled", 0x3BC),
+    ("isLeaderGameOver", 0x3C4),
+    ("isWeaponLostDisplayable", 0x3C8),
+    ("isDropTrophyLinked", 0x3CC),
+    ("isAggregationVisible", 0x3DC),
+    ("isSkillAnimeEnabled", 0x3E0),
+    ("isMessageUnitNameDisplayable", 0x3E4),
+    ("isAllyBattleFixed", 0x3E8),
+    ("isFullDopingEnabled", 0x3F0),
+    ("isWeaponLevelDisplayable", 0x3F4),
+    ("isBuildDisplayable", 0x3F8),
+    ("isAIDamageZeroAllowed", 0x404),
+    ("isAIHitZeroAllowed", 0x408),
+    ("isTurnDamageFinishAllowed", 0x40C),
+];
+
+/// `root.getUserExtension()`: the `IScriptUserExtension` object.
+///
+/// One method per declared member of the interface's vtable (slots 7..39,
+/// `0x429000..0x429820`): the voice-category text, the named numeric and
+/// boolean getters, `isUserOptionOn`'s 27-slot offset table (`0x4293F0`, an
+/// index above `0x1A` answers FALSE as the native bound does), the constant
+/// TRUE of `isCounterattackAllowed` (`0x429680` compares no field), and
+/// `isUnitCommandMovable`, whose `+0x298` list is not decoded: it fails by name
+/// instead of answering a guessed membership (design question 5).
+pub fn user_extension(extension: &UserExtension, ctx: &mut Context) -> Result<JsValue> {
+    let interface = "IScriptUserExtension";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        interface,
+        "getVoiceCategoryName",
+        JsValue::from(JsString::from(extension.voice_category_name.clone())),
+        ctx,
+    )?;
+    for &(name, offset) in EXTENSION_NUMBERS {
+        let word = extension.word(offset)?;
+        constant_method(
+            &object,
+            interface,
+            name,
+            JsValue::from(f64::from(word as i32)),
+            ctx,
+        )?;
+    }
+    for &(name, offset) in EXTENSION_FLAGS {
+        let word = extension.word(offset)?;
+        constant_method(&object, interface, name, JsValue::from(word != 0), ctx)?;
+    }
+    bounded_flag_method(
+        &object,
+        interface,
+        "isUserOptionOn",
+        extension.user_options().map(|word| word != 0),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "isCounterattackAllowed",
+        JsValue::from(true),
+        ctx,
+    )?;
+    open_member_method(
+        &object,
+        interface,
+        "isUnitCommandMovable",
+        "the +0x298 unit-command list is not decoded (SATD-srpgstudio-project-config), \
+         so membership cannot be decided; the call fails instead of answering FALSE",
+        ctx,
+    )?;
+    Ok(declared_object(object, user_extension_get, ctx))
+}
+
+/// One zero-argument method answering `value`.
+fn constant_method(
+    object: &JsObject,
+    interface: &str,
+    name: &str,
+    value: JsValue,
+    ctx: &mut Context,
+) -> Result<()> {
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(value.clone()),
+            value,
+        ),
+    )
+    .name(JsString::from(name))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: {interface}.{name}: {error}"))
+        .map(|_| ())
+}
+
+/// One bounded number getter: `values[idx]`, and `0` outside `0..=N-1`.
+///
+/// The native handlers leave the out parameter at `0` when their bound test
+/// fails (`0x4291A0`, `0x4291E0`, `0x429240`), so the port mirrors that branch;
+/// it does not answer a guessed value.
+fn bounded_number_method<const N: usize>(
+    object: &JsObject,
+    interface: &str,
+    name: &str,
+    values: [f64; N],
+    ctx: &mut Context,
+) -> Result<()> {
+    let member = format!("{interface}.{name}");
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, captures, ctx| {
+                let (values, member) = captures;
+                let member = member
+                    .to_string(ctx)
+                    .map_err(|error| js_err(format!("bounded getter: {error}")))?
+                    .to_std_string_escaped();
+                let index = js_int_arg(args, 0, &member, ctx)?;
+                let answer = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| values.get(index))
+                    .copied()
+                    .unwrap_or(0.0);
+                Ok(JsValue::from(answer))
+            },
+            (values, JsValue::from(JsString::from(member))),
+        ),
+    )
+    .name(JsString::from(name))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: {interface}.{name}: {error}"))
+        .map(|_| ())
+}
+
+/// One bounded flag getter: `values[idx]`, and FALSE outside `0..=N-1`
+/// (`isUserOptionOn`'s `0x4293F0` bound `0x1A`).
+fn bounded_flag_method<const N: usize>(
+    object: &JsObject,
+    interface: &str,
+    name: &str,
+    values: [bool; N],
+    ctx: &mut Context,
+) -> Result<()> {
+    let member = format!("{interface}.{name}");
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, captures, ctx| {
+                let (values, member) = captures;
+                let member = member
+                    .to_string(ctx)
+                    .map_err(|error| js_err(format!("bounded getter: {error}")))?
+                    .to_std_string_escaped();
+                let index = js_int_arg(args, 0, &member, ctx)?;
+                let answer = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| values.get(index))
+                    .copied()
+                    .unwrap_or(false);
+                Ok(JsValue::from(answer))
+            },
+            (values, JsValue::from(JsString::from(member))),
+        ),
+    )
+    .name(JsString::from(name))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: {interface}.{name}: {error}"))
+        .map(|_| ())
+}
+
+/// `isGameOptionOn`: the eight decoded option words only.
+///
+/// The native body (`0x429280`) multiplies the script's index by four with no
+/// bound and tests `[project + idx*4 + 0x2F0]`, so an index above 7 reads an
+/// adjacent project field. The port cannot reproduce that read safely without
+/// the neighbouring fields' meanings, so it answers `0..=7` and refuses the
+/// rest by name (the documented difference, design question 4).
+fn game_option_method(object: &JsObject, options: [u32; 8], ctx: &mut Context) -> Result<()> {
+    let name = "isGameOptionOn";
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, options, ctx| {
+                let index = js_int_arg(args, 0, "IScriptConfigInfo.isGameOptionOn", ctx)?;
+                let Some(word) = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| options.get(index))
+                else {
+                    return Err(js_err(format!(
+                        "srpgstudio: IScriptConfigInfo.isGameOptionOn({index}) is outside 0..=7; the \
+                         native handler (0x429280) reads [project + idx*4 + 0x2F0] with no bound, so \
+                         an index above 7 reads adjacent project fields the port has not decoded; \
+                         only the eight option words are answered (SATD-srpgstudio-project-config)"
+                    )));
+                };
+                Ok(JsValue::from(*word != 0))
+            },
+            options,
+        ),
+    )
+    .name(JsString::from(name))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: IScriptConfigInfo.{name}: {error}"))
+        .map(|_| ())
+}
+
+/// One declared member whose answer source is not decoded: any call fails with
+/// the member's name and the recorded reason.
+fn open_member_method(
+    object: &JsObject,
+    interface: &str,
+    name: &str,
+    reason: &str,
+    ctx: &mut Context,
+) -> Result<()> {
+    let message = JsValue::from(JsString::from(format!(
+        "srpgstudio: {interface}.{name} is Open: {reason}"
+    )));
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, message, ctx| {
+                let text = message.to_string(ctx)?.to_std_string_escaped();
+                Err(JsNativeError::error().with_message(text).into())
+            },
+            message,
+        ),
+    )
+    .name(JsString::from(name))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: {interface}.{name}: {error}"))
+        .map(|_| ())
+}
+
+/// Wrap a built interface object so a member name outside its declared table
+/// fails with the interface's name (the native `GetIDsOfNames` refuses such a
+/// name too; a property that resolved to `undefined` could be mistaken for a
+/// returned value).
+fn declared_object(
+    object: JsObject,
+    get: boa_engine::native_function::NativeFunctionPointer,
+    ctx: &mut Context,
+) -> JsValue {
+    JsProxy::builder(object).get(get).build(ctx).into()
+}
+
+/// The `get` trap of the `IScriptConfigInfo` object.
+fn config_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptConfigInfo", args, ctx)
+}
+
+/// The `get` trap of the `IScriptUserExtension` object.
+fn user_extension_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptUserExtension", args, ctx)
+}
+
+/// The `get` trap both interface objects share: declared members resolve, any
+/// other name is a TypeError naming the interface and the member.
+fn declared_get(interface: &str, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let target = args.first().and_then(JsValue::as_object).ok_or_else(|| {
+        JsNativeError::typ().with_message(format!("srpgstudio: {interface} target is not an object"))
+    })?;
+    let key = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    if let Some(symbol) = key.as_symbol() {
+        return target.get(symbol.clone(), ctx);
+    }
+    let string = key.to_string(ctx)?;
+    let name = string.to_std_string_escaped();
+    if target.has_property(string.clone(), ctx)? {
+        return target.get(string, ctx);
+    }
+    Err(JsNativeError::typ()
+        .with_message(format!(
+            "srpgstudio: {interface} does not declare \"{name}\"; the object answers only its \
+             type-library interface's members"
+        ))
+        .into())
 }

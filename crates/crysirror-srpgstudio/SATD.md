@@ -71,35 +71,32 @@ script call to a member whose answer the port cannot produce: it fails by name
 instead of answering a guessed value.
 
 **Remaining work.** 06.8 decomposed the type library and read the handler body
-of every member, so each row now states the class its `FUNCDESC` declares;
-06.9 added `getEventCommandObject`, so 39 of the 98 answer. The 59 that stay
-`Open` have a complete shape and a handler step the port has no service for;
-each row names its own handler address and the reason, and the reasons group
-into five kinds:
+of every member, so each row states the class its `FUNCDESC` declares; 06.11b
+answered the last two object getters from the decoded project block. 52 of the
+98 rows now answer. The 46 that stay `Open` have a complete shape and a handler
+step the port has no service for; each row names its own handler address and
+the reason, and the reasons group into five kinds:
 
 * **Renderer** — `drawAsyncEventData`, `drawCharChipHpGauge`,
   `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawMapAll`,
   `drawWavePanel`.
-* **Scene and map driver** — `changeScene`, `openMap`, `closeMap`, `endGame`,
+* **Scene and map driver** — `changeScene`, `closeMap`, `endGame`,
   `resetGame`, `resetVisualEventObject`, `startBackgroundChange`,
   `endEventCommand`, `msg`.
 * **Object graph** — the interface getters and the decoration/query lookups:
-  `getCurrentSession`, `getMetaSession`, `getBaseData`, `getExternalData`,
-  `getConfigInfo`, `getUserExtension`, `getAnimePreference`,
-  `getStoryPreference`, `getRestPreference`, `getLoadSaveManager`,
-  `getGraphicsManager`, `getMediaManager`, `getVideoManager`,
-  `getMaterialManager`, `getSceneController`, `getDataEditor`,
-  `getScreenEffect`, `getResourceProfiler`, `getObjectGenerator`,
-  `getEventGenerator`, `getGlobalCustomRenderer`, `getHpDecoration`,
-  `getSymbolDecoration`, `getIconDecoration`, `getDefaultMessageLayout`,
-  `getChainEvent`, `getBacklogCommand`, `getBacklogCommandCount`, `queryAnime`,
-  `queryUI`, `queryTextUI`, `queryScreen`, `queryCommand`,
-  `queryGraphicsHandle`, `querySoundHandle`, `duplicateItem`.
+  `getCurrentSession`, `getAnimePreference`, `getStoryPreference`,
+  `getRestPreference`, `getVideoManager`, `getMaterialManager`, `getDataEditor`,
+  `getResourceProfiler`, `getObjectGenerator`, `getEventGenerator`,
+  `getGlobalCustomRenderer`, `getHpDecoration`, `getSymbolDecoration`,
+  `getIconDecoration`, `getDefaultMessageLayout`, `getChainEvent`,
+  `getBacklogCommand`, `getBacklogCommandCount`, `queryAnime`, `queryUI`,
+  `queryTextUI`, `queryScreen`, `queryCommand`, `queryGraphicsHandle`,
+  `duplicateItem`.
 * **Handle table** — `createEmptyHandle`, `createResourceHandle`.
-* **Input code space** — `isInputAction`, `isInputState`, `isMouseAction`,
-  `isMouseState`, `setMousePos`: the handler forwards the script's `value` to
-  the input device at `[0x510550]`, and the port has no map from the engine's
-  input code enum to its host input.
+* **Input code space** — `isInputAction`, `isMouseAction`, `isMouseState`,
+  `setMousePos`: the handler forwards the script's `value` to the input device
+  at `[0x510550]`, and the port has no map from the engine's input code enum to
+  its host input.
 
 Each row also carries its handler's first foreign step, so the reason is
 verifiable without reading this list:
@@ -108,21 +105,18 @@ verifiable without reading this list:
     changeScene, closeMap, createEmptyHandle, createResourceHandle, drawAsyncEventData,
     drawCharChipHpGauge, drawCharChipStateIcon, drawCharChipSymbol, drawFadeLight, drawMapAll,
     drawWavePanel, duplicateItem, endEventCommand, endGame, getAnimePreference, getBacklogCommand,
-    getBacklogCommandCount, getBaseData, getChainEvent, getConfigInfo, getCurrentSession,
-    getDataEditor, getDefaultMessageLayout, getEventGenerator,
-    getExternalData, getGlobalCustomRenderer, getGraphicsManager, getHpDecoration,
-    getIconDecoration, getLoadSaveManager, getMaterialManager, getMediaManager, getMetaSession,
-    getObjectGenerator, getResourceProfiler, getRestPreference, getSceneController, getScreenEffect,
-    getStoryPreference, getSymbolDecoration, getUserExtension, getVideoManager, isInputAction,
-    isInputState, isMouseAction, isMouseState, msg, openMap, queryAnime, queryCommand,
-    queryGraphicsHandle, queryScreen, querySoundHandle, queryTextUI, queryUI, resetGame,
-    resetVisualEventObject, setMousePos, startBackgroundChange
+    getBacklogCommandCount, getChainEvent, getCurrentSession, getDataEditor,
+    getDefaultMessageLayout, getEventGenerator, getGlobalCustomRenderer, getHpDecoration,
+    getIconDecoration, getMaterialManager, getObjectGenerator, getResourceProfiler,
+    getRestPreference, getStoryPreference, getSymbolDecoration, getVideoManager, isInputAction,
+    isMouseAction, isMouseState, msg, queryAnime, queryCommand, queryGraphicsHandle, queryScreen,
+    queryTextUI, queryUI, resetGame, resetVisualEventObject, setMousePos, startBackgroundChange
 ```
 
 **Closure evidence.** For each name above, add the service the handler step
 needs — the renderer for the draw rows, the scene driver for the map/scene rows,
 the object graph for the interface getters, a handle table for the two
-`create*` rows and the input code map for the five input rows — have the
+`create*` rows and the input code map for the four input rows — have the
 adapter answer it from that service, and flip the row to `Handled`. Deleting a
 name from this list without a row change would leave a recorded gap uncovered.
 
@@ -131,6 +125,7 @@ name from this list without a row change would leave a recorded gap uncovered.
 | 2026-12-06 | Recorded 93 members whose contract the retail scripts leave open. | Every name above: argument shapes and result class unestablished. |
 | 2026-12-06 | 06.8 established every shape from the type library and every value source from the handler bodies; 33 rows answer and 60 remain. | The five service families listed above. |
 | 2026-12-06 | 06.9 read `getEventCommandObject`'s wrapper table and `MessageShow`'s interface, so that row answers an object; 59 remain. | The five service families; wrapper interfaces other than `MessageShow`'s are recorded in `SATD-srpgstudio-event-params`. |
+| 2026-12-07 | 06.11b answered `getConfigInfo`/`getUserExtension` from the decoded project block; the list above is re-derived from the table (52 answered, 46 open), dropping the object rows the title leaves answered earlier. | The 46 names above and their five service families; `isUnitCommandMovable` stays Open per member under `SATD-srpgstudio-project-config`. |
 
 ## SATD-srpgstudio-project-fields
 
@@ -354,14 +349,14 @@ and observe the host presenting it on a real copy. Then delete this entry.
 
 **Scope and current location.** [`src/project.rs`](src/project.rs)
 (`decode_project_config`), the `SATD-srpgstudio-project-config` id, and the two
-`Open` rows `getConfigInfo`/`getUserExtension` of
-[`src/host_api.rs`](src/host_api.rs) until 06.11b answers them. The affected
-behaviour is the project-config block the two interfaces read.
+rows `getConfigInfo`/`getUserExtension` of [`src/host_api.rs`](src/host_api.rs),
+which 06.11b answers from the block while these boundaries stay open. The
+affected behaviour is the project-config block the two interfaces read.
 
 **Remaining work.** The block itself is decoded: six texts, the `ConfigInfo`
 numeric block (8 options, 7 max values, 11 max parameters, 4 battle values,
 resolution index) and the 41-word `UserExtension` run, with the gate defaults of
-`0x483540`. Two boundaries stay open:
+`0x483540`. Three boundaries stay open:
 
 * **The class lists before the block are not decoded.** The native walk
   (`0x45CE5A`) crosses ≈21.5 MB of map/unit/class/tables `load` bodies before the
@@ -375,14 +370,25 @@ resolution index) and the 41-word `UserExtension` run, with the gate defaults of
   `+0x418`, `+0x41C`, `+0x420`, `+0x424`, `+0x428` carry no named getter (design
   ❓7) and are answered by index only; the `+0x36C` structure and the
   `0x195`/`0x1FE` lists are walked (their record sizes are established) but their
-  meanings are unread, as are the three text fields at `+0x2E4..+0x2EC`.
+  meanings are unread, as are the three text fields at `+0x2E4..+0x2EC`. The
+  same walk is why `isUnitCommandMovable` stays Open per member: the member
+  traverses the `+0x298` linked list (node `{next+4, key+0xC}`) that the
+  `0x195` records fill, and the node key's meaning is unread (design ❓5), so
+  the call fails by name instead of answering a guessed membership.
+* **The unbounded option read.** `isGameOptionOn` (`0x429280`) tests
+  `[project + idx*4 + 0x2F0]` with no bound, so an index above 7 reads adjacent
+  project fields; the port answers the eight decoded option words and fails any
+  index outside `0..=7` by name (design ❓4). This is a documented divergence
+  from the native read, not a default value.
 
 **Closure evidence.** Decode the preceding data-class `load` bodies, address the
 block at the loader's own cursor on a retail copy and observe the same six texts
 and numeric words in [the validation notes](../../docs/validation/srpgstudio.md);
-name the unnamed words from their getters or the editor's data classes. Then
+name the unnamed words from their getters or the editor's data classes; read the
+`+0x298` node key and answer `isUnitCommandMovable` from the decoded list. Then
 delete this entry (the locator, the scan bounds and the residual notes at once).
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | 06.11a decoded the block and recorded the write points; the locator and the unnamed words stay open. | The 0x45CE5A prefix classes and the unnamed extension words. |
+| 2026-12-07 | 06.11b published the two interface objects: every declared member answers from the block except `isUnitCommandMovable` (the `+0x298` list), and an option index outside 0..=7 fails by name. | The prefix classes, the unnamed words, the `+0x298` node key and the unbounded option read. |

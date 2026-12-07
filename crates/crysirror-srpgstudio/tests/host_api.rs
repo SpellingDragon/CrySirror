@@ -3,15 +3,32 @@
 //!
 //! The inventory is compile-time data read out of one retail copy, so these
 //! tests need no game directory: they check the rows against each other, the
-//! vocabulary, the debt register and the dispatch contract.
+//! vocabulary, the debt register and the dispatch contract. The two
+//! project-config objects (06.11b) are checked synthetically; the one gated
+//! test reads the retail copy only through `SRPG_CENSUS_GAME` and skips with a
+//! named line when the variable is unset.
 
 use std::cell::RefCell;
+use std::fs::File;
+use std::path::{Path, PathBuf};
 
-use crysirror_srpgstudio::event::{self, Cycle, MOVE_CONTINUE, MOVE_END, MOVE_SELECT, Phase};
+use boa_engine::{Context, JsValue};
+use crysirror_core::path::VfsPath;
+use crysirror_core::service::{FileSystem, HostServices};
+use crysirror_core::state::{ClientId, Command};
+use crysirror_core::Error;
+use crysirror_srpgstudio::archive::sdts::{read_data_section, read_header, read_store_run};
+use crysirror_srpgstudio::crypto::{derive_data_schedule, record_material};
+use crysirror_srpgstudio::event::{self, Cycle, DataSection, MOVE_CONTINUE, MOVE_END, MOVE_SELECT, Phase};
 use crysirror_srpgstudio::host_api::{
     self, DOCUMENTED_UNCHECKED, EvidenceClass, HOOKS, Hook, ROOT_MEMBERS, ResultClass, RootMember,
     SATD_DENOMINATOR, SATD_HOOK_SAVE, SATD_ROOT_OPEN, Status, Variant, call_hook, call_root,
 };
+use crysirror_srpgstudio::project::{
+    EXTENSION_FIRST_OFFSET, EXTENSION_WORD_COUNT, ProjectConfig, UserExtension,
+    decode_project_config,
+};
+use crysirror_srpgstudio::script_js::{Js, RootDispatch, SRPG_STUDIO_JS, config_info, user_extension};
 
 /// The debt register the open rows point at.
 const SATD: &str = include_str!("../SATD.md");
@@ -61,9 +78,12 @@ fn srpg_root_call_dispatches_listed_member() {
         .filter(|member| member.status == Status::Handled)
         .count();
     assert_eq!(
-        handled, 40,
-        "the five pinned getters of 06.5, the 33 rows 06.8 established, the event \
-         command object of 06.9 and 06.10's drawable graphics manager"
+        handled, 52,
+        "the 98 exercised rows split into 52 answered rows and 46 whose handler \
+         step the port cannot take; the answered set grew leaf by leaf (06.5's five \
+         pinned getters, 06.8's handler reading, 06.9's command object, 06.10's \
+         graphics manager, the WIP object/input rows and 06.11b's two \
+         project-config interfaces)"
     );
     for member in ROOT_MEMBERS.iter().filter(|m| m.status == Status::Open) {
         let message = call_root(member.name, &vec![Variant::Undefined; 9], &mut |_, _| {
@@ -152,12 +172,12 @@ fn srpg_root_members_cover_exercised_surface() {
             .count(),
         "the walk visits every handled row"
     );
-    // The 93 rows 06.5 recorded as Open split into the ones 06.8 established
-    // from the type library and the handler bodies, the ones whose handler
-    // leaves the port, and the graphics manager 06.10 answers through its
-    // drawable subset. The numbers are the table's, not a target.
-    assert_eq!(open, 58, "rows whose handler step the port cannot take");
-    assert_eq!(handled, 40, "rows the type library and the handler establish");
+    // The 98 exercised rows split into the 52 the type library and the handler
+    // bodies establish and the 46 whose handler step leaves the port (a
+    // renderer, a scene driver, an object graph, a handle table or an input
+    // code space). The numbers are the table's, not a target.
+    assert_eq!(open, 46, "rows whose handler step the port cannot take");
+    assert_eq!(handled, 52, "rows the type library and the handler establish");
 }
 
 /// The class a `Long` return declares, spelled once for the table check below.
@@ -537,4 +557,389 @@ fn srpg_event_cycle_rejects_unknown_class_and_move_code() {
         .to_string();
     assert!(message.contains("123"), "{message}");
     assert!(message.contains("MoveResult"), "{message}");
+}
+
+/// The 06.11b fixture block: distinct words so an answer proves its field, a
+/// stored title with the trailing NUL the retail loader keeps, and one cleared
+/// boolean word so a TRUE-only reading cannot pass.
+fn fixture_config() -> ProjectConfig {
+    let mut words = [0u32; EXTENSION_WORD_COUNT];
+    for (index, word) in words.iter_mut().enumerate() {
+        *word = 100 + index as u32;
+    }
+    let displayable = ((0x3E4 - EXTENSION_FIRST_OFFSET) / 4) as usize;
+    words[displayable] = 0;
+    ProjectConfig {
+        structure_offset: 0,
+        window_title: "Window\0".to_string(),
+        game_title: "Game".to_string(),
+        staff_roll_string: String::new(),
+        other_texts: ["Roll".to_string(), String::new(), String::new()],
+        game_options: [1, 0, 1, 0, 0, 1, 0, 1],
+        max_values: [999999, 999999, 20, 8, 250, 200, 50],
+        max_parameters: [9999, 999, 999, 999, 999, 999, 999, 999, 99, 99, 30],
+        battle_values: [5, 1, 40, 20],
+        resolution_index: 1,
+        user_extension: UserExtension {
+            voice_category_name: "Voice\0".to_string(),
+            words,
+        },
+    }
+}
+
+/// Answers only the two project-config members, from one decoded block.
+struct ConfigDispatch {
+    config: ProjectConfig,
+}
+
+impl RootDispatch for ConfigDispatch {
+    fn call_root(
+        &mut self,
+        _host: &mut dyn HostServices,
+        member: &str,
+        _args: &[JsValue],
+    ) -> anyhow::Result<JsValue> {
+        anyhow::bail!("srpgstudio: root.{member} is not answered by the config fixture")
+    }
+
+    fn call_root_object(
+        &mut self,
+        _host: &mut dyn HostServices,
+        member: &str,
+        _args: &[JsValue],
+        ctx: &mut Context,
+    ) -> Option<anyhow::Result<JsValue>> {
+        match member {
+            "getConfigInfo" => Some(config_info(&self.config, ctx)),
+            "getUserExtension" => Some(user_extension(&self.config.user_extension, ctx)),
+            _ => None,
+        }
+    }
+}
+
+/// The host the object evaluations are lent; nothing is read or submitted.
+struct ConfigHost;
+
+impl FileSystem for ConfigHost {
+    fn read(&mut self, _client: ClientId, _path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        Err(Error::NotFound)
+    }
+    fn write_atomic(
+        &mut self,
+        _client: ClientId,
+        _path: &VfsPath,
+        _data: &[u8],
+    ) -> crysirror_core::Result<()> {
+        Err(Error::ReadOnly)
+    }
+}
+
+impl HostServices for ConfigHost {
+    fn submit(&mut self, _client: ClientId, _commands: &[Command]) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn now_ms(&self) -> u64 {
+        0
+    }
+}
+
+/// A script host with the two config members registered over the fixture.
+fn config_js() -> anyhow::Result<Js> {
+    let mut js = Js::new(&SRPG_STUDIO_JS)?;
+    js.set_dispatch(Box::new(ConfigDispatch {
+        config: fixture_config(),
+    }));
+    for member in ["getConfigInfo", "getUserExtension"] {
+        js.register_root(member)?;
+    }
+    Ok(js)
+}
+
+#[test]
+fn srpg_config_info_answers_declared_members() -> anyhow::Result<()> {
+    // The eight `IScriptConfigInfo` members (vtable 0x4DEF94 slots 7..14):
+    // texts verbatim, bounded indexes with the native out-of-range 0, and
+    // `isGameOptionOn` refusing an index the native handler reads unbounded.
+    let mut js = config_js()?;
+    let mut host = ConfigHost;
+    let mut scope = js.host(&mut host);
+
+    let length = scope.eval_code("root.getConfigInfo().getWindowTitle().length")?;
+    assert_eq!(length.as_number(), Some(7.0), "the stored NUL stays in the text");
+    let title = scope.eval_code("root.getConfigInfo().getWindowTitle() === 'Window\\u0000'")?;
+    assert_eq!(title.as_boolean(), Some(true));
+    let game = scope.eval_code("root.getConfigInfo().getGameTitle() === 'Game'")?;
+    assert_eq!(game.as_boolean(), Some(true));
+    let staff = scope.eval_code("root.getConfigInfo().getStaffRollString() === ''")?;
+    assert_eq!(staff.as_boolean(), Some(true));
+
+    for (index, expected) in [(0, 999999.0), (6, 50.0)] {
+        let value = scope.eval_code(&format!("root.getConfigInfo().getMaxValue({index})"))?;
+        assert_eq!(value.as_number(), Some(expected), "getMaxValue({index})");
+    }
+    for index in [7, -1] {
+        let value = scope.eval_code(&format!("root.getConfigInfo().getMaxValue({index})"))?;
+        assert_eq!(value.as_number(), Some(0.0), "idx {index} is past the bound");
+    }
+    let value = scope.eval_code("root.getConfigInfo().getMaxParameter(10)")?;
+    assert_eq!(value.as_number(), Some(30.0));
+    let value = scope.eval_code("root.getConfigInfo().getMaxParameter(11)")?;
+    assert_eq!(value.as_number(), Some(0.0));
+    let value = scope.eval_code("root.getConfigInfo().getBattleValue(3)")?;
+    assert_eq!(value.as_number(), Some(20.0));
+    let value = scope.eval_code("root.getConfigInfo().getBattleValue(4)")?;
+    assert_eq!(value.as_number(), Some(0.0));
+
+    let options = scope.eval_code(
+        "(function(){ var answer = []; for (var i = 0; i < 8; i++) { \
+           answer.push(root.getConfigInfo().isGameOptionOn(i)); } \
+           return answer.join(','); })() === 'true,false,true,false,false,true,false,true'",
+    )?;
+    assert_eq!(options.as_boolean(), Some(true));
+    let refused = scope
+        .eval_code("root.getConfigInfo().isGameOptionOn(8)")
+        .expect_err("the native read is unbounded; the port answers only 0..=7");
+    let message = refused.to_string();
+    assert!(message.contains("isGameOptionOn"), "{message}");
+    assert!(message.contains("0..=7"), "{message}");
+    let resolution = scope.eval_code("root.getConfigInfo().getResolutionIndex()")?;
+    assert_eq!(resolution.as_number(), Some(1.0));
+    Ok(())
+}
+
+#[test]
+fn srpg_user_extension_answers_declared_members() -> anyhow::Result<()> {
+    // The 33 `IScriptUserExtension` members (vtable 0x4DF144 slots 7..39):
+    // the voice text, eight named numbers, the named booleans, the 27-slot
+    // `isUserOptionOn` table with the native bound, the constant TRUE and the
+    // one member whose list is not decoded.
+    let mut js = config_js()?;
+    let mut host = ConfigHost;
+    let mut scope = js.host(&mut host);
+
+    let voice = scope.eval_code("root.getUserExtension().getVoiceCategoryName().length")?;
+    assert_eq!(voice.as_number(), Some(6.0), "the voice text keeps its NUL");
+
+    for (member, expected) in [
+        ("getVoiceExtIndex", 100.0),
+        ("getCriticalFactor", 105.0),
+        ("getEffectiveFactor", 106.0),
+        ("getSupportRange", 108.0),
+        ("getExperienceRate", 140.0),
+        ("getDemoMapId", 117.0),
+        ("getLowExperienceFactor", 128.0),
+        ("getHighExperienceFactor", 129.0),
+    ] {
+        let value = scope.eval_code(&format!("root.getUserExtension().{member}()"))?;
+        assert_eq!(value.as_number(), Some(expected), "{member}");
+    }
+
+    for (member, expected) in [
+        ("isMotionGraphicsEnabled", true),
+        ("isWeaponInfinity", true),
+        ("isMessageUnitNameDisplayable", false),
+        ("isAllyBattleFixed", true),
+        ("isTurnDamageFinishAllowed", true),
+    ] {
+        let value = scope.eval_code(&format!("root.getUserExtension().{member}()"))?;
+        assert_eq!(value.as_boolean(), Some(expected), "{member}");
+    }
+
+    // The 27-slot table (`0x4293F0`) in its own order; slot 13 is the cleared
+    // `+0x3E4` word, and slots 25/26 come from `+0x3EC`/`+0x428`, not from the
+    // run's next offsets.
+    for (index, expected) in [(0, true), (13, false), (25, true), (26, true)] {
+        let value = scope.eval_code(&format!("root.getUserExtension().isUserOptionOn({index})"))?;
+        assert_eq!(value.as_boolean(), Some(expected), "isUserOptionOn({index})");
+    }
+    for index in [27, -1] {
+        let value = scope.eval_code(&format!("root.getUserExtension().isUserOptionOn({index})"))?;
+        assert_eq!(value.as_boolean(), Some(false), "idx {index} is past the bound");
+    }
+
+    let counter = scope.eval_code("root.getUserExtension().isCounterattackAllowed()")?;
+    assert_eq!(counter.as_boolean(), Some(true), "0x429680 reads no field");
+
+    let refused = scope
+        .eval_code("root.getUserExtension().isUnitCommandMovable(1)")
+        .expect_err("the +0x298 list is not decoded");
+    let message = refused.to_string();
+    assert!(message.contains("isUnitCommandMovable"), "{message}");
+    assert!(message.contains("Open"), "{message}");
+    assert!(message.contains("0x298"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn srpg_config_object_undeclared_member_fails_with_name() {
+    // A name outside the declared member table is refused by the object's
+    // `get` trap with the interface's name, so a typo cannot read as
+    // `undefined` and be mistaken for an answered value.
+    let mut js = config_js().expect("script host");
+    let mut host = ConfigHost;
+    let mut scope = js.host(&mut host);
+    let refused = scope
+        .eval_code("root.getConfigInfo().getUndeclaredMember()")
+        .expect_err("IScriptConfigInfo does not declare getUndeclaredMember");
+    let message = refused.to_string();
+    assert!(message.contains("IScriptConfigInfo"), "{message}");
+    assert!(message.contains("getUndeclaredMember"), "{message}");
+
+    let refused = scope
+        .eval_code("root.getUserExtension().getUndeclaredMember()")
+        .expect_err("IScriptUserExtension does not declare getUndeclaredMember");
+    let message = refused.to_string();
+    assert!(message.contains("IScriptUserExtension"), "{message}");
+    assert!(message.contains("getUndeclaredMember"), "{message}");
+}
+
+#[test]
+fn srpg_config_objects_answer_through_retail_setup() -> anyhow::Result<()> {
+    // ScriptCall_Setup runs `SetupControl.setup()`, whose
+    // `DataConfig.initSingleton` (`singleton\singleton-wrapper.js`) reads both
+    // interfaces member by member: eight game options, 27 user options, seven
+    // max values, 11 max parameters, four battle values and the named
+    // extension getters. This runs that store function against the retail
+    // units and the decoded block; the frame driver does not reach
+    // ScriptCall_Setup yet, so the store's own caller is used. Read only.
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        eprintln!("skipped: SRPG_CENSUS_GAME is not set (retail config objects)");
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let section = retail_section(&dir)?;
+    let config = decode_project_config(&section, 0x524)?;
+
+    let mut file = File::open(dir.join("data.dts"))?;
+    let header = read_header(&mut file)?;
+    let run_start = *header.groups.last().expect("the SDTS group table");
+    let stores = read_store_run(&mut file, run_start, header.payload_end)?;
+    let scripts = stores
+        .iter()
+        .find(|store| {
+            store
+                .records
+                .iter()
+                .any(|record| record.name.to_ascii_lowercase().ends_with(".js"))
+        })
+        .expect("the script store");
+
+    let mut js = Js::new(&SRPG_STUDIO_JS)?;
+    js.set_dispatch(Box::new(ConfigDispatch {
+        config: config.clone(),
+    }));
+    for member in ["getConfigInfo", "getUserExtension"] {
+        js.register_root(member)?;
+    }
+    let mut host = ConfigHost;
+    let mut scope = js.host(&mut host);
+    let report = scope.load_store(scripts, &mut file)?;
+    anyhow::ensure!(
+        report.units == 255,
+        "the retail store carries {} units",
+        report.units
+    );
+    scope.eval_code("DataConfig.initSingleton()")?;
+
+    let options: Vec<&str> = config
+        .game_options
+        .iter()
+        .map(|word| if *word != 0 { "true" } else { "false" })
+        .collect();
+    let options = options.join(",");
+    let answered = scope.eval_code(&format!(
+        "DataConfig._gameOptionArray.join(',') === '{options}'"
+    ))?;
+    anyhow::ensure!(
+        answered.to_boolean(),
+        "the eight game options answer the decoded words: {options}"
+    );
+
+    let values: Vec<String> = config.max_values.iter().map(u32::to_string).collect();
+    let values = values.join(",");
+    let answered = scope.eval_code(&format!(
+        "DataConfig._maxValueArray.join(',') === '{values}'"
+    ))?;
+    anyhow::ensure!(
+        answered.to_boolean(),
+        "the seven max values answer the decoded words: {values}"
+    );
+
+    let parameters: Vec<String> = config.max_parameters.iter().map(u32::to_string).collect();
+    let parameters = parameters.join(",");
+    let answered = scope.eval_code(&format!(
+        "DataConfig._maxParameterArray.join(',') === '{parameters}'"
+    ))?;
+    anyhow::ensure!(
+        answered.to_boolean(),
+        "the eleven max parameters answer the decoded words: {parameters}"
+    );
+
+    let battles: Vec<String> = config.battle_values.iter().map(u32::to_string).collect();
+    let battles = battles.join(",");
+    let answered = scope.eval_code(&format!(
+        "DataConfig._battleValueArray.join(',') === '{battles}'"
+    ))?;
+    anyhow::ensure!(
+        answered.to_boolean(),
+        "the four battle values answer the decoded words: {battles}"
+    );
+
+    let user_options: Vec<&str> = config
+        .user_extension
+        .user_options()
+        .iter()
+        .map(|word| if *word != 0 { "true" } else { "false" })
+        .collect();
+    let user_options = user_options.join(",");
+    let answered = scope.eval_code(&format!(
+        "DataConfig._userOptionArray.join(',') === '{user_options}'"
+    ))?;
+    anyhow::ensure!(
+        answered.to_boolean(),
+        "the 27 user options answer the decoded table: {user_options}"
+    );
+
+    let extension = &config.user_extension;
+    let voice_length = extension.voice_category_name.encode_utf16().count();
+    let scalar = format!(
+        "DataConfig._criticalFactor === {} && DataConfig._effectiveFactor === {} && \
+         DataConfig._supportRange === {} && DataConfig._demoMapId === {} && \
+         DataConfig._voiceExtIndex === {} && DataConfig._lowExperienceFactor === {} && \
+         DataConfig._highExperienceFactor === {} && DataConfig._isDemoMapSoundEnabled === {} && \
+         DataConfig._voiceCategoryName.length === {voice_length}",
+        extension.word(0x3A0)? as i32,
+        extension.word(0x3A4)? as i32,
+        extension.word(0x3AC)? as i32,
+        extension.word(0x3D0)? as i32,
+        extension.word(0x38C)? as i32,
+        extension.word(0x3FC)? as i32,
+        extension.word(0x400)? as i32,
+        extension.word(0x3B0)? != 0,
+    );
+    let answered = scope.eval_code(&scalar)?;
+    anyhow::ensure!(
+        answered.to_boolean(),
+        "the named extension members answer the decoded words: {scalar}"
+    );
+
+    // 8 options + 7 max values + 11 max parameters + 4 battle values + 27 user
+    // options + 8 named numbers + the voice text + the demo-map sound flag.
+    let answers = 8 + 7 + 11 + 4 + 27 + 8 + 1 + 1;
+    println!("config_info_answers={answers}");
+    Ok(())
+}
+
+/// Decrypt the retail data section (`data.dts` + `system.dat`), read only.
+fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {
+    let system_path = dir.join("system.dat");
+    let system = std::fs::read(&system_path)
+        .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", system_path.display()))?;
+    let material = record_material(&system)?;
+    let path = dir.join("data.dts");
+    let mut file = File::open(&path)
+        .map_err(|error| anyhow::anyhow!("cannot open {}: {error}", path.display()))?;
+    let header = read_header(&mut file)?;
+    let plaintext = read_data_section(&mut file, &header, Some(&derive_data_schedule()))?;
+    Ok(DataSection::open(plaintext, &material)?)
 }

@@ -57,6 +57,7 @@ use crate::{
         CommandObject, DataSection, Machine, PageList, VERSION_GATED_TAG, locate_page_list,
     },
     host_api::{self, RootMember, Status, Variant},
+    project::ProjectConfig,
     scene::{self, Scene},
     script_js::{Js, JsString, JsValue, LoadReport, RootDispatch, SRPG_STUDIO_JS, ScriptContext},
 };
@@ -233,6 +234,10 @@ struct Session {
     /// The five `CommandLayoutType` lists `getCommandLayoutList` answers from;
     /// absent until the data section is scanned.
     layouts: Option<crate::event::LocatedLayouts>,
+    /// The decoded project-config block `root.getConfigInfo()`/
+    /// `root.getUserExtension()` answer from (`06.11b`), or the reason the
+    /// block could not be decoded; `None` until the data section is read.
+    project_config: Option<std::result::Result<ProjectConfig, String>>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,
     /// `[0x502FB4]+0x56F8C -> +0xA4`: the event background state.
@@ -266,6 +271,7 @@ impl Session {
             self_switches: BTreeMap::new(),
             skip_mode: false,
             layouts: None,
+            project_config: None,
             exit_code: 0,
             background: 0,
             chain_slots: 0,
@@ -301,6 +307,25 @@ impl Session {
     /// Whether an event command is running on the top record.
     fn in_event_scene(&self) -> bool {
         self.top().is_some_and(|scene| scene.scene_type == scene::EVENT_SCENE)
+    }
+
+    /// The project-config block the two interface objects read.
+    ///
+    /// Each `root.getConfigInfo()`/`root.getUserExtension()` call re-reads this
+    /// value and builds a fresh object (no singleton), so a session that has
+    /// not read its data section — or whose block did not decode — fails by
+    /// name instead of answering an empty or zeroed object.
+    fn project_config(&self) -> Result<&ProjectConfig> {
+        match &self.project_config {
+            None => bail!(
+                "srpgstudio: the project config is not decoded yet (the data section is not \
+                 read)"
+            ),
+            Some(Ok(config)) => Ok(config),
+            Some(Err(reason)) => {
+                bail!("srpgstudio: the project config block is not decoded: {reason}")
+            }
+        }
     }
 }
 
@@ -566,6 +591,27 @@ impl SrpgVm {
                 )
             })?;
         let section = DataSection::open(plaintext, &material)?;
+        // `06.11b`: the block behind `root.getConfigInfo()`/
+        // `root.getUserExtension()`. A copy whose block does not decode still
+        // boots; the two members fail with the decoder's named reason.
+        let project = match crate::project::decode_project_config(&section, header.tag) {
+            Ok(config) => {
+                log::info!(
+                    "srpgstudio: project config at {:#x}: window {:?}, resolution {}, {} \
+                     user-option slot(s)",
+                    config.structure_offset,
+                    config.window_title.trim_end_matches('\0'),
+                    config.resolution_index,
+                    crate::project::USER_OPTION_SLOTS
+                );
+                Ok(config)
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the project config block is not decoded: {error:#}");
+                Err(format!("{error:#}"))
+            }
+        };
+        self.session.borrow_mut().project_config = Some(project);
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",
@@ -940,6 +986,8 @@ impl RootDispatch for RootSurface {
             "getMetaSession" => Some(self.meta_session(ctx)),
             "getMediaManager" => Some(self.media_manager(ctx)),
             "getSceneController" => Some(self.scene_controller(ctx)),
+            "getConfigInfo" => Some(self.config_info(ctx)),
+            "getUserExtension" => Some(self.user_extension(ctx)),
             "querySoundHandle" => Some(self.sound_handle(_args, ctx)),
             _ => None,
         }
@@ -1057,6 +1105,44 @@ impl RootSurface {
             row.status
         );
         crate::script_js::scene_controller(ctx)
+    }
+
+    /// `root.getConfigInfo()`: the `IScriptConfigInfo` object (`06.11b`).
+    ///
+    /// The handler at `0x426700` answers the interface built at `0x40A03D`;
+    /// the port builds it from the session's decoded project block on every
+    /// call. Without a decoded block the member fails with the decoder's
+    /// named reason instead of answering empty texts or zeros.
+    fn config_info(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getConfigInfo")
+            .context("srpgstudio: getConfigInfo is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getConfigInfo is {:?}, not Handled",
+            row.status
+        );
+        let session = self.session.borrow();
+        let config = session.project_config()?;
+        crate::script_js::config_info(config, ctx)
+    }
+
+    /// `root.getUserExtension()`: the `IScriptUserExtension` object (`06.11b`).
+    ///
+    /// The handler at `0x426720` answers the interface built at `0x40A091`;
+    /// the port builds it from the same decoded block. Its
+    /// `isUnitCommandMovable` member stays Open per member (the `+0x298` list
+    /// is not decoded) and fails by name.
+    fn user_extension(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("getUserExtension")
+            .context("srpgstudio: getUserExtension is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.getUserExtension is {:?}, not Handled",
+            row.status
+        );
+        let session = self.session.borrow();
+        let config = session.project_config()?;
+        crate::script_js::user_extension(&config.user_extension, ctx)
     }
 
     /// `root.querySoundHandle(key)`: a handle naming the key.
@@ -1433,6 +1519,53 @@ mod tests {
             error.to_string().contains("getAllResourceHandle"),
             "an unlisted member fails with its name: {error}"
         );
+        // 06.11b: the two project-config objects answer from the session's
+        // decoded block on every call. Before the data section is read the
+        // member fails by name; with a block set, both objects answer their
+        // declared members.
+        let refused = scope
+            .eval_code("root.getConfigInfo()")
+            .expect_err("the session holds no decoded project block yet");
+        assert!(
+            refused.to_string().contains("project config"),
+            "the refusal names the block: {refused}"
+        );
+        session.borrow_mut().project_config = Some(Ok(fixture_project_config()));
+        let option = scope.eval_code("root.getConfigInfo().isGameOptionOn(0)")?;
+        assert_eq!(option.as_boolean(), Some(true));
+        let max = scope.eval_code("root.getConfigInfo().getMaxValue(2)")?;
+        assert_eq!(max.as_number(), Some(20.0));
+        let title = scope.eval_code("root.getConfigInfo().getWindowTitle().length")?;
+        assert_eq!(title.as_number(), Some(7.0), "the stored NUL stays in the text");
+        let critical = scope.eval_code("root.getUserExtension().getCriticalFactor()")?;
+        assert_eq!(critical.as_number(), Some(105.0));
+        let option = scope.eval_code("root.getUserExtension().isUserOptionOn(0)")?;
+        assert_eq!(option.as_boolean(), Some(true));
         Ok(())
+    }
+
+    /// The 06.11b fixture: distinct words so an answer proves its field, plus a
+    /// stored title with the trailing NUL the retail loader keeps.
+    fn fixture_project_config() -> ProjectConfig {
+        let mut words = [0u32; crate::project::EXTENSION_WORD_COUNT];
+        for (index, word) in words.iter_mut().enumerate() {
+            *word = 100 + index as u32;
+        }
+        ProjectConfig {
+            structure_offset: 0,
+            window_title: "Window\0".to_string(),
+            game_title: "Game".to_string(),
+            staff_roll_string: String::new(),
+            other_texts: [String::new(), String::new(), String::new()],
+            game_options: [1, 0, 1, 0, 0, 1, 0, 1],
+            max_values: [999999, 999999, 20, 8, 250, 200, 50],
+            max_parameters: [9999, 999, 999, 999, 999, 999, 999, 999, 99, 99, 30],
+            battle_values: [5, 1, 40, 20],
+            resolution_index: 1,
+            user_extension: crate::project::UserExtension {
+                voice_category_name: "Voice".to_string(),
+                words,
+            },
+        }
     }
 }
