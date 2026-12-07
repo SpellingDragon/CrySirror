@@ -635,3 +635,54 @@ Evidence:
   the prologue's `0x488ad8` load is reached from the intro row (the session
   circuit is not fully proven); the meanings of the effect-object words
   `0xc4bdffc`, `0xc4be048` and `0xc4be050` beyond their recording.
+
+## 12. Delivery item matrix (08.19, 2026-12-07)
+
+The nine remaining delivery items, each decided once against the installed
+binary (read-only bytes + `objdump -d`, LLVM, PE32 i386, 926,720 B; the program
+is never executed). Items 1–3 are absences with their evidence and a rerun
+command, items 4–9 are present and carry the state of their recovery. `quicksave`/
+`quickload` are one row because they share one finding. Code addresses below are
+the objdump addresses (VA = RVA + 0x400000); the design section quotes the RVAs.
+
+| # | Item | Verdict | Evidence |
+| --- | --- | --- | --- |
+| 1 | quicksave / quickload | **absent** | The window procedure (`0x4448a0`) handles only `WM_KEYDOWN`/`WM_KEYUP` for Shift/Ctrl/Alt (`VK 0x10`/`0x11`/`0x12`, physical `0xA0`–`0xA5`, `0x444a1a`–`0x444bb1`) and `WM_MOUSEWHEEL` (`0x20A`, `0x444c89`); the per-frame poll (`0x425b20`) reads only `VK_LBUTTON`/`VK_RBUTTON`/`VK_MBUTTON` (`0x425bc1`/`0x425bf9`/`0x425c2a`). No F5/F9/ESC branch or poll site exists (the 15-site inventory is `input::POLL_SITES`). The delivery steps map onto the DATA screen's save/load (item 4 of the bar). |
+| 2 | backlog | **absent** | The story object `0xC4CF388` carries only the current pointers: name `+0x10`, line `+0x14` (store @ `0x43cb5f`), choice labels `+0x18`/`+0x1c`/`+0x20`/`+0x24`/`+0x28`. The line-pointer word `0xc4cf39c` has exactly 8 references (1 write, 7 reads: the two draw bodies and the story body), with no ring buffer or append. The story body (`0x436bd0`–`0x439130`) reads no wheel byte (`0x4a3ff7`/`0x4a3ff8`), no right press (`0x4a3ff2`) and no other key byte; the wheel readers are the boot/DATA/ward-screen/title bodies only. |
+| 3 | auto | **absent** | The line advance is exclusively the confirm mask `0x438f47`–`0x438f69`: the Ctrl key-up bytes `0x4a3d8a`/`0x4a3d8b`, the left press byte `0x4a3ff1` and the key latch `0x4a3df5`. No mode flag, timer or per-tick counter advances the script, and the window procedure has no key or button to toggle one (rows 1/2). |
+| 4 | skip | **present, implemented** | Ctrl key-up fills the revealed count to the line length (`0x438f0b`–`0x438f3f`) and the same bytes are a confirm (`0x438f47`). The port presents whole lines, so the Ctrl release is the confirm (`adapter::Stage::poll_input`, `buttons::CTRL`). |
+| 5 | config | **present, implemented** | Settings body update `0x42ec50`, draw `0x42f7a0`. Entries: command-bar slot 5 (`0x42a340` tests hover word 6; `0x42a3aa` stores screen state `0x15`; erratum to 08.16's "no dispatch") and title item 3 (menu state 4 @ `0x444095`). Words: `system.dat` slot 1 two-state (`0xc4ceaa4`), slots 2–4 volume 0..=100 (`0xc4ceaa8`); reset 80; three gain pairs `value/100`; geometry and `se` feedback sites pinned in `crate::settings`. Persistence difference: the native rewrites `system\system.dat` (1,044 B @ RVA `0x2ed6f`); the port keeps the words in the live `SystemTable` (snapshots carry it) and never writes the asset mount. |
+| 6 | return_title | **present, implemented** | In-game settings: bottom-right button (arms @ `0x2f61c`, game mode only @ `0x2f2ee`) then the left button confirms (`0x2f4e1`–`0x2f4f9`: controller state 2, destination 0); the controller's post-fade switch stores screen mode 1 and clears the script state and title object (`0x40818f`–`0x408206`). A scripted end path exists too (game screen state `0x12`, fade `0x42b6dc`–`0x42b74c`), inside the unrecovered scene flow. The port runs the navigation through `Screens::enter_title`; the native fade is the deferred transition render. |
+| 7 | choice | **present, partially implemented** | Kinds 6–9 decode as 2–5 label records (08.18a). The hit loop (`0x4387de` kind 7; `0x438c31` kind 9) tests `x in [287.5, 992.5]` (`0x76d94`/`0x477010`), rows `y = 160 + 90 i +/- 35` (`0x76c9c`/`0x76c14`/`0x76b64`), stores the 1-based hover at `obj+0x8c`, and dispatches each option through a hard-coded per-page action (`0x4897b0`, `0x48ade8`, `0x48b2b0`, `0x488100`, `0x48fe70`, `0x48ff90`, `0x492348`, `0x494bc8`, `0x493f50`, `0x496380`, `0x49d010`, `0x49f788` — loading another script page or a controller destination). The per-page action table is unrecovered and the intro chain carries no 6–9 record, so a choice step stays the named `Open` of `dialogue-sequencing` (record RVA carried). |
+| 8 | page | **present, implemented** | The boundary test `0x438f6f` (`cmp …,0x16`) calls the page scheduler `0x4315a0` with the current page base; a loaded page reopens from the same bytes (08.18b). No page-back input exists: the story body reads no wheel or right press (row 2). The remaining ~200 page-base keys stay the named `Open` of `dialogue-sequencing`. |
+| 9 | transition | **present, partially implemented** | Page rows write `0xC4BDF6C` (measured values 1…0x12; intro 1 and 0x10) plus the overlay quad `0xC4BE030/0x34/0x3C/0x48/0x50`; the ward screens gate input on transition 3 (`0x415284`) and 0x0f/0x10 (`0x419211`, `0x4168fd`), and the transition render body (`0x425e80` region) reads its state word `0xC4BC300`. The port records the scheduler's effect words (08.18b); the transition renderer and its fade families stay named deferred. Transitions have no trigger input — they gate or dismiss clicks. |
+
+Rerun commands:
+
+```
+EXE="$HOME/Downloads/cabi-被隔离的人们-解压/M/07/game.exe"
+objdump -d --start-address=0x4448a0 --stop-address=0x444d40 "$EXE" | grep -oE 'pushl?\s+\$0x(1|2|4|a[0-5])' | sort | uniq -c   # the only polled keys
+objdump -d --start-address=0x425b20 --stop-address=0x425c60 "$EXE" | grep -oE 'pushl?\s+\$0x(1|2|4)'                                # the three mouse buttons
+objdump -d --start-address=0x436bd0 --stop-address=0x439130 "$EXE" | grep -cE '4a3ff[278]'   # 0: the story body reads no wheel/right byte
+objdump -d --start-address=0x436bd0 --stop-address=0x439130 "$EXE" | grep -cE '4a3d8[ab]|4a3ff1|4a3df5'  # the confirm mask only
+objdump -d --start-address=0x42a330 --stop-address=0x42a3d0 "$EXE"   # slot 5 -> state 0x15 @ 0x42a3aa
+objdump -d --start-address=0x408180 --stop-address=0x408210 "$EXE"   # destination 0 -> mode 1 (title)
+objdump -d --start-address=0x42ec50 --stop-address=0x42f7a0 "$EXE"   # settings body
+objdump -d --start-address=0x4387b0 --stop-address=0x438f80 "$EXE"   # choice hit loop + per-page actions
+python3 - "$EXE" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+e = struct.unpack_from('<I', b, 0x3c)[0]
+n = struct.unpack_from('<H', b, e + 6)[0]
+o = e + 24 + struct.unpack_from('<H', b, e + 20)[0]
+lo, hi = 0x4c000, 0x4c000 + 0x2d266
+for rva in (0x76d94, 0x76c9c, 0x76c14, 0x76b64, 0x76bc4, 0x76d7c, 0x76b30, 0x76e30, 0x76ff0):
+    off = 0x4a800 + (rva - lo)
+    print(hex(rva), struct.unpack_from('<f', b, off)[0])
+PY
+cd /tmp/wt-integration && cargo test -p crysirror-pasture --release --test game 2>&1 | tee /tmp/p2a-pri-game19.log | tail -1; grep -q 'test result: ok' /tmp/p2a-pri-game19.log && grep -qE '^test pasture_settings_(volume_sliders_follow_native_geometry|confirm_returns_title|miss_changes_nothing) \.\.\. ok' /tmp/p2a-pri-game19.log
+```
+
+The settings values, the choice hit rectangles and the destination-0 switch are
+established by these byte reads and by the synthetic fixtures of
+`tests/game.rs`; no frame of the original program was observed.

@@ -34,6 +34,10 @@ use crysirror_pasture::{
     render::{NATIVE_FACE, PicTable, Scene},
     rules::{self, CountingHook, GameState},
     save::{self, SaveBlob, Slot},
+    settings::{
+        self, Settings, SettingsMode, SettingsOutcome, RADIO_SLOT, RESET_VALUE, SLIDER_MINUS_X,
+        SLIDER_Y, TRACK_LEFT, TRACK_RIGHT, VOLUME_MAX, VOLUME_SLOT,
+    },
     title::{
         self, DataDialog, DataDirection, DataOutcome, DataPointer, DataScreen, SlotList,
         NO_DATA, SCROLLBAR_BOX, TOP_MAX, VISIBLE_ROWS,
@@ -458,11 +462,14 @@ fn pasture_game_menu_opens_save_screen() {
     // 4's band under either reading of the design prose.
     assert_eq!(bar.hit(1207, 443), Some(4));
 
-    // Slot 4 is the DATA entry (`0x42a2b8`); the six-slot loop names slots 0–3
-    // and leaves slot 5 without dispatch.
+    // Slot 4 is the DATA entry (`0x42a2b8`); slots 0–3 stay unrecovered and
+    // the sixth arm after the loop opens the settings screen (08.19).
     let data_item = CommandItem::from_index(4).unwrap();
     assert_eq!(data_item.dispatch().unwrap(), Some(CommandDispatch::Data));
-    assert_eq!(CommandItem::from_index(5).unwrap().dispatch().unwrap(), None);
+    assert_eq!(
+        CommandItem::from_index(5).unwrap().dispatch().unwrap(),
+        Some(CommandDispatch::Settings)
+    );
 
     // The screen machine: entering the game starts on the map screen, the bar
     // click opens the DATA screen in the save direction.
@@ -634,8 +641,12 @@ fn pasture_game_menu_unknown_item_fails_by_name() {
         assert!(text.contains("0x42a0d0"), "{text}");
         assert!(text.contains(&format!("state {}", index + 4)), "{text}");
     }
-    // Slot 5 has no dispatch; slot 4 is the DATA entry.
-    assert_eq!(CommandItem::from_index(5).unwrap().dispatch().unwrap(), None);
+    // Slot 5 opens the settings screen (design 08.19: the sixth arm after the
+    // six-slot loop stores state 0x15 @ 0x42a3aa); slot 4 is the DATA entry.
+    assert_eq!(
+        CommandItem::from_index(5).unwrap().dispatch().unwrap(),
+        Some(CommandDispatch::Settings)
+    );
     assert_eq!(
         CommandItem::from_index(4).unwrap().dispatch().unwrap(),
         Some(CommandDispatch::Data)
@@ -964,4 +975,249 @@ fn pasture_save_system_slot_word_tracks_write() {
     let files = host.save.lock().unwrap();
     assert!(files.writes.iter().all(|(mount, _, _)| *mount == Mount::Save));
     assert!(files.removes.iter().all(|name| name.ends_with(".sav")));
+}
+
+// -- the settings screen (design 08.19) --------------------------------------
+
+#[test]
+fn pasture_settings_volume_sliders_follow_native_geometry() {
+    // The recovered geometry: radio centres x = 647 + 247 i with half-width
+    // 88 and band 184..222 (0x76f38/0x76d5c/0x76c0c/0x76cc4/0x76d24); slider
+    // rows y = 270 + 65 i with half-height 20 (0x76d7c/0x76bc4/0x76b30) and
+    // -/+ at x = 375/945 (0x76e10/0x76ed8); track 409..911 (0x76e30/0x76ff0).
+    assert_eq!(settings::UPDATE_RVA, 0x2ec50, "settings update body");
+    assert_eq!(settings::DRAW_RVA, 0x2f7a0, "settings draw body");
+    assert_eq!(
+        (settings::RADIO_X, settings::RADIO_STEP, settings::RADIO_HALF),
+        (647, 247, 88),
+        "0x76f38/0x76d5c/0x76c0c"
+    );
+    assert_eq!(
+        (settings::RADIO_TOP, settings::RADIO_BOTTOM),
+        (184, 222),
+        "0x76cc4/0x76d24"
+    );
+    assert_eq!(
+        (settings::SLIDER_Y, settings::SLIDER_STEP, settings::SLIDER_HALF),
+        (270, 65, 20),
+        "0x76d7c/0x76bc4/0x76b30"
+    );
+    assert_eq!(
+        (settings::SLIDER_MINUS_X, settings::SLIDER_PLUS_X),
+        (375, 945),
+        "0x76e10/0x76ed8"
+    );
+    assert_eq!(
+        (settings::TRACK_LEFT, settings::TRACK_RIGHT),
+        (409, 911),
+        "0x76e30/0x76ff0"
+    );
+    assert_eq!(
+        (settings::BUTTON_X, settings::BUTTON_STEP, settings::BUTTON_HALF),
+        (752, 200, 96),
+        "0x76f9c/0x76cec/0x76c24"
+    );
+    assert_eq!(
+        (settings::BUTTON_TOP, settings::BUTTON_BOTTOM),
+        (591 - 70, 591),
+        "0x76ea4/0x76ef4"
+    );
+    assert_eq!(RESET_VALUE, 0x50, "0x2f3c2");
+    assert_eq!(VOLUME_MAX, 0x64, "0x2efb9");
+
+    let mut table = SystemTable::parse(&synthetic_system()).unwrap();
+    // The installed blob's slots 0..4 are zero; the radio and volumes start
+    // at zero and the radio word is slot 1 (0xc4ceaa4), volumes slots 2..4.
+    let mut config = Settings::from_table(&table).unwrap();
+    assert_eq!(config.radio(), 0);
+    assert_eq!(config.volumes(), [0, 0, 0]);
+
+    // The minus button at volume 0 is guarded out (0x2eeb8: only above 0).
+    let miss_guard = config.update(&press(SLIDER_MINUS_X, SLIDER_Y), SettingsMode::Game);
+    assert!(!miss_guard.changed);
+    assert_eq!(config.volumes(), [0, 0, 0]);
+
+    // The plus button steps by 10 (0x2ef2f) and clamps at 100 (0x2efb9).
+    for step in 1..=VOLUME_MAX / 10 {
+        let update = config.update(&press(SLIDER_MINUS_X + 570, SLIDER_Y), SettingsMode::Game);
+        assert!(update.left_hit, "the + button is a screen rectangle");
+        assert_eq!(update.se_site, Some(settings::SLIDER_SE_SITE), "0x2ef10");
+        assert_eq!(update.voice_site, None, "slider 0 has no sample");
+        assert_eq!(config.volumes()[0], step * 10);
+    }
+    let clamp = config.update(&press(SLIDER_MINUS_X + 570, SLIDER_Y), SettingsMode::Game);
+    assert!(!clamp.changed, "100 + 10 is guarded out");
+    assert_eq!(config.volumes()[0], 100);
+    assert_eq!(config.gain_milli(0), 1000, "value / 100 = 1.0");
+
+    // The track maps the click x to 0..=100 while the left button is held
+    // (0x2f13b-0x2f14f); the row centre y selects the se slider (row 1 at 335).
+    // First give row 1 a nonzero word so the track move changes it.
+    config
+        .update(&press(settings::SLIDER_PLUS_X, SLIDER_Y + settings::SLIDER_STEP), SettingsMode::Game);
+    assert_eq!(config.volumes()[1], 10);
+    let row = SLIDER_Y + settings::SLIDER_STEP;
+    let left = config.update(
+        &DataPointer {
+            x: TRACK_LEFT,
+            y: row,
+            left_down: true,
+            ..DataPointer::default()
+        },
+        SettingsMode::Game,
+    );
+    assert!(left.changed);
+    assert_eq!(config.volumes()[1], 0, "(409 - 409) / 502 * 100 = 0");
+    let right = config.update(
+        &DataPointer {
+            x: TRACK_RIGHT,
+            y: row,
+            left_down: true,
+            ..DataPointer::default()
+        },
+        SettingsMode::Game,
+    );
+    assert!(right.changed);
+    assert_eq!(config.volumes()[1], 100, "(911 - 409) / 502 * 100 = 100");
+    assert_eq!(right.se_site, Some(settings::TRACK_SE_SITE), "0x2f175");
+    assert_eq!(
+        right.voice_site,
+        Some(settings::TRACK_VOICE_SITE),
+        "slider 1 replays sound\\voice\\1.wav (0x2f1d7)"
+    );
+    assert_eq!(settings::track_value(660), 50, "the track centre is 50");
+
+    // The five words live in the live table: slots 1..4 only.
+    config.write_words(&mut table).unwrap();
+    assert_eq!(table.word(RADIO_SLOT).unwrap(), 0);
+    assert_eq!(table.word(VOLUME_SLOT).unwrap(), 100);
+    assert_eq!(table.word(VOLUME_SLOT + 1).unwrap(), 100);
+    assert_eq!(table.word(VOLUME_SLOT + 2).unwrap(), 0);
+    assert_eq!(table.word(VOLUME_SLOT + 3).unwrap(), 0, "slot 5 stays untouched");
+}
+
+#[test]
+fn pasture_settings_confirm_returns_title() {
+    let mut table = SystemTable::parse(&synthetic_system()).unwrap();
+    table.set_word(RADIO_SLOT, 1).unwrap();
+    let mut config = Settings::from_table(&table).unwrap();
+    assert_eq!(config.radio(), 1, "the two-state word rides slot 1");
+
+    // Radio 0 sets the word to 0 (0x2ecf2-0x2ed30); a repeated click is a
+    // no-op besides the hover and the se replay.
+    let radio = config.update(&press(settings::RADIO_X, 200), SettingsMode::Game);
+    assert!(radio.changed);
+    assert_eq!(config.radio(), 0);
+    let again = config.update(&press(settings::RADIO_X, 200), SettingsMode::Game);
+    assert!(!again.changed);
+
+    // The bottom-right button exists only in game mode (0x2f2ee); pressing it
+    // arms the confirmation flag (0x2f61c) without an outcome.
+    let arm_point = (settings::BUTTON_X + settings::BUTTON_STEP, 556);
+    let title_arm = config.update(&press(arm_point.0, arm_point.1), SettingsMode::Title);
+    assert_eq!(title_arm.outcome, None, "title mode skips the right button");
+    assert!(!title_arm.left_hit, "and does not report a hit");
+    let arm = config.update(&press(arm_point.0, arm_point.1), SettingsMode::Game);
+    assert_eq!(arm.outcome, None);
+    assert_eq!(arm.se_site, Some(settings::BUTTON_SE_SITE), "0x2f39e");
+
+    // The left button confirms (0x2f4e1-0x2f4f9 -> destination 0).
+    let confirm = config.update(
+        &press(settings::BUTTON_X, 556),
+        SettingsMode::Game,
+    );
+    assert_eq!(confirm.outcome, Some(SettingsOutcome::ReturnTitle));
+    assert_eq!(confirm.se_site, Some(settings::CONFIRM_SE_SITE), "0x2f4cc");
+
+    // The title side confirms into a close: arm on the right is unreachable,
+    // so the flag is set through the game mode and then read as title mode.
+    let mut config = Settings::from_table(&table).unwrap();
+    config.update(&press(arm_point.0, arm_point.1), SettingsMode::Game);
+    let close = config.update(&press(settings::BUTTON_X, 556), SettingsMode::Title);
+    assert_eq!(close.outcome, Some(SettingsOutcome::Close));
+
+    // The close box leaves with se 2 (0x2f5f1); a right click leaves silently
+    // (0x2f6ec).
+    let mut config = Settings::from_table(&table).unwrap();
+    let close = config.update(
+        &press(settings::CLOSE_BOX.x + 1, settings::CLOSE_BOX.y + 1),
+        SettingsMode::Game,
+    );
+    assert_eq!(close.outcome, Some(SettingsOutcome::Close));
+    assert_eq!(close.se_site, Some(settings::CLOSE_SE_SITE), "0x2f5f1");
+    let right = config.update(
+        &DataPointer {
+            x: 640,
+            y: 360,
+            right_pressed: true,
+            ..DataPointer::default()
+        },
+        SettingsMode::Game,
+    );
+    assert_eq!(right.outcome, Some(SettingsOutcome::Close));
+    assert_eq!(right.se_site, None, "the right path skips the replay");
+
+    // The screen machine carries the words and drops the screen on the mode
+    // switches: the game close stores the map screen, the title close clears
+    // the title object, and entering the title clears the screen.
+    let mut screens = Screens::new();
+    screens.enter_game();
+    let config = Settings::from_table(&table).unwrap();
+    screens.open_settings(config);
+    assert!(screens.settings().is_some());
+    assert!(screens.close_settings());
+    assert_eq!(screens.game_screen(), GameScreen::Map);
+    assert!(screens.settings().is_none());
+    screens.open_settings(Settings::from_table(&table).unwrap());
+    screens.enter_title();
+    assert!(screens.settings().is_none(), "enter_title drops the screen");
+    assert_eq!(screens.screen(), Screen::Title);
+}
+
+#[test]
+fn pasture_settings_miss_changes_nothing() {
+    let mut table = SystemTable::parse(&synthetic_system()).unwrap();
+    table.set_word(RADIO_SLOT, 1).unwrap();
+    table.set_word(VOLUME_SLOT, 40).unwrap();
+    table.set_word(VOLUME_SLOT + 1, 50).unwrap();
+    table.set_word(VOLUME_SLOT + 2, 0).unwrap();
+    table.set_word(7, 0xdead_beef).unwrap();
+    let before = table.clone();
+    let mut config = Settings::from_table(&table).unwrap();
+
+    // Points between the radio band, the slider rows and the bottom buttons,
+    // and outside every rectangle, all miss (the native comiss/jb pairs are
+    // inclusive only inside their own bands; the row bands are
+    // 250..290/315..355/380..420).
+    for (x, y) in [
+        (500, 150),
+        (500, 300),
+        (500, 450),
+        (200, 556),
+        (1200, 556),
+        (640, 660),
+    ] {
+        let update = config.update(&press(x, y), SettingsMode::Game);
+        assert_eq!(update.outcome, None, "({x},{y})");
+        assert!(!update.left_hit, "({x},{y})");
+        assert!(!update.changed, "({x},{y})");
+        assert_eq!(update.se_site, None, "({x},{y})");
+    }
+    assert_eq!(config.volumes(), [40, 50, 0], "a miss keeps the words");
+    config.write_words(&mut table).unwrap();
+    for slot in 0..data::SLOT_COUNT {
+        let same = before.word(slot).unwrap() == table.word(slot).unwrap();
+        assert!(same, "slot {slot} changed by a miss");
+    }
+    assert_eq!(table.word(7).unwrap(), 0xdead_beef, "unnamed slots ride verbatim");
+
+    // A corrupt word is carried, not clamped by the reader: the body clamps
+    // only on change (0x2efb9), so the screen must not rewrite it; the gain
+    // conversion caps at the shared model's 1000.
+    table.set_word(VOLUME_SLOT, 0xffff_ffff).unwrap();
+    let corrupt = Settings::from_table(&table).unwrap();
+    assert_eq!(corrupt.volumes()[0], 0xffff_ffff);
+    assert_eq!(corrupt.gain_milli(0), 1000);
+    corrupt.write_words(&mut table).unwrap();
+    assert_eq!(table.word(VOLUME_SLOT).unwrap(), 0xffff_ffff);
 }

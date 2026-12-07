@@ -182,7 +182,8 @@ pub struct TextStyle {
 /// `0x41e00000` = 28.0 px pushed at RVA `0x1f0d5`/`0x1f128`.
 pub const DIALOGUE_SITE: u32 = 0x1ed90;
 
-/// One DATA-screen text draw site (body `0x424270`).
+/// One screen text draw site (DATA body `0x424270`; the settings body
+/// `0x42f7a0` shares the literal+colour helper for its volume values).
 ///
 /// The screen formats its row labels through two `wsprintfW` sites, prints the
 /// empty-record marker from a literal, and draws the label-table texts (action
@@ -223,6 +224,10 @@ pub const DATA_TEXT_SITES: &[TextSite] = &[
     TextSite {
         name: "data-dialog-button",
         rva: 0x424b1b,
+    },
+    TextSite {
+        name: "settings-volume-value",
+        rva: 0x30635,
     },
 ];
 

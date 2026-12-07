@@ -110,8 +110,9 @@ those bytes into the port's `GameState` is the residual scope.
   segments 0/1 and the five bar segments 3–7, and the game (2) draws the
   `DAY   %d` HUD. The title menu maps hits at `x in [902,1152]` and `y`
   within `+/-30` of `238 + 85i`; item 0 starts or resumes, item 1 opens the
-  DATA list, and item 4 halts the session. Items 2 (gallery) and 3 (settings)
-  are named `Open` failures: their screens are not recovered. The menu labels
+  DATA list, item 3 opens the settings screen (menu state 4, `0x444095`) and
+  item 4 halts the session. Item 2 (gallery) is a named `Open` failure: the
+  screen is not recovered. The menu labels
   are bar textures (no text is stored), the `V1.01` version text is not drawn
   (its literal+colour text family is not one of the ported `wsprintfW` sites),
   and arrow-key navigation is not driven because the program polls no arrow
@@ -138,15 +139,31 @@ those bytes into the port's `GameState` is the residual scope.
   when the deleted record was the tracked one (`0x430b60`, `0x4310be`). All
   writes stay on `Mount::Save`. Still `Open` or deferred: the screen's own
   container art (`pic\menu\{sys,ward,item}.tad`), the two unnamed record
-  fields (`+0` `%d` at x 225 and `+0x18` `%d%%` at x 370, not interpreted),
-  and the settings screen behind game state `0x15`.
+  fields (`+0` `%d` at x 225 and `+0x18` `%d%%` at x 370, not interpreted).
+- The settings screen (`0x42ec50` update, `0x42f7a0` draw; `crate::settings`)
+  edits the five `system.dat` words the body owns: the two-state radio word at
+  slot 1 (`0xc4ceaa4`) and the three volume words at slots 2–4
+  (`0xc4ceaa8`, 0..=100, reset 80). The volumes apply as shared-mixer gains
+  (`value / 100` on the bgm/se/voice channels) and each control replays its
+  measured `se`/voice site. A confirmed in-game return carries the
+  controller's destination 0 to `Screens::enter_title` — the native
+  return-to-title path (`0x40818f`–`0x408206`); the native black fade around
+  that switch is the deferred transition render (known difference). The
+  native writes the 1,044-byte blob back to `system\system.dat`; the port
+  keeps the words in the live table (snapshots carry it) and never writes the
+  asset mount — a recorded difference. The screen's container art
+  (`pic\menu\{sys,item,map}.tad`) is not drawn; only the three value texts sit
+  at their measured boxes (`(836, row - 20, 200, 40)`, 24 px).
 - The game command bar (`0x42a0d0` update, `0x42bf10` draw; `pic\menu\map.tad`
   at RVA `0x76398`) has the six measured slots
   (`x in [1168,1246]`, `y = 135 + 82i +/- 39`, hover word `0xc4bdf88`
   1-based): the hovered slot draws highlight segment 6 and the icons are
   segments `7 + i`. Slot 4 opens the DATA screen in the save direction; slots
   0–3 store game states 4–7 whose screens are unrecovered and fail by name;
-  slot 5 has no dispatch (`0x42a286`). Deferred art variants without a
+  slot 5 opens the settings screen (the sixth arm after the SIX-slot loop,
+  `cmp [esi+0x30],6` @ `0x42a340`, store `0x42a3aa`; 08.19 corrects the
+  earlier "no dispatch" reading of `0x42a286`, which is slot 4's own arm).
+  Deferred art variants without a
   behaviour of their own: the hovered icon's segment `13 + i` (`0x42c27d`),
   the per-slot alert badge segment `0x2b` (`0x42c3b4`) and the hovered
   tooltip from the label table (`0x4a348c`). The design prose's `115`/`573`

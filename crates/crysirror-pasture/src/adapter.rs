@@ -36,8 +36,17 @@
 //!   `0x42bf10` draw) with its `map.tad` highlight and icons; slot 4 opens the
 //!   same DATA screen in the save direction (`0x42a2b8`), whose confirmations
 //!   write, load or clear one record through the client Save mount (design
-//!   08.16). The bar runs before the dialogue advance and is drawn on every
-//!   game frame while `dialogue-sequencing` is open (README delivery bridge).
+//!   08.16); slot 5 opens the settings screen (`0x42a3aa` stores screen state
+//!   `0x15`, design 08.19). The bar runs before the dialogue advance and is
+//!   drawn on every game frame while `dialogue-sequencing` is open (README
+//!   delivery bridge).
+//! - **settings** — the settings body (`0x42ec50` update, `0x42f7a0` draw,
+//!   [`crate::settings`]) edits the five `system.dat` words (slot 1 two-state,
+//!   slots 2–4 volume 0..=100) and applies them as shared-mixer gains; a
+//!   confirmed in-game return hands the controller's destination 0 through
+//!   [`Screens::enter_title`] (the native fade itself is the deferred
+//!   transition render). The title's item 3 opens the same screen in menu
+//!   state 4 (`0x444095`).
 //! - **render** — the `DAY   %d` HUD line through the shared text layout and the
 //!   shared scene commands, one submitted frame per admitted tick.
 //! - **audio** — the three native channel groups are the port's mixer channels;
@@ -70,6 +79,7 @@ use crate::{
     },
     rules::{self, DayChange, GameState, OpenRecordHook, RecordHook, HUD_DAY_FORMAT},
     save::{self, SaveBlob, Slot},
+    settings::{Settings, SettingsMode, SettingsOutcome, SettingsUpdate},
     story::{read_text_by_id, read_text_run, ScriptPage, Story, Style, INTRO_SCENE_RVA},
     text::{self, TextTable},
     title::{DataDirection, DataOutcome, DataPointer, DataScreen, SlotList, TitleItem, TitleScreen},
@@ -322,6 +332,7 @@ pub struct Screens {
     game: GameScreen,
     bar: CommandBar,
     data: Option<DataScreen>,
+    settings: Option<Settings>,
     halted: bool,
 }
 
@@ -340,6 +351,7 @@ impl Screens {
             game: GameScreen::Map,
             bar: CommandBar::new(),
             data: None,
+            settings: None,
             halted: false,
         }
     }
@@ -362,6 +374,16 @@ impl Screens {
     /// The open DATA screen, for mutation.
     pub fn data_mut(&mut self) -> Option<&mut DataScreen> {
         self.data.as_mut()
+    }
+
+    /// The open settings screen, if any.
+    pub fn settings(&self) -> Option<&Settings> {
+        self.settings.as_ref()
+    }
+
+    /// The open settings screen, for mutation.
+    pub fn settings_mut(&mut self) -> Option<&mut Settings> {
+        self.settings.as_mut()
     }
 
     /// The game screen-state word (`0xc4bdf5c`).
@@ -417,19 +439,25 @@ impl Screens {
 
     /// The boot mode's terminal store: `mov dword ptr [0xc4bc2ec], 1` at
     /// `0x41341`, followed by clearing the title object with `0x407190`
-    /// (`0x4134b`).
+    /// (`0x4134b`). The controller's destination-0 switch reaches the same
+    /// state after its fade (`0x40818f`–`0x408206`), which is the in-game
+    /// return-to-title path (design 08.19); both leave the DATA and settings
+    /// screens.
     pub fn enter_title(&mut self) {
         self.screen = Screen::Title;
         self.title.clear();
+        self.data = None;
+        self.settings = None;
     }
 
     /// The game stores (`0x408381`, `0x408578`): enter the game with the map
-    /// screen (`0xc4bdf5c = 0`) and leave the DATA screen.
+    /// screen (`0xc4bdf5c = 0`) and leave the DATA and settings screens.
     pub fn enter_game(&mut self) {
         self.screen = Screen::Game;
         self.game = GameScreen::Map;
         self.bar.clear();
         self.data = None;
+        self.settings = None;
     }
 
     /// The exit item (`0x4440fe`: `exit(0)`).
@@ -469,6 +497,27 @@ impl Screens {
     pub fn open_game_data(&mut self, data: DataScreen) {
         self.game = GameScreen::Data;
         self.data = Some(data);
+    }
+
+    /// The settings entries (`0x42a3aa` for the game, `0x444095` for the title
+    /// menu state 4): open the settings screen on the live words.
+    pub fn open_settings(&mut self, settings: Settings) {
+        self.settings = Some(settings);
+    }
+
+    /// The settings close path (`0x2f67b`/`0x2f726`/`0x2f707`): leave the
+    /// screen. In the game the native stores screen state 0 and clears the bar
+    /// hover; on the title side it clears the title object (menu state back to
+    /// the menu).
+    pub fn close_settings(&mut self) -> bool {
+        let open = self.settings.take().is_some();
+        if self.screen == Screen::Game {
+            self.game = GameScreen::Map;
+            self.bar.clear();
+        } else {
+            self.title.clear();
+        }
+        open
     }
 
     /// The DATA screen's close path (`0x424232`/`0x42424d`): leave the screen,
@@ -614,12 +663,16 @@ impl PastureVm {
         if budget == 0 {
             return Ok(VmYield::BudgetExhausted);
         }
-        // Input priority: the game's command bar and the shared DATA screen run
-        // before the dialogue advance, so a click that hits their rectangles
-        // does not also consume a script line (design 08.16 section 4).
+        // Input priority: the game's command bar, the shared DATA screen and
+        // the settings screen run before the dialogue advance, so a click that
+        // hits their rectangles does not also consume a script line (design
+        // 08.16 section 4).
         let mut input = input;
         match screens.screen() {
             Screen::Game => route_game_ui(host, self.client, machine, screens, &mut input)?,
+            Screen::Title if screens.settings().is_some() => {
+                route_title_settings(host, self.client, machine, screens, &mut input)?
+            }
             Screen::Title if screens.data().is_some() => {
                 route_title_data(host, self.client, machine, screens, &mut input)?
             }
@@ -639,9 +692,10 @@ impl PastureVm {
             // Mode 0's terminal store; the title frame starts next tick.
             Screen::Boot => screens.enter_title(),
             Screen::Title => {
-                if screens.data().is_some() {
-                    // The DATA screen's input ran before the tick; a present
-                    // screen still owns the frame.
+                if screens.data().is_some() || screens.settings().is_some() {
+                    // The DATA and settings screens' input ran before the tick;
+                    // a present screen owns the frame and the title menu is not
+                    // updated (`0x43f05` branches to the screen input).
                 } else if let Some(item) = screens.title_pointer(sampled.pointer, pressed)? {
                     match item {
                         // Item 0 goes through the controller `0x408100`
@@ -663,12 +717,14 @@ impl PastureVm {
                              (controller destination 2 @ 0x444078, screen 0x4082d6, block \
                              0xc4ceec8)"
                         ),
-                        // Item 3: menu state 4 (`0x444095`); the settings screen
-                        // itself is unrecovered.
-                        TitleItem::Settings => bail!(
-                            "Open: the settings screen behind title item 3 is not recovered \
-                             (menu state 4 @ 0x444095)"
-                        ),
+                        // Item 3: menu state 4 (`0x444095`) opens the settings
+                        // screen on the live `system.dat` words (design 08.19).
+                        TitleItem::Settings => {
+                            let settings =
+                                Settings::from_table(machine.hooks().game.system())?;
+                            screens.open_settings(settings);
+                            apply_settings_gains(host, self.client, screens)?;
+                        }
                         // Item 4: `exit(0)` (`0x4440fe`).
                         TitleItem::Quit => screens.halt(),
                     }
@@ -682,7 +738,15 @@ impl PastureVm {
         match screens.screen() {
             Screen::Boot => unreachable!("the boot mode switched to the title above"),
             Screen::Title => {
-                if screens.data().is_some() {
+                if screens.settings().is_some() {
+                    // The settings screen replaces the menu; the title art
+                    // stays behind it and the container art remains the known
+                    // difference of this leaf (README).
+                    screens.title().draw_background(scene, host)?;
+                    if let Some(settings) = screens.settings() {
+                        settings.draw(scene, host)?;
+                    }
+                } else if screens.data().is_some() {
                     // The DATA screen's containers (sys/ward/item art) are the
                     // known difference of this leaf; the title art stays
                     // behind the rows.
@@ -922,7 +986,11 @@ fn draw_hud(
         )?;
     }
     let script_state = u32::from(stage.story.script().is_some());
-    if let Some(data) = screens.data() {
+    if let Some(settings) = screens.settings() {
+        // The settings screen owns the game frame (`0x42b55c` dispatches
+        // state `0x15` to `0x42ec50`; the draw dispatch calls `0x42f7a0`).
+        settings.draw(scene, host)?;
+    } else if let Some(data) = screens.data() {
         data.draw(scene, host, text)?;
     } else if screens.command_bar_gate(script_state) || script_state != 0 {
         screens.bar().draw(scene, host)?;
@@ -952,8 +1020,9 @@ fn consume_pointer(input: &mut InputFrame) {
         | buttons::WHEEL_DOWN);
 }
 
-/// The game's pre-tick input routing: the DATA screen when it is open, else
-/// the command bar's hover and click (`0x423890`, `0x42a0d0`).
+/// The game's pre-tick input routing: the settings screen or the DATA screen
+/// when one is open, else the command bar's hover and click (`0x42ec50`,
+/// `0x423890`, `0x42a0d0`).
 fn route_game_ui(
     host: &mut dyn HostServices,
     client: ClientId,
@@ -961,6 +1030,18 @@ fn route_game_ui(
     screens: &mut Screens,
     input: &mut InputFrame,
 ) -> Result<()> {
+    if screens.settings().is_some() {
+        let pointer = data_pointer(input);
+        let update = screens
+            .settings_mut()
+            .expect("the settings screen is open")
+            .update(&pointer, SettingsMode::Game);
+        apply_settings_update(host, client, machine, screens, update)?;
+        if update.left_hit || update.outcome.is_some() {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
     if screens.data().is_some() {
         let pointer = data_pointer(input);
         let update = screens
@@ -986,7 +1067,7 @@ fn route_game_ui(
         return Ok(());
     }
     // The command bar's hover is stored every frame; a left press on a slot is
-    // dispatched there and consumed, including slot 5 (no dispatch).
+    // dispatched there and consumed, including slot 5 (settings).
     let hit = screens
         .bar_mut()
         .pointer(input.pointer_x, input.pointer_y);
@@ -996,6 +1077,13 @@ fn route_game_ui(
                 Some(CommandDispatch::Data) => {
                     let list = SlotList::scan(host, client)?;
                     screens.open_game_data(DataScreen::new(list, DataDirection::Save));
+                }
+                Some(CommandDispatch::Settings) => {
+                    // `0x42a3aa`: screen state 0x15 with the settings object
+                    // cleared and the live `system.dat` words loaded.
+                    let settings = Settings::from_table(machine.hooks().game.system())?;
+                    screens.open_settings(settings);
+                    apply_settings_gains(host, client, screens)?;
                 }
                 None => {}
             }
@@ -1044,6 +1132,87 @@ fn route_title_data(
     }
     if update.left_hit {
         input.buttons_pressed &= !buttons::MOUSE_LEFT;
+    }
+    Ok(())
+}
+
+/// The title's pre-tick settings routing (menu state 4, `0x444095`). A close
+/// drops the screen back to the title menu; the game-mode return cannot occur
+/// here because the body skips the bottom-right button outside mode 2
+/// (`cmpl $2, 0xc4bc2ec` @ RVA `0x2f2ee`).
+fn route_title_settings(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    input: &mut InputFrame,
+) -> Result<()> {
+    let pointer = data_pointer(input);
+    let update = screens
+        .settings_mut()
+        .expect("the settings screen is open")
+        .update(&pointer, SettingsMode::Title);
+    apply_settings_update(host, client, machine, screens, update)?;
+    if update.left_hit || update.outcome.is_some() {
+        consume_pointer(input);
+    }
+    Ok(())
+}
+
+/// Apply one settings tick's result: the words, the audio gains, the `se` and
+/// voice feedback sites, and the screen outcome.
+fn apply_settings_update(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    update: SettingsUpdate,
+) -> Result<()> {
+    if update.changed {
+        if let Some(settings) = screens.settings() {
+            settings.write_words(machine.hooks_mut().game.system_mut())?;
+        }
+        apply_settings_gains(host, client, screens)?;
+    }
+    if let Some(site) = update.se_site {
+        audio::trigger(host, client, site, false, SE_GAIN_MILLI)
+            .with_context(|| format!("settings se trigger {site:#06x}"))?;
+    }
+    if let Some(site) = update.voice_site {
+        audio::trigger(host, client, site, false, SE_GAIN_MILLI)
+            .with_context(|| format!("settings voice sample {site:#06x}"))?;
+    }
+    match update.outcome {
+        Some(SettingsOutcome::Close) => {
+            screens.close_settings();
+        }
+        Some(SettingsOutcome::ReturnTitle) => {
+            // Destination 0 (`0xc4bc2f0` @ `0x2f4f9`): the controller's
+            // post-fade switch stores screen mode 1 and clears the script state
+            // and the title object (`0x40818f`–`0x408206`). The native fade is
+            // the deferred transition render (design 08.19); the navigation is
+            // what this leaf carries.
+            machine.hooks_mut().story = Story::new(story_style());
+            screens.enter_title();
+        }
+        None => {}
+    }
+    Ok(())
+}
+
+/// Apply the three volume words as shared-mixer gains (native: value / 100 on
+/// the six channel objects' `+0x30` slot, RVA `0x2efff`/`0x2f02e`).
+fn apply_settings_gains(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    screens: &Screens,
+) -> Result<()> {
+    let Some(settings) = screens.settings() else {
+        return Ok(());
+    };
+    for (index, group) in Group::ALL.into_iter().enumerate() {
+        audio::set_gain(host, client, group, settings.gain_milli(index))
+            .with_context(|| format!("settings volume {} gain", group.dir()))?;
     }
     Ok(())
 }

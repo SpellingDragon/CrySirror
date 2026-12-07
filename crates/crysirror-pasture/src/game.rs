@@ -8,7 +8,7 @@
 //! `+0x20` command-bar gate (`0xc4bdf78`) and `+0x30` command-bar hover
 //! (`0xc4bdf88`, 1-based). The update dispatch `0x42b50a` routes state `0x14`
 //! to `0x423890` (the DATA screen, with `ecx = 0xc4bde84`) and state `0x15` to
-//! the settings body `0x42ec50`, which stays unrecovered.
+//! the settings body `0x42ec50` (design 08.19, [`crate::settings`]).
 //!
 //! * The command bar's update `0x42a0d0` runs while the gate word is 1 and the
 //!   script state is not 1–3 (`0x42b2f9`, `0x42b2a3`); the draw `0x42bf10`
@@ -34,8 +34,11 @@
 //! * Click dispatch `0x42a18c`–`0x42a2c2` by hover value 1..5: slot 0 stores
 //!   screen state 4, slot 1 state 5, slot 2 state 6, slot 3 state 7, slot 4
 //!   **state `0x14`** (the DATA save/load screen, store @ `0x42a2b8`) with the
-//!   DATA object reset to save direction 0 (`0x42a2c2`–`0x42a324`); slot 5 has
-//!   no dispatch (`cmp eax,5` / `jne` @ `0x42a286`/`0x42a289`).
+//!   DATA object reset to save direction 0 (`0x42a2c2`–`0x42a324`). The sixth
+//!   slot's arm sits after the six-slot loop (`cmp [esi+0x30], 6` @ `0x42a340`):
+//!   a left press with hover word 6 stores **state `0x15`** (the settings
+//!   screen) at `0x42a3aa` and clears the settings object's 0x4c-byte blocks
+//!   (`0x42a38d`–`0x42a3d0`; design 08.19).
 //! * No quick save/load exists: the window procedure polls only the three
 //!   modifiers (`0x444a1a`–`0x444b9d`) and the three mouse buttons
 //!   (`0x425bc1`/`0x425bf9`/`0x425c2a`); the image imports no other key-state
@@ -91,7 +94,7 @@ pub enum GameScreen {
     Map,
     /// `0x14`: the DATA save/load screen (`0x423890` update, `0x424270` draw).
     Data,
-    /// `0x15`: the settings screen (`0x42ec50`), unrecovered.
+    /// `0x15`: the settings screen (`0x42ec50`; [`crate::settings`]).
     Settings,
 }
 
@@ -151,15 +154,17 @@ impl CommandItem {
         })
     }
 
-    /// What a click on this slot does (`0x42a18c`–`0x42a2c2`).
+    /// What a click on this slot does (`0x42a18c`–`0x42a2c2`, plus the sixth
+    /// slot's arm at `0x42a340`–`0x42a3d0`).
     ///
-    /// Slot 4 stores screen state `0x14` (the DATA save/load screen) and resets
-    /// the DATA object to the save direction; slots 0–3 store states 4–7 whose
-    /// screens (`0x42a0d0`'s item branches) are unrecovered; slot 5 has no
-    /// dispatch at all.
+    /// Slots 0–3 store states 4–7 whose screens (`0x42a0d0`'s item branches)
+    /// are unrecovered; slot 4 stores screen state `0x14` (the DATA save/load
+    /// screen) and resets the DATA object to the save direction; slot 5 stores
+    /// screen state `0x15` (the settings screen, design 08.19).
     pub fn dispatch(self) -> Result<Option<CommandDispatch>> {
         match self.0 {
             4 => Ok(Some(CommandDispatch::Data)),
+            5 => Ok(Some(CommandDispatch::Settings)),
             0..=3 => bail!(
                 "Open: the screen behind command-bar item {} is not recovered \
                  (update 0x42a0d0 stores game screen state {} @ 0x42a18c..0x42a281; \
@@ -167,8 +172,13 @@ impl CommandItem {
                 self.0,
                 self.0 + 4
             ),
-            // Slot 5: `cmp eax,5 / jne` falls past every store (`0x42a286`).
-            _ => Ok(None),
+            // The six-slot loop runs slots 0..6 (`cmp edi,6` @ 0x42a337), so no
+            // other index is produced.
+            _ => bail!(
+                "Pasture command-bar item {} has no dispatch: the loop stores hover \
+                 words 1..=6 and the sixth arm tests 6 (`0x42a340`)",
+                self.0
+            ),
         }
     }
 }
@@ -178,6 +188,8 @@ impl CommandItem {
 pub enum CommandDispatch {
     /// Slot 4: open the DATA screen in the save direction (`0x42a2b8`).
     Data,
+    /// Slot 5: open the settings screen (`0x42a3aa` stores state `0x15`).
+    Settings,
 }
 
 /// The command-bar object: the 1-based hover word (`0xc4bdf88`).
