@@ -715,9 +715,175 @@ rewritten, and a session that imports no save starts them zeroed.
 
 ### Still open (named)
 
-`0x73`–`0x76` semantics, `0x78`, the `_AgsKeyRun` key → bit table, the `+0x14`
-writer, the panel hit rectangle, the `entry+0x30` wait flags, and the
-`GameSave`/`SystemWnd`/`OmkMain` sub-tasks stay open; a call that reaches one
-fails by name or is captured in `Machine::unmapped()`, never silently skipped.
+`0x73`–`0x76` semantics, `0x78`, the `+0x14` writer, the panel hit
+rectangle, the `entry+0x30` wait flags, and the `GameSave`/`SystemWnd`/
+`OmkMain` sub-tasks stay open; a call that reaches one fails by name or is
+captured in `Machine::unmapped()`, never silently skipped. The `_AgsKeyRun`
+key → bit table that was open here is frozen in
+[the save-entry section](#in-game-save-entry-and-slot-container-0315).
+
+## In-game save entry and slot container (03.15)
+
+Design gate: `03-aoi-adapter` leaf 03.15 (frozen 2026-12-07). Classes as
+above: **static** from `Dragon.exe`/`AGS.dll`, **behaviour** from a run of
+this crate, **未知** where not established. This section freezes the decode
+half (03.15a); the button-bar poll and `SaveTask` are 03.15b.
+
+### The script layer has no save UI (static)
+
+`pro00`'s OP prompt sets flag `0x8037` and ends (`0x197` then `06 06`);
+`open00.txt` opens `open01.txt` as the current-container entry 1, and
+`open01` is 1,390 units of message/choice/sprite commands closing with a
+movie. All 352 script string heaps were searched for `sav_*`/`sys_*`/
+`dragon.sav` references and the 64 defined opcodes for a save/load op: none
+exist. The Office second frame (`0x41f74d`) opens `ev0000.box/ev0000.txt`
+from slot 0, and that dispatcher's new-save path jumps to `0xd37` (BGM 2,
+end) without a window. The save/load entry is therefore native: the Office
+button bar below.
+
+### Office button bar (static, `0x41f1ac`/`0x41f74d`/`0x41f8ba`/`0x41fc80`)
+
+- Init `0x41f1ac` creates `ofc_b00..b08` (170×90) and `ofc_c00` (64×128,
+  `work+0x2c`); only when `ground+0x19e == 0` (`0x41f330`) it also creates
+  `ofc_c02` (81×62, `work+0x34`, the save key) and `ofc_c03` (82×62,
+  `work+0x38`, the load key). `ofc_c04..c08` (`work+0x3c`..`+0x4c`) are
+  unconditional. Every sprite starts with `_AgsSpritePossoffsetSet(sprite,
+  0, 0x1e0)`, i.e. 480 px below the screen. `0x409a5c` stores 0 into
+  `ground+0x19e` at startup; no script write to `0x19e` exists (`26/27` or
+  `20/22` with `80|82 9e 01` zero hits in 352 scripts).
+- Second frame `0x41f74d` opens the slot script (above). Tail `0x41f8ba`
+  clears `ground+0x47602`, shows or hides `ofc_b{i}` per
+  `ground+0x47606+i` at `_AgsSpritePossSet(sprite, 0xe, 0xf + i*0x31)`,
+  paints the HUD numbers (`0x422e0a`) and then runs the collapse segment
+  `0x41fa9f`.
+- Poll `0x41fc80`: `_MTaskAgsexButtonRun(panel, &out)` returns the hit
+  sprite in `out[0]`. It is compared with `work+4+i*4` for `i<9` (b bar;
+  a hit records `work+0x1e4 = i` and chains `0x41fe50`), with `work+0x2c`
+  (→ `0x424013(1)` **SystemWnd**), `work+0x34` (→ `0x421b10(1)`
+  **GameSave save window**) and `work+0x38` (→ `0x421b10(0)` **GameSave
+  load window**), then with `work+0x3c..+0x48` (`ofc_c04..c07`, each chaining
+  `0x41fe50` after `work+0x1e8 = i`). The title poll `0x40a1a9` dispatches
+  `+0x08` to `0x421b10(0)` (load only) and `+0x0c` to `0x424013(0)`.
+- The `work+0x4c` hotspot (`0x41fd99`, gated by `ground+0x47601`):
+  `_MTaskAgsexButtonGet(panel, work+0x4c, &rect)` followed by
+  `_MTaskAgsexButtonEntryBt(panel, &params)`; a hit on `out[0] == work+0x4c`
+  toggles `ground+0x47601`, and the collapsed branch passes the dwords
+  `0,0,0,1` after the entry rectangle while the expanded branch passes
+  `1,0,1,1`. The rectangle source, the extra dwords and the comparison
+  semantics stay 未知.
+- Expand `0x41fe50` slides the visible `work+4+i*4` entries with
+  `_DTaskSpriteDirectionB@20` (`0x4421a4`) `(entry, 1, duration, 0,
+  0x1e0 - y1 + y)` and stores the returned handles at `work+0x1f0+i*4`;
+  `work+0x2c` and `work+0x54` are slid with the same call, and `0x422def`
+  runs after. Collapse `0x41fa9f` mirrors it with
+  `_DTaskSpriteDirectionA@20` (`0x4421d0`). Both read `ground+6`: non-zero
+  picks duration 4, zero picks `0xc`. The curve itself is 未知.
+- Hit chain (AGS.dll): `_MTaskAgsexButtonRun`/`RunHit`
+  (`0x10001794`/`0x100017ed`) → `0x100197df` → `_AgsSpriteHitPoss@12`
+  (`0x1001195a`) → rectangle at `0x100119e5` (built as
+  `x1/y1/x2=x+w-1/y2=y+h-1` from the sprite's current rectangle) →
+  `_AoiRectHitPoss@12` (`0x10009889`): `x1 <= px <= x2 && y1 <= py <= y2`,
+  boundaries included. A collapsed bar sprite sits at offset `(0,480)`, so
+  its rectangle is off-screen and cannot be hit.
+
+### GameSave task and slot files (static)
+
+`0x421b10(arg)`: `arg != 0` is the save window (reads `'c'`), `arg == 0` the
+load window (`'b'`) at `0x421be2`. Sprites: `sav_a00` 120×93, `sav_a01`
+104×93, `sav_c00`/`sav_b00` 640×480, `sav_%c12` 140×90, ten slots
+`sav_%c01..c10` 30×96 at `(0x142, i*0x2b + 0x2a)`, ten rows `sav_%c11`
+312×132; the confirm key is bound at `+0x444d4` (id `0x14` save / `0x15`
+load), cancel at `+0x444d0` (id `0x16`). State: `work+4` page (initial -1),
+`work+8` slot, `work+0xc` selected slot (initial -2), `work+0x10+slot`
+occupancy byte, `work+0x74` loaded flag. Page -1 builds the slot header via
+`0x43a468` and snapshots the `0x11114` dwords of `ground+0x33a0` into
+`work+0x78`. Return: `_AgsKeyTrg & 0x1002` (`0x42275f`; SystemWnd uses the
+same mask at `0x4244b2`).
+
+Slot files are `dragon.sav\dragon%02d.dat` (`0x4491d8`). Save `0x4228ec`
+calls `0x408d60(name, ground+0x33a0, 0x44450)`; load of a selected slot
+`0x422405` calls `0x408f3f(name, work+0x78, 0x44450)`; confirm `0x4228af`
+copies `work+0x78` back into `ground+0x33a0`, frees the child tasks and runs
+`GameStart(0)`.
+
+### Slot container (static; adapter `save::SlotContainer`)
+
+The file is the container image XOR-`0x94` over every byte (write
+`0x408e38`, read `0x408fca`). The 13-byte header is read at `0x4381aa`:
+
+```text
+{ u32 decoded_len; u32 total_len; u32 block_size; u8 flags }
+```
+
+- `decoded_len` is the uncompressed length: `0x434e6d` stores the source
+  size when encoding and `0x409001` requires it to equal `0x44450` before
+  the ground block is copied out.
+- `total_len` includes the 13-byte header and must equal the stream length
+  (`0x4381c4`).
+- `block_size` is the encoder's block size (`0x4352f8`; for the `0x10001f4`
+  save level the `0x44450` block yields `ceil(0x44450/501) = 559`, clamped
+  up to `0x400` at `0x434d40`). The decoder only uses it to allocate the
+  auxiliary buffer when `flags & 2` (`0x438295`).
+- `flags` bit0 = stored object: `0x435450` writes `{size, size+13, 0, 1}`
+  followed by the raw payload, which the decoder copies wholesale
+  (`0x438663`). Bit1 is OR-ed in when a block uses the auxiliary buffer
+  (`0x435125`). No other bit is read (`0x4381f1`).
+
+With bit0 clear the payload is a block stream. Each block starts with
+`{ u32 payload_len; u8 block_flags }`; bit4 (`0x10`) routes the payload
+through the shared auxiliary buffer (an extra u32 follows the 5-byte header
+and `0x438730` merges the block into the output), bit5 (`0x20`) selects the
+alternate variant of the dispatch, and the low nibble is the sub-code:
+0 copies the payload raw (`0x438408`), 1 dispatches `0x438d10`
+(alternate `0x438f69`), 2 dispatches `0x438990` (alternate `0x438adf`);
+anything else returns `0x201`. The sub-code bodies (LZ plus the Huffman
+stage at `0x435610`) are 未知 and not ported.
+
+`save::SlotContainer::decode` reads the stored form and block streams whose
+blocks are raw copies; a block using sub-code 1/2, the `0x20` alternate or
+the `0x10` auxiliary path fails by name with its block index, and the
+header/`0x44450`/`total_len` checks above fail by name as well — no partial
+write. `save::SlotContainer::encode` writes what the native encoder starts
+from: `0x43550b` seeds every `0x400`-byte block with sub-code 0 and keeps a
+shorter sub-code only when one succeeds, so all-raw blocks are a native
+encoder output the native decoder accepts. `aoi_save_slot_container_
+roundtrips_the_ground_block` covers both forms byte-for-byte;
+`aoi_save_slot_container_rejects_foreign_header` names the refusals.
+
+### Input bit table (`_AgsKeyRun`, static)
+
+`_AgsKeyRun` (`0x100077ca`) polls `GetAsyncKeyState` (`0x10023310`) into
+`Trg`/`Cnt`: bit0 = `VK_LBUTTON`, bit1 = `VK_RBUTTON`, bits 4..7 =
+`VK_UP/DOWN/LEFT/RIGHT`, bit8 = Apps, bit9 = Shift, bit10 = Enter, bit11 =
+Space, bit12 = Esc, bit13 = Ctrl, bit14 = Alt, bit16.. = F1... The host
+reports the touch press as `MOUSE_LEFT` (bit16); `vm.rs::ags_button_bits`
+moves it to bit0. Masks: `0x1403` = left/right/Enter/Esc (MessageWnd
+confirm), `0x1002` = right/Esc (window return), `0x2000` = Ctrl (`0x07`
+wait mask).
+
+### SystemWnd is sound settings, not a save window (static)
+
+`0x424013` init `0x424066` creates `sys_a00` 640×480, `sys_b00..b25`
+(26 entries), `sys_c00..c02` 222×135, `sys_d00..d02` 58×464 and six
+`EntryBt` rectangles; its poll runs `_AgsSoundBgmGet/Set`,
+`_AgsSoundWaveModeGet`, `_AgsSoundWaveVolumeGet/Set`,
+`_AgsSoundWavePlayPermitOn/Off` and `_AgsSoundCddaDriveGet`
+(`0x424794`–`0x424dd9`). No save/load item exists.
+The Office `ofc_c00` (`work+0x2c`, `0x424013(1)`) and the title `+0x0c`
+(`0x424013(0)`) both open this sound window; per-item behaviour is left to
+a later leaf.
+
+### Still open (named)
+
+`0x100119e5`'s rectangle field semantics (whether possoffset is already
+folded into the sprite rectangle) 未知; the `_DTaskSpriteDirectionB`
+parameter curve of `0x41fe50`/`0x41fa9f` 未知; the `work+0x4c` EntryBt
+hotspot rectangle source and the four-item comparison semantics around
+`0x41fd99` 未知; the upstream writer/meaning of `ground+0x19e` beyond
+"`0x409a5c` stores 0 at startup and no script writes it" 未知; the container
+sub-code bodies and the 13-byte header's second/third field meaning beyond
+length/block-size 未知; `dragon.dat`/`dragon.red` field tables 未知.
+Touch has no right button or Esc: the load window's return goes through the
+slot confirm or a host Esc mapping (a delivery risk carried by 03.15b).
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->

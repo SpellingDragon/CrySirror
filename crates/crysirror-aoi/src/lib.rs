@@ -35,6 +35,7 @@ pub mod census;
 pub mod media;
 pub mod native;
 pub mod recording;
+pub mod save;
 pub mod syscalls;
 pub mod ui;
 pub mod vm;

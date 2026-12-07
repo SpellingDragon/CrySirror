@@ -11,6 +11,7 @@ use crysirror_aoi::adapter::Config;
 use crysirror_aoi::archive::Script;
 use crysirror_aoi::census::{BOX8_XOR_KEY, SCRIPT_MAGIC};
 use crysirror_aoi::native::TitlePhase;
+use crysirror_aoi::save::{GROUND_BLOCK_LEN, SLOT_XOR_KEY, SlotContainer};
 use crysirror_aoi::syscalls::{INVENTORY, Status};
 use crysirror_aoi::ui::MenuAction;
 use crysirror_aoi::vm::{Machine, WAIT_CNT_MASK, WAIT_TRG_MASK};
@@ -2116,4 +2117,133 @@ fn aoi_retail_boot_config_starts_at_the_title() {
         vm.machine().ground().records().len(),
         message.restore()
     );
+}
+
+/// A synthesized `0x44450` ground block with a position-dependent pattern, so
+/// a shifted or truncated copy cannot compare equal.
+fn synthetic_ground() -> Vec<u8> {
+    (0..GROUND_BLOCK_LEN)
+        .map(|index| {
+            ((index as u32).wrapping_mul(37) ^ (index as u32) >> 7).wrapping_add(index as u32 / 3)
+                as u8
+        })
+        .collect()
+}
+
+fn xor94(bytes: &[u8]) -> Vec<u8> {
+    bytes.iter().map(|byte| byte ^ SLOT_XOR_KEY).collect()
+}
+
+/// A slot file is the container image XOR-`0x94` (write `0x408e38`, read
+/// `0x408fca`); the stored form (`0x435450`) and the raw-copy block stream
+/// (`0x438408`) both decode back to the ground block byte for byte.
+///
+/// The 13-byte header `{0x44450, total, block_size, flags}` is read at
+/// `0x4381aa`; `total` is the file length (`0x4381c4`) and `0x409001`
+/// requires the decoded length to be `0x44450`.
+#[test]
+fn aoi_save_slot_container_roundtrips_the_ground_block() {
+    let ground = synthetic_ground();
+    let file = SlotContainer::encode(&ground).expect("encode the synthetic ground block");
+    assert_ne!(
+        &file[..13],
+        &ground[..13],
+        "the on-disk image is XORed, not the plaintext header"
+    );
+    let slot = SlotContainer::decode(&file).expect("decode the encoded slot");
+    assert_eq!(slot.ground(), ground.as_slice(), "byte-for-byte roundtrip");
+    assert_eq!(slot.header().decoded_len as usize, GROUND_BLOCK_LEN);
+    assert_eq!(slot.header().total_len as usize, file.len());
+    assert_eq!(slot.header().block_size as usize, 0x400);
+    assert_eq!(
+        slot.header().flags,
+        0,
+        "raw blocks need no auxiliary buffer"
+    );
+    // `0x400`-byte raw-copy blocks cover the ground block: 273 full + 80.
+    assert_eq!(file.len(), 13 + 274 * 5 + GROUND_BLOCK_LEN);
+
+    // The native stored form (`0x435450`) carries the payload with no block
+    // headers and decodes through the same entry point.
+    let mut plain = Vec::with_capacity(13 + GROUND_BLOCK_LEN);
+    plain.extend_from_slice(&(GROUND_BLOCK_LEN as u32).to_le_bytes());
+    plain.extend_from_slice(&((13 + GROUND_BLOCK_LEN) as u32).to_le_bytes());
+    plain.extend_from_slice(&0u32.to_le_bytes());
+    plain.push(1);
+    plain.extend_from_slice(&ground);
+    let stored = SlotContainer::decode(&xor94(&plain)).expect("decode the stored form");
+    assert_eq!(stored.ground(), ground.as_slice());
+    assert_eq!(stored.header().flags, 1);
+}
+
+/// Structural mismatches fail by name instead of decoding garbage or writing
+/// a half slot: header shorter than 13 bytes, `total_len` not the file
+/// length (`0x4381c4`), a decoded length other than `0x44450` (`0x409001`),
+/// header flag bits `0x438130` does not read, a stored payload of the wrong
+/// size, and block sub-codes the adapter does not port.
+#[test]
+fn aoi_save_slot_container_rejects_foreign_header() {
+    let error = SlotContainer::decode(&[0u8; 4]).expect_err("a 4-byte file has no header");
+    let text = format!("{error:#}");
+    assert!(text.contains("13-byte header"), "{text}");
+
+    let header = |decoded: u32, total: u32, block_size: u32, flags: u8| {
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&decoded.to_le_bytes());
+        plain.extend_from_slice(&total.to_le_bytes());
+        plain.extend_from_slice(&block_size.to_le_bytes());
+        plain.push(flags);
+        plain
+    };
+
+    // Declared total length must be the actual stream length.
+    let error = SlotContainer::decode(&xor94(&header(GROUND_BLOCK_LEN as u32, 14, 0, 0)))
+        .expect_err("a mismatched total_len must be rejected");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("declares 14 bytes but the file holds 13"),
+        "{text}"
+    );
+
+    // The decoded length must be the one ground block.
+    let error = SlotContainer::decode(&xor94(&header(0x1234, 13, 0, 0)))
+        .expect_err("a foreign decoded length must be rejected");
+    let text = format!("{error:#}");
+    assert!(text.contains("0x44450"), "{text}");
+
+    // Only flags bits 0/1 are read by the native decoder.
+    let error = SlotContainer::decode(&xor94(&header(GROUND_BLOCK_LEN as u32, 13, 0, 0x40)))
+        .expect_err("unknown header flag bits must be rejected");
+    let text = format!("{error:#}");
+    assert!(text.contains("flags 0x40"), "{text}");
+
+    // A stored payload that is not the ground block fails by name.
+    let mut stored = header(GROUND_BLOCK_LEN as u32, 17, 0, 1);
+    stored.extend_from_slice(&[0u8; 4]);
+    let error = SlotContainer::decode(&xor94(&stored)).expect_err("a short stored payload");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("stored save slot container holds 4"),
+        "{text}"
+    );
+
+    // A compressed block names its sub-code instead of being decoded.
+    let block = |flags: u8| {
+        let mut plain = header(GROUND_BLOCK_LEN as u32, 13 + 5 + 3, 0x400, 0);
+        plain.extend_from_slice(&3u32.to_le_bytes());
+        plain.push(flags);
+        plain.extend_from_slice(&[0u8; 3]);
+        plain
+    };
+    let error = SlotContainer::decode(&xor94(&block(1))).expect_err("sub-code 1 is not ported");
+    let text = format!("{error:#}");
+    assert!(text.contains("sub-code 1"), "{text}");
+    let error =
+        SlotContainer::decode(&xor94(&block(0x20))).expect_err("the 0x20 variant is not ported");
+    let text = format!("{error:#}");
+    assert!(text.contains("flag 0x20"), "{text}");
+    let error =
+        SlotContainer::decode(&xor94(&block(0x10))).expect_err("the auxiliary path is not ported");
+    let text = format!("{error:#}");
+    assert!(text.contains("auxiliary buffer"), "{text}");
 }
