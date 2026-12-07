@@ -1073,12 +1073,24 @@ impl Machine {
         self.stack.clear();
         self.wait = None;
         self.halted = true;
-        // `ground+0x34` (the save page) sits outside the copied block range,
-        // so the live session's page survives the load.
+        // `_AgsTaskFreeChildAll(0)` frees the whole child tree before the new
+        // game start: an open `MessageWnd`/`LogWnd` leaves the scene with the
+        // task that owned it, instead of staying up as a stale window.
+        if let Some(message) = self.message.take() {
+            message.close(host, client)?;
+        }
+        if let Some(window) = self.log_window.take() {
+            window.close(host, client)?;
+        }
+        // `ground+0x34` (the save page) and the history at `ground+4`.. sit
+        // outside the copied block range, so the live session's page and
+        // history survive the load.
         let page = self.ground.save_page();
+        let history = self.ground.log().to_vec();
         self.ground = crate::ui::Ground::from_block(&block)
             .context("0x4228af: the staged block is not a 0x44450 ground block")?;
         self.ground.set_save_page(page);
+        self.ground.set_log(history);
         self.ground.game_start_loaded();
         let task = OfficeTask::start(
             host,

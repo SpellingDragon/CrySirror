@@ -980,7 +980,14 @@ static fact):
   `page*10 + row` (`0x4228ec` sprintf's `work+0xc` through `0x4491d8`); a
   load confirm (`0x4228af`) copies the staged block back, clears the script
   frames, stores `+0x475fc = 1` and `+0x47602 = 1` (`GameStart(0)` frame 1)
-  and allocates a fresh `Office`. The `0x44450` image carries the modelled
+  and allocates a fresh `Office`. Two fields sit outside the copied image and
+  therefore survive a load: the save page at `ground+0x34` and the session
+  history (`ground+4`.. with its 500 line offsets at `ground+0x2fe4`), so
+  `0x4228af` keeps the live history and the `LogWnd` still has rows to page.
+  `_AgsTaskFreeChildAll(0)` frees the whole child tree before the new game
+  start, so an open `MessageWnd`/`LogWnd` leaves the scene with its task
+  instead of staying up as a stale window. The `0x44450` image carries the
+  modelled
   fields at their documented offsets; bytes the adapter does not model are
   zero on write and the record table's occupied rows are the leading
   non-empty names on read.

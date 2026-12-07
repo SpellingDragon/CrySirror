@@ -1448,6 +1448,10 @@ fn main_flow_fixture(tag: &str, with_office_entry: bool) -> PathBuf {
     }
     let event = script_body(&event, &["slot.iph"]);
     let ev_box = box_container_entries(&[("ev0000.txt", event)]);
+    // msg00: `0x05`, `0x30 <text "history line">`, `0x31` — one `0x31`
+    // window whose open appends the line to the ground history.
+    let msg00 = script_body(&[0x05u8, 0x30, 0x04, 0x00, 0x00, 0x31], &["history line"]);
+    let msg_box = box_container_entries(&[("msg00.txt", msg00)]);
     let mut extra: Vec<(&str, &[u8])> = vec![
         ("tit_a00.iph", &scroll),
         ("tit_b00.iph", &flat),
@@ -3392,8 +3396,9 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool, window_iph: bool
     // `0x38 <entry 1> <absent>` (the current container's `pro01.txt`).
     let mut pro00 = vec![0x4a, 0x10, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00];
     pro00.extend_from_slice(&[0x4a, 0x10, 0x01, 0x00, 0x00, 0x00, 0x04, 0x01, 0x00]);
+    pro00.extend_from_slice(&[0x4a, 0x10, 0x02, 0x00, 0x00, 0x00, 0x04, 0x02, 0x00]);
     pro00.extend_from_slice(&[0x38, 0x10, 0x01, 0x00, 0x00, 0x00, 0x01]);
-    let pro00 = script_body(&pro00, &["ev0000.box", "mut.box"]);
+    let pro00 = script_body(&pro00, &["ev0000.box", "mut.box", "msg.box"]);
     // pro01: `0x05`, `0x70 <text "row.before"> 1 2 3`,
     // `0x81 <text "status.saved">`, `0x52 <text "pro01.iph"> 0 0 5`.
     let mut pro01 = vec![0x05u8, 0x70, 0x04, 0x00, 0x00];
@@ -3435,6 +3440,10 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool, window_iph: bool
     }
     let event = script_body(&event, &["slot.iph"]);
     let ev_box = box_container_entries(&[("ev0000.txt", event)]);
+    // msg00: `0x05`, `0x30 <text "history line">`, `0x31` — one `0x31`
+    // window whose open appends the line to the ground history.
+    let msg00 = script_body(&[0x05u8, 0x30, 0x04, 0x00, 0x00, 0x31], &["history line"]);
+    let msg_box = box_container_entries(&[("msg00.txt", msg00)]);
     let c00 = iph_body(4, 5, &[0x7c00u16; 20]);
     let c02 = iph_body(6, 3, &[0x7c00u16; 18]);
     let c03 = iph_body(5, 4, &[0x7c00u16; 20]);
@@ -3454,6 +3463,7 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool, window_iph: bool
         ("pro.box", &pro_box),
         ("ev0000.box", &ev_box),
         ("mut.box", &mut_box),
+        ("msg.box", &msg_box),
         ("pro01.iph", &flat),
         ("slot.iph", &flat),
         ("ofc_a00.iph", &flat),
@@ -4600,4 +4610,218 @@ fn aoi_system_window_end_game_halts_the_session() {
     );
     assert_eq!(vm.last_error(), None);
     fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x4228af`: a load keeps the session history and frees the child tree.
+///
+/// The ground history lives at `ground+4`.. with its line table at
+/// `ground+0x2fe4` (`0x4010de`), both below the `0x44450` block the load
+/// copies back into `ground+0x33a0`. A load therefore leaves the live
+/// history in place; the adapter used to replace the whole `Ground` and drop
+/// it, which left the `MessageWnd` log key (`0x407f85`/`0x407fe2`) with
+/// nothing to open.
+#[test]
+fn aoi_load_keeps_the_session_history() {
+    let (dir, mut vm, mut host) = boot_to_office("office-load-history", &[], false, false);
+    let save_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Save)
+        .map(|entry| entry.extent)
+        .expect("the save key");
+    let (x, y) = rect_center(&save_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c02 hit opens the save window");
+    let slot = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window opened")
+        .slots()[0];
+    let (sx, sy) = rect_center(&slot);
+    vm.step(&mut host, press(sx, sy), 8)
+        .expect("the first press selects the slot");
+    vm.step(&mut host, press(sx, sy), 8)
+        .expect("the second press writes the slot");
+    let ctrl = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x1000,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    vm.step(&mut host, ctrl, 8)
+        .expect("_AgsKeyTrg & 0x1002 returns the window");
+
+    // Slot 2 (`pro00`'s third `0x4a`) opens a `0x30`+`0x31` window, which
+    // appends its line to the ground history when it opens.
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT)
+        .expect("mount a second read-only copy of the fixture");
+    assert!(
+        vm.machine_mut()
+            .open_numeric_script(0xffff_0002, 0, &mount)
+            .expect("msg.box opens through slot 2")
+    );
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 64)
+            .expect("the message window opens"),
+        VmYield::WaitForInput
+    );
+    assert!(vm.machine().message().is_some(), "0x31 opened a window");
+    assert_eq!(
+        vm.machine().ground().log(),
+        ["history line".to_string(), " ".to_string()],
+        "0x408859 appended the window's line and the 0x446810 spacer"
+    );
+
+    let load_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Load)
+        .map(|entry| entry.extent)
+        .expect("the load key");
+    let (lx, ly) = rect_center(&load_key);
+    vm.step(&mut host, press(lx, ly), 8)
+        .expect("the ofc_c03 hit opens the load window");
+    let slot = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the load window opened")
+        .slots()[0];
+    let (sx, sy) = rect_center(&slot);
+    vm.step(&mut host, press(sx, sy), 8)
+        .expect("the first press stages the occupied slot");
+    vm.step(&mut host, press(sx, sy), 8)
+        .expect("the second press applies the load");
+    assert_eq!(
+        vm.machine().ground().log(),
+        ["history line".to_string(), " ".to_string()],
+        "the history sits outside the 0x44450 block, so 0x4228af keeps it"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The delivered device path (`enter` → `first_line` → `save` → `load` →
+/// `backlog`) on the retail archives, gated on `AOI_CENSUS_GAME`.
+///
+/// The r7c device run tapped the `MessageWnd` log key at canvas (596, 324)
+/// and measured change=0.0000: the load had emptied the history, so
+/// `Machine::step` kept the window up and opened no `LogWnd`. This replay
+/// pins the whole chain: the history survives the load, the stale window is
+/// freed with its task (`_AgsTaskFreeChildAll(0)`), the replay opens a fresh
+/// window, and the log key opens `0x401217` over the session history.
+#[test]
+fn aoi_retail_load_then_log_key_opens_the_history_window() {
+    let Ok(dir) = crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME"))
+    else {
+        eprintln!("skip: AOI_CENSUS_GAME is not set");
+        return;
+    };
+    let config = Config {
+        root: dir.display().to_string(),
+        container: crysirror_aoi::native::BOOT_CONTAINER.to_string(),
+        entry: crysirror_aoi::native::BOOT_ENTRY.to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail game");
+    let mut host = SaveHost::new();
+    vm.step(&mut host, NO_INPUT, 8).expect("the boot frame");
+    drive_title_to_poll(&mut vm, &mut host);
+    // `enter`: the `tit_a01` item, device (560, 170) -> canvas (36, 76).
+    vm.step(&mut host, press(36, 76), 64)
+        .expect("the title poll dispatches GameStart");
+    let mut frames = 0;
+    while vm.machine().message().is_none() && frames < 60 {
+        frames += 1;
+        vm.step(&mut host, NO_INPUT, 64).expect("an in-game frame");
+    }
+    assert!(
+        vm.machine().message().is_some(),
+        "pro00 opened the OP prompt window"
+    );
+    // `first_line`: device (1200, 540) -> canvas (320, 240).
+    vm.step(&mut host, press(320, 240), 64)
+        .expect("the OP prompt advances");
+    let bar: Vec<_> = vm.machine().office().expect("the Office runs").bar().to_vec();
+    let key = |wanted: OfficeKey| {
+        bar.iter()
+            .find(|entry| entry.key == wanted)
+            .map(|entry| entry.extent)
+            .expect("the c-bar key")
+    };
+    // `save`: ofc_c02 -> slot 0 twice.
+    let (x, y) = rect_center(&key(OfficeKey::Save));
+    vm.step(&mut host, press(x, y), 8).expect("ofc_c02");
+    let slot = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window")
+        .slots()[0];
+    let (sx, sy) = rect_center(&slot);
+    vm.step(&mut host, press(sx, sy), 8).expect("slot select");
+    vm.step(&mut host, press(sx, sy), 8).expect("slot confirm");
+    // `load`: Ctrl returns the window, ofc_c03 -> slot 0 twice.
+    let ctrl = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x1000,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    vm.step(&mut host, ctrl, 8).expect("the return key");
+    let (lx, ly) = rect_center(&key(OfficeKey::Load));
+    vm.step(&mut host, press(lx, ly), 8).expect("ofc_c03");
+    let slot = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the load window")
+        .slots()[0];
+    let (sx, sy) = rect_center(&slot);
+    vm.step(&mut host, press(sx, sy), 8).expect("load select");
+    let history = vm.machine().ground().log().len();
+    vm.step(&mut host, press(sx, sy), 8).expect("load confirm");
+    assert!(
+        !vm.machine().ground().log().is_empty(),
+        "0x4228af kept the session history ({history} lines before the load)"
+    );
+    assert!(
+        vm.machine().message().is_none(),
+        "the load freed the open window with its task"
+    );
+    // `backlog`: the log key, device (1821, 729) -> canvas (596, 324).
+    let mut frames = 0;
+    while vm.machine().message().is_none() && frames < 8 {
+        frames += 1;
+        vm.step(&mut host, NO_INPUT, 64).expect("a post-load frame");
+    }
+    assert!(
+        vm.machine().message().is_some(),
+        "the replay opened a fresh window"
+    );
+    let button = crysirror_aoi::native::MESSAGE_LOG_BUTTON;
+    let (bx, by) = rect_center(&button);
+    host.take();
+    vm.step(&mut host, press(bx, by), 16).expect("the log key");
+    assert!(
+        vm.machine().log_window().is_some(),
+        "0x401217 opened over the session history"
+    );
+    let rows = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some(run.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(!rows.is_empty(), "the window published its visible rows");
 }
