@@ -11,9 +11,12 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crysirror_core::path::VfsPath;
-use crysirror_core::service::{FileSystem, HostServices, InputFrame};
+use crysirror_core::service::{
+    FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState,
+    HostServices, InputFrame, SIMPLE_TEXT_LAYOUT,
+};
 use crysirror_core::state::{ClientId, Command, Limits, SceneState, VisualNode};
-use crysirror_core::vm::VmYield;
+use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_runtime::model::ClientSpec;
 use crysirror_runtime::runtime::VmFactory;
 use crysirror_srpgstudio::adapter::{ENGINE_ID, Factory};
@@ -178,13 +181,62 @@ impl Drop for Fixture {
     }
 }
 
-/// A host that applies submitted commands to a shared `SceneState` and records
-/// the arrival order, so the title frame is measured on what was submitted.
-#[derive(Default)]
+/// The published face aliases: every listed engine name resolves to itself,
+/// like the Android host's system-face aliases.
+struct Faces {
+    published: &'static [&'static str],
+}
+
+impl FontLibrary for Faces {
+    fn begin(&self, _: FontLoadSpec) -> crysirror_core::Result<FontJob> {
+        Err(crysirror_core::Error::Unsupported(
+            "title fixture font registration",
+        ))
+    }
+    fn status(&self, _: FontJob) -> crysirror_core::Result<FontLoadState> {
+        Err(crysirror_core::Error::Unsupported(
+            "title fixture font status",
+        ))
+    }
+    fn is_loaded(&self, _: &str) -> crysirror_core::Result<bool> {
+        Ok(false)
+    }
+    fn release_job(&self, _: FontJob) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn release_font(&self, _: FontHandle) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _: &str) -> crysirror_core::Result<Option<FontInfo>> {
+        Ok(None)
+    }
+    fn resolve_alias(&self, name: &str) -> crysirror_core::Result<Option<String>> {
+        Ok(self.published.contains(&name).then(|| name.to_string()))
+    }
+}
+
+/// A host that applies submitted commands to a shared `SceneState`, records
+/// the arrival order and keeps the substitution log, so the title frame is
+/// measured on what was submitted.
 struct TitleHost {
     clock: u64,
+    /// The published face catalogue; `None` is a host without a font library.
+    faces: Option<&'static [&'static str]>,
+    logs: Vec<String>,
     scene: SceneState,
     submitted: Vec<Vec<Command>>,
+}
+
+impl Default for TitleHost {
+    fn default() -> Self {
+        Self {
+            clock: 0,
+            faces: Some(&["srpg-ui", "srpg-default"]),
+            logs: Vec::new(),
+            scene: SceneState::default(),
+            submitted: Vec::new(),
+        }
+    }
 }
 
 impl FileSystem for TitleHost {
@@ -215,9 +267,46 @@ impl HostServices for TitleHost {
     fn now_ms(&self) -> u64 {
         self.clock
     }
+    fn font_library(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<std::sync::Arc<dyn FontLibrary>> {
+        match self.faces {
+            Some(published) => Ok(std::sync::Arc::new(Faces { published })),
+            None => Err(crysirror_core::Error::Unsupported(
+                "title fixture font catalogue",
+            )),
+        }
+    }
+    fn append_log(
+        &mut self,
+        client: ClientId,
+        message: &str,
+    ) -> crysirror_core::Result<crysirror_core::service::LogReceipt> {
+        self.logs.push(message.to_string());
+        Ok(crysirror_core::service::LogReceipt {
+            client,
+            sequence: self.logs.len() as u64,
+        })
+    }
 }
 
 impl TitleHost {
+    /// Publish only `faces`, so a name outside the list exercises the
+    /// substitution path.
+    fn with_faces(mut self, faces: &'static [&'static str]) -> Self {
+        self.faces = Some(faces);
+        self
+    }
+    /// A host without a font library: a text draw then fails by name.
+    fn without_font_catalogue(mut self) -> Self {
+        self.faces = None;
+        self
+    }
+    /// Substitution messages the commit appended.
+    fn logs(&self) -> &[String] {
+        &self.logs
+    }
     /// Visuals the scene holds and the number of `PutVisual` commands received.
     fn visuals(&self) -> (&BTreeMap<crysirror_core::state::ObjectId, VisualNode>, usize) {
         let puts = self
@@ -320,6 +409,120 @@ fn srpg_title_scene_draws_after_enter_and_move() -> anyhow::Result<()> {
     }
     println!("title_scene=0");
     println!("title_draws={}", visuals.len());
+    Ok(())
+}
+
+/// [`TITLE_UNIT`] with the face the manager draw requests.
+fn title_unit(font: &str) -> String {
+    TITLE_UNIT.replace("'srpg-ui'", &format!("'{font}'"))
+}
+
+/// Step `vm` until the title settles on `WaitForInput` or a step fails.
+fn settle(vm: &mut dyn VmAdapter, host: &mut TitleHost) -> anyhow::Result<VmYield> {
+    let mut last = VmYield::WaitForInput;
+    for _ in 0..64 {
+        last = vm
+            .step(host, empty_input(), 64)
+            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+        if last == VmYield::WaitForInput {
+            break;
+        }
+        host.clock += 16;
+    }
+    Ok(last)
+}
+
+/// Boot the synthetic title whose manager draw requests `font`; the fixture
+/// stays alive as long as the returned VM drops it.
+fn face_vm(name: &str, font: &str) -> anyhow::Result<(Fixture, Box<dyn VmAdapter>)> {
+    let unit = utf16(&title_unit(font));
+    let fixture = Fixture::new(name, &[("base\\base-top.js", &unit)]);
+    let vm = Factory
+        .create(ClientId(1), &spec(fixture.dir()))
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    Ok((fixture, vm))
+}
+
+/// A published face is drawn verbatim: the fallback only fires when the
+/// catalogue has no answer, and a bound name logs no substitution.
+#[test]
+fn srpg_title_published_face_draws_verbatim() -> anyhow::Result<()> {
+    let (_fixture, mut vm) = face_vm("face-published", "srpg-default")?;
+    let mut host = TitleHost::default().with_faces(&["srpg-default"]);
+    assert_eq!(
+        settle(vm.as_mut(), &mut host)?,
+        VmYield::WaitForInput,
+        "the title settles with the published face"
+    );
+    let (visuals, _) = host.visuals();
+    assert_eq!(visuals.len(), 1, "the title line is on screen: {visuals:?}");
+    match &visuals.values().next().expect("one visual").visual {
+        crysirror_core::state::Visual::Text(run) => {
+            assert_eq!(run.font, "srpg-default", "the published alias is used verbatim");
+            assert_eq!(run.layout_profile, SIMPLE_TEXT_LAYOUT);
+        }
+        other => panic!("the title line is text, got {other:?}"),
+    }
+    assert!(
+        host.logs().is_empty(),
+        "a bound alias logs no substitution: {:?}",
+        host.logs()
+    );
+    println!("title_face=srpg-default");
+    Ok(())
+}
+
+/// An unpublished face draws with the host `default` face and logs the
+/// replacement; the shared layout profile is not touched.
+#[test]
+fn srpg_title_unpublished_face_falls_back_to_host_default() -> anyhow::Result<()> {
+    let (_fixture, mut vm) = face_vm("face-fallback", "srpg-default")?;
+    // The Android host publishes the system face `default`, not the engine's
+    // name; this is the retail delivery shape.
+    let mut host = TitleHost::default().with_faces(&["default"]);
+    assert_eq!(
+        settle(vm.as_mut(), &mut host)?,
+        VmYield::WaitForInput,
+        "the unbound face still draws the title"
+    );
+    let (visuals, _) = host.visuals();
+    assert_eq!(visuals.len(), 1, "the title line is on screen: {visuals:?}");
+    match &visuals.values().next().expect("one visual").visual {
+        crysirror_core::state::Visual::Text(run) => {
+            assert_eq!(run.font, "default", "the unbound face uses the host default");
+            assert_eq!(
+                run.layout_profile, SIMPLE_TEXT_LAYOUT,
+                "the advance stays with the shared layout"
+            );
+        }
+        other => panic!("the title line is text, got {other:?}"),
+    }
+    assert!(
+        host.logs().iter().any(|line| line.contains("no published alias")),
+        "the substitution is logged, never silent: {:?}",
+        host.logs()
+    );
+    println!("title_face=default");
+    Ok(())
+}
+
+/// A host without a font library stops the commit by name; nothing is
+/// submitted and no face is invented.
+#[test]
+fn srpg_title_text_without_font_catalogue_fails_by_name() -> anyhow::Result<()> {
+    let (_fixture, mut vm) = face_vm("face-missing", "srpg-default")?;
+    let mut host = TitleHost::default().without_font_catalogue();
+    let error = settle(vm.as_mut(), &mut host)
+        .expect_err("a text draw cannot commit without a font library");
+    let message = error.to_string();
+    assert!(
+        message.contains("font catalogue"),
+        "the refusal names the missing capability: {message}"
+    );
+    let (visuals, puts) = host.visuals();
+    assert!(visuals.is_empty(), "no visual was fabricated: {visuals:?}");
+    assert_eq!(puts, 0, "nothing was submitted");
+    println!("title_face=none");
     Ok(())
 }
 

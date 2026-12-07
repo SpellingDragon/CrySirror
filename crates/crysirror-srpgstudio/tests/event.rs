@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 
 use boa_engine::{Context, JsObject, JsValue};
 use crysirror_core::path::VfsPath;
-use crysirror_core::service::{FileSystem, HostServices, InputFrame};
+use crysirror_core::service::{
+    FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState,
+    HostServices, InputFrame,
+};
 use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
 use crysirror_runtime::model::ClientSpec;
@@ -749,9 +752,42 @@ fn srpg_event_driver_retail_section_matches_evidence() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A host that only answers the clock: the port's boot and park need nothing else.
+/// A host that answers the clock and publishes every requested face as
+/// itself: these gated checks measure boot and the parked session, not the
+/// face policy, which `tests/title.rs` measures.
 struct Clock {
     clock: u64,
+}
+
+/// The permissive face catalogue of [`Clock`].
+struct AnyFace;
+
+impl FontLibrary for AnyFace {
+    fn begin(&self, _: FontLoadSpec) -> crysirror_core::Result<FontJob> {
+        Err(crysirror_core::Error::Unsupported(
+            "event fixture font registration",
+        ))
+    }
+    fn status(&self, _: FontJob) -> crysirror_core::Result<FontLoadState> {
+        Err(crysirror_core::Error::Unsupported(
+            "event fixture font status",
+        ))
+    }
+    fn is_loaded(&self, _: &str) -> crysirror_core::Result<bool> {
+        Ok(false)
+    }
+    fn release_job(&self, _: FontJob) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn release_font(&self, _: FontHandle) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _: &str) -> crysirror_core::Result<Option<FontInfo>> {
+        Ok(None)
+    }
+    fn resolve_alias(&self, name: &str) -> crysirror_core::Result<Option<String>> {
+        Ok(Some(name.to_string()))
+    }
 }
 
 impl FileSystem for Clock {
@@ -778,6 +814,12 @@ impl HostServices for Clock {
     }
     fn now_ms(&self) -> u64 {
         self.clock
+    }
+    fn font_library(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<std::sync::Arc<dyn FontLibrary>> {
+        Ok(std::sync::Arc::new(AnyFace))
     }
 }
 

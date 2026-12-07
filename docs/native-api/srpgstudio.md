@@ -789,7 +789,7 @@ rule. Addresses are virtual addresses (image base `0x400000`).
 | Scene stack and `changeScene` | `0x403660`: record type at `[edi+0x56FB8]`, command at `[edi+0x56FC4]`, count `[edi+0x57120]=1` (`0x403758..0x403773`), then `ScriptCall_Enter` via `0x403809` | `src/scene.rs::change_scene` resets the stack to one `{scene_type, command: None}` record; `frame_target` hands the driver `(scene_type, -1)` when no command runs |
 | Per-frame move | `0x44EAB0` → `call 0x402770` (`0x44EBEE`); `0x402770` reads the top record's type and command and dispatches `ScriptCall_Move` (`0x4027EE`, dispatcher `0x46F060`) | `adapter.rs::scene_frame` calls `ScriptCall_Move(sceneType, commandType)` once per 16 ms boundary |
 | Per-frame draw order | frame method `0x44EC40` → `call 0x404C60` (`0x44EC7C`); `Draw(sceneType, 0, -1)` at `0x404CD7`, `Draw(sceneType, 1, commandType)` at `0x404E24`, event layer at `0x404E4A` (dispatcher `0x46F140`) | `scene_frame` runs `Draw(sceneType, 0, -1)` then `Draw(sceneType, 1, commandType)`; the event layer stays with the 06.9 machine, which `present` does not drive |
-| Frame commit | one `host.submit` per frame in `src/draw.rs::DrawState::commit` | the draw object graph records operations into a per-frame `DrawList`; the frame end derives stable `(kind, name, occurrence)` ids and sends one `PutVisual`/`RemoveVisual` diff. A frame with no operations is not submitted |
+| Frame commit | one `host.submit` per frame in `src/draw.rs::DrawState::commit` | the draw object graph records operations into a per-frame `DrawList`; the frame end derives stable `(kind, name, occurrence)` ids and sends one `PutVisual`/`RemoveVisual` diff. A frame with no operations is not submitted. Each text run's face is resolved through `host.font_library(client).resolve_alias`; an unpublished name draws with the host `default` face after a logged substitution (Aoi 03.14's `resolve_message_face` rule), and a host without a font library fails by name before anything is submitted |
 | Draw object graph | `root.getGraphicsManager` `0x4265C0`; `root.queryTextUI` `0x427320`; `root.queryUI` `0x4272D0` | `src/draw.rs` builds `GraphicsManager` (`drawText`, `drawCharText`, `drawTextRange`, `createCacheGraphics`, `setRenderCache`, `resetRenderCache`) and cache/picture objects as Boa natives over the `DrawList`; text methods become `Visual::Text` with the target range as bounds, a cache `drawStretchParts` over one picture becomes one stretched `Visual::Sprite` |
 
 `getGraphicsManager` is now `Handled`: the drawable subset above answers, while
@@ -1143,9 +1143,19 @@ title's null branch draws no logo.
 - `queryUI`: ✅ `Handled`; unknown keys and graphics selector 2 answer null,
   selector 0/1 fails by name until the graphics lists are decoded.
 - `queryTextUI`: ✅ `Handled`; `getColor` answers the loader-swapped record
-  colour; ❓ `getFont` answers a fixed default face/size and `getUIImage`
-  answers null because the font list, the image reference and the graphics
-  lists are unread (`SATD-srpgstudio-project-ui`).
+  colour; ❓ `getFont` answers a fixed default face/size (`srpg-default`,
+  16 px) and `getUIImage` answers null because the font list, the image
+  reference and the graphics lists are unread (`SATD-srpgstudio-project-ui`).
+  The draw commit resolves that fabricated name, like every drawn face,
+  against the host font library; hosts that publish only their own aliases
+  (the Android host has just the system CJK face `default`) draw the text with
+  `default` after an appended substitution log. Only the face changes: the
+  bounds, size and shared layout profile (and so the advances) stay the
+  caller's. A host with no font library fails by name instead of inventing a
+  face. Anchors: `tests/title.rs`
+  `srpg_title_published_face_draws_verbatim`,
+  `srpg_title_unpublished_face_falls_back_to_host_default` and
+  `srpg_title_text_without_font_catalogue_fails_by_name`.
 - `drawAsyncEventData`: ✅ `Handled` with no output — the screen effect has no
   `Visual` variant (ADR 0105) and no async event list is registered.
 - Retail behaviour: ✅ `tests/title.rs` `srpg_title_real_copy_commits_title_frame`

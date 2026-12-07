@@ -14,7 +14,9 @@
 //!
 //! * text methods (`drawText`, `drawCharText`, `drawTextRange`) become
 //!   [`Visual::Text`] with the target range as bounds and the font/layout from
-//!   the caller;
+//!   the caller; the commit resolves each font name against the host font
+//!   library (`resolve_text_face`), substituting the host `default` face
+//!   after a logged replacement when the name has no published alias;
 //! * `createCacheGraphics` returns an op-list cache: drawing into it records
 //!   the same operations, a cache `draw` replays them translated, and a cache
 //!   `drawStretchParts` over a single picture record becomes one stretched
@@ -56,13 +58,6 @@ impl Op {
         match self {
             Op::Text(run) => ("text", run.text.clone()),
             Op::Sprite(sprite) => ("sprite", sprite.asset.relative().to_string()),
-        }
-    }
-
-    fn visual(&self) -> Visual {
-        match self {
-            Op::Text(run) => Visual::Text(run.clone()),
-            Op::Sprite(sprite) => Visual::Sprite(sprite.clone()),
         }
     }
 }
@@ -141,6 +136,11 @@ impl DrawState {
     /// Returns whether a submit carried commands. A frame with no operations
     /// is not submitted at all: the previous frame stays on screen, which is
     /// the design's "空帧不提交（保留上一帧）" rule.
+    ///
+    /// Text faces are resolved here, once per distinct name: a host that does
+    /// not publish the engine name draws with its `default` face after a
+    /// logged substitution. A host without a font library fails by name, and
+    /// nothing is submitted.
     pub fn commit(
         &mut self,
         host: &mut dyn HostServices,
@@ -151,18 +151,32 @@ impl DrawState {
         }
         let mut next = BTreeMap::new();
         let mut occurrences: BTreeMap<(String, &'static str), u32> = BTreeMap::new();
+        let mut faces: BTreeMap<String, String> = BTreeMap::new();
         for (order, op) in self.ops.iter().enumerate() {
             let (kind, name) = op.named();
             let occurrence = occurrences.entry((name.clone(), kind)).or_insert(0);
             let id = stable_id(kind, &name, *occurrence);
             *occurrence += 1;
-            next.insert(
-                id,
-                VisualNode {
-                    z: order as i32,
-                    visual: op.visual(),
-                },
-            );
+            let visual = match op {
+                Op::Text(run) => {
+                    let face = match faces.get(&run.font) {
+                        Some(face) => face.clone(),
+                        None => {
+                            let face = resolve_text_face(host, client, &run.font)?;
+                            faces.insert(run.font.clone(), face.clone());
+                            face
+                        }
+                    };
+                    let mut run = run.clone();
+                    run.font = face;
+                    Visual::Text(run)
+                }
+                Op::Sprite(sprite) => Visual::Sprite(sprite.clone()),
+            };
+            next.insert(id, VisualNode {
+                z: order as i32,
+                visual,
+            });
         }
         let mut commands = Vec::new();
         for (id, node) in &next {
@@ -186,6 +200,36 @@ impl DrawState {
         self.committed = next;
         Ok(changed)
     }
+}
+
+/// Resolve one drawn face against the host font library, the same rule Aoi
+/// applies to its message face (`resolve_message_face` in
+/// `crysirror-aoi/src/native.rs`).
+///
+/// The host publishes its own face aliases (the Android host has the system
+/// CJK face `default`), not the engine's names, so an unbound name — the
+/// `textUI.getFont` default `srpg-default` among them — draws with the host
+/// `default` face after a logged substitution. Only the face changes: the
+/// target bounds, size and shared layout profile stay the caller's, so every
+/// advance still comes from the shared layout. A host without a font library
+/// fails by name instead of inventing a face.
+fn resolve_text_face(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    requested: &str,
+) -> Result<String> {
+    let library = host.font_library(client)?;
+    if let Some(alias) = library.resolve_alias(requested)? {
+        return Ok(alias);
+    }
+    host.append_log(
+        client,
+        &format!(
+            "srpgstudio face {requested} has no published alias; text draws with the host \
+             default face"
+        ),
+    )?;
+    Ok("default".to_string())
 }
 
 impl Op {
@@ -1076,7 +1120,9 @@ fn text_ui_color(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResu
 /// font list are unread. The frame only needs a font with a face and a pixel
 /// size to build a `Visual::Text`, so the port uses the engine's default text
 /// size (16 px) and a fixed face label; the gap is registered under
-/// `SATD-srpgstudio-project-ui`.
+/// `SATD-srpgstudio-project-ui`. The label is not a host face: the draw commit
+/// resolves it through the host font library and draws with the host `default`
+/// after a logged substitution when it is unpublished (`resolve_text_face`).
 fn text_ui_font(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     object

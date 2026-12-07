@@ -409,10 +409,18 @@ lists (`project+0x520`/`+0x55C`, class `0x12E`, loader `0x487230`) and the
 picture-to-`runtime.rts` asset mapping, so a `queryUI` record whose graphics
 selector is 0 or 1 fails by name instead of returning a picture; (2) the
 text-UI `getFont` handler and the project font list, so the port answers a
-fixed default face (`srpg-default`, 16 px) instead of the record's font; (3)
+fixed default face (`srpg-default`, 16 px) instead of the record's font;
+drawing resolves every run's face against the host font library and
+substitutes the host `default` face, with an appended log, when the name has
+no published alias (the Android host publishes only `default`; device stop
+2026-12-07), while a host without a font library fails by name; (3)
 the text-UI `getUIImage` handler and the record's `+0x20`/`+0x24` image
 reference, so `getUIImage` answers null and `TextRenderer.drawTitle`'s title
 parts are not drawn (the shared `Visual::Sprite` also carries no source rect
 for `Picture.drawParts`, ADR 0105). The retail title's `gamelogo_frame` record
 selects graphics selector 2, which the native resolver (`0x48E740`) answers
 null for, so the logo draws nothing in both implementations.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-07 | The draw commit resolves each text face against the host font library (unpublished name → host `default` + appended log; no font library → named failure); anchors in `tests/title.rs`. | The `getFont` handler, the project font list and the picture/image mappings. |
