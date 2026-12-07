@@ -26,7 +26,7 @@ through the script call sites, because the engine binary is packed (see
 | --- | --- | --- |
 | `boot.lua` source, `split`/`Store*`/`Restore*` | Shared `crysirror-lua` (`compile` front end, `Dialect::Lua51`) | Native `math`, `os`, `string` results; no host coroutine crossing. |
 | `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. |
-| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker, the `0x12` mov, the `0x08` guard and the `0x03`/`0x09`/`0x0A`/`0x04` transfers; the compact engine commands and the conditional jumps stay ❓ (02.10e). |
+| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker, the `0x12` mov, the `0x08` guard and the `0x03`/`0x09`/`0x0A`/`0x04` transfers; `0x1E`/`0x27`/`0x35` run a keyframe-start / frame-wait declared mapping; the rest of the compact engine commands (`0x1F–0x32`/`0x37`/`0x3F–0x41`) and the conditional jumps stay ❓ (02.10e). |
 | `.layout` panels, buttons, fonts | Shared GlyphRun / retained UI / Layers | `base`, `"description font"`, `"category button"` keys; `max_state`, `pos`, `hit_region`. |
 | `*_anim_sc.txt` timelines | Shared animation over Layers | `<layer fps begin end continue count>` with `<frame no opacity pos …>`. |
 | `.bsg` / `.gsa` images, `BSS-Composition` layers | Shared `ImageDecoder` / `DecoderRegistry` | Decode is independent of this VM; layer spans compose through shared operations. |
@@ -106,7 +106,7 @@ implemented yet; every entry names the shared service the adapter must call.
 | `crysirror_resource::{ArchiveFormat, Archive, FormatRegistry}` | `bishop-bsa-v3` and `bishop-bsa-v1` indexes, `.link` aliases, co-referencing entries | Archive mount order and native lookup policy (`define.bsa` maps three names to one offset, e.g. `ev01_008/009/011_3anim_sc.txt` at 0x665c). |
 | `crysirror_image::{ImageDecoder, ImageSurface, DecoderRegistry}` | `.bsg` (colour × compression modes) and `.gsa` (`g01`–`g12`, `gs1`–`gs9`) | Pixel layout only; composition spans come from `BSS-Composition` and are layered by shared operations. |
 | `crysirror_text` / GlyphRun | Message windows and the panel fonts in `.layout` | `fontface = ＭＳ 明朝`, `eudcfontface = bsxx.ttf`, size 17 in `bsxx.cfg`; native EUDC glyph choice stays here. |
-| `crysirror_scene` retained layers and `animation::FrameSequenceClock` | `.layout` panels/buttons, the `*_anim_sc.txt` playlists | `max_state` button images, `hit_region`, `fps`/`begin`/`end`/`continue`/`count` and one `layer` index per frame; the sparse `eyecatch_*.txt` keyframes (`opacity`/`pos`, fractional `fps`) are refused by name (`SATD-bishop-layout`). |
+| `crysirror_scene` retained layers and `animation::{FrameSequenceClock, sample_integer_line}` | `.layout` panels/buttons, the `*_anim_sc.txt` playlists, the `eyecatch_*.txt` sparse keyframe tracks | `max_state` button images, `hit_region`, `fps`/`begin`/`end`/`continue`/`count` and one `layer` index per frame; [`image::EyecatchTimeline`](../../crates/crysirror-bishop/src/image.rs) decodes the 15 sparse `opacity`/`pos` keyframe documents (fractional `fps` in thousandths) and samples them through the shared `sample_integer_line`; the `.layout` parser still refuses that family by name (`SATD-bishop-layout`). |
 | `crysirror_audio` (Ogg Vorbis) | `Voice*.bsa`, `bgm.bsa`, `sesys.bsa` | Native channel family per archive; `DSOUND.dll`/`WINMM.dll` are the reference output only. |
 | `crysirror_video` (MPEG-1/2) | `data/movie/op.mpg`, `data/movie/staffroll.mpg` | Playback completion only. |
 | `crysirror_lua` | `boot.lua` and every later `LoadExScript` unit | Dialect and library surface come from the shared VM; see the opcode ownership note. |
@@ -354,10 +354,10 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Label table | 2,010 × `(code offset, name offset)` at 0x169470; names at 0x16D340 in UTF-16 **code units**; entry = `0x38 <id>` on a boundary | ✅ (2,010/2,010) |
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
-| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand | 已落地 |
-| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, the compact engine commands `0x1E–0x32`/`0x35`/`0x37`/`0x3F–0x41` (named with their measured argument registers), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
+| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand; the compact commands `0x1E` (start the named object's mounted keyframe track), `0x27`/`0x35` (wait their second argument in frames of the active track's clock) under the declared mapping below | 已落地 |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; `0x37` is the entry-body tail form noted below), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
 | Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
-| Machine anchor | `bishop_bsx_boot_reaches=boot:0xdcc:0x1e` (retail-shaped prefix: mov at 0xd91, guard at 0xda3, two argument movs, stop at the first single-byte command); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, stop at `0x37`) | ✅ tests |
+| Machine anchor | `bishop_bsx_boot_reaches=title:0xf47:0x37` (the retail `boot` body executes its five commands, falls through `boot_end` into the `title` body, and stops at `0x37`); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, stop at `0x37`) | ✅ tests |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`) | ❓ `SATD-bishop-subset-arrival` |
 | Record seam | the Enigma 0x48-byte record program is not `data/bsxx.dat`; it is installed through `Machine::with_record_program`, and no production boot feeds it | ✅ two-VM split (design §02.10.6) |
 
@@ -373,10 +373,10 @@ names the same forms (`0x03 goto`, `0x04 jump`, `0x09 call`, `0x0A return`).
 The `0x08` guard keeps its entered-block reading (its skip direction stays
 undecoded), and the conditional `0x05`/`0x06` jumps stay refused because their
 condition is produced by the preceding 18-byte operator, whose result model is
-not decoded. The retail prefix advances `boot`(0xd8c) → `0x12`(0xd91) →
-`0x08`(0xda3) → two argument moves → the first compact engine command
-`0x1e`(0xdcc), which stops by name
-(`bishop_bsx_boot_reaches=boot:0xdcc:0x1e`).
+not decoded. The retail boot path now runs from `boot`(0xd8c) through
+`0x12`(0xd91), `0x08`(0xda3), the first `0x1e`(0xdcc) command block, the
+`boot_end` body into `title`(0xefa), and stops at the entry-body tail
+`0x37`(0xf47): `bishop_bsx_boot_reaches=title:0xf47:0x37`.
 
 **The `0x1E`–`0x32` family is the compact engine-command family, not the
 record VM's flag/flow family.** Two independent facts separate the opcode
@@ -402,20 +402,51 @@ names (`0x2E` = `se09232`), voice names (`0x30` = `03_03999_008`), scene names
 engine command table. That table is not in the readable image (`BSXScript`
 ASCII/UTF-16, `bsxx`, the length table and the header field constants all have
 0 hits in `kkmp.final.bin`; the only readable dispatcher 0x753B36 and its
-tables 0x753B90/0x753C96/0x753D08 belong to the record VM). Every command is
-therefore refused by name with its measured arguments and the
-`SATD-bishop-bsx-semantics` key; the block is the **named stop that needs the
-undecoded command table**, not a guessed effect.
+tables 0x753B90/0x753C96/0x753D08 belong to the record VM). The commands
+outside the declared mapping below are therefore refused by name with their
+measured arguments and the `SATD-bishop-bsx-semantics` key: the block is the
+**named stop that needs the undecoded command table**, not a guessed effect.
 
-For the next step, the retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`;
-the `0x08 boot_end` guard; `0x1e(name[0] black, 1); 0x27(1, 5);
+**Compact command mapping (declared).** Two readings are fixed by the shipped
+data without the command table, and are landed as an adapter decision labelled
+as such — pinned by tests, never presented as an observed engine effect
+(`SATD-bishop-bsx-semantics`):
+
+| Fact | Measure |
+| --- | --- |
+| `0x1E` arg1 | a descriptor 2/3 name at every one of 5,177 sites |
+| `0x1E` arg2 | integer; `16` ×2,106, `1` ×1,879, `2` ×1,036, `11`/`17` … |
+| `0x27` args | integer pairs; `(1,5)` ×5,153, `(0,0)` ×1,513, `(1,3)` ×364, `(25,3)` ×355, `(26,20)` ×1, `(1,10)` ×5 |
+| `0x35` args | integer pairs; `(1,0)` ×13 (all `*_replay_begin`), `(0,5)` ×7, `(2,1)` ×7, `(0,150)` ×1 (`boot`) |
+| `0x37` arg1 | a descriptor 2/3 name at all 26 sites; the engine-entry bodies end on it (`title`→`title`, `opening`→`op`, `staffroll`→`staffroll`, `map_main`→`custom map`); the `eyecatch_*` blocks stage expression strings instead |
+| `boot` sequence | `0x1e(black,1) 0x27(1,5) 0x1e(warning,1) 0x27(26,20) 0x35(0,150) 0x1e(black,1) 0x27(1,10)`; `boot_end` `0x1e(black,1) 0x27(0,0)` |
+| `black` cross-reference | `eyecatch_black.txt`: fps 29.97, frames 0–150, opacity 0→100 |
+
+The declared reading: `0x1E` starts the named object's animation track at the
+track's first frame (objects without a mounted track play nothing — the corpus
+names 18,209 objects but `define.bsa` carries 15 `eyecatch_*.txt` tracks, so
+"no track" is a measured state, not an error); `0x27`/`0x35` wait their second
+argument in frames of the active track's clock (the machine frame constant when
+none plays). `boot`'s `0x35(0,150)` therefore waits exactly the black
+timeline's 150 frames. The machine exposes the per-frame `opacity`/`pos`
+samples ([`vm::EyecatchPlayback`](../../crates/crysirror-bishop/src/vm.rs)) and
+mounts the decoded tracks through `Machine::mount_eyecatch`; no visual is
+fabricated (the shared `Visual` enum has no solid/alpha rectangle). `0x37`
+stays the named stop: its name operand is the entry the block belongs to, but
+no effect is decoded and the command table that would tell the engine what to
+do with it remains outside the readable image. What stays undeclared: what the
+leading integers select, why two wait opcodes exist, and how the sampled
+opacity/position reach a screen — all under `SATD-bishop-bsx-semantics`.
+
+The retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`; the
+`0x08 boot_end` guard; `0x1e(name[0] black, 1); 0x27(1, 5);
 0x1e(name[1] warning, 1); 0x27(26, 20); 0x35(0, 150); 0x1e(name[0], 1);
 0x27(1, 10)`. `boot_end` (0xeab) repeats `0x1e(black, 1); 0x27(0, 0)`, and
 `title` (0xefa) is three movs plus `0x37(name[2] title)`. Cross-reference: the
 `black` argument resolves to the `eyecatch_black.txt` timeline in `define.bsa`
 (fps 29.97, frames 0–150, opacity 0 → 100), which is where the boot body's
-`150` also appears — recorded as a pointer for the command-table work, not as
-an acted-on effect.
+`150` also appears — the declared mapping acts on that pointer: `0x35(0,150)`
+waits the same 150 frames on the mounted track's clock.
 
 ### Script opcodes
 

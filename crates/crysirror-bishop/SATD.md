@@ -404,9 +404,10 @@ The decoder lands the container, the label table/name area, the object and
 script-variable symbol tables (descriptors 2/3 and 6/7), the length table
 (`0x1D = 4×v2 + v1 + 6`, `0x3E = 5 + 4×n`, the fixed lengths) and the label
 mapping; the executor lands the `0x38` marker, the `0x12` mov, the `0x08`
-guard and the transfers `0x03` goto / `0x09` call / `0x0A` return / `0x04`
-jump (below), and refuses every other opcode by name with its code offset and
-this key.
+guard, the transfers `0x03` goto / `0x09` call / `0x0A` return / `0x04`
+jump (below), and the compact commands `0x1E`/`0x27`/`0x35` under the declared
+mapping (below); every other opcode is refused by name with its code offset
+and this key.
 
 **Evidence.** The sample decodes 128,338 instructions over 46 opcode values
 with 0 unknown and ends exactly at block end 0x169469; the label entries and
@@ -465,9 +466,37 @@ PlayDRM dark zone 0x852000–0xAF2000, ❓), and the Enigma record VM's 102-valu
 catalogue is a different VM (design §02.10.6) that supplies none of these
 semantics.
 
+**Declared mapping (`0x1E`/`0x27`/`0x35`).** Three commands execute under an
+adapter decision, labelled as such in the VM module and pinned by tests, never
+presented as observed engine effects. What the sample fixes: `0x1E` arg1 is a
+descriptor 2/3 name at every one of 5,177 sites and arg2 an integer (`16`
+×2,106, `1` ×1,879, `2` ×1,036, `11`/`17` …); `0x27`/`0x35` stage integer
+pairs (`(1,5)` ×5,153, `(0,0)` ×1,513, `(1,3)` ×364, `(25,3)` ×355; `0x35`:
+`(1,0)` ×13 all in `*_replay_begin`, `(0,5)` ×7, `(2,1)` ×7, `(0,150)` ×1 in
+`boot`); the retail `boot` body is `0x1e(black,1) 0x27(1,5)
+0x1e(warning,1) 0x27(26,20) 0x35(0,150) 0x1e(black,1) 0x27(1,10)` and
+`boot_end` repeats `0x1e(black,1) 0x27(0,0)`; `black` resolves to
+`eyecatch_black.txt` (fps 29.97, frames 0–150, opacity 0→100), whose 150 is
+the boot body's `0x35` frame count. The declared reading: `0x1E` starts the
+named object's mounted keyframe track at its first frame (an object without a
+track plays no keyframes — 18,209 object names against 15 documents, a
+measured state, not an error), and `0x27`/`0x35` wait their second argument in
+frames of the active track's clock (the machine frame constant when none
+plays). [`vm::EyecatchPlayback`](src/vm.rs) exposes the per-frame
+`opacity`/`pos` samples through [`image::EyecatchTimeline`](src/image.rs);
+`Machine::mount_eyecatch` is the seam because nothing in the readable program
+names a `define.bsa` mount. What stays undeclared: what the leading integers
+select, why two wait opcodes exist, and how the samples reach a screen (the
+shared `Visual` enum has no solid/alpha rectangle, so nothing is fabricated).
+`0x37` (26 sites, one name argument, the entry-body tail) stays the named
+stop: the name operand is the entry the block belongs to, but no effect is
+decoded.
+
 **Retire when.** The compact command table and the operator result model are
-proven from the interpreter (or a licensed run), and each named refusal
-becomes an evaluated effect with a fixture anchor.
+proven from the interpreter (or a licensed run), the declared
+`0x1E`/`0x27`/`0x35` mapping is either confirmed or replaced by the interpreter's
+command table, and each named refusal becomes an evaluated effect with a
+fixture anchor.
 
 ## SATD-bishop-native-calls
 
@@ -639,7 +668,10 @@ fresh boot.
 ## SATD-bishop-layout — panels and keyframe animations
 
 **Scope.** [`src/layout.rs`](src/layout.rs): the `.layout` documents and the
-`*_anim_sc.txt` playlists are parsed, and `eyecatch_*.txt` is refused.
+`*_anim_sc.txt` playlists are parsed; the `.layout` parser refuses
+`eyecatch_*.txt` because its grammar is the playlist grammar.
+[`src/image.rs`](src/image.rs) decodes and samples the keyframe family as
+[`image::EyecatchTimeline`](src/image.rs).
 
 **Evidence.** 02.1's census found three text families in `define.bsa`:
 3 `.layout` documents (brace/colon grammar, 149 button objects in total),
@@ -652,12 +684,16 @@ remain:
    `.bsg` sizes live in `Graphics*.bsa`, whose mount is not wired: the panel is
    parsed and typed, but no layer is published.
 2. The keyframe family's interpolation between `opacity`/`pos` keys is not
-   observed, so those 15 documents are refused with this key instead of being
-   sampled with a guessed curve.
+   observed. The family is decoded outside the layout parser
+   ([`image::EyecatchTimeline`](src/image.rs), 15 documents, sparse
+   `opacity`/`pos` keys, channel-specific key sets, `fps` in thousandths) and
+   sampled through the shared `sample_integer_line`; the in-segment curve is a
+   declared mapping, not an observed one. The layout parser keeps refusing the
+   documents because its grammar is the `*_anim_sc.txt` playlist grammar.
 
 **Retire when.** The graphics volumes mount, a panel becomes a layer whose rect
-is its decoded image size, and a licensed run or a decoded evaluator establishes
-the keyframe interpolation.
+is its decoded image size, and a licensed run or a decoded evaluator confirms
+or replaces the declared keyframe interpolation.
 
 ## Changelog
 
@@ -672,3 +708,5 @@ the keyframe interpolation.
 | 2026-12-07 | 02.10e landed the bytecode executor's proven form (the `0x38` marker, label/offset graph facts, entry selection by name) and registered `SATD-bishop-bsx-semantics` for the 18-byte operator family, the single-byte flow family, the payload families and the label/offset transfer semantics. | Every non-marker opcode effect and the engine's own entry-selection rule. |
 | 2026-12-08 | Measured the `0x12` mov operand layout over all 53,067 instances and landed it with the descriptor 2/3 (18,209 names) and 6/7 (168 variables) tables; the `0x08` guard now enters its block on the normal path. The retail-shaped anchors advance `boot` to the first single-byte command at 0xdcc (`bishop_bsx_boot_reaches=boot:0xdcc:0x1e`) and the title body to 0xf47 (`bishop_bsx_title_reaches=title:0xf47:0x37`). | The other 18-byte operators, the `0x1E`–`0x32` command table, the payload meanings, the `0x03`/`0x07`/`0x09`/`0x04`–`0x06` transfers and the `0x08` skip direction. |
 | 2026-12-08 | Landed the transfer family from the sample's whole-stream measurements plus the external BSXScript_Tool form names: `0x03` goto, `0x09` call with a bounded return stack, `0x0A` return (5,208 calls all target label markers; 1,835/1,924 returns end a label block) and `0x04` jump (778 boundary-validated offsets). Re-scoped the `0x1E`–`0x32` family to the compact engine-command family with measured argument runs (1–4 registers per opcode) and resource-valued arguments; the record VM's handler table is a different opcode space. | The compact command table, the 18-byte operator result model (which produces the `0x05`/`0x06` conditions), the payload meanings, and the `0x00`–`0x02`/`0x07`/`0x0B`/`0x39` forms. |
+| 2026-12-08 | Decoded the 15 `eyecatch_*.txt` sparse keyframe documents as [`image::EyecatchTimeline`](src/image.rs): root `fps`/`begin`/`end`/`continue` and per-frame `no`/`opacity`/`pos`, fractional `fps` in thousandths, channel-specific key sets, per-channel hold-before-first/after-last and shared `sample_integer_line` between keys; unknown attributes and malformed shapes are refused by name. The `.layout` parser still refuses the family (playlist grammar). | The in-segment interpolation curve and the engine's use of `continue` stay declared/unobserved. |
+| 2026-12-08 | Executed the compact commands `0x1E`/`0x27`/`0x35` under the declared mapping (named track start; frame waits on the active track's clock) with `Machine::mount_eyecatch` as the `define.bsa` seam; `0x37` stays the named stop with its 26-site name-operand evidence. The retail boot anchor advances to the `title` body's tail: `bishop_bsx_boot_reaches=title:0xf47:0x37`. | The compact command table, the leading-integer meanings, why two wait opcodes exist, and how sampled opacity/position reach a screen. |
