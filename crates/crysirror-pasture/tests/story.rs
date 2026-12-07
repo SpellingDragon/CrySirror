@@ -7,13 +7,21 @@
 //! shaper is a double that reproduces the shared `simple-horizontal-v1` wrap
 //! contract, so the presentation seam under test is the shared trait.
 
+use std::sync::Arc;
+
 use crysirror_core::{
-    service::{Glyph, SIMPLE_TEXT_LAYOUT, TextService},
-    state::{Color, Rect, TextRun},
+    path::VfsPath,
+    service::{
+        FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState, Glyph,
+        HostServices, LogReceipt, SIMPLE_TEXT_LAYOUT, SimpleTextPlacement, TextExtent,
+        TextMeasurement, TextService,
+    },
+    state::{ClientId, Color, Command, Rect, TextRun, Visual},
     vm::VmYield,
+    Error, Result,
 };
 use crysirror_pasture::{
-    render::PicTable,
+    render::{self, NativeDraw, PicTable, Scene, TextStyle},
     story::{
         self, FormatValue, Line, Menu, MenuItem, PageStep, ScriptPage, Story, Style,
     },
@@ -255,6 +263,111 @@ impl TextService for Shaper {
             x += i64::from(advance);
         }
         Ok(glyphs)
+    }
+}
+
+// -- dialogue-line host double ----------------------------------------------
+
+const CLIENT: ClientId = ClientId(7);
+
+/// The shared text measurement over a uniform cell: one `size_px` advance per
+/// character, so the 1080 px wrap boundary is a test constant.
+struct Faces;
+
+impl FontLibrary for Faces {
+    fn begin(&self, _: FontLoadSpec) -> Result<FontJob> {
+        Err(Error::Unsupported("story font double registration"))
+    }
+    fn status(&self, _: FontJob) -> Result<FontLoadState> {
+        Err(Error::Unsupported("story font double status"))
+    }
+    fn is_loaded(&self, _: &str) -> Result<bool> {
+        Ok(false)
+    }
+    fn release_job(&self, _: FontJob) -> Result<()> {
+        Ok(())
+    }
+    fn release_font(&self, _: FontHandle) -> Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _: &str) -> Result<Option<FontInfo>> {
+        Ok(None)
+    }
+    fn resolve_alias(&self, name: &str) -> Result<Option<String>> {
+        Ok((name == render::NATIVE_FACE).then(|| "simhei".to_owned()))
+    }
+}
+
+impl TextMeasurement for Faces {
+    fn measure_simple(&self, _: &str, size: f32, text: &str) -> Result<TextExtent> {
+        let cells = text.chars().count() as f32;
+        Ok(TextExtent {
+            advance: cells * size,
+            line_height: size * 1.25,
+            ascent: size * 0.8,
+            descent: size * 0.2,
+        })
+    }
+    fn position_simple(&self, _: &str, size: u16, text: &str) -> Result<Vec<SimpleTextPlacement>> {
+        Ok(text
+            .chars()
+            .enumerate()
+            .map(|(index, character)| SimpleTextPlacement {
+                character,
+                baseline: [index as f32 * f32::from(size), 0.],
+            })
+            .collect())
+    }
+}
+
+/// Host double for one dialogue draw: every command batch recorded, the native
+/// face published, no asset or install file ever read.
+#[derive(Default)]
+struct DrawHost {
+    batches: Vec<Vec<Command>>,
+    logs: Vec<String>,
+}
+
+impl FileSystem for DrawHost {
+    fn read(&mut self, _: ClientId, _: &VfsPath) -> Result<Vec<u8>> {
+        Err(Error::NotFound)
+    }
+    fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> Result<()> {
+        Err(Error::Unsupported("story host double writes"))
+    }
+}
+
+impl HostServices for DrawHost {
+    fn now_ms(&self) -> u64 {
+        0
+    }
+    fn submit(&mut self, _: ClientId, commands: &[Command]) -> Result<()> {
+        self.batches.push(commands.to_vec());
+        Ok(())
+    }
+    fn font_library(&mut self, _: ClientId) -> Result<Arc<dyn FontLibrary>> {
+        Ok(Arc::new(Faces))
+    }
+    fn text_measurement(&mut self, _: ClientId) -> Result<Arc<dyn TextMeasurement>> {
+        Ok(Arc::new(Faces))
+    }
+    fn append_log(&mut self, _: ClientId, message: &str) -> Result<LogReceipt> {
+        self.logs.push(message.to_owned());
+        Ok(LogReceipt {
+            client: CLIENT,
+            sequence: self.logs.len() as u64,
+        })
+    }
+}
+
+/// The visual id and text run of one queued put.
+fn text_visual(command: &Command) -> (u32, TextRun) {
+    match command {
+        Command::PutVisual { id, node } => match &node.visual {
+            Visual::Text(run) => (*id, run.clone()),
+            other => panic!("expected a text visual, got {other:?}"),
+        },
+        other => panic!("expected a put-visual, got {other:?}"),
     }
 }
 
@@ -633,4 +746,170 @@ fn pasture_story_intro_page_real_file_parses() {
     assert_eq!(story.current_line().unwrap().segment, 0x56e48);
     story.advance_line().unwrap();
     assert_eq!(story.current_line().unwrap().segment, 0x56e80);
+}
+
+#[test]
+fn pasture_story_dialogue_line_draws_native_box() {
+    // The measured body constants: 28 px, the black pass at (122,544) first,
+    // the white pass at (120,542) second (RVA 0x1ed90 -> 0x1f090/0x1f0ed).
+    assert_eq!(render::DIALOGUE_SITE, 0x1ed90);
+    assert_eq!(render::DIALOGUE_SIZE_PX, 28);
+    assert_eq!(
+        render::DIALOGUE_SHADOW_BOX,
+        Rect {
+            x: 122,
+            y: 544,
+            width: 1080,
+            height: 40
+        }
+    );
+    assert_eq!(
+        render::DIALOGUE_TEXT_BOX,
+        Rect {
+            x: 120,
+            y: 542,
+            width: 1080,
+            height: 40
+        }
+    );
+    assert_eq!(render::DIALOGUE_SHADOW_COLOR, Color([0, 0, 0, 255]));
+    assert_eq!(render::DIALOGUE_COLOR, Color([255, 255, 255, 255]));
+
+    let fixture = page_fixture();
+    let mut host = DrawHost::default();
+    let mut scene = Scene::new(CLIENT, fixture.pics);
+    let style = TextStyle {
+        bounds: render::DIALOGUE_TEXT_BOX,
+        size_px: render::DIALOGUE_SIZE_PX,
+        color: render::DIALOGUE_COLOR,
+    };
+    scene
+        .draw(
+            &mut host,
+            &NativeDraw::DialogueLine {
+                site: render::DIALOGUE_SITE,
+                text: "\u{3042}\u{3044}\u{3046}",
+                style: &style,
+            },
+        )
+        .expect("the recovered body draws");
+    scene.finish(&mut host).expect("the frame submits");
+
+    assert_eq!(host.batches.len(), 1, "one native draw is one batch");
+    let batch = &host.batches[0];
+    assert_eq!(batch.len(), 2, "the native pair: black pass, then white pass");
+    let (shadow_id, shadow) = text_visual(&batch[0]);
+    let (white_id, white) = text_visual(&batch[1]);
+    assert_eq!((shadow_id, white_id), (0, 1), "the pass order is the native order");
+    assert_eq!(shadow.text, "\u{3042}\u{3044}\u{3046}");
+    assert_eq!(shadow.text, white.text, "both passes carry the same line");
+    // The native boxes fix origin and wrap width; the row height is the shared
+    // line step (28 px face, 1.25 line height in the measurement double), the
+    // same convention the recorded wsprintfW sites use.
+    let step = 35;
+    assert_eq!(
+        shadow.bounds,
+        Rect {
+            x: render::DIALOGUE_SHADOW_BOX.x,
+            y: render::DIALOGUE_SHADOW_BOX.y,
+            width: render::DIALOGUE_SHADOW_BOX.width,
+            height: step
+        }
+    );
+    assert_eq!(shadow.color, render::DIALOGUE_SHADOW_COLOR);
+    assert_eq!(
+        white.bounds,
+        Rect {
+            x: render::DIALOGUE_TEXT_BOX.x,
+            y: render::DIALOGUE_TEXT_BOX.y,
+            width: render::DIALOGUE_TEXT_BOX.width,
+            height: step
+        }
+    );
+    assert_eq!(white.color, render::DIALOGUE_COLOR);
+    for run in [&shadow, &white] {
+        assert_eq!(run.font, "simhei", "the shared face alias, not metrics");
+        assert_eq!(run.size_px, render::DIALOGUE_SIZE_PX);
+        assert_eq!(run.layout_profile, SIMPLE_TEXT_LAYOUT);
+        assert!(
+            !run.text.chars().any(char::is_control),
+            "the pool never carries a control unit"
+        );
+    }
+    assert_eq!(host.logs.len(), 0, "the native face alias was published");
+
+    // The 1080 px box is the only wrap source: 40 units of 28 px wrap to two
+    // rows in each pass, stacked by the shared line step (35 px).
+    let long = "\u{3042}".repeat(40);
+    scene
+        .draw(
+            &mut host,
+            &NativeDraw::DialogueLine {
+                site: render::DIALOGUE_SITE,
+                text: &long,
+                style: &style,
+            },
+        )
+        .unwrap();
+    scene.finish(&mut host).unwrap();
+    let long_batch = &host.batches[1];
+    assert_eq!(long_batch.len(), 4, "two rows in each of the two passes");
+    let rows: Vec<(Rect, Color, String)> = long_batch
+        .iter()
+        .map(|command| {
+            let (_, run) = text_visual(command);
+            (run.bounds, run.color, run.text)
+        })
+        .collect();
+    let black = render::DIALOGUE_SHADOW_COLOR;
+    let white = render::DIALOGUE_COLOR;
+    assert_eq!(
+        rows[0],
+        (
+            Rect { x: 122, y: 544, width: 1080, height: 35 },
+            black,
+            "\u{3042}".repeat(38)
+        )
+    );
+    assert_eq!(
+        rows[1],
+        (
+            Rect { x: 122, y: 579, width: 1080, height: 35 },
+            black,
+            "\u{3042}".repeat(2)
+        )
+    );
+    assert_eq!(
+        rows[2],
+        (
+            Rect { x: 120, y: 542, width: 1080, height: 35 },
+            white,
+            "\u{3042}".repeat(38)
+        )
+    );
+    assert_eq!(
+        rows[3],
+        (
+            Rect { x: 120, y: 577, width: 1080, height: 35 },
+            white,
+            "\u{3042}".repeat(2)
+        )
+    );
+
+    // A body RVA that is not the recovered draw fails by name, and a refused
+    // draw submits nothing.
+    let error = scene
+        .draw(
+            &mut host,
+            &NativeDraw::DialogueLine {
+                site: 0x1f210,
+                text: "\u{3042}",
+                style: &style,
+            },
+        )
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("0x1f210"), "the refused RVA: {text}");
+    assert!(text.contains("no ported path"), "{text}");
+    assert_eq!(host.batches.len(), 2, "a refused draw submits nothing");
 }
