@@ -107,10 +107,11 @@ it.
   under ten SATD keys, none is `Partial`. The table comes from the unpacked
   image; the copy's licence self-check stops the emulated runtime before it
   reaches the `.bsa`/Lua stage, so no row is claimed from a run.
-- **Instruction effects are not decoded.** A BSXScript record decodes its form
-  and fails with its program counter; the two native-call forms also name their
-  target. `call_native` has no production caller until the record machine
-  consumes it (`SATD-bishop-dispatch-seam`).
+- **Native targets are unbound.** A BSXScript record decodes its form and runs
+  its frozen effect (the 102-value catalogue) or fails with its program
+  counter; the two native-call forms materialise their target and route it
+  through `call_native`, whose every census row is still `Open`, so the call
+  fails with the row id and its SATD key (`SATD-bishop-native-calls`).
 - **Layout panels are parsed, not published.** `.layout` documents and
   `*_anim_sc.txt` playlists are read into typed geometry and a shared
   `FrameSequenceClock`; turning a button into a layer needs the decoded `.bsg`

@@ -162,6 +162,95 @@ probe. The loader that would register the Lua surface therefore never executes,
 which is why the classes are code signatures rather than symbol names: two of
 the two rows labelled `rtl-string-hash` are `FillChar` and the `Random` LCG.
 
+### 六单元原生 API 子集 (02.10b)
+
+Mode: `adopt`; design gate §02.10.2. The subset is the native API surface the
+six `LoadExScript` units (`ScrollBar`, `CHInfoWindow`, `territory`, `training`,
+`day_result`, `check_achievement`) may rely on, enumerated by three criteria
+and held as a table in
+[`SUBSET`](../../crates/crysirror-bishop/src/system.rs). A reachable sample
+subset is never passed off as the whole inventory (D3).
+
+**Enumeration criteria.**
+
+1. ① `boot.lua` call surface: lines 30–35 request the six units by bare string
+   literal (no concatenation, no table lookup); lines 42–54 wrap
+   `OutputData`/`InputData` in the two save helpers (private read-only probe
+   `six_units_probe.py` / `six-units-probe.log`).
+2. ② Record-level census: the 3,382 `op 0x60` records of the 33,987-entry
+   program table give 580 distinct immediate targets and 53 records whose
+   slot 0 is a variable operand; with the 5 named host/expression rows they
+   form the 638-row `API` denominator (02.1d, `native-targets.tsv`).
+3. ③ Minimal path: label entries `boot` (0xd8c), `boot_end` (0xeab), `title`
+   (0xefa), `opening` (0xf48) and the first scene label `L00_001` (0x37a97)
+   in the 2,010-pair label table at 0x169470 (names at 0x16D340, offsets in
+   UTF-16 code units).
+
+**Arrival verdict.** The label pairs hold byte offsets into the 1,478,505-byte
+compact code stream (0x400–0x169369). That stream is what the engine loader
+expands into 0x48-byte records, and both the expansion and therefore the
+record span of every label are undecoded (`SATD-bishop-native-calls`,
+`SATD-bishop-subset-arrival`); 02.8 is final and executes no script. Per-target
+arrival on the minimal path is therefore unproven for every census id: this
+leaf promotes none of the 580 immediate + 53 variable rows, and no census row
+changes status — the three complete string contracts stay `Handled`, the other
+630 stay `Open` under their existing keys. What the shipped data does prove is
+the ① call surface, the record form and the 102-value catalogue (02.11a–c),
+which are the implemented rows below.
+
+**Subset table.** Status: 已实现 = adapter or shared code serves the row;
+待实现 = the six units need it and the rewrite (02.10c) owns it; `Open` = not
+reached (or arrival unproven), nothing implemented or promised.
+
+| # | 子集项 | 枚举来源 | 状态 | 落位 | 共享能力 / adopt 边界 | SATD |
+|---|---|---|---|---|---|---|
+| 1 | LoadExScript binding (six unit names recorded in call order; a body-less unit fails by name) | ① boot.lua 30-35 | 已实现 | vm.rs#Bridge | crysirror_lua host functions | — |
+| 2 | LoadExScript unit registry (six names to entry table, names verbatim) | ① boot.lua 30-35 | 待实现 | vm.rs (02.10c) | adapter-only unit policy | SATD-bishop-script-registry |
+| 3 | BSXScript record decode (0x48-byte form, slot width check) | ② container | 已实现 | vm.rs#Record::decode | adapter-only record form | — |
+| 4 | Record execution (102-value catalogue over 10 dispatch ranges) | ② census | 已实现 | vm.rs#Record::execute | adapter-only opcode semantics | — |
+| 5 | Native dispatch seam (0x60/0x231 to call_native, machine and host) | ② census | 已实现 | system.rs#call_native, vm.rs#Machine::step_native | crysirror_core HostServices | — |
+| 6 | Complete Delphi string leaves (WideStringLength, NUL length, ExtractFilePath) | ② census | 已实现 | system.rs | crysirror_lua string values | — |
+| 7 | Remaining Delphi string-header operations | ② census; ③ arrival unproven | Open | system.rs | crysirror_lua string values | SATD-bishop-002 |
+| 8 | Managed string heap, refcount and container clear | ② census; ③ arrival unproven | Open | system.rs | adapter-only string-cell policy | SATD-bishop-004 |
+| 9 | VMT slot dispatch | ② census; ③ arrival unproven | Open | system.rs | adapter-only object model | SATD-bishop-005 |
+| 10 | Random LCG and the expression operators (random, is animeted) | ② census; bsxx.dat expressions | 待实现 | system.rs (expression evaluator) | adapter-only seed policy, crysirror_core session seeds | SATD-bishop-006 |
+| 11 | Script variables and object fields (#day, #result, #select_*, @museum_state) | ② variable table; ③ arrival unproven | 待实现 | vm.rs (02.10c) | adapter-only variable store | SATD-bishop-variable-store |
+| 12 | Text and UI (message window, name, choices, info window, scroll bar) | ③ minimal path title/enter | 待实现 | crysirror_text binding (02.10c) | crysirror_text and crysirror_scene layers | SATD-bishop-unit-bindings |
+| 13 | Input consumption (click, wheel, key to script wait) | ③ minimal path title/enter | 待实现 | vm.rs (02.10c) | crysirror_core InputFrame | SATD-bishop-unit-bindings |
+| 14 | Image, composition and layers (backgrounds, panels, buttons) | ③ minimal path title/first scene | 已实现 | image.rs/layout.rs | crysirror_image and crysirror_scene | — |
+| 15 | Audio (BGM, SE, voice) | ③ minimal path first scene | 待实现 | crysirror_audio binding (02.10c) | crysirror_audio | SATD-bishop-unit-bindings |
+| 16 | Save OutputData and InputData | ① boot.lua 42-54 | 待实现 | vm.rs + save.rs | crysirror_core Save mount | SATD-bishop-save |
+| 17 | Variable-operand call targets (53 op 0x60 records) | ② census | Open | system.rs | adapter-only variable store | SATD-bishop-009 |
+
+Rows 1–16 are the design §02.10.2 entries in order (row 6 is its item 6 split
+into the three complete leaves and the remaining `rtl-string-op` rows); row 17
+adds the dynamic half of criterion ②. Counts: 6 已实现, 7 待实现, 4 `Open`.
+
+**共享能力映射（adopt 边界）.** Every unit binds through a shared API; the
+engine's policy stays in the adapter. The table rows above carry the same
+boundary token in their last-but-one column.
+
+| Capability | Shared API | Engine policy kept in the adapter |
+|---|---|---|
+| Text | `crysirror_text` and `crysirror_scene` layers | Message-window geometry, EUDC glyph choice, UTF-16LE source decoding, wait/settle policy |
+| Layer | `crysirror_scene` retained layers and composition | Unit panel/button layer policy, `hit_region`, scroll-bar range and paging |
+| Image | `crysirror_image` decoders over `crysirror_scene` composition | `BSS-Composition` span order and resource lookup only |
+| Audio | `crysirror_audio` (Ogg Vorbis) | Native archive/channel family assignment and BGM/SE/voice policy |
+| Input | `crysirror_core InputFrame` | Click/wheel/key to script wait and choice settle; no private event loop |
+| Save | `crysirror_core Save mount` | Native container layout and transactional commit; game assets stay read-only |
+
+**Dispatch seam.** `call_native(machine, host, id, args)` carries the design's
+machine/host parameters; the record machine's CALLHOST (0x60) and NATIVECALL
+(0x231) forms materialise their target, map it through `target_id` (`VA −
+0x400000`) to its `native:<rva>` row and dispatch here. An unlisted id fails as
+not in the inventory; an `Open` row fails with its id and SATD key; a
+variable-slot 0x60 target keeps the dynamic-id refusal (`SATD-bishop-009`). The
+machine passes no script values yet — a record's argument block is guest
+memory (record+8 for 0x231, the pushed token for 0x60) and its translation is
+unproven, so an argumented row refuses on arity instead of receiving
+fabricated values. `SATD-bishop-dispatch-seam` records the remaining host
+continuation and return-to-index gaps.
+
 ### Lua dialect and library surface
 
 `boot.lua` is UTF-8 source in the Lua 5.1 dialect: `#result + 1`, `..`,
@@ -258,10 +347,10 @@ evaluates every dispatched value from that table (`DISPATCH` pins the census):
 | 0x56–0x59 | XOR/AND/TEST/OR (0x7573B4, 0x757456, 0x7574F8, 0x757570) | Evaluated; written back except TEST, sample mask 0x811A force-clears CF/OF and selects PF/ZF/SF |
 | 0x5A/0x5B | PUSH/POP (0x757612, 0x7576A1) | Evaluated; ESP (dword 4) moves by the slot width over the guest memory; `args` byte 1 (0x49) moves the ctx+0x40 SEH chain head instead of a slot. 0x5B is the comparison chain's `cmp eax,0x5B; je 0x7576A1` entry (0x753CEA) |
 | 0x5C–0x5F | PUSHF/POPF/PUSHSTATE/POPSTATE (0x757736, 0x757751, 0x75776C, 0x757820) | Evaluated; PUSHF/POPF move the EFLAGS word, the state block saves EAX, ECX, EDX, EBX, the saved SP, EBP, ESI and EDI and restores them with SP |
-| 0x60 | CALLHOST (0x7578D4) | Evaluated form: a `0x90` slot 0 materialises `addend + [0x7D98B0]` (variable kinds 0x8C/0x8D use their value), slot 1's value plus the same base is pushed as the continuation token, then the host exit is refused by name with target and token (no host binding) |
+| 0x60 | CALLHOST (0x7578D4) | Evaluated form: a `0x90` slot 0 materialises `addend + [0x7D98B0]` (variable kinds 0x8C/0x8D use their value), slot 1's value plus the same base is pushed as the continuation token, then the materialised target maps to its `native:<rva>` row and the host exit is refused by name with the target, the token and the row's SATD key (no row is `Handled`) |
 | 0x61 | RET/YIELD (0x757979) | Slot 0's raw addend plus `[0x7D98B0]` is the value returned to the host; the continuation contract at that VM-thunk address is not decoded, refused by name with the value |
 | 0x65/0x66 | JECXZ-16/32 (0x756193, 0x7561B6) | Evaluated; jump to slot 0's record index when CX (`test ax,ax`) or the full ECX is zero |
-| 0x231 | NATIVECALL (inline 0x753B4D) | `target = record+4 value + [0x7D98AC]`, argument block at record+8, the return value is the next program-table index; the native body is not bound, refused by name with target and args |
+| 0x231 | NATIVECALL (inline 0x753B4D) | `target = record+4 value + [0x7D98AC]`, argument block at record+8, the return value is the next program-table index; the materialised target maps to its `native:<rva>` row and the call is refused by name with target, args and the row's SATD key |
 | 0x232 | PUSHARG+JMP (0x757935, `sub eax,0x1cc; je`) | Evaluated; slot 1's value plus `[0x7D98B0]` is pushed as the continuation token, then the stream continues at slot 0's raw record index |
 
 The payload base the call and misc handlers add is `0x5FD000` in the dumped

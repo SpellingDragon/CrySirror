@@ -4,9 +4,11 @@ Deliberate, registered debt under ADR 0105. Every `Open` row of the
 [`API`](src/system.rs) denominator points at one of the numbered keys below
 through its `gap` field, and `tests/system.rs` checks the registration in both
 directions, so the inventory and this file cannot drift apart. The named keys
-(`SATD-bishop-save-body`, `SATD-bishop-dispatch-seam`) cover module seams that
-no single row owns; the pack/opcodes/native-calls/script-registry/save
-sections below are the VM-side registrations from 02.4.
+(`SATD-bishop-save-body`, `SATD-bishop-dispatch-seam`, and the 02.10b
+`SATD-bishop-subset-arrival`, `SATD-bishop-variable-store`,
+`SATD-bishop-unit-bindings`) cover module seams and the six-unit subset that no
+single row owns; the pack/opcodes/native-calls/script-registry/save sections
+below are the VM-side registrations from 02.4.
 
 Denominator: 638 rows — 580 distinct native targets from `op 0x60` immediate
 operands, 53 `op 0x60` records with a variable operand, and 5 host names or
@@ -167,18 +169,84 @@ for byte and a field read fails by name instead of inventing offsets.
 **Retire when.** A field-level reconstruction is validated by an original slot
 round trip recorded in `docs/validation/bishop.md`.
 
-## SATD-bishop-dispatch-seam — `call_native` signature
+## SATD-bishop-dispatch-seam — `call_native` machine/host seam
 
-**Scope.** [`src/system.rs`](src/system.rs): `call_native(id, args)`.
+**Scope.** [`system::call_native`](src/system.rs) and
+[`vm::Machine::step_native`](src/vm.rs).
 
-**Evidence.** The domain design's signature carries `machine: &mut Machine` and
-`host: &mut dyn HostServices`. `Machine` is 02.4's deliverable and does not
-exist at this base, and no row that is dispatchable today touches VM or host
-state. The parameters are therefore absent rather than accepted and ignored;
-adding them later changes this signature, not the rows.
+**Evidence.** 02.10b landed the seam: `call_native(machine, host, id, args)`
+takes the record machine and the host boundary, and the record machine routes
+CALLHOST (0x60) and NATIVECALL (0x231) through it after materialising the
+target (VA = addend + the payload base, id = VA − 0x400000). Every census row
+is still `Open`, so each call fails with the row id and its key; an unlisted
+target fails as not in the inventory; a variable-slot 0x60 target keeps its
+dynamic-id refusal (`SATD-bishop-009`). Three contracts stay undecoded behind
+the seam: the 0x60 host continuation at the pushed token, the 0x61 host
+continuation, and the 0x231 return-to-program-index use of a row's return
+value. The machine passes no script values: a record's argument block is guest
+memory and its translation is unproven, so an argumented row refuses on arity
+rather than receiving fabricated values.
 
-**Retire when.** 02.4 lands `Machine` and 02.6 wires the adapter, so
-host-needing rows can take the seam.
+**Retire when.** A census row becomes `Handled`, the host continuation of 0x60
+and the 0x231 return contract are decoded, and a record reaches a complete
+native contract through the seam in `tests/vm.rs`.
+
+## SATD-bishop-subset-arrival — minimal-path arrival set
+
+**Scope.** The 02.10b subset judgement: which `op 0x60` targets the labels
+`boot` → `boot_end` → `title` → first scene actually reach.
+
+**Evidence.** The 2,010-label table at 0x169470 holds `(code offset, name
+offset)` pairs whose code offsets are byte offsets into the 1,478,505-byte
+compact code stream (0x400–0x169369): `boot` 0xd8c, `boot_end` 0xeab, `title`
+0xefa, `opening` 0xf48, `L00_001` 0x37a97. The stream is the loader's source
+for the 0x48-byte records, and that expansion is undecoded, so neither the
+records inside a label span nor the records a jump reaches can be enumerated.
+02.8 is final and executes no script, so no run supplies the set either. All
+580 immediate + 53 variable census rows therefore stay `Open`; no sample
+subset is promoted (D3).
+
+**Retire when.** The loader expansion and the label→record mapping are decoded
+(or a licensed run observes the minimal path), so the subset's reached ids are
+named and only they are implemented.
+
+## SATD-bishop-variable-store — script variables and object fields
+
+**Scope.** [`vm.rs`](src/vm.rs): the variable table at 0x204380–0x205780
+(one `@` object name and the `#`-prefixed names, 167 + 1 per the 02.7
+inventory) has no loader and no store. The `op 0x60` variable-operand form
+(slot kinds 0x8C/0x8D, `SATD-bishop-009`) also materialises through it.
+
+**Evidence.** The names (`#day`, `#time`, `#result`, `#select_value`,
+`#select_type`, `@museum_state`, …) and dotted suffixes (`#nanako.progres`)
+exist in the container, but the table's record layout and the object field
+layout are unassigned; nothing writes or reads a value yet. The six units'
+`territory`/`training`/`day_result` entries are variable-driven, so the
+rewrite needs the store before those entrances can be promised.
+
+**Retire when.** The variable table decodes into named typed cells, an object
+field access resolves against a recorded layout, and the minimal-path records
+read and write them in a test.
+
+## SATD-bishop-unit-bindings — shared text/input/audio bindings
+
+**Scope.** 02.10c wiring for the six units: shared text (message window, name,
+choices, info window, scroll bar), shared input (`crysirror_core::InputFrame`
+consumption with the script wait/choice settle) and shared audio
+(`crysirror_audio` BGM/SE/voice). Row 12/13/15 of [`SUBSET`](src/system.rs).
+
+**Evidence.** The shared services exist and every image/layer capability is
+already bound (`image.rs`/`layout.rs`), but `vm::Machine::step` still discards
+its `InputFrame`, no text run is published and no audio request is submitted.
+The six unit bodies do not exist in the shipped data
+(`SATD-bishop-script-registry`), so the rewrite defines the entrances and must
+route them through the shared APIs; a private renderer, mixer or input loop is
+not an option (adopt, D6).
+
+**Retire when.** A rewritten unit publishes a text run through
+`crysirror_text`, consumes an `InputFrame` event into a script wait, and
+submits a BGM/SE/voice request through `crysirror_audio`, with each path
+anchored by a test.
 
 ## SATD-bishop-pack-directory
 
@@ -414,3 +482,4 @@ the keyframe interpolation.
 | 2026-12-05 | Initial registration: 638-row denominator (3 `Handled`), envelope-only save policy, dispatch seam. | The twelve items above. |
 | 2026-12-05 | 02.4 added the script-pack, opcode, native-call, script-registry and save-binding registrations (five items above). | The seventeen items in total. |
 | 2026-12-06 | 02.6 registered the snapshot seam and the layout/keyframe gaps (two items above). | The nineteen items in total. |
+| 2026-12-07 | 02.10b landed the dispatch seam (`call_native` takes the machine and host; the record machine routes 0x60/0x231 through it), registered the six-unit subset's arrival, variable-store and shared-binding gaps, and re-scoped the dispatch-seam item to the host continuation and return-to-index contracts. | The host/native bindings, the dynamic targets, the subset arrival set and the six-unit rewrite. |

@@ -74,10 +74,15 @@
 //! at [0x7D98B0] (`0x60`/`0x61`/`0x232`) and [0x7D98AC] (the inline `0x231`),
 //! both `0x5FD000` in the dumped image; the 02.8 round125 VMCALL probe
 //! confirmed the materialisation at run time
-//! (`0x00022764 + 0x005FD000 = 0x0061F764`). No host or native target is
-//! bound, so `0x60` and `0x231` refuse by name after their frozen setup (the
-//! pushed argument token and the target, or the argument pointer, are named),
-//! and `0x61` refuses with the value it would return to the host.
+//! (`0x00022764 + 0x005FD000 = 0x0061F764`). The two call forms route their
+//! materialised target through [`Machine::step_native`] into
+//! [`system::call_native`](crate::system::call_native) with the machine and
+//! host seam: the target maps to its `native:<rva>` row and an `Open` row
+//! fails with the row id and its SATD key after the frozen setup (the pushed
+//! argument token and the target, or the argument pointer, are named). No such
+//! row is `Handled` yet, so every record still stops by name; a variable-slot
+//! 0x60 target keeps its dynamic-id refusal (`SATD-bishop-009`), and `0x61`
+//! refuses with the value it would return to the host.
 //!
 //! Everything else still fails by name with its program counter:
 //!
@@ -329,7 +334,12 @@ impl Machine {
                 return Ok(VmYield::Halted);
             }
             let record = Record::decode(code, self.pc)?;
-            match record.execute(&mut self.core, self.pc, &mut self.rep_pending)? {
+            let flow = if matches!(record.op, 0x60 | NATIVE_CALL) {
+                self.step_native(&record, host)?
+            } else {
+                record.execute(&mut self.core, self.pc, &mut self.rep_pending)?
+            };
+            match flow {
                 Flow::Next => {
                     self.pc += RECORD_LEN;
                     self.rep_pending = false;
@@ -348,6 +358,73 @@ impl Machine {
             spent += 1;
         }
         Ok(VmYield::BudgetExhausted)
+    }
+
+    /// Runs one native-call record through the `system::call_native` seam.
+    ///
+    /// The frozen setup runs first: CALLHOST (0x60) resolves the three slots,
+    /// materialises `slot0 + [0x7D98B0]` and pushes `slot1 + [0x7D98B0]` as
+    /// the continuation token; NATIVECALL (0x231) materialises
+    /// `[rec+4] + [0x7D98AC]` and keeps its argument block at `rec+8`. The
+    /// target then maps to its `native:<rva>` inventory id and dispatches with
+    /// this machine and the host. Every census row is `Open`, so the call
+    /// fails with the row id and its SATD key; an unlisted target fails as not
+    /// in the inventory. A `Handled` row would still stop here: the host
+    /// continuation of 0x60 and the return-to-program-index contract of 0x231
+    /// are not decoded, so neither is guessed. The variable-slot 0x60 form has
+    /// no static id (`SATD-bishop-009`) and keeps its refusal.
+    fn step_native(&mut self, record: &Record, host: &mut dyn HostServices) -> Result<Flow> {
+        let pc = self.pc;
+        if record.op == NATIVE_CALL {
+            let target = record.target.wrapping_add(PAYLOAD_BASE);
+            let id = crate::system::target_id(target);
+            match crate::system::call_native(self, host, &id, &[]) {
+                Ok(_) => bail!(
+                    "Bishop script pc 0x{pc:x}: native call 0x{:08x} (+ the payload base at 0x7D98AC = 0x{target:08x}) with args @0x{:x} reached `{id}`, but the record's return-to-program-index contract is not decoded (SATD-bishop-native-calls)",
+                    record.target,
+                    pc + 8
+                ),
+                Err(error) => bail!(
+                    "Bishop script pc 0x{pc:x}: native call 0x{:08x} (+ the payload base at 0x7D98AC = 0x{target:08x}) with args @0x{:x} is not bound: {error:#}",
+                    record.target,
+                    pc + 8
+                ),
+            }
+        }
+        let slot = record.slots[0];
+        ensure!(
+            matches!(slot.kind, KIND_IMMEDIATE | KIND_REGISTER | KIND_MEMORY),
+            "Bishop script pc 0x{pc:x}: CALLHOST slot 0 kind 0x{:x} is not a census form (0x90 immediate, 0x8c/0x8d variable) (SATD-bishop-native-calls)",
+            slot.kind
+        );
+        let value = self.core.slot_value(slot, pc)?;
+        let target = if slot.kind == KIND_IMMEDIATE {
+            value.wrapping_add(PAYLOAD_BASE)
+        } else {
+            value
+        };
+        let argument = self.core.slot_value(record.slots[1], pc)?;
+        self.core.slot_value(record.slots[2], pc)?;
+        let token = argument.wrapping_add(PAYLOAD_BASE);
+        self.core.push(token, 4);
+        if slot.kind != KIND_IMMEDIATE {
+            bail!(
+                "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} through variable slot kind 0x{:x} (ref_a 0x{:x}) has no static host binding; the argument token 0x{token:08x} was pushed (SATD-bishop-native-calls)",
+                slot.kind,
+                slot.ref_a
+            );
+        }
+        let id = crate::system::target_id(target);
+        match crate::system::call_native(self, host, &id, &[]) {
+            Ok(_) => bail!(
+                "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} (slot 0 addend 0x{:08x} + the payload base at 0x7D98B0) reached `{id}`, but the host continuation token 0x{token:08x} contract is not decoded (SATD-bishop-opcodes)",
+                slot.addend
+            ),
+            Err(error) => bail!(
+                "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} (slot 0 addend 0x{:08x} + the payload base at 0x7D98B0) is not bound: {error:#}; the argument token 0x{token:08x} was pushed",
+                slot.addend
+            ),
+        }
     }
 
     /// Mounts the boot volume and runs the start-up script, then opens the
@@ -949,19 +1026,13 @@ impl Record {
                 core.registers[STACK_POINTER] = saved;
                 Ok(Flow::Next)
             }
-            0x60 => self.step_call_host(core, pc),
+            0x60 | NATIVE_CALL => bail!(
+                "Bishop script pc 0x{pc:x}: the call forms are dispatched by Machine::step_native with the machine/host seam; a bare record evaluation has no host binding (SATD-bishop-native-calls)"
+            ),
             0x61 => self.step_ret_yield(pc),
             0x65 => Ok(self.step_jecxz(core, false)),
             0x66 => Ok(self.step_jecxz(core, true)),
             0x232 => self.step_pusharg(core, pc),
-            NATIVE_CALL => {
-                let target = self.target.wrapping_add(PAYLOAD_BASE);
-                bail!(
-                    "Bishop script pc 0x{pc:x}: native call 0x{:08x} (+ the payload base at 0x7D98AC = 0x{target:08x}) with args @0x{:x} is not bound (SATD-bishop-native-calls)",
-                    self.target,
-                    pc + 8
-                )
-            }
             op if dispatched(op) => bail!(
                 "Bishop script pc 0x{pc:x}: instruction 0x{op:02x} reaches an engine handler (census E21-6) but has no decoded semantics (SATD-bishop-opcodes)"
             ),
@@ -1603,44 +1674,6 @@ impl Record {
         let value = core.pop(bytes_for_width(self.slots[0].width), pc)?;
         core.slot_write(self.slots[0], value, pc)?;
         Ok(Flow::Next)
-    }
-
-    /// CALLHOST (0x60, 0x7578D4): resolve the three slots, materialise slot
-    /// 0's target and slot 1's continuation token with the payload base, push
-    /// the token and exit to the host. Only a `0x90` slot 0 adds the base
-    /// (0x7578F8–0x75790D); the variable census kinds (0x8C/0x8D) use their
-    /// resolved value unchanged, and every other kind is refused. The handler
-    /// pushes before it exits (0x757915–0x75792D), so the push happens here
-    /// too; no host target is bound, so the record then fails by name with the
-    /// target and the token.
-    fn step_call_host(&self, core: &mut Core, pc: usize) -> Result<Flow> {
-        let slot = self.slots[0];
-        ensure!(
-            matches!(slot.kind, KIND_IMMEDIATE | KIND_REGISTER | KIND_MEMORY),
-            "Bishop script pc 0x{pc:x}: CALLHOST slot 0 kind 0x{:x} is not a census form (0x90 immediate, 0x8c/0x8d variable) (SATD-bishop-native-calls)",
-            slot.kind
-        );
-        let value = core.slot_value(slot, pc)?;
-        let target = if slot.kind == KIND_IMMEDIATE {
-            value.wrapping_add(PAYLOAD_BASE)
-        } else {
-            value
-        };
-        let argument = core.slot_value(self.slots[1], pc)?;
-        core.slot_value(self.slots[2], pc)?;
-        let token = argument.wrapping_add(PAYLOAD_BASE);
-        core.push(token, 4);
-        if slot.kind == KIND_IMMEDIATE {
-            bail!(
-                "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} (slot 0 addend 0x{:08x} + the payload base at 0x7D98B0) is not bound as a host call; the argument token 0x{token:08x} was pushed (SATD-bishop-native-calls)",
-                slot.addend
-            )
-        }
-        bail!(
-            "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} through variable slot kind 0x{:x} (ref_a 0x{:x}) has no static host binding; the argument token 0x{token:08x} was pushed (SATD-bishop-native-calls)",
-            slot.kind,
-            slot.ref_a
-        )
     }
 
     /// RET/YIELD (0x61, 0x757979): the handler returns slot 0's raw addend
