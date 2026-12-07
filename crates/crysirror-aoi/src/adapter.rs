@@ -217,6 +217,13 @@ impl AoiVm {
     /// `_AgsexSystemEnd` ends the session; the other three slots have no host
     /// behaviour and fail by name.
     ///
+    /// `GameSave` (`0x40a1a9` entry `+0x08`) is the title's load window: the
+    /// hit opens `0x421b10(0)`, the same [`crate::native::SaveTask`] the
+    /// Office `ofc_c03` key opens. The window owns the following frames until
+    /// it returns (`0x1002`) or a slot loads; a load hands over through
+    /// `0x4228af` (`GameStart(0)` → `Office`), never through a second title
+    /// dispatch.
+    ///
     /// The poll input belongs to the title frame that dispatched; the native
     /// GameStart frames run on later engine frames, so the chain steps with an
     /// empty frame. Re-pumping the dispatching tap would let a `MessageWnd`
@@ -276,6 +283,19 @@ impl AoiVm {
                 self.finished = true;
                 Ok(VmYield::Halted)
             }
+            crate::ui::MenuAction::GameSave => {
+                let outcome = self
+                    .machine
+                    .open_title_load(host, &self.mount, self.client);
+                match outcome {
+                    Ok(()) => Ok(VmYield::WaitForInput),
+                    Err(error) => {
+                        let text = format!("{error:#}");
+                        self.last_error = Some(text);
+                        Err(vm_error(error))
+                    }
+                }
+            }
             other => {
                 let text = format!(
                     "{} dispatches no host behaviour in this adapter",
@@ -301,7 +321,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        8
+        9
     }
 
     fn step(

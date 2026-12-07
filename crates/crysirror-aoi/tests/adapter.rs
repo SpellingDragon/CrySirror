@@ -976,6 +976,140 @@ fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// `0x40a1a9`: a title frame without a hit dispatches nothing.
+///
+/// The device regression was `VM game: unsupported: GameSave 0x421b10` while
+/// the title ticked: the poll must reach `0x421b10` only when the pointer is
+/// over the `tit_a02` entry **and** a `0x1403` trigger fires in the same
+/// frame. Continuously ticking the title (pointer parked, and then resting
+/// inside the second entry's band without a press) keeps the session
+/// Waiting, never opens the load window and never reports an error.
+#[test]
+fn aoi_title_boot_ticks_without_dispatch() {
+    let dir = office_save_fixture("title-boot-ticks", &[], false, false);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = SaveHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the halting entry script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(&mut vm, &mut host);
+    // The pointer is parked at (0,0) with no trigger for 55 poll frames.
+    for frame in 0..55 {
+        assert_eq!(
+            vm.step(&mut host, NO_INPUT, 8)
+                .expect("a title poll frame without a hit"),
+            VmYield::WaitForInput,
+            "frame {frame}"
+        );
+    }
+    // The pointer rests over the second entry (`tit_a02`) with no press: the
+    // hit is established, the trigger is not, so nothing may dispatch.
+    let title = vm.machine().title().expect("the title task runs");
+    let second = &title.panel().entries()[1];
+    assert_eq!(second.sprite.as_deref(), Some("tit_a02.iph"));
+    assert_eq!(second.action, Some(MenuAction::GameSave));
+    let (x, y) = rect_center(&second.extent);
+    let hover = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0,
+        pointer_x: x,
+        pointer_y: y,
+    };
+    for frame in 0..10 {
+        assert_eq!(
+            vm.step(&mut host, hover, 8)
+                .expect("a hover over tit_a02 without a trigger"),
+            VmYield::WaitForInput,
+            "frame {frame}"
+        );
+    }
+    let title = vm.machine().title().expect("the title task still runs");
+    assert_eq!(title.phase(), TitlePhase::Poll);
+    assert!(
+        title.save().is_none(),
+        "no 0x421b10 window may open without a trigger"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x40a1a9` entry `+0x08` → `0x421b10(0)`: the title's load window.
+///
+/// A press on `tit_a02` with the `0x1403` trigger opens the same `SaveTask`
+/// the Office `ofc_c03` key opens, in load mode; the window owns the following
+/// frames, and `_AgsKeyTrg & 0x1002` returns it to the title poll. Before this
+/// fix the hit reached `Error::Unsupported("GameSave 0x421b10")` (the device
+/// r6 title tick regression).
+#[test]
+fn aoi_title_load_entry_opens_gamesave_0() {
+    let dir = office_save_fixture("title-load-entry", &[], false, false);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = SaveHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the halting entry script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(&mut vm, &mut host);
+    let title = vm.machine().title().expect("the title task runs");
+    let second = &title.panel().entries()[1];
+    assert_eq!(second.sprite.as_deref(), Some("tit_a02.iph"));
+    assert_eq!(second.action, Some(MenuAction::GameSave));
+    let (x, y) = rect_center(&second.extent);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the tit_a02 hit opens GameSave(0)"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .title()
+        .and_then(crysirror_aoi::native::TitleTask::save)
+        .expect("the title load window opened");
+    assert_eq!(save.mode(), SaveMode::Load);
+    assert_eq!(save.slots().len(), 10, "one page holds ten slot bands");
+    assert_eq!(save.tabs().len(), 10, "the ten page tabs");
+    assert_eq!(vm.last_error(), None);
+    // The window owns the frame while open.
+    for frame in 0..5 {
+        assert_eq!(
+            vm.step(&mut host, NO_INPUT, 8)
+                .expect("the open window keeps the frame"),
+            VmYield::WaitForInput,
+            "frame {frame}"
+        );
+    }
+    assert!(
+        vm.machine()
+            .title()
+            .is_some_and(|title| title.save().is_some()),
+        "no title frame may close the window"
+    );
+    // `0x1002`: the window returns and the title poll resumes.
+    assert_eq!(
+        vm.step(&mut host, right_click(), 8)
+            .expect("the 0x1002 return closes the window"),
+        VmYield::WaitForInput
+    );
+    let title = vm.machine().title().expect("the title task runs again");
+    assert_eq!(title.phase(), TitlePhase::Poll);
+    assert!(title.save().is_none(), "the window closed");
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// The native startup chains the `Title` task without running a script
 /// (`0x9d32` -> `0x409d47` -> `0x409d51`); `0x422d72` opens
 /// `pro.box/pro00.txt` only when the poll dispatches `GameStart`. A boot

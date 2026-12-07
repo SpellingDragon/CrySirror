@@ -234,6 +234,10 @@ pub struct TitleTask {
     /// `PointAdjust` frames executed, 48 when the scroll ends.
     scroll_frames: u32,
     dispatched: Option<MenuAction>,
+    /// `0x421b10(0)`: the load window the poll's `+0x08` entry opened, the
+    /// same task the Office `ofc_c03` key opens. While one is open it owns
+    /// the frame; the poll reads no second hit.
+    save: Option<SaveTask>,
     /// `0x409d92`: `_AgsTerritoryChangeEffect(0xb, 0xffff)` after the paint.
     transition: Transition,
 }
@@ -273,6 +277,7 @@ impl TitleTask {
             },
             scroll_frames: 0,
             dispatched: None,
+            save: None,
             transition,
         })
     }
@@ -297,6 +302,23 @@ impl TitleTask {
         self.dispatched
     }
 
+    /// The load window while one is open (`0x421b10(0)`).
+    pub fn save(&self) -> Option<&SaveTask> {
+        self.save.as_ref()
+    }
+
+    pub(crate) fn save_mut(&mut self) -> Option<&mut SaveTask> {
+        self.save.as_mut()
+    }
+
+    pub(crate) fn set_save(&mut self, save: SaveTask) {
+        self.save = Some(save);
+    }
+
+    pub(crate) fn take_save(&mut self) -> Option<SaveTask> {
+        self.save.take()
+    }
+
     /// Rebuild a snapshot's title task; `vm::Machine::restore` validated it.
     pub(crate) fn from_parts(
         phase: TitlePhase,
@@ -304,6 +326,7 @@ impl TitleTask {
         territory: Territory,
         panel: UiPanel,
         dispatched: Option<MenuAction>,
+        save: Option<SaveTask>,
     ) -> Self {
         Self {
             phase,
@@ -311,6 +334,7 @@ impl TitleTask {
             territory,
             scroll_frames,
             dispatched,
+            save,
             transition: Transition::from_progress(scroll_frames),
         }
     }

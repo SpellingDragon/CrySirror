@@ -740,6 +740,15 @@ impl Machine {
     ) -> Result<TitleTick> {
         self.input.pump(input);
         let block = self.input;
+        // `0x421b10(0)`: the load window the poll's `+0x08` entry opened owns
+        // the frame while open, exactly like the Office `GameSave` window.
+        let ticket = match self.title.as_mut().and_then(TitleTask::save_mut) {
+            Some(save) => Some(save.tick(host, client, mount, &mut self.ground, &block)?),
+            None => None,
+        };
+        if let Some(ticket) = ticket {
+            return self.title_save_ticket(ticket, host, mount, client);
+        }
         let title = self.title.as_mut().context("no title task is running")?;
         let tick = title.tick(
             &block,
@@ -757,6 +766,69 @@ impl Machine {
             self.menu_ready = true;
         }
         Ok(tick)
+    }
+
+    /// Apply one title-side `GameSave(0)` outcome (`0x421b10`).
+    fn title_save_ticket(
+        &mut self,
+        ticket: SaveTick,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<TitleTick> {
+        match ticket {
+            SaveTick::Waiting | SaveTick::Saved { .. } => Ok(TitleTick::Waiting),
+            SaveTick::Return => {
+                if let Some(save) = self.title.as_mut().and_then(TitleTask::take_save) {
+                    save.close(host, client)?;
+                }
+                Ok(TitleTick::Waiting)
+            }
+            SaveTick::Load { block } => {
+                if let Some(save) = self.title.as_mut().and_then(TitleTask::take_save) {
+                    save.close(host, client)?;
+                }
+                self.apply_save_load(block, host, mount, client)?;
+                Ok(TitleTick::Waiting)
+            }
+        }
+    }
+
+    /// `0x40a1a9` entry `+0x08` → `0x421b10(0)`: open the title's load
+    /// window, the same [`SaveTask`] the Office `ofc_c03` key opens.
+    ///
+    /// The window reads `ground+0x34` as its page (`0x421f23`) and stages the
+    /// live `0x44450` ground block in `work+0x78`; a load confirm hands it to
+    /// `0x4228af` ([`Self::apply_save_load`]).
+    pub fn open_title_load(
+        &mut self,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<()> {
+        let title = self.title.as_ref().context("no title task is running")?;
+        ensure!(
+            title.save().is_none(),
+            "0x421b10(0): a GameSave window is already open on the title"
+        );
+        let live = self
+            .ground
+            .to_block()
+            .context("0x421b10: the page -1 snapshot")?;
+        let page = self.ground.save_page();
+        let task = SaveTask::open(
+            host,
+            client,
+            mount,
+            SaveMode::Load,
+            page,
+            live,
+            &mut self.next_visual,
+        )?;
+        if let Some(title) = self.title.as_mut() {
+            title.set_save(task);
+        }
+        Ok(())
     }
 
     /// `0x422ce0(-1)` frames 1 and 2: the new-game reset and the `pro00`
@@ -974,33 +1046,50 @@ impl Machine {
                 if let Some(save) = self.office.as_mut().and_then(OfficeTask::take_save) {
                     save.close(host, client)?;
                 }
-                // `0x4228af`: copy `work+0x78` back into `ground+0x33a0`,
-                // free the script tasks (`_AgsTaskFreeChildAll(0)`), then
-                // `GameStart(0)` whose frame 1 stores `+0x475fc`/`+0x47602`
-                // and whose frame 3 allocates a fresh `Office`.
-                self.office = None;
-                self.stack.clear();
-                self.wait = None;
-                self.halted = true;
-                // `ground+0x34` (the save page) sits outside the copied block
-                // range, so the live session's page survives the load.
-                let page = self.ground.save_page();
-                self.ground = crate::ui::Ground::from_block(&block)
-                    .context("0x4228af: the staged block is not a 0x44450 ground block")?;
-                self.ground.set_save_page(page);
-                self.ground.game_start_loaded();
-                let task = OfficeTask::start(
-                    host,
-                    client,
-                    mount,
-                    &self.ground,
-                    &mut self.next_visual,
-                )?;
-                self.office = Some(task);
-                self.office_second(mount)?;
+                self.apply_save_load(block, host, mount, client)?;
                 Ok(VmYield::WaitForInput)
             }
         }
+    }
+
+    /// `0x4228af`: copy the staged `0x44450` block back into `ground+0x33a0`,
+    /// free the script and window tasks (`_AgsTaskFreeChildAll(0)`), then run
+    /// `GameStart(0)` whose frame 1 stores `+0x475fc`/`+0x47602` and whose
+    /// frame 3 allocates a fresh `Office`.
+    ///
+    /// Both `0x421b10` load windows reach this path: the Office `ofc_c03` key
+    /// and the title poll's `+0x08` entry. A load confirm replaces the title
+    /// task exactly as it replaces the Office task — the native `0x4228af`
+    /// frees the whole child tree before the new game start.
+    fn apply_save_load(
+        &mut self,
+        block: Vec<u8>,
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<()> {
+        self.title = None;
+        self.office = None;
+        self.stack.clear();
+        self.wait = None;
+        self.halted = true;
+        // `ground+0x34` (the save page) sits outside the copied block range,
+        // so the live session's page survives the load.
+        let page = self.ground.save_page();
+        self.ground = crate::ui::Ground::from_block(&block)
+            .context("0x4228af: the staged block is not a 0x44450 ground block")?;
+        self.ground.set_save_page(page);
+        self.ground.game_start_loaded();
+        let task = OfficeTask::start(
+            host,
+            client,
+            mount,
+            &self.ground,
+            &mut self.next_visual,
+        )?;
+        self.office = Some(task);
+        self.office_second(mount)?;
+        Ok(())
     }
 
     /// Return to the title after the `SystemWnd` `sys_c01` question.
@@ -2038,19 +2127,22 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS8` adds the `MessageWnd`'s producing script frame
-    /// (`0x403006`'s `interp`), so a confirmation after a restore still
-    /// rewrites the frame both addresses are relative to. `AOIVMS7` added the
-    /// `LogWnd` history: the ground log lines (`0x4010de`, outside the
-    /// `0x44450` save block) and the open history window's top line/visual
-    /// ids. `AOIVMS6` added the hundred-slot `GameSave` page model; `AOIVMS5`
-    /// the Office poll and single-page save state; `AOIVMS4` the message
-    /// state; `AOIVMS3` carried the ground block but no message buffer;
+    /// Schema `AOIVMS9` adds the title's `GameSave(0)` window state (the
+    /// `+0x08` load window; the same `0x421b10` field set the Office window
+    /// already carried), so a snapshot taken on the title restores the open
+    /// window instead of dropping it. `AOIVMS8` added the `MessageWnd`'s
+    /// producing script frame (`0x403006`'s `interp`), so a confirmation after
+    /// a restore still rewrites the frame both addresses are relative to.
+    /// `AOIVMS7` added the `LogWnd` history: the ground log lines (`0x4010de`,
+    /// outside the `0x44450` save block) and the open history window's top
+    /// line/visual ids. `AOIVMS6` added the hundred-slot `GameSave` page model;
+    /// `AOIVMS5` the Office poll and single-page save state; `AOIVMS4` the
+    /// message state; `AOIVMS3` carried the ground block but no message buffer;
     /// `AOIVMS2` kept the ground block inside the title task and `AOIVMS1`
     /// predates the per-tick `_CTaskWait` predicate; all are refused for the
     /// same reason: a snapshot is never reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS8\0".to_vec();
+        let mut out = b"AOIVMS9\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -2142,6 +2234,7 @@ impl Machine {
                     out.extend_from_slice(&entry.extent.height.to_le_bytes());
                 }
                 out.push(title.dispatched().map_or(0, MenuAction::code));
+                push_save(&mut out, title.save());
             }
         }
         match &self.office {
@@ -2177,45 +2270,7 @@ impl Machine {
                 for name in office.bar_missing() {
                     push_text(&mut out, name);
                 }
-                match office.save() {
-                    None => out.push(0),
-                    Some(save) => {
-                        out.push(1);
-                        out.push(save.mode().code());
-                        out.push(save.page());
-                        match save.slot() {
-                            None => out.push(0),
-                            Some(slot) => {
-                                out.push(1);
-                                out.push(slot);
-                            }
-                        }
-                        out.push(save.selected() as u8);
-                        for occupied in save.occupancy() {
-                            out.push(u8::from(*occupied));
-                        }
-                        out.extend_from_slice(&(save.snapshot().len() as u32).to_le_bytes());
-                        out.extend_from_slice(save.snapshot());
-                        out.extend_from_slice(&(save.slots().len() as u32).to_le_bytes());
-                        for rect in save.slots() {
-                            out.extend_from_slice(&rect.x.to_le_bytes());
-                            out.extend_from_slice(&rect.y.to_le_bytes());
-                            out.extend_from_slice(&rect.width.to_le_bytes());
-                            out.extend_from_slice(&rect.height.to_le_bytes());
-                        }
-                        out.extend_from_slice(&(save.tabs().len() as u32).to_le_bytes());
-                        for rect in save.tabs() {
-                            out.extend_from_slice(&rect.x.to_le_bytes());
-                            out.extend_from_slice(&rect.y.to_le_bytes());
-                            out.extend_from_slice(&rect.width.to_le_bytes());
-                            out.extend_from_slice(&rect.height.to_le_bytes());
-                        }
-                        out.extend_from_slice(&(save.visuals().len() as u32).to_le_bytes());
-                        for id in save.visuals() {
-                            out.extend_from_slice(&id.to_le_bytes());
-                        }
-                    }
-                }
+                push_save(&mut out, office.save());
                 match office.system() {
                     None => out.push(0),
                     Some(system) => {
@@ -2297,9 +2352,10 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS8\0",
-            "not an aoi machine snapshot (schema AOIVMS8); an AOIVMS7 snapshot carried the \
-             LogWnd history but not the MessageWnd's producing script frame, an AOIVMS6 \
+            cursor.take(8)? == b"AOIVMS9\0",
+            "not an aoi machine snapshot (schema AOIVMS9); an AOIVMS8 snapshot carried the \
+             MessageWnd's producing script frame but not the title's GameSave window, an \
+             AOIVMS7 snapshot carried the LogWnd history but not that frame, an AOIVMS6 \
              snapshot carried the hundred-slot GameSave page model but not that history, an \
              AOIVMS5 snapshot carried the Office poll and single-page GameSave state but not \
              that model, an AOIVMS4 snapshot carried the message state without those windows, \
@@ -2462,6 +2518,7 @@ impl Machine {
                             .context("snapshot holds an unknown dispatched action")?,
                     ),
                 };
+                let save = read_save(&mut cursor)?;
                 Some(TitleTask::from_parts(
                     phase,
                     scroll_frames,
@@ -2475,6 +2532,7 @@ impl Machine {
                     },
                     crate::ui::UiPanel::from_parts(entries, assembled),
                     dispatched,
+                    save,
                 ))
             }
             other => bail!("snapshot holds title flag {other}"),
@@ -2551,83 +2609,7 @@ impl Machine {
                 for _ in 0..bar_missing {
                     bar_absent.push(cursor.text()?);
                 }
-                let save = match cursor.byte()? {
-                    0 => None,
-                    1 => {
-                        let mode = SaveMode::from_code(cursor.byte()?)
-                            .context("snapshot holds an unknown save mode")?;
-                        let page = cursor.byte()?;
-                        ensure!(
-                            (page as usize) < crate::save::SLOT_PAGES,
-                            "snapshot holds save page {page}; the window holds {} pages",
-                            crate::save::SLOT_PAGES
-                        );
-                        let slot = match cursor.byte()? {
-                            0 => None,
-                            1 => Some(cursor.byte()?),
-                            other => bail!("snapshot holds slot flag {other}"),
-                        };
-                        let selected = cursor.byte()? as i8;
-                        ensure!(
-                            (-2..crate::save::SLOT_TOTAL as i8).contains(&selected),
-                            "snapshot holds selected slot {selected}; the table holds {}",
-                            crate::save::SLOT_TOTAL
-                        );
-                        let mut occupancy = [false; crate::save::SLOT_TOTAL];
-                        for occupied in &mut occupancy {
-                            *occupied = cursor.byte()? != 0;
-                        }
-                        let len = cursor.u32()? as usize;
-                        ensure!(
-                            len == crate::save::GROUND_BLOCK_LEN,
-                            "snapshot holds a {len}-byte staged block; a slot block is 0x44450"
-                        );
-                        let snapshot = cursor.take(len)?.to_vec();
-                        let count = cursor.u32()? as usize;
-                        ensure!(
-                            count <= crate::save::SLOT_SLOTS,
-                            "snapshot holds {count} save row rects; a page holds {}",
-                            crate::save::SLOT_SLOTS
-                        );
-                        let mut slots = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            slots.push(crysirror_core::state::Rect {
-                                x: cursor.i32()?,
-                                y: cursor.i32()?,
-                                width: cursor.u32()?,
-                                height: cursor.u32()?,
-                            });
-                        }
-                        let count = cursor.u32()? as usize;
-                        ensure!(
-                            count <= crate::save::SLOT_PAGES,
-                            "snapshot holds {count} save page tabs; the window holds {}",
-                            crate::save::SLOT_PAGES
-                        );
-                        let mut tabs = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            tabs.push(crysirror_core::state::Rect {
-                                x: cursor.i32()?,
-                                y: cursor.i32()?,
-                                width: cursor.u32()?,
-                                height: cursor.u32()?,
-                            });
-                        }
-                        let count = cursor.u32()? as usize;
-                        ensure!(
-                            count <= 64,
-                            "snapshot holds {count} save window visual ids"
-                        );
-                        let mut visuals = Vec::with_capacity(count);
-                        for _ in 0..count {
-                            visuals.push(cursor.u32()?);
-                        }
-                        Some(SaveTask::from_parts(
-                            mode, page, slot, selected, occupancy, snapshot, slots, tabs, visuals,
-                        ))
-                    }
-                    other => bail!("snapshot holds save window flag {other}"),
-                };
+                let save = read_save(&mut cursor)?;
                 let system = match cursor.byte()? {
                     0 => None,
                     1 => {
@@ -2918,6 +2900,133 @@ fn read_message_buffer(
 fn push_text(out: &mut Vec<u8>, text: &str) {
     out.extend_from_slice(&(text.len() as u16).to_le_bytes());
     out.extend_from_slice(text.as_bytes());
+}
+
+/// Serialise one `GameSave` window.
+///
+/// The Office `ofc_c02`/`ofc_c03` window and the title `+0x08` window are the
+/// same `0x421b10` task, so both snapshot slots hold this same field set.
+fn push_save(out: &mut Vec<u8>, save: Option<&SaveTask>) {
+    match save {
+        None => out.push(0),
+        Some(save) => {
+            out.push(1);
+            out.push(save.mode().code());
+            out.push(save.page());
+            match save.slot() {
+                None => out.push(0),
+                Some(slot) => {
+                    out.push(1);
+                    out.push(slot);
+                }
+            }
+            out.push(save.selected() as u8);
+            for occupied in save.occupancy() {
+                out.push(u8::from(*occupied));
+            }
+            out.extend_from_slice(&(save.snapshot().len() as u32).to_le_bytes());
+            out.extend_from_slice(save.snapshot());
+            out.extend_from_slice(&(save.slots().len() as u32).to_le_bytes());
+            for rect in save.slots() {
+                out.extend_from_slice(&rect.x.to_le_bytes());
+                out.extend_from_slice(&rect.y.to_le_bytes());
+                out.extend_from_slice(&rect.width.to_le_bytes());
+                out.extend_from_slice(&rect.height.to_le_bytes());
+            }
+            out.extend_from_slice(&(save.tabs().len() as u32).to_le_bytes());
+            for rect in save.tabs() {
+                out.extend_from_slice(&rect.x.to_le_bytes());
+                out.extend_from_slice(&rect.y.to_le_bytes());
+                out.extend_from_slice(&rect.width.to_le_bytes());
+                out.extend_from_slice(&rect.height.to_le_bytes());
+            }
+            out.extend_from_slice(&(save.visuals().len() as u32).to_le_bytes());
+            for id in save.visuals() {
+                out.extend_from_slice(&id.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Read one `GameSave` window written by [`push_save`].
+fn read_save(cursor: &mut Reader<'_>) -> Result<Option<SaveTask>> {
+    match cursor.byte()? {
+        0 => Ok(None),
+        1 => {
+            let mode = SaveMode::from_code(cursor.byte()?)
+                .context("snapshot holds an unknown save mode")?;
+            let page = cursor.byte()?;
+            ensure!(
+                (page as usize) < crate::save::SLOT_PAGES,
+                "snapshot holds save page {page}; the window holds {} pages",
+                crate::save::SLOT_PAGES
+            );
+            let slot = match cursor.byte()? {
+                0 => None,
+                1 => Some(cursor.byte()?),
+                other => bail!("snapshot holds slot flag {other}"),
+            };
+            let selected = cursor.byte()? as i8;
+            ensure!(
+                (-2..crate::save::SLOT_TOTAL as i8).contains(&selected),
+                "snapshot holds selected slot {selected}; the table holds {}",
+                crate::save::SLOT_TOTAL
+            );
+            let mut occupancy = [false; crate::save::SLOT_TOTAL];
+            for occupied in &mut occupancy {
+                *occupied = cursor.byte()? != 0;
+            }
+            let len = cursor.u32()? as usize;
+            ensure!(
+                len == crate::save::GROUND_BLOCK_LEN,
+                "snapshot holds a {len}-byte staged block; a slot block is 0x44450"
+            );
+            let snapshot = cursor.take(len)?.to_vec();
+            let count = cursor.u32()? as usize;
+            ensure!(
+                count <= crate::save::SLOT_SLOTS,
+                "snapshot holds {count} save row rects; a page holds {}",
+                crate::save::SLOT_SLOTS
+            );
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
+                slots.push(crysirror_core::state::Rect {
+                    x: cursor.i32()?,
+                    y: cursor.i32()?,
+                    width: cursor.u32()?,
+                    height: cursor.u32()?,
+                });
+            }
+            let count = cursor.u32()? as usize;
+            ensure!(
+                count <= crate::save::SLOT_PAGES,
+                "snapshot holds {count} save page tabs; the window holds {}",
+                crate::save::SLOT_PAGES
+            );
+            let mut tabs = Vec::with_capacity(count);
+            for _ in 0..count {
+                tabs.push(crysirror_core::state::Rect {
+                    x: cursor.i32()?,
+                    y: cursor.i32()?,
+                    width: cursor.u32()?,
+                    height: cursor.u32()?,
+                });
+            }
+            let count = cursor.u32()? as usize;
+            ensure!(
+                count <= 64,
+                "snapshot holds {count} save window visual ids"
+            );
+            let mut visuals = Vec::with_capacity(count);
+            for _ in 0..count {
+                visuals.push(cursor.u32()?);
+            }
+            Ok(Some(SaveTask::from_parts(
+                mode, page, slot, selected, occupancy, snapshot, slots, tabs, visuals,
+            )))
+        }
+        other => bail!("snapshot holds save window flag {other}"),
+    }
 }
 
 /// Bounds-checked reader for [`Machine::restore`].

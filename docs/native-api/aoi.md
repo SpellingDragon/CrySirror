@@ -699,7 +699,7 @@ Design gate: `03-aoi-adapter` leaf 03.11 (frozen 2026-12-06). Classes as above:
 | Scroll | `0x409d92` → `0x409e59` | `_AgsSoundBgmPlay(2)`; `_AgsTerritoryCreat(640,1440)` + `_AgsTerritoryActiveSet` + `_AgsTerritoryPaint("tit_a00.iph")`; `_AgsTerritoryChangeEffect(0xb,0xffff)`; `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)`; per frame `_AgsTerritoryPointAdjust(0,n*10)` until `_AgsTerritoryPointGetY >= 0x1e0` | one `PutVisual` id repainted with `y = -n*10`, 48 frames to 480 px; the transition, BGM track and the two panel sounds are recorded without a dispatch |
 | Background | `0x409eaf` | `tit_b00/b10/b20.iph` selected by `ground+0x58` (0/1/2), fade `0xa` | one `PutVisual` of `tit_b{scenery}0.iph` at (0,0) |
 | Assembly | `0x409f11` | `tit_b01/b11/b21.iph`; `tit_a01..a04` (only `ground+0x19e==0` creates `tit_a02`; only `ground+0x1a1!=0` creates `tit_a05`); seven `<k0s4>*` items only when `_AgsDebugIs()`; 12 × `_MTaskAgsexButtonEntrySp(panel, sprite)` + `0x4211c0(entry,i)` | backdrop node + one node per created button; `ui::UiPanel` materialises the twelve slots (`DataDefault` fills the rest) and binds the sprites in `+0x04`..`+0x14` order |
-| Poll | `0x40a1a9` | `_MTaskAgsexButtonRun(panel,&out)` → `out[0]` hit entry dispatches `+0x04` `GameStart` `0x422ce0`, `+0x08` `GameSave` `0x421b10`, `+0x0c` `SystemWnd` `0x424013`, `+0x10` `_AgsexSystemEnd`, `+0x14` `OmkMain` `0x432cab` | pointer hit over the decoded extents plus a `0x1403` trigger dispatches; `GameStart` opens `pro.box/pro00.txt` in the same step, `_AgsexSystemEnd` ends the session, the other three fail by name |
+| Poll | `0x40a1a9` | `_MTaskAgsexButtonRun(panel,&out)` → `out[0]` hit entry dispatches `+0x04` `GameStart` `0x422ce0`, `+0x08` `GameSave` `0x421b10(0)`, `+0x0c` `SystemWnd` `0x424013`, `+0x10` `_AgsexSystemEnd`, `+0x14` `OmkMain` `0x432cab` | pointer hit over the decoded extents plus a `0x1403` trigger dispatches; `GameStart` opens `pro.box/pro00.txt` in the same step, the `+0x08` hit opens the `GameSave(0)` load window (the same `SaveTask` the Office `ofc_c03` key opens; it owns the following frames and a load confirm hands over through `0x4228af`), `_AgsexSystemEnd` ends the session, the other two fail by name |
 
 The twelve `EntrySp` call sites are `tit_a01`..`a04` (4, `a02` conditional),
 `tit_a05` (1, conditional) and the seven debug items; a retail boot's zeroed
@@ -748,10 +748,11 @@ rewritten, and a session that imports no save starts them zeroed.
 
 `0x73`–`0x76` semantics, `0x78`, the `+0x14` writer, the panel hit
 rectangle, the `entry+0x30` wait flags, the `OmkMain` sub-task and the
-`SystemWnd`/`GameSave` per-item behaviour stay open; a call that reaches one
-fails by name or is captured in `Machine::unmapped()`, never silently
-skipped. The `_AgsKeyRun` key → bit table that was open here is frozen in
-[the save-entry section](#in-game-save-entry-and-slot-container-0315).
+`SystemWnd` per-item behaviour stay open; a call that reaches one fails by
+name or is captured in `Machine::unmapped()`, never silently skipped. The
+title `+0x08` entry and the Office `ofc_c02`/`ofc_c03` keys all open the same
+`GameSave` task ([the save-entry section](#in-game-save-entry-and-slot-container-0315));
+the `_AgsKeyRun` key → bit table that was open here is frozen there too.
 
 ## In-game save entry and slot container (03.15)
 
@@ -1004,13 +1005,15 @@ static fact):
   button press. Touch has no right button or Esc, so the native `0x1002`
   return is the only return and a window opened on a touch-only host names
   that gap in the host log.
-- The snapshot schema is `AOIVMS8`: it adds the `MessageWnd`'s producing
-  script frame (`0x403006`'s `interp`) to the `AOIVMS7` session history lines
-  (`0x4010de`, outside the `0x44450` save block) and open `LogWnd` (top line,
-  visual ids), the `AOIVMS6` hundred-slot `GameSave` page state (page,
-  occupancy, ten row bands, ten page tabs), the `SystemWnd`
-  mode/volumes/exits and `ground+0x34`; `AOIVMS7` and older are refused by
-  name. `AoiVm::snapshot_schema` reports 8.
+- The snapshot schema is `AOIVMS9`: it adds the title's `GameSave(0)` window
+  state (the `+0x08` load window; the same `0x421b10` field set the Office
+  window carries) to the `AOIVMS8` `MessageWnd` producing script frame
+  (`0x403006`'s `interp`), the `AOIVMS7` session history lines (`0x4010de`,
+  outside the `0x44450` save block) and open `LogWnd` (top line, visual ids),
+  the `AOIVMS6` hundred-slot `GameSave` page state (page, occupancy, ten row
+  bands, ten page tabs), the `SystemWnd` mode/volumes/exits and
+  `ground+0x34`; `AOIVMS8` and older are refused by name.
+  `AoiVm::snapshot_schema` reports 9.
 
 ### Input bit table (`_AgsKeyRun`, static)
 
