@@ -661,6 +661,7 @@ fn srpg_config_info_answers_declared_members() -> anyhow::Result<()> {
     // texts verbatim, bounded indexes with the native out-of-range 0, and
     // `isGameOptionOn` refusing an index the native handler reads unbounded.
     let mut js = config_js()?;
+    let _: &crysirror_srpgstudio::script_js::Js = &js;
     let mut host = ConfigHost;
     let mut scope = js.host(&mut host);
 

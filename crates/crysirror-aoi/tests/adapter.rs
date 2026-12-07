@@ -874,6 +874,7 @@ fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
         entry: "t0.txt".to_string(),
     };
     let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let _machine: &Machine = vm.machine();
     let mut host = RecordingHost::new();
     assert_eq!(
         vm.step(&mut host, NO_INPUT, 8)

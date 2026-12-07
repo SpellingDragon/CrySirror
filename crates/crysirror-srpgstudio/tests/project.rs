@@ -168,6 +168,7 @@ fn srpg_project_config_decodes_title_and_extension_blocks() -> anyhow::Result<()
     // The retail tag (`[0x503268]` = 0x524): every gate is open.
     let section = data_section(&segment(0x524))?;
     let config = decode_project_config(&section, 0x524)?;
+    let _: &crysirror_srpgstudio::project::UserExtension = &config.user_extension;
     assert_eq!(config.structure_offset, 0x14);
     assert_eq!(config.window_title, "FixtureWindow");
     assert_eq!(config.game_title, "FixtureGame");
