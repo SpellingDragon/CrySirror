@@ -309,9 +309,12 @@ fn draw_segment(
     )
 }
 
-/// Which direction an open DATA list routes a click: the title entry opens the
-/// load direction (`0xc4bde84 = 1` at `0x44400e`); the game-side entry, whose
-/// screen is not recovered, is the save direction.
+/// Which direction the 08.14 row-click model routes a click.
+///
+/// The title entry opens the load direction (`0xc4bde84 = 1` at `0x44400e`);
+/// the game-side entry (`0x42a2b8`, save direction 0) is recovered by the
+/// shared [`DataScreen`], which supersedes this per-row route (design 08.16;
+/// the old leaf line is registered pending adjudication).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListMode {
     /// Read a record back (`0x423ad0`).
@@ -403,12 +406,15 @@ impl SlotList {
         })
     }
 
-    /// Route one click on a row.
+    /// Route one click on a row: the 08.14 row-click model.
     ///
     /// In load mode an empty record is not loadable and the click is ignored
-    /// (`0x423a36`); in save mode an empty record is the write destination. An
-    /// occupied record's overwrite confirmation (`0x423a9c`–`0x423ae8`) is not
-    /// recovered, so a save over it fails by name instead of overwriting.
+    /// (`0x423a36`); in save mode an empty record is the write destination.
+    /// This route has no confirmation step, so a save over an occupied record
+    /// fails by name; [`DataScreen`] carries the recovered action-button and
+    /// confirmation flow (`0x423ad0`, `0x423e31`) instead and is what the
+    /// adapter's screens run (design 08.16, old line registered pending
+    /// adjudication).
     pub fn click(&self, index: usize, mode: ListMode) -> Result<Option<SlotCommand>> {
         let row = self.row(index)?;
         match (mode, row.occupied()) {
