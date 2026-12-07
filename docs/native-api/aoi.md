@@ -788,6 +788,14 @@ button bar below.
   `_AoiRectHitPoss@12` (`0x10009889`): `x1 <= px <= x2 && y1 <= py <= y2`,
   boundaries included. A collapsed bar sprite sits at offset `(0,480)`, so
   its rectangle is off-screen and cannot be hit.
+- Entry spelling (measured 2026-12-07, 03.16): all 27 `ofc_*` rows of the
+  retail `chip.vfs` carry the `.iph` suffix — `ofc_a00.iph..ofc_a03.iph`,
+  `ofc_b00.iph..ofc_b08.iph` (no `ofc_b09.iph`),
+  `ofc_c00.iph..ofc_c08.iph`, `ofc_d00.iph..ofc_d02.iph`,
+  `ofc_e00.iph..ofc_e01.iph`. The gate text's bare
+  `ofc_c00`/`ofc_c02`/`ofc_c03` spellings never occur as entries, so an
+  exact-name read of the gate text cannot open a c key. Re-run (read-only
+  scan): `strings -a chip.vfs | grep -E 'ofc_[bc]0[0-9]'`.
 
 ### GameSave task and slot files (static)
 
@@ -868,6 +876,15 @@ static fact):
   and stays recorded (the `0x41fe50` slide curve is 未知); the HUD
   (`0x422e0a`), the `work+0x4c` hotspot (`0x41fd99`) and the expand/collapse
   segments are named once in the log.
+- Entry lookup is bounded (03.16): `native::OFFICE_ENTRY_SUFFIXES` is the
+  ordered pair `["", ".iph"]`, and `read_office_entry` tries the design-gate
+  spelling and then `<name>.iph` for both the `ofc_b*` panel and the c-bar
+  keys. The first candidate the mount carries wins and its spelling is
+  published; when neither resolves, the design-gate name joins the named
+  missing list and no key/panel entry is created (03.15b semantics
+  unchanged). No third shape is tried: no other extension, no directory
+  scan, and a case variant is the same spelling because `Mount::read`
+  matches case-insensitively. `ofc_a00.iph` keeps its exact direct read.
 - The c-bar hit geometry is the adapter's model: the decoded extents stacked
   in creation order from `(0,0)` (the native `0x100119e5` rectangle stays
   未知, as it does for the title panel). The b rows use their static
@@ -947,7 +964,7 @@ native `_AgsKeyTrg & 0x1002` only, so a touch-only host cannot leave the
 windows until a host mapping exists (named at window open; delivery risk).
 The slot confirm/cancel key ids (`0x14`/`0x15`/`0x16`) and the page keys are
 not decoded: the adapter model is select-then-confirm with page 0 only, and
-the `sav_*`/`ofc_c*` entry spellings follow the gate text, not a separate
-measurement.
+the `sav_*` entry spellings follow the gate text, not a separate measurement
+(the `ofc_c*` spellings are measured: the retail rows carry `.iph`, 03.16).
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->

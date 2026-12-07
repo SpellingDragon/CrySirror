@@ -2375,8 +2375,10 @@ impl HostServices for SaveHost {
 /// `pro.box` with `pro00..pro03`, `ev0000.box`) plus the Office c-bar keys,
 /// every `sav_*` sprite of both `GameSave` windows and a `mut.box` whose
 /// `mut00.txt` writes a second ground row. `omit` drops named entries so the
-/// negative anchor can pin the named failure.
-fn office_save_fixture(tag: &str, omit: &[&str]) -> PathBuf {
+/// negative anchor can pin the named failure; `bar_iph` switches the c-bar
+/// keys to the retail `ofc_c*.iph` spelling, while the default keeps the gate
+/// text's bare names the 03.15b anchors already exercise.
+fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool) -> PathBuf {
     let boot = [0x01u8];
     let scroll = iph_body(2, 3, &[0x7c00u16; 6]);
     let flat = iph_body(2, 2, &[0x7c00u16; 4]);
@@ -2445,9 +2447,6 @@ fn office_save_fixture(tag: &str, omit: &[&str]) -> PathBuf {
         ("pro01.iph", &flat),
         ("slot.iph", &flat),
         ("ofc_a00.iph", &flat),
-        ("ofc_c00", &c00),
-        ("ofc_c02", &c02),
-        ("ofc_c03", &c03),
         ("sav_a00", &sav),
         ("sav_a01", &sav),
         ("sav_c00", &sav),
@@ -2457,6 +2456,14 @@ fn office_save_fixture(tag: &str, omit: &[&str]) -> PathBuf {
         ("sav_b11", &sav),
         ("sav_b12", &sav),
     ];
+    for (name, body) in [("ofc_c00", &c00), ("ofc_c02", &c02), ("ofc_c03", &c03)] {
+        let name: &str = if bar_iph {
+            Box::leak(format!("{name}.iph").into_boxed_str())
+        } else {
+            name
+        };
+        extra.push((name, body));
+    }
     for entry in crysirror_aoi::native::OFFICE_PANEL {
         extra.push((entry, &flat));
     }
@@ -2498,8 +2505,12 @@ fn rect_center(rect: &crysirror_core::state::Rect) -> (i32, i32) {
 
 /// Boot the fixture, run the title chain, dispatch `GameStart` and step until
 /// every script task halted; the Office poll chain owns the session.
-fn boot_to_office(tag: &str, omit: &[&str]) -> (PathBuf, crysirror_aoi::AoiVm, SaveHost) {
-    let dir = office_save_fixture(tag, omit);
+fn boot_to_office(
+    tag: &str,
+    omit: &[&str],
+    bar_iph: bool,
+) -> (PathBuf, crysirror_aoi::AoiVm, SaveHost) {
+    let dir = office_save_fixture(tag, omit, bar_iph);
     let config = Config {
         root: dir.display().to_string(),
         container: "t.box".to_string(),
@@ -2540,6 +2551,144 @@ fn boot_to_office(tag: &str, omit: &[&str]) -> (PathBuf, crysirror_aoi::AoiVm, S
     (dir, vm, host)
 }
 
+/// The retail `chip.vfs` spells the c-bar entries with the `.iph` suffix
+/// (`ofc_c00.iph`, `ofc_c02.iph`, `ofc_c03.iph`; 03.16 measurement), so the
+/// design-gate bare spellings never match an entry exactly.
+///
+/// The fixture's mount carries only `.iph` spellings for the three c keys;
+/// after the Office second frame all three keys must exist, and a press on
+/// `ofc_c02.iph` opens `GameSave(1)`.
+#[test]
+fn aoi_office_bar_assets_resolve_with_iph_suffix() {
+    let (dir, mut vm, mut host) = boot_to_office("office-bar-iph", &[], true);
+    let office = vm.machine().office().expect("the Office task runs");
+    let sprites: Vec<&str> = office
+        .bar()
+        .iter()
+        .map(|entry| entry.sprite.as_str())
+        .collect();
+    assert_eq!(
+        sprites,
+        ["ofc_c00.iph", "ofc_c02.iph", "ofc_c03.iph"],
+        "every c key resolved through the .iph candidate"
+    );
+    assert!(
+        office.bar_missing().is_empty(),
+        "{:?}",
+        office.bar_missing()
+    );
+    assert_eq!(
+        office.entries().len(),
+        crysirror_aoi::native::OFFICE_PANEL.len(),
+        "the exact-hit panel spellings still resolve"
+    );
+    assert!(
+        office
+            .entries()
+            .iter()
+            .all(|entry| entry.sprite.ends_with(".iph")),
+        "the panel keeps the archive's own entry spelling: {:?}",
+        office.entries()
+    );
+    let save_key = office
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Save)
+        .expect("the save key is in the bar");
+    let (x, y) = rect_center(&save_key.extent);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the ofc_c02.iph hit opens GameSave(1)"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window opened");
+    assert_eq!(save.mode(), SaveMode::Save);
+    assert_eq!(save.slots().len(), 10, "one page holds ten slots");
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The Office sprite lookup tries exactly two spellings, in order: the
+/// design-gate name and `<name>.iph` (the retail `chip.vfs` spelling). A third
+/// shape — `.iphx`, `.ipx`, `.iph.bak` — is not a candidate: the c keys stay
+/// uncreated and the missing list names their design-gate spellings.
+///
+/// The mount lookup itself is case-insensitive (`Mount::read` normalises both
+/// sides), so a case variant of `.iph` is the same spelling rather than a
+/// third one and is not the counter-case here.
+#[test]
+fn aoi_office_bar_candidates_are_bounded() {
+    assert_eq!(
+        crysirror_aoi::native::OFFICE_ENTRY_SUFFIXES,
+        ["", ".iph"],
+        "the candidate table is exactly the bare and .iph forms, in that order"
+    );
+    let flat = iph_body(2, 2, &[0x7c00u16; 4]);
+    let c = iph_body(4, 3, &[0x7c00u16; 12]);
+    let mut extra: Vec<(&str, &[u8])> = vec![
+        ("ofc_a00.iph", &flat),
+        ("ofc_c00.iphx", &c),
+        ("ofc_c02.ipx", &c),
+        ("ofc_c03.iph.bak", &c),
+    ];
+    for entry in crysirror_aoi::native::OFFICE_PANEL {
+        extra.push((entry, &flat));
+    }
+    let dir = game_dir_with("office-bar-bounded", &[0x06], &[], &extra);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT)
+        .expect("mount the third-spelling fixture");
+    let mut host = RecordingHost::new();
+    let ground = Ground::default();
+    let mut next = 1u32;
+    let office =
+        crysirror_aoi::native::OfficeTask::start(&mut host, CLIENT, &mount, &ground, &mut next)
+            .expect("the territory and panel resolve exactly");
+    assert_eq!(
+        office.entries().len(),
+        crysirror_aoi::native::OFFICE_PANEL.len()
+    );
+    assert!(office.missing().is_empty(), "{:?}", office.missing());
+    assert!(
+        office.bar().is_empty(),
+        "no c key resolves under a third spelling: {:?}",
+        office.bar()
+    );
+    assert_eq!(
+        office
+            .bar_missing()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["ofc_c00", "ofc_c02", "ofc_c03"],
+        "the missing list names the design-gate spellings"
+    );
+    let visuals: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(published_entry(sprite)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        visuals.len(),
+        1 + crysirror_aoi::native::OFFICE_PANEL.len(),
+        "only the territory and the panel are published: {visuals:?}"
+    );
+    assert!(
+        visuals.iter().all(|entry| !entry.starts_with("ofc_c")),
+        "no third-spelling c entry reaches the presenter: {visuals:?}"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// `0x41fc80`: the `+0x34` hit (`ofc_c02`) opens `GameSave(1)`.
 ///
 /// The fixture's Office init creates the three c-bar keys; a pointer press on
@@ -2548,7 +2697,7 @@ fn boot_to_office(tag: &str, omit: &[&str]) -> (PathBuf, crysirror_aoi::AoiVm, S
 /// yields `WaitForInput`.
 #[test]
 fn aoi_office_save_button_opens_the_slot_window() {
-    let (dir, mut vm, mut host) = boot_to_office("office-save-open", &[]);
+    let (dir, mut vm, mut host) = boot_to_office("office-save-open", &[], false);
     let office = vm.machine().office().expect("the Office task runs");
     assert_eq!(
         office.bar().len(),
@@ -2621,7 +2770,7 @@ fn aoi_office_save_button_opens_the_slot_window() {
 /// `+0x475fc`/`+0x47602` and allocates a fresh `Office`.
 #[test]
 fn aoi_save_slot_roundtrip_restores_the_ground_block() {
-    let (dir, mut vm, mut host) = boot_to_office("office-save-roundtrip", &[]);
+    let (dir, mut vm, mut host) = boot_to_office("office-save-roundtrip", &[], false);
     assert_eq!(
         vm.machine().ground().records().len(),
         1,
@@ -2831,10 +2980,8 @@ fn aoi_save_slot_roundtrip_restores_the_ground_block() {
 #[test]
 fn aoi_save_window_without_slot_assets_fails_by_name() {
     for missing in ["sav_c00", "sav_c01"] {
-        let (dir, mut vm, mut host) = boot_to_office(
-            &format!("office-save-missing-{missing}"),
-            &[missing],
-        );
+        let (dir, mut vm, mut host) =
+            boot_to_office(&format!("office-save-missing-{missing}"), &[missing], false);
         let save_key = vm
             .machine()
             .office()

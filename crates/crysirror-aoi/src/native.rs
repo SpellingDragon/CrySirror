@@ -468,9 +468,11 @@ pub enum OfficeKey {
 }
 
 impl OfficeKey {
-    /// Entry spelling of the design gate (`0x41f330`; the gate text spells the
-    /// c family like `ofc_b{i}` without the `.iph` suffix, which the adapter
-    /// keeps rather than guessing an extension).
+    /// Design-gate entry spelling (`0x41f330`): the gate text spells the c
+    /// family like `ofc_b{i}` without the `.iph` suffix. The retail `chip.vfs`
+    /// carries `ofc_c00.iph`/`ofc_c02.iph`/`ofc_c03.iph` (03.16 measurement,
+    /// see `docs/native-api/aoi.md` §03.15), so this spelling is the first
+    /// candidate of [`OFFICE_ENTRY_SUFFIXES`], not the only one.
     pub fn entry(self) -> &'static str {
         match self {
             Self::SystemWnd => "ofc_c00",
@@ -519,10 +521,35 @@ pub const OFFICE_KEYS: [OfficeKey; 3] = [
     OfficeKey::Load,
 ];
 
+/// Suffix spellings tried, in order, for one Office sprite entry: the
+/// design-gate spelling itself, then the same name with `.iph`.
+///
+/// The retail `chip.vfs` spells its entries with the suffix
+/// (`ofc_b00.iph`..`ofc_b08.iph`, `ofc_c00.iph`..`ofc_c08.iph`; 03.16
+/// measurement in `docs/native-api/aoi.md` §03.15). The lookup stays bounded
+/// to these two forms: no extension guessing beyond them and no directory
+/// scan, so a name that only matches under another spelling is a named
+/// omission rather than a hit.
+pub const OFFICE_ENTRY_SUFFIXES: [&str; 2] = ["", ".iph"];
+
+/// Read one Office sprite entry through [`OFFICE_ENTRY_SUFFIXES`].
+///
+/// Returns the resolved spelling (what the caller publishes as the asset
+/// entry) and the bytes of the first candidate the mount carries. Any lookup
+/// error counts as a miss, as before; when no candidate resolves the caller
+/// records the design-gate name in its missing list.
+fn read_office_entry(mount: &Mount, name: &str) -> Option<(String, Vec<u8>)> {
+    OFFICE_ENTRY_SUFFIXES.iter().find_map(|suffix| {
+        let candidate = format!("{name}{suffix}");
+        mount.read(&candidate).ok().map(|bytes| (candidate, bytes))
+    })
+}
+
 /// One created c-bar key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfficeBarEntry {
     pub key: OfficeKey,
+    /// Entry spelling that resolved (`ofc_c02` or `ofc_c02.iph`).
     pub sprite: String,
     /// The decoded surface placed at the model position (native rectangle ❓,
     /// so the keys stack in creation order like the title panel).
@@ -545,6 +572,7 @@ pub enum OfficeHit {
 pub struct OfficeEntry {
     /// Panel slot `0x4211c0` bound (`i + 0x28`).
     pub slot: u8,
+    /// Entry spelling that resolved (`ofc_b09.iph`).
     pub sprite: String,
     /// Decoded surface extent; the only geometry the shared decoder provides.
     pub extent: Rect,
@@ -608,7 +636,9 @@ impl OfficeTask {
     ///
     /// Fails by name when `ofc_a00.iph` is missing or undecodable: the frame
     /// the game opens with must never be an empty session. `ofc_b*` entries
-    /// are optional (the retail copy lacks `ofc_b09`).
+    /// are optional (the retail copy lacks `ofc_b09`). Panel and c-bar reads
+    /// go through `read_office_entry`: the design-gate spelling, then the
+    /// `.iph` spelling the retail archive carries.
     pub fn start(
         host: &mut dyn HostServices,
         client: ClientId,
@@ -661,18 +691,15 @@ impl OfficeTask {
         let mut entries = Vec::new();
         let mut missing = Vec::new();
         for (index, entry) in OFFICE_PANEL.iter().enumerate() {
-            let bytes = match mount.read(entry) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    missing.push(entry.to_string());
-                    continue;
-                }
+            let Some((resolved, bytes)) = read_office_entry(mount, entry) else {
+                missing.push(entry.to_string());
+                continue;
             };
             let asset = mount
-                .asset_path(entry)
-                .with_context(|| format!("Office panel asset {entry}"))?;
-            let surface = crate::media::load_image(entry, &bytes)
-                .with_context(|| format!("Office panel entry {entry}"))?;
+                .asset_path(&resolved)
+                .with_context(|| format!("Office panel asset {resolved}"))?;
+            let surface = crate::media::load_image(&resolved, &bytes)
+                .with_context(|| format!("Office panel entry {resolved}"))?;
             let id = *next_id;
             *next_id += 1;
             let node = VisualNode {
@@ -691,7 +718,7 @@ impl OfficeTask {
             host.submit(client, &[Command::PutVisual { id, node }])?;
             entries.push(OfficeEntry {
                 slot: OFFICE_PANEL_SLOT_BASE.saturating_add(index as u8),
-                sprite: entry.to_string(),
+                sprite: resolved,
                 extent: Rect {
                     x: 0,
                     y: OFFICE_PANEL_OFFSET_Y,
@@ -726,18 +753,15 @@ impl OfficeTask {
                 continue;
             }
             let entry = key.entry();
-            let bytes = match mount.read(entry) {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    bar_missing.push(entry.to_string());
-                    continue;
-                }
+            let Some((resolved, bytes)) = read_office_entry(mount, entry) else {
+                bar_missing.push(entry.to_string());
+                continue;
             };
             let asset = mount
-                .asset_path(entry)
-                .with_context(|| format!("Office bar asset {entry}"))?;
-            let surface = crate::media::load_image(entry, &bytes)
-                .with_context(|| format!("Office bar entry {entry}"))?;
+                .asset_path(&resolved)
+                .with_context(|| format!("Office bar asset {resolved}"))?;
+            let surface = crate::media::load_image(&resolved, &bytes)
+                .with_context(|| format!("Office bar entry {resolved}"))?;
             let id = *next_id;
             *next_id += 1;
             let node = VisualNode {
@@ -756,7 +780,7 @@ impl OfficeTask {
             host.submit(client, &[Command::PutVisual { id, node }])?;
             bar.push(OfficeBarEntry {
                 key,
-                sprite: entry.to_string(),
+                sprite: resolved,
                 extent: Rect {
                     x: 0,
                     y: cursor,
