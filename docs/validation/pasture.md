@@ -6,6 +6,49 @@ original program is never executed in any of them.
 
 ## 实现
 
+2026-12-07 — in-game save/load screen (08.16).
+
+- `game` is new: the six-slot command bar (`0x42a0d0` update, `0x42bf10`
+  draw, `pic\menu\map.tad` at RVA `0x76398`). Hits are
+  `x in [1168,1246]` and `y = 135 + 82i +/- 39`; a hit stores the 1-based
+  hover word (`0x42a152`); the hovered slot draws highlight segment 6 and the
+  icons are segments `7 + i`. Slot 4 stores game screen state `0x14`
+  (`0x42a2b8`) and opens the DATA screen in the save direction; slots 0–3
+  store states 4–7 whose screens are unrecovered and fail by name; slot 5 has
+  no dispatch. `GameScreen` carries the state word (`0`, `0x14`, `0x15`).
+- `title::DataScreen` upgrades the 08.14 slot list into the shared screen
+  object (`0xc4bde84`): direction 0/1, five-row viewport over
+  `y = 193 + 80i +/- 40`, top `0..16`, wheel, scrollbar `[1097,1131] x
+  [132,580]` at `448/17` per step, its two arrows, the delete strip
+  `[1043,1077]` on occupied rows, row actions (save only on the game side and
+  never on the autosave row; load and delete direction-independent), the
+  two-button confirmations (states 4/5/6/7) and the close button
+  `[1029,1067] x [102,140]`. The label-table texts are referenced by pool id
+  (`0x4a2eac`), never embedded; rows draw through the measured DATA text
+  boxes and `NativeDraw::DataText`.
+- `save` adds the native metadata semantics: `record_last_slot` stores the
+  written record index in `system.dat[0]` (`0x430b07`), `release_last_slot`
+  and `clear_slot` store `-1` when the deleted record is the tracked one
+  (`0x4310be`; a missing file counts as an already empty record),
+  `load_slot` copies a record back over the live rules block
+  (`0x40856a`/`0x4085bc`) and returns the table it carries.
+- `adapter::step_inner` routes the game's command bar and the DATA screen
+  before the dialogue advance, so a left press that hits their rectangles does
+  not consume a script line; the DATA confirmation outcomes run the native
+  write/load/delete arms against `Mount::Save` only.
+- Delivery bridge recorded in the crate README: the native bar gates
+  (`0xc4bdf78 == 1`, script state 0 at `0x42e230`/`0x42e244`) are relaxed so
+  the save step is reachable after the intro's first line; the bridge goes
+  when `dialogue-sequencing` lands. No F5/F9 exists natively and none was
+  invented; the delivery steps' `quicksave`/`quickload` map onto the DATA
+  screen's save and load confirmations.
+- Deferred/`Open`: the screen's sys/ward/item container art, the two unnamed
+  record fields (`+0` `%d`, `+0x18` `%d%%`), the hovered-icon segment
+  `13 + i`, the alert badge `0x2b`, the hover tooltip table `0x4a348c`, and
+  the settings screen (state `0x15`). Design prose `115`/`573`/close `132`
+  contradict their own cited constants; the port uses the measured
+  `135`/`563`/`140`.
+
 2026-12-06 — engine-level refactor (08.13).
 
 - The crate is `crates/crysirror-pasture` (engine id `pasture`, ABI profile
@@ -146,6 +189,12 @@ identity (§1), the 210 `.tad` containers with 7,727 PNG segments (§7), the
 3,642-segment text pool with 51,997 characters (§8) and the 261-slot
 `system.dat` (§9). The picture tree and the save blob were listed before and
 after the run and were identical, so the tool wrote nothing to the installation.
+
+The 08.16 save/load screen is likewise established only by fixtures: the
+command-bar hit/hover/dispatch geometry, the shared DATA screen's viewport,
+scroll stepping, confirmations and delete path, and the `system.dat[0]`
+tracking word are pinned by `tests/game.rs` against synthetic containers and a
+client Save double; no frame of the original screen was observed.
 
 Established by fixtures rather than observation: the `.tad` decode contract and
 its three named failures, the pool scan, the `system.dat` round trip, one tick

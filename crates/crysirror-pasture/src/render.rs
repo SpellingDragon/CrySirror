@@ -182,6 +182,69 @@ pub struct TextStyle {
 /// `0x41e00000` = 28.0 px pushed at RVA `0x1f0d5`/`0x1f128`.
 pub const DIALOGUE_SITE: u32 = 0x1ed90;
 
+/// One DATA-screen text draw site (body `0x424270`).
+///
+/// The screen formats its row labels through two `wsprintfW` sites, prints the
+/// empty-record marker from a literal, and draws the label-table texts (action
+/// bar, dialog prompt, dialog buttons) and the window title through the
+/// literal+colour helper `0x406a90`. The RVAs here are the call sites the port
+/// reproduces, not a second behaviour census: the inventory stays with the
+/// `BEHAVIOURS` table, and the `wsprintfW` dispatch set of [`TEXT_SITES`] is
+/// left as the earlier leaves measured it.
+pub const DATA_TEXT_SITES: &[TextSite] = &[
+    TextSite {
+        name: "data-slot-label",
+        rva: 0x424ba2,
+    },
+    TextSite {
+        name: "data-autosave-label",
+        rva: 0x424b9a,
+    },
+    TextSite {
+        name: "data-day-label",
+        rva: 0x424e81,
+    },
+    TextSite {
+        name: "data-no-data",
+        rva: 0x425545,
+    },
+    TextSite {
+        name: "data-window-title",
+        rva: 0x424404,
+    },
+    TextSite {
+        name: "data-action-label",
+        rva: 0x425708,
+    },
+    TextSite {
+        name: "data-dialog-prompt",
+        rva: 0x4247d8,
+    },
+    TextSite {
+        name: "data-dialog-button",
+        rva: 0x424b1b,
+    },
+];
+
+/// Resolve one DATA-screen text draw site the same way [`text_site`] resolves
+/// the `wsprintfW` dispatch set: an unrecorded site fails by name.
+pub fn data_text_site(rva: u32) -> Result<&'static TextSite> {
+    DATA_TEXT_SITES
+        .iter()
+        .find(|site| site.rva == rva)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Pasture DATA-screen text behaviour at RVA {rva:#x} has no ported path: \
+                 it is not one of the recorded DATA text sites"
+            )
+        })
+}
+
+/// Colour of the DATA-screen texts: the literal `BLACK` (`0x44c914`) the screen
+/// pushes at every label and row draw. The native helper also clears a faint
+/// black shadow pass; the port draws the fill pass only (README).
+pub const DATA_TEXT_COLOR: Color = Color([0, 0, 0, 255]);
+
 /// The black pass box: `.rdata` RVA `0x77db0` = `float4(122, 544, 1080, 40)`,
 /// loaded at RVA `0x1f090` and drawn first with the brush RVA `0x77e10`
 /// = `[0, 0, 0, 255]` loaded at RVA `0x1f09a`.
@@ -344,6 +407,21 @@ pub enum NativeDraw<'a> {
         text: &'a str,
         /// The white pass box, face size and colour; the shadow pass reuses
         /// the face and size at [`DIALOGUE_SHADOW_BOX`].
+        style: &'a TextStyle,
+    },
+    /// Draw one DATA-screen text block (body RVA `0x424270`).
+    ///
+    /// The text is already formatted: the row labels come from the recorded
+    /// `wsprintfW` sites, the label-table entries are pool segments resolved by
+    /// id, and the empty-record marker is a literal. The native body draws
+    /// each block through its literal+colour helper, so the port draws the
+    /// fill pass only at the measured box.
+    DataText {
+        /// RVA of the native draw site ([`DATA_TEXT_SITES`]).
+        site: u32,
+        /// Formatted text.
+        text: &'a str,
+        /// Box, face size and colour.
         style: &'a TextStyle,
     },
 }
@@ -572,6 +650,15 @@ impl Scene {
                     style,
                     DIALOGUE_SHADOW_COLOR,
                 )?;
+                self.push_rows(style.bounds, &font, &lines, height, style, style.color)?;
+            }
+            NativeDraw::DataText { site, text, style } => {
+                data_text_site(*site)?;
+                let Some((font, lines, height)) =
+                    prepare_text(host, self.client, *site, text, style)?
+                else {
+                    return Ok(());
+                };
                 self.push_rows(style.bounds, &font, &lines, height, style, style.color)?;
             }
         }

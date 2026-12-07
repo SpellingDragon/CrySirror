@@ -717,6 +717,13 @@ impl<H: RecordHook> GameState<H> {
         &self.system
     }
 
+    /// The table, for the words the native code writes outside the day path:
+    /// the slot writer stores the written record index in `system.dat[0]`
+    /// (`0x430b07`) and the delete path stores `-1` (`0x4310be`).
+    pub const fn system_mut(&mut self) -> &mut SystemTable {
+        &mut self.system
+    }
+
     /// One record pass (`0x27c50`–`0x27cf5`), in the native loop order.
     pub fn pass(&mut self) -> Result<PassReport> {
         let Self {

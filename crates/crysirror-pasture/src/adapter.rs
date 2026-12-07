@@ -28,10 +28,16 @@
 //! - **title** — the native screen mode (`0xc4bc2ec`) picks the frame a tick
 //!   draws: the boot phase's terminal store switches to the title (`0x41341`),
 //!   the title frame is `pic\title.tad` plus its five-item menu (`0x44290`,
-//!   `0x43f30`–`0x4440dc`), the DATA entry opens the 21-record list
-//!   (`0x24270`), and the start item either begins a campaign (day = 1 at
-//!   `0x4084c6`, week = 1 at `0x4084e4`) or resumes the autosave record. The
-//!   exit item yields [`VmYield::Halted`].
+//!   `0x43f30`–`0x4440dc`), the DATA entry opens the shared save/load screen in
+//!   the load direction (`0xc4bde84 = 1`), and the start item either begins a
+//!   campaign (day = 1 at `0x4084c6`, week = 1 at `0x4084e4`) or resumes the
+//!   autosave record. The exit item yields [`VmYield::Halted`].
+//! - **game** — the map screen's six-slot command bar (`0x42a0d0` update,
+//!   `0x42bf10` draw) with its `map.tad` highlight and icons; slot 4 opens the
+//!   same DATA screen in the save direction (`0x42a2b8`), whose confirmations
+//!   write, load or clear one record through the client Save mount (design
+//!   08.16). The bar runs before the dialogue advance and is drawn on every
+//!   game frame while `dialogue-sequencing` is open (README delivery bridge).
 //! - **render** — the `DAY   %d` HUD line through the shared text layout and the
 //!   shared scene commands, one submitted frame per admitted tick.
 //! - **audio** — the three native channel groups are the port's mixer channels;
@@ -56,6 +62,7 @@
 use crate::{
     audio::{self, Group},
     data::SystemTable,
+    game::{CommandBar, CommandDispatch, GameScreen},
     input::{self, SampledInput},
     render::{
         FormatArg, NativeDraw, PicTable, Scene, TextStyle, DIALOGUE_COLOR, DIALOGUE_SIZE_PX,
@@ -65,7 +72,7 @@ use crate::{
     save::{self, SaveBlob, Slot},
     story::{ScriptPage, Story, Style, INTRO_SCENE_RVA},
     text::{self, TextTable},
-    title::{SlotList, TitleItem, TitleScreen},
+    title::{DataDirection, DataOutcome, DataPointer, DataScreen, SlotList, TitleItem, TitleScreen},
     vm::{Machine, Tick, TickHooks},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -287,18 +294,22 @@ impl Screen {
     }
 }
 
-/// The screen machine over the title object and the DATA list.
+/// The screen machine over the title object, the game screen state and the
+/// DATA screen.
 ///
 /// The native mode is the word at `0xc4bc2ec`; the title object (`0xc4cf5a0`)
-/// carries the 1-based selection and the DATA list object (`0xc4bde84`) the
-/// open list and its direction. This type keeps the same three facts and the
-/// terminal halt flag, and it performs no host work itself: the adapter routes
-/// its returned items through `HostServices`.
+/// carries the 1-based selection, the script/game object (`0xc4bdf58`) the
+/// game screen state (`+4`) and the command-bar hover (`+0x30`), and the DATA
+/// object (`0xc4bde84`) the open screen and its direction. This type keeps the
+/// same facts and the terminal halt flag, and it performs no host work itself:
+/// the adapter routes its returned items through `HostServices`.
 #[derive(Clone, Debug)]
 pub struct Screens {
     screen: Screen,
     title: TitleScreen,
-    data: Option<SlotList>,
+    game: GameScreen,
+    bar: CommandBar,
+    data: Option<DataScreen>,
     halted: bool,
 }
 
@@ -309,11 +320,13 @@ impl Default for Screens {
 }
 
 impl Screens {
-    /// Boot state: mode 0, nothing selected, no list open.
+    /// Boot state: mode 0, nothing selected, no screen open.
     pub const fn new() -> Self {
         Self {
             screen: Screen::Boot,
             title: TitleScreen::new(),
+            game: GameScreen::Map,
+            bar: CommandBar::new(),
             data: None,
             halted: false,
         }
@@ -329,9 +342,29 @@ impl Screens {
         &self.title
     }
 
-    /// The open DATA list, if any.
-    pub fn data(&self) -> Option<&SlotList> {
+    /// The open DATA screen, if any.
+    pub fn data(&self) -> Option<&DataScreen> {
         self.data.as_ref()
+    }
+
+    /// The open DATA screen, for mutation.
+    pub fn data_mut(&mut self) -> Option<&mut DataScreen> {
+        self.data.as_mut()
+    }
+
+    /// The game screen-state word (`0xc4bdf5c`).
+    pub const fn game_screen(&self) -> GameScreen {
+        self.game
+    }
+
+    /// The command-bar object (`0xc4bdf88` hover).
+    pub const fn bar(&self) -> &CommandBar {
+        &self.bar
+    }
+
+    /// The command-bar object, for the hover update.
+    pub fn bar_mut(&mut self) -> &mut CommandBar {
+        &mut self.bar
     }
 
     /// Whether the exit item has halted the session.
@@ -347,10 +380,12 @@ impl Screens {
         self.title.clear();
     }
 
-    /// The game stores (`0x408381`, `0x408578`): enter the game and leave the
-    /// DATA list.
+    /// The game stores (`0x408381`, `0x408578`): enter the game with the map
+    /// screen (`0xc4bdf5c = 0`) and leave the DATA screen.
     pub fn enter_game(&mut self) {
         self.screen = Screen::Game;
+        self.game = GameScreen::Map;
+        self.bar.clear();
         self.data = None;
     }
 
@@ -378,18 +413,28 @@ impl Screens {
         }
     }
 
-    /// Item 1 (`0x444004`–`0x444076`): open the DATA list in load mode
-    /// (`0xc4bde84 = 1`) with every list state cleared. The title object's
+    /// Item 1 (`0x444004`–`0x444076`): open the DATA screen in load mode
+    /// (`0xc4bde84 = 1`) with every screen state cleared. The title object's
     /// selection is left as it is; the return button clears it
     /// (`0x444256`).
-    pub fn open_data(&mut self, list: SlotList) {
-        self.data = Some(list);
+    pub fn open_data(&mut self, data: DataScreen) {
+        self.data = Some(data);
     }
 
-    /// The list's return button (`0x4441d8`–`0x444256`): close the list and
-    /// clear the menu state and the selection. Returns whether a list was open.
+    /// The game entry (`0x42a2b8`): open the DATA screen in save mode
+    /// (`0xc4bde84 = 0`) and store screen state `0x14` (`0xc4bdf5c`).
+    pub fn open_game_data(&mut self, data: DataScreen) {
+        self.game = GameScreen::Data;
+        self.data = Some(data);
+    }
+
+    /// The DATA screen's close path (`0x424232`/`0x42424d`): leave the screen,
+    /// store game screen state 0 and clear the bar hover. The title object is
+    /// cleared by the title arm's caller (`0x424232`).
     pub fn close_data(&mut self) -> bool {
         let open = self.data.take().is_some();
+        self.game = GameScreen::Map;
+        self.bar.clear();
         self.title.clear();
         open
     }
@@ -519,6 +564,20 @@ impl PastureVm {
         if screens.halted() {
             return Ok(VmYield::Halted);
         }
+        if budget == 0 {
+            return Ok(VmYield::BudgetExhausted);
+        }
+        // Input priority: the game's command bar and the shared DATA screen run
+        // before the dialogue advance, so a click that hits their rectangles
+        // does not also consume a script line (design 08.16 section 4).
+        let mut input = input;
+        match screens.screen() {
+            Screen::Game => route_game_ui(host, self.client, machine, screens, &mut input)?,
+            Screen::Title if screens.data().is_some() => {
+                route_title_data(host, self.client, machine, screens, &mut input)?
+            }
+            _ => {}
+        }
         let outcome = machine.step(host, input, budget)?;
         if outcome == VmYield::BudgetExhausted {
             return Ok(outcome);
@@ -530,11 +589,8 @@ impl PastureVm {
             Screen::Boot => screens.enter_title(),
             Screen::Title => {
                 if screens.data().is_some() {
-                    let on_return = pressed
-                        && SlotList::return_hit(sampled.pointer[0], sampled.pointer[1]);
-                    if on_return {
-                        screens.close_data();
-                    }
+                    // The DATA screen's input ran before the tick; a present
+                    // screen still owns the frame.
                 } else if let Some(item) = screens.title_pointer(sampled.pointer, pressed)? {
                     match item {
                         // Item 0 goes through the controller `0x408100`
@@ -544,10 +600,10 @@ impl PastureVm {
                         TitleItem::Start => {
                             start_or_continue(host, self.client, machine, screens, &*image, text)?;
                         }
-                        // Item 1: the DATA list in load mode (`0xc4bde84 = 1`).
+                        // Item 1: the DATA screen in load mode (`0xc4bde84 = 1`).
                         TitleItem::Data => {
                             let list = SlotList::scan(host, self.client)?;
-                            screens.open_data(list);
+                            screens.open_data(DataScreen::new(list, DataDirection::Load));
                         }
                         // Item 2: controller destination 2 (`0x4082d6`); the
                         // gallery screen itself is unrecovered.
@@ -576,15 +632,19 @@ impl PastureVm {
             Screen::Boot => unreachable!("the boot mode switched to the title above"),
             Screen::Title => {
                 if screens.data().is_some() {
-                    // The DATA screen's own containers are not part of this
-                    // leaf; the title art stays behind the list.
+                    // The DATA screen's containers (sys/ward/item art) are the
+                    // known difference of this leaf; the title art stays
+                    // behind the rows.
                     screens.title().draw_background(scene, host)?;
+                    if let Some(data) = screens.data() {
+                        data.draw(scene, host, text)?;
+                    }
                 } else {
                     screens.title().draw(scene, host)?;
                 }
                 scene.finish(host)?;
             }
-            Screen::Game => draw_hud(machine.hooks(), text, scene, host)?,
+            Screen::Game => draw_hud(machine.hooks(), screens, text, scene, host)?,
         }
         if machine.hooks().waiting() {
             return Ok(VmYield::WaitForInput);
@@ -699,15 +759,22 @@ fn dialogue_style() -> TextStyle {
     }
 }
 
-/// The HUD line, the script page line and the frame commit for one admitted
-/// tick.
+/// The game frame for one admitted tick: the HUD, the script page line, then
+/// the screen the game state word (`0xc4bdf5c`) selects.
 ///
 /// The HUD is the native `DAY   %d` draw, formatted by the recorded
 /// `wsprintfW` site semantics; the dialogue line follows it, because the
-/// native mode-2 frame draws the script page over its HUD. Both go through the
-/// shared text layout and are submitted as one command batch.
+/// native mode-2 frame draws the script page over its HUD. The command bar is
+/// the map screen's UI; with the DATA screen open it is replaced by the DATA
+/// frame (`0x42e93d`/`0x42e947`). Everything is one command batch, which is
+/// what the native tick does.
+///
+/// The delivery bridge draws the bar while the script page waits as well; the
+/// native gates (`0xc4bdf78 == 1`, script state 0) are relaxed until
+/// `dialogue-sequencing` lands (README known difference).
 fn draw_hud(
     stage: &Stage,
+    screens: &Screens,
     text: &TextTable,
     scene: &mut Scene,
     host: &mut dyn HostServices,
@@ -743,7 +810,189 @@ fn draw_hud(
             },
         )?;
     }
+    if let Some(data) = screens.data() {
+        data.draw(scene, host, text)?;
+    } else {
+        screens.bar().draw(scene, host)?;
+    }
     scene.finish(host)
+}
+
+/// One host frame reduced to what the DATA screen's update reads.
+fn data_pointer(input: &InputFrame) -> DataPointer {
+    DataPointer {
+        x: input.pointer_x,
+        y: input.pointer_y,
+        left_down: input.buttons_down & buttons::MOUSE_LEFT != 0,
+        left_pressed: input.buttons_pressed & buttons::MOUSE_LEFT != 0,
+        right_pressed: input.buttons_pressed & buttons::MOUSE_RIGHT != 0,
+        wheel_up: input.buttons_pressed & buttons::WHEEL_UP != 0,
+        wheel_down: input.buttons_pressed & buttons::WHEEL_DOWN != 0,
+    }
+}
+
+/// Drop the pointer edges a screen consumed, so the story poll in the same
+/// tick cannot read them as a dialogue advance.
+fn consume_pointer(input: &mut InputFrame) {
+    input.buttons_pressed &= !(buttons::MOUSE_LEFT
+        | buttons::MOUSE_RIGHT
+        | buttons::WHEEL_UP
+        | buttons::WHEEL_DOWN);
+}
+
+/// The game's pre-tick input routing: the DATA screen when it is open, else
+/// the command bar's hover and click (`0x423890`, `0x42a0d0`).
+fn route_game_ui(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    input: &mut InputFrame,
+) -> Result<()> {
+    if screens.data().is_some() {
+        let pointer = data_pointer(input);
+        let update = screens
+            .data_mut()
+            .expect("the DATA screen is open")
+            .update(&pointer)?;
+        match update.outcome {
+            Some(DataOutcome::Close) => {
+                screens.close_data();
+            }
+            Some(DataOutcome::Save(slot)) => save_live_slot(host, client, machine, screens, slot)?,
+            Some(DataOutcome::Load(slot)) => {
+                load_into_game(host, client, machine, screens, slot)?
+            }
+            Some(DataOutcome::Delete(slot)) => {
+                delete_slot(host, client, machine, screens, slot)?
+            }
+            None => {}
+        }
+        if update.left_hit || update.outcome.is_some() {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
+    // The command bar's hover is stored every frame; a left press on a slot is
+    // dispatched there and consumed, including slot 5 (no dispatch).
+    let hit = screens
+        .bar_mut()
+        .pointer(input.pointer_x, input.pointer_y);
+    if hit.is_some() && input.buttons_pressed & buttons::MOUSE_LEFT != 0 {
+        if let Some(item) = screens.bar().click(input.pointer_x, input.pointer_y)? {
+            match item.dispatch()? {
+                Some(CommandDispatch::Data) => {
+                    let list = SlotList::scan(host, client)?;
+                    screens.open_game_data(DataScreen::new(list, DataDirection::Save));
+                }
+                None => {}
+            }
+        }
+        input.buttons_pressed &= !buttons::MOUSE_LEFT;
+    }
+    Ok(())
+}
+
+/// The title's pre-tick DATA routing (load direction). The title-side return
+/// button (`0x4441d8`) closes the screen; a confirmed load starts the game
+/// through the controller's target-2 branch (`0x40856a`); a confirmed delete
+/// follows the same clear the game side uses (delete is direction-independent,
+/// `0x42399e`).
+fn route_title_data(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    input: &mut InputFrame,
+) -> Result<()> {
+    let pointer = data_pointer(input);
+    if pointer.left_pressed && SlotList::return_hit(pointer.x, pointer.y) {
+        screens.close_data();
+        consume_pointer(input);
+        return Ok(());
+    }
+    let update = screens
+        .data_mut()
+        .expect("the DATA screen is open")
+        .update(&pointer)?;
+    match update.outcome {
+        Some(DataOutcome::Close) => {
+            screens.close_data();
+        }
+        Some(DataOutcome::Load(slot)) => load_into_game(host, client, machine, screens, slot)?,
+        Some(DataOutcome::Delete(slot)) => {
+            delete_slot(host, client, machine, screens, slot)?
+        }
+        Some(DataOutcome::Save(_)) => bail!(
+            "the title-side DATA screen opens in the load direction (0xc4bde84 = 1, \
+             store @ 0x44400e) and enables no save action; a save confirmation here \
+             would contradict the measured dispatch"
+        ),
+        None => {}
+    }
+    if update.left_hit {
+        input.buttons_pressed &= !buttons::MOUSE_LEFT;
+    }
+    Ok(())
+}
+
+/// The slot write the DATA screen's confirmed save runs (`0x430a90`): the live
+/// block and the table's last-slot word (`0x430b07`) go into the record. The
+/// screen is re-read afterwards so the written day shows on the next frame.
+fn save_live_slot(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    slot: Slot,
+) -> Result<()> {
+    let game = &mut machine.hooks_mut().game;
+    save::record_last_slot(game.system_mut(), slot)?;
+    let blob = SaveBlob::new(game.system().clone(), game.port_bytes());
+    save::write_slot(host, client, slot, &blob)?;
+    if let Some(data) = screens.data_mut() {
+        data.refresh(host, client)?;
+    }
+    Ok(())
+}
+
+/// The confirmed load (`0x40856a`): the record replaces the live rules block
+/// and its `system.dat` section. A record does not carry the presented script
+/// page, so the page is dropped (port decision, README).
+fn load_into_game(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    slot: Slot,
+) -> Result<()> {
+    let Some(table) = save::load_slot(host, client, slot, &mut machine.hooks_mut().game)? else {
+        bail!(
+            "the DATA screen confirmed a load of empty record {slot:?}; the load action \
+             is only enabled on occupied rows (0x423ade)"
+        );
+    };
+    machine.hooks_mut().replace_system(table)?;
+    machine.hooks_mut().story = Story::new(story_style());
+    screens.enter_game();
+    Ok(())
+}
+
+/// The confirmed delete (`0x430b60`): the record is cleared and the tracked
+/// last-slot word released when it names this slot (`0x4310be`).
+fn delete_slot(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    slot: Slot,
+) -> Result<()> {
+    let game = &mut machine.hooks_mut().game;
+    save::clear_slot(host, client, slot, game.system_mut())?;
+    if let Some(data) = screens.data_mut() {
+        data.refresh(host, client)?;
+    }
+    Ok(())
 }
 
 /// Wrap an adapter error for the host boundary, keeping the full cause chain.

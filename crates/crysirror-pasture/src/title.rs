@@ -39,20 +39,25 @@
 //!   (`0x476bf0`/`0x476cec`/`0x476f0c`/`0x476f50`, `0x4441d8`); its click clears
 //!   the menu state and the selection (`0x44424f`/`0x444256`).
 //! * In load mode an empty record is not loadable (`cmp [0xc4bde84],1` /
-//!   `jle 0x423b09` at `0x423a2d`–`0x423a38`). The occupied-slot overwrite
-//!   confirmation and the per-row list geometry stay unrecovered and fail by
-//!   name / are left to the UI layer instead of being invented.
+//!   `jle 0x423b09` at `0x423a2d`–`0x423a38`). The list's geometry and the
+//!   two-button confirmations are recovered by the shared [`DataScreen`]
+//!   (design 08.16): five visible rows over `y = 193 + 80i +/- 40`, the top
+//!   row clamped to `0..16`, the wheel/scrollbar/arrow stepping, the delete
+//!   strip on occupied rows, and states 4–7 whose yes arms write, load or
+//!   clear one record. The screen's container art and the two unnamed record
+//!   fields stay the known differences of that leaf (README).
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use crysirror_core::{
     service::HostServices,
     state::{ClientId, Color, Rect},
 };
 
 use crate::{
-    render::{NativeDraw, Scene},
+    render::{NativeDraw, Scene, TextStyle, DATA_TEXT_COLOR},
     rules,
     save::{self, SaveBlob, Slot},
+    text::TextTable,
 };
 
 /// RVA of the `pic\title.tad` literal the title screens load (`0x45161`).
@@ -443,4 +448,852 @@ pub const fn row_slot(index: usize) -> Slot {
 /// word; `rules::port_day` applies the section's own length check.
 fn saved_day(blob: &SaveBlob) -> Result<u32> {
     rules::port_day(&blob.port)
+}
+
+// ---------------------------------------------------------------------------
+// The shared DATA screen (design 08.16)
+// ---------------------------------------------------------------------------
+
+/// Direction word (`0xc4bde84`): 1 = load (title entry, store @ `0x44400e`),
+/// 0 = save (game entry, store @ `0x42a2c2`). The title and the game share one
+/// screen object; only this word differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataDirection {
+    /// Game entry: the screen writes records.
+    Save,
+    /// Title entry: the screen reads records back.
+    Load,
+}
+
+impl DataDirection {
+    /// The word the native direction field holds.
+    pub const fn native(self) -> u32 {
+        match self {
+            DataDirection::Save => 0,
+            DataDirection::Load => 1,
+        }
+    }
+}
+
+/// The dialog state word (`0xc4bde88`): 0 none, 4 empty-slot save, 5 overwrite
+/// save, 6 load, 7 delete (`0x42399e`, `0x423e31`–`0x423f63`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DataDialog {
+    /// 0: no confirmation on screen.
+    #[default]
+    None,
+    /// 4: "save this empty record?" (`0x4239c9`).
+    SaveEmpty,
+    /// 5: "overwrite this record?" (`0x423f07`).
+    SaveOverwrite,
+    /// 6: "load this record?" (`0x423f10`).
+    Load,
+    /// 7: "delete this record?" (`0x4239b7`).
+    Delete,
+}
+
+impl DataDialog {
+    /// The word the native dialog field holds (also the prompt's label id).
+    pub const fn native(self) -> u32 {
+        match self {
+            DataDialog::None => 0,
+            DataDialog::SaveEmpty => 4,
+            DataDialog::SaveOverwrite => 5,
+            DataDialog::Load => 6,
+            DataDialog::Delete => 7,
+        }
+    }
+}
+
+/// What a confirmed DATA action hands to the adapter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataOutcome {
+    /// State 4/5 confirmed: write the live state into this record
+    /// (`0x430a90`, `0x423fd6`).
+    Save(Slot),
+    /// State 6 confirmed: load the record back over the live block
+    /// (controller target 2, `0x423f3c`–`0x423f56`; `0x40856a`).
+    Load(Slot),
+    /// State 7 confirmed: clear the record (`0x430b60`, `0x423f9c`).
+    Delete(Slot),
+    /// The close button or a right click with nothing selected: leave the
+    /// screen (title side clears the title object `0x424232`; game side stores
+    /// screen state 0 and clears the bar hover `0x42424d`).
+    Close,
+}
+
+/// One update tick's result.
+///
+/// `left_hit` says the left press landed on a screen rectangle; the adapter
+/// consumes such a press before the dialogue advance, while a press that
+/// misses every rectangle falls through to the script page (the delivery
+/// bridge's input priority, design 08.16 section 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataUpdate {
+    /// The confirmed action, if this tick completed one.
+    pub outcome: Option<DataOutcome>,
+    /// Whether the left press hit a screen rectangle.
+    pub left_hit: bool,
+}
+
+/// One tick's input, reduced to what the DATA update body reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DataPointer {
+    /// Client-space pointer.
+    pub x: i32,
+    /// Client-space pointer.
+    pub y: i32,
+    /// The left button is held now (scrollbar drag continue/release).
+    pub left_down: bool,
+    /// The left button's press edge (`0x4a3ff1` read sites).
+    pub left_pressed: bool,
+    /// The right button's press edge (`0x4a3ff2`; close or clear selection).
+    pub right_pressed: bool,
+    /// `WM_MOUSEWHEEL` up (`0x4a3ff7`).
+    pub wheel_up: bool,
+    /// `WM_MOUSEWHEEL` down (`0x4a3ff8`).
+    pub wheel_down: bool,
+}
+
+/// Row band: centre of the first visible row (`0x476cd8` = 193.0).
+pub const ROW_Y: i32 = 193;
+/// Distance between row centres (`0x476bf0` = 80.0).
+pub const ROW_STEP: i32 = 80;
+/// Half-height of a row band (`0x476b74` = 40.0).
+pub const ROW_HALF: i32 = 40;
+/// Left edge of the clickable row band (`0x476cf4` = 204.0).
+pub const ROW_LEFT: i32 = 204;
+/// Right edge of the clickable row band (`0x477050` = 1076.0).
+pub const ROW_RIGHT: i32 = 1076;
+/// Left edge of an occupied row's delete strip (`0x47702c` = 1043.0).
+pub const DELETE_LEFT: i32 = 1043;
+/// Right edge of an occupied row's delete strip (`0x477054` = 1077.0).
+pub const DELETE_RIGHT: i32 = 1077;
+/// Visible rows (`cmp esi,5` @ `0x423b12`).
+pub const VISIBLE_ROWS: usize = 5;
+/// The largest top row (`cmpl $0x10` @ `0x423bd6`, `0x423c98`).
+pub const TOP_MAX: u32 = 16;
+/// Scrollbar band (`0x47705c`/`0x477074`, `0x476c6c`/`0x476ee8`).
+pub const SCROLLBAR_BOX: Rect = Rect {
+    x: 1097,
+    y: 132,
+    width: 34,
+    height: 448,
+};
+/// One scroll step for the drag mapping: `448 / 17` (`0x476b48` =
+/// 26.3529415, the `.rdata` dword `0x41d2d2d3`).
+pub const SCROLL_STEP: f32 = 26.352_941;
+/// Thumb centre at top 0 (`leal 0x114(...)` @ `0x423bf6`).
+pub const THUMB_BASE: i32 = 276;
+/// Thumb travel per top row (`+ 10 * top` @ `0x423bf6`).
+pub const THUMB_STEP: i32 = 10;
+/// Thumb half-height (`0x476c7c` = 138.0).
+pub const THUMB_HALF: i32 = 138;
+/// Scroll-arrow x band (`0x477060`/`0x477070` = 1098/1130).
+pub const ARROW_LEFT: i32 = 1098;
+/// Scroll-arrow x band right edge.
+pub const ARROW_RIGHT: i32 = 1130;
+/// First scroll-arrow centre (`0x476c48` = 113.0).
+pub const ARROW_Y: i32 = 113;
+/// Distance between the up and down arrows (`0x476e80` = 486.0).
+pub const ARROW_STEP: i32 = 486;
+/// Arrow half-height (`0x476b20` = 16.0).
+pub const ARROW_HALF: i32 = 16;
+/// First action button centre (`0x476ecc` = 563.0). The design prose writes
+/// 573; the cited constant measures 563.
+pub const ACTION_X: i32 = 563;
+/// Distance between action button centres (`0x476cf8` = 205.0).
+pub const ACTION_STEP: i32 = 205;
+/// Action button half-width (`0x476c24` = 96.0).
+pub const ACTION_HALF: i32 = 96;
+/// Action button band top (`0x476ed8` = 570.0).
+pub const ACTION_TOP: i32 = 570;
+/// Action button band bottom (`0x476f30` = 640.0).
+pub const ACTION_BOTTOM: i32 = 640;
+/// First confirm button centre (`0x476fe0` = 880.0).
+pub const CONFIRM_X: i32 = 880;
+/// Distance between confirm button centres (`0x476c3c` = 105.0).
+pub const CONFIRM_STEP: i32 = 105;
+/// Confirm button half-width (`0x476b80` = 43.0).
+pub const CONFIRM_HALF: i32 = 43;
+/// Confirm button half-height around the selected row (`0x476b2c` = 19.0).
+pub const CONFIRM_HALF_HEIGHT: i32 = 19;
+/// Close button (`0x477018`/`0x47704c`, `0x476c34`/`0x476c80`).
+///
+/// The design prose writes the bottom edge as 132; the cited constant measures
+/// 140 (`0x476c80`), and the hit test compares against it at `0x4241e0`.
+pub const CLOSE_BOX: Rect = Rect {
+    x: 1029,
+    y: 102,
+    width: 38,
+    height: 38,
+};
+
+/// The DATA window title's box (`0x477820` = 258,102,200,40) and face size
+/// (`0x41c00000` = 24.0), drawn from the label id [`LABEL_WINDOW`].
+pub const TITLE_BOX: Rect = Rect {
+    x: 258,
+    y: 102,
+    width: 200,
+    height: 40,
+};
+/// Face size of the window title (`0x41c00000` = 24.0).
+pub const TITLE_SIZE_PX: u16 = 24;
+/// Row label box x (`0x43700000` = 240.0); y is `row - 36`.
+pub const ROW_LABEL_X: i32 = 240;
+/// Row label box (`240, row-36, 400, 40`, face `0x41a00000` = 20.0).
+pub const ROW_LABEL_TOP: i32 = 36;
+/// Day label box y offset (`row - 4`; the same 240/400/40 box).
+pub const DAY_LABEL_TOP: i32 = 4;
+/// Empty-record marker box x (`0x43f28000` = 485.0); y is `row - 20`.
+pub const NO_DATA_X: i32 = 485;
+/// Empty-record marker box y offset (`row - 20`).
+pub const NO_DATA_TOP: i32 = 20;
+/// Face size of the empty-record marker (`0x41e00000` = 28.0).
+pub const NO_DATA_SIZE_PX: u16 = 28;
+/// Row label face size (`0x41a00000` = 20.0).
+pub const ROW_LABEL_SIZE_PX: u16 = 20;
+/// Dialog prompt box x (`0x43dc0000` = 440.0); y is `row - 20`.
+pub const PROMPT_X: i32 = 440;
+/// Dialog prompt face size (`0x41b00000` = 22.0).
+pub const PROMPT_SIZE_PX: u16 = 22;
+/// Action label box y (`0x44110000` = 580.0).
+pub const ACTION_LABEL_Y: i32 = 580;
+/// Action label face size (`0x41c00000` = 24.0).
+pub const ACTION_LABEL_SIZE_PX: u16 = 24;
+/// Confirm label box half-width (`0x476b98`); x is `centre - 50`.
+pub const CONFIRM_LABEL_HALF: i32 = 50;
+/// Confirm label face size (`0x41a00000` = 20.0).
+pub const CONFIRM_LABEL_SIZE_PX: u16 = 20;
+
+/// The label table (`0x4a2eac`, 8 bytes per id: text pointer, chained next id).
+///
+/// The ids are 1-based and the pointer is addressed as `base + id * 8`
+/// (`0x4a2eac(,%edx,8)` @ `0x4247d8`, `0x4a2eac(,%eax,8)` @ `0x425708`); a
+/// pool id is the pointer VA minus the image base. The port references the
+/// segments by id and never embeds the text.
+pub const LABEL_TABLE: [(u32, u32); 9] = [
+    (1, 0x7_6028),
+    (2, 0x7_6030),
+    (3, 0x5_9580),
+    (4, 0x7_6038),
+    (5, 0x7_6054),
+    (6, 0x7_6070),
+    (7, 0x7_608c),
+    (8, 0x7_5208),
+    (9, 0x7_60a4),
+];
+
+/// The window title's pool id: the command bar's slot-4 label pointer
+/// (`0x4a34ac` -> VA `0x475190`).
+pub const LABEL_WINDOW: u32 = 0x7_5190;
+
+/// The label id of a confirmation prompt: the dialog state word itself
+/// (`0x4247d8` indexes the table with the state).
+pub fn prompt_label(dialog: DataDialog) -> u32 {
+    dialog.native()
+}
+
+/// The pool id behind one label-table id; an id the table does not carry fails
+/// by name.
+pub fn label_id(id: u32) -> Result<u32> {
+    LABEL_TABLE
+        .iter()
+        .find(|(label, _)| *label == id)
+        .map(|(_, pointer)| *pointer)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Pasture DATA label id {id} is outside the 1..9 table at 0x4a2eac"
+            )
+        })
+}
+
+/// The shared DATA screen over the 21 native records (design 08.16).
+///
+/// The native object `0xc4bde84` carries the direction word, the dialog state,
+/// the three row actions, the clicked/selected row, the hover words and the
+/// top row; this type keeps the same facts and performs no host work itself.
+/// The adapter carries the returned [`DataOutcome`] through `HostServices`,
+/// exactly as the screen's click arms call `0x430a90`/`0x430b60`/the controller.
+#[derive(Clone, Debug)]
+pub struct DataScreen {
+    list: SlotList,
+    direction: DataDirection,
+    dialog: DataDialog,
+    /// Row action values (`0xc4bde8c/90/94`): 1 save, 2 load, 3 close, 0 none.
+    actions: [u32; 3],
+    /// Row-body hover, absolute 1-based (`0xc4bde98`).
+    clicked_row: u32,
+    /// Selected row, absolute 1-based (`0xc4bde9c`).
+    selected: u32,
+    /// Confirm-button hover, 1-based (`0xc4bdea8`).
+    confirm_hover: u32,
+    /// Action-button hover, 1-based (`0xc4bdea0`).
+    action_hover: u32,
+    /// Close-button hover (`0xc4bdeac`).
+    close_hover: bool,
+    /// Delete-strip hover, viewport 1-based (`0xc4bdeb0`).
+    row_hover: u32,
+    /// Top visible row (`0xc4bdeb4`, 0..=16).
+    top: u32,
+    /// Scroll-arrow hover, 1-based (`0xc4bdeb8`).
+    arrow_hover: u32,
+    /// Scrollbar drag flag (`0xc4bdebc`).
+    drag: bool,
+}
+
+impl DataScreen {
+    /// A screen over `list` in `direction`, with every native field cleared:
+    /// the state both entries store before opening (`0x42a2c2`–`0x42a324`,
+    /// `0x444004`–`0x444076`).
+    pub fn new(list: SlotList, direction: DataDirection) -> Self {
+        Self {
+            list,
+            direction,
+            dialog: DataDialog::None,
+            actions: [0; 3],
+            clicked_row: 0,
+            selected: 0,
+            confirm_hover: 0,
+            action_hover: 0,
+            close_hover: false,
+            row_hover: 0,
+            top: 0,
+            arrow_hover: 0,
+            drag: false,
+        }
+    }
+
+    /// The direction word.
+    pub const fn direction(&self) -> DataDirection {
+        self.direction
+    }
+
+    /// The rows in native record order.
+    pub fn rows(&self) -> &[SlotRow] {
+        self.list.rows()
+    }
+
+    /// The top visible row (`0xc4bdeb4`).
+    pub const fn top(&self) -> u32 {
+        self.top
+    }
+
+    /// The selected row, absolute 1-based; 0 when nothing is selected.
+    pub const fn selected(&self) -> u32 {
+        self.selected
+    }
+
+    /// The dialog state word.
+    pub const fn dialog(&self) -> DataDialog {
+        self.dialog
+    }
+
+    /// The row action values (1 save, 2 load, 3 close).
+    pub const fn actions(&self) -> [u32; 3] {
+        self.actions
+    }
+
+    /// The row action hover, 1-based (0 = none).
+    pub const fn action_hover(&self) -> u32 {
+        self.action_hover
+    }
+
+    /// The confirm-button hover, 1-based (0 = none).
+    pub const fn confirm_hover(&self) -> u32 {
+        self.confirm_hover
+    }
+
+    /// The delete-strip hover, viewport 1-based (0 = none).
+    pub const fn row_hover(&self) -> u32 {
+        self.row_hover
+    }
+
+    /// The scroll-arrow hover, 1-based (0 = none).
+    pub const fn arrow_hover(&self) -> u32 {
+        self.arrow_hover
+    }
+
+    /// Whether the close button is hovered.
+    pub const fn close_hover(&self) -> bool {
+        self.close_hover
+    }
+
+    /// Whether a scrollbar drag is in progress.
+    pub const fn dragging(&self) -> bool {
+        self.drag
+    }
+
+    /// Re-read every row, keeping the screen state: the native list reads the
+    /// live record array, so a write or delete shows on the next frame.
+    pub fn refresh(&mut self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        self.list = SlotList::scan(host, client)?;
+        Ok(())
+    }
+
+    /// One update tick in the native order (`0x423890`): rows, wheel,
+    /// scrollbar, arrows, right-click, then — with a selection — the dialog
+    /// buttons and the action buttons, then the close button.
+    pub fn update(&mut self, input: &DataPointer) -> Result<DataUpdate> {
+        // The body clears the row hover and the close hover before its tests
+        // (`0x4238c8`, `0x4241aa`).
+        self.row_hover = 0;
+        self.close_hover = false;
+
+        if self.selected == 0 {
+            for index in 0..VISIBLE_ROWS {
+                let absolute = self.top as usize + index;
+                let row = self.list.row(absolute)?;
+                let y = row_y(index);
+                // Occupied rows carry the delete strip at their right end;
+                // a hit selects the row and opens the delete confirmation
+                // directly (`0x4239c1`–`0x4239bc`).
+                if row.occupied()
+                    && in_band(input.x, DELETE_LEFT, DELETE_RIGHT)
+                    && in_band(input.y, y - ROW_HALF, y + ROW_HALF)
+                {
+                    self.row_hover = index as u32 + 1;
+                    if input.left_pressed {
+                        self.selected = absolute as u32 + 1;
+                        self.clicked_row = 0;
+                        self.dialog = DataDialog::Delete;
+                        self.action_hover = 0;
+                        self.confirm_hover = 0;
+                        return Ok(DataUpdate {
+                            outcome: None,
+                            left_hit: true,
+                        });
+                    }
+                }
+                if in_band(input.x, ROW_LEFT, ROW_RIGHT)
+                    && in_band(input.y, y - ROW_HALF, y + ROW_HALF)
+                {
+                    self.clicked_row = absolute as u32 + 1;
+                    if input.left_pressed {
+                        // In load direction an empty record is not loadable
+                        // (`0x423a2d`–`0x423a38`).
+                        if self.direction == DataDirection::Load && !row.occupied() {
+                            continue;
+                        }
+                        self.selected = absolute as u32 + 1;
+                        self.actions = [0; 3];
+                        if row.occupied() {
+                            // The save action exists only in the game (mode 2)
+                            // and never on the autosave row (`0x423ade`).
+                            if absolute != AUTOSAVE_ROW && self.direction == DataDirection::Save {
+                                self.actions[0] = 1;
+                            }
+                            self.actions[1] = 2;
+                            self.actions[2] = 3;
+                        } else {
+                            self.actions[2] = 3;
+                            // The autosave row's empty record opens only the
+                            // close action (`0x423ab6`).
+                            if absolute != AUTOSAVE_ROW {
+                                self.dialog = DataDialog::SaveEmpty;
+                            }
+                        }
+                        return Ok(DataUpdate {
+                            outcome: None,
+                            left_hit: true,
+                        });
+                    }
+                }
+            }
+
+            // Wheel bytes step the top row and clamp it (`0x423b1b`/`0x423b41`).
+            if input.wheel_up {
+                self.top = self.top.saturating_sub(1);
+            }
+            if input.wheel_down {
+                self.top = (self.top + 1).min(TOP_MAX);
+            }
+
+            // Scrollbar: a click maps the pointer into the top row and a hit
+            // on the thumb starts dragging (`0x423b56`–`0x423c17`).
+            if in_band(input.x, SCROLLBAR_BOX.x, SCROLLBAR_BOX.x + SCROLLBAR_BOX.width as i32)
+                && in_band(input.y, SCROLLBAR_BOX.y, SCROLLBAR_BOX.y + SCROLLBAR_BOX.height as i32)
+            {
+                if input.left_pressed {
+                    let top = scroll_top_for(input.y);
+                    self.top = top;
+                    if thumb_hit(top, input.y) {
+                        self.drag = true;
+                    }
+                }
+            }
+            if self.drag {
+                if input.left_down {
+                    self.top = scroll_top_for(input.y);
+                } else {
+                    self.drag = false;
+                }
+            }
+
+            // Scroll arrows above and below the bar (`0x423cd0`–`0x423da0`).
+            if !self.drag {
+                for index in 0..2 {
+                    let centre = ARROW_Y + ARROW_STEP * index as i32;
+                    if in_band(input.x, ARROW_LEFT, ARROW_RIGHT)
+                        && in_band(input.y, centre - ARROW_HALF, centre + ARROW_HALF)
+                    {
+                        self.arrow_hover = index as u32 + 1;
+                        if input.left_pressed {
+                            if index == 0 {
+                                self.top = self.top.saturating_sub(1);
+                            } else {
+                                self.top = (self.top + 1).min(TOP_MAX);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // A right click with nothing selected leaves the screen
+            // (`0x423db2`–`0x423e26`).
+            if input.right_pressed {
+                return Ok(DataUpdate {
+                    outcome: Some(DataOutcome::Close),
+                    left_hit: false,
+                });
+            }
+        } else {
+            let row_index = self.selected as usize - 1;
+            let row_y = row_y(row_index.saturating_sub(self.top as usize));
+
+            // Confirmation buttons land on the selected row (`0x423e60`).
+            if self.dialog != DataDialog::None {
+                for index in 0..2 {
+                    let centre = CONFIRM_X + CONFIRM_STEP * index as i32;
+                    if in_band(input.x, centre - CONFIRM_HALF, centre + CONFIRM_HALF)
+                        && in_band(
+                            input.y,
+                            row_y - CONFIRM_HALF_HEIGHT,
+                            row_y + CONFIRM_HALF_HEIGHT,
+                        )
+                    {
+                        self.confirm_hover = index as u32 + 1;
+                        if input.left_pressed {
+                            let outcome = if index == 0 { self.confirm()? } else { None };
+                            self.clear_selection();
+                            return Ok(DataUpdate {
+                                outcome,
+                                left_hit: true,
+                            });
+                        }
+                    }
+                }
+            }
+
+            // Row action buttons: enable flags first, then the click's route
+            // (`0x424060`–`0x42417e`).
+            for index in 0..3 {
+                if self.actions[index] == 0 {
+                    continue;
+                }
+                let centre = ACTION_X + ACTION_STEP * index as i32;
+                if in_band(input.x, centre - ACTION_HALF, centre + ACTION_HALF)
+                    && in_band(input.y, ACTION_TOP, ACTION_BOTTOM)
+                {
+                    self.action_hover = index as u32 + 1;
+                    if input.left_pressed {
+                        match self.actions[index] {
+                            1 => {
+                                let row = self.list.row(row_index)?;
+                                self.dialog = if row.occupied() {
+                                    DataDialog::SaveOverwrite
+                                } else {
+                                    DataDialog::SaveEmpty
+                                };
+                                self.clicked_row = 0;
+                            }
+                            2 => {
+                                self.dialog = DataDialog::Load;
+                                self.clicked_row = 0;
+                            }
+                            _ => {
+                                // Action id 3 (close) clears the selection.
+                                self.clear_selection();
+                                return Ok(DataUpdate {
+                                    outcome: None,
+                                    left_hit: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+
+            // A right click with a selection clears it (`0x42417e`).
+            if input.right_pressed {
+                self.clear_selection();
+            }
+        }
+
+        // Close button, in both states (`0x42419b`–`0x424263`).
+        if in_band(
+            input.x,
+            CLOSE_BOX.x,
+            CLOSE_BOX.x + CLOSE_BOX.width as i32,
+        ) && in_band(
+            input.y,
+            CLOSE_BOX.y,
+            CLOSE_BOX.y + CLOSE_BOX.height as i32,
+        ) {
+            self.close_hover = true;
+            if input.left_pressed {
+                return Ok(DataUpdate {
+                    outcome: Some(DataOutcome::Close),
+                    left_hit: true,
+                });
+            }
+        }
+        Ok(DataUpdate {
+            outcome: None,
+            left_hit: false,
+        })
+    }
+
+    /// Queue the screen's texts: the window title, the five visible rows, the
+    /// selected row's action bar and the confirmation dialog.
+    ///
+    /// The backing art (`pic\menu\sys.tad`, `pic\menu\ward.tad`,
+    /// `pic\menu\item.tad`) and the two unnamed record fields are the known
+    /// differences of this leaf (README); every text here goes through the
+    /// shared layout at its measured box.
+    pub fn draw(
+        &self,
+        scene: &mut Scene,
+        host: &mut dyn HostServices,
+        table: &TextTable,
+    ) -> Result<()> {
+        draw_segment_text(
+            scene,
+            host,
+            table,
+            0x424404,
+            LABEL_WINDOW,
+            TITLE_BOX,
+            TITLE_SIZE_PX,
+        )?;
+        for index in 0..VISIBLE_ROWS {
+            let absolute = self.top as usize + index;
+            let row = self.list.row(absolute)?;
+            let y = row_y(index);
+            let site = if absolute == AUTOSAVE_ROW {
+                0x424b9a
+            } else {
+                0x424ba2
+            };
+            draw_text(
+                scene,
+                host,
+                site,
+                &row.label,
+                Rect {
+                    x: ROW_LABEL_X,
+                    y: y - ROW_LABEL_TOP,
+                    width: 400,
+                    height: 40,
+                },
+                ROW_LABEL_SIZE_PX,
+            )?;
+            if row.occupied() {
+                draw_text(
+                    scene,
+                    host,
+                    0x424e81,
+                    &row.day_text,
+                    Rect {
+                        x: ROW_LABEL_X,
+                        y: y - DAY_LABEL_TOP,
+                        width: 400,
+                        height: 40,
+                    },
+                    ROW_LABEL_SIZE_PX,
+                )?;
+            } else {
+                draw_text(
+                    scene,
+                    host,
+                    0x425545,
+                    NO_DATA,
+                    Rect {
+                        x: NO_DATA_X,
+                        y: y - NO_DATA_TOP,
+                        width: 400,
+                        height: 40,
+                    },
+                    NO_DATA_SIZE_PX,
+                )?;
+            }
+        }
+
+        if self.selected != 0 {
+            let row_index = self.selected as usize - 1;
+            let y = row_y(row_index.saturating_sub(self.top as usize));
+            for index in 0..3 {
+                let action = self.actions[index];
+                if action == 0 {
+                    continue;
+                }
+                let centre = ACTION_X + ACTION_STEP * index as i32;
+                draw_label(
+                    scene,
+                    host,
+                    table,
+                    0x425708,
+                    action,
+                    Rect {
+                        x: centre - ACTION_HALF,
+                        y: ACTION_LABEL_Y,
+                        width: (ACTION_HALF * 2) as u32,
+                        height: 40,
+                    },
+                    ACTION_LABEL_SIZE_PX,
+                )?;
+            }
+            if self.dialog != DataDialog::None {
+                draw_label(
+                    scene,
+                    host,
+                    table,
+                    0x4247d8,
+                    prompt_label(self.dialog),
+                    Rect {
+                        x: PROMPT_X,
+                        y: y - NO_DATA_TOP,
+                        width: 400,
+                        height: 40,
+                    },
+                    PROMPT_SIZE_PX,
+                )?;
+                for index in 0..2 {
+                    let centre = CONFIRM_X + CONFIRM_STEP * index as i32;
+                    draw_label(
+                        scene,
+                        host,
+                        table,
+                        0x424b1b,
+                        8 + index as u32,
+                        Rect {
+                            x: centre - CONFIRM_LABEL_HALF,
+                            y: y - CONFIRM_HALF_HEIGHT,
+                            width: (CONFIRM_LABEL_HALF * 2) as u32,
+                            height: 40,
+                        },
+                        CONFIRM_LABEL_SIZE_PX,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The outcome a confirmed dialog hands out, before the state is cleared.
+    fn confirm(&mut self) -> Result<Option<DataOutcome>> {
+        let index = self.selected as usize - 1;
+        let row = self.list.row(index)?;
+        let outcome = match self.dialog {
+            DataDialog::SaveEmpty | DataDialog::SaveOverwrite => DataOutcome::Save(row.slot),
+            DataDialog::Load => DataOutcome::Load(row.slot),
+            DataDialog::Delete => DataOutcome::Delete(row.slot),
+            DataDialog::None => return Ok(None),
+        };
+        Ok(Some(outcome))
+    }
+
+    /// The native clear at `0x424018`: dialog, hover words and selection; the
+    /// row action values stay until the next row press, exactly as the native
+    /// body leaves them.
+    fn clear_selection(&mut self) {
+        self.dialog = DataDialog::None;
+        self.confirm_hover = 0;
+        self.action_hover = 0;
+        self.selected = 0;
+    }
+
+}
+
+/// The centre of one visible row (`193 + 80i`).
+pub const fn row_y(index: usize) -> i32 {
+    ROW_Y + ROW_STEP * index as i32
+}
+
+/// The top row a scrollbar click at `y` maps to: `(y - 132) / (448/17)`,
+/// truncated and clamped to `0..=16` (`0x423bb3`–`0x423be1`).
+pub fn scroll_top_for(y: i32) -> u32 {
+    let raw = ((y - SCROLLBAR_BOX.y) as f32 / SCROLL_STEP).trunc();
+    if raw < 0.0 {
+        return 0;
+    }
+    if raw > TOP_MAX as f32 {
+        return TOP_MAX;
+    }
+    raw as u32
+}
+
+/// Whether `y` is on the scrollbar thumb at `top` (`276 + 10 * top +/- 138`,
+/// `0x423be3`–`0x423c17`).
+pub fn thumb_hit(top: u32, y: i32) -> bool {
+    let centre = THUMB_BASE + THUMB_STEP * top as i32;
+    in_band(y, centre - THUMB_HALF, centre + THUMB_HALF)
+}
+
+/// Inclusive band test: the native hit loops compare with `comiss`/`jb` only,
+/// so both edges are inside.
+pub const fn in_band(value: i32, low: i32, high: i32) -> bool {
+    value >= low && value <= high
+}
+
+fn draw_text(
+    scene: &mut Scene,
+    host: &mut dyn HostServices,
+    site: u32,
+    text: &str,
+    bounds: Rect,
+    size_px: u16,
+) -> Result<()> {
+    scene.draw(
+        host,
+        &NativeDraw::DataText {
+            site,
+            text,
+            style: &TextStyle {
+                bounds,
+                size_px,
+                color: DATA_TEXT_COLOR,
+            },
+        },
+    )
+}
+
+/// Draw one label-table entry: the pool segment is resolved by id and never
+/// embedded.
+fn draw_label(
+    scene: &mut Scene,
+    host: &mut dyn HostServices,
+    table: &TextTable,
+    site: u32,
+    label: u32,
+    bounds: Rect,
+    size_px: u16,
+) -> Result<()> {
+    draw_segment_text(scene, host, table, site, label_id(label)?, bounds, size_px)
+}
+
+/// Draw one pool segment resolved by id.
+fn draw_segment_text(
+    scene: &mut Scene,
+    host: &mut dyn HostServices,
+    table: &TextTable,
+    site: u32,
+    id: u32,
+    bounds: Rect,
+    size_px: u16,
+) -> Result<()> {
+    let segment = table
+        .get(id)
+        .with_context(|| format!("DATA text segment {id:#010x} is not in the rebuilt pool"))?;
+    draw_text(scene, host, site, segment.text(), bounds, size_px)
 }

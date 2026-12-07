@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod audio;
 pub mod audio_sites;
 pub mod data;
+pub mod game;
 pub mod image;
 pub mod input;
 pub mod render;
