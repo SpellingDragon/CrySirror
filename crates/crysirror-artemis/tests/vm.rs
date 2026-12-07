@@ -267,7 +267,7 @@ impl HostServices for Host {
     ) -> crysirror_core::Result<UploadedImage> {
         assert_eq!(client, CLIENT);
         self.log.record("upload_encoded_image");
-        assert_eq!(name, "bg/sky.png");
+        self.log.record(&format!("upload_encoded_image.name:{name}"));
         assert!(!bytes.is_empty());
         Ok(UploadedImage {
             path: VfsPath::new(Mount::Asset, &format!("artemis/upload/{id}"))?,
@@ -391,6 +391,23 @@ impl HostServices for Host {
             return Err(crysirror_core::Error::Unsupported("test storage"));
         }
         Ok(Arc::new(self.save.clone()))
+    }
+
+    fn append_log(
+        &mut self,
+        _: ClientId,
+        message: &str,
+    ) -> crysirror_core::Result<crysirror_core::service::LogReceipt> {
+        self.log.record(&format!("append_log:{message}"));
+        Ok(crysirror_core::service::LogReceipt {
+            client: CLIENT,
+            sequence: 1,
+        })
+    }
+
+    fn warp_pointer(&mut self, _: ClientId, x: i32, y: i32) -> crysirror_core::Result<()> {
+        self.log.record(&format!("warp_pointer.{x}.{y}"));
+        Ok(())
     }
 }
 
@@ -1305,16 +1322,17 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         .expect("callShellExecute");
     assert_eq!(shell.entry.route.state(), State::Unsupported);
 
-    // `save` writes the client Save mount; `load`/`autosave` keep the default
-    // export/import refusal.
+    // `save` writes the client Save mount; `load` keeps the default
+    // export/import refusal; `autosave` is the native mode-flag setter
+    // (`allow=0/1/2` writes `[engine+0xbb4]`), not a save operation.
     let save = inventory.find(Namespace::Tag, "save").expect("save");
     assert_eq!(save.entry.route.state(), State::Handled);
     assert!(save.entry.route.capability().contains("Mount::Save"));
-    for name in ["load", "autosave"] {
-        let row = inventory.find(Namespace::Tag, name).expect(name);
-        assert_eq!(row.entry.route.state(), State::Unsupported);
-        assert!(row.entry.route.capability().contains("original_save"));
-    }
+    let load = inventory.find(Namespace::Tag, "load").expect("load");
+    assert_eq!(load.entry.route.state(), State::Unsupported);
+    assert!(load.entry.route.capability().contains("original_save"));
+    let autosave = inventory.find(Namespace::Tag, "autosave").expect("autosave");
+    assert_eq!(autosave.entry.route.state(), State::Handled);
 
     // The container selection is handled; the message layout stays Open.
     for name in ["chgmsg", "/chgmsg"] {
@@ -1383,6 +1401,11 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
             host.log.calls()
         );
     }
+    assert!(
+        host.log.contains("upload_encoded_image.name:bg/sky.png"),
+        "the explicit-extension image kept its name: {:?}",
+        host.log.calls()
+    );
 
     let report = diagnostics(&machine);
     assert!(report.contains("\"layers\":[3]"), "{report}");
@@ -1487,10 +1510,10 @@ fn test_vm_inventory_rebuild_is_repeatable() {
     let first = host_map::Inventory::build();
     let second = host_map::Inventory::build();
     assert_eq!(first, second, "the inventory must rebuild identically");
-    // 146 native tag names + the two extra tag names the constructor
-    // registers outside the contiguous table (`var`, `skip`) + 44 CLua methods
-    // + 5 off-table methods + 23 `.ast` commands.
-    assert_eq!(first.rows().len(), 220);
+    // 146 native tag names + the five extra tag names the constructor
+    // registers outside the contiguous table (`var`, `skip`, `rp`, `print`,
+    // `font`) + 44 CLua methods + 5 off-table methods + 23 `.ast` commands.
+    assert_eq!(first.rows().len(), 223);
 
     // Table order, not hash order: the names of each namespace follow the
     // frozen static tables.
@@ -1612,9 +1635,11 @@ fn artemis_used_surface_contract_complete() {
         "setUseMultiTouch", "var", "tag",
         "debugSkip", "getScriptStack", "getScriptStatus", "getScriptWaitReason",
         "isDown", "isDownEdge", "isUpEdge", "overrideKey", "setScriptStatus", "file",
+        "bindSurface", "unbindSurface", "bindSurfaceAsync", "isLoadingSurface",
+        "clearSurfaceLoadQueue",
     ];
     let open_methods = [
-        "bindSurface", "convertEncoding", "restoreFontCache",
+        "convertEncoding", "restoreFontCache",
         "random", "debug",
     ];
 
@@ -2626,6 +2651,492 @@ fn test_real_boot_passes_artemis_open_batch() {
         "e:setEventFilter",
         "e:setLogFilter",
         "e:overrideKey",
+    ] {
+        assert!(
+            !stop.contains(open),
+            "the boot still stops at `{open}`: {stop}"
+        );
+    }
+    if let Some(text) = stop.strip_prefix("error:") {
+        let located = text.contains(".lua\"")
+            || text.contains(".iet:")
+            || text.contains(".asb:")
+            || text.contains(".tbl\"");
+        let contract = text.contains(" is Open: ")
+            || text.contains(" is unsupported: ")
+            || text.contains("unknown tag");
+        assert!(
+            located || contract,
+            "the next stop names neither a script location nor a contract: {stop}"
+        );
+    }
+}
+
+// ---- batch 2: boot-path tag and method surface -----------------------------
+
+/// Steps the machine until it halts, waits for input or fails; the returned
+/// text is `halted`, `input`, `budget`, or the formatted error.
+fn drain_to_stop(machine: &mut Machine, host: &mut Host) -> String {
+    for _ in 0..16 {
+        match machine.step(host, Default::default(), 256) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::Halted) => return "halted".to_string(),
+            Ok(VmYield::WaitForInput) => return "input".to_string(),
+            Ok(VmYield::BudgetExhausted) => return "budget".to_string(),
+            Err(error) => return format!("{error:#}"),
+        }
+    }
+    "loop".to_string()
+}
+
+/// A boot script that queues one attribute spelling and stops.
+fn queued_boot(queue: &str) -> String {
+    format!(
+        "*top\n\
+[lua]\nfunction boot(engine) e = engine end\n[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lua]\n{queue}\n[/lua]\n\
+[wt]\n\
+[stop]\n"
+    )
+}
+
+/// `caption data=` publishes the OS title through the engine log (the host
+/// has no window-title surface; handler 0x159700 → SetWindowTextW).
+#[test]
+fn artemis_caption_publishes_the_title_through_the_engine_log() {
+    let script = queued_boot("e:tag{\"caption\", data=\"夜這いする七人\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(machine.caption(), "夜這いする七人");
+    assert!(
+        host.log.contains("append_log:window-caption: 夜這いする七人"),
+        "{:?}",
+        host.log.calls()
+    );
+
+    // The five dialog literals are not caption attributes.
+    let script = queued_boot("e:tag{\"caption\", message=\"x\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("caption"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// `statusbar` is registered on the shared platform stub (RVA 0xb7ee0,
+/// `ret 8`): a native no-op.
+#[test]
+fn artemis_statusbar_is_the_native_noop_stub() {
+    let script = queued_boot("e:tag{\"statusbar\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+
+    let script = queued_boot("e:tag{\"statusbar\", mode=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("statusbar"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// The mode-flag tags store their native cells (`alreadyread`
+/// `[engine+0xaa8]`, `writebacklog` `+0x35c8`, `backlog` `+0x35c9/+35ca`,
+/// `hide` `+0x35a4`, `skip`/`automode`/`rclick`).
+#[test]
+fn artemis_mode_flag_tags_store_the_native_cells() {
+    let script = queued_boot(
+        "e:tag{\"alreadyread\", mode=\"0\"}\n\
+         e:tag{\"writebacklog\", mode=\"0\"}\n\
+         e:tag{\"backlog\", allow=\"0\", includefont=\"1\", messagelayer=\"ml\", layer=\"bl\", hide=\"a,b\", clear=\"1\"}\n\
+         e:tag{\"hide\", allow=\"0\", window=\"close,min\"}\n\
+         e:tag{\"skip\", allow=\"1\", unread=\"1\"}\n\
+         e:tag{\"automode\", allow=\"0\", layer=\"am\", stopbyclick=\"1\", stopbystop=\"0\", syncse=\"1,2\"}\n\
+         e:tag{\"rclick\", allow=\"1\", file=\"menu.iet\"}\n\
+         e:tag{\"autosave\", allow=\"1\"}\n\
+         e:tag{\"keyconfig\", role=\"0\", keys=\"124\"}\n\
+         e:tag{\"keyconfig\", role=\"1\", keys=\"1,13\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let flags = machine.tag_flags();
+    assert!(!flags.already_read, "mode=0 disables unread recording");
+    assert!(!flags.write_backlog);
+    assert!(!flags.backlog.allowed);
+    assert!(flags.backlog.include_font);
+    assert_eq!(flags.backlog.message_layer.as_deref(), Some("ml"));
+    assert_eq!(flags.backlog.layer.as_deref(), Some("bl"));
+    assert_eq!(flags.backlog.hide, vec!["a".to_string(), "b".to_string()]);
+    assert!(flags.backlog.clear);
+    assert!(!flags.hide.allowed);
+    assert_eq!(flags.hide.window, vec!["close".to_string(), "min".to_string()]);
+    assert!(flags.skip.allowed && flags.skip.unread);
+    assert!(!flags.automode.allowed);
+    assert_eq!(flags.automode.layer.as_deref(), Some("am"));
+    assert!(flags.automode.stop_by_click);
+    assert!(!flags.automode.stop_by_stop);
+    assert_eq!(flags.automode.sync_se, vec![1.to_string(), 2.to_string()]);
+    assert!(flags.rclick.allowed);
+    assert_eq!(flags.rclick.file.as_deref(), Some("menu.iet"));
+    assert_eq!(flags.autosave_mode, 1);
+    assert_eq!(flags.key_config.get(&0), Some(&vec![124]));
+    assert_eq!(flags.key_config.get(&1), Some(&vec![1, 13]));
+
+    // An unknown field is refused by name; `keyconfig` without `role` is the
+    // native message at file 0x7de330.
+    let script = queued_boot("e:tag{\"backlog\", bogus=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("backlog"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+
+    let script = queued_boot("e:tag{\"keyconfig\", keys=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_c);
+    assert!(text.contains("keyconfig"), "{text}");
+    assert!(text.contains("role"), "{text}");
+    assert!(text.contains("0x1599a0"), "{text}");
+}
+
+/// One `seton*` handler (0x1708b0) and one `delon*` handler (0x171b00) serve
+/// all event families: the record stores `file`/`label` plus the selector.
+#[test]
+fn artemis_seton_and_delon_manage_the_callback_records() {
+    let script = queued_boot(
+        "e:tag{\"setonpush\", key=\"13\", keyrepeat=\"1\", file=\"system/first.iet\", label=\"cb\", handler=\"calllua\", [\"function\"]=\"setonpush_calllua\", adv=\"CLICK\", ui=\"CLICK\", btn=\"CLICK\"}\n\
+         e:tag{\"setonwindowbutton\", handler=\"calllua\", [\"function\"]=\"wb\"}\n\
+         e:tag{\"setonclick\", file=\"system/first.iet\", label=\"clk\", penetration=\"0\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let push = machine
+        .event_callback(host_map::NativeEvent::Push, 13)
+        .expect("setonpush key=13");
+    assert_eq!(push.file.as_deref(), Some("system/first.iet"));
+    assert_eq!(push.label.as_deref(), Some("cb"));
+    assert!(push.key_repeat);
+    assert!(!push.penetration);
+    assert!(machine
+        .event_callback(host_map::NativeEvent::WindowButton, 0)
+        .is_some());
+    assert!(machine
+        .event_callback(host_map::NativeEvent::Click, 0)
+        .is_some());
+
+    let script = queued_boot(
+        "e:tag{\"setonpush\", key=\"13\"}\n\
+         e:tag{\"delonpush\", key=\"13\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_b), "halted");
+    assert!(
+        machine
+            .event_callback(host_map::NativeEvent::Push, 13)
+            .is_none(),
+        "delonpush key=13 must remove the record"
+    );
+
+    // A `delon*` tag reads only its selectors; a set-only attribute is refused.
+    let script = queued_boot("e:tag{\"delonclick\", file=\"x\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_c);
+    assert!(text.contains("delonclick"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// `exec command="automode"/"skip"` toggles the runtime switch (`mode`
+/// absent means on, `mode="0"` off); other commands need host surfaces the
+/// service contract does not publish.
+#[test]
+fn artemis_exec_toggles_automode_and_skip_and_refuses_window_commands() {
+    let script = queued_boot(
+        "e:tag{\"exec\", command=\"automode\", mode=\"0\"}\n\
+         e:tag{\"exec\", command=\"skip\", mode=\"1\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(!machine.tag_flags().automode.engaged);
+    assert!(machine.tag_flags().skip.engaged);
+
+    let script = queued_boot("e:tag{\"exec\", command=\"fullscreen\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("exec"), "{text}");
+    assert!(text.contains("fullscreen"), "{text}");
+    assert!(text.contains("0x166870"), "{text}");
+}
+
+/// `e:bindSurface` resolves the pack entry (the Windows rule table appends
+/// `.png`) and `e:unbindSurface` erases it; nothing is ever loading because
+/// bindings complete at bind time (deferred decode boundary).
+#[test]
+fn artemis_bindsurface_records_and_resolves_the_entry() {
+    let script = "\
+*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:bindSurface(\"pa/ui/mw\")\n\
+\tloading = e:isLoadingSurface(\"pa/ui/mw\") and 1 or 0\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("pa/ui/mw.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(
+        machine.surfaces().contains("pa/ui/mw.png"),
+        "{:?}",
+        machine.surfaces()
+    );
+    assert!(!flag(&machine, "loading"));
+
+    let script = "\
+*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:bindSurface(\"pa/ui/mw\")\n\
+\te:unbindSurface(\"pa/ui/mw\")\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("pa/ui/mw.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_b = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_b), "halted");
+    assert!(machine.surfaces().is_empty(), "{:?}", machine.surfaces());
+
+    let script = "\
+*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go() e:bindSurface(\"pa/ui/missing\") end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_c = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_c);
+    assert!(text.contains("bindSurface"), "{text}");
+    assert!(text.contains("missing"), "{text}");
+}
+
+/// `mouse left/top` warps through the host pointer surface; `hide`/
+/// `autohide` store the cursor policy.
+#[test]
+fn artemis_mouse_tag_warps_and_stores_the_cursor_policy() {
+    let script = queued_boot(
+        "e:tag{\"mouse\", left=\"100\", top=\"50\", hide=\"1\", autohide=\"0\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(host.log.contains("warp_pointer.100.50"), "{:?}", host.log.calls());
+    let mouse = &machine.tag_flags().mouse;
+    assert_eq!(mouse.x, Some(100));
+    assert_eq!(mouse.y, Some(50));
+    assert!(mouse.hide);
+    assert_eq!(mouse.autohide, 0);
+
+    let script = queued_boot("e:tag{\"mouse\", left=\"abc\", top=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("mouse"), "{text}");
+    assert!(text.contains("left"), "{text}");
+}
+
+/// `prohibit`/`indent`/`wordparts` store their parsed spec on the current
+/// message container (`[engine+0x3450]`), like the `scetween` maps.
+#[test]
+fn artemis_message_layout_specs_are_stored_per_container() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"prohibit\", head=\"！？\", foot=\"（「\"}\n\
+         e:tag{\"indent\", pair=\"「」（）\", nest=\"0\", logicalrange=\"0\", range=\"2\"}\n\
+         e:tag{\"wordparts\", parts=\"の、は\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let layout = machine
+        .message_layouts()
+        .get("m")
+        .expect("layout for container m");
+    assert_eq!(layout.prohibit_head.as_deref(), Some("！？"));
+    assert_eq!(layout.prohibit_foot.as_deref(), Some("（「"));
+    assert_eq!(layout.indent_pair.as_deref(), Some("「」（）"));
+    assert_eq!(layout.indent_nest.as_deref(), Some("0"));
+    assert_eq!(layout.indent_logical_range.as_deref(), Some("0"));
+    assert_eq!(layout.indent_range.as_deref(), Some("2"));
+    assert_eq!(layout.word_parts.as_deref(), Some("の、は"));
+
+    let script = queued_boot("e:tag{\"prohibit\", bogus=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("prohibit"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// `rp` (handler 0x15d5a0) reads the optional `backlog` attribute and otherwise
+/// follows the `writebacklog` cell `[engine+0x35c8]`; the boot path runs it
+/// with the cell clear, where the native body does nothing. The annotation
+/// path that renders `s.backlog.annotation` through 0x1b1e40 stays Open.
+#[test]
+fn artemis_rp_follows_the_writebacklog_flag() {
+    let script = queued_boot("e:tag{\"rp\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+
+    let script = queued_boot(
+        "e:tag{\"writebacklog\", mode=\"1\"}\n\
+         e:tag{\"rp\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("rp"), "{text}");
+    assert!(text.contains("backlog annotation path"), "{text}");
+    assert!(text.contains("0x15d5a0"), "{text}");
+
+    let script = queued_boot(
+        "e:tag{\"writebacklog\", mode=\"1\"}\n\
+         e:tag{\"rp\", backlog=\"0\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
+}
+
+/// `dialog` and the message-text tags `print`/`font` stay named Open rows:
+/// their handlers touch the native text-field dialog and message container,
+/// which have no shared mapping yet. The failure carries the handler RVA.
+#[test]
+fn artemis_message_text_rows_stay_named_open() {
+    for (tag, handler) in [
+        ("dialog", "0x1590d0"),
+        ("print", "0x15ccb0"),
+        ("font", "0x15dca0"),
+    ] {
+        let script = queued_boot(&format!("e:tag{{\"{tag}\", data=\"x\"}}"));
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        let text = drain_to_stop(&mut machine, &mut host);
+        assert!(text.contains(tag), "{tag}: {text}");
+        assert!(text.contains("is Open"), "{tag}: {text}");
+        assert!(text.contains(handler), "{tag}: {text}");
+    }
+}
+
+/// Gated real boot past the batch-2 surface. Prints
+/// `boot_passed_artemis_batch2=<label>:<executed items>:<next stop>` and
+/// asserts the stop is a named outcome, never one of the batch names.
+///
+/// Frozen 2026-12-08: the boot passes the whole batch-2 surface and stops at
+/// `top:9:error:queued tag (label `top`, item 308): native tag `lyprop` is
+/// Open: layer property vocabulary has no shared mapping yet`. The queued
+/// `lyc` at item 307 runs first: its `id=-273` is the native signed cell and
+/// its `file=":bg/bg99a"` takes the platform `.png` extension, so both must
+/// stay part of the `lyc` contract for this gate to hold.
+#[test]
+fn test_real_boot_passes_artemis_batch2() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_artemis_batch2: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_artemis_batch2={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+    assert!(!stop.is_empty(), "the probe reached no stop");
+    for open in [
+        "caption",
+        "statusbar",
+        "alreadyread",
+        "writebacklog",
+        "backlog",
+        "automode",
+        "keyconfig",
+        "rclick",
+        "autosave",
+        "exec",
+        "seton",
+        "delon",
+        "e:bindSurface",
+        "e:unbindSurface",
+        "e:isLoadingSurface",
     ] {
         assert!(
             !stop.contains(open),

@@ -245,6 +245,11 @@ pub struct Bindings {
     /// The `e:setMagicPath` name→prefix table (`std::map` at exe VA 0x8a6d80);
     /// `":name/rest"` paths resolve through it before any pack lookup.
     magic_paths: BTreeMap<String, String>,
+    /// Surfaces bound by `e:bindSurface`/`e:bindSurfaceAsync`, stored as the
+    /// resolved pack entry. The native surface manager caches decoded sheets;
+    /// this adapter defers the decode to the first `lyc` upload (the entry is
+    /// validated at bind time), so the binding is the established state.
+    surfaces: BTreeSet<String>,
     /// Handlers registered by `e:setEventHandler`, keyed by slot. Only names
     /// are stored; each face looks its name up when its own trigger fires.
     event_handlers: BTreeMap<EventSlot, String>,
@@ -329,6 +334,7 @@ impl Bindings {
             global_capture: false,
             variables: BTreeMap::new(),
             magic_paths: BTreeMap::new(),
+            surfaces: BTreeSet::new(),
             event_handlers: BTreeMap::new(),
             released: 0,
             key_overrides: BTreeMap::new(),
@@ -506,6 +512,67 @@ impl Bindings {
     /// The `e:setMagicPath` table, for diagnostics and evidence tests.
     pub fn magic_paths(&self) -> &BTreeMap<String, String> {
         &self.magic_paths
+    }
+
+    /// The surfaces bound through `e:bindSurface`/`e:bindSurfaceAsync`, as
+    /// resolved pack entries.
+    pub fn surfaces(&self) -> &BTreeSet<String> {
+        &self.surfaces
+    }
+
+    /// Resolves one surface path to its pack entry.
+    ///
+    /// The surface bodies (0x1c3840/0x1c3970/0x1c3aa0) pass the string to the
+    /// surface manager unchanged, so no magic-path table applies. Layers are
+    /// addressed without an extension (`pa/ui/mw`); the Windows rule table
+    /// (`system/csv_windows.tbl` `rule_ext`) is `.png`, so the second
+    /// candidate carries it.
+    fn resolve_surface(&self, path: &str) -> Option<String> {
+        let mut candidates = vec![path.to_string()];
+        if !path.contains('.') {
+            candidates.push(format!("{path}.png"));
+        }
+        candidates
+            .into_iter()
+            .find(|candidate| self.source.has_script(candidate))
+    }
+
+    /// `e:bindSurface` / `e:bindSurfaceAsync` (bodies 0x1c3840/0x1c3970).
+    fn bind_surface(&mut self, args: &[Value], method: &str) -> Result<()> {
+        let path = match args.first() {
+            Some(value) => path_arg(value, method)?,
+            None => bail!("CLua `{method}` needs the surface path as its first argument"),
+        };
+        let resolved = self.resolve_surface(&path).with_context(|| {
+            format!(
+                "e:{method}(`{path}`): the pack holds neither `{path}` nor `{path}.png`; \
+                 the native body hands the string to the surface manager, which fails the \
+                 load (body 0x1c3840/0x1c3970)"
+            )
+        })?;
+        self.surfaces.insert(resolved);
+        Ok(())
+    }
+
+    /// `e:unbindSurface` (body 0x1c3aa0): erase one binding. An unknown path is
+    /// the native map erase of nothing.
+    fn unbind_surface(&mut self, args: &[Value], method: &str) -> Result<()> {
+        let path = match args.first() {
+            Some(value) => path_arg(value, method)?,
+            None => bail!("CLua `{method}` needs the surface path as its first argument"),
+        };
+        let resolved = self.resolve_surface(&path);
+        let removed = match resolved {
+            Some(resolved) => self.surfaces.remove(&resolved),
+            None => self.surfaces.remove(&path),
+        };
+        if !removed {
+            log::debug!(
+                target: "crysirror_artemis",
+                "e:{method}(`{path}`): no bound surface carries that path"
+            );
+        }
+        Ok(())
     }
 
     /// Stores one `e:setEventHandler` entry; an empty `name` clears the slot,
@@ -1221,6 +1288,31 @@ impl Host for Bindings {
                         Ok(vec![Value::Nil])
                     }
                 }
+            }
+            "bindSurface" | "bindSurfaceAsync" => {
+                // Bodies 0x1c3840 (sync) and 0x1c3970 (async): one string, then
+                // surface-manager virtual slots +4 and +8. Both bind here and
+                // complete synchronously; the deferred decode is the recorded
+                // boundary (SATD-artemis-layer-and-tween).
+                self.bind_surface(args, &name)?;
+                Ok(Vec::new())
+            }
+            "unbindSurface" => {
+                self.unbind_surface(args, &name)?;
+                Ok(Vec::new())
+            }
+            "isLoadingSurface" => {
+                // Body 0x1c3ba0 answers a bool from the surface manager
+                // (string argument asks that surface, +0x2c; any other
+                // argument asks globally, +0x30). Every binding here completes
+                // at bind time, so nothing is ever loading.
+                Ok(vec![Value::Bool(false)])
+            }
+            "clearSurfaceLoadQueue" => {
+                // Body 0x1c3b90 calls surface-manager slot +0x28 with no
+                // argument. No queue exists here (bindings complete at bind
+                // time), so this is a no-op.
+                Ok(Vec::new())
             }
             "isPush" => Ok(vec![Value::Bool(self.input.buttons_pressed != 0)]),
             "isDecide" => {

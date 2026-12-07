@@ -56,7 +56,7 @@ use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, Visual, Visu
 use crysirror_core::vm::VmYield;
 use crysirror_lua::value::Key;
 use crysirror_lua::{Dialect, Lua, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Music channel.
@@ -257,6 +257,150 @@ struct Layer {
     z: i32,
 }
 
+/// One `seton*` registration record (handler 0x1708b0).
+///
+/// The native body dispatches on the tag name string, stores the callback's
+/// `file`/`label` (at `[engine+0xab0]` and the script-call queue built by
+/// `0x1510c0`) and per-event selectors (`key` for `push`, `id` for the
+/// layer/tween events, `button` for the window buttons). The event pump that
+/// would fire these records is not modelled; the registry is the established
+/// part ([`SATD.md`] SATD-artemis-event-callbacks).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CallbackRecord {
+    /// `file` attribute: the script the native callback would queue.
+    pub file: Option<String>,
+    /// `label` attribute.
+    pub label: Option<String>,
+    /// `key` selector (`setonpush`).
+    pub key: Option<i64>,
+    /// `id` selector (layer/tween events).
+    pub id: Option<i64>,
+    /// `button` selector (`setonwindowbutton`).
+    pub button: Option<i64>,
+    /// `penetration` flag (click/rollover/rollout/drag family).
+    pub penetration: bool,
+    /// `keyrepeat` flag (`setonpush`).
+    pub key_repeat: bool,
+}
+
+/// Boot-path flag state written by the native mode tags.
+///
+/// Each field names the engine cell the handler writes (`docs/native-api/
+/// artemis.md`): `alreadyread` `[engine+0xaa8]`, `writebacklog`
+/// `[engine+0x35c8]`, `backlog` `[engine+0x35c9]`/`+0x35ca`, `hide`
+/// `[engine+0x35a4]`/`+0x35a8`, `skip` `[engine+0x3430]`, `rclick`
+/// `[engine+0xb93]`/`+0xb94`, `keyconfig` `[engine+0x40]`. The consumers
+/// (message text, backlog drawing, input pump) are not modelled; the tag
+/// contracts store the fields.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TagFlags {
+    /// `alreadyread mode=` (`mode != "0"`).
+    pub already_read: bool,
+    /// `writebacklog mode=`.
+    pub write_backlog: bool,
+    /// `backlog` fields.
+    pub backlog: BacklogOptions,
+    /// `hide` fields.
+    pub hide: HideOptions,
+    /// `automode` fields.
+    pub automode: AutomodeOptions,
+    /// `skip` fields.
+    pub skip: SkipOptions,
+    /// `rclick` fields.
+    pub rclick: RclickOptions,
+    /// `mouse` fields.
+    pub mouse: MouseOptions,
+    /// `keyconfig` role → key codes (`role=` atoi, `keys=` comma list).
+    pub key_config: BTreeMap<i64, Vec<i64>>,
+    /// The native `autosave` mode cell `[engine+0xbb4]` (0/1/2).
+    pub autosave_mode: i64,
+}
+
+/// `backlog` tag fields (handler 0x166030).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BacklogOptions {
+    pub allowed: bool,
+    pub include_font: bool,
+    /// `messagelayer` value.
+    pub message_layer: Option<String>,
+    /// `layer` value.
+    pub layer: Option<String>,
+    /// `hide` comma list.
+    pub hide: Vec<String>,
+    /// `clear` flag.
+    pub clear: bool,
+}
+
+/// `hide` tag fields (handler 0x165cf0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HideOptions {
+    pub allowed: bool,
+    /// `window` comma list: the window buttons the script allows.
+    pub window: Vec<String>,
+}
+
+/// `automode` tag fields (handler 0x165420).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutomodeOptions {
+    pub allowed: bool,
+    /// `exec command="automode"` runtime switch (`0x145d20`).
+    pub engaged: bool,
+    pub layer: Option<String>,
+    pub stop_by_click: bool,
+    pub stop_by_stop: bool,
+    /// `syncse` comma list.
+    pub sync_se: Vec<String>,
+}
+
+/// `skip` tag fields (handler 0x165a20).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SkipOptions {
+    pub allowed: bool,
+    /// `exec command="skip"` runtime switch.
+    pub engaged: bool,
+    pub unread: bool,
+}
+
+/// `rclick` tag fields (handler 0x15a290).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RclickOptions {
+    pub allowed: bool,
+    pub file: Option<String>,
+}
+
+/// `mouse` tag fields (handler 0x159db0).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MouseOptions {
+    /// Last `left`/`top` pair the native window vtable `+0x70` warped to.
+    pub x: Option<i64>,
+    pub y: Option<i64>,
+    pub hide: bool,
+    /// `autohide` timeout in the native unit (milliseconds).
+    pub autohide: i64,
+}
+
+/// One message-container layout spec written by `prohibit`/`indent`/
+/// `wordparts` (handlers 0x1605b0/0x160bf0/0x1615c0), keyed by the current
+/// container id `[engine+0x3450]` like the `scetween` maps. The text-layer
+/// consumer stays Open with the rest of the message layout.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageLayoutSpec {
+    /// `prohibit head=` (punctuation that may not start a line).
+    pub prohibit_head: Option<String>,
+    /// `prohibit foot=`.
+    pub prohibit_foot: Option<String>,
+    /// `indent pair=`.
+    pub indent_pair: Option<String>,
+    /// `indent nest=`.
+    pub indent_nest: Option<String>,
+    /// `indent logicalrange=`.
+    pub indent_logical_range: Option<String>,
+    /// `indent range=`.
+    pub indent_range: Option<String>,
+    /// `wordparts parts=`.
+    pub word_parts: Option<String>,
+}
+
 /// Worker preparation stage of one audio request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -427,6 +571,27 @@ fn atoi(raw: &str) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
+/// The native `lyc`/`lydel` layer id, mapped onto the shared layer handle.
+///
+/// Both handlers parse `id` with the engine `atoi` (0x6cbcef), so the native
+/// id is a 32-bit signed int and the corpus passes negative values
+/// (`{"lyc", file=":bg/bg99a", id=-273}` on the real boot). The shared scene
+/// handle is `u32`; keeping the native two's-complement bits makes the
+/// mapping injective over the whole native range, and `id as i32` restores
+/// the value the native layer draw order uses.
+fn layer_handle(tag: &Tag) -> Result<u32> {
+    let raw = tag.required_int("id")?;
+    let id = i32::try_from(raw).with_context(|| {
+        format!(
+            "{}: tag `{}`: `id`={raw} is outside the native 32-bit int range \
+             (`atoi` 0x6cbcef)",
+            tag.origin(),
+            tag.name
+        )
+    })?;
+    Ok(id as u32)
+}
+
 /// `atof` (0x6c879f): the longest leading decimal prefix, else 0.
 fn atof(raw: &str) -> f32 {
     let raw = raw.trim_start();
@@ -470,6 +635,15 @@ pub struct Machine {
     message_transitions: BTreeMap<String, MessageTransitions>,
     /// Renderer backlog `scetween` tracks (`[[engine+0x6c]+0x2bc]`..`+0x2e0`).
     backlog_transitions: BacklogTransitions,
+    /// Layout specs per message-container id (`prohibit`/`indent`/`wordparts`).
+    message_layouts: BTreeMap<String, MessageLayoutSpec>,
+    /// Boot-path flag state written by the native mode tags.
+    flags: TagFlags,
+    /// One record per `seton*` registration, keyed by event and its selector.
+    callbacks: BTreeMap<(host_map::NativeEvent, i64), CallbackRecord>,
+    /// Last `caption data=` title published through the engine log; the host
+    /// has no window-title surface (SATD-artemis-window-caption).
+    caption: String,
     pending_audio: Vec<PendingAudio>,
     pending_fonts: Vec<(FontJob, String)>,
     fonts: BTreeMap<String, String>,
@@ -538,6 +712,10 @@ impl Machine {
             message_layer_modes: BTreeMap::new(),
             message_transitions: BTreeMap::new(),
             backlog_transitions: BacklogTransitions::default(),
+            message_layouts: BTreeMap::new(),
+            flags: TagFlags::default(),
+            callbacks: BTreeMap::new(),
+            caption: String::new(),
             pending_audio: Vec::new(),
             pending_fonts: Vec::new(),
             fonts: BTreeMap::new(),
@@ -612,6 +790,41 @@ impl Machine {
     /// Renderer backlog `scetween` tracks (`[[engine+0x6c]+0x2bc]`..`+0x2e0`).
     pub fn backlog_transitions(&self) -> &BacklogTransitions {
         &self.backlog_transitions
+    }
+
+    /// Boot-path flag state written by the native mode tags.
+    pub fn tag_flags(&self) -> &TagFlags {
+        &self.flags
+    }
+
+    /// Layout specs per message-container id, written by
+    /// `prohibit`/`indent`/`wordparts`.
+    pub fn message_layouts(&self) -> &BTreeMap<String, MessageLayoutSpec> {
+        &self.message_layouts
+    }
+
+    /// One `seton*` registration record by event and selector.
+    ///
+    /// The selector is the event's own key: `key` for `push`, `id` for the
+    /// layer/tween events, `button` for the window buttons, `0` otherwise.
+    pub fn event_callback(
+        &self,
+        event: host_map::NativeEvent,
+        selector: i64,
+    ) -> Option<&CallbackRecord> {
+        self.callbacks.get(&(event, selector))
+    }
+
+    /// The last `caption data=` title (host has no window-title surface; the
+    /// title is published through the engine log).
+    pub fn caption(&self) -> &str {
+        &self.caption
+    }
+
+    /// Surfaces bound through `e:bindSurface`/`e:bindSurfaceAsync`, as
+    /// resolved pack entries.
+    pub fn surfaces(&self) -> &BTreeSet<String> {
+        self.bindings.surfaces()
     }
 
     /// True once a `[stop]`/`[exit]` or script end was reached.
@@ -1111,6 +1324,50 @@ impl Machine {
                 self.select_message_layer(&tag)?;
                 Ok(None)
             }
+            "caption" => {
+                self.set_caption(host, &tag)?;
+                Ok(None)
+            }
+            // The Windows build registers `statusbar` on the shared platform
+            // stub at RVA 0xb7ee0, whose whole body is `ret 8`: the tag reads
+            // no attribute and does nothing.
+            "statusbar" => {
+                tag.only(&[])?;
+                Ok(None)
+            }
+            "alreadyread" | "writebacklog" | "backlog" | "hide" | "skip" | "automode"
+            | "rclick" => {
+                self.apply_flag_tag(&tag)?;
+                Ok(None)
+            }
+            "keyconfig" => {
+                self.set_key_config(&tag)?;
+                Ok(None)
+            }
+            "mouse" => {
+                self.move_mouse(host, &tag)?;
+                Ok(None)
+            }
+            "autosave" => {
+                self.set_autosave(&tag)?;
+                Ok(None)
+            }
+            "exec" => {
+                self.run_command(&tag)?;
+                Ok(None)
+            }
+            "prohibit" | "indent" | "wordparts" => {
+                self.set_message_layout(&tag)?;
+                Ok(None)
+            }
+            "rp" => {
+                self.run_backlog_annotation(&tag)?;
+                Ok(None)
+            }
+            other if host_map::callback_tag(other).is_some() => {
+                self.update_callback(&tag)?;
+                Ok(None)
+            }
             "scetween" => {
                 self.update_scene_tween(&tag)?;
                 Ok(None)
@@ -1169,6 +1426,36 @@ impl Machine {
         }
     }
 
+    /// Opens one layer image entry with the native extension rule.
+    ///
+    /// The framework passes the image stem without an extension (`lyc
+    /// file=":bg/bg99a"` resolves to `image/bg/bg99a`), and the native image
+    /// manager appends the platform extension from `system/csv_windows.tbl`
+    /// (`rule_ext` `.png`) — the same rule `e:bindSurface` applies. The pack
+    /// stores the full name (`image/bg/bg99a.png`).
+    fn open_layer_image(&self, tag: &Tag, file: &str) -> Result<(String, Vec<u8>)> {
+        let mut candidates = vec![file.to_string()];
+        if !file.contains('.') {
+            candidates.push(format!("{file}.png"));
+        }
+        for candidate in &candidates {
+            if let Ok(bytes) = self.pack.open(candidate) {
+                return Ok((candidate.clone(), bytes));
+            }
+        }
+        bail!(
+            "{}: tag `{}`: the pack holds no {}; the native image manager appends \
+             the platform extension (`rule_ext` `.png`, `system/csv_windows.tbl`)",
+            tag.origin(),
+            tag.name,
+            candidates
+                .iter()
+                .map(|candidate| format!("`{candidate}`"))
+                .collect::<Vec<_>>()
+                .join(" or ")
+        )
+    }
+
     fn create_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         // The native handler (RVA 0x166f90) reads exactly six literals: `file`
         // (0x7d8a68), `width` (0x7d8014), `height` (0x7d801c), `color`
@@ -1188,18 +1475,13 @@ impl Machine {
                 );
             }
         }
-        let id = u32::try_from(tag.required_int("id")?)
-            .with_context(|| format!("{}: tag `lyc`: `id` out of range", tag.origin()))?;
+        let id = layer_handle(tag)?;
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
-        let bytes = self
-            .pack
-            .open(&file)
-            .with_context(|| format!("{}: tag `lyc`: the pack holds no `{file}`", tag.origin()))?;
+        let (file, bytes) = self.open_layer_image(tag, &file)?;
         let uploaded = host
             .upload_encoded_image(self.client, id, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
-        let z = i32::try_from(id)
-            .with_context(|| format!("{}: tag `lyc`: `id` too large", tag.origin()))?;
+        let z = id as i32;
         self.layers.insert(id, Layer { z });
         let bounds = Rect {
             x: 0,
@@ -1222,8 +1504,7 @@ impl Machine {
 
     fn remove_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(&["id"])?;
-        let id = u32::try_from(tag.required_int("id")?)
-            .with_context(|| format!("{}: tag `lydel`: `id` out of range", tag.origin()))?;
+        let id = layer_handle(tag)?;
         ensure!(
             self.layers.remove(&id).is_some(),
             "{}: tag `lydel`: no layer {id} exists",
@@ -1566,6 +1847,379 @@ impl Machine {
             TransitionList::DownOut => self.backlog_transitions.down_out.push(tween),
             TransitionList::UpIn => self.backlog_transitions.up_in.push(tween),
             TransitionList::UpOut => self.backlog_transitions.up_out.push(tween),
+        }
+        Ok(())
+    }
+
+    /// The native `caption` handler (RVA 0x159700).
+    ///
+    /// It reads one attribute, `data` (literal file 0x3d7d6c), and writes it
+    /// as the OS window title: `[engine+0x10]` → window object → vtable
+    /// `+0x3c` (the HWND) → `USER32!SetWindowTextW` (IAT slot 0x7023b4). An
+    /// absent `data` clears the title; `[engine+0xa70]` selects the engine's
+    /// charset conversion before the wide call.
+    ///
+    /// `HostServices` publishes no window-title surface, so the adapter
+    /// publishes the title through the canonical engine log as the temporary
+    /// equivalent (SATD-artemis-window-caption); the log line keeps the
+    /// exact text so a host title surface can replace it without changing
+    /// this dispatcher.
+    fn set_caption(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(host_map::CAPTION_ATTRIBUTES)?;
+        let text = match tag.attr_bytes("data") {
+            Some(bytes) => std::str::from_utf8(bytes)
+                .with_context(|| {
+                    format!(
+                        "{}: tag `caption`: `data` is not UTF-8 ({} bytes); the native \
+                         handler converts it with the engine charset flag [engine+0xa70] \
+                         before USER32!SetWindowTextW",
+                        tag.origin(),
+                        bytes.len()
+                    )
+                })?
+                .to_string(),
+            None => String::new(),
+        };
+        host.append_log(self.client, &format!("window-caption: {text}"))
+            .with_context(|| format!("{}: tag `caption` title `{text}`", tag.origin()))?;
+        self.caption = text;
+        Ok(())
+    }
+
+    /// The mode-flag tags: `alreadyread`/`writebacklog`/`backlog`/`hide`/
+    /// `skip`/`automode`/`rclick`.
+    ///
+    /// Each reads the attribute set in [`host_map::FLAG_ATTRIBUTES`] and
+    /// stores the engine cell. The mode/allow word is assigned on every call
+    /// (the native body reads the attribute value without an existence test,
+    /// so an absent value is the empty string and therefore not `"0"`);
+    /// `writebacklog` is the one handler with an explicit existence test, so
+    /// its absent case leaves the cell unchanged. Presence-tested fields keep
+    /// their previous value when the attribute is absent.
+    fn apply_flag_tag(&mut self, tag: &Tag) -> Result<()> {
+        let attrs = host_map::FLAG_ATTRIBUTES
+            .iter()
+            .find(|(name, _)| *name == tag.name)
+            .map(|(_, attrs)| *attrs)
+            .with_context(|| {
+                format!(
+                    "{}: tag `{}` has no recorded attribute vocabulary",
+                    tag.origin(),
+                    tag.name
+                )
+            })?;
+        tag.only(attrs)?;
+        let flag = |key: &str| tag.attr(key).is_some_and(|value| value.as_ref() != "0");
+        let list = |key: &str| {
+            tag.attr(key).map(|value| {
+                value
+                    .split(',')
+                    .filter(|item| !item.is_empty())
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+        };
+        match tag.name.as_str() {
+            "alreadyread" => self.flags.already_read = tag.attr("mode").is_none_or(|v| v != "0"),
+            "writebacklog" => {
+                if let Some(mode) = tag.attr("mode") {
+                    self.flags.write_backlog = mode != "0";
+                }
+            }
+            "backlog" => {
+                self.flags.backlog.allowed =
+                    tag.attr("allow").is_none_or(|value| value != "0");
+                if tag.attr("includefont").is_some() {
+                    self.flags.backlog.include_font = flag("includefont");
+                }
+                if let Some(layer) = tag.attr("messagelayer") {
+                    self.flags.backlog.message_layer = Some(layer.into_owned());
+                }
+                if let Some(layer) = tag.attr("layer") {
+                    self.flags.backlog.layer = Some(layer.into_owned());
+                }
+                if let Some(hide) = list("hide") {
+                    self.flags.backlog.hide = hide;
+                }
+                if tag.attr("clear").is_some() {
+                    self.flags.backlog.clear = flag("clear");
+                }
+            }
+            "hide" => {
+                self.flags.hide.allowed = tag.attr("allow").is_none_or(|value| value != "0");
+                if let Some(window) = list("window") {
+                    self.flags.hide.window = window;
+                }
+            }
+            "skip" => {
+                self.flags.skip.allowed = tag.attr("allow").is_none_or(|value| value != "0");
+                if tag.attr("unread").is_some() {
+                    self.flags.skip.unread = flag("unread");
+                }
+            }
+            "automode" => {
+                self.flags.automode.allowed = tag.attr("allow").is_none_or(|value| value != "0");
+                if let Some(layer) = tag.attr("layer") {
+                    self.flags.automode.layer = Some(layer.into_owned());
+                }
+                if tag.attr("stopbyclick").is_some() {
+                    self.flags.automode.stop_by_click = flag("stopbyclick");
+                }
+                if tag.attr("stopbystop").is_some() {
+                    self.flags.automode.stop_by_stop = flag("stopbystop");
+                }
+                if let Some(sync) = list("syncse") {
+                    self.flags.automode.sync_se = sync;
+                }
+            }
+            "rclick" => {
+                self.flags.rclick.allowed = tag.attr("allow").is_none_or(|value| value != "0");
+                if let Some(file) = tag.attr("file") {
+                    self.flags.rclick.file = Some(file.into_owned());
+                }
+            }
+            other => bail!(
+                "{}: tag `{other}` has a flag contract but no field mapping",
+                tag.origin()
+            ),
+        }
+        Ok(())
+    }
+
+    /// The native `keyconfig` handler (RVA 0x1599a0).
+    ///
+    /// `role` is required; an absent role is the native message
+    /// 「roleの指定が存在しません」 (file 0x7de330). Both values are parsed
+    /// with the engine's `atoi` (0x6cbcef): `role` to an integer and `keys` as
+    /// a comma-separated integer list (`"124"`, `"1,13"`, or empty). The map
+    /// lives at `[engine+0x40]` and is consumed by the input pump, which is
+    /// not modelled.
+    fn set_key_config(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["role", "keys"])?;
+        let Some(role) = tag.attr("role") else {
+            bail!(
+                "{}: tag `keyconfig`: `role` is absent; the native handler logs \
+                 「roleの指定が存在しません」 (file 0x7de330) and returns (handler 0x1599a0)",
+                tag.origin()
+            )
+        };
+        let role = i64::from(atoi(&role));
+        if let Some(keys) = tag.attr("keys") {
+            let codes = keys
+                .split(',')
+                .filter(|item| !item.trim().is_empty())
+                .map(|item| i64::from(atoi(item)))
+                .collect();
+            self.flags.key_config.insert(role, codes);
+        }
+        Ok(())
+    }
+
+    /// The native `mouse` handler (RVA 0x159db0).
+    ///
+    /// `left` and `top` both present call window vtable `+0x70` (a pointer
+    /// warp), which maps onto `HostServices::warp_pointer`. `hide` and
+    /// `autohide` set the cursor policy; the host publishes no
+    /// cursor-visibility surface, so those two are adapter state
+    /// ([`SATD-artemis-input-keys`]).
+    fn move_mouse(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(&["left", "top", "hide", "autohide"])?;
+        if let (Some(left), Some(top)) = (tag.int("left")?, tag.int("top")?) {
+            let x = i32::try_from(left)
+                .with_context(|| format!("{}: tag `mouse`: `left` out of range", tag.origin()))?;
+            let y = i32::try_from(top)
+                .with_context(|| format!("{}: tag `mouse`: `top` out of range", tag.origin()))?;
+            host.warp_pointer(self.client, x, y)
+                .with_context(|| format!("{}: tag `mouse` warp to ({x}, {y})", tag.origin()))?;
+            self.flags.mouse.x = Some(left);
+            self.flags.mouse.y = Some(top);
+        }
+        if let Some(hide) = tag.attr("hide") {
+            self.flags.mouse.hide = hide != "0";
+        }
+        if let Some(autohide) = tag.int("autohide")? {
+            self.flags.mouse.autohide = autohide;
+        }
+        Ok(())
+    }
+
+    /// The native `autosave` handler (RVA 0x15a5d0).
+    ///
+    /// It reads one attribute, `allow`, and stores the mode cell
+    /// `[engine+0xbb4]`: `"0"` → 0, `"1"` → 1, `"2"` → 2; any other value
+    /// leaves the cell untouched (the handler compares exactly those three
+    /// literals). It is a flag setter, not a save operation.
+    fn set_autosave(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["allow"])?;
+        if let Some(allow) = tag.attr("allow") {
+            let mode = match allow.as_ref() {
+                "0" => Some(0),
+                "1" => Some(1),
+                "2" => Some(2),
+                _ => None,
+            };
+            if let Some(mode) = mode {
+                self.flags.autosave_mode = mode;
+            }
+        }
+        Ok(())
+    }
+
+    /// The native `exec` handler (RVA 0x166870).
+    ///
+    /// It reads `command` and dispatches: `automode`/`skip` take a `mode`
+    /// attribute and call the engine switch 0x145d20 (`auto mode`/`skip mode`
+    /// on or off; absent `mode` means on). The other commands in the body —
+    /// `rclick`, `hide`, `backlog`, `fullscreen`, `minimize` — need a window
+    /// request surface the host does not publish, so they fail by name with
+    /// the command and handler RVA. `exec` starts no process.
+    fn run_command(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::EXEC_ATTRIBUTES)?;
+        let command = tag.required_attr("command")?.into_owned();
+        let enable = tag.attr("mode").is_none_or(|mode| mode != "0");
+        match command.as_str() {
+            "automode" => self.flags.automode.engaged = enable,
+            "skip" => self.flags.skip.engaged = enable,
+            other => bail!(
+                "{}: tag `exec`: command `{other}` needs a window request surface \
+                 (fullscreen/minimize), the message window (hide/backlog) or the \
+                 right-click menu (rclick); the host publishes none of them \
+                 (handler 0x166870)",
+                tag.origin()
+            ),
+        }
+        Ok(())
+    }
+
+    /// The message-layout spec tags `prohibit`/`indent`/`wordparts`
+    /// (handlers 0x1605b0/0x160bf0/0x1615c0).
+    ///
+    /// Each reads its literal set ([`host_map::LAYOUT_ATTRIBUTES`]) and
+    /// stores it on the message container selected by `[engine+0x3450]`.
+    /// The text-layer consumer of these specs stays Open with the rest of the
+    /// message layout; only the parsed spec is state here.
+    fn set_message_layout(&mut self, tag: &Tag) -> Result<()> {
+        let attrs = host_map::LAYOUT_ATTRIBUTES
+            .iter()
+            .find(|(name, _)| *name == tag.name)
+            .map(|(_, attrs)| *attrs)
+            .with_context(|| {
+                format!(
+                    "{}: tag `{}` has no recorded layout vocabulary",
+                    tag.origin(),
+                    tag.name
+                )
+            })?;
+        tag.only(attrs)?;
+        let container = self.message_layer.clone().unwrap_or_default();
+        let layout = self.message_layouts.entry(container).or_default();
+        match tag.name.as_str() {
+            "prohibit" => {
+                if let Some(head) = tag.attr("head") {
+                    layout.prohibit_head = Some(head.into_owned());
+                }
+                if let Some(foot) = tag.attr("foot") {
+                    layout.prohibit_foot = Some(foot.into_owned());
+                }
+            }
+            "indent" => {
+                if let Some(pair) = tag.attr("pair") {
+                    layout.indent_pair = Some(pair.into_owned());
+                }
+                if let Some(nest) = tag.attr("nest") {
+                    layout.indent_nest = Some(nest.into_owned());
+                }
+                if let Some(range) = tag.attr("logicalrange") {
+                    layout.indent_logical_range = Some(range.into_owned());
+                }
+                if let Some(range) = tag.attr("range") {
+                    layout.indent_range = Some(range.into_owned());
+                }
+            }
+            "wordparts" => {
+                if let Some(parts) = tag.attr("parts") {
+                    layout.word_parts = Some(parts.into_owned());
+                }
+            }
+            other => bail!(
+                "{}: tag `{other}` has a layout contract but no field mapping",
+                tag.origin()
+            ),
+        }
+        Ok(())
+    }
+
+    /// The native `rp` handler (RVA 0x15d5a0) on its queue path.
+    ///
+    /// With no `backlog` attribute it uses the `writebacklog` flag
+    /// `[engine+0x35c8]`; when that is clear the body returns without doing
+    /// anything (the boot path reaches exactly this case: `writebacklog
+    /// mode="0"` ran first). When the annotation path is active it renders
+    /// `s.backlog.annotation` through the renderer entry 0x1b1e40, which is
+    /// not modelled.
+    fn run_backlog_annotation(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["backlog"])?;
+        let active = tag
+            .attr("backlog")
+            .map(|value| value != "0")
+            .unwrap_or(self.flags.write_backlog);
+        if active {
+            bail!(
+                "{}: tag `rp`: the backlog annotation path renders \
+                 `s.backlog.annotation` through 0x1b1e40, which is not modelled \
+                 (handler 0x15d5a0)",
+                tag.origin()
+            );
+        }
+        Ok(())
+    }
+
+    /// One `seton*`/`delon*` registration (handlers 0x1708b0 / 0x171b00).
+    ///
+    /// The registration stores the callback's `file`/`label` and the event
+    /// selector; the removal drops the record with the same selector. The
+    /// attribute union is the handler's literal set
+    /// ([`host_map::CALLBACK_SET_ATTRIBUTES`]); the framework's
+    /// `handler`/`function`/`adv`/`ui`/`btn` keys are carried but never read
+    /// by the native body. The event pump that would fire a record is not
+    /// modelled (SATD-artemis-event-callbacks).
+    fn update_callback(&mut self, tag: &Tag) -> Result<()> {
+        let Some((event, side)) = host_map::callback_tag(&tag.name) else {
+            bail!(
+                "{}: tag `{}` reached the callback dispatcher without an event mapping",
+                tag.origin(),
+                tag.name
+            )
+        };
+        let flag = |key: &str| tag.attr(key).is_some_and(|value| value.as_ref() != "0");
+        let selector = |tag: &Tag| -> Result<i64> {
+            for key in ["key", "id", "button"] {
+                if let Some(value) = tag.int(key)? {
+                    return Ok(value);
+                }
+            }
+            Ok(0)
+        };
+        match side {
+            host_map::CallbackSide::Set => {
+                tag.only(host_map::CALLBACK_SET_ATTRIBUTES)?;
+                let selector = selector(tag)?;
+                let record = CallbackRecord {
+                    file: tag.attr("file").map(|value| value.into_owned()),
+                    label: tag.attr("label").map(|value| value.into_owned()),
+                    key: tag.int("key")?,
+                    id: tag.int("id")?,
+                    button: tag.int("button")?,
+                    penetration: flag("penetration"),
+                    key_repeat: flag("keyrepeat"),
+                };
+                self.callbacks.insert((event, selector), record);
+            }
+            host_map::CallbackSide::Del => {
+                tag.only(host_map::CALLBACK_DEL_ATTRIBUTES)?;
+                let selector = selector(tag)?;
+                self.callbacks.remove(&(event, selector));
+            }
         }
         Ok(())
     }

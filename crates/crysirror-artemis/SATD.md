@@ -11,8 +11,9 @@ Entered 2026-12-05 with leaf 07.5.
 ## SATD-artemis-native-denominator
 
 **Scope and current location.** `src/host_map.rs` `NATIVE_TAGS` (146 static
-names, `exe` 0x3d7058–0x3d76b3), `EXTRA_TAGS` (2 of the 6 names the engine
-constructor registers outside that table, leaf 07.8), `CLUA_METHODS` (44 names,
+names, `exe` 0x3d7058–0x3d76b3), `EXTRA_TAGS` (5 of the 6 names the engine
+constructor registers outside that table — `var`, `skip`, `rp`, `print`,
+`font`; leaf 07.8 plus batch 2), `CLUA_METHODS` (44 names,
 0x3e0308–0x3e05d1) and `OFF_TABLE_METHODS` (5 script-called names the static
 table omits).
 
@@ -23,9 +24,12 @@ in `.data` so only one contiguous name table is separable. The engine
 constructor (RVA 0x148a70) registers **152** native tag names — the contiguous
 146 plus six literals (`var` 0x178380, `skip` 0x165a20, `lua` 0xb7ee0, `print`
 0x15ccb0, `rp` 0x15d5a0, `font` 0x15dca0) — so 146 alone understated the table
-by six (corrected with leaf 07.8). The 152 + 44 names are still a lower bound,
-not the denominator. Nothing below changes that fact: each entry tracks one
-unestablished contract inside the lower bound.
+by six (corrected with leaf 07.8); batch 2 added the `rp`/`print`/`font` rows
+when the framework sources showed `tag{"rp"…}`, `tag{"print"…}` and
+`tag{"font"…}` calls, which the 07.8 census did not count, so only `lua` keeps
+no row (the `.iet` `[lua]` block is parser-level). The 152 + 44 names are
+still a lower bound, not the denominator. Nothing below changes that fact:
+each entry tracks one unestablished contract inside the lower bound.
 
 **Remaining work.** Any static avenue that separates the rest of the luabind
 registry, or a run of the original program that observes registration, would
@@ -60,8 +64,7 @@ synthetic and a retail execution that reach the tag.
 **Scope and current location.** `src/vm.rs` `create_layer`/`remove_layer`;
 rows `lyrename`, `lyprop`, `lytween`, `lytweendel`, `tweenset`, `/tweenset`,
 `anime`, `animedel`, `lyevent`, `lydrag`, `lyedit`, `flip`, `trans`, plus
-`e:bindSurface`, `e:unbindSurface`, `e:bindSurfaceAsync`,
-`e:isLoadingSurface`, `e:clearSurfaceLoadQueue`, `e:loadPngComments`.
+`e:loadPngComments`.
 
 **Detail.** `lyc` reads exactly the six native literals of its handler (RVA
 0x166f90) — `file` 0x7d8a68, `width` 0x7d8014, `height` 0x7d801c, `color`
@@ -75,24 +78,31 @@ prefixed paths written into `file` (`":name/rest"`) resolve through the
 `e:setMagicPath` table (resolver RVA 0x1aac10, process map VA 0x8a6d80;
 07.15). Everything else is open: the documented property vocabulary (30 names
 from `left` to `layermode`) has no shared mapping yet, tweens and the anime
-player have no shared model, the surface-binding lifecycle (async load, queue,
-completion) is unestablished and the native PNG comment container was not
-located.
+player have no shared model, and the native PNG comment container was not
+located. Batch 2 closed the surface-binding registration half:
+`e:bindSurface`/`e:bindSurfaceAsync` resolve the pack entry at bind time
+(appending the `.png` platform rule when the script path has no extension),
+`e:unbindSurface` erases it, `e:isLoadingSurface` answers false and
+`e:clearSurfaceLoadQueue` is a no-op because no load queue exists here; the
+decode itself is deferred to the first `lyc` upload and the async completion
+is not modelled.
 
 **Remaining work.** Map the property vocabulary onto shared Sprite/Layer
-attributes and animation; establish the surface-binding lifecycle; decide
-whether transitions belong to a shared transition API or stay adapter state.
+attributes and animation; model the deferred surface decode and its async
+completion; decide whether transitions belong to a shared transition API or
+stay adapter state.
 
 **Closure evidence.** A property-by-property mapping table with a rendered
 comparison, and a tween/anime example that matches the native timeline.
 
 ## SATD-artemis-message-text
 
-**Scope and current location.** Rows `ruby`, `/ruby`, `indent`, `wordparts`,
-`prohibit`, `link`, `/link`, `linkreset`, `linkenable`,
-`linkdisable`, `glyph`, `fontdefault`, `/font`, `hide`, `automode`,
-`alreadyread`, `backlog`, `backloglayer`, `writebacklog`, `dialog`, `caption`,
-`statusbar`, `ime`, `e:restoreFontCache`.
+**Scope and current location.** Rows `ruby`, `/ruby`,
+`link`, `/link`, `linkreset`, `linkenable`,
+`linkdisable`, `glyph`, `fontdefault`, `/font`, `backloglayer`, `dialog`,
+`print`, `font`, `ime`, `e:restoreFontCache` (`src/host_map.rs`), plus the
+text-layer consumers of the flag and layout state batch 2 stores
+(`src/vm.rs` `TagFlags`, `MessageLayoutSpec`).
 
 **Detail.** `fontinit` loads a pack face into the shared `font_library`
 asynchronously and polls the receipt. The message container itself is open: the
@@ -128,8 +138,43 @@ property vocabulary, then route text through the shared `TextRun` and
 `text_measurement` services instead of the adapter. The container record, the draw path that
 consumes `layered`, and the `id`-less minting belong to the same work.
 
+**Update 2026-12-08 (batch 2).** The flag/layout/caption half moved to
+`Dispatched`: `alreadyread`/`writebacklog`/`backlog`/`hide`/`skip`/`automode`/
+`rclick` store their engine cells (`TagFlags`), `prohibit`/`indent`/
+`wordparts` store their parsed spec per container (`MessageLayoutSpec`),
+`statusbar` is the native `ret 8` stub, and `caption data=` publishes the
+title through the engine log (`SATD-artemis-window-caption`). What stays Open
+here is the text-layer consumption of that state (backlog reader, message
+draw, flag pumps) and the rows listed in Scope, including the two
+message-text tags `print` (0x15ccb0) and `font` (0x15dca0) that the
+constructor registers and the framework issues via `tag{...}`.
+
 **Closure evidence.** A message rendered through the shared text service with
 ruby/indent comparing to the native frame, and the backlog read back.
+
+## SATD-artemis-window-caption
+
+**Scope and current location.** `src/vm.rs` `set_caption` and
+`Machine::caption`; the `caption` row (`src/host_map.rs`
+`CAPTION_ATTRIBUTES`).
+
+**Detail.** The native `caption` handler (RVA 0x159700) reads exactly one
+literal, `data` (file 0x3d7d6c), and writes it as the OS window title:
+`[engine+0x10]` → window object → vtable `+0x3c` (the HWND) →
+`USER32!SetWindowTextW` (IAT slot 0x7023b4), with `[engine+0xa70]` selecting
+the wide conversion helper (0x127970 vs 0x12fc30). `HostServices` publishes
+no window-title surface, so the adapter publishes the exact text through the
+canonical engine log (`window-caption: <text>`) and keeps the last value in
+`Machine::caption`; an absent `data` clears the title. The five literals
+`varname`/`textfield`/`textfieldsize`/`message`/`title` belong to `dialog`
+(0x1590d0), not to this handler.
+
+**Remaining work.** Add a host window-title capability (or accept the log
+line as the permanent boundary) and route the title there without changing
+the dispatcher.
+
+**Closure evidence.** A titled run whose OS window title matches the script's
+`data=` value, and an absent-`data` run whose title is cleared.
 
 ## SATD-artemis-audio-volume-units
 
@@ -158,7 +203,7 @@ percent range becomes a validated conversion).
 `isUpEdge`/`overrideKey` in `Host::call`, the `released`/`key_overrides`
 state), `src/host_map.rs` `KEY_BINDINGS`/`key_button`, and the `wait`/`@`
 branch of `src/vm.rs`. The still-open rows are `rt`, `avoid`, `unison`,
-`keyconfig`, `mouse`, `rclick`, `uidel`, `slider` and `reset`.
+`uidel`, `slider` and `reset`.
 
 **Detail.** The key state (`in.isDown` RVA 0x143680; bodies
 0x1c4110/0x1c4190/0x1c4210 through input-object vtable +0x10/+0x14/+0x18) is
@@ -181,10 +226,13 @@ enter status 1 through the status writer and fire the click-wait events (see
 `SATD-artemis-event-callbacks`).
 
 **Remaining work.** Establish the `rt` real-time wait grammar, the
-`avoid`/`unison` input-wait grammar, the key configuration model and the
-pointer/widget modes; isolate the native input-poll writer to replace the
-per-step override lifetime; add a shared multi-touch/flick source for the
-synthesised codes.
+`avoid`/`unison` input-wait grammar and the UI widget modes; isolate the
+native input-poll writer to replace the per-step override lifetime; add a
+shared multi-touch/flick source for the synthesised codes. Batch 2 moved
+`keyconfig` (role→key map `[engine+0x40]`), `mouse` (`left`/`top` warp
+through `HostServices::warp_pointer`, `hide`/`autohide` as adapter state) and
+`rclick` (`allow`/`file` cells) to `Dispatched`; the input pump and rclick
+menu consumers of those cells stay unmodelled, which is recorded on the rows.
 
 **Closure evidence.** A key-by-key table with an input frame driving each
 mapped code (ENTER is exercised by
@@ -270,12 +318,20 @@ fast-forward (0x150f00). `onLoad` stays stored but unwired because the
 adapter's `load` handler is a deliberate refusal (SATD-artemis-native-save);
 `onInputEvent` has no trigger site anywhere in `.text` ❓ — only registration,
 the property-id 0x54 serialization and teardown read the slot. The 40
-`seton*`/`delon*` pairs stay Open: their per-event attribute grammar and
-dispatch order are unestablished.
+`seton*`/`delon*` pairs are `Dispatched` since batch 2: one set handler
+(0x1708b0) serves all 21 events and dispatches on the tag name, one del
+handler (0x171b00) removes by selector, and the record stores `file`/`label`
+plus the selector (`key`/`id`/`button`) and the `penetration`/`keyrepeat`
+flags (`src/vm.rs` `CallbackRecord`). The framework's `handler`/`function`/
+`adv`/`ui`/`btn` keys are carried because the native bodies never look them
+up (they belong to the Lua `setonpush_calllua` dispatcher). The event pump
+that would fire a record from the native seams is not modelled, so the
+registry is the established part.
 
 **Remaining work.** Wire `onLoad` when the native `load` path lands; either
 find an `onInputEvent` trigger or keep the key documented as stored but dead;
-establish the 40 pairs' event vocabulary and dispatch order.
+establish the per-event firing seams and dispatch order for the 40
+`seton*`/`delon*` records.
 
 **Closure evidence.** Each registered event fired from its real seam and
 observed by the registering script (the click-wait, save and debug-skip cases
@@ -290,13 +346,15 @@ trigger site or a recorded negative.
 
 **Detail.** `video`, `setonvideofinish`, `delonvideofinish` need a shared
 decoder frame path; `lyshader` needs a shared D3DX9 shader profile; `httpget`,
-`httppost`, `e:setHttpResponse` are network requests; `openbrowser`, `exec`,
+`httppost`, `e:setHttpResponse` are network requests; `openbrowser`,
 `e:callShellExecute` would start an external process; `purchase`, `trophy` are
 storefront platform services; `scein`/`sceout` are PS Vita SCE APIs; `vibrate`
 is a device effect outside the host contract; `e:initNis` is middleware;
 `e:writeClipboard` writes host state the service contract does not own;
 `e:callOeAPI` is a platform API. Every one fails visibly and opens no socket
-and no process.
+and no process. `exec` left this record in batch 2: its handler (0x166870)
+never starts a process — it toggles `automode`/`skip` and refuses the window
+commands by name, which is a dispatcher contract, not a platform refusal.
 
 **Remaining work.** Each needs a shared capability and an ADR before the route
 can change; the network/process refusals are policy, not a gap.
@@ -306,8 +364,10 @@ through the adapter, for every row except the policy refusals.
 
 ## SATD-artemis-native-save
 
-**Scope and current location.** Rows `save`, `load`, `autosave`; adapter
+**Scope and current location.** Rows `save`, `load`; adapter
 `export_original_save`/`import_original_save` (default `Unsupported`).
+`autosave` left this record in batch 2: its handler (0x15a5d0) is the
+mode-flag setter for `[engine+0xbb4]` (`allow=0/1/2`), not a save operation.
 
 **Detail.** The containers are `BOWG`/`BOWX` + zlib + a Pluto-persisted
 length-prefixed variable stream (`s.engineversion = "3083"`,

@@ -208,7 +208,7 @@ impl Inventory {
 /// `macroadd`/`macrodel` add more names at run time, so this is a lower
 /// bound, not the accepted command set.
 pub const NATIVE_TAGS: &[Entry] = &[
-    Entry { name: "backlog", route: Route::Open("backlog storage model not established") },
+    Entry { name: "backlog", route: Route::Control },
     Entry { name: "goto", route: Route::Open("`goto` vs `jump` distinction not established") },
     Entry { name: "tag", route: Route::Open("native `tag` vs `e:tag` relationship not established") },
     Entry { name: "stop", route: Route::Control },
@@ -218,18 +218,18 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "exit", route: Route::Control },
     Entry { name: "calllua", route: Route::Control },
     Entry { name: "callnative", route: Route::Open("native function registry lives in .data and cannot be separated statically") },
-    Entry { name: "debug", route: Route::Open("debug channel semantics not established") },
+    Entry { name: "debug", route: Route::Open("the debug channel sink is not established: handler 0x158430 writes to the native debug console") },
     Entry { name: "debugprint", route: Route::Open("debug channel semantics not established") },
     Entry { name: "debugreload", route: Route::Open("debug channel semantics not established") },
-    Entry { name: "dialog", route: Route::Open("dialog host surface not established") },
-    Entry { name: "caption", route: Route::Open("the `data=` path (literal 0x7d7d6c) writes the OS window title through the window object, and HostServices publishes no window-caption surface; the other five literals (varname/textfield/textfieldsize/message/title) are status-bar modes") },
-    Entry { name: "statusbar", route: Route::Open("status-bar host surface not established") },
+    Entry { name: "dialog", route: Route::Open("the handler (RVA 0x1590d0) reads `varname`/`textfield`/`textfieldsize`/`message`/`title` and builds a native text-field dialog through the window object; HostServices publishes no modal dialog surface") },
+    Entry { name: "caption", route: Route::Control },
+    Entry { name: "statusbar", route: Route::Control },
     Entry { name: "openbrowser", route: Route::Unsupported("external browser process") },
-    Entry { name: "keyconfig", route: Route::Open("key configuration model not established") },
-    Entry { name: "mouse", route: Route::Open("pointer mode model not established") },
-    Entry { name: "rclick", route: Route::Open("pointer mode model not established") },
+    Entry { name: "keyconfig", route: Route::Control },
+    Entry { name: "mouse", route: Route::Control },
+    Entry { name: "rclick", route: Route::Control },
     Entry { name: "avoid", route: Route::Open("native input-wait grammar not established") },
-    Entry { name: "autosave", route: Route::Save },
+    Entry { name: "autosave", route: Route::Control },
     Entry { name: "save", route: Route::ClientSave },
     Entry { name: "load", route: Route::Save },
     Entry { name: "unison", route: Route::Open("native input-wait grammar not established") },
@@ -245,9 +245,9 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "fontinit", route: Route::Text },
     Entry { name: "/font", route: Route::Open("font stack model not established") },
     Entry { name: "scetween", route: Route::Control },
-    Entry { name: "prohibit", route: Route::Open("message-container layout policy not established") },
-    Entry { name: "indent", route: Route::Open("message-container layout policy not established") },
-    Entry { name: "wordparts", route: Route::Open("message-container layout policy not established") },
+    Entry { name: "prohibit", route: Route::Control },
+    Entry { name: "indent", route: Route::Control },
+    Entry { name: "wordparts", route: Route::Control },
     Entry { name: "ruby", route: Route::Open("ruby layout model not established") },
     Entry { name: "/ruby", route: Route::Open("ruby layout model not established") },
     Entry { name: "link", route: Route::Open("link/hotspot model not established") },
@@ -258,13 +258,13 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "chgmsg", route: Route::Control },
     Entry { name: "/chgmsg", route: Route::Control },
     Entry { name: "backloglayer", route: Route::Open("backlog storage model not established") },
-    Entry { name: "writebacklog", route: Route::Open("backlog storage model not established") },
+    Entry { name: "writebacklog", route: Route::Control },
     Entry { name: "glyph", route: Route::Open("glyph cache model not established") },
     Entry { name: "ime", route: Route::Open("IME session binding not established") },
-    Entry { name: "automode", route: Route::Open("mode flag model not established") },
-    Entry { name: "alreadyread", route: Route::Open("mode flag model not established") },
-    Entry { name: "hide", route: Route::Open("mode flag model not established") },
-    Entry { name: "exec", route: Route::Unsupported("external process") },
+    Entry { name: "automode", route: Route::Control },
+    Entry { name: "alreadyread", route: Route::Control },
+    Entry { name: "hide", route: Route::Control },
+    Entry { name: "exec", route: Route::Control },
     Entry { name: "lyc", route: Route::Layer },
     Entry { name: "lydel", route: Route::Layer },
     Entry { name: "lyrename", route: Route::Open("attribute naming the new layer id not established") },
@@ -280,48 +280,48 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "/tweenset", route: Route::Open("tween model has no shared mapping yet") },
     Entry { name: "anime", route: Route::Open("animation model has no shared mapping yet") },
     Entry { name: "animedel", route: Route::Open("animation model has no shared mapping yet") },
-    Entry { name: "setonclick", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonclick", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonrollover", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonrollover", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonrollout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonrollout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setondragin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delondragin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setondrag", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delondrag", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setondragout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delondragout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonpush", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonpush", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonautomodein", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonautomodein", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonautomodeout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonautomodeout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setoncommandskipin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "deloncommandskipin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setoncommandskipout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "deloncommandskipout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setoncontrolskipin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "deloncontrolskipin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setoncontrolskipout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "deloncontrolskipout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonhidein", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonhidein", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonhideout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonhideout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonbacklogin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonbacklogin", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonbacklogout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonbacklogout", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setonwindowbutton", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonwindowbutton", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "setondirchg", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delondirchg", route: Route::Open("event-callback registration model not established") },
+    Entry { name: "setonclick", route: Route::Control },
+    Entry { name: "delonclick", route: Route::Control },
+    Entry { name: "setonrollover", route: Route::Control },
+    Entry { name: "delonrollover", route: Route::Control },
+    Entry { name: "setonrollout", route: Route::Control },
+    Entry { name: "delonrollout", route: Route::Control },
+    Entry { name: "setondragin", route: Route::Control },
+    Entry { name: "delondragin", route: Route::Control },
+    Entry { name: "setondrag", route: Route::Control },
+    Entry { name: "delondrag", route: Route::Control },
+    Entry { name: "setondragout", route: Route::Control },
+    Entry { name: "delondragout", route: Route::Control },
+    Entry { name: "setonpush", route: Route::Control },
+    Entry { name: "delonpush", route: Route::Control },
+    Entry { name: "setonautomodein", route: Route::Control },
+    Entry { name: "delonautomodein", route: Route::Control },
+    Entry { name: "setonautomodeout", route: Route::Control },
+    Entry { name: "delonautomodeout", route: Route::Control },
+    Entry { name: "setoncommandskipin", route: Route::Control },
+    Entry { name: "deloncommandskipin", route: Route::Control },
+    Entry { name: "setoncommandskipout", route: Route::Control },
+    Entry { name: "deloncommandskipout", route: Route::Control },
+    Entry { name: "setoncontrolskipin", route: Route::Control },
+    Entry { name: "deloncontrolskipin", route: Route::Control },
+    Entry { name: "setoncontrolskipout", route: Route::Control },
+    Entry { name: "deloncontrolskipout", route: Route::Control },
+    Entry { name: "setonhidein", route: Route::Control },
+    Entry { name: "delonhidein", route: Route::Control },
+    Entry { name: "setonhideout", route: Route::Control },
+    Entry { name: "delonhideout", route: Route::Control },
+    Entry { name: "setonbacklogin", route: Route::Control },
+    Entry { name: "delonbacklogin", route: Route::Control },
+    Entry { name: "setonbacklogout", route: Route::Control },
+    Entry { name: "delonbacklogout", route: Route::Control },
+    Entry { name: "setonwindowbutton", route: Route::Control },
+    Entry { name: "delonwindowbutton", route: Route::Control },
+    Entry { name: "setondirchg", route: Route::Control },
+    Entry { name: "delondirchg", route: Route::Control },
     Entry { name: "setonvideofinish", route: Route::Unsupported("video completion callback has no shared decoder frame path") },
     Entry { name: "delonvideofinish", route: Route::Unsupported("video completion callback has no shared decoder frame path") },
-    Entry { name: "setonsoundfinish", route: Route::Open("event-callback registration model not established") },
-    Entry { name: "delonsoundfinish", route: Route::Open("event-callback registration model not established") },
+    Entry { name: "setonsoundfinish", route: Route::Control },
+    Entry { name: "delonsoundfinish", route: Route::Control },
     Entry { name: "flip", route: Route::Present },
     Entry { name: "trans", route: Route::Open("screen transition API not established") },
     Entry { name: "takess", route: Route::Capture },
@@ -361,14 +361,18 @@ pub const NATIVE_TAGS: &[Entry] = &[
 /// The constructor (RVA 0x148a70) registers the 146 table names and six more by
 /// literal: `lua` → 0xb7ee0 (the shared platform stub), `print` → 0x15ccb0,
 /// `rp` → 0x15d5a0, `font` → 0x15dca0, `skip` → 0x165a20, `var` → 0x178380.
-/// `var` and `skip` are issued by the shipped framework
-/// (`system/init.lua:79-85,498`, `system/adv/system.lua:...`), so the accepted
+/// Five are issued by the shipped framework — `var`/`skip` through the
+/// `system=` channel (`system/init.lua:79-85,498`) and `rp`/`print`/`font`
+/// through `tag{"…"}` calls in `system/adv`/`system/ui` — so the accepted
 /// command set is 152 names, not 146; the contiguous table is only its
-/// largest contiguous run. The four remaining names keep no row: nothing in
-/// the corpus issues them as tags.
+/// largest contiguous run. Only `lua` keeps no row: nothing issues it as a
+/// tag (the `.iet` `[lua]` block is parser-level).
 pub const EXTRA_TAGS: &[Entry] = &[
     Entry { name: "var", route: Route::Control },
-    Entry { name: "skip", route: Route::Open("native skip control semantics not established") },
+    Entry { name: "skip", route: Route::Control },
+    Entry { name: "rp", route: Route::Control },
+    Entry { name: "print", route: Route::Open("the `print` handler (RVA 0x15ccb0) writes text into the current message container through the native text layer, which has no shared mapping yet (SATD-artemis-message-text)") },
+    Entry { name: "font", route: Route::Open("the `font` handler (RVA 0x15dca0) parses the 30-name font property vocabulary into the current message container's font record; the shared text mapping does not exist yet (SATD-artemis-message-text)") },
 ];
 
 /// The native `var` handler (RVA 0x178380); every unresolved `system=` query
@@ -507,6 +511,195 @@ pub const SCETWEEN_EASES: &[&str] = &[
     "easeinout_bounce",
 ];
 
+/// Attributes the native `caption` handler (RVA 0x159700) reads.
+///
+/// The handler compares exactly one literal, `data` (file 0x3d7d6c), then
+/// writes the value as the OS window title: `[engine+0x10]` → window object
+/// → vtable `+0x3c` (the HWND) → `USER32!SetWindowTextW` (IAT slot
+/// 0x7023b4). The engine charset flag `[engine+0xa70]` selects the wide
+/// conversion helper (0x127970 vs 0x12fc30). The five literals
+/// `varname`/`textfield`/`textfieldsize`/`message`/`title` belong to the
+/// `dialog` handler (0x1590d0), not here.
+pub const CAPTION_ATTRIBUTES: &[&str] = &["data"];
+
+/// Attributes the native mode-flag tags read, each with its handler RVA in
+/// `docs/native-api/artemis.md`.
+///
+/// `alreadyread` (0x165c10) reads `mode` and stores `mode != "0"` at
+/// `[engine+0xaa8]`; `writebacklog` (0x163e70) reads `mode` into
+/// `[engine+0x35c8]`; `backlog` (0x166030) reads `allow`, `includefont`,
+/// `messagelayer`, `layer`, `hide` (comma list) and `clear`; `hide`
+/// (0x165cf0) reads `allow` into `[engine+0x35a4]` and `window` (comma list)
+/// into `[engine+0x35a8]`; `skip` (0x165a20) reads `allow` and `unread`;
+/// `automode` (0x165420) reads `layer`, `stopbyclick`, `stopbystop`,
+/// `syncse` (comma list) and `allow`; `rclick` (0x15a290) reads `allow` into
+/// `[engine+0xb93]` and `file` into `[engine+0xb94]`; `keyconfig` (0x1599a0)
+/// requires `role` (atoi; absent is the native message「roleの指定が存在しません」)
+/// and reads `keys` (comma-separated integers); `mouse` (0x159db0) reads
+/// `left`/`top` (both present → window vtable `+0x70`, a pointer warp),
+/// `hide` and `autohide`.
+pub const FLAG_ATTRIBUTES: &[(&str, &[&str])] = &[
+    ("alreadyread", &["mode"]),
+    ("writebacklog", &["mode"]),
+    ("backlog", &["allow", "includefont", "messagelayer", "layer", "hide", "clear"]),
+    ("hide", &["allow", "window"]),
+    ("skip", &["allow", "unread"]),
+    ("automode", &["layer", "stopbyclick", "stopbystop", "syncse", "allow"]),
+    ("rclick", &["allow", "file"]),
+    ("keyconfig", &["role", "keys"]),
+    ("mouse", &["left", "top", "hide", "autohide"]),
+];
+
+/// Attributes the native `exec` handler (RVA 0x166870) reads: `command` plus
+/// `mode` on the `automode`/`skip` branches. Commands in this build are
+/// `rclick`, `automode`, `skip`, `hide`, `backlog`, `fullscreen` and
+/// `minimize`; only `automode`/`skip` have adapter state, the rest need a
+/// window request the host does not publish.
+pub const EXEC_ATTRIBUTES: &[&str] = &["command", "mode"];
+
+/// Attributes the message-layout spec tags read: `prohibit` (0x1605b0)
+/// `head`/`foot`, `indent` (0x160bf0) `pair`/`nest`/`logicalrange`/`range`,
+/// `wordparts` (0x1615c0) `parts`. All three key the current message
+/// container `[engine+0x3450]`.
+pub const LAYOUT_ATTRIBUTES: &[(&str, &[&str])] = &[
+    ("prohibit", &["head", "foot"]),
+    ("indent", &["pair", "nest", "logicalrange", "range"]),
+    ("wordparts", &["parts"]),
+];
+
+/// Attributes the native `seton*` handler (RVA 0x1708b0) reads.
+///
+/// The one handler serves all 21 event names and dispatches on the tag name
+/// string; the union of read literals is `file`, `label`, `keyrepeat`, `key`,
+/// `id`, `button` and `penetration`. The framework additionally passes
+/// `handler`/`function`/`adv`/`ui`/`btn`, which the native body never looks
+/// up (they belong to the Lua `setonpush_calllua` dispatcher), so they are
+/// carried through like the `eq` queue selector.
+pub const CALLBACK_SET_ATTRIBUTES: &[&str] = &[
+    "file",
+    "label",
+    "keyrepeat",
+    "key",
+    "id",
+    "button",
+    "penetration",
+    "handler",
+    "function",
+    "adv",
+    "ui",
+    "btn",
+];
+
+/// Attributes the native `delon*` handler (RVA 0x171b00) reads: the event
+/// selector `key`, `id` or `button`.
+pub const CALLBACK_DEL_ATTRIBUTES: &[&str] = &["key", "id", "button"];
+
+/// One native `seton*`/`delon*` event family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NativeEvent {
+    Click,
+    Rollover,
+    Rollout,
+    DragIn,
+    Drag,
+    DragOut,
+    Push,
+    AutomodeIn,
+    AutomodeOut,
+    CommandSkipIn,
+    CommandSkipOut,
+    ControlSkipIn,
+    ControlSkipOut,
+    HideIn,
+    HideOut,
+    BacklogIn,
+    BacklogOut,
+    WindowButton,
+    DirChg,
+    VideoFinish,
+    SoundFinish,
+}
+
+/// Which handler side a `seton*`/`delon*` tag is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackSide {
+    /// `seton*` — registration.
+    Set,
+    /// `delon*` — removal.
+    Del,
+}
+
+impl NativeEvent {
+    /// The event names in constructor-registration order.
+    pub const ALL: [NativeEvent; 21] = [
+        NativeEvent::Click,
+        NativeEvent::Rollover,
+        NativeEvent::Rollout,
+        NativeEvent::DragIn,
+        NativeEvent::Drag,
+        NativeEvent::DragOut,
+        NativeEvent::Push,
+        NativeEvent::AutomodeIn,
+        NativeEvent::AutomodeOut,
+        NativeEvent::CommandSkipIn,
+        NativeEvent::CommandSkipOut,
+        NativeEvent::ControlSkipIn,
+        NativeEvent::ControlSkipOut,
+        NativeEvent::HideIn,
+        NativeEvent::HideOut,
+        NativeEvent::BacklogIn,
+        NativeEvent::BacklogOut,
+        NativeEvent::WindowButton,
+        NativeEvent::DirChg,
+        NativeEvent::VideoFinish,
+        NativeEvent::SoundFinish,
+    ];
+
+    /// The shared name stem (`click`, `automodein`, …); `seton`/`delon`
+    /// prefix it.
+    pub const fn stem(self) -> &'static str {
+        match self {
+            NativeEvent::Click => "click",
+            NativeEvent::Rollover => "rollover",
+            NativeEvent::Rollout => "rollout",
+            NativeEvent::DragIn => "dragin",
+            NativeEvent::Drag => "drag",
+            NativeEvent::DragOut => "dragout",
+            NativeEvent::Push => "push",
+            NativeEvent::AutomodeIn => "automodein",
+            NativeEvent::AutomodeOut => "automodeout",
+            NativeEvent::CommandSkipIn => "commandskipin",
+            NativeEvent::CommandSkipOut => "commandskipout",
+            NativeEvent::ControlSkipIn => "controlskipin",
+            NativeEvent::ControlSkipOut => "controlskipout",
+            NativeEvent::HideIn => "hidein",
+            NativeEvent::HideOut => "hideout",
+            NativeEvent::BacklogIn => "backlogin",
+            NativeEvent::BacklogOut => "backlogout",
+            NativeEvent::WindowButton => "windowbutton",
+            NativeEvent::DirChg => "dirchg",
+            NativeEvent::VideoFinish => "videofinish",
+            NativeEvent::SoundFinish => "soundfinish",
+        }
+    }
+}
+
+/// Splits a `seton*`/`delon*` tag name into its event and side.
+pub fn callback_tag(name: &str) -> Option<(NativeEvent, CallbackSide)> {
+    let (rest, side) = if let Some(rest) = name.strip_prefix("seton") {
+        (rest, CallbackSide::Set)
+    } else if let Some(rest) = name.strip_prefix("delon") {
+        (rest, CallbackSide::Del)
+    } else {
+        return None;
+    };
+    let event = NativeEvent::ALL
+        .iter()
+        .copied()
+        .find(|event| event.stem() == rest)?;
+    Some((event, side))
+}
+
 /// Native answer shape of one `system=` query of the `var` tag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SystemValue {
@@ -636,7 +829,7 @@ pub const CLUA_METHODS: &[Entry] = &[
     Entry { name: "now", route: Route::Control },
     Entry { name: "getFrameNumber", route: Route::Control },
     Entry { name: "isFileExists", route: Route::Control },
-    Entry { name: "convertEncoding", route: Route::Open("charset conversion matrix not established") },
+    Entry { name: "convertEncoding", route: Route::Open("body 0x1bf1e0 takes one table {from, to, source} and converts through the engine's internal charset tables; the shared crates expose no matching codec profile") },
     Entry { name: "enqueueTag", route: Route::Control },
     Entry { name: "setMagicPath", route: Route::Control },
     Entry { name: "setEventFilter", route: Route::Control },
@@ -647,14 +840,14 @@ pub const CLUA_METHODS: &[Entry] = &[
     Entry { name: "setScriptStatus", route: Route::Control },
     Entry { name: "setScriptStack", route: Route::Control },
     Entry { name: "getScriptStack", route: Route::Control },
-    Entry { name: "restoreFontCache", route: Route::Open("native font cache container not established") },
+    Entry { name: "restoreFontCache", route: Route::Open("body 0x1c2d70 takes one path string and hands it to the native font-cache loader; the cache container layout is native") },
     Entry { name: "getScriptBlock", route: Route::Open("body 0x5c2830 returns the block command table (command/line/parameter) for file+index from the engine block map at +0xa74; the adapter's item stream keeps no native command ordinal map") },
-    Entry { name: "bindSurface", route: Route::Open("surface binding lifecycle not established") },
+    Entry { name: "bindSurface", route: Route::Control },
     Entry { name: "setEventHandler", route: Route::Control },
-    Entry { name: "unbindSurface", route: Route::Open("surface binding lifecycle not established") },
-    Entry { name: "bindSurfaceAsync", route: Route::Open("surface binding lifecycle not established") },
-    Entry { name: "isLoadingSurface", route: Route::Open("surface binding lifecycle not established") },
-    Entry { name: "clearSurfaceLoadQueue", route: Route::Open("surface binding lifecycle not established") },
+    Entry { name: "unbindSurface", route: Route::Control },
+    Entry { name: "bindSurfaceAsync", route: Route::Control },
+    Entry { name: "isLoadingSurface", route: Route::Control },
+    Entry { name: "clearSurfaceLoadQueue", route: Route::Control },
     Entry { name: "isPush", route: Route::Input },
     Entry { name: "loadPngComments", route: Route::Open("native PNG comment container not established") },
     Entry { name: "isDownEdge", route: Route::Input },
@@ -681,8 +874,8 @@ pub const OFF_TABLE_METHODS: &[Entry] = &[
     Entry { name: "var", route: Route::Control },
     Entry { name: "tag", route: Route::Control },
     Entry { name: "file", route: Route::Control },
-    Entry { name: "random", route: Route::Open("native random stream and range not established") },
-    Entry { name: "debug", route: Route::Open("debug channel semantics not established") },
+    Entry { name: "random", route: Route::Open("body 0x1bf1a0 returns an integer from the engine MT19937 generator at [engine+0xa64] (RVA 0x17ed00, 624-word state, standard temper); the seed source and the generator's range cells are not isolated") },
+    Entry { name: "debug", route: Route::Open("the debug channel sink is not established: tag handler 0x158430 and the `e:debug` body 0x1be3d0 write to the native debug console") },
 ];
 
 /// `.ast` command vocabulary (23 names). Every one is a Lua-side `tags.*`
