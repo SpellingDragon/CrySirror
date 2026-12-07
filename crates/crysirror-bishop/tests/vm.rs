@@ -3515,6 +3515,13 @@ fn bishop_bsx_unproven_operator_fails_by_name() {
     assert!(text.contains("2 argument register(s)"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
+    // 0x39 is a command form with no sample site: the refusal says so instead
+    // of claiming an arity.
+    let text = refused_bytecode(program(&[marker(0), vec![0x39]]));
+    assert!(text.contains("opcode 0x39"), "{text}");
+    assert!(text.contains("no sample site"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+
     let text = refused_bytecode(program(&[marker(0), operand(0x34, 0xFFFF_FFFF)]));
     assert!(text.contains("opcode 0x34"), "{text}");
     assert!(text.contains("0xffffffff sentinel"), "{text}");

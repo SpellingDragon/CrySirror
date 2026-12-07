@@ -75,10 +75,11 @@
 //!   (`0x0C`–`0x11`/`0x13`–`0x19`/`0x3A`–`0x3C`), `0x1A`–`0x1C`/`0x3D`, the
 //!   `0x33`/`0x34`/`0x36`/`0x3E` payloads (`0x34`'s operand is the
 //!   `0xFFFFFFFF` sentinel in all 43 sample occurrences), the
-//!   `0x00`–`0x02`/`0x0B` control bytes and `0x07`/`0x39`.
-//! - `0x07` and `0x39` have no sample site; `0x07` is the tool's second goto
-//!   form but the only nearby form (`0x08`) is the entered guard, so its
-//!   direction is not claimed without a site.
+//!   `0x00`–`0x02`/`0x0B` control bytes and `0x07`.
+//! - `0x07` has no sample site; it is the tool's second goto form, but the
+//!   only nearby form (`0x08`) is the entered guard, so its direction is not
+//!   claimed without a site. `0x39`/`0x40`/`0x41` have no sample site either
+//!   and take the command refusal without an arity.
 //!
 //! The label graph is therefore: `boot`(2) → `boot_end`(3) is the only label
 //! edge out of `boot`; `title`(4) and `opening`(5) have **zero** label-edge
@@ -1123,7 +1124,7 @@ fn unproven_instruction(
         0x1A..=0x1C | 0x3D => {
             "the 12-byte unary/assignment form; its operand layout is not decoded".to_string()
         }
-        0x1E..=0x32 | 0x35 | 0x37 | 0x3F..=0x41 => match command_argument_count(op) {
+        0x1E..=0x32 | 0x35 | 0x37 | 0x39 | 0x3F..=0x41 => match command_argument_count(op) {
             Some(count) => {
                 let arguments = (1..=count)
                     .map(|id| match script.registers[id as usize - 1] {
