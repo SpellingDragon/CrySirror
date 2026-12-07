@@ -38,8 +38,9 @@ Source implemented in this crate (nothing below is a behavior claim):
   the `0x4a` slot table (bound 0..29). The session `Ground` (record table,
   `+0x4704c`/`+0x47298`/`+0x475fc` scalars and the title's `+0x19e`/`+0x1a1`/
   `+0x58`) moved from the `Title` task to `vm::Machine`; snapshot schema
-  `AOIVMS5` carries it with the 03.13 message state, the 03.15 Office poll
-  and `GameSave` state; `AOIVMS4` and older are refused by name.
+  `AOIVMS6` carries it with the 03.13 message state, the 03.15 Office poll
+  and `GameSave` state, and the 03.19 save-page/SystemWnd state; `AOIVMS5`
+  and older are refused by name.
 - 03.13: `vm::Machine` implements the message path — `0x30` appends
   `<u>`+line+`</u>` to the buffer, `0x32` stores the speaker and voice, `0x33`
   pushes the restore address and the two tagged values onto the 10-entry
@@ -74,14 +75,29 @@ Source implemented in this crate (nothing below is a behavior claim):
   `native::SystemWndTask` shows the `0x424013` entry and first frame. The
   ground block image maps the modelled fields at their native offsets; the
   adapter's save covers those fields only.
+- 03.19: the `GameSave` window pages over the hundred slots — ten
+  `sav_%c01..c10` tabs store their index in `ground+0x34` (`0x4227c6`), a row
+  press selects `page*10 + row` (`0x422354`) and the occupancy table is the
+  hundred `work+0x10..work+0x74` bytes; `save::SLOT_PAGES`/`SLOT_TOTAL` and
+  the zero-based `dragon%02d.dat` numbering follow. `native::SystemWndTask`
+  keeps its mode (`0x424013(1)`/`(0)`) and the three exit sprites
+  (`sys_c00..c02`): `AoiVm::set_system_sound_option` maps the proven BGM/SE
+  volume items onto `Command::SetAudioGain` (channels 0/1, `0..=0xf` clamp,
+  linear `v*1000/0xf`), a confirmed `sys_c01` on an Office-opened window
+  re-enters the `Title` chain (`Machine::return_to_title`, the
+  `_AgsTaskFreeChildAll(0)` model) and a confirmed `sys_c02` halts the
+  session (`_AgsexSystemEnd`). No quick-save/quick-load exists natively; the
+  absence is recorded in `docs/native-api/aoi.md` from the enumerated
+  dispatch sites, scripts and assets.
 
 Not implemented, and registered as such: Indeo 5 movie frames (ADR 0105),
 `dragon.sav` field layout beyond the ten slot containers, `0x73`–`0x76`/`0x78`
 semantics, the office HUD numbers and the expand/collapse slide
 (`0x41fe50`/`0x41fa9f`, `_DTaskSpriteDirectionB/A`), the `work+0x4c` hotspot
-(`0x41fd99`), the economy clamps of `0x41f74d`, the `SystemWnd`/`GameSave`
-per-item behaviour (confirm/cancel key ids, page keys, slot numbering,
-`OmkMain`), territory composition (`0x50`/`0x51`), the `MessageWnd` option
+(`0x41fd99`), the economy clamps of `0x41f74d`, the `GameSave`
+confirm/cancel key ids (`0x14`/`0x15`/`0x16`), the `SystemWnd` `sys_b*`
+source/on-off items and slider rectangles, `OmkMain`, territory composition
+(`0x50`/`0x51`), the `MessageWnd` option
 hit geometry and the `0x408816` dispatch targets, the typewriter reveal byte
 (`ground+0x47601` is set at open), and `0x405d08`'s `&`/`s` markup handling.
 
@@ -266,6 +282,48 @@ Every entry below names the command that produced it. Measurements are from
   node and leaves no empty window. Unobserved: no device run was made for
   03.15b, and a slot file written by the original program is not decoded
   (only the adapter's own image is read back), so loading one is 未观察.
+- 2026-12-07 — GameSave hundred-slot paging (03.19), headless synthetic:
+  `cargo test -p crysirror-aoi --release --test adapter -- --exact
+  aoi_save_pages_switch_across_ten_page_tabs` → the fixture seeds slots
+  0/15/99, the window binds ten page tabs and ten row frames, the hundred
+  occupancy bytes read `[0]=[15]=[99]=true` with their neighbours empty, a
+  tab hit moves `ground.save_page()`/`work+4` to 1 then 9, a page-9 row-0
+  press selects slot 90 and the confirm writes `dragon.sav/dragon90.dat`
+  whose decoded block equals the live ground block. The named negative
+  anchor `aoi_save_page_out_of_range_fails_by_name` pins that a
+  `ground+0x34` of 10 refuses to open (no half-drawn window) and that
+  `save::slot_entry(100)` names the ten-page, 100-slot table.
+- 2026-12-07 — SystemWnd sound items and exits (03.19), headless synthetic:
+  `aoi_system_window_applies_proven_sound_options` applies code 0 = 9 and
+  code 1 = 3 and receives gains 600/200 milli on channels 0/1, then clamps
+  code 0 = 0x63 to gain 1000 (`0x42498a` `0..=0xf`); the negative anchor
+  `aoi_system_window_unknown_option_fails_by_name` pins that code 2 fails by
+  name with no gain command and the session keeps the message.
+  `aoi_system_window_office_exit_returns_to_title` presses the `sys_c01`
+  band on an Office-opened window and the session drops the Office, keeps
+  the ground block (page 0) and runs the fresh Title chain
+  (`Machine::return_to_title`, the `_AgsTaskFreeChildAll(0)` model);
+  `aoi_system_window_end_game_halts_the_session` presses `sys_c02` and the
+  session yields `Halted` and stays halted.
+- 2026-12-07 — batch regression, headless: `cargo test -p crysirror-aoi
+  --release` → `37` adapter tests and the archive/census/media/readme/
+  sparrow/vm suites all `ok`, 0 failed; with `AOI_CENSUS_GAME=<copy>` the
+  adapter suite prints `test result: ok. 37 passed` with the five real-data
+  anchors (`aoi_retail_boot_config_starts_at_the_title`,
+  `aoi_native_title_after_real_entry_halt`,
+  `aoi_real_game_start_reaches_the_op_prompt`,
+  `aoi_real_message_heaps_decode_as_gbk`,
+  `aoi_real_se_names_resolve_to_their_archive`) green. The copy is read
+  only; no game binary was executed for this batch and no device run was
+  made.
+- 2026-12-07 — quick-save/quick-load absence (03.19), static: the delivery
+  step has no native UI — the enumeration (the two `0x421b10` dispatch
+  sites, the sound-only `0x424013` poll, the save-free script heaps and
+  opcode table, the complete 28-row `sav_*` asset family) is recorded in
+  `docs/native-api/aoi.md` («No quick-save or quick-load entry exists»).
+  This is a source-level absence, not an observed behavior: a device run
+  cannot exercise a window that does not exist, so the delivery step maps
+  onto the GameSave 存/读 path or stays a named skip.
 - 2026-12-05 — unobserved: the `.agf` image path (this copy carries no `.agf`
   file) is source implemented in the shared decoder and guarded by a synthetic
   fixture; it is **not** behavior observed. `0x07`'s wait unit, `0x52`'s three
