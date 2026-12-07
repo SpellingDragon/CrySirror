@@ -396,7 +396,10 @@ fn is_ideograph(unit: u16) -> bool {
 }
 
 /// The character repertoire the census accepts inside one segment.
-fn is_text_unit(unit: u16) -> bool {
+///
+/// Shared with [`crate::story`], which reads speaker and option-label
+/// pointers in place with the same predicate (design 08.18a).
+pub(crate) fn is_text_unit(unit: u16) -> bool {
     is_kana(unit)
         || is_ideograph(unit)
         || (0x3000..=0x303f).contains(&unit)

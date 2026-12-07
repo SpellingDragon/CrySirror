@@ -9,13 +9,19 @@
 //! glyph geometry only.
 //!
 //! The story itself is a static record stream inside the exe `.data` (design
-//! `unsupported-engines` 08.15): 24-byte records whose kind word at `+0x00` is
-//! 0 (text line, `+0x14` a pool VA), 1 (scene command, `+0x10` its auxiliary
-//! word) or `0x16` (page boundary), with the voice word at `+0x0c`. The first
-//! scene's table sits at VA `0x488a78`; [`ScriptPage`] rebuilds one page from
-//! the user's own executable bytes at run time, and [`Story::open_page`]
-//! presents its first line. Nothing textual is embedded here either: a rebuilt
-//! step is kind, voice, aux and a pool segment id.
+//! `unsupported-engines` 08.15/08.18): 24-byte records stepped on the page's own
+//! grid, with the kind word at `+0x00`. A page runs from its base to the `0x16`
+//! boundary; the record behind the boundary is only the next page-base
+//! candidate. The implemented record kinds are: 0 a text line (`+0x14` a text
+//! pointer, `+0x0c` the voice word), 1 a speaker record (`+0x10` the name
+//! pointer, `0` is a measured null), 2/`0x0c`/`0x0d` a command (`+0x04` the
+//! argument word, semantics unrecovered), 6–9 a choice of 2–5 options (one
+//! `+0x14` label pointer per consecutive record) and `0x16` the page boundary.
+//! The first scene's table sits at VA `0x488a78`; [`ScriptPage`] rebuilds one
+//! page from the user's own executable bytes at run time, and
+//! [`Story::open_page`] presents its first line. Nothing textual is embedded
+//! here either: a rebuilt step is kind, voice, argument, a speaker pointer or a
+//! pool/text-run id.
 //!
 //! Evidence (static read of the installed binary; the program is never
 //! executed):
@@ -34,10 +40,12 @@
 //! * the line advance reads `[page base + index*0x18 + 0x14]` (`0x438d9f`–
 //!   `0x438ee3`) and tests the *next* record's kind for `0x16` before it
 //!   increments the index (`cmp …,0x16` at RVA `0x38f6f`); the boundary calls
-//!   the page scheduler RVA `0x315a0`, whose command stream is the named
-//!   `Open` of `dialogue-sequencing`, so reaching it reports the record RVA
-//!   instead of skipping it (S8: the owner requires the complete native
-//!   behaviour, not a playable subset);
+//!   the page scheduler RVA `0x315a0` with the script object only, so the
+//!   dispatch key is the *current page base* (`[obj+0x0c]`), not the record
+//!   behind the boundary. That scheduler's page row table is the named
+//!   `Open` of `dialogue-sequencing`, so reaching it reports the page base,
+//!   the boundary record and the candidate instead of skipping them (S8: the
+//!   owner requires the complete native behaviour, not a playable subset);
 //! * per-scene dialogue sequencing beyond the first page is not recovered. The
 //!   text-heavy bodies `0x42c9f`, `0x10000a`, `0x1baa0`, `0xf1bd` and `0x421d5`
 //!   (probe §4.3) stay the named `Open` [`open_scene`] failure, so reaching a
@@ -50,7 +58,7 @@
 
 use std::ops::Range;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::{
     service::{Glyph, SIMPLE_TEXT_LAYOUT, TextService},
     state::{Color, Rect, TextRun},
@@ -271,11 +279,29 @@ pub const INTRO_SCENE_RVA: u32 = 0x88a78;
 /// (RVA `0x438d9c`/`0x438da2`) scales the line index by `3 * 8 = 24`.
 pub const SCRIPT_RECORD_BYTES: usize = 0x18;
 
-/// Record kind at `+0x00`: a text line whose `+0x14` addresses a pool segment.
+/// Record kind at `+0x00`: a text line whose `+0x14` addresses a stored text
+/// run and whose `+0x0c` word is the voice id.
 pub const KIND_TEXT: u32 = 0;
-/// Record kind at `+0x00`: a scene command; the record address is the page
-/// scheduler's dispatch key (RVA `0x315a0`).
-pub const KIND_SCENE: u32 = 1;
+/// Record kind at `+0x00`: a speaker record whose `+0x10` word addresses the
+/// speaker's UTF-16 name run (`0` is a measured null pointer, record
+/// `0x088c88`). The record is not an abstract scene command: the measured
+/// names (`0x452424`, `0x44d7ac`, `0x44d888`) are `.rdata` runs, and the
+/// one-unit ones fall below the pool's two-unit admission, so the pointer is
+/// read in place.
+pub const KIND_SPEAKER: u32 = 1;
+/// Record kinds at `+0x00` that carry a command word at `+0x04`: `2` stores it
+/// to `obj+0x30` (RVA `0x1eb4b`–`0x1eb5c`; measured values
+/// `1/5/6/7/0xb/-1/-11`), `0x0c` sets side state with the word unread (RVA
+/// `0x1e961`–`0x1e96f`) and `0x0d` stores it to `obj+0xa8` with a call (RVA
+/// `0x3761b`–`0x37686`). Every argument's meaning is unrecovered.
+pub const KIND_COMMANDS: [u32; 3] = [2, 0x0c, 0x0d];
+/// First choice record kind: `6`–`9` carry `2`–`5` option labels, one `+0x14`
+/// pointer per consecutive record (measured run `0x0881d8`–`0x088208`: three
+/// kind-7 records, one label each; kind 7 reads `+0x14`/`+0x2c`/`+0x44` from
+/// RVA `0x387de`).
+pub const KIND_CHOICE_FIRST: u32 = 6;
+/// Last choice record kind.
+pub const KIND_CHOICE_LAST: u32 = 9;
 /// Record kind at `+0x00`: the page boundary (`cmp …,0x16` at RVA `0x38f6f`).
 pub const KIND_PAGE_BREAK: u32 = 0x16;
 
@@ -288,29 +314,46 @@ pub const PAGE_RECORD_LIMIT: usize = 64;
 /// Any word `<= 0` is silent as well.
 pub const VOICE_SENTINEL: i32 = -101;
 
-/// One step of a rebuilt script page: one 24-byte record of the `.data` table.
+/// One step of a rebuilt script page: one record of the `.data` stream, or one
+/// choice group of 2–5 consecutive records.
 ///
-/// A step keeps kind, voice, aux and the resolved pool segment id only — the
-/// page holds no text, exactly like the pool it points into. The record
-/// address is the native dispatch key, so a step the port cannot run still
-/// travels with its RVA.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A step keeps kind, voice, argument, speaker pointer and treated-pointer id
+/// only — the page holds no text, exactly like the runs it points into. The
+/// record address stays derivable from the page base and the step widths, so a
+/// step the port cannot run still travels with its RVA.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PageStep {
-    /// Kind 0: a text line. `segment` is the pool id rebuilt from the `+0x14`
-    /// VA (`value - image base`); `voice` is the `+0x0c` word (`<= 0` silent).
+    /// Kind 1: a speaker record. `name_va` is the `+0x10` name pointer; `0`
+    /// is the measured null pointer (record `0x088c88`).
+    Speaker {
+        /// Speaker name pointer (a `.rdata`/`.trstr` UTF-16 run), or `0`.
+        name_va: u32,
+    },
+    /// Kind 0: a text line. `segment` is the id rebuilt from the `+0x14`
+    /// pointer (`value - image base`); `voice` is the `+0x0c` word (`<= 0`
+    /// silent).
     TextLine {
-        /// Pool segment id the line draws.
+        /// Text id the line draws.
         segment: u32,
         /// Voice word; `<= 0` (including [`VOICE_SENTINEL`]) plays nothing.
         voice: i32,
     },
-    /// Kind 1: a scene command. `rva` is the record address and `aux` its
-    /// unrecovered `+0x10` word.
-    SceneCommand {
-        /// Record address, the page scheduler's dispatch key.
-        rva: u32,
-        /// The `+0x10` auxiliary word (semantics unrecovered).
-        aux: u32,
+    /// Kinds 2/`0x0c`/`0x0d`: a command. `arg` is the `+0x04` word whose
+    /// meaning is unrecovered for every command kind.
+    Command {
+        /// Record kind that carries the command.
+        kind: u32,
+        /// The `+0x04` argument word.
+        arg: u32,
+    },
+    /// Kinds 6–9: a choice of 2–5 options. Each option's label pointer is the
+    /// `+0x14` word of one record of the group, so `labels.len()` is also the
+    /// number of records the step consumed.
+    Choice {
+        /// Record kind of the group (6/7/8/9 = 2/3/4/5 options).
+        kind: u32,
+        /// `+0x14` label pointers, in option order.
+        labels: Vec<u32>,
     },
     /// Kind `0x16`: the page boundary that ends a page.
     PageBoundary,
@@ -325,35 +368,38 @@ pub struct ScriptLine {
     pub voice: i32,
 }
 
-/// The records of one `.data` script table, rebuilt at run time from the
-/// user's own `game.exe` bytes.
+/// The records of one `.data` script page, rebuilt at run time from the user's
+/// own `game.exe` bytes.
 ///
 /// The rebuild reads 24-byte records from `base_rva` until the page boundary:
-/// every kind must be 0, 1 or `0x16`, every text pointer must resolve to a
-/// segment of the rebuilt pool, and the boundary must appear within
-/// [`PAGE_RECORD_LIMIT`] records. The record behind the boundary must be a
-/// scene command; its address is kept for the named `Open` that crossing the
-/// boundary reports.
+/// the admitted kinds are [`KIND_TEXT`], [`KIND_SPEAKER`], [`KIND_COMMANDS`],
+/// [`KIND_CHOICE_FIRST`]–[`KIND_CHOICE_LAST`] and [`KIND_PAGE_BREAK`], every
+/// text/name/label pointer must address a stored UTF-16 run, and the boundary
+/// must appear within [`PAGE_RECORD_LIMIT`] records. The record behind the
+/// boundary is not part of the page: it is only the next page-base candidate
+/// of the stream, exactly as the native loader takes its base from the
+/// scheduler (`[obj+0x0c]`), not from the boundary's successor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptPage {
     base_rva: u32,
     steps: Vec<PageStep>,
-    next_scene_rva: u32,
 }
 
 impl ScriptPage {
     /// Rebuild the page at `base_rva` from the executable's `.data` records.
     ///
-    /// A record outside the image, an unknown kind, a text pointer the pool
-    /// cannot resolve, a boundary that never comes and a boundary followed by
-    /// anything but a scene command all fail by name with the record RVA.
-    pub fn rebuild(exe_bytes: &[u8], table: &TextTable, base_rva: u32) -> Result<Self> {
+    /// A record outside the image, an unknown kind, a pointer outside the
+    /// readable text sections (a runtime buffer), a text run with a unit the
+    /// pool repertoire rejects and a boundary that never comes all fail by
+    /// name with the record RVA.
+    pub fn rebuild(exe_bytes: &[u8], base_rva: u32) -> Result<Self> {
         let image = PeImage::parse(exe_bytes)?;
         let image_base = image.image_base();
         let mut steps = Vec::new();
         let mut rva = base_rva;
+        let mut records = 0usize;
         loop {
-            if steps.len() >= PAGE_RECORD_LIMIT {
+            if records >= PAGE_RECORD_LIMIT {
                 bail!(
                     "script page at {base_rva:#010x} has no page boundary (kind \
                      {KIND_PAGE_BREAK:#x}) within {PAGE_RECORD_LIMIT} records: the stream around \
@@ -366,8 +412,9 @@ impl ScriptPage {
                 })
             };
             let kind = read(0x00)?;
+            let arg = read(0x04)?;
             let voice = read(0x0c)? as i32;
-            let aux = read(0x10)?;
+            let name = read(0x10)?;
             let text = read(0x14)?;
             match kind {
                 KIND_TEXT => {
@@ -377,40 +424,61 @@ impl ScriptPage {
                              image base {image_base:#010x}; ids are VA - image base"
                         )
                     })?;
-                    if table.get(segment).is_none() {
-                        bail!(
-                            "script record {rva:#010x} text pointer {text:#010x} resolves to \
-                             segment {segment:#010x}, which the rebuilt pool does not hold"
-                        );
-                    }
-                    steps.push(PageStep::TextLine { segment, voice });
-                }
-                KIND_SCENE => steps.push(PageStep::SceneCommand { rva, aux }),
-                KIND_PAGE_BREAK => {
-                    let next = rva + SCRIPT_RECORD_BYTES as u32;
-                    let next_kind = image.read_u32(exe_bytes, next).with_context(|| {
-                        format!(
-                            "the script record at {next:#010x} behind the page boundary \
-                             {rva:#010x} lies outside the executable image"
-                        )
+                    check_text_run(&image, exe_bytes, text).with_context(|| {
+                        format!("script record {rva:#010x} text pointer {text:#010x}")
                     })?;
-                    if next_kind != KIND_SCENE {
-                        bail!(
-                            "script record {rva:#010x} is the page boundary, but the record at \
-                             {next:#010x} carries kind {next_kind:#x}, not a scene command \
-                             (kind {KIND_SCENE})"
-                        );
+                    steps.push(PageStep::TextLine { segment, voice });
+                    records += 1;
+                }
+                KIND_SPEAKER => {
+                    // A null name pointer is measured data (record 0x088c88),
+                    // not a missing pointer: the record carries no name.
+                    if name != 0 {
+                        check_text_run(&image, exe_bytes, name).with_context(|| {
+                            format!("script record {rva:#010x} speaker pointer {name:#010x}")
+                        })?;
                     }
+                    steps.push(PageStep::Speaker { name_va: name });
+                    records += 1;
+                }
+                kind if KIND_COMMANDS.contains(&kind) => {
+                    steps.push(PageStep::Command { kind, arg });
+                    records += 1;
+                }
+                kind if (KIND_CHOICE_FIRST..=KIND_CHOICE_LAST).contains(&kind) => {
+                    let count = usize::try_from(kind - KIND_CHOICE_FIRST + 2)
+                        .context("choice option count")?;
+                    let mut labels = Vec::with_capacity(count);
+                    for option in 0..count {
+                        let label_rva = rva + option as u32 * SCRIPT_RECORD_BYTES as u32;
+                        let label = image.read_u32(exe_bytes, label_rva + 0x14).with_context(
+                            || {
+                                format!(
+                                    "script record {label_rva:#010x} of the choice group at \
+                                     {rva:#010x} lies outside the executable image"
+                                )
+                            },
+                        )?;
+                        check_text_run(&image, exe_bytes, label).with_context(|| {
+                            format!(
+                                "script record {label_rva:#010x} choice label pointer {label:#010x}"
+                            )
+                        })?;
+                        labels.push(label);
+                    }
+                    steps.push(PageStep::Choice { kind, labels });
+                    records += count;
+                    rva += count as u32 * SCRIPT_RECORD_BYTES as u32;
+                    continue;
+                }
+                KIND_PAGE_BREAK => {
                     steps.push(PageStep::PageBoundary);
-                    return Ok(Self {
-                        base_rva,
-                        steps,
-                        next_scene_rva: next,
-                    });
+                    return Ok(Self { base_rva, steps });
                 }
                 other => bail!(
                     "script record {rva:#010x} carries kind {other:#x}: the page rebuild admits \
-                     only {KIND_TEXT} (text line), {KIND_SCENE} (scene command) and \
+                     only {KIND_TEXT} (text line), {KIND_SPEAKER} (speaker), {KIND_COMMANDS:#x?} \
+                     (commands), {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} (choices) and \
                      {KIND_PAGE_BREAK:#x} (page boundary)"
                 ),
             }
@@ -418,7 +486,7 @@ impl ScriptPage {
         }
     }
 
-    /// Record address the page was rebuilt from (its native dispatch key).
+    /// Record address the page was rebuilt from (the scheduler key `[obj+0x0c]`).
     pub const fn base_rva(&self) -> u32 {
         self.base_rva
     }
@@ -428,9 +496,29 @@ impl ScriptPage {
         &self.steps
     }
 
-    /// Address of the scene command record behind the page boundary.
-    pub const fn next_scene_rva(&self) -> u32 {
-        self.next_scene_rva
+    /// RVA of the record that starts `step_index` (choice steps span
+    /// `labels.len()` records).
+    fn record_rva(&self, step_index: usize) -> u32 {
+        let mut rva = self.base_rva;
+        for step in &self.steps[..step_index] {
+            let width = match step {
+                PageStep::Choice { labels, .. } => labels.len() as u32,
+                _ => 1,
+            };
+            rva += width * SCRIPT_RECORD_BYTES as u32;
+        }
+        rva
+    }
+
+    /// The page boundary record; the rebuild always ends the page at one.
+    pub fn boundary_rva(&self) -> u32 {
+        self.record_rva(self.steps.len() - 1)
+    }
+
+    /// Address of the record behind the boundary: the next page-base
+    /// candidate, not an operand of the page scheduler.
+    pub fn next_base_rva(&self) -> u32 {
+        self.boundary_rva() + SCRIPT_RECORD_BYTES as u32
     }
 
     /// Index of the first text-line step, if the page presents one.
@@ -441,19 +529,82 @@ impl ScriptPage {
     }
 }
 
+/// The sections that carry stored text runs; the pool scan of [`crate::text`]
+/// reads the same pair (`docs/native-api/pasture.md` §8).
+const TEXT_SECTIONS: [&str; 2] = [".rdata", ".trstr"];
+
+/// Check that `va` addresses one NUL-terminated UTF-16LE run inside the
+/// readable text sections, every unit passing the pool's repertoire predicate.
+///
+/// The native code dereferences text, speaker and label words as strings with
+/// no further table, so the pointer must be readable UTF-16 and nothing else:
+/// a word outside `.rdata`/`.trstr` (the BSS buffer `0xc4f7150` of record
+/// `0x088e38` is such a word) is a runtime pointer, not stored text, and fails
+/// by name. The one-unit runs are admitted: the measured line `0x452464` and
+/// name `0x452424` are single units, below the pool's two-unit admission.
+fn check_text_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<()> {
+    let image_base = image.image_base();
+    let rva = va.checked_sub(image_base).with_context(|| {
+        format!("text pointer {va:#010x} is below the image base {image_base:#010x}")
+    })?;
+    for section in TEXT_SECTIONS {
+        let (base, data) = image.section_data(exe_bytes, section)?;
+        if rva < base {
+            continue;
+        }
+        let offset = (rva - base) as usize;
+        if offset >= data.len() {
+            continue;
+        }
+        ensure!(
+            offset % 2 == 0,
+            "text pointer {va:#010x} is not two-byte aligned inside {section}"
+        );
+        let mut at = offset;
+        let mut units = 0usize;
+        while at + 2 <= data.len() {
+            let unit = u16::from_le_bytes([data[at], data[at + 1]]);
+            if unit == 0 {
+                ensure!(
+                    units > 0,
+                    "text pointer {va:#010x} points at an empty run inside {section}: a line, \
+                     name or label carries at least one unit"
+                );
+                return Ok(());
+            }
+            ensure!(
+                crate::text::is_text_unit(unit),
+                "text pointer {va:#010x} carries unit {unit:#06x}, which is outside the pool's \
+                 text repertoire"
+            );
+            units += 1;
+            at += 2;
+        }
+        bail!("text pointer {va:#010x} has no NUL terminator inside {section}");
+    }
+    bail!(
+        "text pointer {va:#010x} lies in no readable `.rdata`/`.trstr` run: it is a runtime \
+         buffer address, not stored text"
+    )
+}
+
 /// The named `Open` a page-boundary crossing reports.
 ///
-/// The boundary hands the scene command record to the page scheduler
-/// `0x315a0`; that dispatch (`0x488ad8 -> 0x488ec8` for the first scene) is
-/// the unrecovered `dialogue-sequencing` work, so the failure carries both the
-/// behaviour and the record address instead of skipping the stream.
-fn page_scheduler_open(scene_rva: u32) -> anyhow::Error {
+/// The native boundary calls the page scheduler `0x315a0` with the script
+/// object only; its dispatch key is the current page base (`[obj+0x0c]`), and
+/// the record behind the boundary is only the next page-base candidate. The
+/// page row table (`0x488ad8 -> 0x488ec8` for the first scene) is the
+/// unrecovered `dialogue-sequencing` work, so the failure carries the page
+/// base, the boundary record and the candidate instead of skipping the stream.
+fn page_scheduler_open(page_rva: u32, boundary_rva: u32, next_rva: u32) -> anyhow::Error {
     let row = crate::rules::behaviour("dialogue-sequencing")
         .expect("the behaviour inventory carries the dialogue-sequencing row");
     anyhow::anyhow!(
-        "Open: behaviour `{}` at RVA {:#x} is not implemented; the page boundary hands the \
-         scene record {scene_rva:#010x} to the page scheduler 0x315a0, and the scene command \
-         stream (0x488ad8 -> 0x488ec8 for the first scene) is not recovered",
+        "Open: behaviour `{}` at RVA {:#x} is not implemented; the page boundary \
+         {boundary_rva:#010x} ends the page based at {page_rva:#010x}, which is the page \
+         scheduler 0x315a0 dispatch key ([obj+0x0c]); the record behind the boundary, \
+         {next_rva:#010x}, is only the next page-base candidate, and the page row table \
+         (0x488ad8 -> 0x488ec8 for the first scene) is not recovered",
         row.name,
         row.rva
     )
@@ -604,7 +755,8 @@ impl Story {
     /// native body inspects the *next* record first and only then increments
     /// the line index (`cmp …,0x16` at RVA `0x38f6f`); crossing the page
     /// boundary is the named `Open` of [`page_scheduler_open`], and a failed
-    /// advance leaves the current line untouched.
+    /// advance leaves the current line untouched. A step of another kind is
+    /// not skipped: its consumer body is named `Open` work as well.
     pub fn advance_line(&mut self) -> Result<Option<ScriptLine>> {
         let Some(cursor) = self.script.as_mut() else {
             return Ok(None);
@@ -613,9 +765,31 @@ impl Story {
         match page.steps().get(cursor.index + 1) {
             Some(PageStep::TextLine { .. }) => cursor.index += 1,
             Some(PageStep::PageBoundary) => {
-                return Err(page_scheduler_open(page.next_scene_rva()));
+                return Err(page_scheduler_open(
+                    page.base_rva(),
+                    page.boundary_rva(),
+                    page.next_base_rva(),
+                ));
             }
-            Some(PageStep::SceneCommand { rva, .. }) => return Err(page_scheduler_open(*rva)),
+            Some(step) => {
+                let rva = page.record_rva(cursor.index + 1);
+                let what = match step {
+                    PageStep::Speaker { .. } => "a speaker record".to_owned(),
+                    PageStep::Command { kind, arg } => {
+                        format!("a kind {kind:#x} command record (argument {arg:#x})")
+                    }
+                    PageStep::Choice { kind, labels } => format!(
+                        "a kind {kind:#x} choice record with {} options",
+                        labels.len()
+                    ),
+                    PageStep::TextLine { .. } | PageStep::PageBoundary => unreachable!(),
+                };
+                bail!(
+                    "Open: script record {rva:#010x} after the presented line is {what}, whose \
+                     consumer body is the named `dialogue-sequencing` work; the line advance \
+                     0x38f6f does not skip it"
+                );
+            }
             None => bail!(
                 "script page at {:#010x} ends without a page boundary: the rebuild guarantees \
                  one before a page is opened",

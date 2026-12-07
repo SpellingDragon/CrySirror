@@ -211,8 +211,9 @@ impl TickHooks for Stage {
         let edge = input.pressed & buttons::MOUSE_LEFT != 0;
         // The scripted page's confirmation is the left-button byte the native
         // body reads (0x4a3ff1): one edge advances one line, and crossing the
-        // page boundary fails by name with the scene record it hands to the
-        // page scheduler.
+        // page boundary fails by name with the page base the page scheduler
+        // 0x315a0 keys on, the boundary record and the next page-base
+        // candidate.
         if edge && self.story.script().is_some() {
             self.story.advance_line()?;
             return Ok(());
@@ -598,7 +599,7 @@ impl PastureVm {
                         // autosave record starts a campaign, an occupied one
                         // resumes it.
                         TitleItem::Start => {
-                            start_or_continue(host, self.client, machine, screens, &*image, text)?;
+                            start_or_continue(host, self.client, machine, screens, &*image)?;
                         }
                         // Item 1: the DATA screen in load mode (`0xc4bde84 = 1`).
                         TitleItem::Data => {
@@ -726,7 +727,6 @@ fn start_or_continue(
     machine: &mut Machine<Stage>,
     screens: &mut Screens,
     image: &[u8],
-    text: &TextTable,
 ) -> Result<()> {
     match start_game(host, client, &mut machine.hooks_mut().game)? {
         StartOutcome::Resumed(blob) => machine.hooks_mut().replace_system(blob.system)?,
@@ -735,7 +735,7 @@ fn start_or_continue(
         // `0xc4bc338 = 1`); the page is rebuilt from the user's own
         // executable bytes, never embedded.
         StartOutcome::NewCampaign => {
-            let page = ScriptPage::rebuild(image, text, INTRO_SCENE_RVA)
+            let page = ScriptPage::rebuild(image, INTRO_SCENE_RVA)
                 .context("rebuild the intro script page from game.exe .data")?;
             machine.hooks_mut().story.open_page(page)?;
         }

@@ -557,3 +557,60 @@ the named file through the shared decoder and submits one
 an RVA the archive does not have, both fail with the RVA instead of playing
 nothing.
 
+## 11. Scene command stream (08.18a)
+
+The dialogue scenes are a static array of 24-byte records inside `game.exe`
+`.data`. A page is read on its own 24-byte grid from the page base; it runs to
+its `0x16` boundary, and the record behind the boundary is only the next
+page-base candidate. The program is never executed; every figure is a byte read
+of `game.exe` (`9c5f86d6…4bd5da67`).
+
+| Offset | Field | Meaning |
+| --- | --- | --- |
+| `+0x00` | kind | 0 text line, 1 speaker, 2/`0x0c`/`0x0d` command, 6–9 choice (2–5 options), `0x16` page boundary |
+| `+0x04` | arg | command word for kinds 2/`0x0c`/`0x0d`; meanings unrecovered (measured `1/5/6/7/0xb/-1/-11`) |
+| `+0x0c` | voice | `<= 0` silent, −101 sentinel; positive → `sound\voice\%d.wav` |
+| `+0x10` | name | speaker pointer for kind 1; `0` is a measured null pointer (record `0x088c88`) |
+| `+0x14` | text/label | kind 0 text pointer; kind 6–9 option label pointer (one per consecutive record) |
+
+Evidence:
+
+- The line index is scaled by `3*8` at RVA `0x38d9c`/`0x38da2`; the boundary
+  test is `cmp [page + index*0x18 + 0x18], 0x16` at RVA `0x38f6f`, then
+  `call 0x315a0` with the script object only. The page scheduler keys on the
+  current page base (`[obj+0x0c]`), not on the record behind the boundary.
+- Kind 1 stores `+0x10` into `obj+0x10` (RVA `0x1e953`–`0x1e95b`). Names are
+  `.rdata` UTF-16 runs, e.g. `0x452424`, `0x44d7ac`, `0x44d888`; the one-unit
+  runs fall below the pool's two-unit admission (§8) and are read in place.
+- Kind 2 stores `+0x04` into `obj+0x30` (RVA `0x1eb4b`–`0x1eb5c`); kind `0x0c`
+  sets side state and leaves the word unread (RVA `0x1e961`–`0x1e96f`); kind
+  `0x0d` stores `+0x04` into `obj+0xa8` with a call (RVA `0x3761b`–`0x37686`).
+- A choice of kind `k` is `k-4` consecutive records of the same kind, each
+  carrying its label at its own `+0x14`: the kind-7 handler at RVA `0x387de`
+  reads `[page + index*0x18 + 0x14]`, `+0x2c` and `+0x44` (a loop bound `2` at
+  RVA `0x387b6`), and the measured run `0x0881d8`–`0x088208` is three kind-7
+  records with one label each.
+- First-scene chain (all records on the `0x088a78` grid): page `0x088a78`
+  [speaker `0x452424`; lines `0x456e48`/`0x456e80`; boundary `0x088ac0`] →
+  candidate `0x088ad8` [speaker; line `0x45874c`; boundary `0x088b08`] → …
+  → candidate `0x088ec8` [speaker; four lines `0x458784`/`0x4587c4`/
+  `0x458800`/`0x458834`; boundary `0x088f40`] → candidate `0x088f58`, a
+  kind-2 record with argument 6 (a boundary is not followed by a kind-1
+  record). `0x088e38` is a kind-0 page base whose first text pointer
+  `0xc4f7150` is a BSS runtime buffer, not stored text; numerically the word
+  also aliases into `.trstr`'s high RVA range, and the unit-repertoire check
+  rejects the bytes found there, so the record fails by name either way.
+- Port contract (`story::ScriptPage::rebuild`): 24-byte stepping from any base,
+  the boundary is required within 64 records, kinds outside the table fail by
+  name with the record RVA, and text/name/label pointers must address a
+  NUL-terminated UTF-16 run inside `.rdata`/`.trstr` whose units pass the pool
+  repertoire predicate. The rebuilt step keeps kind, voice, argument, speaker
+  pointer and text id only — no text enters the repository. Crossing a page
+  boundary reports the named `Open` `dialogue-sequencing` with the page base
+  (the scheduler `0x315a0` key), the boundary record RVA and the next page-base
+  candidate; the page row table itself is 08.18b.
+- Still open ❓: the argument meanings of kinds 2/`0x0c`/`0x0d`; kinds 3–5,
+  `0x0a`/`0x0b` and `0x0e`/`0x0f` occur in `.data` with no recovered handler
+  (named failure); the behaviour row `dialogue-sequencing` still carries the
+  probe anchor RVA `0x42c9f`, pending the 08.18b erratum to
+  `0x315a0`/`0x38f6f`.
