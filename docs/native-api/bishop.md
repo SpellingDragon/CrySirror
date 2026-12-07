@@ -381,7 +381,7 @@ not decoded. The retail prefix advances `boot`(0xd8c) → `0x12`(0xd91) →
 **The `0x1E`–`0x32` family is the compact engine-command family, not the
 record VM's flag/flow family.** Two independent facts separate the opcode
 spaces: this stream's `0x1D` is display-message with `4×v2+v1+6` operands
-(37,000 sites) while record `0x1D` at handler 0x754E46 is CLD; this stream's
+(37,000 sites) while record `0x1D` at handler 0x754E46 is CLC; this stream's
 `0x12` is the typed mov above while record `0x12` is the string-op handler
 0x754950. The command operand layout is measured over every site: each opcode
 is immediately preceded by an exact contiguous run of `arg1..argN` register

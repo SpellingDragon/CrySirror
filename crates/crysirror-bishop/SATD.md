@@ -441,7 +441,7 @@ the condition model belongs to the operator family, which is not decoded.
 The `0x1E`–`0x32` family is the **compact engine-command family**, not the
 record VM's flag/flow family: this stream's `0x1D` is display-message with
 `4×v2+v1+6` operands (37,000 sites) while record `0x1D` at handler 0x754E46 is
-CLD; this stream's `0x12` is the typed mov above while record `0x12` is the
+CLC; this stream's `0x12` is the typed mov above while record `0x12` is the
 string-op handler 0x754950. Every command site is immediately preceded by an
 exact contiguous run `arg1..argN` of `0x12` argument-register writes with a
 fixed arity per opcode (1: `0x2D`–`0x31`, `0x37`; 2: `0x1E`, `0x21`, `0x22`,

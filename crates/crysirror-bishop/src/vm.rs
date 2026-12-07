@@ -65,7 +65,7 @@
 //!   names `black`/`bg01001ab`, `0x37` = expression strings such as
 //!   `is animeted #result , 1`). The numeric overlap with the record VM is a
 //!   different opcode space — this stream's `0x1D` is display-message with
-//!   `4×v2+v1+6` operands (37,000 sites) while record `0x1D` is CLD at handler
+//!   `4×v2+v1+6` operands (37,000 sites) while record `0x1D` is CLC at handler
 //!   0x754E46, and this stream's `0x12` is a typed mov while record `0x12` is
 //!   the string-op handler 0x754950. The command table is not in the readable
 //!   image (magic/length-table/`bsxx` strings all 0 hits in `kkmp.final.bin`),
@@ -1134,7 +1134,7 @@ fn unproven_instruction(
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!(
-                    "the compact engine-command form with {count} argument register(s) ({arguments}); the command table is not in the readable image, and the record VM's 0x1e–0x32 handler table is a different opcode space (its 0x1d at handler 0x754e46 is CLD while this stream's 0x1d displays a message)"
+                    "the compact engine-command form with {count} argument register(s) ({arguments}); the command table is not in the readable image, and the record VM's 0x1e–0x32 handler table is a different opcode space (its 0x1d at handler 0x754e46 is CLC while this stream's 0x1d displays a message)"
                 )
             }
             None => "the compact engine-command form; it has no sample site, so even its argument-register count is unmeasured".to_string(),
