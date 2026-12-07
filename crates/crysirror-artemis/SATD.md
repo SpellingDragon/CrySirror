@@ -63,16 +63,21 @@ rows `lyrename`, `lyprop`, `lytween`, `lytweendel`, `tweenset`, `/tweenset`,
 `e:bindSurface`, `e:unbindSurface`, `e:bindSurfaceAsync`,
 `e:isLoadingSurface`, `e:clearSurfaceLoadQueue`, `e:loadPngComments`.
 
-**Detail.** `lyc` accepts `id`, `file`, `left`, `top`, `alpha`, `visible` and
-publishes the pack image through `upload_encoded_image` before submitting a
-`PutVisual`; `lydel` submits `RemoveVisual`. Everything else is open: the
-documented property vocabulary (30 names from `left` to `layermode`) has no
-shared mapping yet, tweens and the anime player have no shared model, the
-surface-binding lifecycle (async load, queue, completion) is unestablished and
-the native PNG comment container was not located. `lyc`'s `path=":bg/"`
-attribute keeps its own named refusal; magic prefixed paths written into
-`file` (`":name/rest"`) resolve through the `e:setMagicPath` table (resolver
-RVA 0x1aac10, process map VA 0x8a6d80; 07.15).
+**Detail.** `lyc` reads exactly the six native literals of its handler (RVA
+0x166f90) — `file` 0x7d8a68, `width` 0x7d8014, `height` 0x7d801c, `color`
+0x7d8120, `mask` 0x7dea5c and `id` 0x7de38c — and publishes the pack image
+through `upload_encoded_image` before submitting a `PutVisual` at the image
+size; `lydel` submits `RemoveVisual`. `width`/`height`/`color`/`mask` fail by
+name until a shared solid-colour or masked layer mapping exists; `path` is not
+a `lyc` field (the framework composes `path..file` in Lua,
+`system/adv/image.lua:29,41`) and is refused like any unknown attribute; magic
+prefixed paths written into `file` (`":name/rest"`) resolve through the
+`e:setMagicPath` table (resolver RVA 0x1aac10, process map VA 0x8a6d80;
+07.15). Everything else is open: the documented property vocabulary (30 names
+from `left` to `layermode`) has no shared mapping yet, tweens and the anime
+player have no shared model, the surface-binding lifecycle (async load, queue,
+completion) is unestablished and the native PNG comment container was not
+located.
 
 **Remaining work.** Map the property vocabulary onto shared Sprite/Layer
 attributes and animation; establish the surface-binding lifecycle; decide

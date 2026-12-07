@@ -1170,13 +1170,23 @@ impl Machine {
     }
 
     fn create_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
-        tag.only(&["id", "file", "left", "top", "alpha", "visible", "path"])?;
-        if let Some(path) = tag.attr("path") {
-            bail!(
-                "{}: tag `lyc`: `path=\"{path}\"` is an asset-prefix directive whose \
-                 native meaning is not established; put the magic prefix into `file`",
-                tag.origin()
-            );
+        // The native handler (RVA 0x166f90) reads exactly six literals: `file`
+        // (0x7d8a68), `width` (0x7d8014), `height` (0x7d801c), `color`
+        // (0x7d8120), `mask` (0x7dea5c) and `id` (0x7de38c). `path` is not a
+        // `lyc` field at all: the framework composes `path..file` in Lua
+        // before it queues the tag (`system/adv/image.lua:29,41`), so it is
+        // outside the native vocabulary like any other unknown attribute.
+        tag.only(&["id", "file", "width", "height", "color", "mask"])?;
+        for attribute in ["width", "height", "color", "mask"] {
+            if let Some(value) = tag.attr(attribute) {
+                bail!(
+                    "{}: tag `lyc`: `{attribute}=\"{}\"` names a native field of the \
+                     image-less layer path (handler 0x166f90); the adapter has no shared \
+                     mapping for a solid-color or masked layer, so it refuses by name",
+                    tag.origin(),
+                    value
+                );
+            }
         }
         let id = u32::try_from(tag.required_int("id")?)
             .with_context(|| format!("{}: tag `lyc`: `id` out of range", tag.origin()))?;

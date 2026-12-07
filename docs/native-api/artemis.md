@@ -338,7 +338,7 @@ The capability mapping is per route:
 | `alreadyread` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7248 | — | Fails visibly (Open) | mode flag model not established |
 | `hide` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7254 | — | Fails visibly (Open) | mode flag model not established |
 | `exec` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d725c | — | Refused visibly | external process |
-| `lyc` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7264 | `upload_encoded_image` + `HostServices::submit` | Dispatched | — |
+| `lyc` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7264; handler 0x166f90; reads `file`/`width`/`height`/`color`/`mask`/`id` only | `upload_encoded_image` + `HostServices::submit` | Dispatched | `width`/`height`/`color`/`mask` fail by name until a shared solid-colour or masked layer exists; `path` composes in Lua (`system/adv/image.lua:29,41`) and is not a native `lyc` field |
 | `lydel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7268 | `upload_encoded_image` + `HostServices::submit` | Dispatched | — |
 | `lyrename` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7270 | — | Fails visibly (Open) | attribute naming the new layer id not established |
 | `lyprop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d727c | — | Fails visibly (Open) | layer property vocabulary has no shared mapping yet |
@@ -572,7 +572,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `if` | 0x17d3f0 | Open: `estimate=` expression language |
 | `jump` | 0x1577a0 | Handled |
 | `load` | 0x15aa80 | Unsupported: native `BOWG`/`BOWX` container |
-| `lyc` | 0x166f90 | Handled |
+| `lyc` | 0x166f90 | Handled: six native literals; `width`/`height`/`color`/`mask` refused by name |
 | `lydel` | 0x167e80 | Handled |
 | `lyprop` | 0x168e50 | Open: layer property vocabulary |
 | `lytweendel` | 0x16eb50 | Open: tween model |

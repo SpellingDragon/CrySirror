@@ -1188,7 +1188,7 @@ end
 [/lua]
 [calllua function=\"system_initlua\"]
 [calllua function=\"system_loadinglua\"]
-[lyc id=3 file=\"bg/sky.png\" left=10 top=20 alpha=128]
+[lyc id=3 file=\"bg/sky.png\"]
 [splay file=\"se/bgm01.ogg\" vol=80 loop=1]
 [takess]
 [lysave id=3]
