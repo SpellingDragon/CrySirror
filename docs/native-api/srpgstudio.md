@@ -868,6 +868,38 @@ repository) show:
   synthetic frame driver (`tests/title.rs`) is the behavior evidence for this
   leaf.
 
+### The setup surface and the session objects (observed 2026-12-07)
+
+`present` now runs `ScriptCall_Setup` before the scene reset: the native
+start-up calls it at `0x44B486`, the stock `SetupControl.setup`
+(`executive\executive-scriptcall.js:9`) sizes the graphics formats and
+initialises the singleton controls, and the map layer's `UnitRangePanel`
+initializes through `MapLayer.prepareMapLayer` and asks the current session for
+a map simulator before any map exists. `root.getCurrentSession` (`0x426660`,
+`Status::Handled`) answers that session interface (`0x409F3F`, wrapper vtable
+`0x4DEB70`) with no map open: `createMapSimulator` answers the configuration
+setters (`disableMapUnit`/`disableTerrain`/`disableRestrictedPass`/
+`disableMove` record flags; `startSimulation` fails by name — the cost
+computation is not decoded), `getCurrentMapInfo` answers null, and
+`drawMapSet`/`drawMapGrid`/`drawUnitSet` record no operation. The scroll, turn
+and unit members of the map scene fail by name. `root.getMaterialManager`
+(`0x426620`) answers `createImage` as an opaque image handle (the material
+tables are not decoded) and its voice entry points fail by name.
+`root.getHpDecoration`/`getSymbolDecoration`/`getIconDecoration`
+(`0x426C80`/`0x426CF0`/`0x426D60`) answer the configuration half of the
+decoration objects; nothing rasterises because the port presents no map. The
+handler texts and the status flip are in `ROOT_MEMBERS`; the counts re-derive
+to 57 answered / 41 open.
+
+The retail title path now completes `Setup`, `Enter(0, -1)` and the 16 ms
+`Move(sceneType, commandType)` boundaries; the first stock `ScriptCall_Draw`
+stops by name at `root.queryUI('gamelogo_frame')` because the project UI table
+is not decoded. That is the next blocker for the retail frame; the UI/text UI
+record grammar and the picture-index-to-`runtime.rts` mapping stay open
+(`SATD-srpgstudio-root-open`, the `queryUI`/`queryTextUI` rows). The synthetic
+frame driver in `tests/title.rs` remains the committed behaviour evidence for
+the frame driver itself.
+
 ## 06.11 the project-config block (2026-12-07)
 
 Appended by task 06.11a. Same copy (`game.exe` 1.316), same read-only static

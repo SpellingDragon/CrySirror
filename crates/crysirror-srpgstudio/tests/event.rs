@@ -783,10 +783,11 @@ impl HostServices for Clock {
 
 /// The port's own boot path on the retail copy, read only: the data section is
 /// decrypted through `SrpgVm::step`, its key copy checked and the first event
-/// page addressed. The step that finishes boot continues into the frame driver,
-/// whose title `ScriptCall_Enter` reaches the members this leaf has not decoded
-/// yet, so the run stops with that member's name — the boot facts are asserted
-/// from `diagnostics` before the named stop is accepted.
+/// page addressed. The step that finishes boot continues into the frame driver:
+/// `ScriptCall_Setup` and `ScriptCall_Enter` now run (the session object answers
+/// the map layer's simulator request), and `ScriptCall_Draw` stops at
+/// `root.queryUI` because the project UI table is not decoded yet — the stop is
+/// asserted by name instead of being swallowed.
 #[test]
 fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os(GAME_DIR_ENV) else {
@@ -833,13 +834,13 @@ fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Resul
         diagnostics["event_commands"].as_u64().unwrap_or(0) > 0,
         "the addressed page carries commands: {diagnostics}"
     );
-    // 06.10's frame driver enters the title scene; the title scripts reach the
-    // members whose data tables the leaf has not decoded, and the step names
-    // the member instead of drawing an empty frame.
+    // 06.10's frame driver enters the title scene; the title's draw layer
+    // reaches `root.queryUI`, whose project UI table is not decoded, and the
+    // step names the member instead of drawing an empty frame.
     let stopped = stopped.expect("the retail title frame is not drawn yet");
-    assert!(stopped.contains("ScriptCall_Enter"), "{stopped}");
+    assert!(stopped.contains("ScriptCall_Draw"), "{stopped}");
     assert!(
-        stopped.contains("root.") || stopped.contains("getGraphicsManager") || stopped.contains("query"),
+        stopped.contains("root.queryUI"),
         "the stop names the unanswered member: {stopped}"
     );
     Ok(())
@@ -940,10 +941,9 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
 
     // The session hands the host its first real frame boundary and then runs
     // the page; it no longer parks at boot. 06.10's frame driver continues the
-    // step into the title scene, whose stock `ScriptCall_Enter` reaches the
-    // members the port keeps Open until the project UI/text UI/command layout
-    // tables are decoded, so the stop is asserted by name instead of being
-    // swallowed.
+    // step into the title scene: Setup and Enter run, and the title draw layer
+    // stops at `root.queryUI` because the project UI table is not decoded, so
+    // the stop is asserted by name instead of being swallowed.
     let spec: ClientSpec = serde_json::from_value(serde_json::json!({
         "name": "game",
         "adapter": ENGINE_ID,
@@ -981,12 +981,13 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
             }
         }
     }
-    // The title's stock `ScriptCall_Enter` stops the first frame by member
-    // name; before that the boot itself yields budget or boundary yields.
+    // The title's stock draw layer stops the first frame by member name
+    // (`root.queryUI` for the project UI table); before that the boot itself
+    // yields budget or boundary yields.
     if let Some(stopped) = stopped {
-        assert!(stopped.contains("ScriptCall_Enter"), "{stopped}");
+        assert!(stopped.contains("ScriptCall_Draw"), "{stopped}");
         assert!(
-            stopped.contains("root."),
+            stopped.contains("root.queryUI"),
             "the stop names the unanswered member: {stopped}"
         );
     } else {

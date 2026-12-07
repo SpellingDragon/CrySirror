@@ -72,10 +72,12 @@ instead of answering a guessed value.
 
 **Remaining work.** 06.8 decomposed the type library and read the handler body
 of every member, so each row states the class its `FUNCDESC` declares; 06.11b
-answered the last two object getters from the decoded project block. 52 of the
-98 rows now answer. The 46 that stay `Open` have a complete shape and a handler
-step the port has no service for; each row names its own handler address and
-the reason, and the reasons group into five kinds:
+answered the last two object getters from the decoded project block, and 06.10
+answered the title setup surface (`getCurrentSession` and the material and
+decoration factories) from the session objects the stock `SetupControl.setup`
+reaches. 57 of the 98 rows now answer. The 41 that stay `Open` have a complete
+shape and a handler step the port has no service for; each row names its own
+handler address and the reason, and the reasons group into five kinds:
 
 * **Renderer** — `drawAsyncEventData`, `drawCharChipHpGauge`,
   `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawMapAll`,
@@ -84,14 +86,12 @@ the reason, and the reasons group into five kinds:
   `resetGame`, `resetVisualEventObject`, `startBackgroundChange`,
   `endEventCommand`, `msg`.
 * **Object graph** — the interface getters and the decoration/query lookups:
-  `getCurrentSession`, `getAnimePreference`, `getStoryPreference`,
-  `getRestPreference`, `getVideoManager`, `getMaterialManager`, `getDataEditor`,
-  `getResourceProfiler`, `getObjectGenerator`, `getEventGenerator`,
-  `getGlobalCustomRenderer`, `getHpDecoration`, `getSymbolDecoration`,
-  `getIconDecoration`, `getDefaultMessageLayout`, `getChainEvent`,
-  `getBacklogCommand`, `getBacklogCommandCount`, `queryAnime`, `queryUI`,
-  `queryTextUI`, `queryScreen`, `queryCommand`, `queryGraphicsHandle`,
-  `duplicateItem`.
+  `getAnimePreference`, `getStoryPreference`, `getRestPreference`,
+  `getVideoManager`, `getDataEditor`, `getResourceProfiler`,
+  `getObjectGenerator`, `getEventGenerator`, `getGlobalCustomRenderer`,
+  `getDefaultMessageLayout`, `getChainEvent`, `getBacklogCommand`,
+  `getBacklogCommandCount`, `queryAnime`, `queryUI`, `queryTextUI`,
+  `queryScreen`, `queryCommand`, `queryGraphicsHandle`, `duplicateItem`.
 * **Handle table** — `createEmptyHandle`, `createResourceHandle`.
 * **Input code space** — `isInputAction`, `isMouseAction`, `isMouseState`,
   `setMousePos`: the handler forwards the script's `value` to the input device
@@ -105,10 +105,10 @@ verifiable without reading this list:
     changeScene, closeMap, createEmptyHandle, createResourceHandle, drawAsyncEventData,
     drawCharChipHpGauge, drawCharChipStateIcon, drawCharChipSymbol, drawFadeLight, drawMapAll,
     drawWavePanel, duplicateItem, endEventCommand, endGame, getAnimePreference, getBacklogCommand,
-    getBacklogCommandCount, getChainEvent, getCurrentSession, getDataEditor,
-    getDefaultMessageLayout, getEventGenerator, getGlobalCustomRenderer, getHpDecoration,
-    getIconDecoration, getMaterialManager, getObjectGenerator, getResourceProfiler,
-    getRestPreference, getStoryPreference, getSymbolDecoration, getVideoManager, isInputAction,
+    getBacklogCommandCount, getChainEvent, getDataEditor,
+    getDefaultMessageLayout, getEventGenerator, getGlobalCustomRenderer,
+    getObjectGenerator, getResourceProfiler,
+    getRestPreference, getStoryPreference, getVideoManager, isInputAction,
     isMouseAction, isMouseState, msg, queryAnime, queryCommand, queryGraphicsHandle, queryScreen,
     queryTextUI, queryUI, resetGame, resetVisualEventObject, setMousePos, startBackgroundChange
 ```
@@ -126,6 +126,7 @@ name from this list without a row change would leave a recorded gap uncovered.
 | 2026-12-06 | 06.8 established every shape from the type library and every value source from the handler bodies; 33 rows answer and 60 remain. | The five service families listed above. |
 | 2026-12-06 | 06.9 read `getEventCommandObject`'s wrapper table and `MessageShow`'s interface, so that row answers an object; 59 remain. | The five service families; wrapper interfaces other than `MessageShow`'s are recorded in `SATD-srpgstudio-event-params`. |
 | 2026-12-07 | 06.11b answered `getConfigInfo`/`getUserExtension` from the decoded project block; the list above is re-derived from the table (52 answered, 46 open), dropping the object rows the title leaves answered earlier. | The 46 names above and their five service families; `isUnitCommandMovable` stays Open per member under `SATD-srpgstudio-project-config`. |
+| 2026-12-07 | 06.10 answered `getCurrentSession` and the material/decoration factories from the session objects the title setup reaches; the list above is re-derived (57 answered, 41 open). | The 41 names above and their five service families. `queryUI`/`queryTextUI` stay Open because the project UI/text UI tables are not decoded; they are the title draw layer's next named stop. |
 
 ## SATD-srpgstudio-project-fields
 
