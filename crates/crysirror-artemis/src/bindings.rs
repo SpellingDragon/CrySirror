@@ -99,7 +99,11 @@ pub struct QueuedTag {
     /// Tag name, the first element of the Lua table the framework passes.
     pub name: String,
     /// Named attributes in table order; the positional name is not repeated.
-    pub attrs: Vec<(String, Option<String>)>,
+    ///
+    /// Values stay raw bytes: the framework carries Pluto streams through
+    /// `e:tag{"var", name=…, data=(pluto.persist(…))}` and a lossy text form
+    /// would corrupt them before the `var` tag can store them.
+    pub attrs: Vec<(String, Option<Vec<u8>>)>,
 }
 
 /// Where the machine finds a handler for a tag name.
@@ -158,7 +162,7 @@ pub struct Bindings {
     /// `p ~= "0"`) and what `system/extend/image_sys.lua:31` seeds
     /// (`s.clickskip = "0"`). That default is an inference from the framework's
     /// own guards, recorded in `SATD.md`.
-    variables: BTreeMap<String, String>,
+    variables: BTreeMap<String, Vec<u8>>,
 }
 
 impl Bindings {
@@ -268,16 +272,31 @@ impl Bindings {
     }
 
     /// Stores one native variable the way the `var` tag does.
-    pub fn set_variable(&mut self, name: &str, value: &str) {
-        self.variables.insert(name.to_string(), value.to_string());
+    ///
+    /// The value is kept as raw bytes: `data=` carries Pluto streams
+    /// (`system/adv/fileio.lua:270-271`) and the native table has no text
+    /// encoding in between. `e:var` hands the same bytes back.
+    pub fn set_variable(&mut self, name: &str, value: impl AsRef<[u8]>) {
+        self.variables
+            .insert(name.to_string(), value.as_ref().to_vec());
     }
 
-    /// Reads one native variable; an unset name answers `"0"`.
-    pub fn variable(&self, name: &str) -> String {
+    /// The native variable table, for the save writer and evidence tests.
+    pub fn variables(&self) -> &BTreeMap<String, Vec<u8>> {
+        &self.variables
+    }
+
+    /// Reads one native variable as bytes; an unset name answers `"0"`.
+    pub fn variable_bytes(&self, name: &str) -> Vec<u8> {
         self.variables
             .get(name)
             .cloned()
-            .unwrap_or_else(|| "0".to_string())
+            .unwrap_or_else(|| b"0".to_vec())
+    }
+
+    /// Reads one native variable as text (lossy only for diagnostics).
+    pub fn variable(&self, name: &str) -> String {
+        String::from_utf8_lossy(&self.variable_bytes(name)).into_owned()
     }
 
     /// Resolves a tag name to its handler side.
@@ -355,6 +374,9 @@ impl Bindings {
         match args.first() {
             Some(Value::Bool(value)) => Ok(*value),
             Some(Value::Int(value)) => Ok(*value != 0),
+            // `system/init.lua` passes `0`/`1` numeric flags; the native
+            // luabind bool parameter accepts them (docs/native-api/artemis.md).
+            Some(Value::Num(value)) => Ok(*value != 0.0),
             Some(Value::Nil) | None => Ok(false),
             Some(other) => bail!("`e:{name}` expects a boolean, got a {}", other.type_name()),
         }
@@ -519,14 +541,18 @@ impl Host for Bindings {
                 // reads before any `var` runs keep their established answers
                 // as the fallback; every other unset name answers `"0"`, the
                 // native table's default (`system/adv/fileio.lua:262-267`).
-                let answer = match name {
-                    _ if self.variables.contains_key(name) => self.variable(name),
-                    "game.os" => "windows".to_string(),
-                    "game.width" => self.canvas[0].to_string(),
-                    "game.height" => self.canvas[1].to_string(),
-                    _ => "0".to_string(),
+                // Stored values come back as the raw bytes they went in as,
+                // so a `pluto.persist` stream round-trips through `e:var`.
+                let answer: Vec<u8> = match name {
+                    _ if self.variables.contains_key(name) => {
+                        self.variables.get(name).cloned().unwrap_or_default()
+                    }
+                    "game.os" => b"windows".to_vec(),
+                    "game.width" => self.canvas[0].to_string().into_bytes(),
+                    "game.height" => self.canvas[1].to_string().into_bytes(),
+                    _ => b"0".to_vec(),
                 };
-                Ok(vec![Value::str(&answer)])
+                Ok(vec![Value::bytes(&answer)])
             }
             "tag" | "enqueueTag" => {
                 self.enqueue(lua, &name, args)?;
@@ -629,12 +655,12 @@ fn path_arg(value: &Value, method: &str) -> Result<String> {
 /// Attribute values keep their native string form; a number is written the way
 /// the native parser receives it, and anything else is a named failure because
 /// the tag grammar has no such value kind.
-fn attr_value(value: &Value) -> Result<Option<String>> {
+fn attr_value(value: &Value) -> Result<Option<Vec<u8>>> {
     Ok(match value {
         Value::Nil => None,
-        Value::Str(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
-        Value::Int(number) => Some(number.to_string()),
-        Value::Num(number) => Some(number.to_string()),
+        Value::Str(bytes) => Some(bytes.to_vec()),
+        Value::Int(number) => Some(number.to_string().into_bytes()),
+        Value::Num(number) => Some(number.to_string().into_bytes()),
         other => bail!("tag attribute value {} has no script form", other.type_name()),
     })
 }

@@ -133,8 +133,8 @@ fn test_bindings_registers_clua_used_surface_on_shared_lua() {
     assert_eq!(queued[0].name, "synthetic_probe");
     assert_eq!(
         queued[0].attrs,
-        [("id".to_string(), Some("7".to_string()))],
-        "attributes arrive as the native tag fields"
+        [("id".to_string(), Some(b"7".to_vec()))],
+        "attributes arrive as the native tag fields, raw bytes included"
     );
     assert!(
         bindings.diagnostics().is_empty(),

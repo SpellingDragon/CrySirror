@@ -14,6 +14,7 @@
 
 use crysirror_artemis::host_map::{self, Namespace, State};
 use crysirror_artemis::pfs::{Pack, derive_pad, mount};
+use crysirror_artemis::save;
 use crysirror_artemis::vm::{Boot, Machine};
 use crysirror_core::image_processing::{ImageJob, ImageProcess, ImageProcessState};
 use crysirror_core::path::{Mount, VfsPath};
@@ -88,6 +89,66 @@ const SYSTEM_INI: &str = "[WINDOWS]\nWIDTH = 1280\nHEIGHT = 720\nFPS = 60\n\
 
 // ---- recording host --------------------------------------------------------
 
+/// In-memory client Save capability.
+///
+/// Every atomic write records its mount and relative path, so a test can prove
+/// the native `save` tag targeted the client Save capability and that the
+/// written container parses back to the same record bytes.
+#[derive(Clone, Default)]
+struct SaveStore {
+    files: Arc<Mutex<Vec<(Mount, String, Vec<u8>)>>>,
+}
+
+impl SaveStore {
+    fn writes(&self) -> Vec<(Mount, String, Vec<u8>)> {
+        self.files.lock().unwrap().clone()
+    }
+    fn get(&self, relative: &str) -> Option<Vec<u8>> {
+        self.files
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(mount, path, _)| *mount == Mount::Save && path == relative)
+            .map(|(_, _, bytes)| bytes.clone())
+    }
+}
+
+impl ClientStorage for SaveStore {
+    fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        self.get(path.relative())
+            .ok_or_else(|| crysirror_core::Error::NotFound)
+    }
+    fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+        self.files.lock().unwrap().push((
+            path.mount(),
+            path.relative().to_string(),
+            data.to_vec(),
+        ));
+        Ok(())
+    }
+    fn remove(&self, _: &VfsPath) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::ReadOnly)
+    }
+    fn list(&self, mount: Mount, dir: &str) -> crysirror_core::Result<Vec<String>> {
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        let mut names: Vec<String> = self
+            .files
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(written, path, _)| *written == mount && path.starts_with(&prefix))
+            .map(|(_, path, _)| path.clone())
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
+    }
+}
+
 #[derive(Clone, Default)]
 struct Log(Arc<Mutex<Vec<String>>>);
 
@@ -161,6 +222,10 @@ struct Host {
     /// The virtual window's fullscreen observation; `Some(false)` is a windowed
     /// virtual window, `None` is a host that publishes nothing.
     fullscreen: Option<bool>,
+    /// The client Save capability the native `save` tag writes through.
+    save: SaveStore,
+    /// `false` makes `storage` refuse, proving the save failure is named.
+    has_storage: bool,
 }
 
 impl FileSystem for Host {
@@ -321,7 +386,10 @@ impl HostServices for Host {
     }
 
     fn storage(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
-        Err(crysirror_core::Error::Unsupported("test storage"))
+        if !self.has_storage {
+            return Err(crysirror_core::Error::Unsupported("test storage"));
+        }
+        Ok(Arc::new(self.save.clone()))
     }
 }
 
@@ -330,6 +398,8 @@ fn host() -> Host {
         log: Log::default(),
         playing: true,
         fullscreen: Some(false),
+        save: SaveStore::default(),
+        has_storage: true,
     }
 }
 
@@ -956,8 +1026,12 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         .expect("callShellExecute");
     assert_eq!(shell.entry.route.state(), State::Unsupported);
 
-    // Native save containers keep the default export/import contract.
-    for name in ["save", "load", "autosave"] {
+    // `save` writes the client Save mount; `load`/`autosave` keep the default
+    // export/import refusal.
+    let save = inventory.find(Namespace::Tag, "save").expect("save");
+    assert_eq!(save.entry.route.state(), State::Handled);
+    assert!(save.entry.route.capability().contains("Mount::Save"));
+    for name in ["load", "autosave"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Unsupported);
         assert!(row.entry.route.capability().contains("original_save"));
@@ -1447,6 +1521,175 @@ fn artemis_duplicate_tag_precedence_has_evidence() {
     );
 }
 
+/// The native `save` tag writes the client Save mount and reads back.
+///
+/// The framework stores variables through `var` tags (`system/adv/fileio.lua`
+/// does exactly this in `saveconv`) and then queues `tag{"save"}`; with a
+/// `file` attribute `sv.save` queues `tag{"save", file=(file..".dat"), eq=1}`.
+/// The adapter writes the `BOW?` container below `SAVEPATH` on `Mount::Save`
+/// and never to the asset mount. Values are bytes: `g.beta` here is
+/// `string.char(1,2,3)`, which must survive the round trip unchanged.
+#[test]
+fn artemis_save_writes_client_mount_roundtrip() {
+    let script = b"*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\te:include(\"system/init.lua\")\n\
+end\n\
+function do_save()\n\
+\te:tag{\"var\", name=\"s.alpha\", data=\"one\"}\n\
+\te:tag{\"var\", name=\"g.beta\", data=string.char(1,2,3)}\n\
+\te:tag{\"var\", name=\"scr\", data=\"slot\"}\n\
+\te:tag{\"var\", name=\"t.temp\", data=\"gone\"}\n\
+\te:tag{\"save\", eq=\"1\"}\n\
+\te:tag{\"save\", file=\"save_0001.dat\", eq=\"1\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"do_save\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.to_vec()),
+        (
+            "system/init.lua",
+            b"tags = {}\ne:setTagFilter(tags)\n".to_vec(),
+        ),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    for _ in 0..8 {
+        match machine
+            .step(&mut host, Default::default(), 256)
+            .expect("the save tag succeeds through the client capability")
+        {
+            VmYield::Halted | VmYield::WaitForInput => break,
+            _ => continue,
+        }
+    }
+
+    // Every write targeted the Save mount and the SAVEPATH write scope.
+    let writes = host.save.writes();
+    assert!(!writes.is_empty(), "the save tag wrote no file");
+    for (mount, path, _) in &writes {
+        assert_eq!(*mount, Mount::Save, "`{path}` left the client Save mount");
+        assert!(
+            path.starts_with("savedata/"),
+            "`{path}` is outside the SAVEPATH write scope"
+        );
+    }
+
+    let record = |parsed: &save::Parsed, name: &str| -> Option<Vec<u8>> {
+        parsed
+            .records
+            .iter()
+            .find(|(record, _)| record == name)
+            .map(|(_, value)| value.clone())
+    };
+
+    let system = host
+        .save
+        .get("savedata/system.dat")
+        .expect("the system store is written for every save");
+    let system = save::parse(&system).expect("system.dat parses");
+    assert_eq!(system.container, save::Container::System);
+    assert_eq!(system.version, save::CONTAINER_VERSION);
+    assert_eq!(
+        record(&system, "s.alpha"),
+        Some(b"one".to_vec()),
+        "the `s.*` store carries its variable"
+    );
+    assert_eq!(
+        record(&system, "s.engineversion"),
+        Some(b"3083".to_vec()),
+        "the engine identity seed is part of the system store"
+    );
+    assert_eq!(
+        record(&system, "s.savedataversion"),
+        Some(save::CONTAINER_VERSION.to_string().into_bytes()),
+        "the container version seed matches the header"
+    );
+    for name in ["g.beta", "scr", "t.temp"] {
+        assert_eq!(record(&system, name), None, "`{name}` leaked into system.dat");
+    }
+
+    let global = host
+        .save
+        .get("savedata/saveg.dat")
+        .expect("the global store is written for every save");
+    let global = save::parse(&global).expect("saveg.dat parses");
+    assert_eq!(global.container, save::Container::Global);
+    assert_eq!(
+        record(&global, "g.beta"),
+        Some(vec![1, 2, 3]),
+        "binary values round-trip unchanged"
+    );
+    assert_eq!(record(&global, "s.alpha"), None, "`s.alpha` leaked into saveg.dat");
+    assert_eq!(record(&global, "t.temp"), None, "`t.*` is temporary");
+
+    let slot = host
+        .save
+        .get("savedata/save_0001.dat")
+        .expect("the named file is written");
+    let slot = save::parse(&slot).expect("the slot container parses");
+    assert_eq!(slot.container, save::Container::Slot);
+    assert_eq!(
+        record(&slot, "scr"),
+        Some(b"slot".to_vec()),
+        "the data store carries non-prefixed names"
+    );
+    assert_eq!(record(&slot, "s.alpha"), None);
+    assert_eq!(record(&slot, "t.temp"), None);
+}
+
+/// A host without the client Save capability makes `save` fail by name.
+#[test]
+fn artemis_save_without_client_storage_fails_by_name() {
+    let script = b"*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\te:include(\"system/init.lua\")\n\
+end\n\
+function do_save() e:tag{\"save\"} end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"do_save\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.to_vec()),
+        (
+            "system/init.lua",
+            b"tags = {}\ne:setTagFilter(tags)\n".to_vec(),
+        ),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    host.has_storage = false;
+    let mut error = String::new();
+    for _ in 0..8 {
+        match machine.step(&mut host, Default::default(), 256) {
+            Ok(VmYield::Halted) | Ok(VmYield::WaitForInput) => break,
+            Ok(_) => continue,
+            Err(failure) => {
+                error = format!("{failure:#}");
+                break;
+            }
+        }
+    }
+    assert!(error.contains("save"), "the failure does not name the tag: {error}");
+    assert!(
+        error.contains("client Save capability"),
+        "the failure does not name the missing capability: {error}"
+    );
+}
+
 /// Gated real boot that continues past the `chgmsg` gate.
 ///
 /// Leaf 07.11 recorded the stop: item 41, native tag `chgmsg` Open with the
@@ -1559,4 +1802,90 @@ fn test_real_boot_passes_scetween_gate() {
         );
     }
     assert!(!stop.contains("scetween"), "the boot still stops at scetween: {stop}");
+}
+
+/// Gated real boot that continues past the `save` gate.
+///
+/// Leaf 07.13 recorded the stop: item 50 of the boot chain, native tag `save`
+/// failing with "no reason recorded". With the client Save write wired the
+/// save must succeed, write `saveg.dat` and `system.dat` into the client Save
+/// mount (never the game root) and let the boot advance; the next stop is
+/// printed verbatim as `boot_passed_save=<label>:<executed items>:<next stop>`.
+#[test]
+fn test_real_boot_passes_save_gate() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_save_gate: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..96 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_save={label}:{items}:{stop}");
+
+    // The save really wrote the client Save mount, below SAVEPATH.
+    let writes = host.save.writes();
+    assert!(!writes.is_empty(), "the boot reached no save write: {stop}");
+    for (mount, path, _) in &writes {
+        assert_eq!(*mount, Mount::Save, "`{path}` left the client Save mount");
+        assert!(path.starts_with("savedata/"), "`{path}` is outside SAVEPATH");
+    }
+    let system = host
+        .save
+        .get("savedata/system.dat")
+        .expect("system.dat was written");
+    let parsed = save::parse(&system).expect("system.dat parses");
+    assert_eq!(parsed.container, save::Container::System);
+    assert_eq!(parsed.version, save::CONTAINER_VERSION);
+    assert!(
+        parsed
+            .records
+            .iter()
+            .any(|(name, value)| name == "s.engineversion" && value == b"3083"),
+        "system.dat lost the engine identity record"
+    );
+    assert!(
+        host.save.get("savedata/saveg.dat").is_some(),
+        "saveg.dat was not refreshed beside system.dat"
+    );
+    assert!(
+        !stop.contains("native tag `save` is unsupported"),
+        "the boot still stops at save: {stop}"
+    );
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
 }

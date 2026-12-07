@@ -54,8 +54,14 @@ pub enum Route {
     /// Game framework `tags.<name>` handler, run unchanged on the shared Lua
     /// VM. The adapter supplies the dispatch point only.
     LuaSide,
-    /// Native `BOWG`/`BOWX` save containers: `export_original_save` /
-    /// `import_original_save` keep their default `Unsupported`.
+    /// Client Save mount write: the native `save` handler's variable store
+    /// goes to `ClientStorage` under `Mount::Save` (`SAVEPATH`), never to the
+    /// game install. The slot container and the two default files are in
+    /// `crate::save`.
+    ClientSave,
+    /// Native `BOWG`/`BOWX` save containers that stay at their default
+    /// `export_original_save` / `import_original_save` refusal (`load`,
+    /// `autosave`).
     Save,
     /// Deliberate refusal with the reason carried inline.
     Unsupported(&'static str),
@@ -82,7 +88,8 @@ impl Route {
             | Route::Text
             | Route::Input
             | Route::Present
-            | Route::LuaSide => State::Handled,
+            | Route::LuaSide
+            | Route::ClientSave => State::Handled,
             Route::Save | Route::Unsupported(_) => State::Unsupported,
             Route::Open(_) => State::Open,
         }
@@ -101,6 +108,7 @@ impl Route {
             Route::Input => "InputFrame",
             Route::Present => "host presents one frame at the VmAdapter::step boundary",
             Route::LuaSide => "game framework tags.<name> on shared crysirror-lua",
+            Route::ClientSave => "ClientStorage write under Mount::Save (native BOW? container)",
             Route::Save => "export_original_save / import_original_save (default Unsupported)",
             Route::Unsupported(_) | Route::Open(_) => "",
         }
@@ -222,7 +230,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "rclick", route: Route::Open("pointer mode model not established") },
     Entry { name: "avoid", route: Route::Open("native input-wait grammar not established") },
     Entry { name: "autosave", route: Route::Save },
-    Entry { name: "save", route: Route::Save },
+    Entry { name: "save", route: Route::ClientSave },
     Entry { name: "load", route: Route::Save },
     Entry { name: "unison", route: Route::Open("native input-wait grammar not established") },
     Entry { name: "reset", route: Route::Open("native reset semantics not established") },
@@ -366,6 +374,27 @@ pub const EXTRA_TAGS: &[Entry] = &[
 /// The native `var` handler (RVA 0x178380); every unresolved `system=` query
 /// names it so the contract gap is locatable in the executable.
 pub const VAR_HANDLER: u32 = 0x178380;
+
+/// The native `save` handler (RVA 0x15a800).
+///
+/// The constructor registers it beside the name literal at file 0x3d7120
+/// (`push 0x7d8520` at 0x149b3b, `mov edx, 0x55a800` at 0x149b5c), after
+/// `autosave` (0x15a5d0) and before `load` (0x15aa80). The body reads exactly
+/// one attribute literal, `file` (0x7d8a68), copies the value (or an empty
+/// name) into a stack string and calls the variable manager's save entry
+/// (RVA 0x1cd3c0) with two `1` flags. The manager writes the named file as
+/// `BOWS`, then `saveg.dat` as `BOWG` and `system.dat` as `BOWX` below
+/// `SaveDataPath` (path names resolved from `GameDataPath`/`SaveDataPath`
+/// literals at 0x7d63ec/0x7d6414 inside the container writer RVA 0x1cd8a0).
+pub const SAVE_HANDLER: u32 = 0x15a800;
+
+/// Attributes the native `save` handler reads.
+///
+/// `file` is the only literal the body looks up. `eq` is not read natively: it
+/// is the Lua `tag()` helper's queue selector (`system/adv/func.lua:4-7`), so
+/// it travels inside the queued command table and must not be refused as an
+/// unknown native field.
+pub const SAVE_ATTRIBUTES: &[&str] = &["file", "eq"];
 
 /// The native `chgmsg` handler (RVA 0x162590, absolute 0x562590).
 ///

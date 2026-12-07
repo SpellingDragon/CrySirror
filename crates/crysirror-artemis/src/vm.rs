@@ -44,11 +44,13 @@
 use crate::bindings::{Bindings, ScriptSource};
 use crate::host_map::{self, Route, State};
 use crate::pfs::Pack;
+use crate::save;
 use crate::script::{self, Item, ItemKind, Script};
 use anyhow::{bail, ensure, Context, Result};
+use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
-    AudioParameters, AudioPreparePhase, AudioRequest, EncodedAudio, FontJob, FontLoadSource,
-    FontLoadSpec, HostServices, InputFrame,
+    AudioParameters, AudioPreparePhase, AudioRequest, ClientStorage, EncodedAudio, FontJob,
+    FontLoadSource, FontLoadSpec, HostServices, InputFrame,
 };
 use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, Visual, VisualNode};
 use crysirror_core::vm::VmYield;
@@ -158,7 +160,10 @@ struct Located {
 #[derive(Clone, Debug)]
 struct Tag {
     name: String,
-    attrs: Vec<(String, Option<String>)>,
+    /// Attribute values as the bytes the script passed. Values are not text:
+    /// `var data=` carries Pluto streams, and the native handler reads the
+    /// stored bytes back out unchanged.
+    attrs: Vec<(String, Option<Vec<u8>>)>,
     source: String,
     line: Option<u32>,
     index: usize,
@@ -182,7 +187,18 @@ impl Tag {
         )
     }
 
-    fn attr(&self, key: &str) -> Option<&str> {
+    /// Text view of one attribute; lossy only for names and literals that are
+    /// known ASCII (`file`, `label`, `mode`, …). Byte-valued consumers use
+    /// [`Tag::attr_bytes`].
+    fn attr(&self, key: &str) -> Option<std::borrow::Cow<'_, str>> {
+        self.attrs
+            .iter()
+            .find(|(name, _)| name == key)
+            .and_then(|(_, value)| value.as_deref())
+            .map(String::from_utf8_lossy)
+    }
+
+    fn attr_bytes(&self, key: &str) -> Option<&[u8]> {
         self.attrs
             .iter()
             .find(|(name, _)| name == key)
@@ -208,7 +224,7 @@ impl Tag {
             .with_context(|| format!("{}: tag `{}` requires `{key}`", self.origin(), self.name))
     }
 
-    fn required_attr(&self, key: &str) -> Result<&str> {
+    fn required_attr(&self, key: &str) -> Result<std::borrow::Cow<'_, str>> {
         self.attr(key)
             .with_context(|| format!("{}: tag `{}` requires `{key}`", self.origin(), self.name))
     }
@@ -221,7 +237,7 @@ impl Tag {
         for (name, value) in &self.attrs {
             if !allowed.contains(&name.as_str()) {
                 let written = match value {
-                    Some(value) => format!("{name}=\"{value}\""),
+                    Some(value) => format!("{name}=\"{}\"", String::from_utf8_lossy(value)),
                     None => format!("`{name}`"),
                 };
                 bail!(
@@ -494,6 +510,14 @@ impl Machine {
         let source: Arc<dyn ScriptSource> = pack.clone();
         let mut bindings = Bindings::new(source)?;
         bindings.set_canvas(boot.canvas);
+        // The engine seeds two identity variables of its own table: the
+        // framework reads `s.engineversion` (`system/init.lua:507`) and never
+        // writes it, and both appear as the first two records of the shipped
+        // `savedata/system.dat` with the values the identity strings carry
+        // (`Rev.3083`, container version 1003). `s.savepath`/`s.datapath` hold
+        // host directory names in the sample and are not seeded here.
+        bindings.set_variable("s.engineversion", "3083");
+        bindings.set_variable("s.savedataversion", "1003");
         // The engine registers `pluto` as a static module next to the `CLua`
         // class (module table VA 0x89411c); the framework calls it from
         // `system/adv/fileio.lua` and boot stops at the first call without it.
@@ -657,7 +681,10 @@ impl Machine {
                 ItemKind::Tag { name, attrs } => {
                     let tag = Tag {
                         name,
-                        attrs,
+                        attrs: attrs
+                            .into_iter()
+                            .map(|(name, value)| (name, value.map(String::into_bytes)))
+                            .collect(),
                         source: item.source.clone(),
                         line: item.line,
                         index: self.item_index,
@@ -888,6 +915,10 @@ impl Machine {
                 self.update_scene_tween(&tag)?;
                 Ok(None)
             }
+            "save" => {
+                self.write_save(host, &tag)?;
+                Ok(None)
+            }
             // The native `flip` (RVA 0x172810) tests the engine's stop flag and
             // calls the renderer's present; it reads no attribute at all. The
             // host presents one frame per step, so naming that boundary is the
@@ -931,13 +962,13 @@ impl Machine {
         }
         let id = u32::try_from(tag.required_int("id")?)
             .with_context(|| format!("{}: tag `lyc`: `id` out of range", tag.origin()))?;
-        let file = tag.required_attr("file")?;
+        let file = tag.required_attr("file")?.into_owned();
         let bytes = self
             .pack
-            .open(file)
+            .open(&file)
             .with_context(|| format!("{}: tag `lyc`: the pack holds no `{file}`", tag.origin()))?;
         let uploaded = host
-            .upload_encoded_image(self.client, id, file, &bytes)
+            .upload_encoded_image(self.client, id, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
         let left = tag.int("left")?.unwrap_or(0);
         let top = tag.int("top")?.unwrap_or(0);
@@ -993,8 +1024,8 @@ impl Machine {
             "seplay" => SFX_CHANNEL,
             _ => VOICE_CHANNEL,
         };
-        let file = tag.required_attr("file")?;
-        let bytes = self.pack.open(file).with_context(|| {
+        let file = tag.required_attr("file")?.into_owned();
+        let bytes = self.pack.open(&file).with_context(|| {
             format!(
                 "{}: tag `{}`: the pack holds no `{file}`",
                 tag.origin(),
@@ -1038,7 +1069,7 @@ impl Machine {
         let ticket = host
             .begin_encoded_audio_resource(
                 self.client,
-                file,
+                &file,
                 EncodedAudio {
                     bytes: bytes.into(),
                     frame_limit: None,
@@ -1097,7 +1128,7 @@ impl Machine {
     fn set_variable(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(&["name", "data", "system", "id"])?;
         let name = tag.required_attr("name")?.to_string();
-        if let Some(data) = tag.attr("data") {
+        if let Some(data) = tag.attr_bytes("data") {
             self.bindings.set_variable(&name, data);
             return Ok(());
         }
@@ -1108,7 +1139,7 @@ impl Machine {
                 host_map::VAR_HANDLER
             )
         };
-        let Some(entry) = host_map::system_query(query) else {
+        let Some(entry) = host_map::system_query(&query) else {
             bail!(
                 "{}: tag `var`: `system=\"{query}\"` is Open: only `os`, `screen_width`, \
                  `screen_height` and `fullscreen` are established system queries \
@@ -1119,7 +1150,7 @@ impl Machine {
         };
         let value = match entry.value {
             host_map::SystemValue::Text(text) => text.to_string(),
-            host_map::SystemValue::Integer => match query {
+            host_map::SystemValue::Integer => match query.as_ref() {
                 "screen_width" => self.boot.canvas[0].to_string(),
                 "screen_height" => self.boot.canvas[1].to_string(),
                 other => bail!(
@@ -1129,7 +1160,7 @@ impl Machine {
                     host_map::VAR_HANDLER
                 ),
             },
-            host_map::SystemValue::Flag => match query {
+            host_map::SystemValue::Flag => match query.as_ref() {
                 // The native branch reads the window's fullscreen flag (vtable
                 // slot +0x54, `mov al, [ecx+0x5c]`). The host owns the window,
                 // so its observation is the value; an unpublished observation
@@ -1199,7 +1230,7 @@ impl Machine {
                 host_map::CHGMSG_HANDLER
             )
         };
-        if tag.attr("stack") != Some("0") {
+        if tag.attr("stack").as_deref() != Some("0") {
             self.message_layers
                 .push(self.message_layer.clone().unwrap_or_default());
         }
@@ -1212,7 +1243,7 @@ impl Machine {
             self.message_layer_modes.insert(id.to_string(), mode);
         }
         self.bindings
-            .set_variable(host_map::MESSAGE_LAYER_VARIABLE, id);
+            .set_variable(host_map::MESSAGE_LAYER_VARIABLE, id.as_bytes());
         Ok(())
     }
 
@@ -1227,7 +1258,7 @@ impl Machine {
     /// stored tracks is not established; only the parsed spec is state here.
     fn update_scene_tween(&mut self, tag: &Tag) -> Result<()> {
         tag.only(host_map::SCETWEEN_ATTRIBUTES)?;
-        match tag.attr("mode").unwrap_or_default() {
+        match tag.attr("mode").as_deref().unwrap_or_default() {
             "init" => self.init_scene_tween(tag),
             "add" => self.add_scene_tween(tag),
             _ => Ok(()),
@@ -1245,7 +1276,7 @@ impl Machine {
         let Some(kind) = tag.attr("type") else {
             return Ok(());
         };
-        match TransitionList::from_type(kind) {
+        match TransitionList::from_type(&kind) {
             Some(TransitionList::Enter) => self.current_transitions().enter.clear(),
             Some(TransitionList::Exit) => self.current_transitions().exit.clear(),
             Some(TransitionList::Show) => self.current_transitions().show.clear(),
@@ -1263,19 +1294,20 @@ impl Machine {
         let Some(kind) = tag.attr("type") else {
             return Ok(());
         };
-        let Some(list) = TransitionList::from_type(kind) else {
+        let Some(list) = TransitionList::from_type(&kind) else {
             // The handler matches `type` again before appending; a value
             // outside the eight names falls to the epilogue at 0x16053d.
             return Ok(());
         };
-        let (param, entire) = scene_tween_param(tag.attr("param").unwrap_or_default());
+        let (param, entire) =
+            scene_tween_param(tag.attr("param").as_deref().unwrap_or_default());
         // Every native `ease` compare falls through to the same default when
         // none matches, and that slot is only ever written on a match: the
         // track would carry an uninitialized ordinal. Refuse the branch.
         let Some(ease) = host_map::SCETWEEN_EASES
             .iter()
             .copied()
-            .find(|name| tag.attr("ease") == Some(*name))
+            .find(|name| tag.attr("ease").as_deref() == Some(*name))
         else {
             bail!(
                 "{}: tag `scetween`: `ease` is absent or not one of the 31 native names; an \
@@ -1285,7 +1317,7 @@ impl Machine {
                 host_map::SCETWEEN_HANDLER
             )
         };
-        let mut diff = atof(tag.attr("diff").unwrap_or_default());
+        let mut diff = atof(tag.attr("diff").as_deref().unwrap_or_default());
         diff = match param {
             SceneTweenParam::Alpha => diff / 255.0,
             SceneTweenParam::XScale | SceneTweenParam::YScale => diff / 100.0,
@@ -1296,9 +1328,16 @@ impl Machine {
             entire,
             ease,
             diff,
-            time: atoi(tag.attr("time").or_else(|| tag.attr("msec")).unwrap_or_default()),
-            delay: atoi(tag.attr("delay").unwrap_or_default()),
-            random_delay: tag.attr("randomdelay").is_some_and(|value| value != "0"),
+            time: atoi(
+                tag.attr("time")
+                    .or_else(|| tag.attr("msec"))
+                    .as_deref()
+                    .unwrap_or_default(),
+            ),
+            delay: atoi(tag.attr("delay").as_deref().unwrap_or_default()),
+            random_delay: tag
+                .attr("randomdelay")
+                .is_some_and(|value| value.as_ref() != "0"),
         };
         match list {
             TransitionList::Enter => self.current_transitions().enter.push(tween),
@@ -1313,10 +1352,115 @@ impl Machine {
         Ok(())
     }
 
+    /// The native `save` tag (handler RVA 0x15a800).
+    ///
+    /// The handler reads one attribute, `file` (literal 0x7d8a68). The
+    /// variable manager it delegates to (RVA 0x1cd3c0) writes the named file
+    /// under `SaveDataPath` as a `BOWS` container and then always refreshes
+    /// `saveg.dat` (`BOWG`, the global store) and `system.dat` (`BOWX`, the
+    /// system store) — `push 0x47`/`push 0x58` beside those two name literals
+    /// at RVA 0x1cd77d..0x1cd82b. Without a name only the two default files
+    /// are written. `eq` is not read by the native handler: it is the Lua
+    /// `tag()` helper's queue selector (`system/adv/func.lua:4-7`) and travels
+    /// inside the command table.
+    ///
+    /// Variables split by the two-character prefixes `g.`, `s.` and `t.`
+    /// (adjacent literals at file 0x3d6f04): `g.*` go to the global store,
+    /// `s.*` to the system store, `t.*` are temporary and never persisted, and
+    /// every other name is slot ("data") store content. The writes go to the
+    /// client Save capability under `SAVEPATH`, never to the game install.
+    ///
+    /// The record section is the established part of the payload; the native
+    /// script-position section and the stream tail are not established and are
+    /// registered in `SATD.md`, so this writer does not fabricate them.
+    fn write_save(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(host_map::SAVE_ATTRIBUTES)?;
+        let mut data = Vec::new();
+        let mut global = Vec::new();
+        let mut system = Vec::new();
+        for (name, value) in self.bindings.variables() {
+            let record = (name.clone(), value.clone());
+            match save::classify(name) {
+                save::Store::Global => global.push(record),
+                save::Store::System => system.push(record),
+                save::Store::Temp => {}
+                save::Store::Data => data.push(record),
+            }
+        }
+        let storage = host.storage(self.client).map_err(|error| {
+            anyhow::anyhow!(
+                "{}: tag `save`: the client Save capability is unavailable: {error}",
+                tag.origin()
+            )
+        })?;
+        if let Some(file) = tag.attr("file") {
+            let file = save::file_name(&file)?;
+            self.store_save(
+                storage.as_ref(),
+                tag,
+                file,
+                save::Container::Slot,
+                &data,
+            )?;
+        }
+        self.store_save(
+            storage.as_ref(),
+            tag,
+            save::GLOBAL_FILE,
+            save::Container::Global,
+            &global,
+        )?;
+        self.store_save(
+            storage.as_ref(),
+            tag,
+            save::SYSTEM_FILE,
+            save::Container::System,
+            &system,
+        )?;
+        Ok(())
+    }
+
+    /// Writes one container below `SAVEPATH` in the client Save mount.
+    fn store_save(
+        &self,
+        storage: &dyn ClientStorage,
+        tag: &Tag,
+        file: &str,
+        container: save::Container,
+        records: &[(String, Vec<u8>)],
+    ) -> Result<()> {
+        let relative = format!("{}/{}", self.boot.save_path, file);
+        let path = VfsPath::new(Mount::Save, &relative).map_err(|error| {
+            anyhow::anyhow!(
+                "{}: tag `save`: `{relative}` is not a client Save path: {error}",
+                tag.origin()
+            )
+        })?;
+        let bytes = save::encode(container, records)
+            .with_context(|| format!("{}: tag `save`: `{relative}`", tag.origin()))?;
+        storage.write_atomic(&path, &bytes).map_err(|error| {
+            anyhow::anyhow!(
+                "{}: tag `save`: writing `{relative}` to the client Save mount failed: {error}",
+                tag.origin()
+            )
+        })?;
+        log::debug!(
+            target: "crysirror_artemis",
+            "saved {relative}: {} records, {} bytes container {:?}",
+            records.len(),
+            bytes.len(),
+            container
+        );
+        Ok(())
+    }
+
     fn load_font(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(&["file", "name"])?;
         let file = tag.required_attr("file")?.to_string();
-        let alias = tag.attr("name").unwrap_or(&file).to_string();
+        let alias = tag
+            .attr("name")
+            .map(|value| value.into_owned())
+            .unwrap_or_else(|| file.clone());
         let bytes = self.pack.open(&file).with_context(|| {
             format!(
                 "{}: tag `fontinit`: the pack holds no `{file}`",
@@ -1447,7 +1591,7 @@ impl Machine {
         let mut positional = 0usize;
         for (name, value) in &tag.attrs {
             match value {
-                Some(value) => self.lua.set_field(command, name, Value::str(value))?,
+                Some(value) => self.lua.set_field(command, name, Value::bytes(value))?,
                 None => {
                     let key = positional.to_string();
                     positional += 1;
