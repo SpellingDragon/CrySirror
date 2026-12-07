@@ -206,19 +206,22 @@ read-only with a recorded command and date.
 ## SATD-bishop-opcodes
 
 **Scope and current location.** [`vm::Record::execute`](src/vm.rs) evaluates
-`0x00..=0x5F` exactly as the design gate froze it (design §02.10.5, handler
-tables at 0x753B90/0x753C96/0x753D08 plus the comparison chain): DEC/INC/NOP/
-SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the string family `0x0D..=0x1B`
-with the 0xF2/0xF3 REP prefixes, STC/CLC/STD/CLD/CDQ/CMC, the shifts and
-rotates `0x22..=0x29`, LOOP, JMP, Jcc `0x2C..=0x3B`, SETcc `0x3C..=0x4B`,
-ADC/ADD/SBB/SUB/CMP `0x4C..=0x50`, LEA/MOV `0x51`/`0x52`, MOVZX/MOVSX/XCHG/
-XOR/AND/TEST/OR `0x53..=0x59`, PUSH/POP `0x5A`/`0x5B` (including the `args`
-byte-1 SEH-chain sub-form) and PUSHF/POPF/PUSHSTATE/POPSTATE `0x5C..=0x5F`,
-over the sixteen-dword register file (dword 4 is ESP), the `ctx+0x50` EFLAGS
-word, the `ctx+0x40` SEH head and the 53-entry accessor table. `0x5B` is now
-dispatched through the comparison chain's `cmp eax,0x5B; je 0x7576A1` entry
-(0x753CEA); the earlier table census missed it. Every other record still fails
-by name with its program counter.
+every dispatched value exactly as the design gate froze it (design §02.10.5,
+handler tables at 0x753B90/0x753C96/0x753D08 plus the comparison chain):
+DEC/INC/NOP/SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the string family
+`0x0D..=0x1B` with the 0xF2/0xF3 REP prefixes, STC/CLC/STD/CLD/CDQ/CMC, the
+shifts and rotates `0x22..=0x29`, LOOP, JMP, Jcc `0x2C..=0x3B`, SETcc
+`0x3C..=0x4B`, ADC/ADD/SBB/SUB/CMP `0x4C..=0x50`, LEA/MOV `0x51`/`0x52`,
+MOVZX/MOVSX/XCHG/XOR/AND/TEST/OR `0x53..=0x59`, PUSH/POP `0x5A`/`0x5B`
+(including the `args` byte-1 SEH-chain sub-form), PUSHF/POPF/PUSHSTATE/POPSTATE
+`0x5C..=0x5F`, CALLHOST `0x60`, RET/YIELD `0x61`, JECXZ-16/32 `0x65`/`0x66`,
+PUSHARG+JMP `0x232` and the inline NATIVECALL `0x231`, over the sixteen-dword
+register file (dword 4 is ESP), the `ctx+0x50` EFLAGS word, the `ctx+0x40` SEH
+head and the 53-entry accessor table. `0x5B` is dispatched through the
+comparison chain's `cmp eax,0x5B; je 0x7576A1` entry (0x753CEA); the earlier
+table census missed it. `0x233` has no handler — the chain's `sub eax,0x1CC;
+je` covers only `0x232` — so it is not in `DISPATCH` and fails as an unknown
+instruction. Every other record still fails by name with its program counter.
 
 **Named open items inside the decoded range** (registered, not guessed):
 
@@ -228,24 +231,30 @@ by name with its program counter.
   whose sign contract is unresolved;
 - a `0x2B` record through a non-immediate slot exits to the host, and the host
   continuation contract is undecoded;
+- a `0x61` RET/YIELD returns `slot0.addend + [0x7D98B0]` to the host; the
+  continuation contract at that VM-thunk/script address is not decoded, so the
+  record is refused with the value it would return;
 - a `0x52` record with a non-zero `args` byte 1 loads or stores through the
   x86 VM data segment (helpers 0x752980/0x752984, `fs:[address]`), whose
   segment base is not determined; address 0 aliases the ctx+0x40 SEH head
   (handler 0x757149/0x7571CE), but every other address needs the base, so the
   sub-form is refused by name;
-- slots carrying `reloc` need the materialisation base at 0x7D98B0 (the VM
-  data segment), which is not bound;
+- reloc operand slots are refused until the VM data-segment leaf implements
+  the operand path (base cell 0x7D98B0); the call and misc handlers do
+  materialise their host pointers with the same base value (`0x5FD000`, see
+  `PAYLOAD_BASE` and SATD-bishop-native-calls), but no operand read exists
+  there;
 - IMUL records with slots 1/2 populated select the handler's two/three-
   operand branches, outside the frozen one-operand catalogue;
 - a SHL/SHR/SAR count above the operand width (possible because the handler
   masks to %32) reaches an x86 pre-shift the design table leaves undefined, so
   those records are refused instead of zero-filled.
 
-**Remaining work.** Decode `0x60`, `0x61`, `0x65`, `0x66`, `0x231` and `0x232`
-(calls and miscellaneous, 02.11c) and, with the reloc/materialisation leaf,
-the VM data segment behind 0x52 and the reloc slots. The static stream is a
-compact form the engine's loader expands into 0x48 records; that expansion is
-also undecoded, so the retail `data/bsxx.dat` cannot run until it lands.
+**Remaining work.** The VM data-segment leaf (reloc operands and the 0x52
+`args` byte-1 form) and the host-continuation contracts of `0x61` and the
+`0x2B` non-immediate path. The static stream is a compact form the engine's
+loader expands into 0x48 records; that expansion is also undecoded, so the
+retail `data/bsxx.dat` cannot run until it lands.
 
 **Closure evidence.** A synthetic stream that advances the program counter
 through each decoded class, with the retail container's first scene reaching a
@@ -256,19 +265,28 @@ wait through the normal entry point.
 | 2026-12-05 | 02.4 added the record decoder, the census dispatch table and pc-carrying refusals; no instruction effect is guessed. | Every opcode effect, the loader expansion and the operand-kind table. |
 | 2026-12-07 | 02.11a decoded `0x00..=0x39` from design §02.10.5: arithmetic, string+REP, flag and shift/rotate semantics, sixteen-dword registers, the EFLAGS mask grammar and the 53-entry accessor table; named refusals cover the open items above. | `0x3A..=0x5F`, `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x2B host exit and the loader expansion. |
 | 2026-12-07 | 02.11b decoded `0x3A..=0x5F` (Jcc/SETcc, ADC/ADD/SBB/SUB/CMP, LEA/MOV, MOVZX/MOVSX/XCHG/logic, PUSH/POP with the SEH sub-form, PUSHF/POPF and the state block) and added the missing `0x5B` POP to `DISPATCH`; the `0x52` VM data-segment sub-form is a new named refusal. | `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x52 VM data segment, the 0x2B host exit and the loader expansion. |
+| 2026-12-07 | 02.11c decoded the call and misc range: CALLHOST `0x60` (0x90 target materialisation, slot 1 token push), RET/YIELD `0x61` (value named, continuation refused), JECXZ-16/32 `0x65`/`0x66`, PUSHARG+JMP `0x232` (token push, raw-index jump) and the inline NATIVECALL `0x231` (target + base, args at record+8), and moved `0x233` out of `DISPATCH`. | The 0x61 host continuation, the 0x2B non-immediate exit, native/host target bindings, the reloc/data segment and the loader expansion. |
 
 ## SATD-bishop-native-calls
 
-**Scope and current location.** [`vm::Record::execute`](src/vm.rs) recognises
-both native-call forms — op 0x231 (`target = [rec+4] + base`, `args = rec+8`)
-and op 0x60 (`slot0.kind = 0x90`, `target = slot0.addend + base`) — and fails by
-name with the target. The 580 distinct targets the census enumerated are engine
-image addresses, not adapter bindings.
+**Scope and current location.** [`vm::Record::execute`](src/vm.rs) decodes
+both native-call forms: op 0x231 (`target = [rec+4] + [0x7D98AC]`, `args =
+record+8`, the return value becomes the next program-table index) and op 0x60
+(`slot0.kind = 0x90`, `target = slot0.addend + [0x7D98B0]`; slot 1's value
+plus the same base is pushed as the continuation token). Both base cells hold
+`0x5FD000` in the dumped image, and the 02.8 round125 VMCALL probe confirmed
+the materialisation at run time (`0x00022764 + 0x005FD000 = 0x0061F764`,
+token `0x69C95E + 0x5FD000 = 0xC9995E`), so the materialised targets are
+exact engine VAs (module RVA = VA − 0x400000). The record then fails by name
+with the target, because no host/native procedure is bound; the 580 distinct
+targets the census enumerated are engine image addresses, not adapter
+bindings.
 
 **Remaining work.** Map the denoted native procedures onto `system::call_native`
-entries and bind the dynamic form (slot kinds 0x8C/0x8D, 53 of 3,382 records)
-through the variable store. The image base that the runtime tables add is not
-part of a container, so the binding table must name procedures, not addresses.
+entries (02.10b wires the machine→`system::API` seam) and bind the dynamic
+form (slot kinds 0x8C/0x8D, 53 of 3,382 records) through the variable store.
+The binding table must name procedures (the `native:<rva>` ids), not
+addresses, so a relinked or rebased image still maps.
 
 **Closure evidence.** Each bound target reaches a listed `system::API` entry in a
 test, and an unlisted one still fails by name.
@@ -276,6 +294,7 @@ test, and an unlisted one still fails by name.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | 02.4 decoded both call forms and refused them with target and pc. | Binding every target, including the dynamic form, to the 02.5 inventory. |
+| 2026-12-07 | 02.11c materialised the CALLHOST target/token and the NATIVECALL target with the payload base (0x7D98B0 / 0x7D98AC = 0x5FD000) and froze the refusal texts on the computed values; the CALLHOST argument push now executes before the host exit. | Binding every target, the dynamic 0x8C/0x8D form and the 0x61 host continuation. |
 
 ## SATD-bishop-script-registry
 

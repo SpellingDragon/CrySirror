@@ -183,7 +183,7 @@ chain. BSXScript is still not a Lua format — none of the four shared
 adapter, not in a shared profile.
 
 [`crates/crysirror-bishop/src/vm.rs`](../../crates/crysirror-bishop/src/vm.rs)
-evaluates `0x00..=0x5F` from that table:
+evaluates every dispatched value from that table (`DISPATCH` pins the census):
 
 | Range | Opcodes | State |
 | --- | --- | --- |
@@ -207,6 +207,21 @@ evaluates `0x00..=0x5F` from that table:
 | 0x56–0x59 | XOR/AND/TEST/OR (0x7573B4, 0x757456, 0x7574F8, 0x757570) | Evaluated; written back except TEST, sample mask 0x811A force-clears CF/OF and selects PF/ZF/SF |
 | 0x5A/0x5B | PUSH/POP (0x757612, 0x7576A1) | Evaluated; ESP (dword 4) moves by the slot width over the guest memory; `args` byte 1 (0x49) moves the ctx+0x40 SEH chain head instead of a slot. 0x5B is the comparison chain's `cmp eax,0x5B; je 0x7576A1` entry (0x753CEA) |
 | 0x5C–0x5F | PUSHF/POPF/PUSHSTATE/POPSTATE (0x757736, 0x757751, 0x75776C, 0x757820) | Evaluated; PUSHF/POPF move the EFLAGS word, the state block saves EAX, ECX, EDX, EBX, the saved SP, EBP, ESI and EDI and restores them with SP |
+| 0x60 | CALLHOST (0x7578D4) | Evaluated form: a `0x90` slot 0 materialises `addend + [0x7D98B0]` (variable kinds 0x8C/0x8D use their value), slot 1's value plus the same base is pushed as the continuation token, then the host exit is refused by name with target and token (no host binding) |
+| 0x61 | RET/YIELD (0x757979) | Slot 0's raw addend plus `[0x7D98B0]` is the value returned to the host; the continuation contract at that VM-thunk address is not decoded, refused by name with the value |
+| 0x65/0x66 | JECXZ-16/32 (0x756193, 0x7561B6) | Evaluated; jump to slot 0's record index when CX (`test ax,ax`) or the full ECX is zero |
+| 0x231 | NATIVECALL (inline 0x753B4D) | `target = record+4 value + [0x7D98AC]`, argument block at record+8, the return value is the next program-table index; the native body is not bound, refused by name with target and args |
+| 0x232 | PUSHARG+JMP (0x757935, `sub eax,0x1cc; je`) | Evaluated; slot 1's value plus `[0x7D98B0]` is pushed as the continuation token, then the stream continues at slot 0's raw record index |
+
+The payload base the call and misc handlers add is `0x5FD000` in the dumped
+image (`[0x7D98B0]` for 0x60/0x61/0x232, `[0x7D98AC]` for the inline 0x231);
+the 02.8 round125 VMCALL probe confirmed the materialisation at run time
+(`0x00022764 + 0x005FD000 = 0x0061F764`, token `0x69C95E + 0x5FD000 =
+0xC9995E`). The census's `native:<rva>` ids are those VAs minus the 0x400000
+module base, so a handled target maps to an inventory row. Reloc *operand*
+slots do not use this materialisation: their data-segment path (and the 0x52
+`args` byte-1 form, whose `fs:` base is undetermined) still belongs to the
+data-segment leaf.
 
 Note on the state block: the design row lists the pushed slots as
 "ESP、EBP、ESI、EDI、保存 SP、r9、r10、r11", reading the handler's
@@ -224,16 +239,20 @@ is the stack pointer, dwords 5–7 are EBP/ESI/EDI, and the string instructions
 use dwords 10/11 (r10/r11) as their ESI/EDI cursors. The flags word at
 `ctx+0x50` follows the helper 0x75358C grammar: select bits 0x1 CF, 0x2 PF,
 0x4 AF, 0x8 ZF, 0x10 SF, 0x80 OF; force-clear 0x100..0x8000; force-set
-0x10000..0x800000. Slots carrying `reloc` need the materialisation base at
-0x7D98B0 and are refused until the data-segment leaf binds it; the same
-unbound base is why the `0x52` VM data-segment sub-form (helpers
-0x752980/0x752984, `fs:[address]`) is refused by name, with address 0 noted as
-the ctx+0x40 alias.
+0x10000..0x800000. Slots carrying `reloc` are refused until the data-segment
+leaf implements the operand path (base cell 0x7D98B0); the same leaf owns the
+`0x52` VM data-segment sub-form (helpers 0x752980/0x752984, `fs:[address]`),
+whose segment base is not determined, with address 0 noted as the ctx+0x40
+alias. The call and misc handlers materialise their host pointers with that
+same base cell's value (0x5FD000, see above), which is not an operand read.
 
-The remaining `0x60`/`0x61`, `0x65`/`0x66` and `0x231`/`0x232` values stay
-dispatched-but-undecoded (`SATD-bishop-opcodes`, leaf 02.11c): every such
-record fails by name with its program counter, and the compact stream the
-loader expands into 0x48-byte records is still undecoded.
+Every value the engine dispatches is now decoded (design §02.10.5, 102
+reachable values). The remaining gaps are the `0x61` host continuation, the
+`0x2B` non-immediate host exit, the host/native target bindings
+(`SATD-bishop-native-calls`), the reloc/data segment and the compact stream
+the loader expands into 0x48-byte records. `0x233` has no handler: the
+comparison chain's `sub eax,0x1CC; je` covers only `0x232`, so a `0x233`
+record is refused as an unknown instruction.
 
 ## Dynamic dispatch
 

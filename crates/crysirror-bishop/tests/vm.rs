@@ -14,7 +14,7 @@
 
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, open_script_pack};
 use crysirror_bishop::vm::{
-    BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, Machine, SCRIPT_PACK,
+    BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, SCRIPT_PACK,
 };
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{FileSystem, HostServices, InputFrame};
@@ -589,6 +589,16 @@ fn refused(code: &[u8]) -> String {
     error_text(&error)
 }
 
+/// Boots, refuses the record stream, and hands back the machine so the frozen
+/// effects performed before the refusal stay observable.
+fn refused_with_state(code: &[u8]) -> (Machine, String) {
+    let (mut machine, mut host) = booted(code);
+    let error = machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect_err("the record stream is refused");
+    (machine, error_text(&error))
+}
+
 /// Runs one Jcc and reports whether the fall-through marker executed: `true`
 /// means the branch was not taken. The jump marker (EDX) proves the taken
 /// target was reachable; the fall-through marker is dword 12, which none of the
@@ -1082,10 +1092,11 @@ fn bishop_unknown_opcode_is_refused() {
     assert!(text.contains("pc 0x0"), "{text}");
     assert!(text.contains("unknown BSXScript instruction 0x62"), "{text}");
 
-    // 0x65/JECXZ is dispatched by the engine but belongs to 02.11c.
-    let text = refused(&program(&[ins(0x65, 0, 0, [NIL, NIL, NIL])]));
-    assert!(text.contains("reaches an engine handler"), "{text}");
-    assert!(text.contains("0x65"), "{text}");
+    // 0x61/RET-YIELD is dispatched by the engine but returns to the host; the
+    // continuation contract of that return value is not decoded.
+    let text = refused(&program(&[ins(0x61, 0, 0, [NIL, NIL, NIL])]));
+    assert!(text.contains("RET/YIELD"), "{text}");
+    assert!(text.contains("host continuation"), "{text}");
 
     // 0x52 with a non-zero sub-form byte loads or stores through the x86 VM
     // data segment, whose FS base is not determined.
@@ -1147,7 +1158,8 @@ fn bishop_unknown_opcode_is_refused() {
     assert!(text.contains("shift count 9"), "{text}");
     assert!(text.contains("8-bit"), "{text}");
 
-    // A relocated slot needs the materialisation base at 0x7D98B0.
+    // A relocated slot belongs to the VM data-segment operand path (base cell
+    // 0x7D98B0) and stays refused until that leaf lands.
     let mut slot = Operand::mem(0, 0, 0, 0x100, 32);
     slot.reloc = true;
     let text = refused(&program(&[ins(0x02, 0, 0, [slot, NIL, NIL])]));
@@ -1973,4 +1985,257 @@ fn bishop_flag_and_data_forms_evaluate() {
         &[1, 2, 3, 4, 0x300, 5, 6, 7],
         "the state block restores all eight saved dwords and SP"
     );
+}
+
+// ---- anchor: the call and misc forms are frozen ----------------------------
+
+/// The payload base the `0x60`/`0x61`/`0x232` handlers add when they
+/// materialise host pointers (`[0x7D98B0]`, and `[0x7D98AC]` for the inline
+/// `0x231`): 0x5FD000 in the dumped image, runtime-confirmed by the 02.8
+/// round125 VMCALL probe (`0x00022764 + 0x005FD000 = 0x0061F764`, continuation
+/// `0x69C95E + 0x5FD000 = 0xC9995E`).
+const PAYLOAD_BASE: u32 = 0x005F_D000;
+
+/// The call-and-misc range as design §02.10.5 froze it: JECXZ-16/32
+/// (`0x65`/`0x66`, 0x756193/0x7561B6) test CX and the full ECX; PUSHARG+JMP
+/// (`0x232`, 0x757935) pushes slot 1's value plus the payload base and
+/// continues at slot 0's raw record index; CALLHOST (`0x60`, 0x7578D4)
+/// materialises target and token and pushes the token before the host exit;
+/// RET/YIELD (`0x61`, 0x757979) returns slot 0's addend plus the base; the
+/// inline NATIVECALL (`0x231`, 0x753B4D) names its materialised target and its
+/// argument block at record+8. With no host or native binding, the exit forms
+/// stay named refusals that carry the frozen values.
+#[test]
+fn bishop_call_and_misc_forms_are_frozen() {
+    // 0x65 JECXZ-16 (0x756193) tests the low word only: ECX = 0x0001_0000
+    // has CX = 0 and jumps over the trap.
+    let records = vec![
+        mov_imm(Operand::reg(ECX_FULL, 32), 0x0001_0000),
+        ins(0x65, 0, 0, [Operand::immediate(3, 32), NIL, NIL]),
+        inc_edx(), // fall-through trap
+        inc_eax(), // jump marker
+    ];
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 0, "0x65 jumps on CX=0");
+    assert_eq!(machine.registers()[0], 1, "the jump marker ran");
+
+    // ... and falls through once CX is non-zero.
+    let records = vec![
+        mov_imm(Operand::reg(ECX_FULL, 32), 1),
+        ins(0x65, 0, 0, [Operand::immediate(3, 32), NIL, NIL]),
+        inc_edx(),
+        inc_eax(),
+    ];
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 1, "0x65 falls through on CX=1");
+    assert_eq!(machine.registers()[0], 1);
+
+    // 0x66 JECXZ-32 (0x7561B6) tests the full dword: 0x0001_0000 is not zero.
+    let records = vec![
+        mov_imm(Operand::reg(ECX_FULL, 32), 0x0001_0000),
+        ins(0x66, 0, 0, [Operand::immediate(3, 32), NIL, NIL]),
+        inc_edx(),
+        inc_eax(),
+    ];
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 1, "0x66 falls through on ECX=0x10000");
+    let records = vec![
+        mov_imm(Operand::reg(ECX_FULL, 32), 0),
+        ins(0x66, 0, 0, [Operand::immediate(3, 32), NIL, NIL]),
+        inc_edx(),
+        inc_eax(),
+    ];
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 0, "0x66 jumps on ECX=0");
+    assert_eq!(machine.registers()[0], 1);
+
+    // 0x232 PUSHARG+JMP (0x757935): the continuation token is slot 1's value
+    // plus the payload base; the stream continues at slot 0's raw record
+    // index. Round125's stack canary `00C9995E` is 0x69C95E + 0x5FD000.
+    let token = 0x0069_C95E;
+    let records = vec![
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x200),
+        ins(
+            0x232,
+            0,
+            0,
+            [Operand::immediate(3, 32), Operand::imm(token, 32), NIL],
+        ),
+        inc_edx(), // fall-through trap
+        ins(0x5B, 0, 0, [Operand::reg(EBX_FULL, 32), NIL, NIL]),
+        inc_eax(), // jump marker
+    ];
+    let machine = run(&program(&records));
+    assert_eq!(machine.registers()[2], 0, "0x232 jumps over the trap");
+    assert_eq!(
+        machine.registers()[3],
+        token.wrapping_add(PAYLOAD_BASE),
+        "0x232 pushed slot 1 + the payload base"
+    );
+    assert_eq!(machine.registers()[4], 0x200, "the POP balanced the push");
+    assert_eq!(machine.registers()[0], 1, "the jump marker ran");
+    assert_eq!(machine.flags(), 0, "no record here touches the flag word");
+
+    // 0x60 CALLHOST (0x7578D4): a 0x90 slot 0 materialises `addend + base`
+    // (0x22764 + 0x5FD000 = 0x61F764, the round125 form loader), slot 1's
+    // value plus the base is pushed (0x757915–0x75792D) before the exit, and
+    // the unbound host target then fails by name.
+    let records = vec![
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x200),
+        ins(
+            0x60,
+            0,
+            0,
+            [Operand::immediate(0x0002_2764, 32), Operand::imm(token, 32), NIL],
+        ),
+    ];
+    let (machine, text) = refused_with_state(&program(&records));
+    assert!(text.contains("CALLHOST target 0x0061f764"), "{text}");
+    assert!(text.contains("0x7D98B0"), "{text}");
+    assert!(text.contains("argument token 0x00c9995e"), "{text}");
+    assert!(text.contains("not bound"), "{text}");
+    assert_eq!(
+        machine.registers()[4],
+        0x1FC,
+        "the frozen argument push happened before the host exit"
+    );
+    assert!(text.contains("pc 0x48"), "the refusal names the call record: {text}");
+    assert_eq!(machine.pc(), 0x48, "the refused record does not advance the pc");
+
+    // A variable slot 0 (0x8C/0x8D) is a dynamic target: the value is not
+    // re-based, and the token is still pushed.
+    let records = vec![
+        mov_imm(Operand::reg(ESP_FULL, 32), 0x200),
+        mov_imm(Operand::reg(EAX_FULL, 32), 0x0061_F764),
+        ins(
+            0x60,
+            0,
+            0,
+            [Operand::reg(EAX_FULL, 32), Operand::imm(token, 32), NIL],
+        ),
+    ];
+    let (machine, text) = refused_with_state(&program(&records));
+    assert!(text.contains("variable slot kind 0x8c"), "{text}");
+    assert!(text.contains("target 0x0061f764"), "{text}");
+    assert!(text.contains("argument token 0x00c9995e"), "{text}");
+    assert_eq!(machine.registers()[4], 0x1FC);
+
+    // Slot kinds outside the census forms are refused before the push.
+    let records = vec![ins(0x60, 0, 0, [NIL, NIL, NIL])];
+    let (machine, text) = refused_with_state(&program(&records));
+    assert!(text.contains("not a census form"), "{text}");
+    assert_eq!(machine.registers()[4], 0, "a non-census target pushes nothing");
+
+    // 0x61 RET/YIELD (0x757979): the value is slot 0's raw addend plus the
+    // payload base; the host continuation contract is not decoded, and the
+    // record has no stack effect.
+    let records = vec![ins(0x61, 0, 0, [Operand::imm(token, 32), NIL, NIL])];
+    let (machine, text) = refused_with_state(&program(&records));
+    assert!(text.contains("RET/YIELD returns 0x00c9995e"), "{text}");
+    assert!(text.contains("host continuation"), "{text}");
+    assert_eq!(machine.registers()[4], 0, "RET/YIELD pushes nothing");
+    assert_eq!(machine.pc(), 0);
+
+    // 0x231 NATIVECALL (inline 0x753B4D): the target is record+4 plus the
+    // payload base (0x2724 + 0x5FD000 = 0x5FF724, the `native:1ff724` row),
+    // the argument block starts at record+8, and the native binding is absent.
+    let records = vec![ins(0x231, 0x0000_2724, 0x10, [NIL, NIL, NIL])];
+    let (machine, text) = refused_with_state(&program(&records));
+    assert!(text.contains("native call 0x00002724"), "{text}");
+    assert!(text.contains("= 0x005ff724"), "{text}");
+    assert!(text.contains("args @0x8"), "{text}");
+    assert!(text.contains("0x7D98AC"), "{text}");
+    assert_eq!(machine.pc(), 0);
+
+    // 0x2B through a non-immediate slot still exits to the host with an
+    // undecoded continuation (design §02.10.5 open item).
+    let text = refused(&program(&[ins(
+        0x2B,
+        0,
+        0,
+        [Operand::reg(EAX_FULL, 32), NIL, NIL],
+    )]));
+    assert!(text.contains("exits to the host"), "{text}");
+}
+
+// ---- anchor: undispatched opcodes are refused -------------------------------
+
+/// Values outside the frozen dispatch census fail as unknown instructions:
+/// `0x233` has no handler (the comparison chain's `sub eax,0x1cc; je` covers
+/// only `0x232`), so it must not be reported as an engine handler, and the
+/// other gaps in the comparison chain and the inline range behave the same.
+#[test]
+fn bishop_undispatched_opcode_is_refused() {
+    let text = refused(&program(&[ins(0x233, 0, 0, [NIL, NIL, NIL])]));
+    assert!(text.contains("unknown BSXScript instruction 0x233"), "{text}");
+    assert!(!text.contains("reaches an engine handler"), "{text}");
+    assert_eq!(
+        DISPATCH
+            .iter()
+            .filter(|&&(low, high)| (low..=high).contains(&0x233))
+            .count(),
+        0,
+        "0x233 is not dispatched"
+    );
+    for op in [0x62_u32, 0x63, 0x64, 0x67, 0x230, 0x234] {
+        let text = refused(&program(&[ins(op, 0, 0, [NIL, NIL, NIL])]));
+        assert!(
+            text.contains(&format!("unknown BSXScript instruction 0x{op:x}")),
+            "0x{op:02x}: {text}"
+        );
+        assert!(!text.contains("reaches an engine handler"), "0x{op:02x}: {text}");
+    }
+}
+
+// ---- anchor: the dispatch table is stable ----------------------------------
+
+/// `vm.rs#DISPATCH` is the frozen census of design §02.10.5: three jump tables
+/// (58 + 21 + 10 entries), the comparison chain's `0x5B`/`0x60`/`0x61`/
+/// `0x65`/`0x66`/`0x232` entries and the inline `0x231` — 102 reachable
+/// values, ascending and non-overlapping, with `0x233` outside the table.
+#[test]
+fn bishop_dispatch_table_is_stable() {
+    assert_eq!(
+        DISPATCH,
+        &[
+            (0x00, 0x39),
+            (0x3A, 0x3A),
+            (0x3B, 0x4F),
+            (0x50, 0x50),
+            (0x51, 0x5A),
+            (0x5B, 0x5B),
+            (0x5C, 0x5F),
+            (0x60, 0x61),
+            (0x65, 0x66),
+            (0x231, 0x232),
+        ],
+        "the ten census ranges, 0x233 excluded"
+    );
+    let mut previous: Option<u32> = None;
+    let mut reachable = 0u32;
+    for &(low, high) in DISPATCH {
+        assert!(low <= high, "range 0x{low:x}..=0x{high:x} is inverted");
+        if let Some(previous) = previous {
+            assert!(
+                low > previous,
+                "range 0x{low:x} overlaps or precedes 0x{previous:x}"
+            );
+        }
+        previous = Some(high);
+        reachable += high - low + 1;
+    }
+    assert_eq!(reachable, 102, "design §02.10.5 freezes 102 reachable values");
+    // The boundary pair: 0x232 dispatches, 0x233 starts the unknown gap.
+    assert!(DISPATCH.iter().any(|&(low, high)| (low..=high).contains(&0x232)));
+    assert!(!DISPATCH.iter().any(|&(low, high)| (low..=high).contains(&0x233)));
+    // A dispatched value still reaches its decoded form (0x66 runs; a bad jump
+    // is reported as a jump-target failure, not as an unknown opcode).
+    let text = refused(&program(&[ins(
+        0x66,
+        0,
+        0,
+        [Operand::immediate(9, 32), NIL, NIL],
+    )]));
+    assert!(text.contains("jump target record 9"), "{text}");
+    assert!(!text.contains("unknown BSXScript instruction"), "{text}");
 }

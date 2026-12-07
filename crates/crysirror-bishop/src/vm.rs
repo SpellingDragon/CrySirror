@@ -44,20 +44,31 @@
 //! and `0x232` through the comparison chain, and `0x231` inline. `0x233` has
 //! no handler.
 //!
-//! This module evaluates `0x00..=0x5F` exactly as the design gate froze it
-//! (§02.10.5): DEC/INC/NOP/SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the
+//! `Record::execute` evaluates every dispatched value as the design gate froze
+//! it (§02.10.5): DEC/INC/NOP/SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the
 //! string family `0x0D..=0x1B` with its REP prefixes, STC/CLC/STD/CLD/CDQ/CMC,
 //! the shifts and rotates `0x22..=0x29`, LOOP, JMP and Jcc `0x2C..=0x3B`, the
 //! sixteen SETcc forms `0x3C..=0x4B`, ADC/ADD/SBB/SUB/CMP `0x4C..=0x50`,
 //! LEA/MOV `0x51`/`0x52`, MOVZX/MOVSX/XCHG/XOR/AND/TEST/OR `0x53..=0x59`,
 //! PUSH/POP `0x5A`/`0x5B` (including the `args` byte-1 SEH-chain sub-form of
-//! both) and PUSHF/POPF/PUSHSTATE/POPSTATE `0x5C..=0x5F`. The arithmetic and
-//! logic families update the virtual EFLAGS word at ctx+0x50 through the
-//! engine's mask grammar (select bits 0x1/0x2/0x4/0x8/0x10/0x80, force-clear
-//! 0x100..0x8000, force-set 0x10000..0x800000; helpers 0x75358C, 0x7539A8,
-//! 0x753538/0x753544). The stack pointer is dword 4 (ctx+0x10, per the entry
-//! thunk 0x757A34); PUSH/POP address the same sparse guest memory as the
-//! `0x8D` slots, and the SEH chain head is the engine's ctx+0x40 cell.
+//! both), PUSHF/POPF/PUSHSTATE/POPSTATE `0x5C..=0x5F`, CALLHOST `0x60`,
+//! RET/YIELD `0x61`, JECXZ-16/32 `0x65`/`0x66`, PUSHARG+JMP `0x232` and the
+//! inline NATIVECALL `0x231`. The arithmetic and logic families update the
+//! virtual EFLAGS word at ctx+0x50 through the engine's mask grammar (select
+//! bits 0x1/0x2/0x4/0x8/0x10/0x80, force-clear 0x100..0x8000, force-set
+//! 0x10000..0x800000; helpers 0x75358C, 0x7539A8, 0x753538/0x753544). The
+//! stack pointer is dword 4 (ctx+0x10, per the entry thunk 0x757A34); PUSH/POP
+//! address the same sparse guest memory as the `0x8D` slots, and the SEH chain
+//! head is the engine's ctx+0x40 cell.
+//!
+//! The call and misc handlers materialise host pointers with the payload base
+//! at [0x7D98B0] (`0x60`/`0x61`/`0x232`) and [0x7D98AC] (the inline `0x231`),
+//! both `0x5FD000` in the dumped image; the 02.8 round125 VMCALL probe
+//! confirmed the materialisation at run time
+//! (`0x00022764 + 0x005FD000 = 0x0061F764`). No host or native target is
+//! bound, so `0x60` and `0x231` refuse by name after their frozen setup (the
+//! pushed argument token and the target, or the argument pointer, are named),
+//! and `0x61` refuses with the value it would return to the host.
 //!
 //! Everything else still fails by name with its program counter:
 //!
@@ -72,10 +83,9 @@
 //!   the x86 VM data segment (helpers 0x752980/0x752984, `fs:[address]`),
 //!   whose segment base is undetermined; address 0 aliases the ctx+0x40 SEH
 //!   head, but the rest cannot be resolved, so the form is refused;
-//! - slots that carry `reloc` need the engine's materialisation base
-//!   ([0x7D98B0]) and are refused until the data-segment leaf binds it;
-//! - `0x60`, `0x61`, `0x65`, `0x66`, `0x231` and `0x232` belong to the
-//!   following leaf and stay dispatched-but-undecoded.
+//! - slots that carry `reloc` are refused until the data-segment leaf
+//!   implements the operand path (base cell [0x7D98B0]);
+//! - `0x233` has no handler and is refused as an unknown instruction.
 //!
 //! `SATD-bishop-opcodes` and `SATD-bishop-native-calls` track the gap;
 //! `SATD-bishop-script-registry` tracks the `LoadExScript` units, whose bodies
@@ -603,15 +613,16 @@ impl Core {
     }
 
     /// The address of a `0x8D` slot: `accessor(refA) + accessor(refB) * stride
-    /// + addend`, with a zero stride acting as one. Relocation needs the
-    /// engine's materialisation base and is refused until it is bound.
+    /// + addend`, with a zero stride acting as one. Relocation resolution is
+    /// part of the VM data-segment operand path and is refused until that leaf
+    /// lands.
     fn slot_address(&self, slot: Slot, pc: usize) -> Result<u32> {
         let base = self.accessor_get(slot.ref_a, pc)?;
         let index = self.accessor_get(slot.ref_b, pc)?;
         let stride = u32::from(slot.stride.max(1));
         ensure!(
             !slot.reloc,
-            "Bishop script pc 0x{pc:x}: operand slot reloc needs the VM image base at 0x7D98B0, which is not bound (SATD-bishop-opcodes)"
+            "Bishop script pc 0x{pc:x}: operand slot reloc is refused until the VM data-segment leaf implements the operand path (base cell 0x7D98B0) (SATD-bishop-opcodes)"
         );
         Ok(base
             .wrapping_add(index.wrapping_mul(stride))
@@ -627,7 +638,7 @@ impl Core {
             KIND_IMMEDIATE_RELOC | KIND_IMMEDIATE_RELOC_ALT => {
                 ensure!(
                     !slot.reloc,
-                    "Bishop script pc 0x{pc:x}: operand slot reloc needs the VM image base at 0x7D98B0, which is not bound (SATD-bishop-opcodes)"
+                    "Bishop script pc 0x{pc:x}: operand slot reloc is refused until the VM data-segment leaf implements the operand path (base cell 0x7D98B0) (SATD-bishop-opcodes)"
                 );
                 Ok(slot.addend)
             }
@@ -759,8 +770,15 @@ pub(crate) const RECORD_LEN: usize = 0x48;
 const SLOT_LEN: usize = 0x14;
 const SLOT_AT: usize = 0x0C;
 const NATIVE_CALL: u32 = 0x231;
-const NATIVE_CALL_IMMEDIATE: u32 = 0x60;
-const KIND_VARIABLE: [u32; 2] = [0x8C, 0x8D];
+/// The payload base the call and misc handlers add when they materialise host
+/// pointers: `[0x7D98B0]` for CALLHOST/RET-YIELD/PUSHARG+JMP (0x7578D4,
+/// 0x757979, 0x757935) and `[0x7D98AC]` for the inline NATIVECALL (0x753B4D;
+/// its `mov ecx, [0x7D98AC]` sits at 0x753B52).
+/// Both cells hold `0x5FD000` in the dumped image, and the 02.8 round125
+/// VMCALL probe confirmed the materialisation at run time
+/// (`0x00022764 + 0x005FD000 = 0x0061F764`). Reloc operand slots do not use
+/// this constant; their data-segment path belongs to that leaf.
+const PAYLOAD_BASE: u32 = 0x005F_D000;
 
 impl Record {
     /// Decodes one record at `pc`. Truncated records and operand widths outside
@@ -800,9 +818,11 @@ impl Record {
 
     /// Evaluates one record against the machine core.
     ///
-    /// The decoded `0x00..=0x5F` range follows design §02.10.5; every other
-    /// form fails by name with its program counter instead of guessing an
-    /// effect.
+    /// Every dispatched value follows design §02.10.5; the surfaces the
+    /// design leaves open (host/native bindings, the 0x61 continuation, the
+    /// `0x2B` host exit, reloc operands, 0x00 and the 32-bit divides) and
+    /// undispatched values fail by name with their program counter instead of
+    /// guessing an effect.
     fn execute(&self, core: &mut Core, pc: usize, rep_pending: &mut bool) -> Result<Flow> {
         match self.op {
             0x00 => bail!(
@@ -920,28 +940,17 @@ impl Record {
                 core.registers[STACK_POINTER] = saved;
                 Ok(Flow::Next)
             }
-            NATIVE_CALL => bail!(
-                "Bishop script pc 0x{pc:x}: native call 0x{:08x} (args @0x{:x}) is not bound (SATD-bishop-native-calls)",
-                self.target,
-                self.args
-            ),
-            NATIVE_CALL_IMMEDIATE => {
-                let slot = self.slots[0];
-                if slot.kind == KIND_IMMEDIATE {
-                    bail!(
-                        "Bishop script pc 0x{pc:x}: native call 0x{:08x} is not bound (SATD-bishop-native-calls)",
-                        slot.addend
-                    )
-                }
-                if KIND_VARIABLE.contains(&slot.kind) {
-                    bail!(
-                        "Bishop script pc 0x{pc:x}: native call through variable slot 0x{:x} has no static target (SATD-bishop-native-calls)",
-                        slot.ref_a
-                    )
-                }
+            0x60 => self.step_call_host(core, pc),
+            0x61 => self.step_ret_yield(pc),
+            0x65 => Ok(self.step_jecxz(core, false)),
+            0x66 => Ok(self.step_jecxz(core, true)),
+            0x232 => self.step_pusharg(core, pc),
+            NATIVE_CALL => {
+                let target = self.target.wrapping_add(PAYLOAD_BASE);
                 bail!(
-                    "Bishop script pc 0x{pc:x}: native call slot kind 0x{:x} is not a census form (SATD-bishop-native-calls)",
-                    slot.kind
+                    "Bishop script pc 0x{pc:x}: native call 0x{:08x} (+ the payload base at 0x7D98AC = 0x{target:08x}) with args @0x{:x} is not bound (SATD-bishop-native-calls)",
+                    self.target,
+                    pc + 8
                 )
             }
             op if dispatched(op) => bail!(
@@ -1587,6 +1596,83 @@ impl Record {
         Ok(Flow::Next)
     }
 
+    /// CALLHOST (0x60, 0x7578D4): resolve the three slots, materialise slot
+    /// 0's target and slot 1's continuation token with the payload base, push
+    /// the token and exit to the host. Only a `0x90` slot 0 adds the base
+    /// (0x7578F8–0x75790D); the variable census kinds (0x8C/0x8D) use their
+    /// resolved value unchanged, and every other kind is refused. The handler
+    /// pushes before it exits (0x757915–0x75792D), so the push happens here
+    /// too; no host target is bound, so the record then fails by name with the
+    /// target and the token.
+    fn step_call_host(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let slot = self.slots[0];
+        ensure!(
+            matches!(slot.kind, KIND_IMMEDIATE | KIND_REGISTER | KIND_MEMORY),
+            "Bishop script pc 0x{pc:x}: CALLHOST slot 0 kind 0x{:x} is not a census form (0x90 immediate, 0x8c/0x8d variable) (SATD-bishop-native-calls)",
+            slot.kind
+        );
+        let value = core.slot_value(slot, pc)?;
+        let target = if slot.kind == KIND_IMMEDIATE {
+            value.wrapping_add(PAYLOAD_BASE)
+        } else {
+            value
+        };
+        let argument = core.slot_value(self.slots[1], pc)?;
+        core.slot_value(self.slots[2], pc)?;
+        let token = argument.wrapping_add(PAYLOAD_BASE);
+        core.push(token, 4);
+        if slot.kind == KIND_IMMEDIATE {
+            bail!(
+                "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} (slot 0 addend 0x{:08x} + the payload base at 0x7D98B0) is not bound as a host call; the argument token 0x{token:08x} was pushed (SATD-bishop-native-calls)",
+                slot.addend
+            )
+        }
+        bail!(
+            "Bishop script pc 0x{pc:x}: CALLHOST target 0x{target:08x} through variable slot kind 0x{:x} (ref_a 0x{:x}) has no static host binding; the argument token 0x{token:08x} was pushed (SATD-bishop-native-calls)",
+            slot.kind,
+            slot.ref_a
+        )
+    }
+
+    /// RET/YIELD (0x61, 0x757979): the handler returns slot 0's raw addend
+    /// plus the payload base to the host (`mov eax, [ebx+0x1c]; add eax,
+    /// [0x7D98B0]`). The continuation contract at the returned VM-thunk
+    /// address is not decoded, so the record is refused with that value.
+    fn step_ret_yield(&self, pc: usize) -> Result<Flow> {
+        let value = self.slots[0].addend.wrapping_add(PAYLOAD_BASE);
+        bail!(
+            "Bishop script pc 0x{pc:x}: RET/YIELD returns 0x{value:08x} to the host (slot 0 addend 0x{:08x} + the payload base at 0x7D98B0); the host continuation contract is not decoded (SATD-bishop-opcodes)",
+            self.slots[0].addend
+        )
+    }
+
+    /// JECXZ-16 (0x65, 0x756193) and JECXZ-32 (0x66, 0x7561B6): jump to slot
+    /// 0's record index when CX (accessor 0x16, the low word of ECX) or ECX
+    /// (accessor 0x26, the full dword) is zero; otherwise fall through.
+    fn step_jecxz(&self, core: &Core, full: bool) -> Flow {
+        let zero = if full {
+            core.registers[ECX] == 0
+        } else {
+            core.registers[ECX] & 0xffff == 0
+        };
+        if zero {
+            Flow::Jump(self.slots[0].addend)
+        } else {
+            Flow::Next
+        }
+    }
+
+    /// PUSHARG+JMP (0x232, 0x757935, reached through the comparison chain's
+    /// `sub eax,0x1cc; je`): resolve the three slots, push slot 1's value plus
+    /// the payload base (0x757959–0x75796F) as the continuation token, then
+    /// continue at slot 0's raw record index (E27-4: the small immediate is
+    /// never re-based).
+    fn step_pusharg(&self, core: &mut Core, pc: usize) -> Result<Flow> {
+        let [_, argument, _] = self.slots3(core, pc)?;
+        core.push(argument.wrapping_add(PAYLOAD_BASE), 4);
+        Ok(Flow::Jump(self.slots[0].addend))
+    }
+
     /// `args` byte 1: the sub-form selector (0x49 = SEH chain cell in the
     /// samples, design §02.10.5 record model).
     fn sub_form(&self) -> u8 {
@@ -1633,11 +1719,13 @@ fn accumulator_accessor(bytes: u8) -> u32 {
     }
 }
 
-/// The opcode ranges the engine dispatches (census E21-6: tables at 0x753B90,
-/// 0x753C96, 0x753D08 plus the comparison chain; 0x60/0x232 from the record
-/// census E27-3/E27-4). `0x5B` is the comparison chain's `cmp eax,0x5B;
-/// je 0x7576A1` entry (0x753CEA–0x753CF5), outside the three tables.
-const DISPATCH: &[(u32, u32)] = &[
+/// The opcode ranges the engine dispatches (design §02.10.5): each table holds
+/// 58 entries (0x753B90), 21 (0x753C96) and 10 (0x753D08); the comparison
+/// chain adds `0x5B` (`cmp eax,0x5B; je 0x7576A1`), `0x60`, `0x61`, `0x65`,
+/// `0x66` and `0x232` (`sub eax,0x1cc; je`), and the main loop dispatches
+/// `0x231` inline. The 102 values below are the frozen reachable census;
+/// `0x233` has no handler and is not part of it.
+pub const DISPATCH: &[(u32, u32)] = &[
     (0x00, 0x39),
     (0x3A, 0x3A),
     (0x3B, 0x4F),
@@ -1647,7 +1735,7 @@ const DISPATCH: &[(u32, u32)] = &[
     (0x5C, 0x5F),
     (0x60, 0x61),
     (0x65, 0x66),
-    (0x231, 0x233),
+    (0x231, 0x232),
 ];
 
 fn dispatched(op: u32) -> bool {
