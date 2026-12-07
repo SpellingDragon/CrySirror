@@ -378,3 +378,74 @@ fn srpg_project_ui_tables_decode_records() -> anyhow::Result<()> {
     println!("project_ui_fixture=ok");
     Ok(())
 }
+
+/// One class-0x12E graphics record: `{id, kind, name, category}`.
+fn graphics_record(id: u32, kind: u32, name: &str, category: u32) -> Vec<u8> {
+    let mut bytes = words(&[id, kind]);
+    bytes.extend_from_slice(&text(&format!("{name}\0")));
+    bytes.extend_from_slice(&category.to_le_bytes());
+    bytes
+}
+
+/// One class-0x12E list: the count, then its records.
+fn graphics_list(entries: &[(&str, u32, u32)]) -> Vec<u8> {
+    let mut bytes = (entries.len() as u32).to_le_bytes().to_vec();
+    for (index, (name, kind, category)) in entries.iter().enumerate() {
+        bytes.extend_from_slice(&graphics_record(index as u32, *kind, name, *category));
+    }
+    bytes
+}
+
+#[test]
+fn srpg_project_graphics_lists_decode_records() -> anyhow::Result<()> {
+    use crysirror_srpgstudio::project::{GRAPHICS_LISTS, decode_project_graphics};
+
+    let mut body = Vec::new();
+    for group in 0..GRAPHICS_LISTS {
+        let name = format!("!picture{group}");
+        body.extend_from_slice(&graphics_list(&[(name.as_str(), 0, group as u32)]));
+    }
+    let section = data_section(&body)?;
+    let graphics = decode_project_graphics(&section)?;
+    assert_eq!(graphics.structure_offset, Some(0x14));
+    assert_eq!(graphics.type0.len(), GRAPHICS_LISTS);
+    assert_eq!(graphics.type1.len(), GRAPHICS_LISTS);
+    assert!(
+        graphics.type1.iter().all(Vec::is_empty),
+        "the selector-1 array has no writer (constructor-empty)"
+    );
+    let record = graphics.record(0, 10, 0).expect("group 10 index 0 resolves");
+    assert_eq!(record.id, 0);
+    assert_eq!(record.name, "!picture10");
+    assert_eq!(record.category, 10);
+    assert_eq!(record.kind, 0);
+    assert_eq!(record.kind_label(), "png");
+    // menu_selectCursor's native answer: the selector-1 list is empty.
+    assert!(graphics.record(1, 10, 0).is_none());
+    // The index is searched with `movsx` (0x48E786): bit 15 set is negative.
+    assert!(graphics.record(0, 10, 0x8000).is_none());
+    assert!(graphics.record(0, 10, 1).is_none());
+    assert!(graphics.record(0, GRAPHICS_LISTS as u32, 0).is_none());
+    assert_eq!(graphics.records(), GRAPHICS_LISTS);
+    println!("project_graphics_fixture=ok");
+    Ok(())
+}
+
+#[test]
+fn srpg_project_graphics_absent_section_answers_empty_lists() -> anyhow::Result<()> {
+    use crysirror_srpgstudio::project::{GRAPHICS_LISTS, decode_project_graphics};
+
+    // The native constructor (0x45E140) builds fifteen empty class-0x12E lists
+    // per selector; a section without the run keeps that shape, and 0x48E740's
+    // search answers null instead of failing.
+    let section = data_section(&[])?;
+    let graphics = decode_project_graphics(&section)?;
+    assert_eq!(graphics.structure_offset, None);
+    assert_eq!(graphics.type0.len(), GRAPHICS_LISTS);
+    assert_eq!(graphics.type1.len(), GRAPHICS_LISTS);
+    assert_eq!(graphics.records(), 0);
+    assert!(graphics.record(0, 10, 0).is_none());
+    assert!(graphics.record(1, 10, 0).is_none());
+    println!("project_graphics_absent=constructor-shape");
+    Ok(())
+}

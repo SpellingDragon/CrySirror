@@ -1036,3 +1036,195 @@ fn ui_key(key: &str) -> bool {
     }
     key.len() <= 128 && units.all(|unit| unit.is_ascii_alphanumeric() || unit == '_')
 }
+
+/// Debt id: the project graphics-list records whose picture measures and
+/// `runtime.rts` division addressing are not established.
+pub const SATD_PROJECT_GRAPHICS: &str = "SATD-srpgstudio-project-graphics";
+
+/// One record of a project graphics list (`project+0x520`/`+0x55C`, class
+/// `0x12E`).
+///
+/// The class factory `0x48D731` allocates `0x28` bytes (`0x47DEA0`, vtable
+/// `0x4E19BC`); the load `0x47EB80` reads one word into `+0x10`, a text into
+/// `+0x0C` and one more word into `+0x24`. The generic list loader `0x48F120`
+/// stores the record id at `+0x8` and appends the record in section order.
+///
+/// `+0x24` (`0x4722D0`) is the graphics type: `0x430CF0` indexes
+/// `[0x5030B0 + type*4]`, the sixteen `runtime.rts` set-A name lists (the set's
+/// sixteen pool slots), and compares the record name (`+0xC`) against a list
+/// record's name. `+0x10` selects the file extension the loader appends
+/// (`0x4E0D60..0x4E0D78`: `png`, `jpg`, `bmp`, `mas`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GraphicsRecord {
+    /// `+0x8`, the section word the generic list loader stores as the id.
+    pub id: u32,
+    /// `+0x10`: image kind (`0` png, `1` jpg, `2` bmp, `3` mas).
+    pub kind: u32,
+    /// `+0xC`, decoded verbatim (the stored length may include a NUL).
+    pub name: String,
+    /// `+0x24`: graphics type `0..=15`, the `runtime.rts` set-A pool slot.
+    pub category: u32,
+}
+
+impl GraphicsRecord {
+    /// The extension `0x430CF0` appends for [`Self::kind`].
+    pub fn kind_label(&self) -> &'static str {
+        match self.kind {
+            0 => "png",
+            1 => "jpg",
+            2 => "bmp",
+            3 => "mas",
+            _ => "unknown",
+        }
+    }
+}
+
+/// The project graphics lists `root.queryUI` addresses.
+///
+/// The native project constructor (`0x45E140`) creates fifteen class-`0x12E`
+/// lists for each selector: `+0x520` (selector 0) and `+0x55C` (selector 1).
+/// The section loader (`0x495250`, also the older chain at `0x45CF90`) fills
+/// the selector-0 lists when the header gate allows it; the selector-1 lists
+/// have no writer (no section loader, no store beyond the constructor's zero
+/// loop at `0x492048`), so `0x48E740` searches an empty list for every
+/// selector-1 record — including `menu_selectCursor` — and answers null.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectGraphics {
+    /// Offset of the first list's count word, when the section stores a
+    /// complete fifteen-list run.
+    pub structure_offset: Option<usize>,
+    /// Selector 0's fifteen lists (`project+0x520`).
+    pub type0: Vec<Vec<GraphicsRecord>>,
+    /// Selector 1's fifteen lists (`project+0x55C`); constructor-created, and
+    /// this engine writes no records into them.
+    pub type1: Vec<Vec<GraphicsRecord>>,
+}
+
+impl ProjectGraphics {
+    /// The graphics record `0x48E740` answers for `selector`, `group` and
+    /// `index`, when one exists.
+    ///
+    /// The handler reads the index word with `movsx` (`0x48E786`), so an index
+    /// with bit 15 set is negative and matches no record.
+    pub fn record(&self, selector: u32, group: u32, index: u32) -> Option<&GraphicsRecord> {
+        let lists = match selector {
+            0 => &self.type0,
+            1 => &self.type1,
+            _ => return None,
+        };
+        let list = lists.get(group as usize)?;
+        let index = index as u16 as i16;
+        if index < 0 {
+            return None;
+        }
+        list.iter().find(|record| record.id == index as u32)
+    }
+
+    /// Records over both selector arrays.
+    pub fn records(&self) -> usize {
+        self.type0
+            .iter()
+            .chain(self.type1.iter())
+            .map(Vec::len)
+            .sum()
+    }
+
+    fn empty() -> Self {
+        Self {
+            structure_offset: None,
+            type0: vec![Vec::new(); GRAPHICS_LISTS],
+            type1: vec![Vec::new(); GRAPHICS_LISTS],
+        }
+    }
+}
+
+/// Lists in each selector array (`0x45E1C1`: `edi = 0xF`).
+pub const GRAPHICS_LISTS: usize = 15;
+/// Upper bound on one graphics list count.
+const MAX_GRAPHICS_RECORDS: u32 = 4096;
+
+/// Decode the project graphics lists of `section`.
+///
+/// The section carries the selector-0 array as fifteen consecutive
+/// class-`0x12E` lists (`count`, then `{id, kind, name, category}` per
+/// record). A copy whose section stores no such run answers the shape the
+/// native constructor builds: fifteen empty lists per selector. The
+/// constructor creates the selector-1 lists empty and no engine writer fills
+/// them, so [`ProjectGraphics::type1`] is always empty here.
+pub fn decode_project_graphics(section: &DataSection) -> Result<ProjectGraphics> {
+    let bytes = section.bytes();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        if let Some(lists) = decode_graphics_run(bytes, at) {
+            let total: usize = lists.iter().map(Vec::len).sum();
+            let distinct = distinct_names(&lists);
+            // A complete run of fifteen named lists is the loader's own read.
+            // The retail copy's section stores no such run (its class lists
+            // live elsewhere or the gate is closed), so an empty answer is the
+            // native constructor's shape rather than a guess.
+            if total >= 8 && distinct == total {
+                return Ok(ProjectGraphics {
+                    structure_offset: Some(at),
+                    type0: lists,
+                    type1: vec![Vec::new(); GRAPHICS_LISTS],
+                });
+            }
+        }
+        at += 2;
+    }
+    Ok(ProjectGraphics::empty())
+}
+
+fn distinct_names(lists: &[Vec<GraphicsRecord>]) -> usize {
+    let mut names: Vec<&str> = lists
+        .iter()
+        .flatten()
+        .map(|record| record.name.as_str())
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names.len()
+}
+
+/// Decode fifteen consecutive class-`0x12E` lists at `start`, or answer `None`.
+fn decode_graphics_run(bytes: &[u8], start: usize) -> Option<Vec<Vec<GraphicsRecord>>> {
+    let mut cursor = Cursor::new(bytes, start, true);
+    let mut lists = Vec::with_capacity(GRAPHICS_LISTS);
+    for _ in 0..GRAPHICS_LISTS {
+        let count = cursor.count("graphics list count", MAX_GRAPHICS_RECORDS).ok()?;
+        if count == 0 {
+            return None;
+        }
+        let mut records = Vec::with_capacity(count as usize);
+        for index in 0..count {
+            let id = cursor.word("graphics record id").ok()?;
+            if id != index {
+                return None;
+            }
+            let kind = cursor.word("graphics record image kind").ok()?;
+            if kind > 3 {
+                return None;
+            }
+            let name = cursor
+                .text("graphics record name", true)
+                .ok()?
+                .trim_end_matches('\0')
+                .to_string();
+            if name.is_empty() {
+                return None;
+            }
+            let category = cursor.word("graphics record type").ok()?;
+            if category > 15 {
+                return None;
+            }
+            records.push(GraphicsRecord {
+                id,
+                kind,
+                name,
+                category,
+            });
+        }
+        lists.push(records);
+    }
+    Some(lists)
+}
