@@ -60,6 +60,10 @@ pub struct Ground {
     omake_button: u8,
     /// `ground + 0x58`: the scenery pair 0/1/2, derived from `+0x1ce`/`+0x1cf`.
     scenery: u8,
+    /// `ground + 0x34`: the `GameSave` page (`0x4227c6` stores a tab index,
+    /// `0x421f23` reloads it). Outside the `0x44450` save range like
+    /// `+0x19e`, so a load keeps the live session's page.
+    save_page: u32,
     /// `ground + 0x4704c`: `0x422d0e` frame 1 stores `0x0a` on a new game.
     /// No consumer is decoded in this leaf; the value is carried as written.
     at_4704c: i32,
@@ -93,6 +97,7 @@ impl Default for Ground {
             second_button: 0,
             omake_button: 0,
             scenery: 0,
+            save_page: 0,
             at_4704c: 0,
             at_47298: 0,
             at_475fc: 0,
@@ -172,6 +177,17 @@ impl Ground {
         self.scenery % 3
     }
 
+    /// `ground+0x34`: the `GameSave` page a tab hit stored (`0x4227c6`).
+    pub fn save_page(&self) -> u32 {
+        self.save_page
+    }
+
+    /// `0x4227c6`: a `sav_%c01..c10` tab hit stores its index in
+    /// `ground+0x34`; the window refresh `0x421f23` reads it back.
+    pub fn set_save_page(&mut self, page: u32) {
+        self.save_page = page;
+    }
+
     pub fn records(&self) -> &[Record] {
         &self.records
     }
@@ -200,6 +216,7 @@ impl Ground {
     /// Rebuild a snapshot's ground block; the caller bounds the record count.
     pub(crate) fn from_parts(
         state: [u8; 3],
+        save_page: u32,
         scalars: [i32; 3],
         office: [u8; 11],
         status: String,
@@ -211,6 +228,7 @@ impl Ground {
             second_button: state[0],
             omake_button: state[1],
             scenery: state[2],
+            save_page,
             at_4704c: scalars[0],
             at_47298: scalars[1],
             at_475fc: scalars[2],

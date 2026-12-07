@@ -2747,12 +2747,13 @@ fn aoi_office_save_button_opens_the_slot_window() {
         .and_then(|office| office.save())
         .expect("the save window opened");
     assert_eq!(save.mode(), SaveMode::Save);
-    assert_eq!(save.page(), 0, "the page -1 snapshot step ran");
+    assert_eq!(save.page(), 0, "ground+0x34 starts at page 0");
     assert_eq!(save.selected(), -2, "no slot is selected yet");
-    assert_eq!(save.slots().len(), 10, "one page holds ten slots");
+    assert_eq!(save.tabs().len(), 10, "the window holds ten page tabs");
+    assert_eq!(save.slots().len(), 10, "one page holds ten rows");
     assert_eq!(
         save.slots()[0].x, 0x142,
-        "0x421f23 places the slots at (0x142, i*0x2b + 0x2a)"
+        "0x421e59 places the row frames at (0x142, i*0x2b + 0x2a)"
     );
     let visuals: Vec<&str> = host
         .commands()
@@ -2815,7 +2816,8 @@ fn aoi_save_window_assets_resolve_with_iph_suffix() {
         .and_then(|office| office.save())
         .expect("the save window opened");
     assert_eq!(save.mode(), SaveMode::Save);
-    assert_eq!(save.slots().len(), 10, "one page holds ten slots");
+    assert_eq!(save.tabs().len(), 10, "the window holds ten page tabs");
+    assert_eq!(save.slots().len(), 10, "one page holds ten rows");
     let sav_sprites: Vec<&str> = host
         .commands()
         .iter()
@@ -2834,7 +2836,6 @@ fn aoi_save_window_assets_resolve_with_iph_suffix() {
         "sav_a00.iph",
         "sav_a01.iph",
         "sav_c00.iph",
-        "sav_c11.iph",
         "sav_c12.iph",
     ]
     .iter()
@@ -2842,6 +2843,8 @@ fn aoi_save_window_assets_resolve_with_iph_suffix() {
     .collect();
     for index in 1..=10 {
         expected.push(format!("sav_c{index:02}.iph"));
+        // The ten row frames all carry the same `sav_%c11` entry.
+        expected.push("sav_c11.iph".to_string());
     }
     expected.sort_unstable();
     assert_eq!(
@@ -3196,3 +3199,184 @@ fn aoi_save_window_without_slot_assets_fails_by_name() {
         fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// `0x4227c6`/`0x422354`/`0x4228ec` through one gate: the ten
+/// `sav_c01..c10` page tabs page the hundred-slot table. A tab hit stores its
+/// index in `ground+0x34` (`0x4227c6`), a row press selects `page*10 + row`
+/// (`0x422354`, `work+0xc`) and the second press writes `dragon%02d.dat`
+/// with that zero-based number (`0x4228ec` passes `work+0xc` through
+/// `0x4491d8`).
+#[test]
+fn aoi_save_pages_switch_across_ten_page_tabs() {
+    let (dir, mut vm, mut host) = boot_to_office("office-save-pages", &[], false, false);
+    // The hundred-slot fixture: three occupied slots on pages 0, 1 and 9.
+    let block = synthetic_ground();
+    let file = SlotContainer::encode(&block).expect("encode a slot container");
+    {
+        let files = host.files();
+        let mut files = files.lock().unwrap();
+        for slot in [0usize, 15, 99] {
+            files.insert(format!("dragon.sav/dragon{slot:02}.dat"), file.clone());
+        }
+    }
+    let save_key = vm
+        .machine()
+        .office()
+        .expect("the Office task runs")
+        .bar()
+        .iter()
+        .find(|entry| entry.key == OfficeKey::Save)
+        .map(|entry| entry.extent)
+        .expect("the save key");
+    let (x, y) = rect_center(&save_key);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the ofc_c02 hit opens the save window");
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window opened");
+    assert_eq!(
+        save.tabs().len(),
+        crysirror_aoi::save::SLOT_PAGES,
+        "sav_c01..c10 are the ten page tabs"
+    );
+    assert_eq!(
+        save.slots().len(),
+        crysirror_aoi::save::SLOT_SLOTS,
+        "one page holds ten row frames"
+    );
+    assert!(
+        save.tabs()[1].x > save.tabs()[0].x,
+        "the tabs stack in creation order: {:?}",
+        save.tabs()
+    );
+    let occupancy = *save.occupancy();
+    assert_eq!(
+        occupancy.len(),
+        crysirror_aoi::save::SLOT_TOTAL,
+        "work+0x10..work+0x74 is one byte per slot"
+    );
+    assert!(
+        occupancy[0] && occupancy[15] && occupancy[99],
+        "the seeded slots are occupied"
+    );
+    assert!(
+        !occupancy[14] && !occupancy[16] && !occupancy[98],
+        "empty slots stay empty: {occupancy:?}"
+    );
+    // `0x4227c6`: a tab hit stores its index in ground+0x34.
+    let tab = save.tabs()[1];
+    let (x, y) = rect_center(&tab);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the page tab hit switches the page"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window stays open");
+    assert_eq!(save.page(), 1, "work+4 reloads ground+0x34");
+    assert_eq!(
+        vm.machine().ground().save_page(),
+        1,
+        "the page lives in the session ground block"
+    );
+    let tab = save.tabs()[9];
+    let (x, y) = rect_center(&tab);
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the tenth tab selects page 9");
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window stays open");
+    assert_eq!(save.page(), 9);
+    // `0x422354`: a row press selects `page*10 + row`.
+    let row = save.slots()[0];
+    let (x, y) = rect_center(&row);
+    assert_eq!(
+        vm.step(&mut host, press(x, y), 8)
+            .expect("the first row press selects slot 90"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .office()
+        .and_then(|office| office.save())
+        .expect("the save window stays open");
+    assert_eq!(save.slot(), Some(0), "work+8 is the page-local row");
+    assert_eq!(save.selected(), 90, "work+0xc is page*10 + row");
+    // The second press writes dragon90.dat (the zero-based page*10+row).
+    vm.step(&mut host, press(x, y), 8)
+        .expect("the second press confirms the save");
+    let written = host
+        .files()
+        .lock()
+        .unwrap()
+        .get("dragon.sav/dragon90.dat")
+        .cloned()
+        .expect("page 9 row 0 writes dragon90.dat");
+    let decoded = SlotContainer::decode(&written).expect("the written container decodes");
+    let saved = Ground::from_block(decoded.ground()).expect("the block image reads back");
+    assert_eq!(
+        saved.records(),
+        vm.machine().ground().records(),
+        "0x4228ec writes the live ground block"
+    );
+    assert_eq!(
+        vm.machine()
+            .office()
+            .and_then(|office| office.save())
+            .map(|save| save.occupancy()[90]),
+        Some(true),
+        "the hundred-byte occupancy table marks slot 90"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x421f23`/`0x422354`: a page outside the ten-page table fails by name —
+/// the slot path builder refuses the same index and a window opened on such a
+/// `ground+0x34` never draws a frame.
+#[test]
+fn aoi_save_page_out_of_range_fails_by_name() {
+    let error = crysirror_aoi::save::slot_entry(crysirror_aoi::save::SLOT_TOTAL)
+        .expect_err("slot 100 is outside the ten-page table");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("ten-page") && text.contains("100-slot"),
+        "{text}"
+    );
+
+    let dir = office_save_fixture("office-save-page-range", &[], false, false);
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut ground = Ground::default();
+    ground.set_save_page(crysirror_aoi::save::SLOT_PAGES as u32);
+    let live = ground.to_block().expect("the live block serialises");
+    let mut host = SaveHost::new();
+    let mut next = 1u32;
+    let error = match crysirror_aoi::native::SaveTask::open(
+        &mut host,
+        CLIENT,
+        &mount,
+        SaveMode::Save,
+        ground.save_page(),
+        live,
+        &mut next,
+    ) {
+        Ok(_) => panic!("a page outside the table must not open a window"),
+        Err(error) => error,
+    };
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("ground+0x34") && text.contains("page 10"),
+        "the failure names the page source: {text}"
+    );
+    assert!(
+        host.commands().is_empty(),
+        "no half-drawn window: {:?}",
+        host.commands()
+    );

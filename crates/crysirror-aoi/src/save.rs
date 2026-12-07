@@ -52,16 +52,25 @@ use crysirror_core::path::{Mount, VfsPath};
 /// Directory the slot files live in (`0x4491d8`: `dragon.sav\dragon%02d.dat`).
 pub const SLOT_DIRECTORY: &str = "dragon.sav";
 
-/// The ten slots `sav_%c01..c10` address (`0x421f23`).
+/// The ten rows one `GameSave` page shows (`0x421f23`: `page*0xa + i`).
 pub const SLOT_SLOTS: usize = 10;
 
+/// The ten page tabs `sav_%c01..c10` address (`0x4227c6`: a tab hit stores
+/// its index in `ground+0x34`).
+pub const SLOT_PAGES: usize = 10;
+
+/// One hundred slots: ten pages of ten rows. The occupancy bytes live at
+/// `work+0x10 .. work+0x74` (one per slot, before the `work+0x74` loaded
+/// flag) and `0x4228ec` writes `dragon%02d.dat` with `work+0xc = page*10+row`.
+pub const SLOT_TOTAL: usize = SLOT_PAGES * SLOT_SLOTS;
+
 /// Native file path of one slot (`dragon%02d.dat`), relative to the save
-/// namespace. The slot index is the `sav_%c01..c10` index, 0-based; the
-/// numbering the native `%02d` prints is not separately decoded.
+/// namespace. The slot index is `page*10 + row` (`0x422321`/`0x422354`),
+/// 0-based: `0x4228ec` prints `work+0xc` through `0x4491d8` unchanged.
 pub fn slot_entry(slot: usize) -> Result<String> {
     ensure!(
-        slot < SLOT_SLOTS,
-        "save slot {slot} is outside the ten-slot page"
+        slot < SLOT_TOTAL,
+        "save slot {slot} is outside the ten-page, {SLOT_TOTAL}-slot table"
     );
     Ok(format!("{SLOT_DIRECTORY}/dragon{slot:02}.dat"))
 }

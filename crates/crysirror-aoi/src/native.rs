@@ -1019,16 +1019,18 @@ impl SaveMode {
 /// the gap when a window opens (03.15 gate: the trade-off is named in-leaf).
 pub const SAVE_RETURN_MASK: u64 = 0x1002;
 
-/// `_AgsSpritePossSet(sav_%c01..c10)` (`0x421f23`): `(0x142, i*0x2b + 0x2a)`.
+/// `_AgsSpritePossSet(sav_%c11)` (`0x421e59`): the ten row sprites sit at
+/// `(0x142, i*0x2b + 0x2a)`. The frames are 312×132, so they overlap and the
+/// row stride is the only decoded row geometry: the adapter's touch band is
+/// one stride tall and as wide as the decoded frame.
 pub const SAVE_SLOT_X: i32 = 0x142;
 pub const SAVE_SLOT_Y: i32 = 0x2a;
 pub const SAVE_SLOT_STEP: i32 = 0x2b;
-/// Model positions of the window's non-slot sprites (native rectangle ❓):
-/// the `sav_a00`/`sav_a01` title pair, the `sav_%c11` row band and the
-/// `sav_%c12` footer.
+/// Model positions of the window's remaining sprites (native `EntrySp`
+/// auto-placement ❓): the `sav_a00`/`sav_a01` title pair, the `sav_%c12`
+/// confirm key and the `sav_%c00` background.
 pub const SAVE_TITLE_A: (i32, i32) = (0, 0);
 pub const SAVE_TITLE_B: (i32, i32) = (120, 0);
-pub const SAVE_ROWS: (i32, i32) = (8, 392);
 pub const SAVE_FOOTER: (i32, i32) = (500, 390);
 
 /// Where one decoded `GameSave` sprite is published.
@@ -1036,9 +1038,13 @@ pub const SAVE_FOOTER: (i32, i32) = (500, 390);
 enum SaveSpot {
     Title(i32),
     Background,
-    Slot(usize),
-    Rows,
-    Footer,
+    /// `sav_%c12` (`0x444d4`, button id 0x14 save / 0x15 load).
+    Confirm,
+    /// `sav_%c01..c10` (`work+0x444f4`): the ten page tabs; a hit stores its
+    /// index in `ground+0x34` (`0x4227c6`).
+    Tab(usize),
+    /// The ten `sav_%c11` row frames (`work+0x4451c`), at `(0x142, 0x2a + i*0x2b)`.
+    Row(usize),
 }
 
 impl SaveSpot {
@@ -1047,20 +1053,19 @@ impl SaveSpot {
             Self::Title(0) => SAVE_TITLE_A,
             Self::Title(_) => SAVE_TITLE_B,
             Self::Background => (0, 0),
-            Self::Slot(index) => (
-                SAVE_SLOT_X,
-                SAVE_SLOT_Y.saturating_add((index as i32).saturating_mul(SAVE_SLOT_STEP)),
-            ),
-            Self::Rows => SAVE_ROWS,
-            Self::Footer => SAVE_FOOTER,
+            Self::Confirm => SAVE_FOOTER,
+            // The tab and row positions are computed in the publishing loop:
+            // tabs stack along the top edge, rows use the static `0x421e59`
+            // positions.
+            Self::Tab(_) | Self::Row(_) => (0, 0),
         }
     }
 
     fn z(self) -> i32 {
         match self {
             Self::Background => 20,
-            Self::Slot(_) | Self::Rows => 21,
-            Self::Title(_) | Self::Footer => 22,
+            Self::Tab(_) | Self::Row(_) => 21,
+            Self::Title(_) | Self::Confirm => 22,
         }
     }
 }
@@ -1083,54 +1088,71 @@ pub enum SaveTick {
 ///
 /// The window decodes its sprites through the shared `aoi/iph` decoder (a
 /// missing entry fails by name before any node is published, so a window is
-/// never half drawn), keeps the `0x421f23` page/slot state and drives the
-/// slot files through [`crate::save::SlotContainer`] over
+/// never half drawn), keeps the `0x421f23` page/row/selected state and drives
+/// the slot files through [`crate::save::SlotContainer`] over
 /// `HostServices::storage(client)`.
 ///
-/// Two inputs stay adapter models because the native widgets are not decoded:
-/// a pointer press on a slot selects it, a second press confirms; the
-/// `+0x444d4`/`+0x444d0` key bindings (ids `0x14`/`0x15`/`0x16`) are not
-/// mapped beyond that.
+/// The ten `sav_%c01..c10` tabs page the hundred slots: a tab hit stores its
+/// index in `ground+0x34` (`0x4227c6`) and a row press selects
+/// `page*10 + row` (`0x422354`), which is the `dragon%02d.dat` number
+/// `0x4228ec` writes. A pointer press on a row selects it, a second press
+/// confirms; the `+0x444d4`/`+0x444d0` key bindings (ids `0x14`/`0x15`/`0x16`)
+/// are not mapped beyond that.
 pub struct SaveTask {
     mode: SaveMode,
-    /// `work+4`: the first page after the open's page -1 snapshot step.
-    page: i8,
-    /// `work+8`: the slot the last press selected.
+    /// `work+4`: the page cache; `0x421f23` reloads it from `ground+0x34`.
+    page: u8,
+    /// `work+8`: the page-local row the last press hit, -1 before any.
     slot: Option<u8>,
-    /// `work+0xc`: the selected slot, -2 before any selection.
+    /// `work+0xc`: the selected slot, `page*10 + row` (`0x422321`), -2 before
+    /// any selection.
     selected: i8,
-    /// `work+0x10+slot`: whether the slot file exists.
-    occupancy: [bool; crate::save::SLOT_SLOTS],
+    /// `work+0x10 .. work+0x74`: one byte per slot (`0` unprobed, the native
+    /// file probe leaves `1`/`-1`; the adapter keeps existence only).
+    occupancy: [bool; crate::save::SLOT_TOTAL],
     /// `work+0x78`: the `0x44450`-byte block a load confirm copies back. The
     /// page -1 step seeds it with the live ground block; selecting an occupied
     /// slot in the load window replaces it with the file's block.
     snapshot: Vec<u8>,
-    /// Decoded slot rectangles: the native `0x421f23` positions with the
-    /// decoded extents.
+    /// The ten row touch bands: the static `0x421e59` positions, the stride
+    /// tall and as wide as the decoded `sav_%c11` frame.
     slots: Vec<Rect>,
+    /// The ten page tabs `sav_%c01..c10` (`work+0x444f4`), stacked in creation
+    /// order along the top edge. The native `EntrySp` placement is not
+    /// decoded; this is the adapter's model (`0x4227c6` fixes the hit target,
+    /// not the geometry).
+    tabs: Vec<Rect>,
     /// Scene ids of the published sprites, removed at teardown.
     visuals: Vec<u32>,
 }
 
 impl SaveTask {
-    /// `0x421b10`: decode every required sprite, publish the window and read
-    /// the ten occupancy bytes.
+    /// `0x421b10`: decode every required sprite, publish the window and probe
+    /// the hundred occupancy bytes.
     ///
-    /// `sav_a00`, `sav_a01`, the background, the ten slots, the row band and
-    /// the footer are required: the copy must carry them or the window fails
-    /// by name (never an empty window). Each read goes through
-    /// `read_entry_candidates`, so both the gate text's bare spelling and the
-    /// retail archive's `.iph` spelling resolve; only when neither exists does
-    /// the failure name the design-gate entry. The page -1 step snapshots the
-    /// live ground block into `work+0x78` (`0x421f23`).
+    /// `sav_a00`/`sav_a01` (the close and delete keys), the background, the
+    /// `sav_%c12` confirm key, the ten page tabs `sav_%c01..c10` and ten
+    /// copies of the `sav_%c11` row frame are required: the copy must carry
+    /// them or the window fails by name (never an empty window). Each read
+    /// goes through `read_entry_candidates`, so both the gate text's bare
+    /// spelling and the retail archive's `.iph` spelling resolve; only when
+    /// neither exists does the failure name the design-gate entry. The
+    /// `ground.save_page()` value is the `work+4` page (`0x421f23` reads
+    /// `ground+0x34`); a page outside the ten-page table fails by name.
     pub fn open(
         host: &mut dyn HostServices,
         client: ClientId,
         mount: &Mount,
         mode: SaveMode,
+        page: u32,
         live_block: Vec<u8>,
         next_visual: &mut u32,
     ) -> Result<Self> {
+        ensure!(
+            (page as usize) < crate::save::SLOT_PAGES,
+            "0x421f23: ground+0x34 carries page {page}; the window holds {} pages",
+            crate::save::SLOT_PAGES
+        );
         ensure!(
             live_block.len() == crate::save::GROUND_BLOCK_LEN,
             "the page -1 snapshot takes the 0x44450 ground block, not {} bytes",
@@ -1141,11 +1163,13 @@ impl SaveTask {
             ("sav_a00".to_string(), SaveSpot::Title(0)),
             ("sav_a01".to_string(), SaveSpot::Title(1)),
             (format!("sav_{letter}00"), SaveSpot::Background),
-            (format!("sav_{letter}11"), SaveSpot::Rows),
-            (format!("sav_{letter}12"), SaveSpot::Footer),
+            (format!("sav_{letter}12"), SaveSpot::Confirm),
         ];
-        for slot in 0..crate::save::SLOT_SLOTS {
-            wanted.push((format!("sav_{letter}{:02}", slot + 1), SaveSpot::Slot(slot)));
+        for tab in 0..crate::save::SLOT_PAGES {
+            wanted.push((format!("sav_{letter}{:02}", tab + 1), SaveSpot::Tab(tab)));
+        }
+        for row in 0..crate::save::SLOT_SLOTS {
+            wanted.push((format!("sav_{letter}11"), SaveSpot::Row(row)));
         }
         // Decode before publishing anything: a missing or undecodable entry
         // fails the whole window by name, never a half-drawn frame.
@@ -1168,8 +1192,22 @@ impl SaveTask {
         }
         let mut visuals = Vec::with_capacity(decoded.len());
         let mut slots = Vec::with_capacity(crate::save::SLOT_SLOTS);
+        let mut tabs = Vec::with_capacity(crate::save::SLOT_PAGES);
+        let mut tab_x = 0i32;
         for (_, asset, width, height, spot) in decoded {
-            let (x, y) = spot.model_position();
+            let (x, y) = match spot {
+                // The tabs stack in creation order along the top edge.
+                SaveSpot::Tab(_) => {
+                    let x = tab_x;
+                    tab_x = tab_x.saturating_add(width as i32);
+                    (x, 0)
+                }
+                SaveSpot::Row(row) => (
+                    SAVE_SLOT_X,
+                    SAVE_SLOT_Y.saturating_add((row as i32).saturating_mul(SAVE_SLOT_STEP)),
+                ),
+                _ => spot.model_position(),
+            };
             let id = *next_visual;
             *next_visual += 1;
             let node = VisualNode {
@@ -1187,26 +1225,35 @@ impl SaveTask {
             };
             host.submit(client, &[Command::PutVisual { id, node }])?;
             visuals.push(id);
-            if let SaveSpot::Slot(_) = spot {
-                slots.push(Rect {
+            match spot {
+                SaveSpot::Tab(_) => tabs.push(Rect {
                     x,
                     y,
                     width,
                     height,
-                });
+                }),
+                SaveSpot::Row(_) => slots.push(Rect {
+                    x,
+                    y,
+                    width,
+                    // The 312×132 frames overlap; one stride is the touch band.
+                    height: SAVE_SLOT_STEP.unsigned_abs(),
+                }),
+                _ => {}
             }
         }
-        // `0x4228ec`/`0x408f3f` address `dragon.sav\dragon%02d.dat`; the
-        // occupancy bytes are the file existence in the save namespace with
-        // the read-only mount as fallback (`work+0x10+slot`).
+        // `0x4228ec`/`0x408f3f` address `dragon.sav\dragon%02d.dat` with
+        // `work+0xc = page*10 + row`; the occupancy bytes are the file
+        // existence in the save namespace with the read-only mount as
+        // fallback (`work+0x10+i2`).
         let storage = host.storage(client).ok();
-        let mut occupancy = [false; crate::save::SLOT_SLOTS];
-        for (slot, row) in occupancy.iter_mut().enumerate() {
+        let mut occupancy = [false; crate::save::SLOT_TOTAL];
+        for (slot, occupied) in occupancy.iter_mut().enumerate() {
             let path = crate::save::slot_path(slot)?;
             let in_storage = storage
                 .as_ref()
                 .is_some_and(|storage| storage.read(&path).is_ok());
-            *row = in_storage || mount.read(path.relative()).is_ok();
+            *occupied = in_storage || mount.read(path.relative()).is_ok();
         }
         host.append_log(
             client,
@@ -1215,12 +1262,13 @@ impl SaveTask {
         )?;
         Ok(Self {
             mode,
-            page: 0,
+            page: page as u8,
             slot: None,
             selected: -2,
             occupancy,
             snapshot: live_block,
             slots,
+            tabs,
             visuals,
         })
     }
@@ -1229,23 +1277,23 @@ impl SaveTask {
         self.mode
     }
 
-    /// `work+4`: the first page (the open's page -1 snapshot step ran).
-    pub fn page(&self) -> i8 {
+    /// `work+4`: the page the refresh reads from `ground+0x34`.
+    pub fn page(&self) -> u8 {
         self.page
     }
 
-    /// `work+8`: the slot the last press selected.
+    /// `work+8`: the page-local row the last press hit.
     pub fn slot(&self) -> Option<u8> {
         self.slot
     }
 
-    /// `work+0xc`: the selected slot, -2 before any selection.
+    /// `work+0xc`: the selected slot, `page*10 + row`, -2 before a selection.
     pub fn selected(&self) -> i8 {
         self.selected
     }
 
-    /// `work+0x10+slot`: whether the slot file exists.
-    pub fn occupancy(&self) -> &[bool; crate::save::SLOT_SLOTS] {
+    /// `work+0x10+i2`: whether slot `page*10 + row` exists.
+    pub fn occupancy(&self) -> &[bool; crate::save::SLOT_TOTAL] {
         &self.occupancy
     }
 
@@ -1254,18 +1302,23 @@ impl SaveTask {
         &self.snapshot
     }
 
-    /// The ten slot rectangles (native positions, decoded extents).
+    /// The ten row touch bands (`0x142`, `0x2a + i*0x2b`).
     pub fn slots(&self) -> &[Rect] {
         &self.slots
+    }
+
+    /// The ten page tabs `sav_%c01..c10` (`work+0x444f4`).
+    pub fn tabs(&self) -> &[Rect] {
+        &self.tabs
     }
 
     pub(crate) fn visuals(&self) -> &[u32] {
         &self.visuals
     }
 
-    /// The slot under the pointer (`_AoiRectHitPoss`: boundaries included).
-    fn hit(&self, x: i32, y: i32) -> Option<usize> {
-        self.slots.iter().position(|rect| {
+    /// A rectangle hit (`_AoiRectHitPoss`: boundaries included).
+    fn hit(rects: &[Rect], x: i32, y: i32) -> Option<usize> {
+        rects.iter().position(|rect| {
             x >= rect.x
                 && y >= rect.y
                 && x < rect.x.saturating_add(rect.width as i32)
@@ -1273,8 +1326,10 @@ impl SaveTask {
         })
     }
 
-    /// One frame of the window: return on `0x1002`, else a pointer press
-    /// selects the hit slot and a second press confirms it.
+    /// One frame of the window: return on `0x1002`; a press on a page tab
+    /// selects the page (`0x4227c6` stores it in `ground+0x34`), a press on a
+    /// row selects `page*10 + row` (`work+8`, recomputing `work+0xc`), and a
+    /// second press confirms that slot.
     ///
     /// A save confirm serialises the live ground block (`0x4228ec` passes
     /// `ground+0x33a0`, not `work+0x78`) and writes the container to the
@@ -1285,7 +1340,7 @@ impl SaveTask {
         host: &mut dyn HostServices,
         client: ClientId,
         mount: &Mount,
-        ground: &Ground,
+        ground: &mut Ground,
         input: &InputState,
     ) -> Result<SaveTick> {
         if input.trg() & SAVE_RETURN_MASK != 0 {
@@ -1295,12 +1350,31 @@ impl SaveTask {
             return Ok(SaveTick::Waiting);
         }
         let (x, y) = input.mouse();
-        let Some(index) = self.hit(x, y) else {
+        if let Some(tab) = Self::hit(&self.tabs, x, y) {
+            self.page = tab as u8;
+            ground.set_save_page(tab as u32);
+            if let Some(row) = self.slot {
+                let index = tab * crate::save::SLOT_SLOTS + row as usize;
+                self.selected = index as i8;
+                if self.mode == SaveMode::Load && self.occupancy[index] {
+                    self.snapshot = Self::read_slot(host, client, mount, index)?;
+                }
+            }
+            return Ok(SaveTick::Waiting);
+        }
+        let Some(row) = Self::hit(&self.slots, x, y) else {
             return Ok(SaveTick::Waiting);
         };
+        let index = (self.page as usize) * crate::save::SLOT_SLOTS + row;
+        ensure!(
+            index < crate::save::SLOT_TOTAL,
+            "0x422354: page {} row {row} addresses slot {index}; the ten-page table holds {}",
+            self.page,
+            crate::save::SLOT_TOTAL
+        );
+        self.slot = Some(row as u8);
         if usize::try_from(self.selected).ok() != Some(index) {
             self.selected = index as i8;
-            self.slot = Some(index as u8);
             if self.mode == SaveMode::Load && self.occupancy[index] {
                 self.snapshot = Self::read_slot(host, client, mount, index)?;
             }
@@ -1309,8 +1383,7 @@ impl SaveTask {
         if self.mode == SaveMode::Load {
             ensure!(
                 self.occupancy[index],
-                "0x422405: slot {} is empty; nothing is staged for 0x4228af",
-                index + 1
+                "0x422405: slot {index} is empty; nothing is staged for 0x4228af"
             );
             return Ok(SaveTick::Load {
                 block: self.snapshot.clone(),
@@ -1329,7 +1402,7 @@ impl SaveTask {
         let path = crate::save::slot_path(index)?;
         storage
             .write_atomic(&path, &file)
-            .with_context(|| format!("0x408d60: write slot {} ({})", index + 1, path.relative()))?;
+            .with_context(|| format!("0x408d60: write slot {index} ({})", path.relative()))?;
         self.occupancy[index] = true;
         Ok(SaveTick::Saved { slot: index as u8 })
     }
@@ -1352,15 +1425,14 @@ impl SaveTask {
             Some(bytes) => bytes,
             None => mount.read(path.relative()).with_context(|| {
                 format!(
-                    "0x408f3f: slot {} ({}) is in neither the save namespace nor the \
+                    "0x408f3f: slot {index} ({}) is in neither the save namespace nor the \
                      read-only mount",
-                    index + 1,
                     path.relative()
                 )
             })?,
         };
         let slot = crate::save::SlotContainer::decode(&file)
-            .with_context(|| format!("0x408f3f: slot {}", index + 1))?;
+            .with_context(|| format!("0x408f3f: slot {index}"))?;
         Ok(slot.ground().to_vec())
     }
 
@@ -1381,12 +1453,13 @@ impl SaveTask {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         mode: SaveMode,
-        page: i8,
+        page: u8,
         slot: Option<u8>,
         selected: i8,
-        occupancy: [bool; crate::save::SLOT_SLOTS],
+        occupancy: [bool; crate::save::SLOT_TOTAL],
         snapshot: Vec<u8>,
         slots: Vec<Rect>,
+        tabs: Vec<Rect>,
         visuals: Vec<u32>,
     ) -> Self {
         Self {
@@ -1397,6 +1470,7 @@ impl SaveTask {
             occupancy,
             snapshot,
             slots,
+            tabs,
             visuals,
         }
     }

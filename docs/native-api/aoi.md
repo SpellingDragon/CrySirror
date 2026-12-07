@@ -811,19 +811,39 @@ button bar below.
 ### GameSave task and slot files (static)
 
 `0x421b10(arg)`: `arg != 0` is the save window (reads `'c'`), `arg == 0` the
-load window (`'b'`) at `0x421be2`. Sprites: `sav_a00` 120×93, `sav_a01`
-104×93, `sav_c00`/`sav_b00` 640×480, `sav_%c12` 140×90, ten slots
-`sav_%c01..c10` 30×96 at `(0x142, i*0x2b + 0x2a)`, ten rows `sav_%c11`
-312×132; the confirm key is bound at `+0x444d4` (id `0x14` save / `0x15`
-load), cancel at `+0x444d0` (id `0x16`). State: `work+4` page (initial -1),
-`work+8` slot, `work+0xc` selected slot (initial -2), `work+0x10+slot`
-occupancy byte, `work+0x74` loaded flag. Page -1 builds the slot header via
-`0x43a468` and snapshots the `0x11114` dwords of `ground+0x33a0` into
-`work+0x78`. Return: `_AgsKeyTrg & 0x1002` (`0x42275f`; SystemWnd uses the
-same mask at `0x4244b2`).
+load window (`'b'`) at `0x421be2`. Sprites (`0x421b66` init): background
+`sav_%c00.iph` 640×480 (painted into the 640×480 territory);
+`sav_a00.iph` 120×93 → `work+0x444cc` (close key);
+`sav_a01.iph` 104×93 → `work+0x444d0` (delete key, id `0x16`);
+`sav_%c12.iph` 140×90 → `work+0x444d4` (confirm key, id `0x14` save /
+`0x15` load); ten page tabs `sav_%c01..c10.iph` 30×96 → `work+0x444f4+i*4`;
+ten row frames `sav_%c11.iph` 312×132 → `work+0x4451c+i*4`, each
+`_AgsSpritePossSet(sprite, 0x142, i*0x2b + 0x2a)` (`0x421e59`). The frames
+overlap (stride `0x2b` < height 132), so one stride is the row hit band.
+
+State (`0x421f23` refresh): `work+4` page (init -1, reloaded from
+`ground+0x34`), `work+8` page-local row (init -1), `work+0xc` selected slot
+= `page*10 + row` (init -2, `0x422321`/`0x422354`), `work+0x10..work+0x74`
+one occupancy byte per slot (100 bytes: `0` unprobed, `1` file exists,
+`0xff` probed missing), `work+0x74` loaded flag. The refresh probes each slot
+of the current page with `dragon.sav\dragon%02d.dat` (`0x449288`, the slot
+number is `page*10+i`) and stages the file into `work+0x78` through
+`0x408f3f`; `0x43a468` builds the timestamp text. `0x422739` polls
+`_MTaskAgsexButtonRun`: a page-tab hit stores its index in `ground+0x34`
+(`0x4227c6`, page index 0..9), a row hit stores `work+8`, and the refresh
+recomputes `work+0xc`; the confirm key chains `0x4228ec` (save, or a
+`0x422a37` message box when `work+0x74 == 0`) or `0x4228af` (load), the
+delete key asks through `0x422a66` and `DeleteFileA` (`0x4422e8`), and
+`0x444cc` frees the window. Return: `_AgsKeyTrg & 0x1002` (`0x42275f`; the
+handler simulates a hit on `0x444cc`); SystemWnd uses the same mask at
+`0x4244b2`.
 
 Slot files are `dragon.sav\dragon%02d.dat` (`0x4491d8`). Save `0x4228ec`
-calls `0x408d60(name, ground+0x33a0, 0x44450)`; load of a selected slot
+stores `_AgsTaskGroundWorkGet()+0xc` (a play counter, mod `0x5f5e100`) into
+`ground+0x46e2c`/`+0x46e30`, writes `ground+0x38 = work+0xc` (the last saved
+slot), sprintf's the name with `work+0xc` and calls
+`0x408d60(name, ground+0x33a0, 0x44450)`, then clears the written slot's
+occupancy byte and invalidates `work+4`/`work+0xc`. Load of a selected slot
 `0x422405` calls `0x408f3f(name, work+0x78, 0x44450)`; confirm `0x4228af`
 copies `work+0x78` back into `ground+0x33a0`, frees the child tasks and runs
 `GameStart(0)`.
