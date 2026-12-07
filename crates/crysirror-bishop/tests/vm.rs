@@ -17,6 +17,7 @@
 //! tables; the 02.10d/02.10e anchors decode the bytecode program, execute its
 //! label markers and refuse every unproven opcode by name.
 
+use crysirror_bishop::image::EyecatchTimeline;
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_script_pack};
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
@@ -3243,94 +3244,320 @@ fn bishop_bsx_boot_path_reaches_title_entries() {
     assert_eq!(program.label_closure(5).unwrap(), BTreeSet::from([5, 6]));
 }
 
-/// A `0x12`-shaped mov code block at retail offsets 0xd8c..0xdcc, padded so
-/// the `boot`/`boot_end`/`title` entries keep the sample's code offsets.
-fn retail_boot_prefix() -> Vec<u8> {
-    let mut code = vec![0u8; 0xeff];
+/// The retail `boot` body at its measured code offsets (0xd8c..0xf48): the
+/// marker, `mov engine,-1`, the `0x08 boot_end` guard, and then
+/// `0x1e(black,1) 0x27(1,5) 0x1e(warning,1) 0x27(26,20) 0x35(0,150)
+/// 0x1e(black,1) 0x27(1,10)`, the `boot_end` body `0x1e(black,1) 0x27(0,0)`
+/// and the `title` body (three variable movs, the staged `title` name, `0x37`).
+fn retail_boot_body() -> Vec<u8> {
+    let mut code = vec![0u8; 0xf48];
     let put_at = |code: &mut Vec<u8>, at: usize, bytes: &[u8]| {
         code[at..at + bytes.len()].copy_from_slice(bytes);
     };
     put_at(&mut code, 0xd8c, &marker(0));
-    // mov engine, -1  (0xd91)
+    // mov engine, -1  (0xd91); 0x08 boot_end (0xda3)
     put_at(&mut code, 0xd91, &mov18(2, 0, 0, 0xFFFF_FFFF));
-    // 0x08 boot_end   (0xda3)
     put_at(&mut code, 0xda3, &operand(0x08, 1));
-    // mov arg1, name[1]; mov arg2, 1   (0xda8, 0xdba)
-    put_at(&mut code, 0xda8, &mov18(4, 1, 1, 1));
+    // 0x1e(black, 1)  (0xda8..0xdcc)
+    put_at(&mut code, 0xda8, &mov18(4, 1, 1, 0));
     put_at(&mut code, 0xdba, &mov18(4, 2, 0, 1));
-    // 0x1e: the first single-byte command (0xdcc)
     code[0xdcc] = 0x1E;
+    // 0x27(1, 5)  (0xdcd..0xdf1)
+    put_at(&mut code, 0xdcd, &mov18(4, 1, 0, 1));
+    put_at(&mut code, 0xddf, &mov18(4, 2, 0, 5));
+    code[0xdf1] = 0x27;
+    // 0x1e(warning, 1)  (0xdf2..0xe16)
+    put_at(&mut code, 0xdf2, &mov18(4, 1, 1, 1));
+    put_at(&mut code, 0xe04, &mov18(4, 2, 0, 1));
+    code[0xe16] = 0x1E;
+    // 0x27(26, 20)  (0xe17..0xe3b)
+    put_at(&mut code, 0xe17, &mov18(4, 1, 0, 26));
+    put_at(&mut code, 0xe29, &mov18(4, 2, 0, 20));
+    code[0xe3b] = 0x27;
+    // 0x35(0, 150)  (0xe3c..0xe60)
+    put_at(&mut code, 0xe3c, &mov18(4, 1, 0, 0));
+    put_at(&mut code, 0xe4e, &mov18(4, 2, 0, 150));
+    code[0xe60] = 0x35;
+    // 0x1e(black, 1)  (0xe61..0xe85)
+    put_at(&mut code, 0xe61, &mov18(4, 1, 1, 0));
+    put_at(&mut code, 0xe73, &mov18(4, 2, 0, 1));
+    code[0xe85] = 0x1E;
+    // 0x27(1, 10)  (0xe86..0xeaa), then boot_end and its body.
+    put_at(&mut code, 0xe86, &mov18(4, 1, 0, 1));
+    put_at(&mut code, 0xe98, &mov18(4, 2, 0, 10));
+    code[0xeaa] = 0x27;
     put_at(&mut code, 0xeab, &marker(1));
+    put_at(&mut code, 0xeb0, &mov18(4, 1, 1, 0));
+    put_at(&mut code, 0xec2, &mov18(4, 2, 0, 1));
+    code[0xed4] = 0x1E;
+    put_at(&mut code, 0xed5, &mov18(4, 1, 0, 0));
+    put_at(&mut code, 0xee7, &mov18(4, 2, 0, 0));
+    code[0xef9] = 0x27;
+    // title (0xefa): three variable movs, the staged name, 0x37 at 0xf47.
     put_at(&mut code, 0xefa, &marker(2));
+    put_at(&mut code, 0xeff, &mov18(3, 0xa1, 0, 0));
+    put_at(&mut code, 0xf11, &mov18(3, 0xa2, 0, 0));
+    put_at(&mut code, 0xf23, &mov18(3, 0, 0, 0xFFFF_FFFF));
+    put_at(&mut code, 0xf35, &mov18(4, 1, 1, 2));
+    code[0xf47] = 0x37;
     code
 }
 
-/// Anchor: the retail boot prefix advances from the refused `0x12` mov through
-/// the `0x08` guard over its block to the first single-byte command, and the
-/// anchor string names the position and the stop:
-/// `bishop_bsx_boot_reaches=boot:0xdcc:0x1e`.
+/// Anchor: the retail boot body executes its five commands under the declared
+/// mapping — `0x1E` starts the named object's mounted timeline, `0x27`/`0x35`
+/// wait on its frame clock — then falls through `boot_end` into the `title`
+/// body and stops at the `0x37` named form:
+/// `bishop_bsx_boot_reaches=title:0xf47:0x37`.
 #[test]
-fn bishop_bsx_boot_reaches_the_command_boundary() {
+fn bishop_bsx_boot_reaches_title() {
+    /// `define.bsa`'s `eyecatch_black.txt` shape (fps 29.97, frames 0–150,
+    /// opacity 0 → 100); `interval_ms()` rounds to 33 ms.
+    const BLACK: &str = concat!(
+        "<layer fps=\"29.97\" begin=\"0\" end=\"150\" continue=\"true\">\n",
+        "\t<frame no=\"0\" opacity=\"0\" pos=\"512 384\"/>\n",
+        "\t<frame no=\"135\" opacity=\"0\"/>\n",
+        "\t<frame no=\"150\" opacity=\"100\"/>\n",
+        "</layer>\n"
+    );
     let labels = [("boot", 0xd8c), ("boot_end", 0xeab), ("title", 0xefa)];
+    let variables: Vec<String> = (0..163).map(|id| format!("#v{id}")).collect();
+    let variable_refs: Vec<&str> = variables.iter().map(String::as_str).collect();
     let pack = build_program_with_tables(
         b"3.3",
-        &retail_boot_prefix(),
+        &retail_boot_body(),
         &labels,
+        &["black", "warning", "title"],
+        &variable_refs,
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine.mount_eyecatch(
+        "black",
+        EyecatchTimeline::parse(BLACK.as_bytes()).expect("the black timeline parses"),
+    );
+    machine.mount_eyecatch(
+        "warning",
+        EyecatchTimeline::parse(BLACK.as_bytes()).expect("the warning fixture parses"),
+    );
+    assert_eq!(machine.eyecatch(), None, "nothing plays before the script");
+
+    // The boot tick runs `boot.lua` and opens the program, then yields one
+    // machine frame; the program itself starts on the next tick.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the boot script runs and the program opens"),
+        VmYield::WaitUntil(NOW + 16)
+    );
+    host.now = NOW + 16;
+
+    // Tick 1: marker, mov, guard, the two argument movs and 0x1e at 0xdcc
+    // start the black playback; 0x27 at 0xdf1 yields its 5-frame wait.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the first command block runs"),
+        VmYield::WaitUntil(NOW + 16 + 5 * 33)
+    );
+    assert_eq!(machine.pc(), 0xdf2, "the wait is consumed once (pc past it)");
+    assert_eq!(machine.current_label(), Some(0), "the guard stays in boot");
+    assert_eq!(machine.script_engine(), Some(ScriptValue::Integer(-1)));
+    let playback = machine.eyecatch().expect("0x1e started the black track");
+    assert_eq!(playback.object(), "black");
+    assert_eq!(playback.mode(), 1);
+    assert_eq!(playback.frame(), 0);
+    assert_eq!(playback.opacity(), Some(0));
+    assert_eq!(playback.pos(), Some((512, 384)));
+    let wait = machine.last_wait().expect("0x27 recorded its wait");
+    assert_eq!((wait.op, wait.mode, wait.frames), (0x27, 1, 5));
+    assert_eq!(wait.until_ms, NOW + 16 + 5 * 33);
+
+    // Tick 2 (deadline reached): the black playback is on frame 5, then
+    // 0x1e(warning, 1) replaces it and 0x27(26, 20) waits 20 frames.
+    host.now = NOW + 16 + 5 * 33;
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the second wait yields"),
+        VmYield::WaitUntil(NOW + 16 + 5 * 33 + 20 * 33)
+    );
+    assert_eq!(machine.pc(), 0xe3c);
+    let playback = machine.eyecatch().expect("0x1e started the warning track");
+    assert_eq!((playback.object(), playback.mode()), ("warning", 1));
+    assert_eq!(playback.frame(), 0);
+
+    // Tick 3: 0x35(0, 150) waits exactly the black timeline's 150 frames.
+    host.now += 20 * 33;
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the 0x35 wait yields"),
+        VmYield::WaitUntil(NOW + 16 + 5 * 33 + 20 * 33 + 150 * 33)
+    );
+    assert_eq!(machine.pc(), 0xe61);
+    let playback = machine.eyecatch().expect("the warning track still plays");
+    assert_eq!(playback.frame(), 20, "the tick advanced it 20 frames");
+    let wait = machine.last_wait().expect("0x35 recorded its wait");
+    assert_eq!((wait.op, wait.mode, wait.frames), (0x35, 0, 150));
+
+    // Tick 4: the wait completed; 0x1e(black, 1) restarts black and
+    // 0x27(1, 10) waits 10 frames.
+    host.now += 150 * 33;
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the black restart and its wait"),
+        VmYield::WaitUntil(host.now + 10 * 33)
+    );
+    assert_eq!(machine.pc(), 0xeab);
+    let playback = machine.eyecatch().expect("black restarted");
+    assert_eq!((playback.object(), playback.frame()), ("black", 0));
+
+    // Tick 5: boot_end's 0x1e(black, 1) restarts black again and 0x27(0, 0)
+    // yields a zero-frame wait (the deadline is the current tick).
+    host.now += 10 * 33;
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the boot_end wait yields"),
+        VmYield::WaitUntil(host.now)
+    );
+    assert_eq!(machine.pc(), 0xefa);
+    assert_eq!(machine.current_label(), Some(1), "boot_end executed");
+    let wait = machine.last_wait().expect("the boot_end wait");
+    assert_eq!((wait.op, wait.mode, wait.frames), (0x27, 0, 0));
+
+    // Tick 6: the title body's four movs execute and 0x37 stops by name.
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("the 0x37 effect stays undecoded"),
+    );
+    assert!(text.contains("opcode 0x37"), "{text}");
+    assert!(text.contains("pc 0xf47"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert_eq!(machine.pc(), 0xf47, "a refused instruction does not advance");
+    assert_eq!(machine.current_label(), Some(2), "the title marker executed");
+    assert_eq!(machine.script_variable(0xa1), Some(ScriptValue::Integer(0)));
+    assert_eq!(machine.script_variable(0xa2), Some(ScriptValue::Integer(0)));
+    assert_eq!(machine.script_variable(0), Some(ScriptValue::Integer(-1)));
+    assert_eq!(
+        machine.script_argument(1),
+        Some(ScriptValue::Name(2)),
+        "the staged title name"
+    );
+
+    let reached = format!(
+        "bishop_bsx_boot_reaches={}:0x{:x}:0x{:02x}",
+        machine
+            .program()
+            .unwrap()
+            .label(machine.current_label().unwrap())
+            .unwrap()
+            .name,
+        machine.pc(),
+        machine.program().unwrap().code()[machine.pc()]
+    );
+    assert_eq!(reached, "bishop_bsx_boot_reaches=title:0xf47:0x37");
+}
+
+/// The declared mapping's negative edges: the playback samples the track on
+/// the owner clock (opacity 100 and the held position on the last frame), an
+/// object without a mounted track plays with no keyframes instead of failing,
+/// and a `0x27` with an unwritten argument register is refused by name.
+#[test]
+fn bishop_bsx_eyecatch_sampling_and_named_edges() {
+    const BLACK: &str = concat!(
+        "<layer fps=\"29.97\" begin=\"0\" end=\"150\" continue=\"true\">\n",
+        "\t<frame no=\"0\" opacity=\"0\" pos=\"512 384\"/>\n",
+        "\t<frame no=\"135\" opacity=\"0\"/>\n",
+        "\t<frame no=\"150\" opacity=\"100\"/>\n",
+        "</layer>\n"
+    );
+    // 0x1e(black, 1) then 0x35(0, 0) so the tick ends on a wait, while the
+    // playback stays observable across later ticks. The trailing mov keeps the
+    // stream open, so a zero-budget tick is a budget yield, not a halt.
+    let mut code = marker(0);
+    code.extend(mov18(4, 1, 1, 0));
+    code.extend(mov18(4, 2, 0, 1));
+    code.push(0x1E);
+    code.extend(mov18(4, 1, 0, 0));
+    code.extend(mov18(4, 2, 0, 0));
+    code.push(0x35);
+    code.extend(mov18(4, 1, 0, 7));
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &["black"], &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine.mount_eyecatch(
+        "black",
+        EyecatchTimeline::parse(BLACK.as_bytes()).expect("the black timeline parses"),
+    );
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("boot opens the program");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("0x1e executes"),
+        VmYield::WaitUntil(NOW)
+    );
+    assert_eq!(machine.pc(), 79, "the whole block runs in one tick");
+
+    // The owner clock is the timeline clock: 150 frames after the start.
+    host.now += 150 * 33;
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 0)
+            .expect("a zero budget only samples"),
+        VmYield::BudgetExhausted
+    );
+    let playback = machine.eyecatch().expect("the playback survives the tick");
+    assert_eq!(playback.frame(), 150);
+    assert_eq!(playback.opacity(), Some(100), "the last keyframe value");
+    assert_eq!(playback.pos(), Some((512, 384)), "one position key holds");
+    assert!(playback.finished(), "the track ends on its last frame");
+
+    // An object without a mounted track is a measured state, not an error.
+    let mut code = marker(0);
+    code.extend(mov18(4, 1, 1, 1));
+    code.extend(mov18(4, 2, 0, 1));
+    code.push(0x1E);
+    let pack = build_program_with_tables(
+        b"3.3",
+        &code,
+        &[("boot", 0)],
         &["black", "warning"],
         &[],
     );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
     machine
         .step(&mut host, InputFrame::default(), 4_096)
-        .expect("the boot script runs and the program opens");
-    assert_eq!(machine.pc(), 0xd8c);
-    assert_eq!(machine.current_label(), Some(0));
+        .expect("boot opens the program");
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("0x1e executes for an unmounted object");
+    let playback = machine.eyecatch().expect("the playback exists");
+    assert_eq!(playback.object(), "warning");
+    assert!(playback.track().is_none());
+    assert_eq!(playback.opacity(), None);
+    assert_eq!(playback.pos(), None);
 
-    // marker(0xd8c), mov(0xd91), guard(0xda3), mov(0xda8), mov(0xdba)
-    for expected in [0xd91usize, 0xda3, 0xda8, 0xdba, 0xdcc] {
-        assert_eq!(
-            machine
-                .step(&mut host, InputFrame::default(), 1)
-                .expect("the measured forms execute"),
-            VmYield::BudgetExhausted
-        );
-        assert_eq!(machine.pc(), expected);
-    }
-    assert_eq!(machine.current_label(), Some(0), "the guard stays in boot");
-    assert_eq!(machine.script_engine(), Some(ScriptValue::Integer(-1)));
-    assert_eq!(machine.script_argument(1), Some(ScriptValue::Name(1)));
-    assert_eq!(machine.script_argument(2), Some(ScriptValue::Integer(1)));
-    assert_eq!(
-        machine.program().unwrap().name(1),
-        Some("warning"),
-        "the name operand resolves in the descriptor 2/3 table"
-    );
-
+    // 0x27 with no staged arguments stops by name before the mapping runs.
+    let mut code = marker(0);
+    code.push(0x27);
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("boot opens the program");
     let text = error_text(
         &machine
-            .step(&mut host, InputFrame::default(), 1)
-            .expect_err("the command family's effect stays undecoded"),
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect_err("the unwritten argument register is refused"),
     );
-    assert!(text.contains("opcode 0x1e"), "{text}");
-    assert!(text.contains("pc 0xdcc"), "{text}");
-    assert!(text.contains("engine-command"), "{text}");
-    assert!(text.contains("2 argument register(s)"), "{text}");
-    assert!(
-        text.contains("arg1 = name[1] `warning`"),
-        "the first argument is the name the preceding mov wrote: {text}"
-    );
-    assert!(text.contains("arg2 = 1"), "{text}");
-    assert!(text.contains("different opcode space"), "{text}");
+    assert!(text.contains("pc 0x5"), "{text}");
+    assert!(text.contains("argument register 1"), "{text}");
+    assert!(text.contains("before any 0x12 mov wrote it"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
-    assert_eq!(machine.pc(), 0xdcc, "a refused instruction does not advance");
-
-    let reached = format!(
-        "bishop_bsx_boot_reaches={}:0x{:x}:0x{:02x}",
-        "boot",
-        machine.pc(),
-        machine.program().unwrap().code()[machine.pc()]
-    );
-    assert_eq!(reached, "bishop_bsx_boot_reaches=boot:0xdcc:0x1e");
+    assert_eq!(machine.pc(), 5, "a refused instruction does not advance");
 }
 
 /// Anchor: the retail `title` body (0xeff..0xf47) executes its four `0x12`
@@ -3507,12 +3734,12 @@ fn bishop_bsx_unproven_operator_fails_by_name() {
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     let mut flow = marker(0);
-    flow.push(0x1E);
+    flow.push(0x1F);
     let text = refused_bytecode(flow);
-    assert!(text.contains("opcode 0x1e"), "{text}");
+    assert!(text.contains("opcode 0x1f"), "{text}");
     assert!(text.contains("pc 0x5"), "{text}");
     assert!(text.contains("engine-command"), "{text}");
-    assert!(text.contains("2 argument register(s)"), "{text}");
+    assert!(text.contains("4 argument register(s)"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     // 0x39 is a command form with no sample site: the refusal says so instead
@@ -3634,32 +3861,35 @@ fn bishop_bsx_jump_moves_to_the_operand_offset() {
     assert_eq!(machine.current_label(), Some(1));
 }
 
-/// Anchor (α⁻): the compact engine command names its measured argument
-/// registers and the values the preceding movs wrote, then refuses the effect.
+/// Anchor (α⁻): a refused compact command names its measured argument
+/// registers and the values the preceding movs wrote. `0x1F` stays refused (it
+/// is outside the declared `0x1E`/`0x27`/`0x35` mapping).
 #[test]
 fn bishop_bsx_command_names_its_measured_arguments() {
     let mut code = marker(0);
-    // arg1 = name[0] "black"; arg2 = 5 (integer); 0x27 is a two-argument
+    // arg1 = name[0] "black"; arg2..arg4 = integers; 0x1F is a four-argument
     // command in the measured arity table.
     code.extend(mov18(4, 1, 1, 0));
     code.extend(mov18(4, 2, 0, 5));
-    code.push(0x27);
+    code.extend(mov18(4, 3, 0, 1));
+    code.extend(mov18(4, 4, 0, 2));
+    code.push(0x1F);
     let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &["black"], &[]);
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
     machine
         .step(&mut host, InputFrame::default(), 4_096)
         .expect("the program boots");
     machine
-        .step(&mut host, InputFrame::default(), 3)
-        .expect("the marker and the two movs execute");
+        .step(&mut host, InputFrame::default(), 5)
+        .expect("the marker and the four movs execute");
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 1)
             .expect_err("the command effect stays undecoded"),
     );
-    assert!(text.contains("opcode 0x27"), "{text}");
+    assert!(text.contains("opcode 0x1f"), "{text}");
     assert!(text.contains("engine-command"), "{text}");
-    assert!(text.contains("2 argument register(s)"), "{text}");
+    assert!(text.contains("4 argument register(s)"), "{text}");
     assert!(text.contains("arg1 = name[0] `black`"), "{text}");
     assert!(text.contains("arg2 = 5"), "{text}");
     assert!(text.contains("different opcode space"), "{text}");

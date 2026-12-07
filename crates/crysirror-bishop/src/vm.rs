@@ -68,8 +68,33 @@
 //!   `4×v2+v1+6` operands (37,000 sites) while record `0x1D` is CLC at handler
 //!   0x754E46, and this stream's `0x12` is a typed mov while record `0x12` is
 //!   the string-op handler 0x754950. The command table is not in the readable
-//!   image (magic/length-table/`bsxx` strings all 0 hits in `kkmp.final.bin`),
-//!   so every command is refused by name with its measured arguments.
+//!   image (the unpacked `kkmp.final.bin` carries no `bsxx`/`BSXScript`
+//!   constant and no 0x42-entry opcode table; the only dispatch tables in the
+//!   clean region belong to the record VM, the RTL and the expression lexer).
+//!   Three commands are executed under a **declared mapping** (module §
+//!   "Compact command mapping"): `0x1E` starts the named object's animation
+//!   track (its `eyecatch_<name>.txt` keyframe timeline when one is mounted),
+//!   and `0x27`/`0x35` wait a frame count. The rest stay refused by name with
+//!   their measured arguments.
+//! - `0x1E(name, mode)` is the one command the shipped data ties to a decoded
+//!   asset family: all 5,177 sites carry a descriptor 2/3 name (`black`,
+//!   `warning`, …), and `black`/`bar`/`logo` resolve to `eyecatch_*.txt`
+//!   keyframe timelines in `define.bsa`. The corpus measures the argument
+//!   domains (arg1 always a name; arg2 in `{1, 2, 11, 16, 17, …}`, 16 at 2,106
+//!   of 5,177 sites). The timeline sampling is [`crate::image::EyecatchTimeline`];
+//!   the object→track catalog is installed through [`Machine::mount_eyecatch`],
+//!   because nothing in the readable program names a `define.bsa` mount.
+//! - `0x27` (7,036 sites) and `0x35` (28 sites) both carry two integer
+//!   arguments and sit at statement boundaries; their dominant pairs are
+//!   `(1,5)` (5,153 sites) and, in `boot`, `(0,150)` — 150 is exactly
+//!   `eyecatch_black.txt`'s last frame. Executed as a **frame wait** of the
+//!   second argument on the active timeline's frame clock (module § "Compact
+//!   command mapping"); the first argument is recorded but unassigned.
+//! - `0x37` (26 sites) carries one name argument: the engine-entry bodies end
+//!   on it (`title` → `title`, `opening` → `op`, `staffroll` → `staffroll`,
+//!   `map_main` → `custom map`) and the `eyecatch_*` blocks use expression
+//!   strings (`is animeted #result , 1`, `random bg`, `ActionType1`). No
+//!   effect is decoded, so it stays the named stop.
 //! - every other opcode is refused by name with its code offset and the
 //!   `SATD-bishop-bsx-semantics` key: the other 18-byte operators
 //!   (`0x0C`–`0x11`/`0x13`–`0x19`/`0x3A`–`0x3C`), `0x1A`–`0x1C`/`0x3D`, the
@@ -88,6 +113,35 @@
 //! undecoded (`SATD-bishop-subset-arrival`), so the adapter selects the start
 //! label and the `title`/`opening` entries by their exact names through
 //! [`Machine::entry`]/[`Machine::enter`].
+//!
+//! ## Compact command mapping (`0x1E`/`0x27`/`0x35`, declared)
+//!
+//! The command table is not in the readable image, so the three wired
+//! commands run under a **declared mapping** — an adapter decision labelled as
+//! such, pinned by tests, never presented as an observed engine effect. What
+//! the sample does fix:
+//!
+//! | Fact | Measure |
+//! | --- | --- |
+//! | `0x1E` arg1 | a descriptor 2/3 name at every one of 5,177 sites |
+//! | `0x1E` arg2 | integer; `16` ×2,106, `1` ×1,879, `2` ×1,036, `11`/`17` … |
+//! | `0x27` args | integer pairs; `(1,5)` ×5,153, `(0,0)` ×1,513, `(1,3)` ×364, `(25,3)` ×355, `(26,20)` ×1, `(1,10)` ×5 |
+//! | `0x35` args | integer pairs; `(1,0)` ×13 (all `*_replay_begin`), `(0,5)` ×7, `(2,1)` ×7, `(0,150)` ×1 (`boot`) |
+//! | `boot` sequence | `0x1e(black,1) 0x27(1,5) 0x1e(warning,1) 0x27(26,20) 0x35(0,150) 0x1e(black,1) 0x27(1,10)`; `boot_end` `0x1e(black,1) 0x27(0,0)` |
+//! | `black` cross-reference | `eyecatch_black.txt`: fps 29.97, frames 0–150, opacity 0→100 |
+//!
+//! The declared reading: `0x1E` attaches the named object's animation track
+//! and starts it at the track's first frame (objects without a mounted track
+//! play nothing — the corpus names 18,209 objects but `define.bsa` carries 15
+//! `eyecatch_*.txt` tracks, so "no track" is a measured state, not an error);
+//! `0x27`/`0x35` wait their second argument in frames of the active timeline
+//! clock (the machine frame constant when none plays). `boot`'s `0x35(0,150)`
+//! therefore waits exactly the black timeline's 150 frames (4,950 ms at
+//! 29.97 fps). What stays undeclared: what the leading integers select, why
+//! two wait opcodes exist, and how the sampled opacity/position reach a
+//! screen — the machine exposes the per-frame samples ([`EyecatchPlayback`]),
+//! and no `Command` visual is fabricated (the shared `Visual` enum has no
+//! solid/alpha rectangle). All of it stays under `SATD-bishop-bsx-semantics`.
 //!
 //! ## Enigma record VM (design §02.10.6; record form from §02.10.5)
 //!
@@ -205,6 +259,7 @@
 //! `SATD-bishop-unit-entries`/`-parameters`/`-input` the rewrite's provisional
 //! entry surface.
 
+use crate::image::EyecatchTimeline;
 use crate::script::{BsxInstruction, BsxLabel, BsxProgram, MARKER};
 use crate::units::{UNITS, Unit, Units};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -237,7 +292,6 @@ pub const BOOT_LABEL: &str = "boot";
 pub const CANVAS: [u32; 2] = [1024, 768];
 
 /// A frame boundary between the boot script and the scene flow.
-const FRAME_MS: u64 = 16;
 const LOAD_EXSCRIPT: u32 = 0;
 const OUTPUT_DATA: u32 = 1;
 const INPUT_DATA: u32 = 2;
@@ -337,6 +391,77 @@ struct ScriptStore {
 /// The argument-register count: `0x12` destination kind 4 ids span 1..=4.
 const SCRIPT_ARGUMENT_REGISTERS: usize = 4;
 
+/// The frame clock declared for `0x27`/`0x35` waits when no timeline plays.
+/// It is the machine's own tick constant, not an observed engine rate.
+const FRAME_MS: u64 = 16;
+
+/// One `0x1E` playback: the named object's animation track.
+///
+/// The declared mapping (module § "Compact command mapping"): the track starts
+/// at its first frame and is sampled by owner ticks against the document's
+/// own clock. The engine's use of the trailing `continue` flag is not decoded,
+/// so nothing loops; the playback holds its last frame and reports
+/// [`EyecatchPlayback::finished`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EyecatchPlayback {
+    object: String,
+    mode: i32,
+    track: Option<Arc<EyecatchTimeline>>,
+    started_ms: u64,
+    frame: u32,
+    finished: bool,
+}
+
+impl EyecatchPlayback {
+    /// The object name the `0x1E` name argument carried.
+    pub fn object(&self) -> &str {
+        &self.object
+    }
+
+    /// The `0x1E` second argument, recorded; what it selects is undecoded.
+    pub fn mode(&self) -> i32 {
+        self.mode
+    }
+
+    /// The mounted keyframe track, when the object has one.
+    pub fn track(&self) -> Option<&EyecatchTimeline> {
+        self.track.as_deref()
+    }
+
+    /// The timeline frame the playback is on.
+    pub fn frame(&self) -> u32 {
+        self.frame
+    }
+
+    /// True once the playback passes the track's last frame; it then holds.
+    pub fn finished(&self) -> bool {
+        self.finished
+    }
+
+    /// The `opacity` channel at the current frame, when the track has one.
+    pub fn opacity(&self) -> Option<i64> {
+        self.track.as_ref()?.opacity_at(self.frame)
+    }
+
+    /// The `pos` channel at the current frame, when the track has one.
+    pub fn pos(&self) -> Option<(i64, i64)> {
+        self.track.as_ref()?.pos_at(self.frame)
+    }
+}
+
+/// One executed `0x27`/`0x35` frame wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameWait {
+    /// The opcode that issued the wait (`0x27` or `0x35`).
+    pub op: u8,
+    /// The leading integer argument, recorded; its meaning is undecoded.
+    pub mode: i32,
+    /// The waited frame count (the second argument).
+    pub frames: i32,
+    /// The deadline the wait yielded, in host milliseconds.
+    pub until_ms: u64,
+}
+
 /// The `0x12` mov form (design §02.10.6 calls it mov; the operand layout is
 /// measured here over all 53,067 sample instances):
 ///
@@ -416,6 +541,15 @@ pub struct Machine {
     /// frame boundary); the cursors, the count and the condition live in the
     /// record machine, so the same record continues at the same pc.
     rep_pending: bool,
+    /// Object→keyframe-track catalog installed through
+    /// [`Machine::mount_eyecatch`]: the decoded `eyecatch_<object>.txt`
+    /// documents of `define.bsa`. An object absent here has no track (a
+    /// measured state: 18,209 object names, 15 documents).
+    eyecatch_tracks: BTreeMap<String, Arc<EyecatchTimeline>>,
+    /// The `0x1E` playback started by the script, advanced by owner ticks.
+    eyecatch: Option<EyecatchPlayback>,
+    /// The last `0x27`/`0x35` frame wait the script executed, for evidence.
+    last_wait: Option<FrameWait>,
 }
 
 impl Machine {
@@ -447,6 +581,9 @@ impl Machine {
             script: ScriptStore::default(),
             return_stack: Vec::new(),
             rep_pending: false,
+            eyecatch_tracks: BTreeMap::new(),
+            eyecatch: None,
+            last_wait: None,
         })
     }
 
@@ -520,6 +657,29 @@ impl Machine {
     /// uses), or `None` until the program writes it.
     pub fn script_engine(&self) -> Option<ScriptValue> {
         self.script.engine
+    }
+
+    /// Installs one decoded `eyecatch_<object>.txt` timeline under its object
+    /// name (`black`, `warning`, …), the key the `0x1E` name argument carries.
+    ///
+    /// The catalog lives outside the program: nothing in `data/bsxx.dat` names
+    /// a `define.bsa` mount, so the adapter mounts the 15 documents and this
+    /// seam is how they reach the machine. An object without a mounted track
+    /// plays with no keyframes (measured state: 18,209 object names, 15
+    /// timelines).
+    pub fn mount_eyecatch(&mut self, object: &str, timeline: EyecatchTimeline) {
+        self.eyecatch_tracks
+            .insert(object.to_string(), Arc::new(timeline));
+    }
+
+    /// The `0x1E` playback the script started, with its sampled channels.
+    pub fn eyecatch(&self) -> Option<&EyecatchPlayback> {
+        self.eyecatch.as_ref()
+    }
+
+    /// The last `0x27`/`0x35` frame wait the script executed.
+    pub fn last_wait(&self) -> Option<FrameWait> {
+        self.last_wait
     }
 
     /// Resolves an engine entry by its exact label name.
@@ -598,6 +758,8 @@ impl Machine {
         // unit is loaded, so the call is a no-op.
         let now = host.now_ms();
         self.units.tick(self.client, input, now, host)?;
+        // The `0x1E` playback samples its track against the same owner tick.
+        self.advance_eyecatch(now);
         let budget = u64::from(budget);
         if !self.booted {
             if let Some(yielded) = self.boot(host, budget)? {
@@ -611,7 +773,28 @@ impl Machine {
         let Some(program) = self.program.clone() else {
             bail!("Bishop machine booted without a program stream");
         };
-        self.step_program(&program, budget)
+        self.step_program(&program, now, budget)
+    }
+
+    /// Advances the `0x1E` playback to the frame the owner clock has reached.
+    ///
+    /// The track's own `fps` is the clock (`interval_ms`); a playback past the
+    /// track's last frame holds that frame and reports `finished`. Nothing
+    /// loops: the documents' `continue` flag is recorded but its engine use is
+    /// not decoded.
+    fn advance_eyecatch(&mut self, now: u64) {
+        let Some(playback) = &mut self.eyecatch else {
+            return;
+        };
+        let Some(track) = &playback.track else {
+            return;
+        };
+        let interval = track.interval_ms().max(1);
+        let elapsed = now.saturating_sub(playback.started_ms);
+        let advanced = u32::try_from(elapsed / interval).unwrap_or(u32::MAX);
+        let frame = track.begin.saturating_add(advanced);
+        playback.frame = frame.min(track.end);
+        playback.finished = frame >= track.end;
     }
 
     /// Advances the Enigma record stream (the [`Machine::with_record_program`]
@@ -669,12 +852,14 @@ impl Machine {
     /// [`Machine::current_label`]), the `0x12` mov (writes the typed
     /// destination file, see [`ScriptStore`]), the `0x08` guard (enters the
     /// block it precedes; see [`Machine::exec_guard`]), the transfers
-    /// `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump) and commands are
-    /// refused by name with their measured argument registers. Every other
-    /// opcode stops here by name with its code offset and
-    /// `SATD-bishop-bsx-semantics`; a refused instruction does not advance the
-    /// program counter.
-    fn step_program(&mut self, program: &BsxProgram, budget: u64) -> Result<VmYield> {
+    /// `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump), and the compact
+    /// commands `0x1E` (start the named object's animation track) and
+    /// `0x27`/`0x35` (frame waits) under the module's declared mapping. The
+    /// remaining commands are refused by name with their measured argument
+    /// registers. Every other opcode stops here by name with its code offset
+    /// and `SATD-bishop-bsx-semantics`; a refused instruction does not advance
+    /// the program counter.
+    fn step_program(&mut self, program: &BsxProgram, now: u64, budget: u64) -> Result<VmYield> {
         let code = program.code();
         if self.pc >= code.len() {
             self.halted = true;
@@ -713,11 +898,133 @@ impl Machine {
                 SCRIPT_CALL => self.exec_call(program, instruction)?,
                 SCRIPT_RETURN => self.exec_return(instruction)?,
                 SCRIPT_JUMP => self.exec_jump(program, instruction)?,
+                0x1E => self.exec_eyecatch_start(program, instruction, now)?,
+                0x27 | 0x35 => return self.exec_frame_wait(program, instruction, now),
                 _ => return Err(unproven_instruction(program, instruction, &self.script)),
             }
             spent += 1;
         }
         Ok(VmYield::BudgetExhausted)
+    }
+
+    /// `0x1E(name, mode)`: starts the named object's animation track.
+    ///
+    /// The declared mapping (module § "Compact command mapping"): arg1 must be
+    /// a descriptor 2/3 name and arg2 an integer; the mounted
+    /// `eyecatch_<name>.txt` track becomes the active playback, starting on
+    /// its first frame at the current owner tick. An object without a mounted
+    /// track plays no keyframes (`track()` stays `None`); that is a measured
+    /// state of the corpus (18,209 names, 15 timelines), not an error. The
+    /// effects beyond the sampling stay under `SATD-bishop-bsx-semantics`.
+    fn exec_eyecatch_start(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+        now: u64,
+    ) -> Result<()> {
+        let [arg1, arg2] = self.command_arguments(instruction)?;
+        let ScriptValue::Name(id) = arg1 else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x1e argument 1 is {}, not the name operand every sample site stages (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                argument_text(program, arg1)
+            );
+        };
+        let ScriptValue::Integer(mode) = arg2 else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x1e argument 2 is {}, not the integer every sample site stages (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                argument_text(program, arg2)
+            );
+        };
+        let Some(object) = program.name(id) else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x1e names object {id}, outside the {}-entry descriptor 2/3 table (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                program.names().len()
+            );
+        };
+        let track = self.eyecatch_tracks.get(object).cloned();
+        let start_frame = track.as_ref().map(|track| track.begin).unwrap_or(0);
+        self.eyecatch = Some(EyecatchPlayback {
+            object: object.to_string(),
+            mode,
+            track,
+            started_ms: now,
+            frame: start_frame,
+            finished: false,
+        });
+        self.pc += instruction.length as usize;
+        Ok(())
+    }
+
+    /// `0x27`/`0x35(mode, frames)`: waits `frames` frames and yields the
+    /// deadline to the host.
+    ///
+    /// The declared mapping (module § "Compact command mapping"): both
+    /// arguments are integers (the sample stages nothing else); the wait runs
+    /// on the active timeline's frame clock when one plays, the machine frame
+    /// constant otherwise. The leading integer is recorded in
+    /// [`Machine::last_wait`]; what it selects is undecoded, and so is why two
+    /// wait opcodes exist (`SATD-bishop-bsx-semantics`).
+    fn exec_frame_wait(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+        now: u64,
+    ) -> Result<VmYield> {
+        let [arg1, arg2] = self.command_arguments(instruction)?;
+        let (ScriptValue::Integer(mode), ScriptValue::Integer(frames)) = (arg1, arg2) else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x{:02x} stages ({}, {}), not the integer pair every sample site stages (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                instruction.op,
+                argument_text(program, arg1),
+                argument_text(program, arg2)
+            );
+        };
+        ensure!(
+            frames >= 0,
+            "Bishop BSXScript pc 0x{:x}: 0x{:02x} waits {frames} frames, not a count (SATD-bishop-bsx-semantics)",
+            instruction.offset,
+            instruction.op
+        );
+        let interval = self
+            .eyecatch
+            .as_ref()
+            .and_then(|playback| playback.track.as_ref())
+            .map(|track| track.interval_ms())
+            .unwrap_or(FRAME_MS);
+        let until_ms = now.saturating_add(frames as u64 * interval);
+        self.last_wait = Some(FrameWait {
+            op: instruction.op,
+            mode,
+            frames,
+            until_ms,
+        });
+        self.pc += instruction.length as usize;
+        Ok(VmYield::WaitUntil(until_ms))
+    }
+
+    /// The `arg1..arg2` argument registers a compact command consumes.
+    ///
+    /// The arity is the one [`command_argument_count`] measured; a register
+    /// the script never wrote is refused by name instead of fabricating a
+    /// value.
+    fn command_arguments(&self, instruction: &BsxInstruction) -> Result<[ScriptValue; 2]> {
+        Ok([
+            self.argument_register(instruction, 1)?,
+            self.argument_register(instruction, 2)?,
+        ])
+    }
+
+    fn argument_register(&self, instruction: &BsxInstruction, id: usize) -> Result<ScriptValue> {
+        self.script.registers[id - 1].with_context(|| {
+            format!(
+                "Bishop BSXScript pc 0x{:x}: 0x{:02x} reads argument register {id} before any 0x12 mov wrote it (SATD-bishop-bsx-semantics)",
+                instruction.offset, instruction.op
+            )
+        })
     }
 
     /// `0x03 <label>`: unconditional goto to the label's marker entry.
@@ -1124,7 +1431,7 @@ fn unproven_instruction(
         0x1A..=0x1C | 0x3D => {
             "the 12-byte unary/assignment form; its operand layout is not decoded".to_string()
         }
-        0x1E..=0x32 | 0x35 | 0x37 | 0x39 | 0x3F..=0x41 => match command_argument_count(op) {
+        0x1F..=0x26 | 0x28..=0x32 | 0x37 | 0x39 | 0x3F..=0x41 => match command_argument_count(op) {
             Some(count) => {
                 let arguments = (1..=count)
                     .map(|id| match script.registers[id as usize - 1] {
