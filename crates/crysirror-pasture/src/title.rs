@@ -672,12 +672,14 @@ pub const CONFIRM_LABEL_HALF: i32 = 50;
 /// Confirm label face size (`0x41a00000` = 20.0).
 pub const CONFIRM_LABEL_SIZE_PX: u16 = 20;
 
-/// The label table (`0x4a2eac`, 8 bytes per id: text pointer, chained next id).
+/// The label table (`0x4a2eac`, 8 bytes per entry: the text pointer and a
+/// chained next id the draw never reads).
 ///
 /// The ids are 1-based and the pointer is addressed as `base + id * 8`
 /// (`0x4a2eac(,%edx,8)` @ `0x4247d8`, `0x4a2eac(,%eax,8)` @ `0x425708`); a
-/// pool id is the pointer VA minus the image base. The port references the
-/// segments by id and never embeds the text.
+/// pool id is the pointer VA minus the image base. The port keeps the
+/// `(id, pointer)` pairs only, references the segments by id and never embeds
+/// the text.
 pub const LABEL_TABLE: [(u32, u32); 9] = [
     (1, 0x7_6028),
     (2, 0x7_6030),
