@@ -95,6 +95,51 @@ stay adapter state.
 **Closure evidence.** A property-by-property mapping table with a rendered
 comparison, and a tween/anime example that matches the native timeline.
 
+**Update 2026-12-09 (batch 3).** `lyprop` (0x168e50) moved to `Dispatched`:
+the attribute sheet is stored on the layer record (`Layer::properties`,
+`LYPROP_ATTRIBUTES`) and the one property with a shared destination —
+`alpha` 0–255 — is applied to the retained `Sprite` tint and re-published
+with `PutVisual` (the tween parser divides alpha by 255.0 at 0x85be00). The
+`lyc2` table (`system/adv/image.lua:430-444`) supplies `x`/`y` (folded into
+`left`/`top`), `zoom` (folded into `xscale`/`yscale`; the string occurs
+nowhere in the executable) and `anchorx`/`anchory`; those and the 30-name
+geometry/text vocabulary stay verbatim on the sheet until a shared transform
+or text surface exists. `lydel` (0x167e80) does not `atoi` its `id`: the
+handler hands the string to the layer-tree walker (0x1dc890), which resolves
+an id path and erases the collected nodes; an unresolved path erases nothing.
+The adapter keeps integer-addressed scene layers only, so the real boot's
+`{"lydel", id="500.100"}` (`system/ui/backlog.lua:256`, `top:9` item 465)
+removes no shared visual and an absent node is tolerated
+(`SATD-artemis-layer-path`).
+
+## SATD-artemis-layer-path
+
+**Scope and current location.** `src/vm.rs` `layer_handle`/`remove_layer`;
+rows `lydel`, `lyrename`, `lysave`, and the `lyprop` path ids.
+
+**Detail.** The native layer store is a tree keyed by the `id` string: `lyc`
+(0x166f90) copies the `id` bytes into the tree call at vtable `+0xb4`, and
+`lydel` (0x167e80) resolves a dotted path through the walker 0x1dc890,
+collecting the nodes to erase. Framework ids are therefore paths —
+`{"chgmsg", id="1.80.mw.name"}` (`system/adv/message.lua:62`),
+`{"lydel", id="500.100"}` (`system/ui/backlog.lua:256`), `{"lyprop",
+id="fontcache"}` (`system/init.lua:424`) — not integers. The adapter maps a
+layer on the shared scene handle `u32` by the `atoi` value and keeps only
+scene layers created through `lyc`; a non-integer path names a tree node that
+flat handle cannot address, so `lyc`/`lyprop` refuse it by name and `lydel`
+skips it (the walk over the adapter's scene map finds nothing). Also
+unestablished: whether the erase spans the named node's sibling range (the
+walker collects a sibling chain before the caller erases each name).
+
+**Remaining work.** Replace the `u32` layer map with a string-keyed tree (or
+a name registry) so paths, `lyrename` and non-integer ids address their native
+nodes; then apply the walk's erase range and decide whether `lysave` should
+capture only the named node.
+
+**Closure evidence.** A tree-backed layer map driven by the boot's own
+`chgmsg`/`lyc2`/`lydel` id forms, with a screenshot-parity case for a dotted
+delete.
+
 ## SATD-artemis-message-text
 
 **Scope and current location.** Rows `ruby`, `/ruby`,
@@ -148,6 +193,19 @@ here is the text-layer consumption of that state (backlog reader, message
 draw, flag pumps) and the rows listed in Scope, including the two
 message-text tags `print` (0x15ccb0) and `font` (0x15dca0) that the
 constructor registers and the framework issues via `tag{...}`.
+
+**Update 2026-12-09 (batch 3).** `font` (0x15dca0) moved to `Dispatched`: the
+parsed property sheet is stored per message-container id
+(`Machine::message_fonts`, `host_map::FONT_ATTRIBUTES`). The vocabulary is the
+layer/text name table at `exe` file 0x3d6c08-0x3d6df2 plus the keys the
+framework passes through from its own record (`system/init.lua:429-465`
+`set_textfont` copies the whole `csv.font` entry and calls `e:tag(font)`; the
+shipped `system/csv_windows.tbl` records carry `show`/`stack`/`ruby`/
+`prohibit`/`indent` beside the established names). The real boot queues the
+`adv` record at `top:9` item 311. What stays Open is everything the record
+would feed: the face stack, glyph style, ruby/link layout and the draw path
+itself; `print` remains the family's Open row and is now the real boot's next
+stop (`game_start:20` item 491).
 
 **Closure evidence.** A message rendered through the shared text service with
 ruby/indent comparing to the native frame, and the backlog read back.

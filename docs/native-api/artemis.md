@@ -289,7 +289,7 @@ The capability mapping is per route:
 | `tag` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7068 | — | Fails visibly (Open) | native `tag` vs `e:tag` relationship not established |
 | `stop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d706c | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `jump` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7074 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `call` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d707c | adapter control flow over shared `crysirror-lua` | Dispatched | — |
+| `call` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d707c; handler 0x157ad0 reads `file` (0x7d8a68) and `label` (0x7de200) | adapter control flow over shared `crysirror-lua` | Dispatched | `file` loads the other container and enters its label (the boot pre-caches the three ASB scripts, `system/first.iet:213-215`); without `file` the caller's stream is reused |
 | `return` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7084 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `exit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d708c | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
@@ -342,9 +342,9 @@ The capability mapping is per route:
 | `hide` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7254 | — | Dispatched | `allow` `[engine+0x35a4]` and the `window` list `+0x35a8` are stored; the window-button consumer is not modelled |
 | `exec` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d725c | — | Dispatched | `automode`/`skip` toggle the runtime switch; `rclick`/`hide`/`backlog`/`fullscreen`/`minimize` fail by name (no window request surface); no process starts |
 | `lyc` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7264; handler 0x166f90; reads `file`/`width`/`height`/`color`/`mask`/`id` only | `upload_encoded_image` + `HostServices::submit` | Dispatched | `id` is the native 32-bit signed int (`atoi`), mapped bit-for-bit onto the shared `u32` handle (the corpus passes `-273`); a script path without extension gets the platform `.png` (`rule_ext`, `system/csv_windows.tbl`) appended; `width`/`height`/`color`/`mask` fail by name until a shared solid-colour or masked layer exists; `path` composes in Lua (`system/adv/image.lua:29,41`) and is not a native `lyc` field |
-| `lydel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7268 | `upload_encoded_image` + `HostServices::submit` | Dispatched | shares the `lyc` signed 32-bit `id` rule |
+| `lydel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7268; handler 0x167e80 hands `id` to the layer-tree walker 0x1dc890 (no `atoi`) | `HostServices::submit` (`RemoveVisual`) | Dispatched | an integer id removes the matching scene layer; a dotted path (`{"lydel", id="500.100"}`, `system/ui/backlog.lua:256`) names a tree node the flat handle cannot address and removes no shared visual; an unresolved node erases nothing natively either (`SATD-artemis-layer-path`) |
 | `lyrename` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7270 | — | Fails visibly (Open) | attribute naming the new layer id not established |
-| `lyprop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d727c | — | Fails visibly (Open) | layer property vocabulary has no shared mapping yet |
+| `lyprop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d727c; handler 0x168e50 | adapter VM state (`Layer::properties`, `LYPROP_ATTRIBUTES`) + `HostServices::submit` | Dispatched | the sheet is stored per layer and `alpha` (0–255) reaches the retained `Sprite` tint; geometry/text properties stay verbatim until a shared transform/text surface exists (`SATD-artemis-layer-and-tween`) |
 | `lyshader` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7284 | — | Refused visibly | D3DX9 custom shader profile has no shared shader path |
 | `lyevent` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7290 | — | Fails visibly (Open) | native editor model not established |
 | `lydrag` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7298 | — | Fails visibly (Open) | native editor model not established |
@@ -530,7 +530,7 @@ though the contiguous table does not hold them.
 | `lua` | native tag | handler RVA 0xb7ee0 (the shared platform stub also used by `vibrate`/`purchase`/`trophy`) | — | Not registered | no script issues it as a tag; the `.iet` `[lua]` block is parser-level |
 | `print` | native tag | handler RVA 0x15ccb0; issued by `tag{"print"…}` in `system/adv`/`system/init.lua` | — | Fails visibly (Open) | writes into the current message container through the native text layer, which has no shared mapping yet (SATD-artemis-message-text) |
 | `rp` | native tag | handler RVA 0x15d5a0; issued by `tag{"rp"…}` in `system/adv`/`system/extra` | adapter VM state: follows the `writebacklog` cell `[engine+0x35c8]` | Dispatched | the active backlog-annotation path renders `s.backlog.annotation` through 0x1b1e40, which is not modelled |
-| `font` | native tag | handler RVA 0x15dca0; issued by `tag{"font"…}` in `system/adv/message.lua` and `system/ui` | — | Fails visibly (Open) | parses the 30-name font property vocabulary into the message container's font record; the shared text mapping does not exist yet (SATD-artemis-message-text) |
+| `font` | native tag | handler RVA 0x15dca0; issued by `tag{"font"…}` in `system/adv/message.lua`, `system/ui` and by `set_textfont` with the whole `csv.font` record (`system/init.lua:429-465`) | adapter VM state (`Machine::message_fonts`, `FONT_ATTRIBUTES`) | Dispatched | the parsed property sheet is stored per message-container id; the vocabulary is the layer/text name table at `exe` file 0x3d6c08-0x3d6df2 plus the record keys the framework passes through (`show`/`stack`/`ruby`/`prohibit`/`indent`, evidenced by `system/csv_windows.tbl`); the face stack, glyph style and draw path stay Open (`SATD-artemis-message-text`) |
 
 `var` is the framework's variable channel: `e:tag{"var", name="game.os",
 system="os"}` stores a system answer, `e:tag{"var", name="t.exit", data=(file)}`
@@ -576,8 +576,8 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `jump` | 0x1577a0 | Handled |
 | `load` | 0x15aa80 | Unsupported: native `BOWG`/`BOWX` container |
 | `lyc` | 0x166f90 | Handled: six native literals; `width`/`height`/`color`/`mask` refused by name |
-| `lydel` | 0x167e80 | Handled |
-| `lyprop` | 0x168e50 | Open: layer property vocabulary |
+| `lydel` | 0x167e80 | Handled: integer ids remove the scene layer; dotted tree paths (`500.100`) and absent nodes remove nothing |
+| `lyprop` | 0x168e50 | Handled: property sheet stored, `alpha` reaches the sprite tint |
 | `lytweendel` | 0x16eb50 | Open: tween model |
 | `reset` | 0x15afe0 | Open: native reset semantics |
 | `return` | 0x157df0 | Handled |

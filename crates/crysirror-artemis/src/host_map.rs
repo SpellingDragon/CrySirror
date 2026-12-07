@@ -268,7 +268,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "lyc", route: Route::Layer },
     Entry { name: "lydel", route: Route::Layer },
     Entry { name: "lyrename", route: Route::Open("attribute naming the new layer id not established") },
-    Entry { name: "lyprop", route: Route::Open("layer property vocabulary has no shared mapping yet") },
+    Entry { name: "lyprop", route: Route::Layer },
     Entry { name: "lyshader", route: Route::Unsupported("D3DX9 custom shader profile has no shared shader path") },
     Entry { name: "lyevent", route: Route::Open("native editor model not established") },
     Entry { name: "lydrag", route: Route::Open("native editor model not established") },
@@ -372,7 +372,7 @@ pub const EXTRA_TAGS: &[Entry] = &[
     Entry { name: "skip", route: Route::Control },
     Entry { name: "rp", route: Route::Control },
     Entry { name: "print", route: Route::Open("the `print` handler (RVA 0x15ccb0) writes text into the current message container through the native text layer, which has no shared mapping yet (SATD-artemis-message-text)") },
-    Entry { name: "font", route: Route::Open("the `font` handler (RVA 0x15dca0) parses the 30-name font property vocabulary into the current message container's font record; the shared text mapping does not exist yet (SATD-artemis-message-text)") },
+    Entry { name: "font", route: Route::Control },
 ];
 
 /// The native `var` handler (RVA 0x178380); every unresolved `system=` query
@@ -565,6 +565,76 @@ pub const LAYOUT_ATTRIBUTES: &[(&str, &[&str])] = &[
     ("prohibit", &["head", "foot"]),
     ("indent", &["pair", "nest", "logicalrange", "range"]),
     ("wordparts", &["parts"]),
+];
+
+/// The `font` property vocabulary (handler RVA 0x15dca0).
+///
+/// The handler parses these names into the current message container's font
+/// record; the shared table is the layer/text property name table at
+/// `exe` file 0x3d6c08-0x3d6df2 (`left` 0x3d6c08 … `outline_shadow`
+/// 0x3d6de4, with the `,name,` comparison patterns at 0x3d698c-0x3d6bd8).
+/// `layermode`, `align` and `style` carry the enum values the table lists
+/// beside them (`normal`/`add`/`screen`/`multiply`, `left`/`center`/`right`/
+/// `equalize`, `single`/`outline_shadow`; the style bits `bold`/`italic`/
+/// `underline`/`strikeout` follow the same record).
+///
+/// The framework queues the whole `csv.font` record as one `font` tag:
+/// `system/init.lua:429-465` (`set_textfont`) copies the record, rewrites
+/// `face`/`rubyface`, sets `font[1] = 'font'` and calls `e:tag(font)`, so the
+/// tag also carries the record keys the native property parse has no literal
+/// for — `show` (`system/csv_windows.tbl`: `show=[[250]]`; Lua reads it for
+/// the `scetween` registration at init.lua:447-454), `ruby` (the ruby face
+/// key the same block maps to `rubyface`), `stack`, `prohibit` and `indent`.
+/// The adapter accepts those names because the framework sends them; their
+/// shared destinations are unestablished (`SATD-artemis-message-text`), while
+/// `layered` is the container's layered flag the batch-2 record already
+/// names. The real boot queues `font` with `show`/`stack`/`layered` at
+/// `top:9` item 311.
+pub const FONT_ATTRIBUTES: &[&str] = &[
+    "left",
+    "top",
+    "width",
+    "height",
+    "entirealpha",
+    "entireanchorx",
+    "entireanchory",
+    "entirerotate",
+    "alpha",
+    "rotate",
+    "size",
+    "shadow",
+    "outline",
+    "rubysize",
+    "rubyshadow",
+    "rubyoutline",
+    "spacetop",
+    "spacemiddle",
+    "spacebottom",
+    "kerning",
+    "rubykerning",
+    "overflow",
+    "entirexscale",
+    "entireyscale",
+    "xscale",
+    "yscale",
+    "color",
+    "shadowcolor",
+    "outlinecolor",
+    "face",
+    "rubyface",
+    "anchorcenter",
+    "visible",
+    "vertical",
+    "hung",
+    "layermode",
+    "align",
+    "style",
+    "layered",
+    "show",
+    "ruby",
+    "stack",
+    "prohibit",
+    "indent",
 ];
 
 /// Attributes the native `seton*` handler (RVA 0x1708b0) reads.

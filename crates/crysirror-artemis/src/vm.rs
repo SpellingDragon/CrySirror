@@ -251,10 +251,36 @@ impl Tag {
     }
 }
 
-/// One retained layer.
-#[derive(Clone, Copy, Debug)]
+/// One retained layer and the last property sheet `lyprop` stored.
+#[derive(Clone, Debug)]
 struct Layer {
     z: i32,
+    /// The submitted node, kept so a property update can be re-published with
+    /// `PutVisual` (only the shared tint has a property mapping).
+    node: Option<VisualNode>,
+    properties: PropertySheet,
+}
+
+/// One raw property sheet: the `lyprop` layer sheet or the current message
+/// container's `font` record.
+///
+/// Values stay the bytes the script passed; consumers parse only the fields
+/// with a shared destination (`lyprop alpha` → sprite tint). The rest stay as
+/// parsed state until a shared transform/text surface exists
+/// (SATD-artemis-layer-and-tween, SATD-artemis-message-text).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PropertySheet {
+    values: BTreeMap<String, String>,
+}
+
+impl PropertySheet {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.values.get(name).map(String::as_str)
+    }
+
+    pub fn values(&self) -> &BTreeMap<String, String> {
+        &self.values
+    }
 }
 
 /// One `seton*` registration record (handler 0x1708b0).
@@ -571,14 +597,92 @@ fn atoi(raw: &str) -> i32 {
     value.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
-/// The native `lyc`/`lydel` layer id, mapped onto the shared layer handle.
+/// The `lyprop` attribute vocabulary (handler RVA 0x168e50).
 ///
-/// Both handlers parse `id` with the engine `atoi` (0x6cbcef), so the native
-/// id is a 32-bit signed int and the corpus passes negative values
-/// (`{"lyc", file=":bg/bg99a", id=-273}` on the real boot). The shared scene
-/// handle is `u32`; keeping the native two's-complement bits makes the
-/// mapping injective over the whole native range, and `id as i32` restores
-/// the value the native layer draw order uses.
+/// Three groups feed it: the literals the handler compares in its property
+/// section (`shadertexture` 0x7dea94, `clickablethreshold` 0x7deaa4,
+/// `draggable` 0x7deab8, `dragarea` 0x7deac4, `intermediate_render`
+/// 0x7dead0, `intermediate_render_mask` 0x7deae4, `alpha` 0x7d8060,
+/// `file` 0x7d8a68, `id` 0x7de38c); the layer/text property name table at
+/// `0x7d698c`–`0x7d6d84` (the `,left,`…`,layermode,` patterns and their
+/// bare names); and the names the Lua framework queues into the same sheet
+/// although the binary has no literal for them — `x`/`y` (aliases `lyc2`
+/// folds into `left`/`top`, `system/adv/image.lua:439-440`), `zoom`
+/// (`image.lua:441-442` also folds it into `xscale`/`yscale`; the string
+/// does not occur anywhere in the executable), `anchorx`/`anchory`
+/// (`image.lua:61-62,131,183`) and `eq` (every `lyc2` call). A name outside
+/// these groups still fails by name: the adapter does not silently drop
+/// fields it has not established, even though the native lookup would.
+const LYPROP_ATTRIBUTES: &[&str] = &[
+    "id",
+    "file",
+    "shadertexture",
+    "clickablethreshold",
+    "draggable",
+    "dragarea",
+    "intermediate_render",
+    "intermediate_render_mask",
+    "alpha",
+    "negative",
+    "grayscale",
+    "colormultiply",
+    "left",
+    "top",
+    "width",
+    "height",
+    "entirealpha",
+    "entireanchorx",
+    "entireanchory",
+    "entirerotate",
+    "rotate",
+    "size",
+    "shadow",
+    "outline",
+    "rubysize",
+    "rubyshadow",
+    "rubyoutline",
+    "spacetop",
+    "spacemiddle",
+    "spacebottom",
+    "kerning",
+    "rubykerning",
+    "overflow",
+    "entirexscale",
+    "entireyscale",
+    "xscale",
+    "yscale",
+    "color",
+    "shadowcolor",
+    "outlinecolor",
+    "face",
+    "rubyface",
+    "anchorcenter",
+    "visible",
+    "vertical",
+    "hung",
+    "layermode",
+    "align",
+    "style",
+    "x",
+    "y",
+    "zoom",
+    "anchorx",
+    "anchory",
+    "eq",
+];
+
+/// The native `lyc`/`lyprop` layer id, mapped onto the shared layer handle.
+///
+/// The native layer tree is keyed by the id string (handler 0x166f90 looks
+/// `id` up and copies its bytes into the tree call at vtable `+0xb4`), so the
+/// shared scene handle is the `atoi` value (0x6cbcef): the corpus passes
+/// negative integers (`{"lyc", file=":bg/bg99a", id=-273}` on the real boot)
+/// and the shared scene handle is `u32`; keeping the native two's-complement
+/// bits makes the mapping injective over the whole native integer range, and
+/// `id as i32` restores the value the native layer draw order uses. A
+/// non-integer id names a tree node the flat handle cannot address; the
+/// strict parse refuses instead of silently aliasing it onto an integer
+/// (`SATD-artemis-layer-path`).
 fn layer_handle(tag: &Tag) -> Result<u32> {
     let raw = tag.required_int("id")?;
     let id = i32::try_from(raw).with_context(|| {
@@ -637,6 +741,8 @@ pub struct Machine {
     backlog_transitions: BacklogTransitions,
     /// Layout specs per message-container id (`prohibit`/`indent`/`wordparts`).
     message_layouts: BTreeMap<String, MessageLayoutSpec>,
+    /// Font records per message-container id (`font`, handler 0x15dca0).
+    message_fonts: BTreeMap<String, PropertySheet>,
     /// Boot-path flag state written by the native mode tags.
     flags: TagFlags,
     /// One record per `seton*` registration, keyed by event and its selector.
@@ -713,6 +819,7 @@ impl Machine {
             message_transitions: BTreeMap::new(),
             backlog_transitions: BacklogTransitions::default(),
             message_layouts: BTreeMap::new(),
+            message_fonts: BTreeMap::new(),
             flags: TagFlags::default(),
             callbacks: BTreeMap::new(),
             caption: String::new(),
@@ -803,6 +910,11 @@ impl Machine {
         &self.message_layouts
     }
 
+    /// Font records per message-container id, written by `font`.
+    pub fn message_fonts(&self) -> &BTreeMap<String, PropertySheet> {
+        &self.message_fonts
+    }
+
     /// One `seton*` registration record by event and selector.
     ///
     /// The selector is the event's own key: `key` for `push`, `id` for the
@@ -825,6 +937,11 @@ impl Machine {
     /// resolved pack entries.
     pub fn surfaces(&self) -> &BTreeSet<String> {
         self.bindings.surfaces()
+    }
+
+    /// The last `lyprop` property sheet of one layer handle.
+    pub fn layer_properties(&self, id: u32) -> Option<&PropertySheet> {
+        self.layers.get(&id).map(|layer| &layer.properties)
     }
 
     /// True once a `[stop]`/`[exit]` or script end was reached.
@@ -1198,20 +1315,40 @@ impl Machine {
                 Ok(None)
             }
             "call" => {
-                tag.only(&["label"])?;
+                // The native handler (RVA 0x157ad0) reads `file` (0x7d8a68)
+                // and `label` (0x7de200): a cross-file call loads the other
+                // container and enters its label; without `file` the caller's
+                // stream is reused. `system/first.iet:213-215` pre-caches the
+                // three ASB scripts this way (`call file="system/ui.asb"
+                // label="last"`), which is the real boot's item-469 path.
+                tag.only(&["label", "file"])?;
                 let label = tag.required_attr("label")?.to_string();
-                // A subroutine call keeps the caller's position: the new frame
-                // shares the stream and label map, so `[return]` resumes after
-                // the `[call]` item.
-                let caller = self
-                    .frames
-                    .last()
-                    .with_context(|| format!("{}: no script frame to call from", tag.origin()))?;
-                let frame = Frame {
-                    items: Arc::clone(&caller.items),
-                    labels: caller.labels.clone(),
-                    at: 0,
-                    source: caller.source.clone(),
+                let frame = match tag.attr("file") {
+                    Some(file) => {
+                        let file = self.resolve_pack_path(&tag, &file)?;
+                        let bytes = self.pack.open(&file).with_context(|| {
+                            format!(
+                                "{}: tag `call`: the pack holds no `{file}`",
+                                tag.origin()
+                            )
+                        })?;
+                        Machine::frame(&file, &bytes)
+                            .with_context(|| format!("{}: tag `call` file `{file}`", tag.origin()))?
+                    }
+                    None => {
+                        // A subroutine call keeps the caller's position: the
+                        // new frame shares the stream and label map, so
+                        // `[return]` resumes after the `[call]` item.
+                        let caller = self.frames.last().with_context(|| {
+                            format!("{}: no script frame to call from", tag.origin())
+                        })?;
+                        Frame {
+                            items: Arc::clone(&caller.items),
+                            labels: caller.labels.clone(),
+                            at: 0,
+                            source: caller.source.clone(),
+                        }
+                    }
                 };
                 self.frames.push(frame);
                 self.seek(&label, &tag)?;
@@ -1280,11 +1417,15 @@ impl Machine {
                 self.remove_layer(host, &tag)?;
                 Ok(None)
             }
+            "lyprop" => {
+                self.apply_layer_properties(host, &tag)?;
+                Ok(None)
+            }
             "lysave" => {
                 tag.only(&["id"])?;
                 let id = u32::try_from(tag.required_int("id")?)
                     .with_context(|| format!("{}: tag `lysave`: `id` out of range", tag.origin()))?;
-                let layer = *self.layers.get(&id).with_context(|| {
+                let layer = self.layers.get(&id).with_context(|| {
                     format!("{}: tag `lysave`: no layer {id} exists", tag.origin())
                 })?;
                 host.begin_layer_prefix_image(self.client, self.boot.canvas, [layer.z, layer.z + 1])
@@ -1358,6 +1499,10 @@ impl Machine {
             }
             "prohibit" | "indent" | "wordparts" => {
                 self.set_message_layout(&tag)?;
+                Ok(None)
+            }
+            "font" => {
+                self.set_message_font(&tag)?;
                 Ok(None)
             }
             "rp" => {
@@ -1482,7 +1627,6 @@ impl Machine {
             .upload_encoded_image(self.client, id, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
         let z = id as i32;
-        self.layers.insert(id, Layer { z });
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -1497,19 +1641,100 @@ impl Machine {
                 tint: Color([255, 255, 255, 255]),
             }),
         };
+        self.layers.insert(
+            id,
+            Layer {
+                z,
+                node: Some(node.clone()),
+                properties: PropertySheet::default(),
+            },
+        );
         host.submit(self.client, &[Command::PutVisual { id, node }])
             .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
         Ok(())
     }
 
-    fn remove_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
-        tag.only(&["id"])?;
+    /// Applies one `lyprop` sheet (handler RVA 0x168e50).
+    ///
+    /// The native handler looks the layer up by the signed `id` and walks the
+    /// property names in place. Only `alpha` has a shared destination today:
+    /// the retained `Sprite` tint (the tween parser divides `alpha` by 255.0
+    /// at 0x85be00, so the sheet value is 0–255). The geometry and text
+    /// properties are stored verbatim on the layer record; the shared scene
+    /// node has no transform or text-style surface, so they cannot reach the
+    /// render yet and stay Open in SATD-artemis-layer-and-tween.
+    fn apply_layer_properties(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(LYPROP_ATTRIBUTES)?;
         let id = layer_handle(tag)?;
         ensure!(
-            self.layers.remove(&id).is_some(),
-            "{}: tag `lydel`: no layer {id} exists",
+            self.layers.contains_key(&id),
+            "{}: tag `lyprop`: no layer {id} exists",
             tag.origin()
         );
+        let mut alpha = None;
+        if let Some(raw) = tag.attr("alpha") {
+            let value = raw.parse::<i64>().with_context(|| {
+                format!(
+                    "{}: tag `lyprop`: `alpha=\"{raw}\"` is not an integer",
+                    tag.origin()
+                )
+            })?;
+            ensure!(
+                (0..=255).contains(&value),
+                "{}: tag `lyprop`: `alpha={value}` is outside 0..=255 \
+                 (the tween parser divides alpha by 255.0 at 0x85be00)",
+                tag.origin()
+            );
+            alpha = Some(value as u8);
+        }
+        let layer = self.layers.get_mut(&id).expect("layer checked above");
+        for (name, value) in &tag.attrs {
+            layer.properties.values.insert(
+                name.clone(),
+                value
+                    .as_deref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+        if let Some(alpha) = alpha {
+            if let Some(node) = layer.node.as_mut() {
+                if let Visual::Sprite(sprite) = &mut node.visual {
+                    sprite.tint.0[3] = alpha;
+                    let node = node.clone();
+                    host.submit(self.client, &[Command::PutVisual { id, node }])
+                        .with_context(|| format!("{}: tag `lyprop` scene submission", tag.origin()))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(&["id"])?;
+        let raw = tag.required_attr("id")?;
+        // The native `lydel` handler (RVA 0x167e80) does not parse `id` with
+        // `atoi`: it hands the string to the layer-tree walker (0x1dc890),
+        // which resolves the id path against the native layer tree and erases
+        // the nodes the walk collects. A path that names no node erases
+        // nothing, and a dotted path addresses a tree child (`{"lydel",
+        // id="500.100"}` at `top:9` item 465, `system/ui/backlog.lua:256`),
+        // not the integer-addressed scene node the flat adapter map holds.
+        // Such a path therefore removes no shared visual; the walk's sibling
+        // range and the string-keyed tree stay Open
+        // (`SATD-artemis-layer-path`).
+        let Ok(raw) = raw.parse::<i64>() else {
+            return Ok(());
+        };
+        let Ok(id) = i32::try_from(raw) else {
+            return Ok(());
+        };
+        let id = id as u32;
+        if self.layers.remove(&id).is_none() {
+            // The native walk over an absent node removes nothing and never
+            // fails; keep the same tolerance.
+            return Ok(());
+        }
         host.submit(self.client, &[Command::RemoveVisual { id }])
             .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
         Ok(())
@@ -2145,6 +2370,29 @@ impl Machine {
                 "{}: tag `{other}` has a layout contract but no field mapping",
                 tag.origin()
             ),
+        }
+        Ok(())
+    }
+
+    /// The `font` handler (RVA 0x15dca0): stores the parsed font property
+    /// sheet on the message container selected by `[engine+0x3450]`.
+    ///
+    /// The handler parses [`host_map::FONT_ATTRIBUTES`] into the container's
+    /// font record; the shared text mapping (face stack, glyph style) does not
+    /// exist yet, so the record is the established part
+    /// (SATD-artemis-message-text).
+    fn set_message_font(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::FONT_ATTRIBUTES)?;
+        let container = self.message_layer.clone().unwrap_or_default();
+        let sheet = self.message_fonts.entry(container).or_default();
+        for (name, value) in &tag.attrs {
+            sheet.values.insert(
+                name.clone(),
+                value
+                    .as_deref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default(),
+            );
         }
         Ok(())
     }

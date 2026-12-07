@@ -242,7 +242,14 @@ impl HostServices for Host {
     fn submit(&mut self, _: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
         for command in commands {
             match command {
-                Command::PutVisual { .. } => self.log.record("submit.PutVisual"),
+                Command::PutVisual { .. } => {
+                    self.log.record("submit.PutVisual");
+                    if let Command::PutVisual { node, .. } = command {
+                        if let crysirror_core::state::Visual::Sprite(sprite) = &node.visual {
+                            self.log.record(&format!("submit.PutVisual.tint:{:?}", sprite.tint));
+                        }
+                    }
+                }
                 Command::RemoveVisual { .. } => self.log.record("submit.RemoveVisual"),
                 other => self.log.record(&format!("submit.{other:?}")),
             }
@@ -1340,11 +1347,15 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
     }
     // Open rows carry a reason and stay visibly open.
-    for name in ["lyprop", "span", "trans"] {
+    for name in ["span", "trans"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(row.entry.route.reason().is_some());
     }
+    // `lyprop` left the Open list with the batch-3 layer sheet.
+    let lyprop = inventory.find(Namespace::Tag, "lyprop").expect("lyprop");
+    assert_eq!(lyprop.entry.route.state(), State::Handled);
+    assert!(lyprop.entry.route.capability().contains("scene commands"));
     // The script-status family is decided; `getScriptBlock` keeps its named
     // boundary because the native block map's command ordinals are not the
     // adapter's item cursors.
@@ -1623,11 +1634,11 @@ fn artemis_used_surface_contract_complete() {
     // The frozen state of every used name. A route change has to pass through
     // this table, so a silent widening or a silent drop fails here.
     let handled_tags = [
-        "@", "call", "calllua", "exit", "flip", "jump", "lyc", "lydel", "return", "seplay",
-        "sestop", "stop", "wait",
+        "@", "call", "calllua", "exit", "flip", "jump", "lyc", "lydel", "lyprop", "return",
+        "seplay", "sestop", "stop", "wait",
     ];
     let open_tags = [
-        "dialog", "if", "lyprop", "lytweendel", "reset", "tag",
+        "dialog", "if", "lytweendel", "reset", "tag",
     ];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
@@ -1700,7 +1711,7 @@ fn artemis_used_surface_contract_complete() {
     }
 
     // Every Open used tag names what is missing, so a caller sees the gap.
-    for name in ["dialog", "if", "lyprop", "lytweendel", "reset", "tag"] {
+    for name in ["dialog", "if", "lytweendel", "reset", "tag"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
@@ -2672,6 +2683,378 @@ fn test_real_boot_passes_artemis_open_batch() {
     }
 }
 
+/// `lyprop` (handler RVA 0x168e50) stores the layer property sheet and applies
+/// the one property with a shared destination: `alpha` (0–255) on the retained
+/// sprite tint. The real boot reach is the `lyc2` table
+/// (`system/adv/image.lua:430-444`): `file`, the signed `id`, `left`/`top`,
+/// the `x`/`y` aliases, `xscale`/`yscale` and `zoom` (no binary literal, the
+/// framework folds it into the scales), `anchorx`/`anchory` and `eq`.
+#[test]
+fn artemis_lyprop_records_the_sheet_and_applies_alpha() {
+    let script = "\
+*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:tag{\"lyc\", id=\"-273\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyprop\", id=\"-273\", file=\":bg/bg99a\", left=\"-640\", top=\"-360\", \
+x=\"-640\", y=\"-360\", xscale=\"200\", yscale=\"200\", zoom=\"200\", \
+anchorx=\"640\", anchory=\"360\", eq=\"1\", alpha=\"128\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let id = -273i32 as u32;
+    let props = machine.layer_properties(id).expect("the layer sheet");
+    assert_eq!(props.get("left"), Some("-640"));
+    assert_eq!(props.get("top"), Some("-360"));
+    assert_eq!(props.get("x"), Some("-640"));
+    assert_eq!(props.get("y"), Some("-360"));
+    assert_eq!(props.get("xscale"), Some("200"));
+    assert_eq!(props.get("yscale"), Some("200"));
+    assert_eq!(props.get("zoom"), Some("200"));
+    assert_eq!(props.get("anchorx"), Some("640"));
+    assert_eq!(props.get("anchory"), Some("360"));
+    assert_eq!(props.get("alpha"), Some("128"));
+    assert!(
+        host.log
+            .contains("submit.PutVisual.tint:Color([255, 255, 255, 128])"),
+        "the alpha update never reached the sprite tint: {:?}",
+        host.log.calls()
+    );
+
+    // A name outside the established sheet fails by tag and attribute.
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"-273\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyprop\", id=\"-273\", bogus=\"1\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("lyprop"), "{text}");
+    assert!(text.contains("bogus"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+
+    // A missing target layer and an out-of-range alpha fail by name too.
+    let script = queued_boot("e:tag{\"lyprop\", id=\"99\", left=\"0\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_c);
+    assert!(text.contains("lyprop"), "{text}");
+    assert!(text.contains("no layer 99"), "{text}");
+
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"1\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyprop\", id=\"1\", alpha=\"300\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_d = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_d);
+    assert!(text.contains("alpha=300"), "{text}");
+    assert!(text.contains("outside 0..=255"), "{text}");
+}
+
+/// The native layer tree is keyed by the id string (`lyc` 0x166f90 hands the
+/// `id` bytes to the tree call at vtable `+0xb4`; `lydel` 0x167e80 walks the
+/// id path with 0x1dc890 and erases the nodes the walk collects). The flat
+/// adapter map addresses integer ids only. The real boot queues
+/// `{"lydel", id="500.100"}` at `top:9` item 465 (`system/ui/backlog.lua:256`):
+/// a dotted tree path, which removes no integer-addressed scene node, and an
+/// absent node is tolerated exactly like the native walk.
+#[test]
+fn artemis_lydel_follows_the_native_tree_walk() {
+    // A dotted path leaves the root scene node alone.
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"500\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lydel\", id=\"500.100\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_a = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_a), "halted");
+    assert!(
+        !host_a.log.contains("submit.RemoveVisual"),
+        "the dotted path removed a scene node: {:?}",
+        host_a.log.calls()
+    );
+    assert!(
+        machine.layer_properties(500).is_some(),
+        "the dotted path removed layer 500"
+    );
+
+    // The integer id deletes the node the walk resolves.
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"500\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lydel\", id=\"500\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_b = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_b), "halted");
+    assert!(
+        host_b.log.contains("submit.RemoveVisual"),
+        "the integer id never removed layer 500: {:?}",
+        host_b.log.calls()
+    );
+    assert_eq!(
+        machine.layer_properties(500),
+        None,
+        "layer 500 survived `lydel`"
+    );
+
+    // An absent node removes nothing and does not fail the stream.
+    let script = queued_boot("e:tag{\"lydel\", id=\"99\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
+
+    // `lyc` still needs an integer id: a non-integer names a tree node the
+    // flat handle cannot address, and the parse refuses by name.
+    let script = queued_boot("e:tag{\"lyc\", id=\"500.100\", file=\"bg/bg99a\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_d = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_d);
+    assert!(text.contains("is not an integer"), "{text}");
+    assert!(text.contains("500.100"), "{text}");
+}
+
+/// `call` (handler RVA 0x157ad0) reads `file` and `label`: a cross-file call
+/// loads the other container and enters its label. The real boot pre-caches
+/// the three ASB scripts this way (`system/first.iet:213-215`,
+/// `call file="system/ui.asb" label="last"`, item 469).
+#[test]
+fn artemis_call_enters_a_cross_file_label() {
+    let script = "\
+*top\n\
+[call file=\"system/sub.iet\" label=\"last\"]\n\
+[wt]\n\
+[stop]\n";
+    let sub = "\
+*last\n\
+[lyc id=\"7\" file=\"bg/bg99a\"]\n\
+[return]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("system/sub.iet", sub.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(
+        host.log.contains("submit.PutVisual"),
+        "the cross-file `call` never entered `system/sub.iet`: {:?}",
+        host.log.calls()
+    );
+
+    // A missing container fails by name before any frame is pushed.
+    let script = "\
+*top\n\
+[call file=\"system/none.iet\" label=\"last\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("the pack holds no `system/none.iet`"), "{text}");
+
+    // A missing label in the loaded container fails with the label name.
+    let script = "\
+*top\n\
+[call file=\"system/sub.iet\" label=\"nope\"]\n\
+[wt]\n\
+[stop]\n";
+    let sub = "\
+*last\n\
+[wt]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("system/sub.iet", sub.as_bytes().to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_c = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_c);
+    assert!(text.contains("nope"), "{text}");
+    assert!(text.contains("sub.iet"), "{text}");
+}
+
+/// `font` (handler RVA 0x15dca0) parses the layer/text property name table
+/// into the current message container's font record; the framework issues it
+/// with `face`/`size`/`color` (`system/adv/message.lua:120,172,191`) and with
+/// the whole `csv.font` record (`system/init.lua:429-465`, `set_textfont`),
+/// whose keys include `show`/`stack`/`ruby` (`system/csv_windows.tbl`).
+#[test]
+fn artemis_font_records_the_container_sheet() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"gaiji\", size=\"20\", color=\"255,0,0\", layermode=\"add\", \
+         show=\"250\", stack=\"0\", ruby=\"font01\", rubyface=\"font01\", layered=\"1\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let sheet = machine.message_fonts().get("m").expect("font record for m");
+    assert_eq!(sheet.get("face"), Some("gaiji"));
+    assert_eq!(sheet.get("size"), Some("20"));
+    assert_eq!(sheet.get("color"), Some("255,0,0"));
+    assert_eq!(sheet.get("layermode"), Some("add"));
+    assert_eq!(sheet.get("show"), Some("250"));
+    assert_eq!(sheet.get("stack"), Some("0"));
+    assert_eq!(sheet.get("ruby"), Some("font01"));
+    assert_eq!(sheet.get("layered"), Some("1"));
+
+    // A name outside the 0x3d6c00 property table fails by tag and attribute.
+    let script = queued_boot("e:tag{\"font\", bogus=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("font"), "{text}");
+    assert!(text.contains("bogus"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// Gated real boot past `lyprop` (batch 3). Prints
+/// `boot_passed_artemis_batch3=<label>:<executed items>:<next stop>` and
+/// asserts the stop is a named outcome, never `lyprop` again.
+#[test]
+fn test_real_boot_passes_artemis_batch3() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_artemis_batch3: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_artemis_batch3={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+    assert!(!stop.is_empty(), "the probe reached no stop");
+    for open in ["lyprop", "`font`"] {
+        assert!(
+            !stop.contains(open),
+            "the boot still stops at `{open}`: {stop}"
+        );
+    }
+    if let Some(text) = stop.strip_prefix("error:") {
+        let located = text.contains(".lua\"")
+            || text.contains(".iet:")
+            || text.contains(".asb:")
+            || text.contains(".tbl\"");
+        let contract = text.contains(" is Open: ")
+            || text.contains(" is unsupported: ")
+            || text.contains("unknown tag");
+        assert!(
+            located || contract,
+            "the next stop names neither a script location nor a contract: {stop}"
+        );
+    }
+}
+
 // ---- batch 2: boot-path tag and method surface -----------------------------
 
 /// Steps the machine until it halts, waits for input or fails; the returned
@@ -3043,16 +3426,12 @@ fn artemis_rp_follows_the_writebacklog_flag() {
     assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
 }
 
-/// `dialog` and the message-text tags `print`/`font` stay named Open rows:
+/// `dialog` and the message-text tag `print` stay named Open rows:
 /// their handlers touch the native text-field dialog and message container,
 /// which have no shared mapping yet. The failure carries the handler RVA.
 #[test]
 fn artemis_message_text_rows_stay_named_open() {
-    for (tag, handler) in [
-        ("dialog", "0x1590d0"),
-        ("print", "0x15ccb0"),
-        ("font", "0x15dca0"),
-    ] {
+    for (tag, handler) in [("dialog", "0x1590d0"), ("print", "0x15ccb0")] {
         let script = queued_boot(&format!("e:tag{{\"{tag}\", data=\"x\"}}"));
         let (_dir, mut machine) = boot_machine(&script);
         let mut host = host();
