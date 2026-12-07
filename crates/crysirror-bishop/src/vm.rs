@@ -42,7 +42,16 @@
 //! `0x51..=0x5A` through 0x753D08 (10), the chained `0x5B` through the
 //! comparison chain (0x753CEA), `0x5C..=0x5F`, `0x60`, `0x61`, `0x65`, `0x66`
 //! and `0x232` through the comparison chain, and `0x231` inline. `0x233` has
-//! no handler.
+//! no handler: the chain 0x753D5E–0x753D86 tests `0x61`, `0x65`, `0x66` and
+//! `0x232` (`sub eax,0x1CC`), then the tail `jmp 0x753B36` loops back.
+//!
+//! The census is graded range by range with the design §02.10.1 vocabulary
+//! (`已证语义` proven semantics, `仅形态` form only, `未解码` undecoded): the
+//! ten dispatch ranges are all `已证语义`, every value anchored to its handler
+//! RVA or a 02.8 round record, and the eight local ❓ shapes below stay named
+//! refusals until their supplementary evidence lands. The graded doc table
+//! sits on [`DISPATCH`]; `OPCODE_CATALOG` and `UNDISPATCHED_GAPS` are its
+//! machine-readable twins (per value, and the values the chain never reaches).
 //!
 //! `Record::execute` evaluates every dispatched value as the design gate froze
 //! it (§02.10.5): DEC/INC/NOP/SHLD/SHRD/BSWAP/IDIV/DIV/IMUL/MUL/NEG/NOT, the
@@ -1725,6 +1734,54 @@ fn accumulator_accessor(bytes: u8) -> u32 {
 /// `0x66` and `0x232` (`sub eax,0x1cc; je`), and the main loop dispatches
 /// `0x231` inline. The 102 values below are the frozen reachable census;
 /// `0x233` has no handler and is not part of it.
+///
+/// Each range carries its design §02.10.1 grade (`已证语义` proven semantics,
+/// `仅形态` form only, `未解码` undecoded), every value its handler RVA or
+/// 02.8 round record, and the ❓ shapes the freeze leaves local. The eight ❓
+/// values stay named refusals in `Record::execute`:
+///
+/// | # | Range | Grade | Per-value evidence (handler RVA / round record) | ❓ |
+/// |---|---|---|---|---|
+/// | 1 | `0x00–0x39` | 已证语义 | `0x00` 0x753b36 (loop top; 2 samples never executed) · `0x01` 0x756d1b · `0x02` 0x756c71 · `0x03` 0x753d87 · `0x04` 0x753d8d · `0x05` 0x753e15 · `0x06` 0x753e9d · `0x07` 0x753eff · `0x08` 0x754098 · `0x09` 0x754239 · `0x0a` 0x7545d8 · `0x0b` 0x754829 · `0x0c` 0x7548d0 · `0x0d`–`0x1b` 0x754950 · `0x1c` 0x754e2e · `0x1d` 0x754e46 · `0x1e` 0x754e5e · `0x1f` 0x754e76 · `0x20` 0x754e8e · `0x21` 0x754eb1 · `0x22` 0x754edc · `0x23` 0x755167 · `0x24` 0x7553de · `0x25` 0x755657 · `0x26` 0x75592f · `0x27` 0x755bf1 · `0x28` 0x7553de (SHL alias) · `0x29` 0x755eb2 · `0x2a` 0x756136 · `0x2b` 0x756153 · `0x2c` 0x7561d8 (round128/130 record 0xcf342f) · `0x2d` 0x7561fa · `0x2e` 0x75621c · `0x2f` 0x75623e · `0x30` 0x756260 · `0x31` 0x756282 · `0x32` 0x7562a4 · `0x33` 0x7562c6 · `0x34` 0x7562e8 · `0x35` 0x75631c · `0x36` 0x756350 · `0x37` 0x756398 · `0x38` 0x7563e0 · `0x39` 0x756402 | `0x00`, `0x06`, `0x07`, `0x08`, `0x2b` |
+/// | 2 | `0x3a` | 已证语义 | `0x3a` 0x756424 (chain `je 0x753b7e`) | — |
+/// | 3 | `0x3b–0x4f` | 已证语义 | `0x3b` 0x75645a · `0x3c` 0x756490 · `0x3d` 0x7564de · `0x3e` 0x75652c · `0x3f` 0x75657a · `0x40` 0x7565c8 · `0x41` 0x756616 · `0x42` 0x756664 · `0x43` 0x7566b2 · `0x44` 0x756700 · `0x45` 0x756760 · `0x46` 0x7567c0 · `0x47` 0x756834 · `0x48` 0x7568a8 · `0x49` 0x7568f6 · `0x4a` 0x756944 · `0x4b` 0x7569a6 · `0x4c` 0x756a08 · `0x4d` 0x756bcf (round130 record 0xcc6d77) · `0x4e` 0x756dc5 · `0x4f` 0x756f86 | — |
+/// | 4 | `0x50` | 已证语义 | `0x50` 0x757028 (round130 record 0xcf33e7) | — |
+/// | 5 | `0x51–0x5a` | 已证语义 | `0x51` 0x7570a0 · `0x52` 0x7570fa · `0x53` 0x757240 · `0x54` 0x7572d1 · `0x55` 0x757360 · `0x56` 0x7573b4 (round130 record 0xca7967) · `0x57` 0x757456 · `0x58` 0x7574f8 · `0x59` 0x757570 · `0x5a` 0x757612 | `0x52`, `0x55` |
+/// | 6 | `0x5b` | 已证语义 | `0x5b` 0x7576a1 (chain `cmp eax,0x5b; je 0x7576a1` at 0x753cea; 2,042 samples) | — |
+/// | 7 | `0x5c–0x5f` | 已证语义 | `0x5c` 0x757736 · `0x5d` 0x757751 (round130 pushfd/popfd) · `0x5e` 0x75776c · `0x5f` 0x757820 (base-relative push order, errata) | — |
+/// | 8 | `0x60–0x61` | 已证语义 | `0x60` 0x7578d4 (round125 `0x00022764 + 0x5FD000 = 0x61F764`) · `0x61` 0x757979 (974 samples) | `0x61` |
+/// | 9 | `0x65–0x66` | 已证语义 | `0x65` 0x756193 · `0x66` 0x7561b6 | — |
+/// | 10 | `0x231–0x232` | 已证语义 | `0x231` inline 0x753b4d (target `[rec+4] + [0x7d98ac]`, args rec+8) · `0x232` 0x757935 (token push 0x757960–0x75796f; chain `sub eax,0x1cc`) | — |
+///
+/// The chain never reaches `0x62–0x64`, `0x67–0x230` or `0x233` and above;
+/// they stay `未解码` (no located handler) and fail as unknown instructions,
+/// not as census refusals. `UNDISPATCHED_GAPS` pins them.
+///
+/// ❓ Supplementary-evidence list — read-only static evidence only
+/// (disassembly, dumps, existing emulation logs; 02.8 is final and adds no
+/// original-runtime probes):
+///
+/// - `0x00` — redispatches in place; 2 samples, never observed executing.
+///   Prove the halt/placeholder meaning from the loop top 0x753b36 and a
+///   loader trace.
+/// - `0x06` — a 16-bit BSWAP returns 0 through helper 0x7539cc (original
+///   gap). Prove the helper branch; the width is refused until then.
+/// - `0x07` — 32-bit IDIV divides through 0x74d128; prove the signed 64÷64
+///   sign contract before admitting the width.
+/// - `0x08` — 32-bit DIV shares 0x74d128 and may deviate from x86 DIV for a
+///   dividend ≥ 2^31; prove the helper before admitting the width.
+/// - `0x2b` — a non-immediate slot exits to the host; prove the continuation
+///   from the exit path 0x757985→0x7579b2 and the thunk page.
+/// - `0x52` — `args` byte 1 loads or stores through `fs:[address]`
+///   (0x752980/0x752984); the segment base is undetermined (address 0
+///   aliases ctx+0x40). Prove the base from the fs-selector writes.
+/// - `0x55` — the double-slot write is named XCHG (0x757360); behaviour
+///   acceptance is pending the two-writer census.
+/// - `0x61` — RET/YIELD returns a VM-thunk address (0x757979); prove the
+///   host continuation contract at that thunk.
+///
+/// ⊘ No value may gain semantics from generic x86/VM-family common sense; a
+/// shape outside the proven model stays a named refusal in `Record::execute`.
 pub const DISPATCH: &[(u32, u32)] = &[
     (0x00, 0x39),
     (0x3A, 0x3A),
@@ -1736,6 +1793,266 @@ pub const DISPATCH: &[(u32, u32)] = &[
     (0x60, 0x61),
     (0x65, 0x66),
     (0x231, 0x232),
+];
+
+/// The design §02.10.1 grade of a range or value.
+///
+/// - `Proven` (`已证语义`): every reachable value's effect model is proven by a
+///   handler body or a runtime record and implemented;
+/// - `FormOnly` (`仅形态`): the handler entry and body are located, but at
+///   least one value's overall effect is unproven;
+/// - `Undecoded` (`未解码`): no handler is located.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpcodeGrade {
+    Proven,
+    FormOnly,
+    Undecoded,
+}
+
+impl OpcodeGrade {
+    /// The design's vocabulary label, as used by the tables here and in
+    /// `docs/native-api/bishop.md`.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Proven => "已证语义",
+            Self::FormOnly => "仅形态",
+            Self::Undecoded => "未解码",
+        }
+    }
+}
+
+/// One graded `DISPATCH` range: its grade, and the table or chain that
+/// dispatches it.
+#[derive(Clone, Copy, Debug)]
+pub struct OpcodeRange {
+    pub low: u32,
+    pub high: u32,
+    pub grade: OpcodeGrade,
+    pub evidence: &'static str,
+}
+
+/// The ten dispatch ranges with their design §02.10.1 grade (10 区间). All are
+/// `已证语义`; the per-value evidence and the ❓ shapes are on [`DISPATCH`].
+pub const OPCODE_RANGES: &[OpcodeRange] = &[
+    OpcodeRange {
+        low: 0x00,
+        high: 0x39,
+        grade: OpcodeGrade::Proven,
+        evidence: "table @0x753b90 (58 entries); handlers 0x753b36/0x753d87..0x756402",
+    },
+    OpcodeRange {
+        low: 0x3A,
+        high: 0x3A,
+        grade: OpcodeGrade::Proven,
+        evidence: "chain 0x753b75-0x753b7e: je 0x756424",
+    },
+    OpcodeRange {
+        low: 0x3B,
+        high: 0x4F,
+        grade: OpcodeGrade::Proven,
+        evidence: "table @0x753c96 (21 entries); handlers 0x75645a..0x756f86",
+    },
+    OpcodeRange {
+        low: 0x50,
+        high: 0x50,
+        grade: OpcodeGrade::Proven,
+        evidence: "chain 0x753c78: je 0x757028; round130 record 0xcf33e7",
+    },
+    OpcodeRange {
+        low: 0x51,
+        high: 0x5A,
+        grade: OpcodeGrade::Proven,
+        evidence: "table @0x753d08 (10 entries); handlers 0x7570a0..0x757612",
+    },
+    OpcodeRange {
+        low: 0x5B,
+        high: 0x5B,
+        grade: OpcodeGrade::Proven,
+        evidence: "chain 0x753cea: cmp eax,0x5b; je 0x7576a1",
+    },
+    OpcodeRange {
+        low: 0x5C,
+        high: 0x5F,
+        grade: OpcodeGrade::Proven,
+        evidence: "chain 0x753d30-0x753d53: 0x757736/0x757751/0x75776c/0x757820",
+    },
+    OpcodeRange {
+        low: 0x60,
+        high: 0x61,
+        grade: OpcodeGrade::Proven,
+        evidence: "chain 0x753d30/0x753d5e: 0x7578d4/0x757979; round125 target 0x61f764",
+    },
+    OpcodeRange {
+        low: 0x65,
+        high: 0x66,
+        grade: OpcodeGrade::Proven,
+        evidence: "chain sub eax,4; dec eax: 0x756193/0x7561b6",
+    },
+    OpcodeRange {
+        low: 0x231,
+        high: 0x232,
+        grade: OpcodeGrade::Proven,
+        evidence: "inline 0x753b4d; chain sub eax,0x1cc: 0x757935",
+    },
+];
+
+/// One dispatched value with its grade, evidence anchor and ❓ shape. `open`
+/// is empty when the frozen effect model has no local gap.
+#[derive(Clone, Copy, Debug)]
+pub struct OpcodeEntry {
+    pub op: u32,
+    pub grade: OpcodeGrade,
+    /// Handler RVA, or the 02.8 round record that observed the value.
+    pub evidence: &'static str,
+    /// The ❓ local shape; empty when the effect model is complete.
+    pub open: &'static str,
+}
+
+/// The 102 dispatched values, ascending, one entry each (the machine-readable
+/// twin of the [`DISPATCH`] doc table).
+pub const OPCODE_CATALOG: &[OpcodeEntry] = &[
+    OpcodeEntry { op: 0x0000, grade: OpcodeGrade::Proven, evidence: "loop top 0x753b36; 2 samples, never observed", open: "halt/placeholder meaning unobserved; prove from 0x753b36 loop-top and a loader trace" },
+    OpcodeEntry { op: 0x0001, grade: OpcodeGrade::Proven, evidence: "handler 0x756d1b", open: "" },
+    OpcodeEntry { op: 0x0002, grade: OpcodeGrade::Proven, evidence: "handler 0x756c71", open: "" },
+    OpcodeEntry { op: 0x0003, grade: OpcodeGrade::Proven, evidence: "handler 0x753d87", open: "" },
+    OpcodeEntry { op: 0x0004, grade: OpcodeGrade::Proven, evidence: "handler 0x753d8d", open: "" },
+    OpcodeEntry { op: 0x0005, grade: OpcodeGrade::Proven, evidence: "handler 0x753e15", open: "" },
+    OpcodeEntry { op: 0x0006, grade: OpcodeGrade::Proven, evidence: "handler 0x753e9d", open: "16-bit operand returns 0 in helper 0x7539cc (original gap); width refused" },
+    OpcodeEntry { op: 0x0007, grade: OpcodeGrade::Proven, evidence: "handler 0x753eff", open: "32-bit path divides through 0x74d128; signed 64/64 sign contract unresolved" },
+    OpcodeEntry { op: 0x0008, grade: OpcodeGrade::Proven, evidence: "handler 0x754098", open: "32-bit path through 0x74d128 may deviate from x86 DIV for dividend >= 2^31" },
+    OpcodeEntry { op: 0x0009, grade: OpcodeGrade::Proven, evidence: "handler 0x754239", open: "" },
+    OpcodeEntry { op: 0x000a, grade: OpcodeGrade::Proven, evidence: "handler 0x7545d8", open: "" },
+    OpcodeEntry { op: 0x000b, grade: OpcodeGrade::Proven, evidence: "handler 0x754829", open: "" },
+    OpcodeEntry { op: 0x000c, grade: OpcodeGrade::Proven, evidence: "handler 0x7548d0", open: "" },
+    OpcodeEntry { op: 0x000d, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x000e, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x000f, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0010, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0011, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0012, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0013, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0014, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0015, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0016, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0017, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0018, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x0019, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x001a, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x001b, grade: OpcodeGrade::Proven, evidence: "handler 0x754950", open: "" },
+    OpcodeEntry { op: 0x001c, grade: OpcodeGrade::Proven, evidence: "handler 0x754e2e", open: "" },
+    OpcodeEntry { op: 0x001d, grade: OpcodeGrade::Proven, evidence: "handler 0x754e46", open: "" },
+    OpcodeEntry { op: 0x001e, grade: OpcodeGrade::Proven, evidence: "handler 0x754e5e", open: "" },
+    OpcodeEntry { op: 0x001f, grade: OpcodeGrade::Proven, evidence: "handler 0x754e76", open: "" },
+    OpcodeEntry { op: 0x0020, grade: OpcodeGrade::Proven, evidence: "handler 0x754e8e", open: "" },
+    OpcodeEntry { op: 0x0021, grade: OpcodeGrade::Proven, evidence: "handler 0x754eb1", open: "" },
+    OpcodeEntry { op: 0x0022, grade: OpcodeGrade::Proven, evidence: "handler 0x754edc", open: "" },
+    OpcodeEntry { op: 0x0023, grade: OpcodeGrade::Proven, evidence: "handler 0x755167", open: "" },
+    OpcodeEntry { op: 0x0024, grade: OpcodeGrade::Proven, evidence: "handler 0x7553de", open: "" },
+    OpcodeEntry { op: 0x0025, grade: OpcodeGrade::Proven, evidence: "handler 0x755657", open: "" },
+    OpcodeEntry { op: 0x0026, grade: OpcodeGrade::Proven, evidence: "handler 0x75592f", open: "" },
+    OpcodeEntry { op: 0x0027, grade: OpcodeGrade::Proven, evidence: "handler 0x755bf1", open: "" },
+    OpcodeEntry { op: 0x0028, grade: OpcodeGrade::Proven, evidence: "handler 0x7553de", open: "" },
+    OpcodeEntry { op: 0x0029, grade: OpcodeGrade::Proven, evidence: "handler 0x755eb2", open: "" },
+    OpcodeEntry { op: 0x002a, grade: OpcodeGrade::Proven, evidence: "handler 0x756136", open: "" },
+    OpcodeEntry { op: 0x002b, grade: OpcodeGrade::Proven, evidence: "handler 0x756153", open: "non-immediate slot exits to the host; continuation at 0x757985..0x7579b2 undecoded" },
+    OpcodeEntry { op: 0x002c, grade: OpcodeGrade::Proven, evidence: "handler 0x7561d8; round128/130 record 0xcf342f (ZF 0x40)", open: "" },
+    OpcodeEntry { op: 0x002d, grade: OpcodeGrade::Proven, evidence: "handler 0x7561fa", open: "" },
+    OpcodeEntry { op: 0x002e, grade: OpcodeGrade::Proven, evidence: "handler 0x75621c", open: "" },
+    OpcodeEntry { op: 0x002f, grade: OpcodeGrade::Proven, evidence: "handler 0x75623e", open: "" },
+    OpcodeEntry { op: 0x0030, grade: OpcodeGrade::Proven, evidence: "handler 0x756260", open: "" },
+    OpcodeEntry { op: 0x0031, grade: OpcodeGrade::Proven, evidence: "handler 0x756282", open: "" },
+    OpcodeEntry { op: 0x0032, grade: OpcodeGrade::Proven, evidence: "handler 0x7562a4", open: "" },
+    OpcodeEntry { op: 0x0033, grade: OpcodeGrade::Proven, evidence: "handler 0x7562c6", open: "" },
+    OpcodeEntry { op: 0x0034, grade: OpcodeGrade::Proven, evidence: "handler 0x7562e8", open: "" },
+    OpcodeEntry { op: 0x0035, grade: OpcodeGrade::Proven, evidence: "handler 0x75631c", open: "" },
+    OpcodeEntry { op: 0x0036, grade: OpcodeGrade::Proven, evidence: "handler 0x756350", open: "" },
+    OpcodeEntry { op: 0x0037, grade: OpcodeGrade::Proven, evidence: "handler 0x756398", open: "" },
+    OpcodeEntry { op: 0x0038, grade: OpcodeGrade::Proven, evidence: "handler 0x7563e0", open: "" },
+    OpcodeEntry { op: 0x0039, grade: OpcodeGrade::Proven, evidence: "handler 0x756402", open: "" },
+    OpcodeEntry { op: 0x003a, grade: OpcodeGrade::Proven, evidence: "handler 0x756424", open: "" },
+    OpcodeEntry { op: 0x003b, grade: OpcodeGrade::Proven, evidence: "handler 0x75645a", open: "" },
+    OpcodeEntry { op: 0x003c, grade: OpcodeGrade::Proven, evidence: "handler 0x756490", open: "" },
+    OpcodeEntry { op: 0x003d, grade: OpcodeGrade::Proven, evidence: "handler 0x7564de", open: "" },
+    OpcodeEntry { op: 0x003e, grade: OpcodeGrade::Proven, evidence: "handler 0x75652c", open: "" },
+    OpcodeEntry { op: 0x003f, grade: OpcodeGrade::Proven, evidence: "handler 0x75657a", open: "" },
+    OpcodeEntry { op: 0x0040, grade: OpcodeGrade::Proven, evidence: "handler 0x7565c8", open: "" },
+    OpcodeEntry { op: 0x0041, grade: OpcodeGrade::Proven, evidence: "handler 0x756616", open: "" },
+    OpcodeEntry { op: 0x0042, grade: OpcodeGrade::Proven, evidence: "handler 0x756664", open: "" },
+    OpcodeEntry { op: 0x0043, grade: OpcodeGrade::Proven, evidence: "handler 0x7566b2", open: "" },
+    OpcodeEntry { op: 0x0044, grade: OpcodeGrade::Proven, evidence: "handler 0x756700", open: "" },
+    OpcodeEntry { op: 0x0045, grade: OpcodeGrade::Proven, evidence: "handler 0x756760", open: "" },
+    OpcodeEntry { op: 0x0046, grade: OpcodeGrade::Proven, evidence: "handler 0x7567c0", open: "" },
+    OpcodeEntry { op: 0x0047, grade: OpcodeGrade::Proven, evidence: "handler 0x756834", open: "" },
+    OpcodeEntry { op: 0x0048, grade: OpcodeGrade::Proven, evidence: "handler 0x7568a8", open: "" },
+    OpcodeEntry { op: 0x0049, grade: OpcodeGrade::Proven, evidence: "handler 0x7568f6", open: "" },
+    OpcodeEntry { op: 0x004a, grade: OpcodeGrade::Proven, evidence: "handler 0x756944", open: "" },
+    OpcodeEntry { op: 0x004b, grade: OpcodeGrade::Proven, evidence: "handler 0x7569a6", open: "" },
+    OpcodeEntry { op: 0x004c, grade: OpcodeGrade::Proven, evidence: "handler 0x756a08", open: "" },
+    OpcodeEntry { op: 0x004d, grade: OpcodeGrade::Proven, evidence: "handler 0x756bcf; round130 record 0xcc6d77 (mask 0x9f)", open: "" },
+    OpcodeEntry { op: 0x004e, grade: OpcodeGrade::Proven, evidence: "handler 0x756dc5", open: "" },
+    OpcodeEntry { op: 0x004f, grade: OpcodeGrade::Proven, evidence: "handler 0x756f86", open: "" },
+    OpcodeEntry { op: 0x0050, grade: OpcodeGrade::Proven, evidence: "handler 0x757028; round130 record 0xcf33e7 (ZF)", open: "" },
+    OpcodeEntry { op: 0x0051, grade: OpcodeGrade::Proven, evidence: "handler 0x7570a0", open: "" },
+    OpcodeEntry { op: 0x0052, grade: OpcodeGrade::Proven, evidence: "handler 0x7570fa", open: "args byte 1 loads/stores through fs:[address] (0x752980/0x752984); segment base undetermined; address 0 aliases ctx+0x40" },
+    OpcodeEntry { op: 0x0053, grade: OpcodeGrade::Proven, evidence: "handler 0x757240", open: "" },
+    OpcodeEntry { op: 0x0054, grade: OpcodeGrade::Proven, evidence: "handler 0x7572d1", open: "" },
+    OpcodeEntry { op: 0x0055, grade: OpcodeGrade::Proven, evidence: "handler 0x757360", open: "double-slot write named XCHG (0x757360); behaviour acceptance pending" },
+    OpcodeEntry { op: 0x0056, grade: OpcodeGrade::Proven, evidence: "handler 0x7573b4; round130 record 0xca7967 (mask 0x811a)", open: "" },
+    OpcodeEntry { op: 0x0057, grade: OpcodeGrade::Proven, evidence: "handler 0x757456", open: "" },
+    OpcodeEntry { op: 0x0058, grade: OpcodeGrade::Proven, evidence: "handler 0x7574f8", open: "" },
+    OpcodeEntry { op: 0x0059, grade: OpcodeGrade::Proven, evidence: "handler 0x757570", open: "" },
+    OpcodeEntry { op: 0x005a, grade: OpcodeGrade::Proven, evidence: "handler 0x757612", open: "" },
+    OpcodeEntry { op: 0x005b, grade: OpcodeGrade::Proven, evidence: "handler 0x7576a1; chain 0x753cea cmp eax,0x5b; 2042 samples", open: "" },
+    OpcodeEntry { op: 0x005c, grade: OpcodeGrade::Proven, evidence: "handler 0x757736; round130 pushfd/popfd watch", open: "" },
+    OpcodeEntry { op: 0x005d, grade: OpcodeGrade::Proven, evidence: "handler 0x757751; round130 pushfd/popfd watch", open: "" },
+    OpcodeEntry { op: 0x005e, grade: OpcodeGrade::Proven, evidence: "handler 0x75776c; base-relative push order (errata)", open: "" },
+    OpcodeEntry { op: 0x005f, grade: OpcodeGrade::Proven, evidence: "handler 0x757820; base-relative pop order (errata)", open: "" },
+    OpcodeEntry { op: 0x0060, grade: OpcodeGrade::Proven, evidence: "handler 0x7578d4; round125 0x00022764 + 0x5fd000 = 0x61f764", open: "" },
+    OpcodeEntry { op: 0x0061, grade: OpcodeGrade::Proven, evidence: "handler 0x757979; 974 samples", open: "host continuation at the returned thunk (0x757979) undecoded" },
+    OpcodeEntry { op: 0x0065, grade: OpcodeGrade::Proven, evidence: "handler 0x756193", open: "" },
+    OpcodeEntry { op: 0x0066, grade: OpcodeGrade::Proven, evidence: "handler 0x7561b6", open: "" },
+    OpcodeEntry { op: 0x0231, grade: OpcodeGrade::Proven, evidence: "inline 0x753b4d; target [rec+4] + [0x7d98ac], args rec+8", open: "" },
+    OpcodeEntry { op: 0x0232, grade: OpcodeGrade::Proven, evidence: "handler 0x757935; token push 0x757960..0x75796f; sub eax,0x1cc", open: "" },
+];
+
+/// A `未解码` value span outside [`DISPATCH`]: the comparison chain has no
+/// entry, so the value falls back to the main loop and fails as an unknown
+/// instruction.
+#[derive(Clone, Copy, Debug)]
+pub struct OpcodeGap {
+    pub low: u32,
+    pub high: u32,
+    pub grade: OpcodeGrade,
+    pub evidence: &'static str,
+}
+
+/// The opcode space outside the dispatch census. Together with `DISPATCH`
+/// these spans cover `0x0000..=0xFFFF_FFFF` exactly.
+pub const UNDISPATCHED_GAPS: &[OpcodeGap] = &[
+    OpcodeGap {
+        low: 0x62,
+        high: 0x64,
+        grade: OpcodeGrade::Undecoded,
+        evidence: "no chain entry after 0x61; 0x753d5e-0x753d86 compares 0x61/0x65/0x66/0x232 only",
+    },
+    OpcodeGap {
+        low: 0x67,
+        high: 0x230,
+        grade: OpcodeGrade::Undecoded,
+        evidence: "no chain entry; same fallback jmp 0x753b36",
+    },
+    OpcodeGap {
+        low: 0x233,
+        high: 0x233,
+        grade: OpcodeGrade::Undecoded,
+        evidence: "0x753d5e-0x753d86: sub eax,0x1cc matches only 0x232; falls to jmp 0x753b36 (E21-6 census corrected)",
+    },
+    OpcodeGap {
+        low: 0x234,
+        high: u32::MAX,
+        grade: OpcodeGrade::Undecoded,
+        evidence: "above the chain's last compare; fallback jmp 0x753b36",
+    },
 ];
 
 fn dispatched(op: u32) -> bool {

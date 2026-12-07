@@ -14,7 +14,8 @@
 
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, open_script_pack};
 use crysirror_bishop::vm::{
-    BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, SCRIPT_PACK,
+    BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, OPCODE_CATALOG,
+    OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{FileSystem, HostServices, InputFrame};
@@ -2238,4 +2239,224 @@ fn bishop_dispatch_table_is_stable() {
     )]));
     assert!(text.contains("jump target record 9"), "{text}");
     assert!(!text.contains("unknown BSXScript instruction"), "{text}");
+}
+
+// ---- anchor: the catalogue grades every dispatch range ---------------------
+
+/// `DISPATCH`, `OPCODE_RANGES` and `OPCODE_CATALOG` are one census in three
+/// shapes: the ten ranges (10 区间) with their design §02.10.1 grade, the 102
+/// per-value entries with a handler RVA or 02.8 round record, and the
+/// `未解码` gaps the comparison chain never reaches. Every dispatched value is
+/// `已证语义`; exactly the design's eight local ❓ shapes stay open.
+#[test]
+fn bishop_opcode_catalog_grades_all_dispatch_ranges() {
+    // The range table is the DISPATCH census, bounds and order included.
+    let ranges: Vec<(u32, u32)> = OPCODE_RANGES
+        .iter()
+        .map(|range| (range.low, range.high))
+        .collect();
+    assert_eq!(
+        ranges,
+        DISPATCH.to_vec(),
+        "the graded ranges are the dispatch census"
+    );
+    assert_eq!(OPCODE_RANGES.len(), 10, "the freeze has ten ranges");
+
+    // The three labels are the design's vocabulary, not prose.
+    assert_eq!(OpcodeGrade::Proven.label(), "已证语义");
+    assert_eq!(OpcodeGrade::FormOnly.label(), "仅形态");
+    assert_eq!(OpcodeGrade::Undecoded.label(), "未解码");
+
+    // Every value of every range appears exactly once, ascending, with the
+    // range's grade and a non-empty evidence anchor.
+    let mut expected = Vec::new();
+    for range in OPCODE_RANGES {
+        assert!(
+            !range.evidence.trim().is_empty(),
+            "range 0x{:x}..=0x{:x} has no evidence",
+            range.low,
+            range.high
+        );
+        expected.extend(range.low..=range.high);
+    }
+    let ops: Vec<u32> = OPCODE_CATALOG.iter().map(|entry| entry.op).collect();
+    assert_eq!(
+        ops, expected,
+        "the catalogue covers every dispatched value exactly once"
+    );
+    for entry in OPCODE_CATALOG {
+        let range = OPCODE_RANGES
+            .iter()
+            .find(|range| (range.low..=range.high).contains(&entry.op))
+            .expect("every entry sits in a dispatch range");
+        assert_eq!(
+            entry.grade, range.grade,
+            "0x{:x} grade differs from its range",
+            entry.op
+        );
+        assert!(
+            !entry.evidence.trim().is_empty(),
+            "0x{:x} has no evidence",
+            entry.op
+        );
+        assert!(
+            entry.evidence.contains("0x") || entry.evidence.contains("round"),
+            "0x{:x} evidence is not a handler RVA or round record: {}",
+            entry.op,
+            entry.evidence
+        );
+    }
+
+    // All 102 dispatched values are proven; the ❓ set is exactly the design's
+    // eight local shapes, and each one names its supplementary evidence.
+    let proven = OPCODE_CATALOG
+        .iter()
+        .filter(|entry| entry.grade == OpcodeGrade::Proven)
+        .count();
+    assert_eq!(proven, 102, "the frozen census is 已证语义");
+    let open: Vec<u32> = OPCODE_CATALOG
+        .iter()
+        .filter(|entry| !entry.open.is_empty())
+        .map(|entry| entry.op)
+        .collect();
+    assert_eq!(
+        open,
+        vec![0x00, 0x06, 0x07, 0x08, 0x2b, 0x52, 0x55, 0x61],
+        "the ❓ set is the design's local shapes"
+    );
+    for entry in OPCODE_CATALOG
+        .iter()
+        .filter(|entry| !entry.open.is_empty())
+    {
+        assert_eq!(
+            entry.grade,
+            OpcodeGrade::Proven,
+            "0x{:x}: a local ❓ shape does not demote the value",
+            entry.op
+        );
+        assert!(
+            entry.open.contains("0x"),
+            "0x{:x} ❓ shape names no evidence address: {}",
+            entry.op,
+            entry.open
+        );
+    }
+
+    // The census gaps are 未解码, disjoint from DISPATCH, and together they
+    // tile the whole 32-bit opcode space with no hole and no overlap.
+    for gap in UNDISPATCHED_GAPS {
+        assert_eq!(
+            gap.grade,
+            OpcodeGrade::Undecoded,
+            "gap 0x{:x} is not 未解码",
+            gap.low
+        );
+        assert!(!gap.evidence.trim().is_empty());
+        for &(low, high) in DISPATCH {
+            assert!(
+                gap.high < low || gap.low > high,
+                "gap 0x{:x}..=0x{:x} overlaps dispatch 0x{low:x}..=0x{high:x}",
+                gap.low,
+                gap.high
+            );
+        }
+    }
+    let mut covered: Vec<(u32, u32)> = DISPATCH
+        .iter()
+        .copied()
+        .chain(UNDISPATCHED_GAPS.iter().map(|gap| (gap.low, gap.high)))
+        .collect();
+    covered.sort_unstable();
+    assert_eq!(
+        covered.first(),
+        Some(&(0x00, 0x39)),
+        "the opcode space starts at 0x00"
+    );
+    assert_eq!(
+        covered.last(),
+        Some(&(0x234, u32::MAX)),
+        "the opcode space ends at u32::MAX"
+    );
+    for pair in covered.windows(2) {
+        assert_eq!(
+            pair[0].1.checked_add(1),
+            Some(pair[1].0),
+            "coverage hole between 0x{:x} and 0x{:x}",
+            pair[0].1,
+            pair[1].0
+        );
+    }
+
+    // 0x233 carries the comparison-chain evidence the census correction rests
+    // on: the chain's tail has no entry for it.
+    let fallback = UNDISPATCHED_GAPS
+        .iter()
+        .find(|gap| (gap.low..=gap.high).contains(&0x233))
+        .expect("0x233 is a census gap");
+    assert!(
+        fallback.evidence.contains("0x753d5e") && fallback.evidence.contains("0x753d86"),
+        "{}",
+        fallback.evidence
+    );
+    assert!(!DISPATCH
+        .iter()
+        .any(|&(low, high)| (low..=high).contains(&0x233)));
+}
+
+// ---- anchor: undecoded effects fail by name --------------------------------
+
+/// The catalogue's ❓ shapes stay named refusals rather than guesses: a `0x00`
+/// placeholder record (in-place redispatch, no observed effect model) and a
+/// `0x52` record with the VM data-segment sub-form both fail with the program
+/// counter, the opcode/sub-form and the SATD key, and the catalogue pins the
+/// same values as open.
+#[test]
+fn bishop_opcode_undecoded_effect_fails_by_name() {
+    // 0x00: the loop-top placeholder. The refusal names the opcode, the pc and
+    // the SATD key; the catalogue carries the same value as an open shape.
+    let text = refused(&program(&[ins(0x00, 0, 0, [NIL, NIL, NIL])]));
+    assert!(text.contains("pc 0x0"), "{text}");
+    assert!(text.contains("opcode 0x00"), "{text}");
+    assert!(text.contains("no observed effect model"), "{text}");
+    assert!(text.contains("design §02.10.5"), "{text}");
+    assert!(text.contains("SATD-bishop-opcodes"), "{text}");
+    let entry = OPCODE_CATALOG
+        .iter()
+        .find(|entry| entry.op == 0x00)
+        .expect("0x00 is catalogued");
+    assert!(entry.open.contains("0x753b36"), "{}", entry.open);
+    let range = OPCODE_RANGES
+        .iter()
+        .find(|range| (range.low..=range.high).contains(&0x00))
+        .expect("0x00 sits in range 0x00-0x39");
+    assert_eq!(
+        range.grade,
+        OpcodeGrade::Proven,
+        "the placeholder sits in a proven range and stays a named refusal"
+    );
+
+    // 0x52 with args byte 1 = 0x49: the handler's VM data-segment sub-form,
+    // whose fs: base is undetermined. The refusal names the sub-form and the
+    // SATD key before any slot resolution.
+    let record = ins(
+        0x52,
+        0,
+        0x0000_4900,
+        [Operand::reg(EAX_FULL, 32), Operand::imm(0, 32), NIL],
+    );
+    let text = refused(&program(&[record]));
+    assert!(text.contains("pc 0x0"), "{text}");
+    assert!(text.contains("MOV sub-form byte 0x49"), "{text}");
+    assert!(text.contains("args 0x00004900"), "{text}");
+    assert!(text.contains("data segment"), "{text}");
+    assert!(text.contains("design §02.10.5"), "{text}");
+    assert!(text.contains("SATD-bishop-opcodes"), "{text}");
+    let entry = OPCODE_CATALOG
+        .iter()
+        .find(|entry| entry.op == 0x52)
+        .expect("0x52 is catalogued");
+    assert!(entry.open.contains("0x752980"), "{}", entry.open);
+    assert!(OPCODE_RANGES
+        .iter()
+        .any(|range| (range.low..=range.high).contains(&0x52)));
 }

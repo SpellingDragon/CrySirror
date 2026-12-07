@@ -223,6 +223,32 @@ table census missed it. `0x233` has no handler — the chain's `sub eax,0x1CC;
 je` covers only `0x232` — so it is not in `DISPATCH` and fails as an unknown
 instruction. Every other record still fails by name with its program counter.
 
+**Range grades (design §02.10.1 vocabulary; 02.10a).** The ten `DISPATCH`
+ranges are all `已证语义`. `OPCODE_RANGES`, `OPCODE_CATALOG` and
+`UNDISPATCHED_GAPS` in [`src/vm.rs`](src/vm.rs) carry the same grading value by
+value; `bishop_opcode_catalog_grades_all_dispatch_ranges` pins the catalogue to
+`DISPATCH` and tiles the u32 opcode space with the gaps.
+
+| # | Range (values) | Grade | Evidence anchor | ❓ |
+|---|---|---|---|---|
+| 1 | `0x00–0x39` (58) | 已证语义 | table @0x753B90; handlers 0x753B36/0x753D87..0x756402; round128/130 record 0xCF342F (0x2C ZF test) | `0x00`, `0x06`, `0x07`, `0x08`, `0x2b` |
+| 2 | `0x3A` (1) | 已证语义 | chain 0x753B75–0x753B7E → 0x756424 | — |
+| 3 | `0x3B–0x4F` (21) | 已证语义 | table @0x753C96; round130 record 0xCC6D77 (ADD mask 0x9F) | — |
+| 4 | `0x50` (1) | 已证语义 | 0x757028; round130 record 0xCF33E7 consumed by 0x2CBE | — |
+| 5 | `0x51–0x5A` (10) | 已证语义 | table @0x753D08; round130 record 0xCA7967 (XOR mask 0x811A) | `0x52`, `0x55` |
+| 6 | `0x5B` (1) | 已证语义 | chain 0x753CEA `cmp eax,0x5B; je 0x7576A1` | — |
+| 7 | `0x5C–0x5F` (4) | 已证语义 | 0x757736/0x757751/0x75776C/0x757820; round130 pushfd/popfd | — |
+| 8 | `0x60–0x61` (2) | 已证语义 | 0x7578D4/0x757979; round125 target 0x61F764 | `0x61` |
+| 9 | `0x65–0x66` (2) | 已证语义 | 0x756193/0x7561B6 | — |
+| 10 | `0x231–0x232` (2) | 已证语义 | inline 0x753B4D; 0x757935 (token push 0x757960–0x75796F) | — |
+
+Outside the census: `0x62–0x64`, `0x67–0x230` and `0x233` upward stay
+`未解码` (no located handler) and fail as unknown instructions.
+The `0x233` row records the comparison-chain evidence: 0x753D5E–0x753D86 tests
+`0x61`/`0x65`/`0x66`/`0x232` only (`sub eax,0x1CC` matches just `0x232`), then
+the tail `jmp 0x753B36` loops back — the earlier "0x231–0x233 reach an engine
+handler" census line is corrected.
+
 **Named open items inside the decoded range** (registered, not guessed):
 
 - `0x00` redispatches in place and has no observed effect model;
@@ -231,6 +257,8 @@ instruction. Every other record still fails by name with its program counter.
   whose sign contract is unresolved;
 - a `0x2B` record through a non-immediate slot exits to the host, and the host
   continuation contract is undecoded;
+- the `0x55` double-slot write is named XCHG (handler 0x757360); behaviour
+  acceptance is pending the two-writer census;
 - a `0x61` RET/YIELD returns `slot0.addend + [0x7D98B0]` to the host; the
   continuation contract at that VM-thunk/script address is not decoded, so the
   record is refused with the value it would return;
@@ -266,6 +294,7 @@ wait through the normal entry point.
 | 2026-12-07 | 02.11a decoded `0x00..=0x39` from design §02.10.5: arithmetic, string+REP, flag and shift/rotate semantics, sixteen-dword registers, the EFLAGS mask grammar and the 53-entry accessor table; named refusals cover the open items above. | `0x3A..=0x5F`, `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x2B host exit and the loader expansion. |
 | 2026-12-07 | 02.11b decoded `0x3A..=0x5F` (Jcc/SETcc, ADC/ADD/SBB/SUB/CMP, LEA/MOV, MOVZX/MOVSX/XCHG/logic, PUSH/POP with the SEH sub-form, PUSHF/POPF and the state block) and added the missing `0x5B` POP to `DISPATCH`; the `0x52` VM data-segment sub-form is a new named refusal. | `0x60`/`0x61`, `0x65`/`0x66`, `0x231`/`0x232`, the reloc base, the 0x52 VM data segment, the 0x2B host exit and the loader expansion. |
 | 2026-12-07 | 02.11c decoded the call and misc range: CALLHOST `0x60` (0x90 target materialisation, slot 1 token push), RET/YIELD `0x61` (value named, continuation refused), JECXZ-16/32 `0x65`/`0x66`, PUSHARG+JMP `0x232` (token push, raw-index jump) and the inline NATIVECALL `0x231` (target + base, args at record+8), and moved `0x233` out of `DISPATCH`. | The 0x61 host continuation, the 0x2B non-immediate exit, native/host target bindings, the reloc/data segment and the loader expansion. |
+| 2026-12-07 | 02.10a graded the ten `DISPATCH` ranges (all `已证语义`) and catalogued all 102 values with handler RVA or round evidence; the eight ❓ shapes and the `未解码` gaps are pinned by `OPCODE_RANGES`/`OPCODE_CATALOG`/`UNDISPATCHED_GAPS` and the catalogue test. | The ❓ supplementary evidence (0x00, 0x06, 0x07/0x08, 0x2b, 0x52, 0x55, 0x61), the reloc/data segment, the host/native bindings and the loader expansion. |
 
 ## SATD-bishop-native-calls
 
