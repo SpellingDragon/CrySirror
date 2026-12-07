@@ -400,33 +400,45 @@ VM (`SATD-bishop-bsx-semantics`) and supplies no record stream.
 
 **Scope.** [`vm::Machine`](src/vm.rs) over [`script::BsxProgram`](src/script.rs):
 the `BSXScript 3.3` single-byte-opcode stream (design §02.10.6, 02.10d/02.10e).
-The decoder lands the container, the label table/name area, the length table
+The decoder lands the container, the label table/name area, the object and
+script-variable symbol tables (descriptors 2/3 and 6/7), the length table
 (`0x1D = 4×v2 + v1 + 6`, `0x3E = 5 + 4×n`, the fixed lengths) and the label
-mapping; the executor lands the `0x38` marker and refuses every other opcode
-by name with its code offset and this key.
+mapping; the executor lands the `0x38` marker, the `0x12` mov and the `0x08`
+guard (below), and refuses every other opcode by name with its code offset and
+this key.
 
 **Evidence.** The sample decodes 128,338 instructions over 46 opcode values
 with 0 unknown and ends exactly at block end 0x169469; the label entries and
-the `0x38` identity are 2,010/2,010. The sample fixes operand *shapes* only:
-`0x34`'s u32 is `0xFFFFFFFF` in all 43 occurrences; `0x36`'s u32 is a
-label-range value (0x745–0x7D7, 82 occurrences) plus one `0xFFFFFFFF`; `0x33`
-is op + three u32. The 18-byte operator family's operand layout
-(`0x0C`–`0x19`/`0x3A`–`0x3C`, `0x12` mov), `0x1A`–`0x1C`/`0x3D`, the
-`0x1E`–`0x32` single-byte flow family, the `0x33`/`0x34`/`0x36`/`0x3E`
-payload meanings and the four label-edge opcodes' distinct transfer semantics
-(goto/jump/call/condition) are not recovered: the interpreter and its
-dispatch tables are not in the readable image (suspected PlayDRM dark zone
+the `0x38` identity are 2,010/2,010. The `0x12` operand layout is measured
+over all 53,067 instances: destination kind at +6 (2 engine register / 3
+script variable / 4 argument register 1..=4), source kind at +12 (0 integer /
+1 name reference / 3 variable / 5 true), ids at +8/+14, constant 1 at +7/+13.
+The id ranges match the symbol tables exactly — destination/source variables
+index 0..=167 against the 168 descriptor 6/7 names (`#day` … `#x_count`), name
+references index 0..=18,208 against the 18,209 descriptor 2/3 names — and the
+title body references object names (`icon_info_ch4_32`, `place1_event_bar2`)
+through the name form. All nine `0x08` sites guard the block up to the label
+they name (each block's last instruction ends exactly on that label's marker;
+the blocks carry live `0x04`/`0x05`/`0x06` branches, 56 targets in the
+`eyecatch` block; no other label entry or branch reaches them, and no `0x0A`
+return precedes the target), so the executor enters the block on the normal
+path; the engine-owned skip direction is not modelled. The payload shapes stay
+as measured: `0x34`'s u32 is `0xFFFFFFFF` in all 43 occurrences; `0x36`'s u32
+is a label-range value (0x745–0x7D7, 82 occurrences) plus one `0xFFFFFFFF`;
+`0x33` is op + three u32. The other operators'
+effects (`0x0C`–`0x11`/`0x13`–`0x19`/`0x3A`–`0x3C`), `0x1A`–`0x1C`/`0x3D`, the
+`0x1E`–`0x32` single-byte command family, the `0x33`/`0x34`/`0x36`/`0x3E`
+payload meanings and the transfer semantics of `0x03`/`0x07`/`0x09` and
+`0x04`/`0x05`/`0x06` are not recovered: the interpreter and its dispatch
+tables are not in the readable image (suspected PlayDRM dark zone
 0x852000–0xAF2000, ❓). The Enigma record VM's 102-value catalogue is a
 different VM (design §02.10.6) and supplies none of these semantics. The
-transfer forms `0x03`/`0x07`/`0x08`/`0x09` and the offset forms
-`0x04`/`0x05`/`0x06` are decoded and validated as graph facts
-(`BsxProgram::label_edges`, `label_closure`) but refused at execution, because
-treating them as unconditional jumps is contradicted by the boot body's
-instructions after its `0x08` edge.
+transfer forms stay decoded and validated as graph facts
+(`BsxProgram::label_edges`, `label_closure`) but refused at execution.
 
-**Retire when.** The operator layouts, the flow family and the transfer
-semantics are proven from the interpreter (or a licensed run), and each
-named refusal becomes an evaluated effect with a fixture anchor.
+**Retire when.** The remaining operator layouts, the command family and the
+transfer semantics are proven from the interpreter (or a licensed run), and
+each named refusal becomes an evaluated effect with a fixture anchor.
 
 ## SATD-bishop-native-calls
 
@@ -629,3 +641,4 @@ the keyframe interpolation.
 | 2026-12-07 | 02.10c rewrote the six units and the registry (verbatim names, idempotent second load, named unknown-entry `__index`, shared text command path and shared input consumption), registered the `unit-entries`/`unit-parameters`/`unit-input` keys and re-scoped the script-registry and shared-binding items. | The original native unit bodies, the four all-`Open` entry tables, audio, the message-window settle and the wheel axis. |
 | 2026-12-07 | 02.10d decoded the `BSXScript 3.3` program (`BsxProgram`: 14 descriptors, label index/name area, instruction lengths, 0x38 marker mapping) and corrected the code base to 0x100; re-scoped `SATD-bishop-pack-directory` to the unassigned header fields/descriptors and re-scoped `SATD-bishop-subset-arrival` to the engine entry-selection rule (the boot path reaches `boot_end`; title/opening have zero label edges; the 580+53 record census is the Enigma VM's call surface). | The unassigned header fields/descriptor meanings and the entry-selection rule. |
 | 2026-12-07 | 02.10e landed the bytecode executor's proven form (the `0x38` marker, label/offset graph facts, entry selection by name) and registered `SATD-bishop-bsx-semantics` for the 18-byte operator family, the single-byte flow family, the payload families and the label/offset transfer semantics. | Every non-marker opcode effect and the engine's own entry-selection rule. |
+| 2026-12-08 | Measured the `0x12` mov operand layout over all 53,067 instances and landed it with the descriptor 2/3 (18,209 names) and 6/7 (168 variables) tables; the `0x08` guard now enters its block on the normal path. The retail-shaped anchors advance `boot` to the first single-byte command at 0xdcc (`bishop_bsx_boot_reaches=boot:0xdcc:0x1e`) and the title body to 0xf47 (`bishop_bsx_title_reaches=title:0xf47:0x37`). | The other 18-byte operators, the `0x1E`–`0x32` command table, the payload meanings, the `0x03`/`0x07`/`0x09`/`0x04`–`0x06` transfers and the `0x08` skip direction. |

@@ -21,7 +21,7 @@ use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_sc
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
     BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, OPCODE_CATALOG,
-    OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, UNDISPATCHED_GAPS,
+    OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT};
@@ -86,6 +86,18 @@ fn put(value: u32, out: &mut [u8], at: usize) {
 /// `labels` are `(name, code offset)` in id order; the id is the index. Every
 /// label entry must point at a `0x38 <id>` marker, as the decoder enforces.
 fn build_program(version: &[u8], code: &[u8], labels: &[(&str, u32)]) -> Vec<u8> {
+    build_program_with_tables(version, code, labels, &[], &[])
+}
+
+/// The same container plus the descriptor 2/3 object-name table and the
+/// descriptor 6/7 script-variable table the `0x12` operand forms index.
+fn build_program_with_tables(
+    version: &[u8],
+    code: &[u8],
+    labels: &[(&str, u32)],
+    names: &[&str],
+    variables: &[&str],
+) -> Vec<u8> {
     let code_offset = 0x100usize;
     let index_offset = code_offset + code.len();
     let names_offset = index_offset + labels.len() * 8;
@@ -107,23 +119,49 @@ fn build_program(version: &[u8], code: &[u8], labels: &[(&str, u32)]) -> Vec<u8>
     put((labels.len() * 8) as u32, &mut out, 0x3C);
     put(names_offset as u32, &mut out, 0x40);
 
-    let mut names = Vec::new();
+    let mut names_blob = Vec::new();
     let mut name_offsets = Vec::with_capacity(labels.len());
     for (name, _) in labels {
-        name_offsets.push((names.len() / 2) as u32);
+        name_offsets.push((names_blob.len() / 2) as u32);
         for unit in name.encode_utf16() {
-            names.extend_from_slice(&unit.to_le_bytes());
+            names_blob.extend_from_slice(&unit.to_le_bytes());
         }
-        names.extend_from_slice(&[0, 0]);
+        names_blob.extend_from_slice(&[0, 0]);
     }
-    put(names.len() as u32, &mut out, 0x44);
+    put(names_blob.len() as u32, &mut out, 0x44);
 
     out[code_offset..code_offset + code.len()].copy_from_slice(code);
     for (id, (_, code_off)) in labels.iter().enumerate() {
         put(*code_off, &mut out, index_offset + 8 * id);
         put(name_offsets[id], &mut out, index_offset + 8 * id + 4);
     }
-    out.extend_from_slice(&names);
+    out.extend_from_slice(&names_blob);
+
+    // Descriptor 2/3 (object names) and 6/7 (script variables): a u32 index
+    // of UTF-16 code-unit offsets into a NUL-terminated UTF-16LE blob.
+    for (index_descriptor, blob_descriptor, entries) in [
+        (2usize, 3usize, names),
+        (6usize, 7usize, variables),
+    ] {
+        let index_at = out.len() as u32;
+        let mut blob = Vec::new();
+        let mut offsets = Vec::with_capacity(entries.len());
+        for entry in entries {
+            offsets.push((blob.len() / 2) as u32);
+            for unit in entry.encode_utf16() {
+                blob.extend_from_slice(&unit.to_le_bytes());
+            }
+            blob.extend_from_slice(&[0, 0]);
+        }
+        for offset in &offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        put(index_at, &mut out, 0x38 + index_descriptor * 8);
+        put((offsets.len() * 4) as u32, &mut out, 0x38 + index_descriptor * 8 + 4);
+        put(out.len() as u32, &mut out, 0x38 + blob_descriptor * 8);
+        put(blob.len() as u32, &mut out, 0x38 + blob_descriptor * 8 + 4);
+        out.extend_from_slice(&blob);
+    }
     out
 }
 
@@ -148,6 +186,20 @@ fn operand(op: u8, value: u32) -> Vec<u8> {
 fn operator_18(op: u8) -> Vec<u8> {
     let mut bytes = vec![op];
     bytes.extend_from_slice(&[0u8; 17]);
+    bytes
+}
+
+/// One `0x12` mov with the measured operand layout: destination kind/id at
+/// +6/+8, source kind/value at +12/+14, constant 1 at +7 and +13.
+fn mov18(dest_kind: u8, dest_id: u32, source_kind: u8, source_value: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 18];
+    bytes[0] = 0x12;
+    bytes[6] = dest_kind;
+    bytes[7] = 1;
+    bytes[8..12].copy_from_slice(&dest_id.to_le_bytes());
+    bytes[12] = source_kind;
+    bytes[13] = 1;
+    bytes[14..18].copy_from_slice(&source_value.to_le_bytes());
     bytes
 }
 
@@ -3061,11 +3113,10 @@ fn bishop_bsx_message_variant_three_fails_by_name() {
 }
 
 /// Anchor (α⁺): the boot path of the bytecode program — the `boot` label is
-/// entered by its exact name, its `0x38` marker executes, the `0x08` label
-/// edge is a decoded graph fact that stops by name instead of being guessed,
-/// and the engine-entry seam reaches the `title`(4)/`opening`(5) entries,
-/// which carry zero label-edge references (`opening` holds the only edge to
-/// the first scene).
+/// entered by its exact name, its `0x38` marker executes, the `0x08` guard
+/// enters the block it precedes, and the engine-entry seam reaches the
+/// `title`(4)/`opening`(5) entries, which carry zero label-edge references
+/// (`opening` holds the only edge to the first scene).
 #[test]
 fn bishop_bsx_boot_path_reaches_title_entries() {
     let pack = build_program(b"3.3", &title_code(), &TITLE_LABELS);
@@ -3093,8 +3144,8 @@ fn bishop_bsx_boot_path_reaches_title_entries() {
         "title/opening have zero label-edge references"
     );
 
-    // The boot marker executes; the label-edge opcode that follows is refused
-    // by name, and a refused instruction does not advance the pc.
+    // The boot marker executes, the guarded 0x08 enters its block (here the
+    // target marker follows directly), and the next marker executes.
     assert_eq!(
         machine
             .step(&mut host, InputFrame::default(), 1)
@@ -3103,18 +3154,51 @@ fn bishop_bsx_boot_path_reaches_title_entries() {
     );
     assert_eq!(machine.current_label(), Some(2));
     assert_eq!(machine.pc(), 15);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the guard enters the block"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), 20);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the boot_end marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.current_label(), Some(3));
+    assert_eq!(machine.pc(), 25);
+
+    // The label-edge opcode that follows the title/opening markers is still
+    // refused by name, and a refused instruction does not advance the pc.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the title marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.current_label(), Some(4));
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the opening marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.current_label(), Some(5));
+    assert_eq!(machine.pc(), 35);
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 1)
-            .expect_err("the edge's transfer semantics stay undecoded"),
+            .expect_err("the call's transfer semantics stay undecoded"),
     );
-    assert!(text.contains("opcode 0x08"), "{text}");
-    assert!(text.contains("label 3 `boot_end`"), "{text}");
+    assert!(text.contains("opcode 0x09"), "{text}");
+    assert!(text.contains("label 6 `L00_001`"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
-    assert_eq!(machine.pc(), 15);
+    assert_eq!(machine.pc(), 35, "a refused instruction does not advance");
 
-    // The engine-entry seam selects the start/title/opening entries by exact
-    // name; entering one executes its marker.
+    // The engine-entry seam selects the title/opening entries by exact name;
+    // entering one executes its marker.
     assert_eq!(machine.entry("title").expect("title entry").id, 4);
     assert_eq!(machine.entry("opening").expect("opening entry").id, 5);
     assert_eq!(machine.enter("title").expect("enter title"), 4);
@@ -3140,21 +3224,260 @@ fn bishop_bsx_boot_path_reaches_title_entries() {
     assert_eq!(program.label_closure(5).unwrap(), BTreeSet::from([5, 6]));
 }
 
+/// A `0x12`-shaped mov code block at retail offsets 0xd8c..0xdcc, padded so
+/// the `boot`/`boot_end`/`title` entries keep the sample's code offsets.
+fn retail_boot_prefix() -> Vec<u8> {
+    let mut code = vec![0u8; 0xeff];
+    let put_at = |code: &mut Vec<u8>, at: usize, bytes: &[u8]| {
+        code[at..at + bytes.len()].copy_from_slice(bytes);
+    };
+    put_at(&mut code, 0xd8c, &marker(0));
+    // mov engine, -1  (0xd91)
+    put_at(&mut code, 0xd91, &mov18(2, 0, 0, 0xFFFF_FFFF));
+    // 0x08 boot_end   (0xda3)
+    put_at(&mut code, 0xda3, &operand(0x08, 1));
+    // mov arg1, name[1]; mov arg2, 1   (0xda8, 0xdba)
+    put_at(&mut code, 0xda8, &mov18(4, 1, 1, 1));
+    put_at(&mut code, 0xdba, &mov18(4, 2, 0, 1));
+    // 0x1e: the first single-byte command (0xdcc)
+    code[0xdcc] = 0x1E;
+    put_at(&mut code, 0xeab, &marker(1));
+    put_at(&mut code, 0xefa, &marker(2));
+    code
+}
+
+/// Anchor: the retail boot prefix advances from the refused `0x12` mov through
+/// the `0x08` guard over its block to the first single-byte command, and the
+/// anchor string names the position and the stop:
+/// `bishop_bsx_boot_reaches=boot:0xdcc:0x1e`.
+#[test]
+fn bishop_bsx_boot_reaches_the_command_boundary() {
+    let labels = [("boot", 0xd8c), ("boot_end", 0xeab), ("title", 0xefa)];
+    let pack = build_program_with_tables(
+        b"3.3",
+        &retail_boot_prefix(),
+        &labels,
+        &["black", "warning"],
+        &[],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the boot script runs and the program opens");
+    assert_eq!(machine.pc(), 0xd8c);
+    assert_eq!(machine.current_label(), Some(0));
+
+    // marker(0xd8c), mov(0xd91), guard(0xda3), mov(0xda8), mov(0xdba)
+    for expected in [0xd91usize, 0xda3, 0xda8, 0xdba, 0xdcc] {
+        assert_eq!(
+            machine
+                .step(&mut host, InputFrame::default(), 1)
+                .expect("the measured forms execute"),
+            VmYield::BudgetExhausted
+        );
+        assert_eq!(machine.pc(), expected);
+    }
+    assert_eq!(machine.current_label(), Some(0), "the guard stays in boot");
+    assert_eq!(machine.script_engine(), Some(ScriptValue::Integer(-1)));
+    assert_eq!(machine.script_argument(1), Some(ScriptValue::Name(1)));
+    assert_eq!(machine.script_argument(2), Some(ScriptValue::Integer(1)));
+    assert_eq!(
+        machine.program().unwrap().name(1),
+        Some("warning"),
+        "the name operand resolves in the descriptor 2/3 table"
+    );
+
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect_err("the single-byte command family stays undecoded"),
+    );
+    assert!(text.contains("opcode 0x1e"), "{text}");
+    assert!(text.contains("pc 0xdcc"), "{text}");
+    assert!(text.contains("single-byte flow family"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert_eq!(machine.pc(), 0xdcc, "a refused instruction does not advance");
+
+    let reached = format!(
+        "bishop_bsx_boot_reaches={}:0x{:x}:0x{:02x}",
+        "boot",
+        machine.pc(),
+        machine.program().unwrap().code()[machine.pc()]
+    );
+    assert_eq!(reached, "bishop_bsx_boot_reaches=boot:0xdcc:0x1e");
+}
+
+/// Anchor: the retail `title` body (0xeff..0xf47) executes its four `0x12`
+/// movs — two museum rates, `#day = -1`, and the staged `#result` argument —
+/// and stops at the `0x37` single-byte form:
+/// `bishop_bsx_title_reaches=title:0xf47:0x37`.
+#[test]
+fn bishop_bsx_title_reaches_the_single_byte_stop() {
+    let variables: Vec<String> = (0..163).map(|id| format!("#v{id}")).collect();
+    let variable_refs: Vec<&str> = variables.iter().map(String::as_str).collect();
+    let mut code = vec![0u8; 0xf48];
+    code[..5].copy_from_slice(&marker(0));
+    code[5..0x17].copy_from_slice(&mov18(3, 2, 0, 0));
+    code[0xefa..0xeff].copy_from_slice(&marker(1));
+    code[0xeff..0xf11].copy_from_slice(&mov18(3, 0xa1, 0, 0));
+    code[0xf11..0xf23].copy_from_slice(&mov18(3, 0xa2, 0, 0));
+    code[0xf23..0xf35].copy_from_slice(&mov18(3, 0, 0, 0xFFFF_FFFF));
+    code[0xf35..0xf47].copy_from_slice(&mov18(4, 1, 3, 2));
+    code[0xf47] = 0x37;
+    let labels = [("boot", 0), ("title", 0xefa)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &[], &variable_refs);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the boot script runs and the program opens");
+    machine
+        .step(&mut host, InputFrame::default(), 1)
+        .expect("the boot marker executes");
+    machine
+        .step(&mut host, InputFrame::default(), 1)
+        .expect("the boot body seeds #v2");
+    assert_eq!(machine.pc(), 0x17);
+
+    assert_eq!(machine.enter("title").expect("enter title"), 1);
+    assert_eq!(machine.pc(), 0xefa);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the title marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), 0xeff);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 4)
+            .expect("the four title movs execute"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), 0xf47);
+    assert_eq!(machine.script_variable(0xa1), Some(ScriptValue::Integer(0)));
+    assert_eq!(machine.script_variable(0xa2), Some(ScriptValue::Integer(0)));
+    assert_eq!(machine.script_variable(0), Some(ScriptValue::Integer(-1)));
+    assert_eq!(machine.script_argument(1), Some(ScriptValue::Integer(0)));
+
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect_err("0x37 stays undecoded"),
+    );
+    assert!(text.contains("opcode 0x37"), "{text}");
+    assert!(text.contains("pc 0xf47"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    let reached = format!(
+        "bishop_bsx_title_reaches={}:0x{:x}:0x{:02x}",
+        "title",
+        machine.pc(),
+        machine.program().unwrap().code()[machine.pc()]
+    );
+    assert_eq!(reached, "bishop_bsx_title_reaches=title:0xf47:0x37");
+}
+
+/// The `0x12` operand layout refuses every shape outside the measured set:
+/// unknown destination/source kinds, out-of-range ids, the `true` constant
+/// carrying anything but 1, and reading an unwritten variable.
+#[test]
+fn bishop_bsx_mov_operand_misuse_fails_by_name() {
+    let labels = [("boot", 0)];
+    let names = ["black", "warning"];
+    let variables = ["#day", "#time", "#result"];
+    let mut cases = Vec::new();
+    cases.push((
+        mov18(5, 0, 0, 0),
+        "destination kind 5 is not a measured form",
+    ));
+    cases.push((mov18(3, 0, 2, 0), "source kind 2 is not a measured form"));
+    cases.push((mov18(3, 3, 0, 0), "outside the 3-entry descriptor 6/7 table"));
+    cases.push((mov18(3, 0, 1, 2), "outside the 2-entry descriptor 2/3 table"));
+    cases.push((mov18(3, 0, 5, 2), "carries 2, not the constant 1"));
+    cases.push((
+        mov18(3, 0, 3, 1),
+        "before any instruction wrote it",
+    ));
+    cases.push((mov18(4, 5, 0, 0), "argument register 5 is outside 1..=4"));
+    for (instruction, expected) in cases {
+        let pack = build_program_with_tables(
+            b"3.3",
+            &program(&[marker(0), instruction]),
+            &labels,
+            &names,
+            &variables,
+        );
+        let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+        machine
+            .step(&mut host, InputFrame::default(), 4_096)
+            .expect("the program boots");
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the boot marker executes");
+        let text = error_text(
+            &machine
+                .step(&mut host, InputFrame::default(), 1)
+                .expect_err("the misuse is refused"),
+        );
+        assert!(text.contains("0x12 mov"), "{expected}: {text}");
+        assert!(text.contains(expected), "{expected}: {text}");
+        assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+        assert_eq!(machine.pc(), 5, "a refused mov does not advance");
+    }
+}
+
+/// The descriptor 2/3 and 6/7 tables decode into the names the `0x12` forms
+/// index; an index entry outside the blob fails by name.
+#[test]
+fn bishop_bsx_symbol_tables_decode() {
+    let pack = build_program_with_tables(
+        b"3.3",
+        &program(&[marker(0)]),
+        &[("boot", 0)],
+        &["black", "warning", "title"],
+        &["#day", "#time"],
+    );
+    let decoded = BsxProgram::open(&pack).expect("the symbol tables decode");
+    assert_eq!(decoded.names(), ["black", "warning", "title"]);
+    assert_eq!(decoded.name(1), Some("warning"));
+    assert_eq!(decoded.name(3), None);
+    assert_eq!(decoded.variables(), ["#day", "#time"]);
+    assert_eq!(decoded.variable(0), Some("#day"));
+    assert_eq!(decoded.variable(2), None);
+
+    let mut broken = build_program_with_tables(
+        b"3.3",
+        &program(&[marker(0)]),
+        &[("boot", 0)],
+        &["black"],
+        &[],
+    );
+    // The object index sits right after the label index and names area; point
+    // its single entry past the name blob.
+    let code_len = 5;
+    let index_offset = 0x100 + code_len;
+    let names_offset = index_offset + 8;
+    let object_index = names_offset + "boot".len() * 2 + 2;
+    broken[object_index] = 0xFF;
+    let error = BsxProgram::open(&broken).expect_err("an out-of-range name is refused");
+    let text = error_text(&error);
+    assert!(text.contains("object 0"), "{text}");
+    assert!(text.contains("outside the"), "{text}");
+}
+
 /// Anchor (α⁻): every unproven bytecode family is a named refusal — the
-/// 18-byte operator family (`0x12` mov included), the single-byte flow family,
-/// the payload forms with the `0x34` sentinel, the list form and the
-/// label/offset transfer forms — naming the opcode, its code offset and the
-/// SATD key instead of guessing an effect.
+/// remaining 18-byte operators, the single-byte flow family, the payload
+/// forms with the `0x34` sentinel, the list form and the label/offset
+/// transfer forms — naming the opcode, its code offset and the SATD key
+/// instead of guessing an effect.
 #[test]
 fn bishop_bsx_unproven_operator_fails_by_name() {
     const SATD: &str = include_str!("../SATD.md");
     assert!(SATD.contains("## SATD-bishop-bsx-semantics"));
 
-    let text = refused_bytecode(program(&[marker(0), operator_18(0x12)]));
-    assert!(text.contains("opcode 0x12"), "{text}");
+    let text = refused_bytecode(program(&[marker(0), operator_18(0x0C)]));
+    assert!(text.contains("opcode 0x0c"), "{text}");
     assert!(text.contains("pc 0x5"), "{text}");
     assert!(text.contains("18-byte operator family"), "{text}");
-    assert!(text.contains("mov form"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     let mut flow = marker(0);

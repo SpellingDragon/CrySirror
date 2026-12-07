@@ -24,7 +24,11 @@
 //! Descriptor 0 is the 2,010-entry label index (`0x169470`, `0x3ED0` = 2,010 ×
 //! 8) and descriptor 1 the UTF-16LE name area (`0x16D340`, `0xF934`). A label
 //! entry is `(u32 code offset, u32 name offset)`; the name offset counts UTF-16
-//! **code units** from the name-area start. Descriptor 13's recorded size
+//! **code units** from the name-area start. Descriptors 2/3 are the same
+//! `(u32 index, UTF-16LE blob)` pair for the 18,209-name object table
+//! (`0x17CC80`/`0x18E910`), and 6/7 for the 168-name script-variable table
+//! (`0x2043B0`/`0x204650`): the two operand tables the `0x12` name and
+//! variable forms index (see [`crate::vm`]). Descriptor 13's recorded size
 //! (`0x2E73E6`) leaves the sample file and its meaning is unassigned ❓, so its
 //! span is not enforced here.
 //!
@@ -75,6 +79,18 @@ const DESCRIPTOR_COUNT: usize = 14;
 const DESCRIPTOR_LEN: usize = 8;
 const LABEL_INDEX_DESCRIPTOR: usize = 0;
 const LABEL_NAMES_DESCRIPTOR: usize = 1;
+/// Object/name table: a `u32` index of UTF-16 code-unit offsets into
+/// [`OBJECT_NAMES_DESCRIPTOR`]. The sample carries 18,209 names; the `0x12`
+/// operand's name-reference form indexes 0..=18,208, exactly this table
+/// (design §02.7 called it the object-name table).
+const OBJECT_INDEX_DESCRIPTOR: usize = 2;
+const OBJECT_NAMES_DESCRIPTOR: usize = 3;
+/// Script-variable table: a `u32` index of UTF-16 code-unit offsets into
+/// [`VARIABLE_NAMES_DESCRIPTOR`]. The sample carries 168 names (`#day` …
+/// `#x_count`), and the `0x12` operand's variable form indexes 0..=167,
+/// exactly this table.
+const VARIABLE_INDEX_DESCRIPTOR: usize = 6;
+const VARIABLE_NAMES_DESCRIPTOR: usize = 7;
 /// The last descriptor's recorded size leaves the sample file (❓ design
 /// §02.10.6); it is the only descriptor whose span is not enforced.
 const UNASSIGNED_DESCRIPTOR: usize = 13;
@@ -166,6 +182,11 @@ pub struct BsxProgram {
     edges: Vec<BsxEdge>,
     /// Per label: the target ids of the edges planted inside that label's span.
     edges_from: Vec<Vec<u32>>,
+    /// Descriptor 2/3 names, the operands the `0x12` name-reference form
+    /// indexes.
+    names: Vec<String>,
+    /// Descriptor 6/7 names, the operands the `0x12` variable form indexes.
+    variables: Vec<String>,
 }
 
 impl BsxProgram {
@@ -249,6 +270,19 @@ impl BsxProgram {
         let edges = collect_edges(&code, &instructions, &boundaries, labels.len())?;
         let edges_from = edges_from_labels(&labels, &edges);
 
+        let names = name_table(
+            bytes,
+            descriptors[OBJECT_INDEX_DESCRIPTOR],
+            descriptors[OBJECT_NAMES_DESCRIPTOR],
+            "object",
+        )?;
+        let variables = name_table(
+            bytes,
+            descriptors[VARIABLE_INDEX_DESCRIPTOR],
+            descriptors[VARIABLE_NAMES_DESCRIPTOR],
+            "variable",
+        )?;
+
         Ok(Self {
             code,
             code_offset,
@@ -257,6 +291,8 @@ impl BsxProgram {
             instructions,
             edges,
             edges_from,
+            names,
+            variables,
         })
     }
 
@@ -288,6 +324,28 @@ impl BsxProgram {
     /// The label with this exact name, if the table carries it.
     pub fn label_named(&self, name: &str) -> Option<&BsxLabel> {
         self.labels.iter().find(|label| label.name == name)
+    }
+
+    /// Descriptor 2/3 names, in id order: the operands the `0x12`
+    /// name-reference form indexes (18,209 in the sample).
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// One descriptor 2/3 name by id.
+    pub fn name(&self, id: u32) -> Option<&str> {
+        self.names.get(id as usize).map(String::as_str)
+    }
+
+    /// Descriptor 6/7 names, in id order: the operands the `0x12` variable
+    /// form indexes (168 in the sample, `#day` … `#x_count`).
+    pub fn variables(&self) -> &[String] {
+        &self.variables
+    }
+
+    /// One descriptor 6/7 variable name by id.
+    pub fn variable(&self, id: u32) -> Option<&str> {
+        self.variables.get(id as usize).map(String::as_str)
     }
 
     /// The decoded instruction list, in stream order.
@@ -621,6 +679,57 @@ fn label_name(bytes: &[u8], start: usize, end: usize, unit_offset: u32) -> Resul
     }
     String::from_utf16(&units)
         .with_context(|| format!("Bishop BSXScript name at code unit {unit_offset:#x} is not valid UTF-16"))
+}
+
+/// A `(u32 index, UTF-16LE blob)` descriptor pair decoded into names.
+///
+/// Empty descriptors (both sizes zero) decode to an empty table, so a
+/// synthetic container without symbol tables still opens; every index entry
+/// of a non-empty table must name a NUL-terminated string inside the blob.
+fn name_table(
+    bytes: &[u8],
+    index: (u32, u32),
+    blob: (u32, u32),
+    what: &str,
+) -> Result<Vec<String>> {
+    let (index_offset, index_size) = index;
+    let (blob_offset, blob_size) = blob;
+    ensure!(
+        index_size as usize % 4 == 0,
+        "Bishop BSXScript {what} index is 0x{index_size:x} bytes, not a whole number of u32 entries"
+    );
+    ensure!(
+        blob_size as usize % 2 == 0,
+        "Bishop BSXScript {what} name area is 0x{blob_size:x} bytes, not a whole number of UTF-16 units"
+    );
+    let blob_start = blob_offset as usize;
+    let units: Vec<u16> = bytes[blob_start..blob_start + blob_size as usize]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let mut names = Vec::with_capacity(index_size as usize / 4);
+    for entry in 0..index_size as usize / 4 {
+        let offset = field(bytes, index_offset as usize + entry * 4);
+        let at = offset as usize;
+        ensure!(
+            at < units.len(),
+            "Bishop BSXScript {what} {entry} names code unit 0x{offset:x}, outside the {}-unit name area",
+            units.len()
+        );
+        let end = units[at..]
+            .iter()
+            .position(|&unit| unit == 0)
+            .map(|position| at + position)
+            .with_context(|| {
+                format!(
+                    "Bishop BSXScript {what} {entry} at code unit 0x{offset:x} is not NUL-terminated inside the name area"
+                )
+            })?;
+        names.push(String::from_utf16(&units[at..end]).with_context(|| {
+            format!("Bishop BSXScript {what} {entry} at code unit 0x{offset:x} is not valid UTF-16")
+        })?);
+    }
+    Ok(names)
 }
 
 fn field(bytes: &[u8], at: usize) -> u32 {

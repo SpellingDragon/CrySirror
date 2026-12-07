@@ -354,18 +354,29 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Label table | 2,010 × `(code offset, name offset)` at 0x169470; names at 0x16D340 in UTF-16 **code units**; entry = `0x38 <id>` on a boundary | ✅ (2,010/2,010) |
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
-| Executed | `0x38` marker only (identity, one per label); the production boot starts at the `boot` label and records `Machine::current_label`; every other opcode fails by name with its code offset and `SATD-bishop-bsx-semantics` | 已落地 |
-| Refused | 18-byte operator family (`0x0C–0x19`/`0x3A–0x3C`, `0x12` mov), `0x1A–0x1C`/`0x3D`, `0x1E–0x32` flow, `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0A/0x0B`, `0x35/0x37/0x39/0x3F–0x41`, and the transfer semantics of `0x03/0x07/0x08/0x09` and `0x04/0x05/0x06` | ❓ `SATD-bishop-bsx-semantics` |
+| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes) | 已落地 |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, `0x1E–0x32` flow, `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0A/0x0B`, `0x35/0x37/0x39/0x3F–0x41`, and the transfer semantics of `0x03/0x07/0x09` and `0x04/0x05/0x06` | ❓ `SATD-bishop-bsx-semantics` |
+| Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
+| Machine anchor | `bishop_bsx_boot_reaches=boot:0xdcc:0x1e` (retail-shaped prefix: mov at 0xd91, guard at 0xda3, two argument movs, stop at the first single-byte command); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, stop at `0x37`) | ✅ tests |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`) | ❓ `SATD-bishop-subset-arrival` |
 | Record seam | the Enigma 0x48-byte record program is not `data/bsxx.dat`; it is installed through `Machine::with_record_program`, and no production boot feeds it | ✅ two-VM split (design §02.10.6) |
 
 The label/offset operands stay decoded, validated and exposed as graph facts
 (`BsxProgram::label_edges`, `label_closure`; a may-reach closure over label
-operands only). They are not executed: their distinct transfer semantics are
-unrecovered, and an unconditional-jump reading would make the boot body's
-instructions after its `0x08` edge unreachable (21 of the boot span's 24
-instructions follow its only edge at code offset 0xda3, read-only check
-2026-12-07).
+operands only). Their transfer semantics remain unrecovered and are not
+executed, except the `0x08` guard: all nine `0x08` sites sit before a block
+whose last instruction ends exactly on the label's `0x38` marker, the blocks
+carry live `0x04`/`0x05`/`0x06` branches (56 targets inside the `eyecatch`
+block alone) and no other label entry or branch reaches them, and neither a
+`0x0A` return (call reading) nor dead code (unconditional-`goto` reading) fits
+— so control enters the block on the normal path and the engine-owned skip
+direction stays undecoded (`SATD-bishop-bsx-semantics`). The retail prefix now
+advances `boot`(0xd8c) → `0x12`(0xd91) → `0x08`(0xda3) → two argument moves →
+the first single-byte command `0x1e`(0xdcc), which stops by name
+(`bishop_bsx_boot_reaches=boot:0xdcc:0x1e`). The single-byte command family
+(`0x1E`–`0x32`, `0x35`, `0x37`, `0x39`) is the next table: its operands are
+the four staged argument registers, but the command table itself is not in the
+readable image.
 
 ### Script opcodes
 
