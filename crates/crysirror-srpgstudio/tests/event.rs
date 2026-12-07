@@ -877,11 +877,15 @@ fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Resul
         "the addressed page carries commands: {diagnostics}"
     );
     // 06.10's frame driver enters the title scene; with the project UI/text-UI
-    // tables decoded the title draw layer completes and the frame commits. A
-    // copy whose draw layer stops still names the member, so a stop is asserted
-    // by name instead of being swallowed.
+    // tables and the graphics-list search decoded the title draw layer
+    // completes and the frame commits. A copy whose frame stops still names the
+    // member, so a stop is asserted by name instead of being swallowed: the
+    // next unsupplied member is the title move's `isInputAction` read.
     if let Some(stopped) = stopped {
-        assert!(stopped.contains("ScriptCall_Draw"), "{stopped}");
+        assert!(
+            stopped.contains("ScriptCall_Draw") || stopped.contains("isInputAction"),
+            "{stopped}"
+        );
     }
     Ok(())
 }

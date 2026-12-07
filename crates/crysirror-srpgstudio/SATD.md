@@ -404,10 +404,13 @@ delete this entry (the locator, the scan bounds and the residual notes at once).
 
 **Remaining work.** The UI table (`project+0x450`, class `0x2BF`) and the
 text-UI table (`project+0x454`, class `0x2C0`) are decoded from the section by
-their loaders' grammar, but three mappings are unread: (1) the project graphics
-lists (`project+0x520`/`+0x55C`, class `0x12E`, loader `0x487230`) and the
-picture-to-`runtime.rts` asset mapping, so a `queryUI` record whose graphics
-selector is 0 or 1 fails by name instead of returning a picture; (2) the
+their loaders' grammar, but three mappings are unread: (1) the picture the
+project graphics lists (`project+0x520`/`+0x55C`, class `0x12E`) name: the
+lists are decoded (constructor `0x45E140`, load `0x47EB80`; the selector-1
+array is constructor-empty and the section fills the selector-0 lists only), so
+`queryUI` now answers null where no record matches (`menu_selectCursor`) and a
+resolved record's picture measures and draws stay named failures under
+`SATD-srpgstudio-project-graphics`; (2) the
 text-UI `getFont` handler and the project font list, so the port answers a
 fixed default face (`srpg-default`, 16 px) instead of the record's font;
 drawing resolves every run's face against the host font library and
@@ -424,3 +427,43 @@ null for, so the logo draws nothing in both implementations.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | The draw commit resolves each text face against the host font library (unpublished name → host `default` + appended log; no font library → named failure); anchors in `tests/title.rs`. | The `getFont` handler, the project font list and the picture/image mappings. |
+| 2026-12-07 | The graphics-list leaf decoded the class-`0x12E` record grammar and the project constructor's fifteen-list selector arrays; `queryUI` returns null when the searched list has no record (the selector-1 array never carries any), so the retail title no longer stops at `menu_selectCursor`. | The resolved-record picture: `runtime.rts` set-A division measure/draw (`SATD-srpgstudio-project-graphics`); the text-UI font/image references. |
+
+## SATD-srpgstudio-project-graphics
+
+**Scope and current location.** [`src/project.rs`](src/project.rs)
+([`decode_project_graphics`]), [`src/draw.rs`](src/draw.rs)
+([`graphics_picture`]) and the `queryUI` row of
+[`ROOT_MEMBERS`](src/host_api.rs).
+
+**Resolved.** The graphics lists (`project+0x520`/`+0x55C`, class `0x12E`) are
+decoded by the class loader's grammar (`count`, then `{id, kind, name,
+category}`). The project constructor (`0x45E140`) builds fifteen lists per
+selector; the section loader (`0x495250`, and the older chain at `0x45CF90`)
+fills the selector-0 array from consecutive section lists, and no writer fills
+the selector-1 array (the only static reference besides the resolver is the
+constructor's zero loop at `0x492048`), so `0x48E740` answers null for every
+selector-1 record. The retail `menu_selectCursor` record
+(`{id 3, image 0, graphics 0x10000, group 10}`) therefore answers null
+natively. The record's picture mapping is decoded too: `category` (`+0x24`)
+indexes the sixteen `runtime.rts` set-A name lists (`[0x5030B0 + category*4]`,
+verified against the retail pool's sixteen slots and names), the record name
+(`+0xC`) is the pool record key, and `kind` (`+0x10`) selects `png`/`jpg`/
+`bmp`/`mas` (`0x4E0D60..0x4E0D78`).
+
+**Remaining work.** A resolved record builds a picture object whose `getName`
+answers the record name, but the referenced `runtime.rts` division is not
+measured or decoded, so `getWidth`/`getHeight`/`draw`/`drawStretch` fail by
+name. Closing the entry requires reading the set-A pool division for the
+matched record (the shared media layer already classifies the payload), its
+pixel measure, and the asset path the host resolves; then the members answer
+like the native wrapper (`0x423CB0`, object `0x463400`).
+
+**Closure evidence.** A copy (or fixture) whose section carries the fifteen
+class-`0x12E` lists resolves a selector-0 record to a picture whose name,
+width, height and drawn sprite match the pool division; a selector-1 record
+still answers null. Then delete this entry.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-07 | Decoded the class-`0x12E` lists, the constructor arrays and the pool name/category mapping; `queryUI` returns null on an empty-list search and a named picture on a resolved record. | The runtime pool division's measure, decode and host asset path. |

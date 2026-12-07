@@ -57,7 +57,7 @@ use crate::{
         CommandObject, DataSection, Machine, PageList, VERSION_GATED_TAG, locate_page_list,
     },
     host_api::{self, RootMember, Status, Variant},
-    project::{ProjectConfig, ProjectUi},
+    project::{ProjectConfig, ProjectGraphics, ProjectUi},
     scene::{self, Scene},
     script_js::{Js, JsString, JsValue, LoadReport, RootDispatch, SRPG_STUDIO_JS, ScriptContext},
 };
@@ -242,6 +242,10 @@ struct Session {
     /// resolve from, or the reason the tables could not be decoded; `None`
     /// until the data section is read.
     project_ui: Option<std::result::Result<ProjectUi, String>>,
+    /// The project graphics lists (`project+0x520`/`+0x55C`, class `0x12E`)
+    /// `root.queryUI` searches, or the reason they could not be decoded;
+    /// `None` until the data section is read.
+    project_graphics: Option<std::result::Result<ProjectGraphics, String>>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,
     /// `[0x502FB4]+0x56F8C -> +0xA4`: the event background state.
@@ -277,6 +281,7 @@ impl Session {
             layouts: None,
             project_config: None,
             project_ui: None,
+            project_graphics: None,
             exit_code: 0,
             background: 0,
             chain_slots: 0,
@@ -347,6 +352,20 @@ impl Session {
             Some(Ok(ui)) => Ok(ui),
             Some(Err(reason)) => {
                 bail!("srpgstudio: the project UI tables are not decoded: {reason}")
+            }
+        }
+    }
+
+    /// The project graphics lists `root.queryUI` searches.
+    fn project_graphics(&self) -> Result<&ProjectGraphics> {
+        match &self.project_graphics {
+            None => bail!(
+                "srpgstudio: the project graphics lists are not decoded yet (the data section \
+                 is not read)"
+            ),
+            Some(Ok(graphics)) => Ok(graphics),
+            Some(Err(reason)) => {
+                bail!("srpgstudio: the project graphics lists are not decoded: {reason}")
             }
         }
     }
@@ -657,6 +676,32 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().project_ui = Some(project_ui);
+        // The project graphics lists `root.queryUI` addresses (class 0x12E).
+        // The native constructor builds fifteen empty lists per selector and
+        // the section carries the selector-0 records only; a copy without the
+        // run therefore answers null from `0x48E740`, not an error.
+        let project_graphics = match crate::project::decode_project_graphics(&section) {
+            Ok(graphics) => {
+                match graphics.structure_offset {
+                    Some(offset) => log::info!(
+                        "srpgstudio: project graphics lists at {offset:#x} ({} record(s)); \
+                         the selector-1 array is constructor-empty",
+                        graphics.records()
+                    ),
+                    None => log::info!(
+                        "srpgstudio: the data section stores no project graphics-list run; \
+                         both selector arrays are empty as the native constructor (0x45E140) \
+                         builds them"
+                    ),
+                }
+                Ok(graphics)
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the project graphics lists are not decoded: {error:#}");
+                Err(format!("{error:#}"))
+            }
+        };
+        self.session.borrow_mut().project_graphics = Some(project_graphics);
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",
@@ -1307,9 +1352,17 @@ impl RootSurface {
     /// `+0x18`/`+0x1C`/`+0x20` to `0x423CB0`. An unknown key answers null (the
     /// handler stores 0). `0x48E740` answers null for every graphics selector
     /// other than 0 and 1, which is the branch `gamelogo_frame`'s record takes
-    /// (`0x00020000`: selector 2); the port follows the same branch. A selector
-    /// of 0 or 1 addresses one of the project graphics lists, whose picture and
-    /// asset mapping is not decoded, so that record fails by name.
+    /// (`0x00020000`: selector 2); the port follows the same branch.
+    ///
+    /// A selector of 0 or 1 searches the class-`0x12E` lists at
+    /// `project+0x520`/`+0x55C` by the record's group and index. The native
+    /// project constructor (`0x45E140`) builds fifteen lists per selector; the
+    /// section loader fills the selector-0 lists only, and the selector-1 array
+    /// has no writer at all, so a selector-1 record such as
+    /// `menu_selectCursor` resolves to no record and answers null, exactly as
+    /// `0x48E740`'s search does. A resolved record builds the picture object
+    /// the port can name; its measure and draw members fail by name until the
+    /// runtime pool division is measured (`SATD-srpgstudio-project-graphics`).
     fn query_ui(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("queryUI")
             .context("srpgstudio: queryUI is not in ROOT_MEMBERS")?;
@@ -1333,16 +1386,15 @@ impl RootSurface {
             return Ok(JsValue::null());
         };
         match record.graphics_selector() {
-            0 | 1 => bail!(
-                "srpgstudio: root.queryUI(\"{key}\") addresses the graphics list group {} \
-                 selector {} index {} (record image selector {}); the project graphics lists \
-                 and their picture-to-asset mapping are not decoded ({})",
-                record.group,
-                record.graphics_selector(),
-                record.graphics_index(),
-                record.image_selector(),
-                crate::project::SATD_PROJECT_UI
-            ),
+            selector @ 0..=1 => {
+                let graphics = session.project_graphics()?;
+                let Some(picture) =
+                    graphics.record(selector, record.group, record.graphics_index())
+                else {
+                    return Ok(JsValue::null());
+                };
+                draw::graphics_picture(ctx, picture)
+            }
             _ => Ok(JsValue::null()),
         }
     }

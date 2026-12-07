@@ -1155,3 +1155,105 @@ fn text_ui_font(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResu
 fn text_ui_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::null())
 }
+
+/// Build the picture `root.queryUI` answers for one resolved graphics record.
+///
+/// The native picture wrapper (`0x423CB0`: object `0x463400`, width/height
+/// from the loaded image's `vtable+0x34`/`+0x38`) draws the picture the
+/// graphics record names: `0x430CF0` looks the record name up in the
+/// `runtime.rts` set-A name lists (`[0x5030B0 + category*4]`, the pool's
+/// sixteen slots) and loads the division the matching pool record carries.
+/// The port decodes that mapping — category and name — but does not measure or
+/// decode the pool division, so `getName` answers the record's name while the
+/// measure and draw members fail by name (`SATD-srpgstudio-project-graphics`).
+pub fn graphics_picture(
+    ctx: &mut Context,
+    record: &crate::project::GraphicsRecord,
+) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let methods: [(&str, NativeFunction); 5] = [
+        ("getName", NativeFunction::from_copy_closure(graphics_picture_name)),
+        ("getWidth", NativeFunction::from_copy_closure(graphics_picture_measure)),
+        ("getHeight", NativeFunction::from_copy_closure(graphics_picture_measure)),
+        ("draw", NativeFunction::from_copy_closure(graphics_picture_draw)),
+        ("drawStretch", NativeFunction::from_copy_closure(graphics_picture_draw)),
+    ];
+    for (name, function) in methods {
+        object
+            .set(
+                JsString::from(name),
+                FunctionObjectBuilder::new(ctx.realm(), function)
+                    .name(JsString::from(name))
+                    .length(0)
+                    .build(),
+                false,
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: Picture.{name}: {error}"))?;
+    }
+    for (key, value) in [
+        ("__name", JsValue::from(JsString::from(record.name.clone()))),
+        (
+            "__pool",
+            JsValue::from(JsString::from(format!(
+                "runtime.rts/A[{}].{}",
+                record.category,
+                record.kind_label()
+            ))),
+        ),
+    ] {
+        object
+            .define_property_or_throw(
+                JsString::from(key),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(value)
+                    .writable(false)
+                    .enumerable(false)
+                    .configurable(false),
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: Picture.{key}: {error}"))?;
+    }
+    Ok(object.into())
+}
+
+fn graphics_picture_field(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<String> {
+    let Some(object) = this.as_object() else {
+        return Err(throw(
+            "srpgstudio draw: a Picture method was invoked without its receiver",
+        ));
+    };
+    object
+        .get(JsString::from(key), ctx)
+        .map_err(|_| throw("srpgstudio draw: a Picture method lost its record"))?
+        .to_string(ctx)
+        .map(|text| text.to_std_string_escaped())
+        .map_err(|_| throw("srpgstudio draw: a Picture has no readable record"))
+}
+
+/// `picture.getName()`: the graphics record's name, the pool record key.
+fn graphics_picture_name(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    graphics_picture_field(this, "__name", ctx).map(|name| JsValue::from(JsString::from(name)))
+}
+
+/// `picture.getWidth()`/`getHeight()`: the pool division is not measured.
+fn graphics_picture_measure(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = graphics_picture_field(this, "__name", ctx)?;
+    let pool = graphics_picture_field(this, "__pool", ctx)?;
+    Err(throw(format!(
+        "srpgstudio draw: Picture {name:?} resolves to {pool}, but the runtime pool division is \
+         not measured ({})",
+        crate::project::SATD_PROJECT_GRAPHICS
+    )))
+}
+
+/// `picture.draw`/`drawStretch`: the pool division is not decoded.
+fn graphics_picture_draw(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let name = graphics_picture_field(this, "__name", ctx)?;
+    let pool = graphics_picture_field(this, "__pool", ctx)?;
+    Err(throw(format!(
+        "srpgstudio draw: Picture {name:?} resolves to {pool}, but the runtime pool division is \
+         not decoded ({})",
+        crate::project::SATD_PROJECT_GRAPHICS
+    )))
+}

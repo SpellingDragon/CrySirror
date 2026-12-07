@@ -1161,3 +1161,100 @@ title's null branch draws no logo.
 - Retail behaviour: ✅ `tests/title.rs` `srpg_title_real_copy_commits_title_frame`
   commits the title frame (`title_scene=0`, `title_draws=4`) from the title's
   scrollbar text run.
+
+## The project graphics lists (2026-12-07)
+
+Appended by the graphics-list leaf. Same copy (`game.exe` 1.316), same
+read-only static rule. Addresses are virtual addresses (image base
+`0x400000`). This section closes the class-`0x12E` half of the project-drawing
+residual that `SATD-srpgstudio-project-ui` recorded.
+
+### The class and its records
+
+| Piece | Evidence | Reading |
+| --- | --- | --- |
+| Class `0x12E` factory | `0x48D731`: `push 0x28; call 0x49ADC7; call 0x47DEA0; mov [esi], 0x4E19BC; mov [esi+0x24], 0x64` | record size `0x28`, constructor `0x47DEA0`, final vtable `0x4E19BC` |
+| Record load (vtable+8) | `0x47EB80`: word → `+0x10`, text → `+0xC` (`0x48EFD0`), word → `+0x24` | `{id (generic loader `0x48F120`, stored at `+0x8`), kind, name, category}` |
+| Category getter (vtable+0x14) | `0x4722D0`: `mov eax, [ecx+0x24]; ret` | the `0x430CF0` name-list index, bounded `<= 0xF` (`0x430D1A`) |
+| Picture wrapper | `0x423CB0` → `0x47E320` (per-selector slot list at record `+0x1C`, object `0x463400`, size `0x44`) | width/height from the loaded image (`vtable+0x34`/`+0x38` at `0x423CF4`/`0x423D05`) |
+
+The generic list loader stores the section's per-record id word at `+0x8` and
+appends the record in section order; the load then reads `kind` (`+0x10`),
+`name` (`+0xC`) and `category` (`+0x24`).
+
+### The two selector arrays and what fills them
+
+`root.queryUI`'s resolver `0x48E740` selects `project + group*4 + 0x520` for
+`arg2 >> 16 == 0` and `+0x55C` for `1` (`0x48E75D..0x48E775`), searches the
+list by `arg2 & 0xFFFF` with a sign-extended 16-bit key (`movsx` at
+`0x48E786`), and asks the found record's vtable+`0x18` (`0x47EC10`) with the
+picture selector `arg1 >> 16`. A miss answers null.
+
+- The project constructor `0x45E140` creates **fifteen class-`0x12E` lists per
+  selector**: `lea esi, [project+0x55C]`, then per iteration one list into
+  `[esi-0x3C]` (`+0x520`) and one into `[esi]` (`+0x55C`) (`0x45E1C1..
+  0x45E1EF`). Both arrays therefore exist (the resolver does not
+  pointer-check them) and start empty.
+- The section loader `0x495250` (called from `0x492220`'s chain at
+  `0x4922F1`/`0x49242A`, base `project+0x490`) reads 16×`0x12C`, 2×`0x12D`
+  and 15×`0x12E` lists into `+0x490`, `+0x510` and `+0x520`; the older chain
+  at `0x45CF90` reads the same 15×`0x12E` run. **Only `+0x520` is filled from
+  the section.**
+- No writer fills `+0x55C`: the only static references to the displacement are
+  the resolver read (`0x48E765`) and the constructor's zero loop (`0x492048`).
+  The selector-1 array stays empty for the whole run, so every selector-1
+  record answers null natively.
+- The retail section (21,919,990-byte plaintext) stores no complete
+  fifteen-list class-`0x12E` run: a full two-byte-offset scan accepting
+  `{id == index, kind <= 3, non-empty display text, category <= 15}` finds no
+  run of fifteen consecutive lists, so the selector-0 arrays are empty too.
+  This copy's UI graphics resolve to null everywhere; only a Mod-provided
+  graphics store could populate either array.
+
+### The picture-to-`runtime.rts` mapping
+
+The picture wrapper's loader `0x430CF0` resolves a record:
+
+1. category = record `+0x24` (`vtable+0x14`, `0x4722D0`), bounded `<= 0xF`;
+2. it indexes `[0x5030B0 + category*4]` — the sixteen name lists built by
+   `0x430B30` — and finds the list record whose name (`+0xC`, compared through
+   `[0x4C5244]`) equals the graphics record's name (`+0xC`);
+3. it builds the fallback file path from `project+0x9A8` (install dir),
+   `[0x48ECF0](category)` (the folder-name table at `0x4E0DB0..`) and the
+   extension selected by `+0x10`: `0x4E0D60` `png`, `0x4E0D68` `jpg`,
+   `0x4E0D70` `bmp`, `0x4E0D78` `mas`;
+4. the resource manager loads that image for the wrapper.
+
+The sixteen lists are `runtime.rts`'s set-A pools (`srts.rs`'s 16 slots): the
+retail pool carries exactly sixteen slots (`0..=15`) with the section's
+picture names (`室外`, `!3海`, `战斗过渡`, …), and the graphics records' names
+match those record names. So a record maps to `runtime.rts` set-A
+`[category]` record `name`, and its division is the picture payload.
+
+### `menu_selectCursor`
+
+The retail UI table (`0x1486ADC`) record is
+`{id 3, image 0, graphics 0x00010000, group 10, display メニューカーソル,
+key menu_selectCursor}`: selector 1, index 0, group 10, picture selector 0.
+`0x48E740` reads `project+0x55C + 10*4`, finds the constructor-empty list,
+scans no node, and answers null; `0x423CB0` is not reached. The stop the port
+reported was its own refusal, not a native picture.
+
+### Port state and evidence classes
+
+- List decode: ✅ [`src/project.rs`](../../crates/crysirror-srpgstudio/src/project.rs)
+  `decode_project_graphics` (synthetic fifteen-list run in `tests/project.rs`;
+  absence answers the constructor's fifteen empty lists per selector).
+- `queryUI`: ✅ `Handled`; an unknown key and graphics selector 2 answer null
+  (unchanged); selector 0/1 answers null when the searched list has no record
+  — `menu_selectCursor`'s native answer — and a resolved record builds a
+  picture object whose `getName` answers the record name, while
+  `getWidth`/`getHeight`/`draw`/`drawStretch` fail by name until the pool
+  division is measured (`SATD-srpgstudio-project-graphics`).
+- Retail behaviour: ✅ `tests/title.rs` `srpg_title_real_copy_commits_title_frame`
+  commits the title frame (`title_scene=0`, `title_draws=4`) with the
+  `queryUI` calls answered; the previous `menu_selectCursor` stop is gone.
+- Unresolved: ❓ the `runtime.rts` set-A division's measure/decode and the
+  host asset path for a resolved record; ❓ whether any Mod path fills the
+  selector-1 array (no writer exists in `game.exe`; the `0x45D05A` mod check
+  loads no graphics here).

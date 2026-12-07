@@ -1200,7 +1200,7 @@ pub const ROOT_MEMBERS: &[RootMember] = &[
         ResultClass::Object,
         Dependency::Unset,
         "type library IRootItem slot 84 (vtable 0x016C) declares queryUI(key As String, [RetVal] ui As Object*); shapes [0]; 39 call sites in 24 units; e.g. base\\base-scrollbar.js:365",
-        "handler 0x4272D0 resolves the key through 0x427140 over the project UI table ([0x503270]+0x450, class 0x2BF; loader 0x481620: {id, image, graphics, group, display, key}) and passes +0x18/+0x1C/+0x20 to 0x423CB0; 0x48E740 answers null for every graphics selector but 0/1, and gamelogo_frame's record selects 2; the port decodes the table and returns null on that branch, while a selector-0/1 picture fails by name (project graphics lists not decoded, SATD-srpgstudio-project-ui)",
+        "handler 0x4272D0 resolves the key through 0x427140 over the project UI table ([0x503270]+0x450, class 0x2BF; loader 0x481620: {id, image, graphics, group, display, key}) and passes +0x18/+0x1C/+0x20 to 0x423CB0; 0x48E740 answers null for every graphics selector but 0/1, and gamelogo_frame's record selects 2; selector 0/1 searches the class-0x12E lists at +0x520/+0x55C by group and signed 16-bit index; the port decodes the lists and returns null when no record matches (menu_selectCursor's selector-1 array is constructor-empty), while a resolved record builds a picture object whose getName answers the record name and whose measure/draw members fail by name (runtime pool division unread, SATD-srpgstudio-project-graphics)",
         Status::Handled,
         "",
     ),
