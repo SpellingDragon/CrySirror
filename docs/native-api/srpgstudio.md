@@ -867,3 +867,147 @@ repository) show:
 - The title frame is therefore **not** committed on the retail copy; the
   synthetic frame driver (`tests/title.rs`) is the behavior evidence for this
   leaf.
+
+## 06.11 the project-config block (2026-12-07)
+
+Appended by task 06.11a. Same copy (`game.exe` 1.316), same read-only static
+rule. Addresses are virtual addresses (image base `0x400000`). This section
+records the write points of the two `root` interfaces' data
+(`getConfigInfo`/`getUserExtension`), the gate defaults, and the addressing
+boundary the port keeps.
+
+### Where the block is written
+
+| Project offset | Section read | Write point |
+| --- | --- | --- |
+| `+0x2D8..+0x2EC` | six texts | `0x49437E..0x4943B0`: six `call 0x48EFD0` (`u32` byte length, then that many UTF-16LE bytes); the first three are `getWindowTitle`/`getGameTitle`/`getStaffRollString` |
+| `+0x2F0..+0x30F` | 8 `u32` | `0x4943C2..0x4943D1`: two `movups` copies, `0x20` bytes, unconditional |
+| `+0x310..+0x32B` | 7 `u32` | `0x4943D5..0x4943F1`: `movups`/`movq`/`mov`, `0x1C` bytes, unconditional |
+| `+0x32C..+0x357` | 11 `u32` | `0x4943F5` → `0x474860`: eleven words at `[0x503268] >= 0x418`; otherwise nine words and `+0x350`/`+0x354` default to `0x1E` |
+| `+0x368` | 1 `u32` | `0x494403..0x494412`: one word, unconditional, read **before** the battle block |
+| `+0x358..+0x367` | 4 `u32` | `0x494416..0x494425`: one `movups`, `0x10` bytes, unconditional |
+| `+0x36C..+0x380` | 4 `u32`, one gated, `0x195` list | `0x494429` → `0x4834B0`: four words; one more at `[0x503268] >= 0x43D` (closed branch writes `0`); then `loadDataList(0x195)` |
+| `+0x384` | `0x9C4` list | `0x49443B`: `loadDataList(0x9C4)` (`0x47DDF0`, one `u32` per record) |
+| `+0x388..+0x42C` | voice text, gated `u32` run | `0x49444A` → `0x483540` |
+
+❓1 of this section's design gate is resolved: the `ConfigInfo` numeric block is
+written by 128-bit `movups` copies plus the `0x474860` call, not by
+`mov [mem+disp32]` scalar stores, which is why a byte-level scan for
+`89/c7 <modrm> disp32`, `8d <modrm> disp32` and `f3 a5` found no writer. The
+block is one flat `u32` run, not a bitmap: `isGameOptionOn` tests
+`+0x2F0 + idx*4` nonzero (`0x429280`), `getMaxValue` reads `+0x310 + idx*4`
+(`0x4291A0`), `getMaxParameter` reads `+0x32C + idx*4` with the (unwritten)
+`[0x503080]` override (`0x4291E0`), `getBattleValue` reads `+0x358 + idx*4`
+(`0x429240`) and `getResolutionIndex` reads `+0x368` (`0x4292B0`).
+
+### The gate and its defaults
+
+`[0x503268]` is the SDTS header word at `0x08` (`0x524` in this copy).
+`0x483540` reads the `UserExtension` run group by group; a closed group is
+absent from the section and the native branch writes the default below
+("none" = the constructor's zero stands).
+
+| Gate | Words | Project offsets | Closed-branch default |
+| --- | --- | --- | --- |
+| `0x3EA` | voice text + 4 | `+0x388..+0x398` | no text, no words |
+| `0x3EE` | 3 | `+0x39C..+0x3A4` | none |
+| `0x3EF` | 1 | `+0x3A8` | none |
+| `0x3F0` | 1 | `+0x3AC` | none |
+| `0x3F1` | 2 | `+0x3B0`, `+0x3B4` | none |
+| `0x3F3` | 1 | `+0x3B8` | none |
+| `0x3F9` | 1 | `+0x3BC` | none |
+| `0x3FB` | 1 | `+0x3C0` | none |
+| `0x3FE` | 3 | `+0x3C4..+0x3CC` | none |
+| `0x401` | 3 | `+0x3D0..+0x3D8` | none |
+| `0x404` | 1 | `+0x3DC` | none |
+| `0x409` | 1 | `+0x3E0` | 0 |
+| `0x40F` | 1 | `+0x3E4` | 0 |
+| `0x413` | 1 | `+0x3E8` | 1 |
+| `0x415` | 1 | `+0x3EC` | none for `+0x3EC`; the closed branch **rewrites `+0x3E8` to 1** |
+| `0x418` | 3 | `+0x3F0..+0x3F8` | 1, 0, 0 |
+| `0x42B` | 2 | `+0x3FC`, `+0x400` | 100, 100 |
+| `0x431` | 3 | `+0x404..+0x40C` | 1, 1, 1 |
+| `0x437` | 1 | `+0x410` | 1 |
+| `0x43D` | 1 | `+0x414` | 1 |
+| `0x441` | 1 | `+0x418` | 0 |
+| `0x446` | 1 | `+0x41C` | 0 |
+| `0x477` | 1 | `+0x420` | 0 |
+| `0x489` | 1 | `+0x424` | 0 |
+| `0x4A6` | 1 | `+0x42C` | 1 |
+| `0x4D2` | 1 | `+0x428` | 0 |
+
+The last two groups are written out of offset order: `0x4A6` fills `+0x42C`
+and `0x4D2` fills `+0x428`, so a reader that fills the run sequentially by gate
+order misplaces those two words. The run is 41 words (`+0x38C..=+0x42C`).
+`isUserOptionOn` (`0x4293F0`) indexes a 27-entry pointer table over the run:
+`+0x390,394,39C,3A8,3B4,3B8,3BC,3C0,3C4,3C8,3CC,3DC,3E0,3E4,3E8,3F0,3F4,
+3F8,404,408,40C,410,414,41C,420,3EC,428`.
+
+### Addressing the block
+
+The 0x45CE5A chain walks the whole section from its first byte; in the retail
+copy the project block sits at `0x148432E` of the 21,919,990-byte plaintext,
+after ≈21.5 MB of map/unit/class lists whose `load` bodies the port does not
+decode. The port therefore addresses the block by its own grammar (as it does
+for the page list and the command-layout tables): the six texts, the numeric
+block, the `0x195`/`0x9C4` lists and the full gated extension run must all
+decode, and exactly one candidate may remain. On the retail copy the grammar
+with a non-empty first text leaves 8 candidates; adding the editor value
+domains (options `0/1`, nonzero bounded max values and max parameters,
+`resolution <= 63`, bounded battle values) leaves 2; adding the display-text
+rule (no interior NUL, non-empty window title) leaves exactly the real block:
+
+```
+grammar + non-empty first text       = 8
++ editor domains                     = 2
++ display texts                      = 1  -> 0x148432E..0x14844E2
+```
+
+The second candidate was a run of NUL-only text fields; the first remains a
+32-bit-all-ones table. The decode after addressing is exact — each read is the
+next write point above, and truncation or an odd text length fails by name
+(`SATD-srpgstudio-project-config` records the undecoded prefix and the unnamed
+words). The form of the two out-of-order words is visible in `tests/project.rs`:
+the `0x4A6` seed lands at `+0x42C` and the `0x4D2` seed at `+0x428`; in the
+retail segment those fields hold `0` and `1`.
+
+### What the retail copy carries
+
+`tests/project.rs` (`SRPG_CENSUS_GAME`) decodes the block read-only:
+
+```
+project_config_strings=3
+user_options=27
+project_config_segment=0x148432e
+project_config_max_parameters=11
+project_config_options=[1, 1, 0, 0, 0, 0, 0, 1]
+project_config_resolution=1
+```
+
+The six texts are `新説魔法少女` (window and game title, both `0x0E` bytes with
+the trailing NUL the loader stores), an empty staff-roll string, one 60-byte
+script-config text and two empty texts. Max values are
+`999999,999999,20,8,250,200,50`; max parameters
+`9999,999×7,99,99,30`; battle values `5,1,40,20`.
+
+### Interface signature note
+
+`DataSection` carries the section bytes, the key copy and the leading word, but
+not the SDTS header tag. The decode therefore takes the tag as a second
+argument (`decode_project_config(section, tag)`); the adapter has the parsed
+header (`SrpgVm::read_data`). The design gate's one-argument sketch omitted
+this input.
+
+### Evidence classes
+
+- Write points, gates and defaults: ✅ static read (`0x494160`, `0x474860`,
+  `0x4834B0`, `0x483540`, `0x482120`, `0x4828C0`, `0x47DDF0`) against the PE
+  bytes, 2026-12-07.
+- Segment extent and values: ✅ byte-level agreement with the decrypted retail
+  plaintext (offset `0x148432E`, end `0x14844E2`; the following `0x4949A0`
+  sizes read `144,144`).
+- Port behaviour: ✅ `tests/project.rs` (synthetic 0x524 and 0x300 sections,
+  truncation, gated retail run).
+- Unresolved: ❓ the class lists before the block, the unnamed extension words
+  (design ❓7) and the `+0x36C`/`0x195`/`0x1FE` structure meanings stay open
+  (`SATD-srpgstudio-project-config`).

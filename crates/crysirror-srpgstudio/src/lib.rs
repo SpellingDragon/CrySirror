@@ -8,5 +8,6 @@ pub mod draw;
 pub mod event;
 pub mod host_api;
 pub mod media;
+pub mod project;
 pub mod scene;
 pub mod script_js;

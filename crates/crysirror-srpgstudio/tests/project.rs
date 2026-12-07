@@ -1,0 +1,311 @@
+//! The project-config block: the six texts, the `ConfigInfo` numeric block and
+//! the `UserExtension` words (task 06.11a).
+//!
+//! The synthetic side builds the block from the grammar [`crysirror_srpgstudio::project`]
+//! documents, at two gate values, and truncates it for the failure path. The
+//! gated side reads the retail copy only through `SRPG_CENSUS_GAME` and never
+//! writes or copies anything under it.
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
+use crysirror_srpgstudio::archive::sdts::{read_data_section, read_header};
+use crysirror_srpgstudio::crypto::{derive_data_schedule, record_material};
+use crysirror_srpgstudio::event::DataSection;
+use crysirror_srpgstudio::project::{
+    EXTENSION_WORD_COUNT, USER_OPTION_SLOTS, decode_project_config,
+};
+
+/// The 16-byte key copy a fixture section starts with; the real section
+/// carries `system.dat[8..24]` and a fixture only has to be self-consistent.
+const MATERIAL: [u8; 16] = [
+    0x53, 0x52, 0x50, 0x47, 0x2D, 0x70, 0x72, 0x6F, 0x6A, 0x65, 0x63, 0x74, 0x2D, 0x66, 0x69, 0x78,
+];
+
+fn utf16(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect()
+}
+
+/// One stored text field: the byte length, then UTF-16LE.
+fn text(value: &str) -> Vec<u8> {
+    let body = utf16(value);
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend_from_slice(&body);
+    bytes
+}
+
+fn words(values: &[u32]) -> Vec<u8> {
+    values.iter().flat_map(|value| value.to_le_bytes()).collect()
+}
+
+/// One `0x1FE` record: 13 words, plus one when the tag reaches `0x4D5`.
+fn unit_command_entry(tag: u32, seed: u32) -> Vec<u8> {
+    let mut bytes = words(&[
+        seed,
+        seed + 1,
+        seed + 2,
+        seed + 3,
+        seed + 4,
+        seed + 5,
+        seed + 6,
+        seed + 7,
+        seed + 8,
+        seed + 9,
+        seed + 10,
+        seed + 11,
+        seed + 12,
+    ]);
+    if tag >= 0x4D5 {
+        bytes.extend_from_slice(&(seed + 13).to_le_bytes());
+    }
+    bytes
+}
+
+/// One `0x195` record: two words, one more at the `0x43D` gate, then a `0x1FE`
+/// list at the `0x4F3` gate.
+fn unit_command_record(tag: u32) -> Vec<u8> {
+    let mut bytes = words(&[10, 11]);
+    if tag >= 0x43D {
+        bytes.extend_from_slice(&12u32.to_le_bytes());
+    }
+    if tag >= 0x4F3 {
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&unit_command_entry(tag, 0x40));
+    }
+    bytes
+}
+
+/// One extension gate group's open values, distinct per group.
+fn gate_values(seed: u32, count: usize) -> Vec<u8> {
+    let values: Vec<u32> = (0..count).map(|index| seed + index as u32).collect();
+    words(&values)
+}
+
+/// The block as loader `0x494160` reads it, for one gate value `tag`.
+fn segment(tag: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    // Six texts into `+0x2D8..+0x2EC`.
+    for value in ["FixtureWindow", "FixtureGame", "", "FixtureRoll", "", ""] {
+        bytes.extend_from_slice(&text(value));
+    }
+    // `+0x2F0`: eight game options.
+    bytes.extend_from_slice(&words(&[1, 0, 1, 0, 0, 1, 0, 1]));
+    // `+0x310`: seven max values.
+    bytes.extend_from_slice(&words(&[999999, 999999, 20, 8, 250, 200, 50]));
+    // `+0x32C`: eleven max parameters at `0x418`, nine plus two defaults below.
+    if tag >= 0x418 {
+        bytes.extend_from_slice(&words(&[
+            9999, 999, 999, 999, 999, 999, 999, 999, 99, 99, 30,
+        ]));
+    } else {
+        bytes.extend_from_slice(&words(&[9999, 999, 999, 999, 999, 999, 999, 999, 99]));
+    }
+    // `+0x368`: the resolution index (read before the battle block).
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    // `+0x358`: four battle values.
+    bytes.extend_from_slice(&words(&[5, 1, 40, 20]));
+    // `+0x36C`: the `0x4834B0` structure.
+    bytes.extend_from_slice(&words(&[1, 2, 3, 4]));
+    if tag >= 0x43D {
+        bytes.extend_from_slice(&9u32.to_le_bytes());
+    }
+    // `+0x380`: the `0x195` list.
+    bytes.extend_from_slice(&1u32.to_le_bytes());
+    bytes.extend_from_slice(&unit_command_record(tag));
+    // `+0x384`: the `0x9C4` list.
+    bytes.extend_from_slice(&2u32.to_le_bytes());
+    bytes.extend_from_slice(&words(&[7, 8]));
+    // `+0x388`: the voice-category text and the gated words.
+    if tag >= 0x3EA {
+        bytes.extend_from_slice(&text("FixtureVoice"));
+        bytes.extend_from_slice(&gate_values(0x100, 4));
+    }
+    let gates: &[(u32, u32, usize)] = &[
+        (0x3EE, 0x110, 3),
+        (0x3EF, 0x120, 1),
+        (0x3F0, 0x130, 1),
+        (0x3F1, 0x140, 2),
+        (0x3F3, 0x150, 1),
+        (0x3F9, 0x160, 1),
+        (0x3FB, 0x170, 1),
+        (0x3FE, 0x180, 3),
+        (0x401, 0x190, 3),
+        (0x404, 0x1A0, 1),
+        (0x409, 0x1B0, 1),
+        (0x40F, 0x1C0, 1),
+        (0x413, 0x1D0, 1),
+        (0x415, 0x1E0, 1),
+        (0x418, 0x1F0, 3),
+        (0x42B, 0x200, 2),
+        (0x431, 0x210, 3),
+        (0x437, 0x220, 1),
+        (0x43D, 0x230, 1),
+        (0x441, 0x240, 1),
+        (0x446, 0x250, 1),
+        (0x477, 0x260, 1),
+        (0x489, 0x270, 1),
+        (0x4A6, 0x280, 1),
+        (0x4D2, 0x290, 1),
+    ];
+    for &(gate, seed, count) in gates {
+        if tag >= gate {
+            bytes.extend_from_slice(&gate_values(seed, count));
+        }
+    }
+    bytes
+}
+
+/// A section carrying `body` at the loaders' cursor (`0x14`).
+fn data_section(body: &[u8]) -> anyhow::Result<DataSection> {
+    let mut bytes = MATERIAL.to_vec();
+    bytes.extend_from_slice(&0xEEu32.to_le_bytes());
+    bytes.extend_from_slice(body);
+    Ok(DataSection::open(bytes, &MATERIAL)?)
+}
+
+#[test]
+fn srpg_project_config_decodes_title_and_extension_blocks() -> anyhow::Result<()> {
+    // The retail tag (`[0x503268]` = 0x524): every gate is open.
+    let section = data_section(&segment(0x524))?;
+    let config = decode_project_config(&section, 0x524)?;
+    assert_eq!(config.structure_offset, 0x14);
+    assert_eq!(config.window_title, "FixtureWindow");
+    assert_eq!(config.game_title, "FixtureGame");
+    assert_eq!(config.staff_roll_string, "");
+    assert_eq!(
+        config.other_texts,
+        ["FixtureRoll".to_string(), String::new(), String::new()]
+    );
+    assert_eq!(config.game_options, [1, 0, 1, 0, 0, 1, 0, 1]);
+    assert_eq!(config.max_values, [999999, 999999, 20, 8, 250, 200, 50]);
+    assert_eq!(
+        config.max_parameters,
+        [9999, 999, 999, 999, 999, 999, 999, 999, 99, 99, 30]
+    );
+    assert_eq!(config.battle_values, [5, 1, 40, 20]);
+    assert_eq!(config.resolution_index, 2);
+
+    // The `UserExtension` words in write order: `+0x38C` starts the run.
+    let extension = &config.user_extension;
+    assert_eq!(extension.voice_category_name, "FixtureVoice");
+    assert_eq!(extension.words.len(), EXTENSION_WORD_COUNT);
+    assert_eq!(extension.word(0x38C)?, 0x100);
+    assert_eq!(extension.word(0x398)?, 0x103);
+    assert_eq!(extension.word(0x39C)?, 0x110);
+    assert_eq!(extension.word(0x3E8)?, 0x1D0);
+    assert_eq!(extension.word(0x3EC)?, 0x1E0);
+    assert_eq!(extension.word(0x3F0)?, 0x1F0);
+    assert_eq!(extension.word(0x3FC)?, 0x200);
+    assert_eq!(extension.word(0x404)?, 0x210);
+    assert_eq!(extension.word(0x428)?, 0x290);
+    assert_eq!(extension.word(0x42C)?, 0x280);
+    assert!(extension.word(0x388).is_err(), "the voice text is not a word");
+    assert!(extension.word(0x430).is_err(), "past the run");
+
+    // The 27 option slots follow `0x4293F0`'s table order, not the run order.
+    let options = extension.user_options();
+    assert_eq!(options.len(), USER_OPTION_SLOTS);
+    assert_eq!(options[0], extension.word(0x390)?);
+    assert_eq!(options[13], extension.word(0x3E4)?);
+    assert_eq!(options[14], extension.word(0x3E8)?);
+    assert_eq!(options[25], extension.word(0x3EC)?);
+    assert_eq!(options[26], extension.word(0x428)?);
+
+    // Below every gate (`0x300`): the numeric block still reads, the max
+    // parameters fall back to nine words plus the native `0x1E` pair, and the
+    // extension takes the native defaults.
+    let low = data_section(&segment(0x300))?;
+    let low = decode_project_config(&low, 0x300)?;
+    assert_eq!(low.window_title, "FixtureWindow");
+    assert_eq!(low.max_parameters[8], 99);
+    assert_eq!(low.max_parameters[9], 0x1E);
+    assert_eq!(low.max_parameters[10], 0x1E);
+    assert_eq!(low.user_extension.voice_category_name, "");
+    assert_eq!(low.user_extension.word(0x428)?, 0);
+    assert_eq!(low.user_extension.word(0x42C)?, 1);
+    // `0x3E8` defaults to 1 (`0x413`), and the closed `0x415` branch writes it
+    // again; `0x3F0` defaults to 1, the factors to 100, the AI words to 1, the
+    // experience rate to 1, the message words to 0.
+    assert_eq!(low.user_extension.word(0x3E8)?, 1);
+    assert_eq!(low.user_extension.word(0x3F0)?, 1);
+    assert_eq!(low.user_extension.word(0x3F4)?, 0);
+    assert_eq!(low.user_extension.word(0x3F8)?, 0);
+    assert_eq!(low.user_extension.word(0x3FC)?, 100);
+    assert_eq!(low.user_extension.word(0x400)?, 100);
+    assert_eq!(low.user_extension.word(0x404)?, 1);
+    assert_eq!(low.user_extension.word(0x408)?, 1);
+    assert_eq!(low.user_extension.word(0x40C)?, 1);
+    assert_eq!(low.user_extension.word(0x410)?, 1);
+    assert_eq!(low.user_extension.word(0x414)?, 1);
+    assert_eq!(low.user_extension.word(0x420)?, 0);
+    println!("project_config_fixture=ok");
+    Ok(())
+}
+
+#[test]
+fn srpg_project_config_truncated_section_fails_visibly() {
+    let body = segment(0x524);
+    // Cut inside the extension: the last word is missing.
+    let truncated = &body[..body.len() - 6];
+    let section = data_section(truncated).expect("a section long enough for its header");
+    let error = decode_project_config(&section, 0x524).expect_err("a truncated block fails");
+    let message = format!("{error:#}");
+    assert!(
+        message.contains("project"),
+        "the failure names the project block: {message}"
+    );
+    assert!(
+        message.contains("runs past") || message.contains("truncated"),
+        "the failure names the missing bytes: {message}"
+    );
+    println!("project_config_truncated=named-failure");
+}
+
+#[test]
+fn srpg_project_config_real_copy_reports_fields() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        // A named skip: the synthetic side above is the port's own evidence;
+        // the retail fields are quoted only when the copy is present.
+        println!("skipped: SRPG_CENSUS_GAME is not set (retail project config)");
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let section = retail_section(&dir)?;
+    let config = decode_project_config(&section, 0x524)?;
+    let strings = config
+        .texts()
+        .iter()
+        .filter(|text| !text.trim_end_matches('\0').is_empty())
+        .count();
+    println!("project_config_strings={strings}");
+    println!("user_options={}", USER_OPTION_SLOTS);
+    println!("project_config_segment={:#x}", config.structure_offset);
+    println!("project_config_max_parameters={}", config.max_parameters.len());
+    anyhow::ensure!(strings >= 1, "the retail block carries no text: {strings}");
+    anyhow::ensure!(
+        config.user_extension.user_options().len() == 27,
+        "the option table has 27 slots"
+    );
+    anyhow::ensure!(
+        config.structure_offset > section.cursor(),
+        "the retail block sits past the section header: {:#x}",
+        config.structure_offset
+    );
+    println!("project_config_options={:?}", config.game_options);
+    println!("project_config_resolution={}", config.resolution_index);
+    Ok(())
+}
+
+/// Decrypt the retail data section (`data.dts` + `system.dat`), read only.
+fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {
+    let system_path = dir.join("system.dat");
+    let system = std::fs::read(&system_path)
+        .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", system_path.display()))?;
+    let material = record_material(&system)?;
+    let path = dir.join("data.dts");
+    let mut file = File::open(&path)
+        .map_err(|error| anyhow::anyhow!("cannot open {}: {error}", path.display()))?;
+    let header = read_header(&mut file)?;
+    let plaintext = read_data_section(&mut file, &header, Some(&derive_data_schedule()))?;
+    Ok(DataSection::open(plaintext, &material)?)
+}

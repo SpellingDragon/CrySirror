@@ -349,3 +349,40 @@ and observe the host presenting it on a real copy. Then delete this entry.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-06 | Recorded the placeholder while adding detection and the port. | The project record's location and value. |
+
+## SATD-srpgstudio-project-config
+
+**Scope and current location.** [`src/project.rs`](src/project.rs)
+(`decode_project_config`), the `SATD-srpgstudio-project-config` id, and the two
+`Open` rows `getConfigInfo`/`getUserExtension` of
+[`src/host_api.rs`](src/host_api.rs) until 06.11b answers them. The affected
+behaviour is the project-config block the two interfaces read.
+
+**Remaining work.** The block itself is decoded: six texts, the `ConfigInfo`
+numeric block (8 options, 7 max values, 11 max parameters, 4 battle values,
+resolution index) and the 41-word `UserExtension` run, with the gate defaults of
+`0x483540`. Two boundaries stay open:
+
+* **The class lists before the block are not decoded.** The native walk
+  (`0x45CE5A`) crosses ≈21.5 MB of map/unit/class/tables `load` bodies before the
+  project texts (retail block at section `0x148432E` of 21,919,990 bytes). The
+  port addresses the block by its own grammar and requires exactly one
+  structurally complete candidate; a copy with a second complete segment fails
+  by name instead of being misaddressed. Decoding the earlier data classes would
+  replace the locator with the native cursor walk and let the page/command-layout
+  scans go too.
+* **The unnamed words.** `+0x398`, `+0x3C0`, `+0x3EC`, `+0x410`, `+0x414`,
+  `+0x418`, `+0x41C`, `+0x420`, `+0x424`, `+0x428` carry no named getter (design
+  ❓7) and are answered by index only; the `+0x36C` structure and the
+  `0x195`/`0x1FE` lists are walked (their record sizes are established) but their
+  meanings are unread, as are the three text fields at `+0x2E4..+0x2EC`.
+
+**Closure evidence.** Decode the preceding data-class `load` bodies, address the
+block at the loader's own cursor on a retail copy and observe the same six texts
+and numeric words in [the validation notes](../../docs/validation/srpgstudio.md);
+name the unnamed words from their getters or the editor's data classes. Then
+delete this entry (the locator, the scan bounds and the residual notes at once).
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-07 | 06.11a decoded the block and recorded the write points; the locator and the unnamed words stay open. | The 0x45CE5A prefix classes and the unnamed extension words. |
