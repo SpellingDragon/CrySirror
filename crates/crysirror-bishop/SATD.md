@@ -381,7 +381,8 @@ handler" census line is corrected.
 `0x2B` non-immediate path. The record form is the Enigma protection shell's
 statically resident start-up VM (design §02.10.6), not a loader expansion of
 `data/bsxx.dat`: the bytecode program's own operand/flow semantics stay under
-`SATD-bishop-bsx-semantics`.
+`SATD-bishop-bsx-semantics`, and a record stream is installed only through
+`Machine::with_record_program` (no production boot feeds it).
 
 **Closure evidence.** A synthetic record stream that advances the program
 counter through each decoded class; the retail bytecode program is a different

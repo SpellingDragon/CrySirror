@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! Bishop script execution: the `boot.lua` start-up sequence on the shared
-//! `crysirror_lua` VM, then the native BSXScript record machine.
+//! `crysirror_lua` VM, then the `BSXScript 3.3` bytecode program; the 0x48-byte
+//! record machine of the Enigma protection shell stays as a separate seam.
 //!
 //! ## Start-up order (census E21-5, E27-6)
 //!
@@ -9,8 +10,10 @@
 //!    declares the key constants, `split`, and the `CommonData`/`PrivateData`
 //!    store/restore helpers, and asks the engine to load six system units
 //!    through `LoadExScript`.
-//! 2. `data/bsxx.dat` supplies the scene flow (`bishop-bsx-3.3`). The stream is
-//!    native bytecode, so it is executed here and never by a Lua chunk loader.
+//! 2. `data/bsxx.dat` supplies the scene flow (`bishop-bsx-3.3`). It is a
+//!    **single-byte-opcode bytecode** container (design §02.10.6): the code
+//!    block `[0x100, 0x169469)` decodes into 128,338 instructions over 46
+//!    opcode values. It is executed here and never by a Lua chunk loader.
 //!
 //! The Lua half is not a second interpreter: it is the shared
 //! [`crysirror_lua::Lua`] VM, opened in the dialect the profile constant names
@@ -19,7 +22,49 @@
 //! shared front ends (`lua51`, `luajit`, `chunk`, `compile`) accepts it, and a
 //! Lua chunk loader is never asked to.
 //!
-//! ## Record form (census E21-7, and design §02.10.5)
+//! ## BSXScript program execution (design §02.10.6; 02.10d/02.10e)
+//!
+//! [`BsxProgram`] decodes the container, the 2,010-entry label table and every
+//! instruction length, and validates the label mapping before the machine runs.
+//! The executor lands only the forms the bytecode evidence fixes:
+//!
+//! - `0x38 <id>` is the label marker. Its position at a label entry, its
+//!   identity operand and its once-per-label rule are byte-proven
+//!   (2,010/2,010); executing it records [`Machine::current_label`] and
+//!   advances the program counter. No other effect is claimed.
+//! - every other opcode is refused by name with its code offset and the
+//!   `SATD-bishop-bsx-semantics` key: the 18-byte operator family
+//!   (`0x0C`–`0x19`/`0x3A`–`0x3C`, `0x12` mov), `0x1A`–`0x1C`/`0x3D`, the
+//!   single-byte flow family `0x1E`–`0x32`, the `0x33`/`0x34`/`0x36`/`0x3E`
+//!   payloads (`0x34`'s operand is the `0xFFFFFFFF` sentinel in all 43 sample
+//!   occurrences), the `0x00`–`0x02`/`0x0A`/`0x0B` control bytes,
+//!   `0x35`/`0x37`/`0x39` and `0x3F`–`0x41`.
+//! - the label-edge opcodes `0x03`/`0x07`/`0x08`/`0x09` and the code-offset
+//!   opcodes `0x04`/`0x05`/`0x06` are decoded, validated and kept as graph
+//!   facts ([`BsxProgram::label_edges`], [`BsxProgram::label_closure`]) but are
+//!   refused at execution: their distinct transfer semantics
+//!   (goto/jump/call/condition) are not recovered, and treating them as
+//!   unconditional jumps is contradicted by the boot body's instructions after
+//!   its `0x08` edge. The may-reach closure over label operands is the
+//!   boot-path arrival set.
+//!
+//! The label graph is therefore: `boot`(2) → `boot_end`(3) is the only label
+//! edge out of `boot`; `title`(4) and `opening`(5) have **zero** label-edge
+//! references; `opening`(5) → `L00_001`(6) is its only edge. `title`/`opening`
+//! are engine entries, not a static chain; the engine's own selection rule is
+//! undecoded (`SATD-bishop-subset-arrival`), so the adapter selects the start
+//! label and the `title`/`opening` entries by their exact names through
+//! [`Machine::entry`]/[`Machine::enter`].
+//!
+//! ## Enigma record VM (design §02.10.6; record form from §02.10.5)
+//!
+//! The 0x48-byte record program is **not** `data/bsxx.dat`: it is the
+//! protection shell's statically resident virtualisation program inside the
+//! packed engine (204/210 full dumps byte-identical; the earliest dump already
+//! carries it). The 102-value record catalogue and its evaluation below stay
+//! valid for that VM; [`Machine::with_record_program`] is the seam that
+//! installs a record stream, and the shipped image is not extracted yet, so no
+//! production boot feeds the record machine.
 //!
 //! | Offset | Field |
 //! | --- | --- |
@@ -104,7 +149,8 @@
 //! through shared commands (`HostServices::submit`) and the shared
 //! `InputFrame` — no unit owns a renderer, mixer, window or event loop.
 //!
-//! Everything else still fails by name with its program counter:
+//! Everything else in the record VM still fails by name with its program
+//! counter:
 //!
 //! - `0x00` redispatches in place and has no observed effect model;
 //! - BSWAP with a 16-bit operand returns 0 in the engine (original gap), so
@@ -126,9 +172,9 @@
 //! `SATD-bishop-unit-entries`/`-parameters`/`-input` the rewrite's provisional
 //! entry surface.
 
-use crate::script::{CODE_CHUNK, open_script_pack};
+use crate::script::{BsxInstruction, BsxLabel, BsxProgram, MARKER};
 use crate::units::{UNITS, Unit, Units};
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use crysirror_core::{
     path::{Mount, VfsPath},
     service::{AssetReader, HostServices, InputFrame, MemoryAssetReader},
@@ -152,6 +198,8 @@ pub const BOOT_ARCHIVE: &str = "data/embed.bsa";
 pub const BOOT_SCRIPT: &str = "boot.lua";
 /// The compiled scene flow.
 pub const SCRIPT_PACK: &str = "data/bsxx.dat";
+/// The start label's name in the program's label table (id 2 in the sample).
+pub const BOOT_LABEL: &str = "boot";
 /// Native canvas extent (`bsxx.cfg`: `width = 1024`, `height = 768`).
 pub const CANVAS: [u32; 2] = [1024, 768];
 
@@ -224,12 +272,13 @@ impl Config {
     }
 }
 
-/// The native record machine over the shared Lua VM.
+/// The Bishop machine over the shared Lua VM: `boot.lua` first, then the
+/// `BSXScript 3.3` bytecode program (production) or the Enigma record program
+/// (the [`Machine::with_record_program`] seam).
 ///
 /// Nothing runs in [`Machine::new`]: the first [`Machine::step`] mounts the boot
 /// volume through the shared `FormatRegistry`, runs `boot.lua` in [`DIALECT`],
-/// and opens the script pack, so two boots of the same inputs reach the same
-/// state.
+/// and opens the program, so two boots of the same inputs reach the same state.
 pub struct Machine {
     client: ClientId,
     config: Config,
@@ -241,11 +290,20 @@ pub struct Machine {
     /// `LoadExScript` entry tables, one per loaded unit (same table across
     /// loads, so a second `LoadExScript` is idempotent).
     unit_tables: BTreeMap<Unit, TableRef>,
-    pack: Option<Arc<crate::script::ScriptPack>>,
+    /// The production `bishop-bsx-3.3` program opened at boot.
+    program: Option<Arc<BsxProgram>>,
+    /// The Enigma record program installed through
+    /// [`Machine::with_record_program`]; when present it is the post-boot
+    /// stream instead of `data/bsxx.dat`.
+    record_program: Option<Arc<[u8]>>,
+    /// Byte offset of the next instruction/record inside the active stream.
     pc: usize,
     booted: bool,
     halted: bool,
     core: Core,
+    /// The label of the last executed `0x38` marker (or the entry selected by
+    /// [`Machine::enter`]).
+    current_label: Option<u32>,
     /// A REP-prefixed string record stopped between iterations (budget or
     /// frame boundary); the cursors, the count and the condition live in the
     /// record machine, so the same record continues at the same pc.
@@ -271,13 +329,29 @@ impl Machine {
             chain: Vec::new(),
             units: Units::default(),
             unit_tables: BTreeMap::new(),
-            pack: None,
+            program: None,
+            record_program: None,
             pc: 0,
             booted: false,
             halted: false,
             core: Core::default(),
+            current_label: None,
             rep_pending: false,
         })
+    }
+
+    /// A machine whose post-boot stream is an Enigma record program.
+    ///
+    /// Design §02.10.6 separates the two VMs: `data/bsxx.dat` is bytecode, and
+    /// the 0x48-byte record program is the protection shell's statically
+    /// resident start-up program inside the packed engine. The shipped record
+    /// image is not extracted yet, so nothing in production installs one; the
+    /// constructor is the landing seam for that image and keeps the 02.11
+    /// catalogue executable on synthetic record streams.
+    pub fn with_record_program(client: ClientId, config: Config, code: Vec<u8>) -> Result<Self> {
+        let mut machine = Self::new(client, config)?;
+        machine.record_program = Some(Arc::from(code));
+        Ok(machine)
     }
 
     /// The dialect the scripts ran in.
@@ -300,9 +374,55 @@ impl Machine {
         &self.units
     }
 
-    /// Byte offset of the next scene record inside the pack's `code` region.
+    /// Byte offset of the next instruction/record inside the active stream.
     pub fn pc(&self) -> usize {
         self.pc
+    }
+
+    /// The decoded `bishop-bsx-3.3` program, once the machine booted on the
+    /// production path.
+    pub fn program(&self) -> Option<&BsxProgram> {
+        self.program.as_deref()
+    }
+
+    /// The label of the last executed `0x38` marker (or the entry selected by
+    /// [`Machine::enter`]).
+    pub fn current_label(&self) -> Option<u32> {
+        self.current_label
+    }
+
+    /// Resolves an engine entry by its exact label name.
+    ///
+    /// `title` and `opening` have zero label-edge references in the sample, so
+    /// they are engine entries, not a static chain; the engine's own selection
+    /// rule is undecoded (`SATD-bishop-subset-arrival`) and this adapter seam
+    /// selects by the label's own name instead of inventing an id or an event.
+    pub fn entry(&self, name: &str) -> Result<&BsxLabel> {
+        let program = self.program.as_deref().context(
+            "Bishop machine has no BSXScript program before boot (SATD-bishop-subset-arrival)",
+        )?;
+        program.label_named(name).with_context(|| {
+            format!(
+                "Bishop BSXScript program has no entry label `{name}`; the engine's entry-selection rule is undecoded, so the adapter selects by name (SATD-bishop-subset-arrival)"
+            )
+        })
+    }
+
+    /// Enters an engine entry label and returns its id.
+    ///
+    /// The program counter moves to the label's `0x38` marker; the next
+    /// [`Machine::step`] executes the marker and then refuses the first
+    /// unproven instruction by name.
+    pub fn enter(&mut self, name: &str) -> Result<u32> {
+        ensure!(
+            self.booted,
+            "Bishop machine cannot enter `{name}` before the boot tick (SATD-bishop-subset-arrival)"
+        );
+        let label = self.entry(name)?.clone();
+        self.pc = label.code_offset as usize;
+        self.halted = false;
+        self.current_label = Some(label.id);
+        Ok(label.id)
     }
 
     pub fn halted(&self) -> bool {
@@ -327,9 +447,10 @@ impl Machine {
     /// Advances one owner tick.
     ///
     /// `budget` is the instruction allowance: it becomes the shared VM's
-    /// per-call instruction budget for `boot.lua`, and admission for the scene
-    /// records. One record, or one iteration of a REP-prefixed string record,
-    /// consumes one unit. Exhaustion is a yield, not an error.
+    /// per-call instruction budget for `boot.lua`, and admission for the
+    /// post-boot stream. One instruction, record, or iteration of a
+    /// REP-prefixed string record, consumes one unit. Exhaustion is a yield,
+    /// not an error.
     pub fn step(
         &mut self,
         host: &mut dyn HostServices,
@@ -351,11 +472,23 @@ impl Machine {
             }
             return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
-        let Some(pack) = self.pack.clone() else {
-            self.halted = true;
-            return Ok(VmYield::Halted);
+        if let Some(records) = self.record_program.clone() {
+            return self.step_records(&records, host, budget);
+        }
+        let Some(program) = self.program.clone() else {
+            bail!("Bishop machine booted without a program stream");
         };
-        let code = pack.chunk(CODE_CHUNK).unwrap_or(&[]);
+        self.step_program(&program, budget)
+    }
+
+    /// Advances the Enigma record stream (the [`Machine::with_record_program`]
+    /// seam). One record, or one REP iteration, consumes one budget unit.
+    fn step_records(
+        &mut self,
+        code: &[u8],
+        host: &mut dyn HostServices,
+        budget: u64,
+    ) -> Result<VmYield> {
         let records = code.len() / RECORD_LEN;
         if self.pc >= code.len() {
             self.halted = true;
@@ -392,6 +525,51 @@ impl Machine {
                     self.rep_pending = false;
                 }
             }
+            spent += 1;
+        }
+        Ok(VmYield::BudgetExhausted)
+    }
+
+    /// Advances the `BSXScript 3.3` bytecode program.
+    ///
+    /// The `0x38` label marker is the only executed form: it records
+    /// [`Machine::current_label`] and moves the program counter past its five
+    /// bytes. Every other opcode stops here by name with its code offset and
+    /// `SATD-bishop-bsx-semantics`; a refused instruction does not advance the
+    /// program counter.
+    fn step_program(&mut self, program: &BsxProgram, budget: u64) -> Result<VmYield> {
+        let code = program.code();
+        if self.pc >= code.len() {
+            self.halted = true;
+            return Ok(VmYield::Halted);
+        }
+        if budget == 0 {
+            return Ok(VmYield::BudgetExhausted);
+        }
+        let mut spent = 0u64;
+        while spent < budget {
+            if self.pc >= code.len() {
+                self.halted = true;
+                return Ok(VmYield::Halted);
+            }
+            let Some(instruction) = program.instruction_at(self.pc as u32) else {
+                bail!(
+                    "Bishop BSXScript pc 0x{:x} is not an instruction boundary (the decoder names every non-boundary label)",
+                    self.pc
+                );
+            };
+            if instruction.op != MARKER {
+                return Err(unproven_instruction(program, instruction));
+            }
+            let Some(id) = program.instruction_operand(instruction) else {
+                bail!(
+                    "Bishop BSXScript label marker at code offset 0x{:x} has no u32 operand (length {}), which the decoder admits only for the 0x38 form",
+                    instruction.offset,
+                    instruction.length
+                );
+            };
+            self.current_label = Some(id);
+            self.pc += instruction.length as usize;
             spent += 1;
         }
         Ok(VmYield::BudgetExhausted)
@@ -465,7 +643,9 @@ impl Machine {
     }
 
     /// Mounts the boot volume and runs the start-up script, then opens the
-    /// script pack. `Some` reports a yield raised while booting.
+    /// post-boot stream: the production `BSXScript` program (positioned at the
+    /// `boot` label) or the pre-installed Enigma record program. `Some` reports
+    /// a yield raised while booting.
     fn boot(&mut self, host: &mut dyn HostServices, budget: u64) -> Result<Option<VmYield>> {
         let volume = self.read_asset(host, BOOT_ARCHIVE)?;
         let script = open_boot_script(self.client, volume)?;
@@ -500,11 +680,24 @@ impl Machine {
             }
             return Err(error.context(format!("Bishop boot script `{name}`")));
         }
-        let pack = self.read_asset(host, SCRIPT_PACK)?;
-        let pack = open_script_pack(&pack)
-            .with_context(|| format!("Bishop script pack `{SCRIPT_PACK}`"))?;
-        self.pack = Some(Arc::new(pack));
-        self.pc = 0;
+        if self.record_program.is_some() {
+            self.pc = 0;
+        } else {
+            let bytes = self.read_asset(host, SCRIPT_PACK)?;
+            let program = BsxProgram::open(&bytes)
+                .with_context(|| format!("Bishop script pack `{SCRIPT_PACK}`"))?;
+            let start = program
+                .label_named(BOOT_LABEL)
+                .with_context(|| {
+                    format!(
+                        "Bishop BSXScript program has no start label `{BOOT_LABEL}`; the adapter selects the start label by its exact name (SATD-bishop-subset-arrival)"
+                    )
+                })?
+                .clone();
+            self.pc = start.code_offset as usize;
+            self.current_label = Some(start.id);
+            self.program = Some(Arc::new(program));
+        }
         self.booted = true;
         Ok(None)
     }
@@ -514,6 +707,74 @@ impl Machine {
         host.read(self.client, &path)
             .with_context(|| format!("Bishop asset `{name}`"))
     }
+}
+
+/// The named refusal for one bytecode instruction whose effect is not decoded.
+///
+/// The message carries the opcode, its code-block offset and the
+/// `SATD-bishop-bsx-semantics` key. Form-specific facts measured on the
+/// sample (the label-edge target, the `0x34`/`0x36` `0xFFFFFFFF` sentinel,
+/// the `0x3E` item count) are named, never interpreted.
+fn unproven_instruction(program: &BsxProgram, instruction: &BsxInstruction) -> anyhow::Error {
+    let op = instruction.op;
+    let pc = instruction.offset;
+    let operand = program.instruction_operand(instruction);
+    let form = match op {
+        0x03 | 0x07 | 0x08 | 0x09 => {
+            let target = operand.unwrap_or_default();
+            match program.label(target) {
+                Some(label) => format!(
+                    "label-edge form to label {target} `{}`; its transfer semantics (goto/jump/call/condition) are not decoded",
+                    label.name
+                ),
+                None => format!(
+                    "label-edge form to label {target}; its transfer semantics (goto/jump/call/condition) are not decoded"
+                ),
+            }
+        }
+        0x04..=0x06 => format!(
+            "code-offset form to 0x{:x}; its transfer semantics are not decoded",
+            operand.unwrap_or_default()
+        ),
+        0x0C..=0x19 | 0x3A..=0x3C => {
+            let mov = if op == 0x12 {
+                " (0x12 is the mov form)"
+            } else {
+                ""
+            };
+            format!("the 18-byte operator family{mov}; its operand layout is not decoded")
+        }
+        0x1A..=0x1C | 0x3D => {
+            "the 12-byte unary/assignment form; its operand layout is not decoded".to_string()
+        }
+        0x1E..=0x32 => "the single-byte flow family; its effect is not decoded".to_string(),
+        0x33 => "the 13-byte payload form; its fields are not decoded".to_string(),
+        0x34 | 0x36 => match operand {
+            Some(u32::MAX) => {
+                "the 5-byte payload form with the 0xffffffff sentinel; its meaning is not decoded"
+                    .to_string()
+            }
+            Some(value) => format!(
+                "the 5-byte payload form with operand 0x{value:x}; its meaning is not decoded"
+            ),
+            None => "the 5-byte payload form; its operand is not decoded".to_string(),
+        },
+        0x3E => format!(
+            "the list payload form ({} items); its meaning is not decoded",
+            operand.unwrap_or_default()
+        ),
+        0x00..=0x02 | 0x0A | 0x0B => {
+            "the single-byte control form; its effect is not decoded".to_string()
+        }
+        0x35 | 0x37 | 0x39 | 0x3F..=0x41 => {
+            "the single-byte form; its effect is not decoded".to_string()
+        }
+        _ => "an opcode outside the length table (the decoder refuses it before execution)"
+            .to_string(),
+    };
+    anyhow!(
+        "Bishop BSXScript pc 0x{pc:x}: opcode 0x{op:02x} is not executed: {form} (SATD-bishop-bsx-semantics)"
+    )
 }
 
 /// Opens the boot volume through the shared format registry and reads its

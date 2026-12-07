@@ -229,12 +229,21 @@ fn config() -> Config {
     }
 }
 
-/// A machine whose boot volume carries `boot` and whose synthetic
-/// `data/bsxx.dat` carries `code`.
+/// A machine whose boot volume carries `boot` and whose post-boot stream is a
+/// synthetic Enigma record program (the `with_record_program` seam; the
+/// production `data/bsxx.dat` is bytecode, not a record stream).
 fn machine_with(boot: &str, code: &[u8]) -> (Machine, FixtureHost) {
-    machine_with_pack(boot, build_program(b"3.3", code, &[]))
+    let host = FixtureHost::new(&[(
+        BOOT_ARCHIVE,
+        build_bsa(&[(BOOT_SCRIPT, boot.as_bytes())]),
+    )]);
+    let machine = Machine::with_record_program(CLIENT, config(), code.to_vec())
+        .expect("synthetic config validates");
+    (machine, host)
 }
 
+/// A production machine whose `data/bsxx.dat` asset is the synthetic
+/// `BSXScript 3.3` container.
 fn machine_with_pack(boot: &str, pack: Vec<u8>) -> (Machine, FixtureHost) {
     let host = FixtureHost::new(&[
         (
@@ -2846,7 +2855,7 @@ const TITLE_LABELS: [(&str, u32); 7] = [
     ("L00_001", 40),
 ];
 
-/// The matching code: five markers, the boot→boot_end `0x08` edge and the
+/// The matching code: seven markers, the boot→boot_end `0x08` edge and the
 /// opening→L00_001 `0x09` edge (the sample's only two edges of the minimal
 /// graph).
 fn title_code() -> Vec<u8> {
@@ -2863,6 +2872,26 @@ fn title_code() -> Vec<u8> {
     ])
 }
 
+/// Boots a one-label program (marker `0`, then `code`) and returns the named
+/// refusal of the instruction after the marker.
+fn refused_bytecode(code: Vec<u8>) -> String {
+    let pack = build_program(b"3.3", &code, &[("boot", 0)]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the program boots");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the boot marker executes"),
+        VmYield::BudgetExhausted
+    );
+    error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect_err("the unproven instruction is refused"),
+    )
+}
 
 /// Anchor (α⁺): the container decodes into the frozen layout — 2,010-entry
 /// mapping rule, instruction boundaries, the label names area and the two
@@ -3031,3 +3060,128 @@ fn bishop_bsx_message_variant_three_fails_by_name() {
     assert!(text.contains("code offset 0x5"), "{text}");
 }
 
+/// Anchor (α⁺): the boot path of the bytecode program — the `boot` label is
+/// entered by its exact name, its `0x38` marker executes, the `0x08` label
+/// edge is a decoded graph fact that stops by name instead of being guessed,
+/// and the engine-entry seam reaches the `title`(4)/`opening`(5) entries,
+/// which carry zero label-edge references (`opening` holds the only edge to
+/// the first scene).
+#[test]
+fn bishop_bsx_boot_path_reaches_title_entries() {
+    let pack = build_program(b"3.3", &title_code(), &TITLE_LABELS);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the boot script runs and the program opens");
+    assert_eq!(yielded, VmYield::WaitUntil(NOW + 16));
+    assert_eq!(
+        machine.current_label(),
+        Some(2),
+        "the boot label is entered"
+    );
+    assert_eq!(machine.pc(), 10, "the program starts at the boot marker");
+    let program = machine
+        .program()
+        .expect("the production path opened a program")
+        .clone();
+    assert_eq!(program.label_closure(2).unwrap(), BTreeSet::from([2, 3]));
+    assert!(
+        !program
+            .label_edges()
+            .iter()
+            .any(|edge| matches!(edge.target, 4 | 5)),
+        "title/opening have zero label-edge references"
+    );
+
+    // The boot marker executes; the label-edge opcode that follows is refused
+    // by name, and a refused instruction does not advance the pc.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the boot marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.current_label(), Some(2));
+    assert_eq!(machine.pc(), 15);
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect_err("the edge's transfer semantics stay undecoded"),
+    );
+    assert!(text.contains("opcode 0x08"), "{text}");
+    assert!(text.contains("label 3 `boot_end`"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert_eq!(machine.pc(), 15);
+
+    // The engine-entry seam selects the start/title/opening entries by exact
+    // name; entering one executes its marker.
+    assert_eq!(machine.entry("title").expect("title entry").id, 4);
+    assert_eq!(machine.entry("opening").expect("opening entry").id, 5);
+    assert_eq!(machine.enter("title").expect("enter title"), 4);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the title marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(
+        machine.current_label(),
+        Some(4),
+        "the title entry is reached"
+    );
+    assert_eq!(machine.enter("opening").expect("enter opening"), 5);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the opening marker executes"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.current_label(), Some(5));
+    assert_eq!(program.label_closure(5).unwrap(), BTreeSet::from([5, 6]));
+}
+
+/// Anchor (α⁻): every unproven bytecode family is a named refusal — the
+/// 18-byte operator family (`0x12` mov included), the single-byte flow family,
+/// the payload forms with the `0x34` sentinel, the list form and the
+/// label/offset transfer forms — naming the opcode, its code offset and the
+/// SATD key instead of guessing an effect.
+#[test]
+fn bishop_bsx_unproven_operator_fails_by_name() {
+    const SATD: &str = include_str!("../SATD.md");
+    assert!(SATD.contains("## SATD-bishop-bsx-semantics"));
+
+    let text = refused_bytecode(program(&[marker(0), operator_18(0x12)]));
+    assert!(text.contains("opcode 0x12"), "{text}");
+    assert!(text.contains("pc 0x5"), "{text}");
+    assert!(text.contains("18-byte operator family"), "{text}");
+    assert!(text.contains("mov form"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+
+    let mut flow = marker(0);
+    flow.push(0x1E);
+    let text = refused_bytecode(flow);
+    assert!(text.contains("opcode 0x1e"), "{text}");
+    assert!(text.contains("pc 0x5"), "{text}");
+    assert!(text.contains("single-byte flow family"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+
+    let text = refused_bytecode(program(&[marker(0), operand(0x34, 0xFFFF_FFFF)]));
+    assert!(text.contains("opcode 0x34"), "{text}");
+    assert!(text.contains("0xffffffff sentinel"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+
+    let mut list = marker(0);
+    list.push(0x3E);
+    list.extend_from_slice(&2u32.to_le_bytes());
+    list.extend_from_slice(&1u32.to_le_bytes());
+    list.extend_from_slice(&2u32.to_le_bytes());
+    let text = refused_bytecode(list);
+    assert!(text.contains("opcode 0x3e"), "{text}");
+    assert!(text.contains("2 items"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+
+    let text = refused_bytecode(program(&[marker(0), operand(0x04, 0)]));
+    assert!(text.contains("opcode 0x04"), "{text}");
+    assert!(text.contains("code-offset form"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+}

@@ -26,7 +26,7 @@ through the script call sites, because the engine binary is packed (see
 | --- | --- | --- |
 | `boot.lua` source, `split`/`Store*`/`Restore*` | Shared `crysirror-lua` (`compile` front end, `Dialect::Lua51`) | Native `math`, `os`, `string` results; no host coroutine crossing. |
 | `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. |
-| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); instruction operands are decoded for length only and the label/offset transfer semantics stay ❓ (02.10e). |
+| BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker and the entry seam and refuses every other opcode by name; the label/offset transfer semantics stay ❓ (02.10e). |
 | `.layout` panels, buttons, fonts | Shared GlyphRun / retained UI / Layers | `base`, `"description font"`, `"category button"` keys; `max_state`, `pos`, `hit_region`. |
 | `*_anim_sc.txt` timelines | Shared animation over Layers | `<layer fps begin end continue count>` with `<frame no opacity pos …>`. |
 | `.bsg` / `.gsa` images, `BSS-Composition` layers | Shared `ImageDecoder` / `DecoderRegistry` | Decode is independent of this VM; layer spans compose through shared operations. |
@@ -241,8 +241,10 @@ adds the dynamic half of criterion ②. Counts: 6 已实现, 7 待实现, 4 `Ope
 the Enigma protection-shell VM's statically resident record program, **not**
 `data/bsxx.dat`: the container is a single-byte-opcode bytecode stream whose
 decode/execution is the `### BSXScript program` table above. Rows 3–4 stay
-`已实现` for that record VM; the bytecode program lands the label/marker decode
-and refuses every unproven opcode (`SATD-bishop-bsx-semantics`).
+`已实现` for that record VM (installed through `Machine::with_record_program`);
+the bytecode program lands the label/marker decode, the marker execution and
+the entry seam, and refuses every unproven opcode
+(`SATD-bishop-bsx-semantics`).
 
 **共享能力映射（adopt 边界）.** Every unit binds through a shared API; the
 engine's policy stays in the adapter. The table rows above carry the same
@@ -352,15 +354,18 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Label table | 2,010 × `(code offset, name offset)` at 0x169470; names at 0x16D340 in UTF-16 **code units**; entry = `0x38 <id>` on a boundary | ✅ (2,010/2,010) |
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
-| Executed | `0x38` marker only (identity, one per label); every other opcode fails by name with its code offset | 已落地 |
+| Executed | `0x38` marker only (identity, one per label); the production boot starts at the `boot` label and records `Machine::current_label`; every other opcode fails by name with its code offset and `SATD-bishop-bsx-semantics` | 已落地 |
 | Refused | 18-byte operator family (`0x0C–0x19`/`0x3A–0x3C`, `0x12` mov), `0x1A–0x1C`/`0x3D`, `0x1E–0x32` flow, `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0A/0x0B`, `0x35/0x37/0x39/0x3F–0x41`, and the transfer semantics of `0x03/0x07/0x08/0x09` and `0x04/0x05/0x06` | ❓ `SATD-bishop-bsx-semantics` |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`) | ❓ `SATD-bishop-subset-arrival` |
+| Record seam | the Enigma 0x48-byte record program is not `data/bsxx.dat`; it is installed through `Machine::with_record_program`, and no production boot feeds it | ✅ two-VM split (design §02.10.6) |
 
 The label/offset operands stay decoded, validated and exposed as graph facts
 (`BsxProgram::label_edges`, `label_closure`; a may-reach closure over label
 operands only). They are not executed: their distinct transfer semantics are
 unrecovered, and an unconditional-jump reading would make the boot body's
-instructions after its `0x08` edge unreachable.
+instructions after its `0x08` edge unreachable (21 of the boot span's 24
+instructions follow its only edge at code offset 0xda3, read-only check
+2026-12-07).
 
 ### Script opcodes
 
