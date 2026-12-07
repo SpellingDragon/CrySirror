@@ -2013,6 +2013,13 @@ pub struct MessageTask {
     /// resumes at the follower — which the parent computes as the clamped
     /// default index 0 (`0x402ff1`).
     restore: u32,
+    /// The script frame whose interpreter executed the `0x31`/`0x33`
+    /// (`_AgsTaskAllocChild`'s parent link). Both addresses above are offsets
+    /// in *that* script's code section, so the confirmation cursor write
+    /// (`0x403006`) rewrites that frame. A script the `Office` second frame
+    /// opens while the window waits (`0x41f74d`'s numeric slot) is pushed on
+    /// top of it and must not receive the option address.
+    owner: usize,
     /// `ground+0x47601`, "the text is displayed": the adapter renders the
     /// whole buffer at open (no typewriter timing is established until the
     /// `0x408816` speed table is applied), so the first skip/confirm closes
@@ -2044,6 +2051,7 @@ impl MessageTask {
         client: ClientId,
         mount: &Mount,
         restore: u32,
+        owner: usize,
         markup: String,
         lines: Vec<String>,
         speaker: Option<String>,
@@ -2132,6 +2140,7 @@ impl MessageTask {
         }
         Ok(Self {
             restore,
+            owner,
             displayed: true,
             visuals,
             markup,
@@ -2146,6 +2155,11 @@ impl MessageTask {
     /// The `0x31` instruction offset the window resumes from.
     pub fn restore(&self) -> u32 {
         self.restore
+    }
+
+    /// The script frame that executed the `0x31` (`0x403006`'s `interp`).
+    pub fn owner(&self) -> usize {
+        self.owner
     }
 
     /// `ground+0x47601`: the text is fully displayed.
@@ -2254,6 +2268,7 @@ impl MessageTask {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_parts(
         restore: u32,
+        owner: usize,
         displayed: bool,
         visuals: Vec<u32>,
         markup: String,
@@ -2276,6 +2291,7 @@ impl MessageTask {
             .collect();
         Self {
             restore,
+            owner,
             displayed,
             visuals,
             markup,

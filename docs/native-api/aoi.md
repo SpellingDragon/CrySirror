@@ -330,9 +330,9 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x27` | `0x403b02` | handled | flag byte `= 0` |
 | `0x28` | `0x403b2b` | handled | `dest = _AoiRandom(a, b)` (deterministic local generator) |
 | `0x30` | `0x403d7c` | handled | `0x405d08`: append `<u>` + line + `\n` to the message buffer |
-| `0x31` | `0x403dea` | handled | `0x407af0` allocates the `MessageWnd` task from the accumulated buffer; `code_base+cursor-1` (`0x403df3`) is the restore address |
+| `0x31` | `0x403dea` | handled | `0x407af0` allocates the `MessageWnd` task from the accumulated buffer; `code_base+cursor-1` (`0x403df3`) is the restore address, an offset in this script's code |
 | `0x32` | `0x403cf5` | handled | speaker into buffer A and the voice reference into the interpreter field |
-| `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the label joins its own option buffer with `<u>` |
+| `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the address is an offset in this script's code; the label joins its own option buffer with `<u>` |
 | `0x38` | `0x4040dc` | handled | `0x402334(src, name, entry, 0)` opens a script frame |
 | `0x39` | `0x4041e8` | open | reopen the calling script (`0x401f90` → `0x402334`) |
 | `0x40` | `0x40428f` | open | `_AgsSoundBgmPlay@4` by track number; no asset path derivable |
@@ -548,6 +548,18 @@ copy (read-only), **未知** where not established.
   `0x407d14`, teardown `0x407ca4`, size `0xe4`) and the script task waits.
   Retail `pro00` has the `0x31` at `0x18d`, option targets `0x18e`/`0x1a0` and
   its fall-through at `0x18e`, so the confirmation continues at the follower.
+- Address ownership (static, 2026-12-07): both the `0x31` restore and every
+  `0x33` target are offsets in the code section of the script task that
+  allocated the window (`_AgsTaskAllocChild`'s parent link). The confirmation
+  writes the chosen `interp+0xf0[i]` into *that* interpreter's cursor
+  (`0x403006`) — not into whichever script happens to be current. The
+  `Office` second frame opens the numeric slot script (`0x41f74d` ->
+  `ev0000.box`) while `pro00`'s window waits, so the two frames differ in
+  the in-game session: applying `0x18e`/`0x1a0` to `ev0000` decodes
+  `ev0000[0x191] = 0x40` with value tag `0x00` at `0x192` and the undefined
+  opcode `0x00` at `ev0000[0x1a0]` (retail bytes, read-only). The adapter
+  keeps the producing frame index in `native::MessageTask` (`owner`) and the
+  `AOIVMS8` snapshot serializes it.
 - `MessageWnd` (`0x407dd0`): two close readings coexist in the poll — the
   early `_AgsKeyTrg & 0x1403` / `_AgsKeyCnt & 0x1002` pair at `0x407ea5` and
   the `0x408484`–`0x4084aa` pair `_AgsKeyTrg & 0x401` /
@@ -992,12 +1004,13 @@ static fact):
   button press. Touch has no right button or Esc, so the native `0x1002`
   return is the only return and a window opened on a touch-only host names
   that gap in the host log.
-- The snapshot schema is `AOIVMS7`: it adds the session history lines
-  (`0x4010de`, outside the `0x44450` save block) and the open `LogWnd`
-  (top line, visual ids) to the `AOIVMS6` hundred-slot `GameSave` page state
-  (page, occupancy, ten row bands, ten page tabs), the `SystemWnd`
-  mode/volumes/exits and `ground+0x34`; `AOIVMS6` and older are refused by
-  name. `AoiVm::snapshot_schema` reports 7.
+- The snapshot schema is `AOIVMS8`: it adds the `MessageWnd`'s producing
+  script frame (`0x403006`'s `interp`) to the `AOIVMS7` session history lines
+  (`0x4010de`, outside the `0x44450` save block) and open `LogWnd` (top line,
+  visual ids), the `AOIVMS6` hundred-slot `GameSave` page state (page,
+  occupancy, ten row bands, ten page tabs), the `SystemWnd`
+  mode/volumes/exits and `ground+0x34`; `AOIVMS7` and older are refused by
+  name. `AoiVm::snapshot_schema` reports 8.
 
 ### Input bit table (`_AgsKeyRun`, static)
 

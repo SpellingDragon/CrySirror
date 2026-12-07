@@ -301,7 +301,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        7
+        8
     }
 
     fn step(

@@ -1773,6 +1773,252 @@ fn aoi_first_line_message_window_shows_prompt_and_advances() {
     fs::remove_dir_all(&dir).ok();
 }
 
+/// The OP-prompt fixture: `pro00`'s window and the `0x38` its first option
+/// continues into, plus an `ev0000.box` and an `open.box`.
+///
+/// The layout mirrors the retail `pro00` ([`OP_RESTORE`] = the repo's `0x18d`):
+/// the two `0x33` targets are absolute offsets in *this* script's code, and
+/// the first one is the `0x38` that opens `open.box/open00.txt`. The retail
+/// fall-through equals the first target; here it is a second window so a
+/// cursor written into the wrong frame stays observable.
+const OP_RESTORE: usize = 0x22;
+const OP_FALLTHROUGH: usize = 0x23;
+const OP_OPEN_TARGET: usize = 0x29;
+const OP_END_TARGET: usize = 0x33;
+const OP_PROMPT_STRINGS: [&str; 6] = [
+    "ev0000.box",
+    "open",
+    "end",
+    "prompt",
+    "fallthrough",
+    "open.box",
+];
+
+fn op_prompt_script() -> Vec<u8> {
+    let mut code = vec![0x05u8];
+    // 0x4a <slot 0> <text 0 "ev0000.box">.
+    code.push(0x4a);
+    code.extend_from_slice(&[0x10, 0x00, 0x00, 0x00, 0x00]);
+    code.push(0x04);
+    code.extend_from_slice(&0u16.to_le_bytes());
+    assert_eq!(code.len(), 0x0a, "the slot store ends here");
+    // Two 0x33 entries: option 0 opens `open.box`, option 1 ends the script.
+    for (target, text) in [(OP_OPEN_TARGET as u32, 1u16), (OP_END_TARGET as u32, 2)] {
+        code.push(0x33);
+        code.extend_from_slice(&target.to_le_bytes());
+        code.push(0x04);
+        code.extend_from_slice(&text.to_le_bytes());
+        code.push(0x01);
+        code.push(0x01);
+    }
+    assert_eq!(code.len(), 0x1e, "the two 0x33 entries end here");
+    // 0x30 <text 3 "prompt">, 0x31.
+    code.push(0x30);
+    code.push(0x04);
+    code.extend_from_slice(&3u16.to_le_bytes());
+    assert_eq!(code.len(), OP_RESTORE, "the 0x31 starts at the restore address");
+    code.push(0x31);
+    assert_eq!(code.len(), OP_FALLTHROUGH);
+    // Fall-through: a second window, then the end.
+    code.push(0x30);
+    code.push(0x04);
+    code.extend_from_slice(&4u16.to_le_bytes());
+    code.push(0x31);
+    code.push(0x06);
+    assert_eq!(code.len(), OP_OPEN_TARGET);
+    // 0x38 <entry 0> <text 5 "open.box">, 0x06.
+    code.push(0x38);
+    code.extend_from_slice(&[0x10, 0x00, 0x00, 0x00, 0x00]);
+    code.push(0x04);
+    code.extend_from_slice(&5u16.to_le_bytes());
+    code.push(0x06);
+    assert_eq!(code.len(), OP_END_TARGET);
+    code.push(0x06);
+    code
+}
+
+/// A mounted OP-prompt game directory: `t.box/t0.txt` is the `pro00`
+/// stand-in, `ev0000.box` the numeric slot `0x41f74d` opens and `open.box`
+/// the container the first option's `0x38` names.
+fn op_prompt_fixture(tag: &str) -> (PathBuf, Vec<u8>) {
+    let code = op_prompt_script();
+    let ev_box = box_container_entries(&[("ev0000.txt", script_body(&[0x06], &[]))]);
+    let open_box = box_container_entries(&[("open00.txt", script_body(&[0x06], &[]))]);
+    let dir = game_dir_with(
+        tag,
+        &code,
+        &OP_PROMPT_STRINGS,
+        &[("ev0000.box", &ev_box), ("open.box", &open_box)],
+    );
+    (dir, code)
+}
+
+/// Step a fresh machine into the OP window and push `ev0000` above it the
+/// way `Office`'s second frame does (`0x41f74d` -> `0x402334` -> slot 0).
+fn op_prompt_with_ev0000(
+    code: &[u8],
+    mount: &crysirror_aoi::archive::Mount,
+    host: &mut RecordingHost,
+) -> Machine {
+    let mut machine = Machine::load(synthetic(code, &OP_PROMPT_STRINGS)).expect("load the prompt");
+    assert_eq!(
+        machine
+            .step(host, NO_INPUT, 32, mount, CLIENT)
+            .expect("the script reaches its OP window"),
+        VmYield::WaitForInput,
+        "the window owns the frame until a confirmation"
+    );
+    let message = machine.message().expect("0x31 allocated the MessageWnd task");
+    assert_eq!(message.restore(), OP_RESTORE as u32, "code_base + cursor - 1");
+    let targets: Vec<u32> = message
+        .choices()
+        .iter()
+        .map(|choice| choice.address)
+        .collect();
+    assert_eq!(
+        targets,
+        [OP_OPEN_TARGET as u32, OP_END_TARGET as u32],
+        "the 0x33 targets are offsets in this script"
+    );
+    assert!(
+        machine
+            .open_numeric_script(0xffff_0000, 0, mount)
+            .expect("slot 0 opens ev0000"),
+        "pro00 registered ev0000.box in slot 0"
+    );
+    assert_eq!(machine.depth(), 2, "ev0000 sits above pro00");
+    assert!(
+        machine.script().label.ends_with("ev0000.txt"),
+        "the top frame is the numeric slot script: {}",
+        machine.script().label
+    );
+    machine
+}
+
+/// The OP prompt keeps its own frame after `ev0000` enters: the confirmation
+/// rewrites the producing script's cursor (`0x403006`), not the top frame.
+///
+/// `0x31` stores `code_base + cursor - 1` (`0x403df3`) and `0x33` stores
+/// absolute offsets; both belong to the script task that allocated the
+/// `MessageWnd`. `Office`'s second frame opens the numeric slot script while
+/// the window waits (`0x41f74d`), so the top frame differs from the producer.
+/// Retail evidence: `pro00`'s targets `0x18e`/`0x1a0` decode in `ev0000` as
+/// the value tag `0x00` at `ev0000[0x192]` (after the `0x40` at `0x191`) and
+/// the undefined opcode `0x00` at `ev0000[0x1a0]`.
+///
+/// A tap on the window (outside every option row) confirms index 0, so the
+/// script continues at its own first target — the `0x38` that opens
+/// `open.box/open00.txt`. The `AOIVMS8` snapshot carries the producing
+/// frame, so a restore confirms into the same frame.
+#[test]
+fn aoi_op_prompt_advances_after_ev0000_enters() {
+    let (dir, code) = op_prompt_fixture("op-advance");
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut host = RecordingHost::new();
+    let mut machine = op_prompt_with_ev0000(&code, &mount, &mut host);
+    let bytes = machine.snapshot();
+
+    // A pointer tap is `MK_LBUTTON` (1), inside the `0x1403` confirm mask;
+    // (0,0) is outside every row, so the default index 0 applies.
+    let tap = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    assert_eq!(
+        machine
+            .step(&mut host, tap, 64, &mount, CLIENT)
+            .expect("the confirmation resumes pro00 at its own option target"),
+        VmYield::Halted,
+        "pro00 ran its 0x38 and the code section out; ev0000 was not rerouted"
+    );
+    assert_eq!(machine.depth(), 1, "ev0000 ends and pops back to pro00");
+    assert!(machine.halted());
+    assert!(
+        machine
+            .opened()
+            .iter()
+            .any(|label| label.ends_with("open.box/open00.txt")),
+        "the confirmation continued at pro00's 0x29 target, not the fall-through: {:?}",
+        machine.opened()
+    );
+
+    // `AOIVMS8` serializes the window's producing frame: the restored machine
+    // confirms into pro00 instead of the frame pushed above it.
+    let mut restored = Machine::load(synthetic(&code, &OP_PROMPT_STRINGS)).expect("load again");
+    let mut restored_host = RecordingHost::new();
+    assert_eq!(
+        restored
+            .step(&mut restored_host, NO_INPUT, 32, &mount, CLIENT)
+            .expect("the replay reaches the window"),
+        VmYield::WaitForInput
+    );
+    assert!(
+        restored
+            .open_numeric_script(0xffff_0000, 0, &mount)
+            .expect("the replay opens ev0000")
+    );
+    restored.restore(&bytes).expect("restore the mid-window snapshot");
+    let message = restored.message().expect("the window survives the restore");
+    assert_eq!(message.restore(), OP_RESTORE as u32);
+    assert_eq!(message.owner(), 0, "the producing frame is serialized");
+    assert_eq!(
+        restored
+            .step(&mut restored_host, tap, 64, &mount, CLIENT)
+            .expect("the restored confirmation resumes pro00"),
+        VmYield::Halted
+    );
+    assert!(
+        restored
+            .opened()
+            .iter()
+            .any(|label| label.ends_with("open.box/open00.txt")),
+        "the restored machine continued at pro00's target: {:?}",
+        restored.opened()
+    );
+    eprintln!(
+        "aoi message: OP prompt advanced after ev0000 entered at restore {OP_RESTORE:#x}, \
+         opened {:?}",
+        machine.opened()
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// A row hit follows the same rule: option 1 is the retail `0x1a0` end target
+/// in the producing script, so it stops `pro00` even with `ev0000` above it.
+#[test]
+fn aoi_op_choice_row_targets_the_producing_frame() {
+    let (dir, code) = op_prompt_fixture("op-choice");
+    let mount = crysirror_aoi::archive::mount_archives(&dir, CLIENT).expect("mount the fixture");
+    let mut host = RecordingHost::new();
+    let mut machine = op_prompt_with_ev0000(&code, &mount, &mut host);
+    let rows = machine
+        .message()
+        .expect("the window is open")
+        .option_rows()
+        .to_vec();
+    let (x, y) = rect_center(&rows[1]);
+    assert_eq!(
+        machine
+            .step(&mut host, press(x, y), 64, &mount, CLIENT)
+            .expect("the row hit resumes pro00 at its own option target"),
+        VmYield::Halted,
+        "pro00 continued at its 0x33 target (0x06) instead of the fall-through window"
+    );
+    assert!(machine.halted());
+    assert!(
+        !machine
+            .opened()
+            .iter()
+            .any(|label| label.ends_with("open.box/open00.txt")),
+        "the end option does not open open.box: {:?}",
+        machine.opened()
+    );
+    eprintln!("aoi message: OP row 1 hit ended pro00 at {OP_END_TARGET:#x}");
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// A host face published under [`MESSAGE_FACE`] is used verbatim: the
 /// fallback only fires when the catalogue has no answer.
 #[test]
@@ -2180,7 +2426,7 @@ fn host_text_rows(host: &RecordingHost) -> Vec<String> {
 
 /// `0x401217` (`LogWnd`): the `mes_a05` hit opens the session history, the
 /// first page shows `0x14` rows and the message window stays underneath; the
-/// `AOIVMS7` snapshot carries the open window and the history.
+/// `AOIVMS8` snapshot carries the open window and the history.
 #[test]
 fn aoi_backlog_window_pages_the_session_history() {
     let (dir, _mount, mut machine, mut host) = open_backlog_window("backlog", 25);
@@ -2212,7 +2458,7 @@ fn aoi_backlog_window_pages_the_session_history() {
         "the MessageWnd stays open under the log window"
     );
 
-    // The AOIVMS7 snapshot carries the history and the open window.
+    // The AOIVMS8 snapshot carries the history and the open window.
     let bytes = machine.snapshot();
     let mut restored =
         Machine::load(machine.script().clone()).expect("load the same script again");
@@ -2629,8 +2875,9 @@ fn aoi_real_game_start_reaches_the_op_prompt() {
     assert_eq!(message.choices()[1].address, 0x1a0);
     assert_eq!(
         message.lines().len(),
-        3,
-        "two options and the prompt: {:?}",
+        1,
+        "the prompt is the only 0x30 row; the two option labels live in their own buffer \
+         (0x403f26): {:?}",
         message.lines()
     );
     assert!(

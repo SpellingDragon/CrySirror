@@ -1154,10 +1154,26 @@ impl Machine {
                 return Ok(VmYield::WaitForInput);
             };
             let message = self.message.take().expect("the message was just checked");
+            let owner = message.owner();
             let choice = message.choice(index).cloned();
             message.close(host, client)?;
             if let Some(choice) = choice {
-                self.frame_mut().pc = choice.address as usize;
+                // `0x403006` rewrites the cursor of the interpreter that
+                // executed the `0x33` — the script task whose `code_base`
+                // both addresses are relative to (`0x403df3`). A script the
+                // Office second frame opened while the window waited
+                // (`0x41f74d`'s numeric slot) sits above that frame; its own
+                // cursor is not the target.
+                let frame_count = self.frames.len();
+                let frame = self.frames.get_mut(owner).with_context(|| {
+                    format!(
+                        "the MessageWnd's producing script frame {owner} is gone; {frame_count} \
+                         frame(s) are open, so the option address {:#x} has no interpreter to \
+                         rewrite (0x403006)",
+                        choice.address
+                    )
+                })?;
+                frame.pc = choice.address as usize;
                 if choice.v2 != 0 {
                     // `0x403051`–`0x40308a` writes `*(interp+0x11c[i]) +=
                     // interp+0x144[i]`; the pointer space behind `v2` is not
@@ -1328,6 +1344,11 @@ impl Machine {
                          while one is open"
                     );
                     let restore = pc as u32;
+                    // The window's parent is the script task running right
+                    // now: `0x407af0` is `_AgsTaskAllocChild` from this
+                    // interpreter, so `restore` and every `0x33` target are
+                    // offsets in this frame's code section.
+                    let owner = self.frames.len() - 1;
                     // `0x408859`: the builder appends the speaker line and the
                     // 0x30 lines to the ground history when the window opens
                     // (`0x40897c`/`0x408beb`), before any row is published.
@@ -1338,6 +1359,7 @@ impl Machine {
                         client,
                         mount,
                         restore,
+                        owner,
                         std::mem::take(&mut self.message_text),
                         std::mem::take(&mut self.message_lines),
                         self.speaker.take(),
@@ -2016,19 +2038,19 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS6` added the hundred-slot `GameSave` page model (the ten
-    /// page tabs, the `page*10 + row` selection and occupancy table) and the
-    /// `SystemWnd` mode/sound/exit state. `AOIVMS7` adds the `LogWnd` history:
-    /// the ground log lines (`0x4010de`, outside the `0x44450` save block) and
-    /// the open history window's top line/visual ids. `AOIVMS6` added the
-    /// hundred-slot `GameSave` page model; `AOIVMS5` the Office poll and
-    /// single-page save state; `AOIVMS4` the message state; `AOIVMS3` carried
-    /// the ground block but no message buffer; `AOIVMS2` kept the ground block
-    /// inside the title task and `AOIVMS1` predates the per-tick `_CTaskWait`
-    /// predicate; all are refused for the same reason: a snapshot is never
-    /// reinterpreted.
+    /// Schema `AOIVMS8` adds the `MessageWnd`'s producing script frame
+    /// (`0x403006`'s `interp`), so a confirmation after a restore still
+    /// rewrites the frame both addresses are relative to. `AOIVMS7` added the
+    /// `LogWnd` history: the ground log lines (`0x4010de`, outside the
+    /// `0x44450` save block) and the open history window's top line/visual
+    /// ids. `AOIVMS6` added the hundred-slot `GameSave` page model; `AOIVMS5`
+    /// the Office poll and single-page save state; `AOIVMS4` the message
+    /// state; `AOIVMS3` carried the ground block but no message buffer;
+    /// `AOIVMS2` kept the ground block inside the title task and `AOIVMS1`
+    /// predates the per-tick `_CTaskWait` predicate; all are refused for the
+    /// same reason: a snapshot is never reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS7\0".to_vec();
+        let mut out = b"AOIVMS8\0".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -2234,6 +2256,7 @@ impl Machine {
             Some(message) => {
                 out.push(1);
                 out.extend_from_slice(&message.restore().to_le_bytes());
+                out.extend_from_slice(&(message.owner() as u32).to_le_bytes());
                 out.push(u8::from(message.displayed()));
                 out.extend_from_slice(&(message.visuals().len() as u32).to_le_bytes());
                 for id in message.visuals() {
@@ -2274,14 +2297,15 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS7\0",
-            "not an aoi machine snapshot (schema AOIVMS7); an AOIVMS6 snapshot carried the \
-             hundred-slot GameSave page model but not the LogWnd history, an AOIVMS5 snapshot \
-             carried the Office poll and single-page GameSave state but not that model, an \
-             AOIVMS4 snapshot carried the message state without those windows, an AOIVMS3 \
-             snapshot carried the ground block but no message buffer, an AOIVMS2 snapshot kept \
-             the ground block inside the title task and an AOIVMS1 snapshot predates the \
-             per-tick `_CTaskWait` predicate; none is reinterpreted"
+            cursor.take(8)? == b"AOIVMS8\0",
+            "not an aoi machine snapshot (schema AOIVMS8); an AOIVMS7 snapshot carried the \
+             LogWnd history but not the MessageWnd's producing script frame, an AOIVMS6 \
+             snapshot carried the hundred-slot GameSave page model but not that history, an \
+             AOIVMS5 snapshot carried the Office poll and single-page GameSave state but not \
+             that model, an AOIVMS4 snapshot carried the message state without those windows, \
+             an AOIVMS3 snapshot carried the ground block but no message buffer, an AOIVMS2 \
+             snapshot kept the ground block inside the title task and an AOIVMS1 snapshot \
+             predates the per-tick `_CTaskWait` predicate; none is reinterpreted"
         );
         let frames = cursor.u32()? as usize;
         ensure!(
@@ -2675,6 +2699,12 @@ impl Machine {
             0 => None,
             1 => {
                 let restore = cursor.u32()?;
+                let owner = cursor.u32()? as usize;
+                ensure!(
+                    owner < frames,
+                    "snapshot's MessageWnd holds producing frame {owner}; the snapshot has \
+                     {frames} script frame(s)"
+                );
                 let displayed = cursor.byte()? != 0;
                 let count = cursor.u32()? as usize;
                 let mut visuals = Vec::with_capacity(count.min(256));
@@ -2683,7 +2713,7 @@ impl Machine {
                 }
                 let (markup, lines, speaker, voice, choices) = read_message_buffer(&mut cursor)?;
                 Some(MessageTask::from_parts(
-                    restore, displayed, visuals, markup, lines, speaker, voice, choices,
+                    restore, owner, displayed, visuals, markup, lines, speaker, voice, choices,
                 ))
             }
             other => bail!("snapshot holds message flag {other}"),
