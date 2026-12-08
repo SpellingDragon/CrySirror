@@ -46,7 +46,7 @@
 
 use crate::entry::{Scene, SceneManager};
 use crate::title_scene::{DIAGNOSTIC_VISUAL_ID, TitleEvent};
-use crate::vm::{BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK};
+use crate::vm::{BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK, TEXT_FACE};
 use anyhow::{Context, Result, anyhow, ensure};
 use crysirror_core::{
     Error,
@@ -210,7 +210,7 @@ impl BishopVm {
                 z: 0x3000,
                 visual: Visual::Text(TextRun {
                     text,
-                    font: String::new(),
+                    font: TEXT_FACE.to_owned(),
                     size_px: 24,
                     bounds: Rect {
                         x: 64,

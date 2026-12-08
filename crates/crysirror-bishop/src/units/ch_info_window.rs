@@ -15,15 +15,17 @@
 //!
 //! `show(text, duration_ms)` and `hide` are the adapter's minimal contract,
 //! guarded by `SATD-bishop-unit-entries`. The window rectangle and type size
-//! are adapter geometry policy; the font/layout profile is the shared
-//! `simple-horizontal-v1`, and the engine's own font asset is not mounted, so
-//! the `font` field is left empty for the host text service to resolve and no
-//! private text layout is attempted (`SATD-bishop-unit-parameters`).
+//! are adapter geometry policy; the font is the crate's host face
+//! ([`crate::vm::TEXT_FACE`]: the engine's own face is not mounted, its
+//! selection is unproven — `SATD-bishop-text-face`) and the layout profile is
+//! the shared `simple-horizontal-v1`, so no private text layout is attempted
+//! (`SATD-bishop-unit-parameters`).
 
 use super::{
     Entry, EntryStatus, Unit, bad_argument, expect_arguments, int_argument, text_argument,
     unknown_entry,
 };
+use crate::vm::TEXT_FACE;
 use anyhow::{Context, Result, ensure};
 use crysirror_core::service::{HostServices, SIMPLE_TEXT_LAYOUT};
 use crysirror_core::state::{ClientId, Color, Command, Rect, TextRun, Visual, VisualNode};
@@ -124,7 +126,7 @@ pub fn call(
                         z: Z,
                         visual: Visual::Text(TextRun {
                             text: text.clone(),
-                            font: String::new(),
+                            font: TEXT_FACE.to_owned(),
                             size_px: SIZE_PX,
                             bounds: BOUNDS,
                             color: COLOR,

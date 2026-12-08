@@ -28,14 +28,17 @@ use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_sc
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
     BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, MESSAGE_VISUAL_ID, Machine,
-    OPCODE_CATALOG, OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, UNDISPATCHED_GAPS,
+    OPCODE_CATALOG, OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, TEXT_FACE,
+    UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::image_processing::ImageResource;
 use crysirror_core::service::{
     FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, UploadedImage, buttons,
 };
-use crysirror_core::state::{ClientId, Command, Visual};
+use crysirror_core::state::{
+    ClientId, Color, Command, Limits, Rect, SceneState, TextRun, Visual, VisualNode,
+};
 use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_lua::{Dialect, Lua, Value};
 use std::collections::BTreeSet;
@@ -297,6 +300,10 @@ struct FixtureHost {
     /// The shared command stream the machine submitted, in order: the
     /// observable frame the 02.10c anchors inspect.
     commands: Vec<Command>,
+    /// The shared scene model the same batches were applied to. It is the
+    /// validator the device runs (`crysirror_core::state`), so a frame the
+    /// runtime would refuse fails here instead of being recorded.
+    scene: SceneState,
     /// The sizes of the image resources the title scene published.
     published: Vec<[u32; 2]>,
 }
@@ -310,6 +317,7 @@ impl FixtureHost {
                 .collect(),
             now: NOW,
             commands: Vec::new(),
+            scene: SceneState::default(),
             published: Vec::new(),
         }
     }
@@ -339,6 +347,10 @@ impl FileSystem for FixtureHost {
 impl HostServices for FixtureHost {
     fn submit(&mut self, client: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
         assert_eq!(client, CLIENT);
+        // The device's own acceptance: `invalid: text style` (empty face, zero
+        // size, empty layout), an empty rectangle, the batch and text budgets.
+        self.scene
+            .apply_batch(client, commands, Limits::default())?;
         self.commands.extend_from_slice(commands);
         Ok(())
     }
@@ -2725,6 +2737,10 @@ fn assert_title_frame(commands: &[Command]) -> &crysirror_core::state::TextRun {
     };
     assert_eq!(run.text, "TITLE", "the UTF-16LE body decodes to the title text");
     assert_eq!(
+        run.font, TEXT_FACE,
+        "the frame names the host face; an empty face is `invalid: text style` at the shared state"
+    );
+    assert_eq!(
         run.layout_profile, SIMPLE_TEXT_LAYOUT,
         "the unit publishes through the shared text layout profile"
     );
@@ -4487,6 +4503,76 @@ fn bishop_title_menu_unreachable_item_is_named() {
     );
 }
 
+/// Anchor: every text layer the rewrite draws names the crate's host face, and
+/// the recording host applies the same `SceneState` the device does — so the
+/// `font: ""` frame r2 refused (`invalid: text style`) is red offline
+/// (`SATD-bishop-text-face`).
+#[test]
+fn bishop_text_layers_name_the_host_face() {
+    let mut host = FixtureHost::new(&[(GRAPHICS_ARCHIVE, graphics_bsa())]);
+    let mut menu = TitleMenu::new();
+    menu.tick(CLIENT, InputFrame::default(), &mut host)
+        .expect("the menu prepares");
+    for button in [buttons::DOWN, buttons::ENTER] {
+        menu.tick(
+            CLIENT,
+            InputFrame {
+                buttons_pressed: button,
+                ..Default::default()
+            },
+            &mut host,
+        )
+        .expect("down then confirm draws the named diagnostic");
+    }
+    assert_eq!(menu.cursor(), 1, "the unreachable 读取 item is selected");
+
+    // The accepted frame, not the command log: the shared scene model holds
+    // what the presenter would compose.
+    let texts: Vec<(u32, &TextRun)> = host
+        .scene
+        .visuals()
+        .iter()
+        .filter_map(|(id, node)| match &node.visual {
+            Visual::Text(run) => Some((id.local, run)),
+            Visual::Sprite(_) => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), MENU.len() + 1, "six captions and the diagnostic");
+    assert!(texts.iter().any(|(id, _)| *id == DIAGNOSTIC_VISUAL_ID));
+    for (id, run) in texts {
+        assert_eq!(run.font, TEXT_FACE, "text layer 0x{id:x} names the host face");
+    }
+
+    // Teeth: the batch the host just accepted is refused without the face.
+    let frame = |font: &str| Command::PutVisual {
+        id: MENU_VISUAL_BASE,
+        node: VisualNode {
+            z: 0,
+            visual: Visual::Text(TextRun {
+                text: "開始".to_owned(),
+                font: font.to_owned(),
+                size_px: 32,
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: 320,
+                    height: 40,
+                },
+                color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+            }),
+        },
+    };
+    let mut scene = SceneState::default();
+    let error = scene
+        .apply_batch(CLIENT, &[frame("")], Limits::default())
+        .expect_err("the empty face the r2 build drew is refused");
+    assert_eq!(error.to_string(), "invalid: text style");
+    scene
+        .apply_batch(CLIENT, &[frame(TEXT_FACE)], Limits::default())
+        .expect("the named face is accepted");
+}
+
 /// Anchor: 开始 enters the Game scene at `prologue`; the machine runs the
 /// implemented operations up to `main`'s `0x1B`, which becomes a visible
 /// `Blocked` diagnostic through the shared text surface — the session stays
@@ -4608,6 +4694,16 @@ fn bishop_title_start_enters_game_scene() {
         .collect();
     assert_eq!(drawn.len(), 1, "the Blocked message is drawn once");
     assert!(drawn[0].contains("opcode 0x1b"));
+    assert!(
+        host.commands[before..].iter().all(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => run.font == TEXT_FACE,
+                Visual::Sprite(_) => true,
+            },
+            _ => true,
+        }),
+        "the Blocked diagnostic names the host face"
+    );
     // Blocked ticks are frame waits; the session stays alive.
     assert_eq!(
         vm.step(&mut host, InputFrame::default(), 100)
@@ -4695,6 +4791,16 @@ fn bishop_message_line_reaches_shared_text() {
         drawn,
         vec![(MESSAGE_VISUAL_ID, "最初の行です。".to_string())],
         "the pool line reaches the shared text surface"
+    );
+    assert!(
+        host.commands[before..].iter().all(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => run.font == TEXT_FACE,
+                Visual::Sprite(_) => true,
+            },
+            _ => true,
+        }),
+        "the message line names the host face"
     );
     assert_eq!(
         host.commands[before..]

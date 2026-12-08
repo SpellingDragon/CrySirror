@@ -294,6 +294,20 @@ pub const SCRIPT_PACK: &str = "data/bsxx.dat";
 pub const BOOT_LABEL: &str = "boot";
 /// Native canvas extent (`bsxx.cfg`: `width = 1024`, `height = 768`).
 pub const CANVAS: [u32; 2] = [1024, 768];
+/// The face every `Visual::Text` this adapter submits names.
+///
+/// `bsxx.cfg` `[default font]` declares `fontface = ＭＳ 明朝`,
+/// `eudcfontface = bsxx.ttf`, `size = 17`. The shipped `data/bsxx.ttf` is the
+/// EUDC face only (`あいうえ`, `♪`, `＠`, `U+E000..=U+E003`; 11 glyphs), and
+/// the Mincho face is a Windows system font the install does not ship, so
+/// neither name resolves through a host font alias. The face the host does
+/// register is `"default"` (`crysirror-launch` `load_fonts`), which is what
+/// every engine's adapter text names; the retail title face itself stays
+/// unproven (`SATD-bishop-text-face`). An empty face is never an option: the
+/// shared state rejects it (`invalid: text style`,
+/// `crysirror_core::state::SceneState::apply_batch`) and no service
+/// substitutes a face.
+pub const TEXT_FACE: &str = "default";
 
 /// A frame boundary between the boot script and the scene flow.
 const LOAD_EXSCRIPT: u32 = 0;
@@ -1169,7 +1183,7 @@ impl Machine {
             z: 0x2000,
             visual: Visual::Text(TextRun {
                 text: line.text.clone(),
-                font: String::new(),
+                font: TEXT_FACE.to_owned(),
                 size_px: 28,
                 bounds: Rect {
                     x: 64,

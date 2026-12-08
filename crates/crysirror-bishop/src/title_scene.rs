@@ -37,7 +37,7 @@
 
 use crate::archive::{BsaArchive, composition_parts};
 use crate::image::{BSS_COMPOSITION_SIGNATURE, decode_bsg};
-use crate::vm::CANVAS;
+use crate::vm::{CANVAS, TEXT_FACE};
 use anyhow::{Context, Result};
 use crysirror_core::image_processing::RgbaImage;
 use crysirror_core::path::{Mount, VfsPath};
@@ -383,7 +383,7 @@ impl TitleMenu {
                             if selected { CURSOR } else { NO_CURSOR },
                             item.caption
                         ),
-                        font: String::new(),
+                        font: TEXT_FACE.to_owned(),
                         size_px: MENU_SIZE_PX,
                         bounds: Rect {
                             y: MENU_BOUNDS.y + index as i32 * MENU_STEP,
@@ -406,7 +406,7 @@ impl TitleMenu {
                     z: DIAGNOSTIC_Z,
                     visual: Visual::Text(TextRun {
                         text: message.clone(),
-                        font: String::new(),
+                        font: TEXT_FACE.to_owned(),
                         size_px: DIAGNOSTIC_SIZE_PX,
                         bounds: DIAGNOSTIC_BOUNDS,
                         color: DIAGNOSTIC_COLOR,

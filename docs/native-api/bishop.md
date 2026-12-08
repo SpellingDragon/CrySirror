@@ -123,6 +123,18 @@ Canvas and encoding facts used by the mapping:
 - Encoding is per resource, verified byte by byte: `bsxx.ini` UTF-16LE,
   `bsxx.cfg` and `boot.exe` string tables CP932, `boot.lua` and every
   `.layout`/`*_anim_sc.txt` UTF-8, `bsxx.dat` names and text UTF-16LE.
+- Text face: `bsxx.cfg` `[default font]` declares `size = 17`,
+  `fontface = ＭＳ 明朝` and `eudcfontface = bsxx.ttf`. The shipped
+  `data/bsxx.ttf` is the EUDC face only — 11 glyphs, 10 cmap entries
+  (`あいうえ`, `♪`, `＠`, `U+E000`–`U+E003`), no kanji — so it cannot set the
+  message text; the Mincho face is a Windows system font the install does not
+  ship and no host alias carries that name. Every `Visual::Text` therefore
+  names the host's registered face `"default"`
+  ([`vm::TEXT_FACE`](../../crates/crysirror-bishop/src/vm.rs)), the alias
+  `crysirror-launch` `load_fonts` installs for every engine. The retail *title*
+  face stays unproven (`SATD-bishop-text-face`); an empty face is refused by
+  the shared state (`invalid: text style`) and is never submitted
+  (`bishop_text_layers_name_the_host_face`).
 - Save container: `save/common.dat` is 40,123 B = a 32-byte ASCII hex prefix
   (`10cff27e7e0f930b43df201993d339ef`) plus a 40,091-byte body of entropy 0.0423
   with 118 non-zero bytes. Slot files `no000`–`no026` (55,290–57,611 B) start
@@ -502,8 +514,8 @@ script text). The background is `system/title/title_base.bsg` decoded with
 `decode_bsg` (`BSS-Composition` layers split by `composition_parts`),
 published through `HostServices::publish_image_resource` and drawn as a shared
 `Visual::Sprite` on the 1024×768 canvas; the menu is six shared `TextRun`s
-with `SIMPLE_TEXT_LAYOUT`, the selected item highlighted with a leading `▶`
-cursor. Input is the shared `InputFrame` with `buttons::{UP, DOWN, ENTER,
+with `SIMPLE_TEXT_LAYOUT`, each naming the host face (`vm::TEXT_FACE`), the
+selected item highlighted with a leading `▶` cursor. Input is the shared `InputFrame` with `buttons::{UP, DOWN, ENTER,
 ESCAPE}` — the native key table beyond `boot.lua`'s four key constants is
 unreadable, so the mapping is the adapter's own: directions move the cursor
 cyclically, confirm activates, cancel resets the cursor and clears the
@@ -552,6 +564,14 @@ advance the line (the native key table beyond `boot.lua`'s four constants is
 unreadable, so the mapping is the adapter's own). An unknown variant, an index
 outside the pool, an offset that leaves the block, a non-terminated or
 non-UTF-16LE body, and an out-of-table speaker index all fail by name.
+
+What follows the declared start in code order is measured: nine `0x1D` sites
+run consecutively from 0x37b35 (pool entries 0–8, four of them carrying a
+speaker), then two `0x12` movs and `0x2C`@0x37bd7 — the compact command the
+declared mapping reads as BGM (`0x2C` = `bgm04`), which keeps its named stop.
+The `0x3E` list form has **zero** sites in the retail code block (`0x3E` ×0 of
+128,338 instructions and absent from the 46 measured opcode values), so its
+refusal is unreachable on this corpus and nothing waits on it.
 
 **The declared game-text start.** The prologue body carries no `0x1D`
 (measured), and `main`'s `morning`/`map`/`night` selection is the undecoded
