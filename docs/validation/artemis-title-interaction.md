@@ -791,3 +791,33 @@ title_click_image_misses={"image/bg/white"}
 - `anime` 仍不画：采样/绘制路径未定位，纹理也未上传（`SATD-artemis-animation-timeline`）。
 - `var system="unixtime"` 需要宿主时钟（共享 `begin_civil_time`），未落地。
 - 自动化之外的判据不变：真实窗口/渲染/人工点击仍未证（§10.4、§14.5）。
+
+### 15.8 Ω 批的实测停点（2026-12-08，含 `96bde600` 与本批两个提交）
+
+命令（末尾一次 gated，`ARTEMIS_CENSUS_GAME` 指向安装目录）：
+
+```
+ARTEMIS_CENSUS_GAME="…/夜這いする七人の孕女 The Motion" \
+  cargo test -p crysirror-artemis --test vm test_real_boot_title_button_answers_a_pointer -- --nocapture
+```
+
+实测输出（节选）：
+
+```
+title_parked=title1_next2:90:halted
+title_click=game_start:99:WaitUntil(14217)
+title_click_stop=click2:141:input
+title_click_image_misses={"image/bg/white"}
+```
+
+读法：§15.6 记录的 `save:108`（`var system="unixtime"` 的 Open 拒绝）已由
+`96bde600` 落地，停点随之推进到 `click2:141` 的输入等待——`game_start` 内的
+`save`、`glyph`、`anime` 均通过，白色遮罩仍是 `image_misses` 而不停流。本批
+（`e3438ab5`、`a7d0fb80`）没有新增派发臂，停点与 `96bde600` 相同；它改的是
+census 侧：十三个被读成 tag 的框架 Lua 函数有了带闭包的具名行，五条 Open 行
+按 handler 定为拒绝、四条仍 Open 的行改成带偏移的理由。
+
+gated 全量：`cargo test -p crysirror-artemis` 合计 `156 passed / 0 failed`
+（`tests/vm.rs` `101 passed`，其余六个测试文件 `3+3+20+12+2+2+13`）。设与不设
+`ARTEMIS_CENSUS_GAME` 计数相同，差别在于 gated 的那些用例无环境变量时只打印
+跳过说明、有变量时真跑 census 与真实启动。
