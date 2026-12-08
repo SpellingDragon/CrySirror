@@ -881,9 +881,10 @@ a map simulator before any map exists. `root.getCurrentSession` (`0x426660`,
 setters (`disableMapUnit`/`disableTerrain`/`disableRestrictedPass`/
 `disableMove` record flags; `startSimulation` fails by name — the cost
 computation is not decoded), `getCurrentMapInfo` answers null, and
-`drawMapSet`/`drawMapGrid`/`drawUnitSet` consume their native argument shapes
-and record no operation (the chip inputs stay undecoded; an empty unit list is
-the native empty state). The scroll, turn
+`drawMapSet`/`drawMapGrid`/`drawUnitSet` consume their native argument shapes;
+`drawMapSet` answers `undefined` while map state 0 is clear (`0x403FCE`) and
+refuses by name once it is set, `drawMapGrid` refuses for an installed record,
+and an empty unit list is the native empty state. The scroll, turn
 and unit members of the map scene fail by name. `root.getMaterialManager`
 (`0x426620`) answers `createImage` as an opaque image handle (the material
 tables are not decoded) and its voice entry points fail by name.
@@ -2695,7 +2696,7 @@ layer 1 per frame. For scene 3 the first frame's whole drawing is:
 
 | Layer | Call | What it draws natively | Port state |
 | --- | --- | --- | --- |
-| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state | `drawMapSet`/`drawMapGrid` consume the native argument shape and record no operation: the record's two `width*height*4` cell arrays are walked and discarded and the chip graphics set lives in the pool (`session_draw_no_map`'s table names both) |
+| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state | `drawMapSet` consumes the native argument shape and answers `undefined` while map state 0 is clear (`0x403FCE`); with the state set it refuses by name because the sixteen class-`0x12C` chip lists at `[0x503270]+0x490` are undecoded. `drawMapGrid` refuses for any installed record (`0x43DF70`), and the cell word itself is decoded (`MapCell`: chip id `bits 16..27`, selector `bits 28..31`) |
 | 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light | `drawUnitSet` records no operation; an empty unit list is the native empty state, and the marking/range panels need the unit tables |
 | 1 | `root.drawAsyncEventData` (`0x426810`) | the screen effect and the async event list | `Handled` with no output (ADR 0105: the fade has no `Visual` variant) |
 
@@ -2823,11 +2824,13 @@ The members the entry and the first frame reach:
 | `getCurrentMapInfo` | 18 | `0x43D630` | session `+0x264` |
 | `getMapBoundaryValue` | 19 | `0x43D670` | `+0x4F200` |
 | `setMapBoundaryValue` | 20 | `0x43D690` | `+0x4F200 = max(value, 0)` (`xor ecx, ecx; test eax, eax; cmovg ecx, eax`) |
-| `drawMapSet` | 29 | `0x43DDC0` | forwards `(x, y)` to `0x403FC0` and returns 0 |
+| `drawMapSet` | 29 | `0x43DDC0` | forwards `(x, y)` to `0x403FC0`, which returns unless map state 0 is set (`0x403FCE`) and a record is installed |
 | `drawMapGrid` | 30 | `0x43DF70` | current map `+0x1E0`, `0x406220` |
-| `drawUnitSet` | 31 | `0x43DDD0` | the unit lists and the layer's scroll origin |
+| `drawUnitSet` | 31 | `0x43DDD0` | the visible cell range's lines through the graphics device (`0x43DEF3`/`0x43DF4D`) |
 | `getStartEndType` | 44 | `0x43D7A0` | `+0x56F70` |
 | `setStartEndType` | 45 | `0x43D7C0` | `+0x56F70 = value` (no range check) |
+| `setMapState` | 49 | `0x43E000` | `[session + 4*index + 0x268] = (value == -1)`, `index <= 8` |
+| `isMapState` | 50 | `0x43E030` | that word: `-1` clear, `0` set; `-1` for `index > 8` |
 | `createMapSimulator` | 55 | `0x43D610` | the `[0x5032F8]` singleton, or null |
 | `getMapChipGraphicsHandle` | 56 | `0x43DC20` | declared by the typelib; the body allocates, no cell read yet |
 | `setMapChipGraphicsHandle` | 57 | `0x43D990` | declared by the typelib; the body is unread |
@@ -2890,11 +2893,13 @@ Unchanged in kind, and now named at its two inputs:
 
 - `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` draws the visible map
   chips. `0x43DDC0` forwards to `0x403FC0`; behind it sit the record's cell
-  words (kept as words, per-cell encoding unread) and the chip graphics set
-  (`getMapChipGraphicsHandle`, slot 56). The record's two arrays are in
-  `MapRecord::cells`/`cells_second`, but nothing yet says which chip a word
-  selects, and the chip picture itself is a class-`0x12E` pool record whose
-  division `runtime.rts` addressing is open (`SATD-srpgstudio-project-graphics`).
+  words and the chip lists. **Superseded 2026-12-11:** the cell word decodes
+  (`chip = bits 16..27`, `selector = bits 28..31`) and the selector picks one
+  of the sixteen class-`0x12C` lists at `[0x503270]+0x490`; what stays open is
+  the `0x12C` record's own picture layout, not the cell. `0x403FC0` also gates
+  on map state 0 (`0x403FCE`), which `setMapState` writes. The chip graphics
+  handle `getMapChipGraphicsHandle` (slot 56) only allocates a search object
+  (`0x43DC20`) and is not a pool record.
 - `root.drawAsyncEventData` (`0x426810`) is **not** the screen effect: it sets
   the draw layer to 2 (`0x448710(&session+0x56F74, 2)`), then draws the async
   event object `session+0x56F68` twice through `0x448FB0`, once at
@@ -3043,6 +3048,47 @@ that bit. This is a measurement of the values, not of the renderer: `0x403FC0`
 scroll origin) and `[0x503108]`/`[0x503110]`, and the chip picture behind it is
 still the unread set.
 
+**Erratum 2026-12-11 (supersedes the low-half reading above).** The blitter's
+own decode (`0x40672A..0x406740`, the same at `0x4064A6..0x4064BD`) is
+`ecu = word >> 16`, `chip = ecx & 0xFFF`, `selector = (ecx >> 12) & 0xF`. The
+low `u16` is not read on this path at all, so the start map's ascending low
+half is a terrain-like id, not the chip picture. The selector routes the cell:
+
+| Selector | List | `+0x224` pass |
+| --- | --- | --- |
+| `0`/`1` | `[0x503270]+0x4D0` | `1` skips (`0x4064F9`) |
+| `2`/`3` | `[0x503270]+0x490` | `3` skips |
+| `4`/`5` | none — the cell is skipped (`0x4064E1`/`0x4064EB`, `0x4067CC`) | — |
+
+The chosen list is a node list; the blitter loads its head (`0x4067B2` for the
+`+0x224` pass, `0x4064A6`'s block for `+0x220`) and walks it comparing
+`[node+8]` with the chip id (`0x4067C0`). An empty list or a missed id skips
+the cell, so a map whose chip lists are empty draws nothing and answers
+`undefined`.
+
+The start map measures selector `2` in its first array and `3` in its second
+(`0x2002_xxxx` / `0x3002_xxxx`), so both arrays read the `+0x490` list. The
+lists themselves are project-side: `0x492020`/`0x49202B` zero sixteen pointers
+at `+0x490` and sixteen at `+0x4D0`, and the section loader `0x495250` fills
+sixteen class-`0x12C` lists at `+0x490` (then two class-`0x12D` at `+0x510`,
+fifteen class-`0x12E` at `+0x520`, class-`0x12F` at `+0x598` and class-`0x130`
+at `+0x5A0`). No loader in this image fills the `+0x4D0` block, so selector
+`0`/`1` cells have no list here. The `0x12C` node carries the chip id at `+8`,
+a name at `+0xC`, a frame list at `+0x1C` and sheet words at
+`+0x28`/`+0x2C`/`+0x30` (read by `0x4068B0`), and the chip graphics handle
+`getMapChipGraphicsHandle` (slot 56, `0x43DC20`) allocates a fresh `0x3C`-byte
+search object rather than returning a pool record.
+
+The map blit's own gate is map state 0: `0x403FC0` returns before either array
+when `[0x502FB4]+0x268` is clear (`0x403FCE`, repeated at `0x4060F4`), and
+`setMapState(index, value)` (slot 49, `0x43E000`) is that word's only writer —
+`[session + 4*index + 0x268] = (value == -1)` for `index <= 8`. `isMapState`
+(slot 50, `0x43E030`) answers `-1` for a clear word and `0` for a set one.
+`drawMapGrid` (`0x43DF70`) has no such gate: it draws through `0x406220`
+whenever a record is installed, and `drawUnitSet` (`0x43DDD0`) draws the
+visible range's lines through the graphics device (`[edx+0x38]` at
+`0x43DEF3`/`0x43DF4D`) without consulting the map state either.
+
 ### Measured on this copy
 
 The start map's cells, and the two list counts the battle-setup entry walks:
@@ -3100,12 +3146,20 @@ synthetic element.
   eleven `getParamValue` answers, the null `getItem` slots, the `saveMhp`
   no-op and the named `getClass` refusal; `srpg_session_stores_the_two_words_the_battlesetup_entry_sets`
   also pins the null answer every list member gives without an installed map.
+- Synthetic: `tests/host_api.rs`
+  `srpg_session_draw_members_take_the_native_argument_shapes` — the three draw
+  entries answer `undefined` without a record; with one installed `drawMapGrid`
+  refuses and `drawMapSet` stays `undefined` until `setMapState(0, -1)` sets the
+  gate, after which it refuses naming `0x490`/`0x4D0`; `isMapState` answers
+  `-1`/`0` and ignores index `9`.
 
 ### What stays open
 
 The class record's parameter table behind `unit.getClass()` (the next stop),
 the item-id resolution the player-mode loader does not perform,
-`getMapCommonEventList`'s `session+0x56F88` object, `joinGuestUnit`, the chip
-blitter `0x4062D0` and the chip graphics set, and the async event object
-`session+0x56F68` behind `0x426810` — all under
-`SATD-srpgstudio-battle-setup`.
+`getMapCommonEventList`'s `session+0x56F88` object, `joinGuestUnit`, the
+class-`0x12C` chip record's picture layout behind the sixteen lists at
+`[0x503270]+0x490` (the cell word, the selector route, the list lookup and the
+map-state gate are decoded above; the `+0x4D0` block has no loader in this
+image), and the async event object `session+0x56F68` behind `0x426810` — all
+under `SATD-srpgstudio-battle-setup`.
