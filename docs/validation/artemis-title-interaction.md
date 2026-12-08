@@ -1043,3 +1043,24 @@ title_click_sprites=86
   选项驱动）；`seton*` 的随行字段可能还有别家（本轮只补 `head`）；
   `[[engine+0x74]+0x34]` 注册表改写未建模；`ime` 零调用不实现；
   `reset` 的存档丢弃与 `ini.Boot` 重读仍无 substrate。
+
+### 17.7 收尾核验（2026-12-10，artemis 代码基线 `422b5382`，复跑树 `52646dc5`）
+
+17.1–17.6 由 `422b5382`（实现）与 `945460a2`（记录）落地；本轮只补文档尾与
+复跑证据，代码零改。
+
+- **native-api 行**（上一代理未及）：`docs/native-api/artemis.md` 的 `ime` 行记下
+  census 0 次调用与「`input` 是 `wait`/`trans` 的属性（0x7de428/0x173124）、不是
+  标签行」；tail erratum 同步一句指向 §17.1。census 复跑
+  （`artemis_tag_classify.py ime input`）原文：`ime: route=Open uses=0`、
+  `input: route=ABSENT uses=0`。
+- **整 crate gated**（`ARTEMIS_CENSUS_GAME` 指向安装目录）：
+  `cargo test -p crysirror-artemis --release` → `163 passed / 0 failed`
+  （lib 3、adapter 3、bindings 20、pfs 12、pluto 2、readme 2、script 13、vm 108）。
+- **新测 10×**：`artemis_lyrename_aliases_one_node_under_both_keys`、
+  `artemis_reset_drops_temporary_variables_and_keeps_the_persistent_classes`、
+  `artemis_include_resolves_the_magic_table` 每轮 3 passed，10 轮 30/30。
+- **gated 探针复跑**（同 §17.5 命令）原文节选：`title_click_stop=click2:141:input`、
+  `title_click_past_stop=12:click2:391:input`、`title_click_text_runs=63`、
+  `title_click_sprites=86`，上传含 `image/bg/bg18a.png` 与
+  `image/fg/t07/m/t07ac.png`、`ca.png`、`cb.png`。停点未变，内容链仍可绘。

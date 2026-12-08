@@ -336,7 +336,7 @@ The capability mapping is per route:
 | `backloglayer` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7210 | — | Fails visibly (Open) | backlog storage model not established |
 | `writebacklog` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7220 | — | Dispatched | the `mode` cell `[engine+0x35c8]` is stored; the backlog writer consumer is Open |
 | `glyph` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7230; handler RVA 0x164000; reads `layer`/`left`/`top`/`rplayer`/`rpleft`/`rptop`/`homing` only | adapter VM state (`Machine::glyphs`, `GlyphRecord`) | Dispatched | one record per message-container id: the map at `[engine+0x35dc]` is keyed by the selection `[engine+0x3450]` (`chgmsg`'s string), `layer` copies the name into the record and sets its enabled byte, `left`/`top`/`rpleft`/`rptop` are `atoi` (0x6cbcef), `rplayer` is a layer name, and `homing` is the string compared against `"0"` (0x164952, `[record+4]`); a call without `layer` is the framework's `glyph_del` and only clears the enabled byte (`system/extend/adv_mw.lua:187-201`). The handler draws nothing; the per-frame pointer placement that reads the record stays Open (`SATD-artemis-pointer-glyph-tick`) |
-| `ime` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7238 | — | Fails visibly (Open) | IME session binding not established |
+| `ime` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7238 | — | Fails visibly (Open) | IME session binding not established; the corpus census calls it 0 times, and `input` is a `wait`/`trans` attribute (0x7de428/0x173124), not a tag row — the retail `click2` stop is `@`'s pointer click wait, not a text box (`SATD-artemis-input-keys`, `docs/validation/artemis-title-interaction.md` §17.1) |
 | `automode` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d723c | — | Dispatched | `allow`/`layer`/`stopbyclick`/`stopbystop`/`syncse` are stored and `exec mode=` toggles the switch; the auto-mode pump is not modelled |
 | `alreadyread` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7248 | — | Dispatched | the `mode != "0"` cell `[engine+0xaa8]` is stored; the read-mark consumer is not modelled |
 | `hide` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7254 | — | Dispatched | `allow` `[engine+0x35a4]` and the `window` list `+0x35a8` are stored; the window-button consumer is not modelled |
@@ -704,7 +704,10 @@ layer map; how the native erase treats an aliased key is the one boundary the
 alias leaves (`SATD-artemis-layer-path`). `e:include` also resolves the magic
 table before the pack lookup, which is what the retail chain needs: the ADV
 stop at `main:205` is gone and the content chain uploads its background and
-foreground parts (`docs/validation/artemis-title-interaction.md` §17).
+foreground parts (`docs/validation/artemis-title-interaction.md` §17). The
+`click2` stop that remains is not an input box either: `input` is a `wait`/
+`trans` attribute (0x7de428/0x173124), never a tag row, and the corpus never
+calls `ime`, so no retail text entry exists to route into a `TextRun` (§17.1).
 
 ### `if` / `elseif` and the `estimate` language (batch 5)
 
