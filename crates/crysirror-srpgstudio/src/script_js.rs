@@ -44,6 +44,7 @@ use crysirror_core::service::HostServices;
 use crate::archive::sdts::{Store, read_record};
 use crate::class_list::SATD_CLASS_LIST;
 use crate::event::{AccessorAnswer, CommandObject};
+use crate::map_list::SATD_SKILL_REFERENCE_LIST;
 use crate::project::{ProjectConfig, UserExtension};
 
 /// Name of the global host object.
@@ -2199,6 +2200,31 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
     // never resolves it into item objects, so every slot answers null rather
     // than an invented weapon (`SATD-srpgstudio-battle-setup`).
     set_unit_member(&object, "getItem", JsValue::null(), ctx)?;
+    // `getSkillReferenceList` (`0x42D2F0`, slot 45): the whole body answers
+    // `[element+0x1B4]` (AddRef'd, null when the cell is null), the object the
+    // class-0 constructor builds (`0x4767C0`). That object is an
+    // `IScriptReferenceList` (typelib `0x155140`) over two cells:
+    // `+0x238` = the element's `+0x144` list — the `0x9C6` ids this walk keeps
+    // as [`crate::map_list::PlaceUnit::skill_reference_count`] — and
+    // `+0x234` = the class-4 data list (skills, `[0x503270]+0x10`), with
+    // `+0x23C = 4` and `+0x240 = 1`.
+    let skill_list = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            skill_reference_list,
+            JsValue::from(f64::from(unit.skill_reference_count)),
+        ),
+    )
+    .name(JsString::from("getSkillReferenceList"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getSkillReferenceList"), skill_list, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: IScriptUnit.getSkillReferenceList: {error}"
+            ))
+        })?;
     // `getClass` (`0x42C4C0`, slot 18) resolves the element's `+0x54` class id
     // in the base-data class list at `[0x503270]+0x1FC` (`[node+8]` id) and
     // answers the node (`+0x144` is the unlocated wrapper; the port answers the
@@ -2520,6 +2546,77 @@ fn set_unit_member(
 /// The `get` trap of a unit object.
 fn session_unit_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     declared_get("unit", args, ctx)
+}
+
+/// The `IScriptReferenceList` object `unit.getSkillReferenceList()` answers.
+///
+/// The typelib's table (`0x155140`) declares exactly three members —
+/// `getTypeData`, `getTypeCount`, `getHiddenCount` — and the native bodies bind
+/// the first two to the object `0x4767C0` builds at `element+0x1B4`:
+///
+/// - `getTypeCount` (`0x428220`) counts the `+0x238` node list (`+0x234`'s
+///   count only when `+0x238` is null, a state the loader never leaves). The
+///   constructor stores the element's `+0x144` `0x9C6` list there, so the answer
+///   is the count this walk measured on the record.
+/// - `getTypeData(i)` (`0x428060`) bounds `i` by that count, walks to the i-th
+///   node, reads the id at `node+0xC`, resolves it in the class-4 data list at
+///   `[0x503270]+0x10` (`+0x234`, `[node+8] == id`) and answers that record's
+///   `+0x1A8` script object. The class-4 record and that wrapper are not
+///   decoded, so the member keeps a named `Open` failure instead of an invented
+///   skill.
+/// - `getHiddenCount` (`0x428280`) walks the same ids to count the resolved
+///   entries a hidden record backs; same undecoded data, and no member of this
+///   path reaches it, so it stays undeclared and the `get` trap names it.
+///
+/// The `+0x240`/`+0x244` constructor cells (a flag and a script wrapper) back
+/// no member of this interface.
+fn skill_reference_list(
+    _this: &JsValue,
+    _args: &[JsValue],
+    count: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let get_type_count = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, count, ctx| Ok(JsValue::from(count.to_number(ctx)?)),
+            count.clone(),
+        ),
+    )
+    .name(JsString::from("getTypeCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getTypeCount"), get_type_count, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: IScriptReferenceList.getTypeCount: {error}"
+            ))
+        })?;
+    open_member_method(
+        &object,
+        "IScriptReferenceList",
+        "getTypeData",
+        &format!(
+            "the element resolves the record's +0x144 0x9C6 id in the class-4 (skill) \
+             data list at [0x503270]+0x10 and answers that record's +0x1A8 script \
+             object; the class-4 record and its wrapper are not decoded \
+             ({SATD_SKILL_REFERENCE_LIST})"
+        ),
+        ctx,
+    )
+    .map_err(js_anyhow)?;
+    Ok(declared_object(object, skill_reference_list_get, ctx))
+}
+
+/// The `get` trap of a unit skill reference list.
+fn skill_reference_list_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("unit skill reference list", args, ctx)
 }
 
 /// The `get` trap of a session list object.

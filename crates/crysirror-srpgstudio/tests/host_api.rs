@@ -1757,6 +1757,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         class_up_count: 3,
         item_ids: [0xFFFF_FFFF; 20],
         parameters: [21, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        skill_reference_count: 3,
     };
     let mut ctx = Context::default();
     let record = crysirror_srpgstudio::map_list::MapRecord {
@@ -1840,6 +1841,27 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
     }
     let saved = call_script_method(element, "saveMhp", &[JsValue::from(23.0)], &mut ctx)?;
     assert!(saved.is_undefined(), "saveMhp has no backing cell: {saved:?}");
+    // `getSkillReferenceList` (`0x42D2F0`, `IScriptUnit` slot 45) answers the
+    // `IScriptReferenceList` the class-0 constructor builds at `element+0x1B4`;
+    // its `getTypeCount` (`0x428220`) counts the element's `+0x144` `0x9C6`
+    // list, the count the walk keeps. The element answer resolves the id in the
+    // class-4 (skill) data list, which is not decoded, so it refuses by name.
+    let skills = call_script_method(element, "getSkillReferenceList", &[], &mut ctx)?;
+    let skills = skills.as_object().expect("a reference-list object");
+    let skill_count = call_script_method(skills, "getTypeCount", &[], &mut ctx)?;
+    assert_eq!(
+        skill_count.as_number(),
+        Some(3.0),
+        "getTypeCount answers the measured +0x144 list count"
+    );
+    let error = call_script_method(skills, "getTypeData", &[JsValue::from(0.0)], &mut ctx)
+        .expect_err("the class-4 skill record and its +0x1A8 wrapper are not decoded");
+    let message = error.to_string();
+    assert!(
+        message.contains("getTypeData")
+            && message.contains("SATD-srpgstudio-skill-reference-list"),
+        "{message}"
+    );
     // An index past the retained elements is null, not an invented unit.
     let missing = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
     assert!(missing.is_null(), "getData(1) is null: {missing:?}");

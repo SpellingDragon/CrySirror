@@ -3370,3 +3370,124 @@ The script accepts an address with or without the `0x400000` image base and
 prints `address  mnemonic  operands`; `--bytes` adds the raw encoding. The
 class-1 vtable is at `0x4E1D0C` (slot 2 = `0x477240`), and the `IScriptUnit`
 vtable at `0x4DFB04` (slot 18 = `0x42C4C0`).
+
+## The skill reference list behind `IScriptUnit.getSkillReferenceList` (2026-12-09)
+
+Appended by the narrow probe for the battle-setup stop that followed
+`getParameterBonus`. Same copy (`game.exe` 1.316), same read-only static rule.
+Addresses are virtual addresses (image base `0x400000`); the disassembler is
+`~/.pc2android/analysis/srpg-getclass/disasm.py`.
+
+### The member
+
+`IScriptUnit.getSkillReferenceList` is slot 45 of the wrapper vtable
+(`0x4DFB04`) and its body is `0x42D2F0`:
+
+```
+0042D2F0  push ebp
+0042D2F1  mov ebp, esp
+0042D2F3  mov eax, [ebp + 8]        ; arg0: IScriptUnit wrapper
+0042D2F7  mov eax, [eax + 4]        ; the class-0 element
+0042D2FA  mov esi, [eax + 0x1B4]    ; the IScriptReferenceList object
+0042D300  test esi, esi
+0042D302  je 0x42D30A
+0042D304  mov eax, [esi]
+0042D306  push esi
+0042D307  call [eax + 4]            ; AddRef
+0042D30A  mov eax, [ebp + 0xC]      ; arg1: out pointer
+0042D30D  mov [eax], esi
+0042D30F  xor eax, eax               ; S_OK
+0042D311  pop esi
+0042D312  pop ebp
+0042D313  ret 8
+```
+
+so the member answers the element cell `+0x1B4` (null when the cell is null),
+exactly like `getClass` answers `[node+0x144]`.
+
+### The object at `+0x1B4`
+
+The class-0 constructor `0x4767C0` builds it next to the two wrappers it also
+stores on the element:
+
+| Element cell | Object | Constructor site |
+| --- | --- | --- |
+| `+0x1A8` | a 0x14-byte `IScriptUnit` wrapper (vtable `0x4DFB04`, `[object+4] = element`) | `0x4767E8..0x476839` |
+| `+0x1B0` | a 0x3C-byte wrapper (vtable `0x4DEF38`, `[object+4] = element+0xB0`) | `0x47683A..0x47688E` |
+| `+0x1B4` | the 0x248-byte reference list (vtable `0x4E02DC`) | `0x47688E..0x47690E` |
+
+The reference-list constructor stores:
+
+| Cell | Value |
+| --- | --- |
+| `+0x234` | `[[0x503270]+0x10]` — the **class-4** data list (`0x494160` loads class 4 into base-data `+0x10` = project `+0x208`) |
+| `+0x238` | `[element+0x144]` — the element's own `0x9C6` id list |
+| `+0x23C` | `4` — the data class the list resolves in |
+| `+0x240` | `1` |
+| `+0x244` | a script object built through `[0x50323C]` slot `0x18` (vtable `0x4E2D1C`) |
+
+### `IScriptReferenceList`
+
+The typelib table at file offset `0x155140` (`tag 0x39D0`) declares exactly
+three methods, in order: `getTypeData`, `getTypeCount`, `getHiddenCount`. The
+bodies live on the `0x4E02DC` vtable; slots 8, 9 and 10 are `0x428060`,
+`0x428220` and `0x428280`:
+
+- `0x428060` (`getTypeData(i)`): bounds `i` by the `+0x238` node count, walks
+  to the i-th node, reads the id at `node+0xC` (low 16 bits; `node+0xE` is the
+  high word the `+0x23C == 0xCB` branch uses), resolves `[node+8] == id` in the
+  class-4 list (`+0x234`, or `[0x503270]+0x220+4*high` for `0xCB`) and answers
+  that record's **`+0x1A8`** script object, AddRef'd; a null list, an
+  out-of-range index or an unresolved id answers null. When `+0x23C == 0` it
+  instead resolves the id through `0x40D040` and the class-0 list
+  (`[0x503270]+0x1F8`), also answering `[node+0x1A8]`.
+- `0x428220` (`getTypeCount`): counts the `+0x238` node list (`+0x234`'s nodes
+  only when `+0x238` is null).
+- `0x428280` (`getHiddenCount`): for `+0x23C` in `{4, 5}` it walks the same
+  ids, resolves each record and counts the entries the record hides.
+
+### Measured on this copy
+
+The start map's one enemy (record 63, `謎の化け物`, class id `0`) carries an
+**empty** `+0x144` `0x9C6` list, so `getTypeCount` answers 0 and the retail
+`_pushSkillValue` loop never reaches `getTypeData`. `tests/project.rs` pins the
+count (`PlaceUnit::skill_reference_count`); `tests/host_api.rs` pins the member
+over a synthetic element with a non-zero count (and the named `getTypeData`
+refusal).
+
+### What stays open
+
+The class-4 (skill) record and its `+0x1A8` script object, so `getTypeData`
+keeps a named `Open` failure (`SATD-srpgstudio-skill-reference-list`); the
+`getHiddenCount` resolution shares that data. The retail chain then calls the
+same member on the **class** object (`_pushObjectSkill`'s `ObjectType.CLASS`
+arm, `singleton\singleton-skillcontrol.js`): the native class wrapper at
+`[node+0x144]` answers `getSkillReferenceList`, but the `IScriptClass` typelib
+table (`0x14EC5C`, 20 records) does not declare it, so that wrapper implements
+more than the table names — its interface set is the open item already recorded
+above (`SATD-srpgstudio-class-list`).
+
+### Erratum: the measured member slots
+
+Reading the `0x4DFB04` table directly (slot 18 = `0x42C4C0` `getClass`, 33 =
+`0x42BD90` `getLv`, 35 = `0x42BDD0` `getExp`, 37 = `0x42BE10` `getHp`, 60 =
+`0x42D070` `getClassUpCount`, 63 = `0x42BE70` `getMapX` all match) puts three
+earlier slot numbers off by a few entries: `saveMhp` is slot **39**
+(`0x42BE50`), `setParamValue` **41** (`0x42CB60`), `getParamValue` **40**
+(`0x42CAF0`), `setItem` **43**, `clearItem` **44** and `getItem` **42**
+(`0x42C3B0`) — the bodies are the ones the earlier sections name, only the
+counts were off. `getSkillReferenceList` is slot 45 (`0x42D2F0`).
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42D2F0 20 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x4767C0 80
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x428060 45
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x428220 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x428280 40
+```
+
+The typelib tables are read with a small name-table walker: each record is
+`<tag u32><offset u32><length u8><kind u8><hash u16><name><descriptor>`, with
+`kind 0x38` for an interface and a `0x57` descriptor run after each member.

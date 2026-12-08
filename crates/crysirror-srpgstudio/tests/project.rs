@@ -581,6 +581,15 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         "the enemy unit's eleven parameter words: {:?}",
         enemy.parameters
     );
+    // The class-0 record's `+0x144` `0x9C6` list is the id list the reference
+    // list object (`0x4767C0`) stores at `+0x238`, and `getTypeCount`
+    // (`0x428220`) counts its nodes. This enemy carries no entry, so
+    // `_pushSkillValue`'s loop over `getSkillReferenceList` runs zero times.
+    anyhow::ensure!(
+        enemy.skill_reference_count == 0,
+        "the enemy unit's +0x144 skill-id list is empty: {}",
+        enemy.skill_reference_count
+    );
     // The two cell arrays are the record's `width * height` words; the start map
     // keeps an ascending low-half id (`0x2002_0001`, `0x2002_0002`, ...) and the
     // second array the same word with the high half `0x3002`, so the two arrays

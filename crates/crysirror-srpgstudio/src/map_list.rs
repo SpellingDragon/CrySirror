@@ -109,6 +109,11 @@ pub const SATD_MAP_LIST: &str = "SATD-srpgstudio-map-list";
 /// the members that answer from the record).
 pub const SATD_MAP_INFO: &str = "SATD-srpgstudio-map-info";
 
+/// Debt id: the `IScriptReferenceList` element resolution behind
+/// `IScriptUnit.getSkillReferenceList` — the class-4 (skill) data record and
+/// the `+0x1A8` script object its `getTypeData` answers.
+pub const SATD_SKILL_REFERENCE_LIST: &str = "SATD-srpgstudio-skill-reference-list";
+
 /// The class of the map list (`0x494CF8`).
 pub const MAP_CLASS: u32 = 0x190;
 /// The class of the two one-text sub-lists (`0x47FD05..0x47FD24`).
@@ -189,16 +194,22 @@ const SUB_LIST_CLASSES: [u32; 6] = [
 /// | `isImmortal` | 95 | `0x42CD20` | `+0x180` |
 /// | `isInjury` | 97 | `0x42CDA0` | `+0x184` |
 /// | `isActionStop` | 101 | `0x42CE20` | `+0x18C` |
-/// | `saveMhp` (setter) | 41 | `0x42BE50` | `+0x2B8` |
-/// | `getParamValue` | 43 | `0x42CAF0` | `+0xC + i*4` (`i <= 0xA`) |
-/// | `setParamValue` (setter) | 44 | `0x42CB60` | `+0xC + i*4` (`i <= 0xA`) |
-/// | `getItem` | 45 | `0x42C3B0` | `+0x1FC + i*4` (`i <= 0x13`), a pointer |
-/// | `getClass` | 14 | `0x42C4C0` | id `+0x54`, class object `[node+0x144]` |
+/// | `saveMhp` (setter) | 39 | `0x42BE50` | `+0x2B8` |
+/// | `getParamValue` | 40 | `0x42CAF0` | `+0xC + i*4` (`i <= 0xA`) |
+/// | `setParamValue` (setter) | 41 | `0x42CB60` | `+0xC + i*4` (`i <= 0xA`) |
+/// | `getItem` | 42 | `0x42C3B0` | `+0x1FC + i*4` (`i <= 0x13`), a pointer |
+/// | `getSkillReferenceList` | 45 | `0x42D2F0` | `+0x1B4`, the reference list |
+/// | `getClass` | 18 | `0x42C4C0` | id `+0x54`, class object `[node+0x144]` |
+///
+/// The slots are the `0x4DFB04` table's own (`slot 18 = 0x42C4C0`), read
+/// directly; the earlier figures `saveMhp 41`, `getParamValue 43`,
+/// `setParamValue 44`, `getItem 45` and `getClass 14` counted the table by
+/// hand and are corrected here (the bodies were right).
 ///
 /// `+0x54` is the class id `0x401090` falls back to when the unit is not
 /// fused, so `getClass` (`0x42C4C0`) resolves it through the session's class
 /// list at `[0x503270]+0x1FC` (`[node+8]` id, `[node+0x144]` object); the port
-/// keeps the id as a word and does not answer `getClass`. `StartEndType` is not
+/// keeps the id as a word and answers the class record the list holds. `StartEndType` is not
 /// a unit member at all: the word is the session's (`setStartEndType`, slot 45,
 /// `0x43D7C0`), while a unit carries `SortieType` at `+0x170` and `AliveType`
 /// at `+0x174`.
@@ -272,6 +283,17 @@ pub struct PlaceUnit {
     /// only carries ten words; the eleventh keeps `0` here because the native
     /// getter would read a word the loader never wrote.
     pub parameters: [u32; 11],
+    /// The `0x9C6` list the loader reads into the element's `+0x144`, kept as
+    /// its measured count.
+    ///
+    /// `IScriptUnit.getSkillReferenceList` (`0x42D2F0`) answers the object the
+    /// class-0 constructor builds at `+0x1B4` (`0x4767C0`): a 0x248-byte
+    /// `IScriptReferenceList` whose `+0x238` is this list and whose `+0x234` is
+    /// the class-4 data list (skills, `[0x503270]+0x10`). Its `getTypeCount`
+    /// (`0x428220`) counts this list's nodes, so the count is all the member
+    /// chain needs before the element resolution; the ids themselves are priced
+    /// by the walk and not retained (`SATD-srpgstudio-skill-reference-list`).
+    pub skill_reference_count: u32,
 }
 
 /// One decoded map record.
@@ -1178,7 +1200,7 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
         cursor.take(0x2C, "place 0x483B50 block")?;
     }
     cursor.text("place script +0x134")?;
-    cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x144")?;
+    let skill_reference_count = cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x144")?;
     // `0x4760C0`, player path.
     if cursor.tag >= 0x3EF {
         cursor.list(R_D3, depth + 1, "place 0xD3 list +0x148")?;
@@ -1234,6 +1256,7 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
         class_up_count,
         item_ids,
         parameters,
+        skill_reference_count,
     })
 }
 
