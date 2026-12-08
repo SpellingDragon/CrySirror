@@ -540,7 +540,7 @@ pub const INVENTORY: &[Call] = &[
         "Change with a transition effect",
         Recorded,
         "transition catalogue not modelled",
-        "0x50 0x51",
+        "0x50 0x51 0x52 0x53",
     ),
     call(
         "_AgsTerritoryCreat",

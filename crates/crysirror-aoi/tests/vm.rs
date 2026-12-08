@@ -134,9 +134,14 @@ fn draw_script() -> Vec<u8> {
 }
 
 fn mount(tag: &str) -> (Mount, PathBuf) {
+    mount_with(tag, &draw_script(), &["pic.iph"])
+}
+
+/// One VFS holding `code` as `t.box/t0.txt` plus the `pic.iph` image.
+fn mount_with(tag: &str, code: &[u8], strings: &[&str]) -> (Mount, PathBuf) {
     let dir = fixture_dir(tag);
     let mut entries: Vec<(&str, Vec<u8>)> =
-        vec![("t.box", box_body("t0.txt", &draw_script(), &["pic.iph"]))];
+        vec![("t.box", box_body("t0.txt", code, strings))];
     let image = iph_body(2, 2, &[0x7c00, 0x03e0, 0x001f, 0x7fff]);
     entries.push(("pic.iph", image));
     fs::write(dir.join("test.vfs"), vfs_body(&entries)).expect("write fixture archive");
@@ -215,6 +220,104 @@ fn test_machine_reaches_first_wait_from_synthetic_script() {
         machine.pc(),
         frames
     );
+}
+
+/// `0x40454e` evaluates two numeric operands and passes 0 where `0x52`
+/// passes the string-table pointer: `0x53` addresses the sprite slot a
+/// preceding `0x52` filled and creates nothing, so the immediate form is the
+/// native one and no second scene node appears.
+#[test]
+fn test_opcode_53_resolves_the_sprite_slot_not_a_string() {
+    let mut code = vec![0x05];
+    // `0x52 <text 0 "pic.iph"> <imm 4> <imm 5> <imm 12>`.
+    code.push(0x52);
+    code.extend_from_slice(&[0x04, 0x00, 0x00]);
+    code.extend_from_slice(&[0x10, 0x04, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x10, 0x05, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x10, 0x0c, 0x00, 0x00, 0x00]);
+    // `0x53 <imm 4> <imm 12>`: the slot that draw filled.
+    code.push(0x53);
+    code.extend_from_slice(&[0x10, 0x04, 0x00, 0x00, 0x00]);
+    code.extend_from_slice(&[0x10, 0x0c, 0x00, 0x00, 0x00]);
+    // `0x53 <absent> <absent>`: native defaults slot -1 and effect 0xa.
+    code.extend_from_slice(&[0x53, 0x01, 0x01]);
+    code.push(0x06);
+    let (mount, dir) = mount_with("sprite-slot", &code, &["pic.iph"]);
+    let script = mount
+        .script("t.box", "t0.txt")
+        .expect("open the fixture script");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let outcome = machine
+        .step(&mut host, NO_INPUT, 64, &mount, CLIENT)
+        .expect("the 0x53 forms run to the end");
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(outcome, VmYield::Halted, "0x53 advances like any decoded opcode");
+    assert_eq!(
+        machine.draws().len(),
+        1,
+        "only 0x52 creates and publishes a sprite"
+    );
+    let visuals = host
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::PutVisual { .. }))
+        .count();
+    assert_eq!(
+        visuals,
+        1,
+        "0x53 must not invent a second node: {:?}",
+        host.commands()
+    );
+    let unmapped = machine.unmapped();
+    assert_eq!(
+        unmapped.len(),
+        2,
+        "both 0x53 instructions are captured: {unmapped:?}"
+    );
+    assert_eq!(unmapped[0].opcode, 0x53);
+    assert_eq!(unmapped[0].handler, 0x40454e);
+    assert!(
+        unmapped[0].detail.contains("slot 4") && unmapped[0].detail.contains("pic.iph"),
+        "the immediate slot resolves to the 0x52 asset: {}",
+        unmapped[0].detail
+    );
+    assert!(
+        unmapped[0].detail.contains("effect 12"),
+        "the second immediate is the transition id: {}",
+        unmapped[0].detail
+    );
+    assert!(
+        unmapped[1].detail.contains("table cleared")
+            && unmapped[1].detail.contains("effect 10"),
+        "absent operands take the native -1 / 0xa defaults: {}",
+        unmapped[1].detail
+    );
+}
+
+/// A string reference is not a legal `0x53` operand: `0x40454e` accepts only
+/// tags `0x10`/`0x01`, so the adapter refuses by name instead of reading a
+/// garbage slot.
+#[test]
+fn test_opcode_53_refuses_a_string_operand_by_name() {
+    let mut code = vec![0x05, 0x53, 0x04, 0x00, 0x00];
+    code.extend_from_slice(&[0x10, 0x0c, 0x00, 0x00, 0x00]);
+    let (mount, dir) = mount_with("sprite-slot-bad", &code, &["pic.iph"]);
+    let script = mount
+        .script("t.box", "t0.txt")
+        .expect("open the fixture script");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("a string reference is not a sprite slot");
+    fs::remove_dir_all(&dir).ok();
+    let text = format!("{error:#}");
+    assert!(text.contains("0x53"), "{text}");
+    assert!(text.contains("pc 0x0001"), "{text}");
+    assert!(text.contains("Text(0)"), "{text}");
+    assert!(text.contains("the sprite slot needs a number"), "{text}");
 }
 
 #[test]

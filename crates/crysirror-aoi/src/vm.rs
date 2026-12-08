@@ -26,7 +26,7 @@
 //! | `0x40` `0x41` `0x42` | `0x40428f` `0x4042be` `0x4042c9` | BGM play / stop / `se%03d.wav` |
 //! | `0x4a` | `0x40422c` → `0x405589` | clone a 24-byte record into script slot `op1` (bound 30) |
 //! | `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | territory create/change (operand meaning open) |
-//! | `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` |
+//! | `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `0x52`: `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12`; `0x53`: the same thunk with a 0 name, so slot + `_AgsTerritoryChangeEffect` only |
 //! | `0x60`..`0x66` | `0x404852`..`0x404c32` | text/asset calls into `0x407264`, `0x42354e`, `0x4237c8`, `0x4074b2`, `0x407a25`, `0x407a3f` |
 //! | `0x70` `0x71` `0x77` | `0x404c9d` `0x404d8a` `0x404f1e` | ground record table (`0x4187c8`/`0x4188d2`/`0x41894f`) in the session work block |
 //! | `0x72`..`0x76` | `0x404de8`..`0x404eef` | menu/UI calls into `0x41d630`..`0x41ed84` (open) |
@@ -1559,16 +1559,15 @@ impl Machine {
                         })?;
                     self.slots.insert(slot as u32, name);
                 }
-                0x52 | 0x53 => {
+                0x52 => {
                     let asset = self.operand(opcode, unit, pc)?;
                     let index = asset.text("the image name", opcode, unit, pc)?;
                     let asset =
                         self.frame().script.text(index).with_context(|| {
                             format!("script string {index} is outside the heap")
                         })?;
-                    let count = if opcode == 0x52 { 3 } else { 1 };
                     let mut args = [0i32; 3];
-                    for slot in args.iter_mut().take(count) {
+                    for slot in &mut args {
                         let value = self.operand(opcode, unit, pc)?;
                         *slot = match value {
                             Operand::Absent => 0,
@@ -1586,6 +1585,49 @@ impl Machine {
                         }],
                     )?;
                     self.draws.push(call);
+                }
+                0x53 => {
+                    // `0x40454e` evaluates two numeric operands and passes 0
+                    // where `0x52` passes the string-table pointer, so
+                    // `0x405fec` skips `_AgsSpriteCreatFile` (name 0) and only
+                    // deletes the slot's sprite plus runs
+                    // `_AgsTerritoryChangeEffect`. Operand 1 is the slot
+                    // (`_AoiMathLimit(v,-1,9)`, absent -> -1, the whole
+                    // 10-entry table); operand 2 the effect id (absent ->
+                    // 0xa). No string is read, so the immediate is the sprite
+                    // slot a preceding `0x52` filled, not an image name.
+                    let slot = match self.operand(opcode, unit, pc)? {
+                        Operand::Absent => -1,
+                        other => other.number("the sprite slot", opcode, unit, pc)?.get(),
+                    };
+                    let effect = match self.operand(opcode, unit, pc)? {
+                        Operand::Absent => 0xa,
+                        other => other.number("the territory effect", opcode, unit, pc)?.get(),
+                    };
+                    let created = self
+                        .draws
+                        .iter()
+                        .rev()
+                        .find(|draw| draw.args[0] == slot)
+                        .map(|draw| draw.asset.clone());
+                    let detail = if slot < 0 {
+                        format!(
+                            "sprite table cleared; territory effect {effect} is not modelled \
+                             (0x405fec with name 0)"
+                        )
+                    } else {
+                        match created {
+                            Some(asset) => format!(
+                                "sprite slot {slot} (last 0x52: {asset}); territory effect \
+                                 {effect} is not modelled"
+                            ),
+                            None => format!(
+                                "sprite slot {slot} carries no 0x52 draw; territory effect \
+                                 {effect} is not modelled"
+                            ),
+                        }
+                    };
+                    self.record(opcode, unit, pc, detail);
                 }
                 0x50 => {
                     let first = self.operand(opcode, unit, pc)?;

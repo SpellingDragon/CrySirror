@@ -18,7 +18,7 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | VFS archives (`*.vfs`, version `0x0101`) | `archive::mount_archives` over the shared `aoi/vfs` reader; 19 archives / 10,599 rows mounted on the retail copy | `open` returns the whole entry body, bounded by `ENTRY_LIMIT` |
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
 | Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
-| Syscall surface | `syscalls::draw_image` for `0x52`/`0x53` (shared `aoi/iph`), BGM/SE for `0x40`–`0x42`; territory `0x50`/`0x51` recorded as unmapped | draw returns a decoded `ImageSurface`; unmapped calls are listed, never dropped |
+| Syscall surface | `syscalls::draw_image` for `0x52` (shared `aoi/iph`), BGM/SE for `0x40`–`0x42`; territory `0x50`/`0x51` and the `0x53` slot/effect recorded as unmapped | draw returns a decoded `ImageSurface`; unmapped calls are listed, never dropped |
 | Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd` open their windows (03.15), `OmkMain` fails by name |
 | Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel + the `ofc_c00/c02/c03` keys, `0x41f74d` numeric slot script, `0x41fbf9`/`0x41fc80` poll | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0 and runs the `0x41f8ba` tail; the poll dispatches `+0x2c` SystemWnd, `+0x34` save window, `+0x38` load window; HUD and hotspot segments open |
 | Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | 未知 — only size and head bytes are recorded | 未知 |
@@ -162,6 +162,8 @@ handler addresses are in [the 03.4 section](#opcode-status-034).
 | `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | territory create/change (argument meaning unknown) |
 | `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` (draw) |
 | `0x30` `0x32` `0x35` `0x81` | `0x403d7c` … → `0x405d08` | string-buffer append (message/status text); the SP.1 "load a sprite by name" reading is superseded by 03.13 |
+
+**Correction (2026-12-09):** the `0x52` `0x53` row above holds for `0x52` only; `0x40454e` passes 0 where `0x52` passes the string-table pointer, so `0x53` reads two numeric operands (sprite slot + `_AgsTerritoryChangeEffect` id) and creates no sprite.
 
 ### Stop point at SP.1 (behaviour, superseded by 03.4)
 
@@ -341,7 +343,7 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x4a` | `0x40422c` | handled | copy a record into script slot `op1` (native bound 30) |
 | `0x50` | `0x404340` | open | territory create/change; operand meaning open |
 | `0x52` | `0x404415` | handled | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` through `aoi/iph` |
-| `0x53` | `0x40454e` | handled | the one-value draw form |
+| `0x53` | `0x40454e` | open | two numeric operands: the sprite slot (`_AoiMathLimit(v,-1,9)`, absent → -1, the whole 10-entry table) and the `_AgsTerritoryChangeEffect` id (absent → 0xa); `0x405fec` gets name 0, so no file is read and only the slot delete plus the unmodelled transition run; the slot/effect are recorded |
 | `0x60` | `0x404852` | open | string + four numeric operands into the text/asset calls |
 | `0x61` | `0x404959` | open | `0x407264` looks a name up in the 0x70-byte record table |
 | `0x62` | `0x404994` | open | `0x42354e(string, a, b)` |
@@ -663,7 +665,7 @@ observable (debug-only output).
 | `_AgsTerritoryActiveGet` | `_AgsTerritoryActiveGet@0` | `0x405fec` | Read the territory flag | Open | territory state not modelled | 0x50 0x51 0x52 0x53 |
 | `_AgsTerritoryActiveSet` | `_AgsTerritoryActiveSet@4` | `0x402c9f` | Set the territory flag | Open | territory state not modelled | 0x50 0x51 |
 | `_AgsTerritoryChangeBasic` | `_AgsTerritoryChangeBasic@16` | `0x402c9f` | Change a basic territory | Open | operand meaning open (0x50/0x51) | 0x50 0x51 |
-| `_AgsTerritoryChangeEffect` | `_AgsTerritoryChangeEffect@8` | `0x402c9f` | Change with a transition effect | Open | transition catalogue not modelled | 0x50 0x51 |
+| `_AgsTerritoryChangeEffect` | `_AgsTerritoryChangeEffect@8` | `0x402c9f` | Change with a transition effect | Open | transition catalogue not modelled | 0x50 0x51 0x52 0x53 |
 | `_AgsTerritoryCreat` | `_AgsTerritoryCreat@8` | `0x413440` | Create a territory | Open | operand meaning open (0x50/0x51) | 0x50 0x51 0xe2 |
 | `_AgsTerritoryCreatBasic` | `_AgsTerritoryCreatBasic@0` | `0x402c9f` | Create the basic territory | Open | operand meaning open | 0x50 0x51 |
 | `_AgsTerritoryDelete` | `_AgsTerritoryDelete@4` | `0x402c9f` | Delete a territory | Open | territory state not modelled | 0x50 0x51 |
