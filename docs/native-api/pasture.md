@@ -709,3 +709,60 @@ the entry, which the native does not do. The words are read at each voice
 creation (`0x406fd0`) and at the boot pass (`0x440ed0`); the port now reads them
 at each trigger play and applies a settings change to live channels only, under
 the same non-null-object condition the native guards those calls with.
+
+## 13. Game screen: the item box (state 5, 09.4)
+
+Command-bar slot 1 stores game screen state 5 (`mov dword ptr [esi+4],5` @
+`0x42a1d1`) and the game body dispatch routes that word to the body
+`0x415280` (`pop esi; jmp 0x415280` @ `0x42b51b`), which holds the whole
+screen: the hit tests, the close paths and the draws. The entry arm clears the
+two words at `0xc4bd2ec` (16 zero bytes @ `0x42a1d8`) and, when the mode word
+`[0xc4bdf6c] == 3`, re-initialises the label object `0xc4be030` to
+(433.0, 230.0) with count 1, alpha 255 and scale 1.0.
+
+Measured geometry (`.rdata` literals, re-read for this port):
+
+| Part | Value | Evidence |
+| --- | --- | --- |
+| Cell grid | 12 cells, 6 per row | `cmp esi,0xc4bcef4` @ `0x15477`; `cmp ebx,6` @ `0x1546a` |
+| First cell centre | (295, 230) | `0x476da8`, `0x476d34` |
+| Cell pitch | (138, 117) | `0x476c7c`, `0x476c50` |
+| Cell hit half extents | (58.5, 69.0) | `0x476bb4`, `0x476bd4` |
+| Cell frame half extents | (61, 51) | `0x476bbc`, `0x476b9c` |
+| Close box | x 1029..1067, y 102..140 | `0x477018`/`0x47704c`, `0x476c34`/`0x476c80` |
+| Panel quad (NDC) | (-0.71, 0.75) .. (0.71, -0.73) | `0x477334`/`0x4769b4`, `0x476974`/`0x477350` |
+| Title box | `float4(258, 102, 200, 40)`, 24 px | `0x477820`, `0x41c00000` @ `0x1591d` |
+| Record name box | `float4(235, 415, 800, 40)`, 21 px | `0x477d20`, `0x41a80000` @ `0x15e75` |
+| Description boxes | `float4(235, 447, 800, 40)`, `float4(235, 479, 800, 40)` | `0x477d30`, `0x477d40` |
+| Count box | cell centre -60/+13, 40 x 40, 20 px, capped at 99 | `0x15cac`/`0x15cc9`, `0x42200000`, `0x41a00000`, `cmp eax,0x63` @ `0x15cd9` |
+
+Records. The table base is `0x47bb58` (`dword ptr [esi*4 + 0x47bb58]` @
+`0x15e7b`, `esi = record * 5`): stride 20 bytes, name `+0`, descriptions `+4`
+and `+8`, id `+0xc`, price `+0x10`. Record 0 carries an empty name
+(`0x44c920`) and record `n` carries id `n + 1`. The eleven named records are
+`0x4cf94`, `0x4d014`, `0x4d088`, `0x4d0e0`, `0x4d144`, `0x4d1e0`, `0x4d25c`,
+`0x4d2c0`, `0x4d328`, `0x4d378`, `0x4d3f4`; every id is a `#seg:` key of the
+delivery pool, so the port reads the name at runtime and the source embeds no
+game text. The screen title is label-table entry 1 (`0x4a348c` + 8 →
+`0x475178`).
+
+Art and text sites. The item object `0x4aa9a8` is loaded from
+`pic\menu\item.tad` (`push 0x4763bc` @ `0x4519d`); the body draws its panel as
+segment 0 (`push 0` @ `0x1582c`) and each cell as segment 1 or the hovered
+segment 2 (`mov eax,1` @ `0x15a71`, `mov eax,2` @ `0x15a7e`, `push eax` @
+`0x15a83`). The text draws are the title `0x15930`, the per-cell count
+`0x15d35` (format `x%d`, pool id `0x50854`), the record name `0x15e82` and the
+two descriptions `0x15ed6`, `0x15f2a`.
+
+Close paths (`0x415485`–`0x415526`): a left press inside the close box leaves;
+with no selection a right press leaves (`0x4154db`); either stores screen state
+0 at `0xc4bdf5c` and hover 0 at `0xc4bdf88`. `crate::game::ItemScreen`
+implements the grid, the close paths and the draws above.
+
+Still open ❓: the writer of the twelve-cell array `0xc4bce60` (the screen
+carries the cells and the caller seeds them, so a fresh box is empty), the two
+action buttons (`0x415601` use / `0x415732` cancel at `0x476ce4`, `0x476fa8`),
+the alternate layout the mode word `0xc4bdf6c != 3` selects
+(`0x476e04`–`0x476d9c`), segment 8 (`push 8` @ `0x158c6`) drawn into the
+`map.tad` quad buffer, and the global draw atlas `0x84bbdd0`, which the body
+does not bind itself.
