@@ -968,13 +968,14 @@ fn call_script_method(
 }
 
 #[test]
-fn srpg_base_data_difficulty_list_refuses_by_name() -> anyhow::Result<()> {
+fn srpg_base_data_difficulty_list_refuses_by_member() -> anyhow::Result<()> {
     // `IScriptBaseData::getDifficultyList` (dispatch vtable 0x003C) reads the
     // base-data cell +0x3C, which the section walker fills with data class 201
     // (`loadDataList(0xC9)` at 0x494287). The class-201 record loader
-    // (0x47B960) reads a text and a class-0xCA sub-list; the mapping onto
-    // `IScriptDifficulty`'s nine members is not decoded, so the member keeps
-    // failing by name instead of answering a guessed list
+    // (0x47B960) reads a text and a class-0xCA sub-list, and the
+    // `CScriptDifficulty` wrapper contract is decoded (vtable 0x4E0064), but
+    // the list's section address is not, so the list answers as an object whose
+    // members fail by name instead of answering a guessed list
     // (`SATD-srpgstudio-base-data-lists`, docs/native-api/srpgstudio.md).
     let mut ctx = Context::default();
     let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
@@ -985,13 +986,19 @@ fn srpg_base_data_difficulty_list_refuses_by_name() -> anyhow::Result<()> {
     let count = call_script_method(layouts, "getCount", &[], &mut ctx)?;
     assert_eq!(count.as_number(), Some(0.0), "no layout lists: count 0");
 
-    let error = call_script_method(base, "getDifficultyList", &[], &mut ctx)
-        .expect_err("the difficulty list refuses until its data class is decoded");
-    let message = error.to_string();
-    assert!(message.contains("getDifficultyList"), "{message}");
-    assert!(
-        message.contains("SATD-srpgstudio-base-data-lists"),
-        "{message}"
-    );
+    // The getter answers the list object; `getCount` (the stock flow's first
+    // member) and `getData` fail by name through the same debt entry.
+    let difficulty = call_script_method(base, "getDifficultyList", &[], &mut ctx)?;
+    let difficulty = difficulty.as_object().expect("the difficulty list is an object");
+    for member in ["getCount", "getData"] {
+        let error = call_script_method(difficulty, member, &[JsValue::from(0)], &mut ctx)
+            .expect_err("the difficulty list refuses by member until its list is located");
+        let message = error.to_string();
+        assert!(message.contains(member), "{message}");
+        assert!(
+            message.contains("SATD-srpgstudio-base-data-lists"),
+            "{message}"
+        );
+    }
     Ok(())
 }

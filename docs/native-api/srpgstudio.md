@@ -1448,3 +1448,75 @@ rather than answering an empty or guessed list.
   parts and `CacheControl` atlas slicing (`SATD-srpgstudio-project-ui`).
 - The new-game session behind `initializeMetaSession` and the scene table
   (`SATD-srpgstudio-scene-table`), and `drawAsyncEventData`'s drawing.
+
+## The difficulty wrapper contract (2026-12-08)
+
+Appended by the difficulty-wrapper leaf. Same copy (`game.exe` 1.316), same
+read-only static rule. Addresses are virtual addresses (image base `0x400000`).
+This section closes the `IScriptDifficulty` half of the class-201 debt; the
+list's section address stays open.
+
+### The script wrapper
+
+The wrapper class behind `list.getData(i)` for a class-201 list is
+`CScriptDifficulty`: QueryInterface at `0x465FE0` matches the `IScriptDifficulty`
+IID `{878AF25A-DAA3-40E5-B20A-16E6B023377C}` (copy at `0x4E35AC`), AddRef is
+`0x45F610`, Release `0x4660A0`, and the member slots start at vtable `0x1C`
+(`0x4E0064`). The wrapper keeps its source object at `+4`; the source is the
+record the boot pass wrapped, not the list container.
+
+| Member | Slot body | Source |
+| --- | --- | --- |
+| `getId` | `0x42BB90` — `[source+0x8]` | the record index `loadDataList` stores |
+| `getName` | `0x432290` | localization on (`[0x5102D0] != 0`): `SysAllocString(*(source+0x18))`; off: dictionary `[0x503364]` looked up by `source+0x8`, empty constant `0x4CA430` when unset or missing |
+| `getDescription` | `0x432320` | same pattern at `+0x1C` |
+| `getIconResourceHandle` | `0x42D9E0` | reads `+0x2?` through the handle wrapper (not read line-by-line) |
+| `getBaseExperience` | `0x42FD90` — `[source+0x20]` | one stored word |
+| `getDifficultyOption` | `0x42DB10` — `[source+0x24]` | one stored word (`DifficultyFlag` bitmask) |
+| `getFusionReferenceList` | `0x4323B0` — `[source+0x3C]`, AddRef'd when non-null | a list object |
+| `isGlobalSwitchOn` | `0x4323E0` — `0x423FA0([source+0x2C])`, `neg/sbb` to VARIANT_BOOL | the global-switch query for the stored switch id |
+| `custom` | `0x432410` — `[source+0x38]`, AddRef'd when non-null | a custom object |
+
+The generic list wrapper (`CScriptDataList`, vtable `0x4DF424`) answers
+`getData` at `0x438920`: it walks the container's linked nodes, bounds the index
+by the node count and answers null out of range. The per-class item factory it
+calls (`0x438B50`) reads the container's class id at `+8`; case `0xC9`
+(`0x438DA1`) answers the script object cached at `record+0x14`, so every
+class-201 record carries its prebuilt script object and the getters above read
+the wrapped source through that cache.
+
+### The class-201 list is not located
+
+The class-201 grammar is fixed (record loader `0x47B960`: index, one text, one
+`loadDataList(0xCA)` sub-list; sub-list load `0x47B9E0`: index, one word, a
+`0x30`-byte block, a second `0x30`-byte block through `0x4747C0`, one
+`loadDataList(0x9C6)` id list). Structural scans of the 21,919,990-byte retail
+section for that grammar (full-name and empty-name variants, every byte offset)
+find no matching record run; the only consistent shape is an empty list. The
+walker order before it (`0xCF`, ten `0xD0`, `0x196`, `0xC9`, `0xCE`, `0xC8`,
+`0xCC`, ...) is not decoded, so no boundary anchors the class-201 cell.
+`getCount` of an empty container answers 0 and `getData(0)` answers null; the
+stock `DifficultyFlowEntry` tolerates that (`_isDifficultyEnabled` is false,
+`_startSession(0)` passes null to `initializeMetaSession`), but the copy's list
+length is not established by this evidence, so the port does not answer 0.
+
+### Behaviour evidence
+
+- Synthetic: `tests/host_api.rs` `srpg_base_data_difficulty_list_refuses_by_member`
+  — `getDifficultyList()` answers an object whose `getCount` and `getData` fail
+  by name through `SATD-srpgstudio-base-data-lists`.
+- Retail: the title run now stops one member deeper inside the list:
+  `title_stop=... TypeError: srpgstudio: BaseData.getDifficultyList().getCount
+  is Open (SATD-srpgstudio-base-data-lists); the class-201 list's section
+  address is not decoded ...`; the other 11 title cases are unchanged.
+
+### What stays open
+
+- The class-201 list's section address (and whether this copy's list is empty);
+  the boot pass that materializes the wrapper's source object (the `0xCA`
+  runtime record at the difficulty cell's neighbour is a 0x78-byte object with
+  the wrapper cached at `+0x34`, so the wrapped source is not the 0x18-byte
+  class-201 record).
+- The localization dictionary `[0x503364]` that supplies names when the
+  inline pointer branch is off, and the `initializeMetaSession` tables behind
+  the next stop (`SATD-srpgstudio-scene-table`).
