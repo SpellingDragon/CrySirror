@@ -162,6 +162,26 @@ const SUB_LIST_CLASSES: [u32; 6] = [
     MAP_OBJECT_CLASS,
 ];
 
+/// One class-`0` placement record: the element the session's unit lists answer.
+///
+/// The grammar is the one the walk already prices (`0x475940`), and the two
+/// fields kept here are the ones its own loader writes without a version gate:
+/// the `+0x40` text and the four words at `+0x48`..`+0x54`. On this copy's start
+/// map (record 63, `+8` index 1, `OP`, `25x18`) the enemy list's single element
+/// is named `謎の化け物` with `10, 9, 1, 0`, and the ally list's is `体育教師`
+/// with `0, 0, 1, 0`. The first two words sit inside the map's own extent, which
+/// makes them *candidates* for the map coordinates the `getMapX`/`getMapY`
+/// members answer; that mapping is not measured (the `IScriptUnit` wrapper and
+/// its field reads are unlocated), so the fields keep their offsets as names and
+/// no member answers from them (`SATD-srpgstudio-battle-setup`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceUnit {
+    /// The `+0x40` text (`0x48EFD0`), the element's own name on this copy.
+    pub name: String,
+    /// The four words at `+0x48`, `+0x4C`, `+0x50` and `+0x54`, in stream order.
+    pub words: [u32; 4],
+}
+
 /// One decoded map record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapRecord {
