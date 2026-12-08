@@ -666,8 +666,8 @@ engine entry and `tests/vm.rs` freezes the state per name.
   `or` chain and `t = init[t] or t` respectively — only the destination-alias
   assignment breaks. The idiom pervades the framework (`t = <lookup> or t`),
   so `brand_logo` and every later `trans` stop on it; recorded as
-  `SATD-artemis-lua-or-assignment` (fix belongs to the shared compiler,
-  `crysirror-lua` `assign`/`to_reg`, outside this adapter's surface).
+  `SATD-artemis-lua-or-assignment` (fixed in the shared compiler,
+  `crysirror-lua` `assign`, commit `dbe87a37`, outside this adapter's surface).
 
 ### Duplicate names (07.8)
 

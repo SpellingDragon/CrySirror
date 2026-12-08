@@ -701,6 +701,17 @@ answer `"1000"`), and the gated
 `test_real_boot_passes_artemis_open_batch` reports a stop after `brand_logo`
 rather than `image_bg.lua:57`.
 
+**Closed 2026-12-08 (shared commit `dbe87a37`).** The single-local-target
+detour in `crysirror-lua` `assign` now covers `Expr::Bin("and" | "or", ..)`, so
+the right side is evaluated into a temporary and the destination is written
+with a `MOVE` afterwards — the `lparser.c` `restassign`/`luaK_storevar` order
+the stock semantics rest on. `crysirror-lua` `tests/assignment.rs` gates it
+(lookup miss and the `and`/truthy twin, literal `nil`/`false` left operands,
+`or`/`and` chains and mixes, global and multi-target non-regression, short
+circuit), and the `tests/vm.rs` anchor runs green without its `#[ignore]`. The shared
+fix is a capability of its own and landed as its own commit, separate from this
+adapter's record.
+
 ## SATD-artemis-adapter-snapshot
 
 **Scope and current location.** `src/adapter.rs` `ArtemisVm::snapshot` and

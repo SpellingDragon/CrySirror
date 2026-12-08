@@ -624,15 +624,14 @@ end\n\
 ///
 /// The retail site is the framework's transition path
 /// (`system/extend/image_sys.lua:36-41`: `time = p.time or p.fade or "bg_fade"`
-/// then `time = init[time] or time`), so the real boot stops at
-/// `system/extend/image_bg.lua:57` when the shared compiler writes the lookup
-/// into the destination register before the fallback operand reads it: the
-/// `t` fallback then resolves to the already-clobbered register and the value
-/// is nil (`SATD-artemis-lua-or-assignment`). The two shapes below are the
-/// direct assignment and the framework's `trans` branch; both must answer the
-/// fade value.
+/// then `time = init[time] or time`), where the real boot used to stop at
+/// `system/extend/image_bg.lua:57` because the shared compiler wrote the lookup
+/// into the destination register before the fallback operand read it: the `t`
+/// fallback then resolved to the already-clobbered register and the value was
+/// nil (`SATD-artemis-lua-or-assignment`, fixed in `crysirror-lua`). The two
+/// shapes below are the direct assignment and the framework's `trans` branch;
+/// both must answer the fade value.
 #[test]
-#[ignore = "crysirror-lua: the single-local-target assignment compiles `or` into the target register and clobbers the fallback operand (SATD-artemis-lua-or-assignment)"]
 fn artemis_lua_or_assignment_keeps_the_local() {
     let script = "\
 *top\n\
