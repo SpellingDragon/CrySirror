@@ -13,3 +13,4 @@ pub mod media;
 pub mod project;
 pub mod scene;
 pub mod script_js;
+pub mod terrain;

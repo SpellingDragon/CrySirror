@@ -2027,18 +2027,21 @@ fn game_session_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
 /// the record's `+0x20`/`+0x24` size (`0x4039CD`/`0x4039D5`) and the empty index
 /// guard (`0x4039DC`).
 ///
-/// The non-null path needs three undecoded tables. `0x48ED80` splits the cell
-/// word (`eax = word >> 16`; `chip = eax & 0xFFF`, `selector = (eax >> 12) &
-/// 0xF`) and routes the selector: `0`/`1`/`4`/`5` to the sixteen class-`0x12C`
-/// lists at `[0x503270]+0x4D0`, `2`/`3` to `+0x490` (`0x48EDD3..0x48EE1D`; no
-/// loader in this image fills `+0x4D0`); it walks the list comparing `[node+8]`
-/// with the chip id. The chip node's `+0x14` then picks the terrain-name table
-/// at `+0x210` (id match, `[esi+8]`) or `+0x214` (name match, `[esi+0x24]` vs
-/// `[chip+0xC]`), and the cell's low `u16` indexes that record's `+0xC` width,
-/// `+0x18` word table and `+0x20` record list (`0x48EEE8..0x48EF25`). The
-/// answer is the terrain record's `+0x114` script wrapper. None of those
-/// base-data lists is decoded, so an in-bounds cell names them instead of
-/// presenting a terrain the port would have to invent.
+/// The non-null path runs the decoded base-data lookup. `0x48ED80` splits the
+/// cell word (`eax = word >> 16`; `chip = eax & 0xFFF`, `selector = (eax >> 12)
+/// & 0xF`) and routes the selector: `0`/`1`/`4`/`5` to the sixteen class-`0x12C`
+/// lists at `[0x503270]+0x4D0` (no loader in this image fills that block),
+/// `2`/`3` to `+0x490` (`0x48EDD3..0x48EE1D`), `6`..`15` to the uninitialised
+/// stack byte at `0x48EDFF`; it walks the block's **first** list comparing
+/// `[node+8]` with the chip id. The chip's `+0x14` (zero for every record this
+/// image builds) selects the name table at `+0x210`; a chip miss falls back to
+/// the `+0x214` head. The cell's low `u16` then indexes the table's `+0xC`
+/// width, `+0x18` id array and `+0x20` record list (`0x48EEE8..0x48EF25`), and
+/// the answer is the resolved record's `+0x114` wrapper ([`terrain_record_object`]).
+/// See [`crate::terrain`] for the loaders and record layouts. This copy's
+/// section carries no chip and no terrain record, so its in-bounds cells answer
+/// the native decoder's error arm by name ([`crate::terrain::SATD_TERRAIN`])
+/// instead of a terrain the port would have to invent.
 fn session_get_terrain_from_pos(
     _this: &JsValue,
     args: &[JsValue],
@@ -2071,15 +2074,116 @@ fn session_get_terrain_from_pos(
     };
     let word = cells
         .get(index)
-        .map_or_else(|| "outside the retained array".to_string(), |word| format!("0x{word:08X}"));
-    Err(js_err(format!(
-        "srpgstudio: game session.getTerrainFromPos({x}, {y}, {second_array}) resolves the \
-         installed map {}/{}x{} cell word {word} through the class-0x12C chip lists at \
-         [0x503270]+0x490/+0x4D0 (0x48ED80) and the terrain tables at +0x210/+0x214, then \
-         answers [terrain record+0x114] (0x43D8E0); those base-data lists are not decoded \
-         (SATD-srpgstudio-map-scene)",
-        record.index, record.width, record.height
-    )))
+        .copied()
+        .ok_or_else(|| {
+            js_err(format!(
+                "srpgstudio: {METHOD}({x}, {y}, {second_array}) resolved index {index} outside \
+                 the retained map {}/{}x{} cell array",
+                record.index, record.width, record.height
+            ))
+        })?;
+    let terrain = installed_terrain().unwrap_or_default();
+    match terrain.resolve(word, second_array) {
+        crate::terrain::Answer::Resolved(resolved) => terrain_record_object(&resolved, ctx),
+        crate::terrain::Answer::Refused(reason) => Err(js_err(format!(
+            "srpgstudio: {METHOD}({x}, {y}, {second_array}) resolves the installed map {}/{}x{} \
+             cell word 0x{word:08X} through the class-0x12C chip lists at [0x503270]+0x490 \
+             (0x48ED80) and the terrain tables at +0x210/+0x214, then answers [terrain \
+             record+0x114] (0x43D8E0); {reason} ({})",
+            record.index,
+            record.width,
+            record.height,
+            crate::terrain::SATD_TERRAIN
+        ))),
+    }
+}
+
+/// The script object `getTerrainFromPos` answers: the `IScriptTerrain` wrapper
+/// `0x45BDD0` binds at `[terrain record+0x114]` (vtable `0x4E0218`, template
+/// `0x4E325C`).
+///
+/// `getId` (`0x42BB90`, slot 7) answers `[wrapper+4][+8]`, the record's list id,
+/// so the identity is decoded. The wrapper's other cells (`+0xC` = the chip id
+/// with the by-id pass bit, `+8` = 0, `+0x10` = the pass flag) back members
+/// whose mapping to the record's `+0x20`..`+0x2C` words is a candidate only, so
+/// they fail by name ([`crate::terrain::SATD_TERRAIN`]).
+fn terrain_record_object(
+    resolved: &crate::terrain::Resolved,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const INTERFACE: &str = "IScriptTerrain";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    // `0x42BB90`: `mov eax,[arg+4]; mov ecx,[eax+8]` — the record id.
+    let id = f64::from(resolved.record.id);
+    let get_id = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, id, ctx| Ok(JsValue::from(id.to_number(ctx)?)),
+            JsValue::from(id),
+        ),
+    )
+    .name(JsString::from("getId"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getId"), get_id, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: {INTERFACE}.getId: {error}")))?;
+    for (name, reason) in [
+        (
+            "getMapChipImage",
+            "slot 8 (0x435D20) reads the wrapper flag and the record's +0xA4/+0x18 pair through \
+             0x48E660; which word carries the chip image is not proven",
+        ),
+        (
+            "getAvoid",
+            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
+             family and the member-to-word binding is not proven",
+        ),
+        (
+            "getDef",
+            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
+             family and the member-to-word binding is not proven",
+        ),
+        (
+            "getMdf",
+            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
+             family and the member-to-word binding is not proven",
+        ),
+        (
+            "getBattleBackgroundImage",
+            "slot 12 (0x42DB60) reads record+0x28 and the graphics resolution behind it is not \
+             decoded",
+        ),
+        (
+            "getMovePoint",
+            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
+             family and the member-to-word binding is not proven",
+        ),
+        (
+            "getMovePointFromMoveTypeId",
+            "slot 13 (0x42F6F0) reads record+0x2C and the move-type table behind it is not \
+             decoded",
+        ),
+        (
+            "getPassableAggregation",
+            "the record's +0xA8 word and the +0xB0 block are the aggregation candidates and the \
+             binding is not proven",
+        ),
+        (
+            "getTerrainGroup",
+            "slot 20 (0x4360C0) reads a cell the load leaves as a candidate; the terrain-group \
+             list behind it is not decoded",
+        ),
+    ] {
+        open_member_method(&object, INTERFACE, name, reason, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: {error:#}")))?;
+    }
+    Ok(declared_object(object, terrain_get, ctx))
+}
+
+/// The `get` trap of the `IScriptTerrain` object.
+fn terrain_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptTerrain", args, ctx)
 }
 
 /// The nine list members of `IScriptGameSession` (slots 8..16), in slot order.
@@ -3269,6 +3373,27 @@ thread_local! {
 pub fn reset_session_scalars() {
     SESSION_SCALARS.with(|slot| slot.set((START_END_NONE, 0)));
     SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
+    install_terrain(None);
+}
+
+thread_local! {
+    /// The base-data terrain structures (`project+0x210`/`+0x214` and the chip
+    /// lists at `+0x490`), decoded once per host. Absent until a caller
+    /// installs them, exactly like the native's constructor-empty lists.
+    static INSTALLED_TERRAIN: RefCell<Option<crate::terrain::Terrain>> =
+        const { RefCell::new(None) };
+}
+
+/// Install the decoded terrain structures for [`game_session`]'s
+/// `getTerrainFromPos`.
+pub fn install_terrain(terrain: Option<crate::terrain::Terrain>) {
+    INSTALLED_TERRAIN.with(|slot| *slot.borrow_mut() = terrain);
+}
+
+/// The installed terrain structures, cloned out of the cell so the borrow ends
+/// before the answer is built.
+fn installed_terrain() -> Option<crate::terrain::Terrain> {
+    INSTALLED_TERRAIN.with(|slot| slot.borrow().clone())
 }
 
 /// Words in the map-state array: `0x43E006` bounds the index by `8`.

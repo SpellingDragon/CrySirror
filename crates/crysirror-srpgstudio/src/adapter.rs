@@ -721,6 +721,35 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().class_list = Some(class_list);
+        // The base-data terrain structures `getTerrainFromPos` reads: the two
+        // class-0x64 tables at `project+0x210`/`+0x214` and the chip lists at
+        // `+0x490`, addressed by their own grammar after the class list. A
+        // section that carries none installs the empty state, which is the
+        // native constructor's (the lookup then answers its error arm).
+        let terrain_from = match &self.session.borrow().class_list {
+            Some(Ok(list)) => list.end,
+            _ => class_scan_from,
+        };
+        match crate::terrain::decode(&section, header.tag, terrain_from) {
+            Ok(terrain) => {
+                log::info!(
+                    "srpgstudio: terrain structures: chip block {:?} ({} chip record(s)), \
+                     by-name table {:?} ({}), by-id table {:?} ({}); an empty run is this \
+                     copy's state",
+                    terrain.chip_block,
+                    terrain.chips.len(),
+                    terrain.by_name_at,
+                    terrain.by_name.len(),
+                    terrain.by_id_at,
+                    terrain.by_id.len()
+                );
+                crate::script_js::install_terrain(Some(terrain));
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the terrain structures are not decoded: {error:#}");
+                crate::script_js::install_terrain(None);
+            }
+        }
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",

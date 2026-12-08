@@ -1685,13 +1685,14 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
         &[JsValue::from(1.0), JsValue::from(2.0), flags.clone()],
         &mut ctx,
     )
-    .expect_err("an in-bounds cell names the undecoded chip lists");
+    .expect_err("an in-bounds cell names the decoder's own error arm");
     let message = error.to_string();
     assert!(message.contains("getTerrainFromPos(1, 2, true)"), "{message}");
     assert!(message.contains("0x20020100"), "{message}");
-    assert!(message.contains("0x490"), "{message}");
-    assert!(message.contains("0x4D0"), "{message}");
-    assert!(message.contains("0x210"), "{message}");
+    assert!(message.contains("+0x490"), "{message}");
+    assert!(message.contains("chip 2"), "{message}");
+    assert!(message.contains("+0x214 is empty"), "{message}");
+    assert!(message.contains("0x48EE52"), "{message}");
     assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
     let error = call_script_method(
         session,
@@ -1703,6 +1704,7 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
     let message = error.to_string();
     assert!(message.contains("getTerrainFromPos(1, 2, false)"), "{message}");
     assert!(message.contains("0x00000000"), "{message}");
+    assert!(message.contains("chip 0"), "{message}");
     // The native argument count is enforced before any cell is read.
     let error = call_script_method(
         session,
