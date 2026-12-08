@@ -28,9 +28,10 @@
 //! `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`, `+0x1C8` (tag `>= 0x406`),
 //! `+0x1CC`/`+0x1D0`
 //! (tag `>= 0x43D`), `+0x1D8`/`+0x1DC`, `0x38` bytes at `+0x1E8`, then
-//! `width*height*4` bytes twice (the cell arrays at `+0x220`/`+0x224`), two texts
-//! `+0x28C`/`+0x290`, the words `+0x10`/`+0x14`, the name `+0x18`, the
-//! description `+0x1C`, six sub-lists (`0x196`/`0x196`/`0xCE`/`0`/`0`/`0`, the
+//! `width*height*4` bytes twice (the cell arrays at `+0x220`/`+0x224`), the
+//! `+0x28C` tile text and the `+0x290` custom-data script text (the cell the
+//! `custom` member's object is built from), the words `+0x10`/`+0x14`, the name
+//! `+0x18`, the description `+0x1C`, six sub-lists (`0x196`/`0x196`/`0xCE`/`0`/`0`/`0`, the
 //! last gated at tag `>= 0x3EE`) and then the tail `0x47FEDC`.
 //!
 //! Tag `0x524` (this copy) passes every gate. The editor-only copy branch
@@ -186,11 +187,33 @@ pub struct MapRecord {
     pub map_type: u32,
     /// `+0x1C8`; `isMapScroll` (`0x43F840`) answers `+0x1C8 != 0`.
     pub map_scroll: u32,
+    /// The first `width*height*4` array (`+0x220`). The loader copies the bytes
+    /// straight into a fresh array (`0x47FC32..0x47FCBE`), so this is the
+    /// stream's own `width*height` `u32`s in row-major order. **The per-cell
+    /// encoding is not decoded**: on this copy record 64 (`0x4587AC`) carries
+    /// `0` in most cells and values such as `0x2002020E`/`0x10000000` elsewhere,
+    /// and record 63 (the `OP` start map) carries a distinct ascending value in
+    /// every cell — a low-half id with high-half flags is one reading, not a
+    /// measured one, so the draw path does not interpret these words yet
+    /// (`SATD-srpgstudio-map-scene`).
+    pub cells: Vec<u32>,
+    /// The second `width*height*4` array (`+0x224`), the same shape read again.
+    pub cells_second: Vec<u32>,
     /// `+0x28C`: the tile text (`南中学校前` on record 2); the script interface
     /// answers it as `getMapName` (`0x43ECF0`, the localization-on branch).
     pub tile_text: String,
-    /// `+0x290`.
-    pub tile_note: String,
+    /// `+0x290`: the custom-data script text.
+    ///
+    /// This is the cell `custom` answers from: the wrapper builder `0x480260`
+    /// passes this text to `sys_getObjectFromString` (`0x46F8C0`, an
+    /// `IActiveScript::ParseScriptText` of the text) and caches the resulting
+    /// object at `+0x310`; the interface body `0x43FBC0` answers that cache,
+    /// building an empty script `Object` when the cell is null and throwing
+    /// `"Address of invalid map data."` when the record is gone. Record 63 of
+    /// this copy's list (`+8` index 1, the `OP` start map, at `0x44A0FA`, end
+    /// `0x4587AC`) carries this text at `0x44AF7A` with a **zero** length word,
+    /// so the start map's custom object is empty (see `script_js::map_info_get`).
+    pub custom_script: String,
     /// `+0x10`.
     pub kind: u32,
     /// `+0x14`.
@@ -338,12 +361,13 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     cursor.word("record word +0x1D8")?;
     cursor.word("record word +0x1DC")?;
     cursor.take(TRANSFORM_BYTES, "record transform block")?;
-    // The two `width*height*4` cell arrays (`0x47FC32..0x47FCBE`).
-    let array = cells as usize * 4;
-    cursor.take(array, "map cell array +0x220")?;
-    cursor.take(array, "map cell array +0x224")?;
+    // The two `width*height*4` cell arrays (`0x47FC32..0x47FCBE`). The loader
+    // copies each array's bytes into a fresh `+0x220`/`+0x224` block, so the
+    // walk keeps the words in stream order.
+    let first_cells = cursor.words(cells as usize, "map cell array +0x220")?;
+    let second_cells = cursor.words(cells as usize, "map cell array +0x224")?;
     let tile_text = cursor.text("map text +0x28C")?;
-    let tile_note = cursor.text("map text +0x290")?;
+    let custom_script = cursor.text("map custom script text +0x290")?;
     let kind = cursor.word("map word +0x10")?;
     let style = cursor.word("map word +0x14")?;
     let name = cursor.text("map name")?;
@@ -403,8 +427,10 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         battle_setup_displayable,
         map_type,
         map_scroll,
+        cells: first_cells,
+        cells_second: second_cells,
         tile_text: tile_text.trim_end_matches('\0').to_string(),
-        tile_note: tile_note.trim_end_matches('\0').to_string(),
+        custom_script: custom_script.trim_end_matches('\0').to_string(),
         kind,
         style,
         name: name.trim_end_matches('\0').to_string(),
@@ -1695,6 +1721,15 @@ impl Reader<'_> {
                 )
             })?;
         Ok(())
+    }
+
+    /// `count` words the loader copies without interpreting.
+    fn words(&mut self, count: usize, what: &str) -> Result<Vec<u32>> {
+        let mut values = Vec::with_capacity(count);
+        for _ in 0..count {
+            values.push(self.word(what)?);
+        }
+        Ok(values)
     }
 
     /// One list at the cursor: its count, then its records (`0x48F120`).

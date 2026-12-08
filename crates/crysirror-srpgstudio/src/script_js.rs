@@ -1854,9 +1854,11 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
 /// `session+0x250+0x3C`/`+0x40` (`0x418A50`, `0x418E00`); before that install
 /// `getCurrentMapInfo` answers null and the stock `CurrentMap.prepareMap` null
 /// branch applies (the demo entry degrades to `NotEnter`). After it, the member
-/// answers a map-info object whose every member fails by name: the map
-/// object's script interface is not decoded, and the BATTLESETUP first frame
-/// is where that shows. The scroll, turn and unit members of the session
+/// answers a map-info object: the twelve members whose native getters read
+/// record cells answer those cells, `custom` answers the empty extension object
+/// the start record's zero-length `+0x290` text produces, and every other member
+/// fails by name (the map object's script interface is decoded cell by cell, not
+/// as a whole). The scroll, turn and unit members of the session
 /// belong to the map scene the port does not step ([`crate::adapter`]
 /// `SATD-srpgstudio-map-scene`), so they are not declared and fail through the
 /// object's `get` trap by name.
@@ -1929,14 +1931,16 @@ thread_local! {
 /// The object is the `IScriptMapData` wrapper `0x480260` builds into the
 /// record's `+0x30C` cache: `[wrapper+4]` is the `0x320`-byte class-`0x190`
 /// record, and every answered member reads one of its cells (see
-/// [`map_info_member`]). The members whose backing cells or lists are not
-/// decoded keep a named refusal through the `get` trap instead of answering a
-/// zero or a guessed field.
+/// [`map_info_member`]). `custom` is a property, not a member function: the
+/// native's `+0x310` cache is the object built from the record's `+0x290` text,
+/// which is empty on this copy's start record. The members whose backing cells
+/// or lists are not decoded keep a named refusal through the `get` trap instead
+/// of answering a zero or a guessed field.
 fn session_current_map_info(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let installed = INSTALLED_MAP.with(|slot| slot.borrow().is_some());
-    if !installed {
+    let record = INSTALLED_MAP.with(|slot| slot.borrow().clone());
+    let Some(record) = record else {
         return Ok(JsValue::null());
-    }
+    };
     let object = JsObject::with_object_proto(ctx.intrinsics());
     for name in MAP_INFO_ANSWERED {
         let method = FunctionObjectBuilder::new(
@@ -1953,7 +1957,64 @@ fn session_current_map_info(_this: &JsValue, _args: &[JsValue], ctx: &mut Contex
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.{name}: {error}")))?;
     }
+    // `IScriptMapInfo.custom`: the map's per-map extension object.
+    //
+    // The native answers the record's `+0x310` cache: `0x480260` evaluates the
+    // record's `+0x290` custom-data script text through
+    // `sys_getObjectFromString` (`0x46F8C0`) and stores the object there, and
+    // the interface body `0x43FBC0` AddRefs that cell (building an empty script
+    // `Object` when it is null, throwing `"Address of invalid map data."` for a
+    // destroyed record). This copy's installed start record carries a
+    // **zero-length** `+0x290` (`map_list::MapRecord::custom_script`, measured at
+    // `0x44AF7A` for record 63), so the native's custom object is the empty
+    // object and every extension lookup on it (`OT_NGSortie`, `fog`, …) answers
+    // `undefined`. The port answers exactly that: one empty object per map-info
+    // wrapper. A record whose `+0x290` is not empty keeps a named refusal,
+    // because evaluating the text as a custom object is not modelled (the native
+    // runs it in the same engine that built the record).
+    if record.custom_script.is_empty() {
+        let custom = JsObject::with_object_proto(ctx.intrinsics());
+        object
+            .set(JsString::from("custom"), JsValue::from(custom), false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.custom: {error}")))?;
+    } else {
+        let custom = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure(custom_script_object),
+        )
+        .name(JsString::from("custom"))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from("custom"), custom, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.custom: {error}")))?;
+    }
     Ok(declared_object(object, map_info_get, ctx))
+}
+
+/// The `custom` member of a record whose `+0x290` text is not empty: the native
+/// would evaluate that text; this port does not run it, so the member names the
+/// record and the unread evaluation instead of answering a guessed object.
+fn custom_script_object(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    let facts = INSTALLED_MAP.with(|slot| slot.borrow().clone());
+    let record = match facts {
+        Some(record) => format!(
+            "record index {} ({}x{}, name {:?}, custom script {} byte(s))",
+            record.index,
+            record.width,
+            record.height,
+            record.name,
+            record.custom_script.len()
+        ),
+        None => "no record".to_string(),
+    };
+    Err(js_err(format!(
+        "srpgstudio: IScriptMapInfo.custom is Open on the {record}: the native evaluates the \
+         record's +0x290 text through sys_getObjectFromString (0x46F8C0) into the +0x310 cache \
+         (0x480260), and this port does not run a record's custom-data text \
+         ({})",
+        crate::map_list::SATD_MAP_INFO
+    )))
 }
 
 /// The `IScriptMapInfo` members answered from the record's own cells.
@@ -2070,8 +2131,8 @@ fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
          not decoded: getDescription (+0x1C), getIconResourceHandle, getFixedBackgroundImage, \
          the seven music handles, getReinforcementPosCount/Pos, getForceSortieCount/\
          getForceSortie (+0x27C), getSortieAggregation, getLocalSwitchTable, \
-         getVictoryCondition/getDefeatCondition, getShopDataList, getListFromUnitGroup and \
-         custom stay unread (docs/native-api/srpgstudio.md, crate::map_list)",
+         getVictoryCondition/getDefeatCondition, getShopDataList and getListFromUnitGroup \
+         stay unread (docs/native-api/srpgstudio.md, crate::map_list)",
         crate::map_list::SATD_MAP_INFO
     )))
 }
@@ -2732,12 +2793,37 @@ pub fn scene_controller(
     object
         .set(JsString::from("newGame"), new_game, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: SceneController.newGame: {error}"))?;
+    // `isActivatedFromSaveFile` (member 11, body `0x439230`): the session flag
+    // `[0x502FB4]+0x4F1F4`, gated by the top scene record's type (the body reads
+    // it only when the type is 3, 4, 6 or in `0x14..=0xC350`; every other type
+    // answers FALSE without reading the flag). The session constructor writes
+    // that flag 0 (`0x40207D`) and the only writer that sets 1 is the
+    // load-from-save branch (`0x416B3B`, inside the save load that restores the
+    // unit list at `[session+0x1FC]` before `0x403660(6)`). This port never
+    // loads an original save ([`crate::adapter`] `export_original_save`/
+    // `import_original_save` answer `Unsupported`), so the flag stays 0 and the
+    // member answers false on every scene — which is also what the type gate
+    // alone answers outside `{3, 4, 6}` ∪ `0x14..=0xC350`.
+    let activated_from_save = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx| Ok(JsValue::from(false))),
+    )
+    .name(JsString::from("isActivatedFromSaveFile"))
+    .length(0)
+    .build();
+    object
+        .set(
+            JsString::from("isActivatedFromSaveFile"),
+            activated_from_save,
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: SceneController.isActivatedFromSaveFile: {error}"))?;
     for name in [
         "startNewMap",
         "completeGame",
         "getNextMapId",
         "getRestSaveType",
-        "isActivatedFromSaveFile",
         "isCompletedSaveFlag",
         "isEndingEventExecuted",
         "isMapVictoryDisplayable",

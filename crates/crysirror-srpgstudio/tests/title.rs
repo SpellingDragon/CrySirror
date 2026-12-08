@@ -1038,10 +1038,11 @@ function ScriptCall_Draw(sceneType, layerNumber, commandType) {
 /// after it (a named stop is reported, never silently green).
 ///
 /// The default entry's action calls `SceneController.newGame`, which installs
-/// start map `1` and enters `SceneType.BATTLESETUP`; that scene's first frame
-/// reads the map object's script interface, which is not decoded, so the run
-/// has to name that interface instead of drawing a battle-setup frame from
-/// invented fields.
+/// start map `1` and enters `SceneType.BATTLESETUP`; the entry then reads the
+/// session's own member `setStartEndType`, which the session interface
+/// (`0x409F3F`) declares and the port does not answer, so the run has to name
+/// that member instead of drawing a battle-setup frame from invented fields
+/// (`crates/crysirror-srpgstudio/SATD.md` `SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1079,7 +1080,7 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
     press.buttons_down = buttons::ENTER;
     press.buttons_pressed = buttons::ENTER;
     let mut frames = 0u32;
-    let mut step = |vm: &mut Box<dyn VmAdapter>,
+    let step = |vm: &mut Box<dyn VmAdapter>,
                     host: &mut TitleHost,
                     input: InputFrame,
                     frames: &mut u32|
@@ -1167,17 +1168,19 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             );
             // The stop sits inside `ScriptCall_Enter` for scene 3: `newGame`
             // installed the start map and the reset stack entered BATTLESETUP;
-            // the size members answer, so the entry runs on to the map's custom
-            // object (`SortieSetting.isNGForceSortie`), which is not decoded. A
-            // run that stopped anywhere else did not reach the scene the
-            // newGame branch selects.
+            // the entry passes the map-info size cells and the map's empty
+            // custom object, and stops at the session's own
+            // `setStartEndType` (`scene\scene-battlesetup.js:106`), which the
+            // session interface declares and the port does not answer. A run
+            // that stopped anywhere else did not reach the scene the newGame
+            // branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("IScriptMapInfo.custom"),
-                "the BATTLESETUP entry names the map custom object it misses: {first}"
+                stop.contains("game session does not declare \"setStartEndType\""),
+                "the BATTLESETUP entry names the session member it misses: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1193,9 +1196,10 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// The two facts the driver leaves behind are observable without a log line:
 /// the scene stack's top is 3 and `Session::installed_map` carries the retail
 /// record (`+8` index 1, `25x18`, name `OP`). The entry then answers the map's
-/// size cells and stops at the map's custom object, which is not decoded, so
-/// the run names that member instead of drawing a battle-setup frame from
-/// invented fields.
+/// size cells and the map's empty custom object, and stops at the session's own
+/// `setStartEndType`, which the session interface declares and the port does not
+/// answer, so the run names that member instead of drawing a battle-setup frame
+/// from invented fields (`SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1253,28 +1257,23 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
             }
         }
     }
-    let stop = stop.expect("the retail entry stops at the undecoded map interface");
+    let stop = stop.expect("the retail entry stops at the session member it misses");
     let first = stop.lines().next().unwrap_or("");
     println!("battle_setup_stop={first}");
     anyhow::ensure!(
         stop.contains("ScriptCall_Enter"),
         "the stop is the BATTLESETUP entry: {first}"
     );
-    // The size members answer, so `CurrentMap.prepareMap` finishes and the
-    // entry reaches the sortie setting: `SortieSetting.isNGForceSortie`
-    // (`OT_NGSortie\MapNGSortie.js:130`) reads the map's custom object, whose
-    // record block is not decoded.
+    // The size members and the map's empty custom object answer, so
+    // `CurrentMap.prepareMap` finishes and `_completeSceneMemberData`
+    // (`scene\scene-battlesetup.js:106`) reaches the session's own
+    // `setStartEndType`, which the session interface (`0x409F3F`) declares and
+    // this port does not answer (`SATD-srpgstudio-battle-setup`). The record
+    // the stop belongs to is pinned by the diagnostics below, not by the
+    // refusal text: the session member is not the map object.
     anyhow::ensure!(
-        stop.contains("IScriptMapInfo.custom"),
-        "the BATTLESETUP entry stops at the map's custom object: {first}"
-    );
-    anyhow::ensure!(
-        stop.contains("record index 1") && stop.contains("25x18"),
-        "the stop names the installed record: {first}"
-    );
-    anyhow::ensure!(
-        stop.contains("SATD-srpgstudio-map-info"),
-        "the stop cites the map-info debt: {first}"
+        stop.contains("game session does not declare \"setStartEndType\""),
+        "the BATTLESETUP entry stops at the session's setStartEndType: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
