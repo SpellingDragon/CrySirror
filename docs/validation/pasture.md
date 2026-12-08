@@ -320,6 +320,10 @@ nothing here is evidence about one.
   `x in [902,1152]` and `y` within `+/-30` of `238 + 85i`, the 1-based
   selection store, and the bar/selected-strip draw quads (`882..1172`; strip
   centre `254 + 85i`, 26 px tall).
+  > 2026-12-08 勘误：该句把两矩形写成同一范围。原生命中/标签矩形为
+  > `902..1152`（250×60），选中飘带矩形为 `882..1172`（290×26、段 2）；
+  > 端口曾把飘带矩形错给标签导致整条遮挡，已按原生常量改正（提交
+  > `58764d0b`，详见 `docs/native-api/pasture.md` §2.1）。历史段不改写。
 - `pasture_title_frame_draws_native_segments` draws the title frame through
   `NativeDraw::Frame` over a synthetic 8-segment container rebuilt from a
   synthetic PE whose literal sits at RVA `0x76348`: background across the
