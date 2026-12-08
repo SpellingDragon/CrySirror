@@ -8,6 +8,26 @@ use jni::{
 // Application context (not Activity) is retained for this library's process lifetime.
 // CPAL's device enumeration uses ndk-context even with a Java-owned SurfaceView.
 static CONTEXT: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
+/// Android discards stdout, and the runtime's per-key translation lines are
+/// `log::info!`. This installs the only outlet a device harness can read:
+/// logcat tag `P2ATranslation`, restricted to the translation module so the
+/// channel carries one line per distinct key (bounded by the runtime's own
+/// 1024-key budget) instead of every engine log at Info.
+static LOGGING: std::sync::Once = std::sync::Once::new();
+fn init_logcat() {
+    LOGGING.call_once(|| {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_tag("P2ATranslation")
+                .with_max_level(log::LevelFilter::Info)
+                .with_filter(
+                    android_logger::FilterBuilder::new()
+                        .parse("off,crysirror_runtime::translation=info")
+                        .build(),
+                ),
+        );
+    });
+}
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_crysirror_player_Native_initialize(
     mut env: JNIEnv,
@@ -15,6 +35,7 @@ pub extern "system" fn Java_org_crysirror_player_Native_initialize(
     context: JObject,
 ) -> jstring {
     let ptr = guarded(|| {
+        init_logcat();
         let mut slot = CONTEXT.lock().unwrap();
         if slot.is_none() {
             let vm = env.get_java_vm()?;

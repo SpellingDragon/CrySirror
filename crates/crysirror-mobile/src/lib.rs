@@ -171,3 +171,42 @@ pub unsafe extern "C" fn crysirror_string_free(ptr: *mut c_char) {
 }
 #[cfg(target_os = "android")]
 mod android;
+
+#[cfg(test)]
+mod tests {
+    use crysirror_player::embedded;
+
+    fn status(translation: Option<crysirror_runtime::translation::Status>) -> embedded::Status {
+        embedded::Status {
+            phase: "running",
+            message: String::new(),
+            frames: 9,
+            attached: true,
+            surface_generation: 1,
+            translation,
+        }
+    }
+
+    /// `op=status` returns `serde_json::to_value(session.status())`, so the
+    /// translation counters ride that payload additively: no mounted table
+    /// keeps the key present and null, a mounted one carries the counters
+    /// under the runtime's names.
+    #[test]
+    fn status_json_carries_translation_additively() {
+        let mounted = serde_json::to_value(status(Some(
+            crysirror_runtime::translation::Status {
+                matched: 3,
+                missed: 5,
+                missing_glyphs: 2,
+            },
+        )))
+        .unwrap();
+        assert_eq!(mounted["translation"]["matched"], 3);
+        assert_eq!(mounted["translation"]["missed"], 5);
+        assert_eq!(mounted["translation"]["missing_glyphs"], 2);
+        let absent = serde_json::to_value(status(None)).unwrap();
+        assert!(absent["translation"].is_null());
+        assert_eq!(absent["phase"], "running");
+        assert_eq!(absent["surface_generation"], 1);
+    }
+}
