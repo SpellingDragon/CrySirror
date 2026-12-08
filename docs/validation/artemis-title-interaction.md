@@ -312,3 +312,87 @@ batch 7 记录），已经被越过。
 - ❓4 已解：`call_lua(p, com)`（`system/adv/system.lua:221-226`）写
   `p[1]="calllua"`、`p["function"]=com` 后调 `tag(p)`（`system/adv/func.lua:4-6`，
   `p.eq` 决定 `e:tag` 或 `e:enqueueTag`），不直接调 Lua 全局。
+
+## 11. 落地记录（batch 9，2026-12-08）
+
+本节记 `lytween`/`lytweendel` 与命中泵落地后的代码位置、测试钉住与实测停点。基线
+`fork-main-integration` `b786bb7a`，代码+测试提交 `7dee121b`（残片编译绿）、
+`c7645951`（`p.eq` 布尔文本化的断言面）与本批末的 tween 词表/位置键提交。
+
+### 11.1 代码位置
+
+| 面 | 位置 | 做什么 |
+| --- | --- | --- |
+| `lytween` 记录 | `crates/crysirror-artemis/src/vm.rs:2567` `begin_tween`（handler `0x16c600`） | `param` 过六个字面量（`0x7d8060`/`0x7d8008`/`0x7d8010`/`0x7d8110`/`0x7d8118`/`0x7d8068`）；`from`/`to` 用 `atof`（`0x6c879f`）；`time` 缺省回落 `msec`，两者与 `delay` 用 `atoi`（`0x6cbcef`）；曲线只建无 shaping 与 `easeout_quad` |
+| 词表 | `vm.rs:610` `TWEEN_ATTRIBUTES` | 折叠三元组 `param`/`from`/`to` 加包装器留下的源键（`x`/`y`/`alpha`/`rotate`/`xscale`/`yscale`/`zoom`），源键作 transport 不读 |
+| 帧推进 | `vm.rs:2652` `advance_tweens` | 每帧先于 `onEnterFrame` 采样（帧表 `0x14f644`），每个采样按原生 completion 合成一条 `lyprop` 派发（字面量 `0x16e969`），故写表、染色与 `PutVisual` 走 `lyprop` 同一条路 |
+| `lytweendel` | `vm.rs:2639` `end_tweens`（handler `0x16eb50`） | 按层 id 移除记录，属性保留最后采样值 |
+| 命中泵 | `vm.rs:2704` `pump_input` | 悬停变化发 `rollout` 再 `rollover`；按下发 `click`；同一帧的按键按 `host_map::KEY_BINDINGS` 发 `setonpush` 记录。层事件排在按键之前，依据框架自身的两道闸门（`system/ui/button.lua:159-172` 写 `flg.btnclick`，`system/adv/keyconfig.lua:147-151` 无它则拒） |
+| 命中框 | `vm.rs:2829` `hit_test`、`vm.rs:2870` `layer_rect` | 候选取 `clip` 的宽高、原点取该层或最近祖先的 `left`/`top`（`csvbtn3` 把按钮画在父节点上，`system/ui/button.lua:63`）；最上层按 `z` 再按 id |
+| 派发 | `vm.rs:2748` `fire_layer_event`、`vm.rs:2768` `fire_key_push` | 存下的标签整体交给 `calllua` 体（`0x158080`：只读 `function`，表作实参） |
+| 位置键 | `vm.rs:393` `Tag::only` | 纯数字键与 `eq` 同为 transport：框架助手把位置值折进具名字段却把位置键留在表里（`wait()` 的 `p["0"]`→`p.time`，`system/adv/func.lua:450-453`），容器记录直接写这个形态（`ui.asb` 第 769 项 `wait 0="2000"`） |
+
+### 11.2 测试钉住
+
+- `artemis_lytween_advances_the_layer_property_over_time`（`tests/vm.rs:4777`）：线性补间在
+  500 ms 步进下采到中点 `128`，染色日志出现 `PutVisual.tint:Color([255, 255, 255, 128])`，
+  终点落在 `255` 且记录被回收。
+- `artemis_lytween_accepts_the_retail_record_shape`（`tests/vm.rs:4840`）：零售形态
+  `alpha="0,255"` 与折叠三元组并存时仍起动画、仍到中点。
+- `artemis_lytweendel_stops_the_animation`（`tests/vm.rs:4876`）：`lytweendel` 后属性停在
+  末值而不是走到 `to`。
+- `artemis_lytween_refuses_an_unestablished_shape`（`tests/vm.rs:4924`）：未知 `param`、未建
+  曲线、非数字 `from`、`loop="1"` 四种形态各自具名失败。
+- `artemis_layer_click_fires_the_registered_handler`（`tests/vm.rs:4978`）：框内按出发 `click`
+  并跑起 Lua 处理器；框外按下不发。
+- `artemis_key_push_fires_the_setonpush_record`（`tests/vm.rs:5042`）：注册键 13 按下跑起记录，
+  未注册键不发。
+
+### 11.3 实测停点（四轮，同一命令）
+
+命令与取值：
+
+```
+ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> \
+  cargo test -p crysirror-artemis --release -- --nocapture
+```
+
+逐轮原文（`boot_passed_if`）：
+
+```
+batch 8（8dd10e64）:
+title_windows:38:error:queued tag (label `title_windows`, item 748): native tag `lytween` is Open: tween model has no shared mapping yet
+
+batch 9，词表未含源键:
+title_windows:38:error:queued tag (label `title_windows`, item 748): tag `lytween`: attribute alpha="0,255" is outside the accepted vocabulary ["id", "param", "from", "to", "time", "msec", "delay", "ease", "sys", "event"]
+
+batch 9，位置键未作 transport:
+title_windows:54:error:queued tag (label `title_windows`, item 769): tag `wait`: attribute 0="2000" is outside the accepted vocabulary ["input", "se", "time", "video", "scenario"]
+
+batch 9，末态:
+title1_next:86:error:system/ui.asb:333 (label `title1_next`, item 86): Lua handler `tags.uitrans` failed: [string "system/extend/image_bg.lua"]:57: attempt to compare number with nil
+```
+
+读法：第一轮到第二轮是映射建成但零售记录带源键；第二轮 `lytween` 放行 21 项，停在
+框架自己留下的位置键 `p["0"]`；第三轮流离开 `title_windows`，位置写进了 `title1_next`。
+末轮整 crate 结果 `135 passed; 0 failed`（`tests/vm.rs` 80 项，含 14 个 gated 探针）。
+第四轮停点不是本批引入的失败，是 `uitrans` 的下一份契约（`image_bg.lua:57` 拿到的
+`time` 为 nil，容器写的是位置键）。
+
+### 11.4 标题交互的实际状态：仍未交互
+
+- `lytween`/`lytweendel` 已放行：boot 从 `title_windows` 第 748 项走到该容器末段
+  （第 769 项的 2000 ms 等待之后），并进入 `title1_next`。
+- **未达 `title_click`**：探针的 `HostServices` 不产生按键与点击
+  （`Default::default()`），且 `title1_next` 自身先停在 `uitrans`。因此
+  `title_click` → `title_start(1)`（`system/ui/title.lua:122-153`、`291-309`）仍未触达。
+- **title 是否可点：未证**。命中泵本身有合成证据（11.2 的两项），但真实数据上还没跑到
+  标题容器的稳态 `[stop]`，也就没有"点开始进正篇"的真实观测。§9 ❓1（状态 3 的复位点）
+  仍开放。
+
+### 11.5 §9 待证的进展
+
+- ❓2（`lyevent` 命中→`calllua` 的泵）已建模到可运行：命中框、悬停/按下事件、`setonpush`
+  键泵，见 11.1。仍未定位的只剩原生那棵树的走查本身（`clip`/`dragarea` 形状、穿透、
+  兄弟次序），所以 `hit_test` 是泵的模型而不是原生实现的复刻（`SATD-artemis-event-callbacks`）。
+- ❓1、❓3、❓4 状态不变（❓3/❓4 已在 10.5 解）。
