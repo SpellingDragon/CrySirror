@@ -17,6 +17,7 @@
 //! tables; the 02.10d/02.10e anchors decode the bytecode program, execute its
 //! label markers and refuse every unproven opcode by name.
 
+use crysirror_bishop::entry::{EntryKind, Scene, SceneManager};
 use crysirror_bishop::image::EyecatchTimeline;
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_script_pack};
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
@@ -3426,16 +3427,27 @@ fn bishop_bsx_boot_reaches_title() {
     let wait = machine.last_wait().expect("the boot_end wait");
     assert_eq!((wait.op, wait.mode, wait.frames), (0x27, 0, 0));
 
-    // Tick 6: the title body's four movs execute and 0x37 stops by name.
-    let text = error_text(
-        &machine
-            .step(&mut host, InputFrame::default(), 4_096)
-            .expect_err("the 0x37 effect stays undecoded"),
+    // Tick 6 (refrozen by 02.10g, design §02.10.8.1): the title body's four
+    // movs execute and the entry-body `0x37` hands off — the machine suspends
+    // at the site instead of refusing it. The evidence string below is
+    // unchanged; the assertion moved from "0x37 refused" to "0x37 handoff".
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the title body hands off at 0x37");
+    assert_eq!(
+        yielded,
+        VmYield::WaitUntil(host.now + 16),
+        "the handoff tick is a frame wait"
     );
-    assert!(text.contains("opcode 0x37"), "{text}");
-    assert!(text.contains("pc 0xf47"), "{text}");
-    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
-    assert_eq!(machine.pc(), 0xf47, "a refused instruction does not advance");
+    assert!(machine.suspended(), "the title handoff suspends the machine");
+    assert_eq!(machine.pc(), 0xf47, "the handoff does not advance the pc");
+    let handoff = machine
+        .take_entry_handoff()
+        .expect("the title handoff is recorded");
+    assert_eq!(handoff.label, "title");
+    assert_eq!(handoff.kind, EntryKind::Title);
+    assert_eq!((handoff.name_id, handoff.name.as_str()), (2, "title"));
+    assert_eq!(handoff.pc, 0xf47);
     assert_eq!(machine.current_label(), Some(2), "the title marker executed");
     assert_eq!(machine.script_variable(0xa1), Some(ScriptValue::Integer(0)));
     assert_eq!(machine.script_variable(0xa2), Some(ScriptValue::Integer(0)));
@@ -3575,10 +3587,12 @@ fn bishop_bsx_title_reaches_the_single_byte_stop() {
     code[0xeff..0xf11].copy_from_slice(&mov18(3, 0xa1, 0, 0));
     code[0xf11..0xf23].copy_from_slice(&mov18(3, 0xa2, 0, 0));
     code[0xf23..0xf35].copy_from_slice(&mov18(3, 0, 0, 0xFFFF_FFFF));
-    code[0xf35..0xf47].copy_from_slice(&mov18(4, 1, 3, 2));
+    // The 4th mov is the retail bytes @0xf35: `0x12` source kind 1 (name),
+    // value 2 — `arg1 = name[2] title`, the measured `0x37` operand shape.
+    code[0xf35..0xf47].copy_from_slice(&mov18(4, 1, 1, 2));
     code[0xf47] = 0x37;
     let labels = [("boot", 0), ("title", 0xefa)];
-    let pack = build_program_with_tables(b"3.3", &code, &labels, &[], &variable_refs);
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["black", "warning", "title"], &variable_refs);
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
     machine
         .step(&mut host, InputFrame::default(), 4_096)
@@ -3610,16 +3624,23 @@ fn bishop_bsx_title_reaches_the_single_byte_stop() {
     assert_eq!(machine.script_variable(0xa1), Some(ScriptValue::Integer(0)));
     assert_eq!(machine.script_variable(0xa2), Some(ScriptValue::Integer(0)));
     assert_eq!(machine.script_variable(0), Some(ScriptValue::Integer(-1)));
-    assert_eq!(machine.script_argument(1), Some(ScriptValue::Integer(0)));
+    // The retail 4th mov stages `name[2] title` (bytes @0xf35, source kind 1).
+    assert_eq!(machine.script_argument(1), Some(ScriptValue::Name(2)));
 
-    let text = error_text(
-        &machine
-            .step(&mut host, InputFrame::default(), 1)
-            .expect_err("0x37 stays undecoded"),
-    );
-    assert!(text.contains("opcode 0x37"), "{text}");
-    assert!(text.contains("pc 0xf47"), "{text}");
-    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    // Refrozen by 02.10g (design §02.10.8.1): the entry-body `0x37` hands off
+    // and suspends the machine at the site; the evidence string below is
+    // unchanged and the assertion moved from "0x37 refused" to "0x37 handoff".
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 1)
+        .expect("the title body hands off at 0x37");
+    assert_eq!(yielded, VmYield::WaitUntil(host.now + 16));
+    assert!(machine.suspended());
+    assert_eq!(machine.pc(), 0xf47, "the handoff does not advance the pc");
+    let handoff = machine
+        .take_entry_handoff()
+        .expect("the title handoff is recorded");
+    assert_eq!((handoff.label.as_str(), handoff.name.as_str()), ("title", "title"));
+    assert_eq!(handoff.kind, EntryKind::Title);
     let reached = format!(
         "bishop_bsx_title_reaches={}:0x{:x}:0x{:02x}",
         "title",
@@ -3893,4 +3914,229 @@ fn bishop_bsx_command_names_its_measured_arguments() {
     assert!(text.contains("arg1 = name[0] `black`"), "{text}");
     assert!(text.contains("arg2 = 5"), "{text}");
     assert!(text.contains("different opcode space"), "{text}");
+}
+
+// ---- 02.10g: entry-body handoffs and the scene manager ---------------------
+
+/// The four entry bodies (`title`@+0x21, `opening`, `staffroll`, `map_main`)
+/// hand off by current label under the declared mapping, and a `0x37` inside a
+/// non-entry label keeps the 02.10f named stop. Offsets are fixture-local.
+fn entry_bodies_program() -> Vec<u8> {
+    let goto = |code: &mut Vec<u8>, at: usize, label: u32| {
+        code[at] = 0x03;
+        code[at + 1..at + 5].copy_from_slice(&label.to_le_bytes());
+    };
+    // boot (0x00): marker, goto title (operand patched below).
+    let mut code = marker(0);
+    code.extend([0x03, 0, 0, 0, 0]);
+    // title (0x0a): marker, staged name[0] "title", 0x37.
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    // opening (0x22): marker, staged name[1] "op", 0x37, goto prologue.
+    code.extend(marker(2));
+    code.extend(mov18(4, 1, 1, 1));
+    code.push(0x37);
+    let opening_goto = code.len();
+    code.extend([0x03, 0, 0, 0, 0]);
+    // prologue (0x3f): marker only.
+    code.extend(marker(3));
+    // staffroll (0x44): marker, staged name[2] "staffroll", 0x37 (body tail).
+    code.extend(marker(4));
+    code.extend(mov18(4, 1, 1, 2));
+    code.push(0x37);
+    // map_main (0x5c): marker, staged name[3] "custom map", 0x37, an 18-byte
+    // operator and a branch shape that must never execute (suspended).
+    code.extend(marker(5));
+    code.extend(mov18(4, 1, 1, 3));
+    code.push(0x37);
+    code.extend(operator_18(0x11));
+    code.extend([0x06, 0, 0, 0, 0]);
+    // eyecatch_l00 (0x86): marker, staged expression string, 0x37 (non-entry).
+    code.extend(marker(6));
+    code.extend(mov18(4, 1, 1, 4));
+    code.push(0x37);
+    goto(&mut code, 0x05, 1);
+    goto(&mut code, opening_goto, 3);
+    code
+}
+
+/// Anchor: an entry-body `0x37` hands off by its current label (design
+/// §02.10.8.1): `title` suspends the machine at the site, `opening` records a
+/// named skip and resumes past the one-byte command, `staffroll`/`map_main`
+/// record a named `Open` and stay suspended, and a `0x37` in a non-entry label
+/// keeps the named refusal (`SATD-bishop-entry-rewrite`).
+#[test]
+fn bishop_entry_bodies_hand_off_by_label() {
+    let labels = [
+        ("boot", 0x00),
+        ("title", 0x0a),
+        ("opening", 0x22),
+        ("prologue", 0x3f),
+        ("staffroll", 0x44),
+        ("map_main", 0x5c),
+        ("eyecatch_l00", 0x8b),
+    ];
+    let names = ["title", "op", "staffroll", "custom map", "is animeted #result , 1"];
+    let pack = build_program_with_tables(b"3.3", &entry_bodies_program(), &labels, &names, &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the boot script runs and the program opens");
+
+    // title: the body's 0x37 records the handoff and suspends the machine.
+    machine.enter("title").expect("enter title");
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 8)
+        .expect("the title body hands off");
+    assert_eq!(yielded, VmYield::WaitUntil(host.now + 16));
+    assert!(machine.suspended());
+    assert_eq!(machine.pc(), 0x21, "the handoff does not advance the pc");
+    assert_eq!(machine.current_label(), Some(1));
+    let title = machine
+        .take_entry_handoff()
+        .expect("the title handoff is recorded");
+    assert_eq!(
+        (title.label.as_str(), title.kind, title.name_id),
+        ("title", EntryKind::Title, 0)
+    );
+    assert_eq!((title.name.as_str(), title.pc), ("title", 0x21));
+    let mut scenes = SceneManager::new();
+    scenes.on_handoff(&mut machine, title).expect("title handoff applies");
+    assert_eq!(scenes.scene(), &Scene::Title, "title moves the scene to Title");
+    assert!(machine.suspended(), "the title body leaves the machine suspended");
+    // A suspended step executes nothing and does not fall into the next body.
+    let before = machine.pc();
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 8)
+            .expect("a suspended step is a frame wait"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    assert_eq!(machine.pc(), before);
+    assert_eq!(machine.current_label(), Some(1), "no other marker executes");
+
+    // opening: named skip, the machine resumes after the one-byte site and
+    // follows `0x03 goto prologue`.
+    machine.enter("opening").expect("enter opening");
+    machine
+        .step(&mut host, InputFrame::default(), 8)
+        .expect("the opening body hands off");
+    assert_eq!(machine.pc(), 0x39);
+    let opening = machine
+        .take_entry_handoff()
+        .expect("the opening handoff is recorded");
+    assert_eq!(opening.kind, EntryKind::Opening);
+    assert_eq!((opening.name_id, opening.name.as_str()), (1, "op"));
+    let mut scenes = SceneManager::new();
+    scenes
+        .on_handoff(&mut machine, opening)
+        .expect("opening handoff applies");
+    let diagnostic = scenes.diagnostics().join("\n");
+    assert!(diagnostic.contains("named skip"), "{diagnostic}");
+    assert!(diagnostic.contains("SATD-bishop-entry-rewrite"), "{diagnostic}");
+    assert!(!machine.suspended(), "the opening handoff resumes the machine");
+    assert_eq!(machine.pc(), 0x3a, "the pc advanced past the one-byte site");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 1)
+            .expect("the goto after the handoff runs"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), 0x3f, "the goto lands on the prologue marker");
+    machine
+        .step(&mut host, InputFrame::default(), 1)
+        .expect("the prologue marker executes");
+    assert_eq!(machine.current_label(), Some(3));
+
+    // staffroll: named Open, the machine stays suspended at the site.
+    machine.enter("staffroll").expect("enter staffroll");
+    machine
+        .step(&mut host, InputFrame::default(), 8)
+        .expect("the staffroll body hands off");
+    let staffroll = machine
+        .take_entry_handoff()
+        .expect("the staffroll handoff is recorded");
+    assert_eq!(staffroll.kind, EntryKind::Staffroll);
+    let mut scenes = SceneManager::new();
+    scenes
+        .on_handoff(&mut machine, staffroll)
+        .expect("staffroll handoff applies");
+    assert_eq!(scenes.scene(), &Scene::Boot, "no scene change for staffroll");
+    assert!(machine.suspended());
+    assert_eq!(machine.pc(), 0x5b);
+    let diagnostic = scenes.diagnostics().join("\n");
+    assert!(diagnostic.contains("staffroll"), "{diagnostic}");
+    assert!(diagnostic.contains("Open"), "{diagnostic}");
+
+    // A non-entry 0x37 site keeps the 02.10f named refusal (22 sites).
+    machine.enter("eyecatch_l00").expect("enter eyecatch_l00");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 8)
+            .expect_err("a non-entry 0x37 stays refused"),
+    );
+    assert!(text.contains("opcode 0x37"), "{text}");
+    assert!(text.contains("engine-command"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert!(!machine.suspended());
+}
+
+/// Anchor (negative): `map_main`'s entry body is `Open` in the minimal
+/// rewrite — the handoff is recorded by name, the machine stays suspended at
+/// the site (⊘ resume into the 18-byte operator and branch that follow) and a
+/// second take reports no handoff (`SATD-bishop-entry-rewrite`).
+#[test]
+fn bishop_map_main_entry_is_open() {
+    let mut code = marker(0);
+    code.extend([0x03, 0, 0, 0, 0]);
+    let map_main = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    code.extend(operator_18(0x11));
+    code.extend([0x06, 0, 0, 0, 0]);
+    code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
+    let labels = [("boot", 0), ("map_main", map_main as u32)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["custom map"], &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 4_096)
+        .expect("the boot script runs and the program opens");
+    machine
+        .step(&mut host, InputFrame::default(), 2)
+        .expect("the boot body jumps to map_main");
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 8)
+        .expect("the map_main body hands off");
+    assert_eq!(yielded, VmYield::WaitUntil(host.now + 16));
+    let site = machine.pc();
+    assert_eq!(site, map_main + 5 + 18);
+    let handoff = machine
+        .take_entry_handoff()
+        .expect("the map_main handoff is recorded");
+    assert_eq!(handoff.kind, EntryKind::MapMain);
+    assert_eq!(handoff.label, "map_main");
+    assert_eq!(handoff.name, "custom map");
+    assert!(
+        machine.take_entry_handoff().is_none(),
+        "a handoff is recorded once"
+    );
+    let mut scenes = SceneManager::new();
+    scenes
+        .on_handoff(&mut machine, handoff)
+        .expect("map_main handoff applies");
+    assert_eq!(scenes.scene(), &Scene::Boot, "map_main stays Open");
+    assert!(machine.suspended(), "the map_main body stays suspended");
+    let diagnostic = scenes.diagnostics().join("\n");
+    assert!(diagnostic.contains("map_main"), "{diagnostic}");
+    assert!(diagnostic.contains("Open"), "{diagnostic}");
+    assert!(diagnostic.contains("SATD-bishop-entry-rewrite"), "{diagnostic}");
+    assert!(
+        machine
+            .step(&mut host, InputFrame::default(), 8)
+            .expect("a suspended step is a frame wait")
+            == VmYield::WaitUntil(host.now + 16)
+    );
+    assert_eq!(machine.pc(), site, "the machine never resumes into the branch");
 }

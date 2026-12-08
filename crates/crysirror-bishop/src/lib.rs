@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod archive;
 pub mod bootstrap;
+pub mod entry;
 pub mod image;
 pub mod layout;
 pub mod save;

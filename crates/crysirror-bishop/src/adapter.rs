@@ -34,6 +34,7 @@
 //! state serialisation (`SATD-bishop-snapshot`): a snapshot that cannot restore
 //! the script state would be a save file that silently loses the game.
 
+use crate::entry::SceneManager;
 use crate::vm::{BOOT_ARCHIVE, CANVAS, Machine, PROFILE, SCRIPT_PACK};
 use anyhow::{Context, Result, ensure};
 use crysirror_core::{
@@ -61,7 +62,12 @@ pub use crate::vm::Config;
 
 /// One Bishop client.
 pub struct BishopVm {
+    /// The client this session's shared services are scoped to.
+    client: ClientId,
     machine: Machine,
+    /// The adapter-owned scene manager (design §02.10.8): entry-body handoffs,
+    /// the title scene and the Game/Blocked states.
+    scenes: SceneManager,
     /// The last failure, kept for [`diagnostics`](VmAdapter::diagnostics): the
     /// host boundary flattens the cause chain into one message.
     error: Option<String>,
@@ -75,7 +81,9 @@ impl BishopVm {
     /// misconfigured client fails here rather than on its first frame.
     pub fn new(client: ClientId, config: Config) -> Result<Self> {
         Ok(Self {
+            client,
             machine: Machine::new(client, config).context("Bishop session")?,
+            scenes: SceneManager::new(),
             error: None,
         })
     }
@@ -84,9 +92,21 @@ impl BishopVm {
         &self.machine
     }
 
+    /// The scene manager's state, for evidence and diagnostics.
+    pub fn scenes(&self) -> &SceneManager {
+        &self.scenes
+    }
+
     /// The last failure text, if the session failed.
     pub fn last_error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    /// Records a failure once and hands it to the host boundary.
+    fn fail(&mut self, error: anyhow::Error) -> Error {
+        let message = format!("{error:#}");
+        self.error = Some(message.clone());
+        Error::Io(message)
     }
 }
 
@@ -118,12 +138,15 @@ impl VmAdapter for BishopVm {
         instruction_budget: u32,
     ) -> crysirror_core::Result<VmYield> {
         match self.machine.step(host, input, instruction_budget) {
-            Ok(yielded) => Ok(yielded),
-            Err(error) => {
-                let message = format!("{error:#}");
-                self.error = Some(message.clone());
-                Err(Error::Io(message))
+            Ok(yielded) => {
+                if let Some(handoff) = self.machine.take_entry_handoff() {
+                    if let Err(error) = self.scenes.on_handoff(&mut self.machine, handoff) {
+                        return Err(self.fail(error));
+                    }
+                }
+                Ok(yielded)
             }
+            Err(error) => Err(self.fail(error)),
         }
     }
 
@@ -163,6 +186,7 @@ impl VmAdapter for BishopVm {
 
     fn diagnostics(&self) -> Vec<u8> {
         let machine = &self.machine;
+        let scenes = &self.scenes;
         let value = serde_json::json!({
             "engine": ENGINE_ID,
             "profile": PROFILE,
@@ -174,6 +198,15 @@ impl VmAdapter for BishopVm {
             "boot_chain": machine.boot_chain(),
             "pc": machine.pc(),
             "halted": machine.halted(),
+            "suspended": machine.suspended(),
+            "scene": match scenes.scene() {
+                crate::entry::Scene::Boot => "boot",
+                crate::entry::Scene::Title => "title",
+                crate::entry::Scene::Game => "game",
+                crate::entry::Scene::Blocked { .. } => "blocked",
+            },
+            "scene_handoffs": scenes.handoffs().len(),
+            "scene_diagnostics": scenes.diagnostics(),
             "error": self.error,
         });
         serde_json::to_vec(&value).unwrap_or_default()

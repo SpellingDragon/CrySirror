@@ -1,0 +1,179 @@
+// SPDX-License-Identifier: MIT
+//! The engine entry: the `0x37` entry-body handoff and the scene manager
+//! (design §02.10.8, 02.10g).
+//!
+//! ## What is declared, not observed
+//!
+//! `0x37`'s engine effect is not in the readable image (design §02.10.7): the
+//! command table and the name registry behind it are unreadable, so nothing
+//! here is an observed engine behaviour. Four of the 26 `0x37` sites end an
+//! **engine-entry body** — `title`@0xf47, `opening`@0x118f,
+//! `staffroll`@0x2555, `map_main`@0x514a — and those four hand off to this
+//! adapter-owned scene manager under a declared mapping
+//! (`SATD-bishop-entry-rewrite`). The other 22 sites stage expression strings
+//! inside `eyecatch_*` blocks and keep their named refusal in the VM
+//! (`SATD-bishop-bsx-semantics`).
+//!
+//! The handoff key is the **current label name**, the same label-name seam
+//! [`Machine::enter`] uses for engine entries; the staged name operand is
+//! copied into the record as evidence but does not drive the transition.
+//!
+//! | Entry body | Site shape | Scene-manager action |
+//! |---|---|---|
+//! | `title` | last instruction of the body | machine suspended at the site → [`Scene::Title`] |
+//! | `opening` | followed by `0x03 goto prologue(17)` | named skip, [`Machine::advance_past_handoff`], the machine continues |
+//! | `staffroll` | last instruction of the body | named `Open` (the staff-roll scene is not in the minimal rewrite); the machine stays suspended |
+//! | `map_main` | followed by an 18-byte operator and a branch | named `Open`; the machine stays suspended |
+//!
+//! ## Scene state machine
+//!
+//! `Boot` → (a `title` handoff) `Title` → (confirming 开始) `Game` → (a VM
+//! stop) `Blocked { message }`. `Blocked` keeps the session alive and records
+//! the stop for the adapter to draw through the shared text surface; it never
+//! kills the session and never returns nothing. The scene manager is an engine
+//! entry controller, not a script-side unit: it adds no `LoadExScript`
+//! registry entry and changes neither `boot_chain` nor `units()`.
+
+use crate::vm::Machine;
+use anyhow::{Result, ensure};
+
+/// The four engine-entry bodies `0x37` may hand off, by current label name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Title,
+    Opening,
+    Staffroll,
+    MapMain,
+}
+
+impl EntryKind {
+    /// The entry kind a current label name belongs to, if any.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label {
+            "title" => Some(Self::Title),
+            "opening" => Some(Self::Opening),
+            "staffroll" => Some(Self::Staffroll),
+            "map_main" => Some(Self::MapMain),
+            _ => None,
+        }
+    }
+}
+
+/// One recorded entry-body handoff.
+///
+/// `pc` is the `0x37` site the machine suspended at; `name_id`/`name` are the
+/// staged operand copied verbatim (evidence, not the entry key).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryHandoff {
+    pub label: String,
+    pub kind: EntryKind,
+    pub name_id: u32,
+    pub name: String,
+    pub pc: usize,
+}
+
+/// The scene manager's state (design §02.10.8.2).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum Scene {
+    #[default]
+    Boot,
+    Title,
+    Game,
+    /// A VM stop in the Game scene: the message is drawn through the shared
+    /// text surface and kept for diagnostics; the session stays alive.
+    Blocked { message: String },
+}
+
+/// The adapter-owned scene manager.
+#[derive(Debug, Default)]
+pub struct SceneManager {
+    scene: Scene,
+    handoffs: Vec<EntryHandoff>,
+    diagnostics: Vec<String>,
+}
+
+impl SceneManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Applies one entry-body handoff to the machine and the scene state.
+    ///
+    /// `title` moves the scene to [`Scene::Title`] and leaves the machine
+    /// suspended (`take_entry_handoff` only consumed the record). `opening`
+    /// records the named skip and resumes the machine past the one-byte site.
+    /// `staffroll`/`map_main` record the named `Open` and leave the machine
+    /// suspended: those scenes are not in the minimal rewrite, and resuming
+    /// would fall into an unrelated label body.
+    pub fn on_handoff(&mut self, machine: &mut Machine, handoff: EntryHandoff) -> Result<()> {
+        match handoff.kind {
+            EntryKind::Title => {
+                self.scene = Scene::Title;
+            }
+            EntryKind::Opening => {
+                self.diagnostics.push(format!(
+                    "entry handoff `opening`@0x{:x}: named skip, the machine resumes after the \
+                     site (SATD-bishop-entry-rewrite)",
+                    handoff.pc
+                ));
+                machine.advance_past_handoff()?;
+            }
+            EntryKind::Staffroll | EntryKind::MapMain => {
+                let label = handoff.label.clone();
+                self.diagnostics.push(format!(
+                    "entry handoff `{label}`@0x{:x}: the {label} scene stays Open in the minimal \
+                     rewrite; the machine stays suspended at the site \
+                     (SATD-bishop-entry-rewrite)",
+                    handoff.pc
+                ));
+            }
+        }
+        self.handoffs.push(handoff);
+        Ok(())
+    }
+
+    /// Confirms 开始 on the title menu: enters the Game scene at `prologue`.
+    ///
+    /// The start label is the label-name seam: `opening` ends in
+    /// `0x03 goto prologue(17)`, and `prologue` runs implemented operations up
+    /// to `0x03 goto main(18)`, so `prologue` is the minimal game entry
+    /// (`SATD-bishop-entry-rewrite`).
+    pub fn start_game(&mut self, machine: &mut Machine) -> Result<()> {
+        ensure!(
+            matches!(self.scene, Scene::Title),
+            "Bishop scene manager cannot start the game from {:?}; the start item belongs to the \
+             Title scene (SATD-bishop-entry-rewrite)",
+            self.scene
+        );
+        machine.enter("prologue")?;
+        self.scene = Scene::Game;
+        Ok(())
+    }
+
+    /// Converts a VM stop in the Game scene into a visible `Blocked` state.
+    pub fn note_game_stop(&mut self, message: String) -> Result<()> {
+        ensure!(
+            matches!(self.scene, Scene::Game),
+            "Bishop scene manager notes a game stop only in the Game scene, not {:?} \
+             (SATD-bishop-title-scene)",
+            self.scene
+        );
+        self.diagnostics.push(message.clone());
+        self.scene = Scene::Blocked { message };
+        Ok(())
+    }
+
+    pub fn scene(&self) -> &Scene {
+        &self.scene
+    }
+
+    /// The recorded entry-body handoffs, in execution order.
+    pub fn handoffs(&self) -> &[EntryHandoff] {
+        &self.handoffs
+    }
+
+    /// The scene-level diagnostics, in order.
+    pub fn diagnostics(&self) -> &[String] {
+        &self.diagnostics
+    }
+}

@@ -355,10 +355,10 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
 | Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand; the compact commands `0x1E` (start the named object's mounted keyframe track), `0x27`/`0x35` (wait their second argument in frames of the active track's clock) under the declared mapping below | 已落地 |
-| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; `0x37` is the entry-body tail form noted below), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
 | Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
-| Machine anchor | `bishop_bsx_boot_reaches=title:0xf47:0x37` (the retail `boot` body executes its five commands, falls through `boot_end` into the `title` body, and stops at `0x37`); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, stop at `0x37`) | ✅ tests |
-| Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`) | ❓ `SATD-bishop-subset-arrival` |
+| Machine anchor | `bishop_bsx_boot_reaches=title:0xf47:0x37` (the retail `boot` body executes its five commands, falls through `boot_end` into the `title` body, and reaches the `0x37` handoff); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, `0x37` handoff). 02.10g refroze both assertions from "0x37 refused" to "0x37 handoff"; the strings are unchanged | ✅ tests |
+| Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`); the four entry-body `0x37` sites hand off by current label name (`entry::SceneManager`, design §02.10.8) | ❓ `SATD-bishop-subset-arrival`, `SATD-bishop-entry-rewrite` |
 | Record seam | the Enigma 0x48-byte record program is not `data/bsxx.dat`; it is installed through `Machine::with_record_program`, and no production boot feeds it | ✅ two-VM split (design §02.10.6) |
 
 The label/offset operands are decoded, validated and exposed as graph facts
@@ -432,11 +432,13 @@ timeline's 150 frames. The machine exposes the per-frame `opacity`/`pos`
 samples ([`vm::EyecatchPlayback`](../../crates/crysirror-bishop/src/vm.rs)) and
 mounts the decoded tracks through `Machine::mount_eyecatch`; no visual is
 fabricated (the shared `Visual` enum has no solid/alpha rectangle). `0x37`
-stays the named stop: its name operand is the entry the block belongs to, but
-no effect is decoded and the command table that would tell the engine what to
-do with it remains outside the readable image. What stays undeclared: what the
-leading integers select, why two wait opcodes exist, and how the sampled
-opacity/position reach a screen — all under `SATD-bishop-bsx-semantics`.
+keeps no decoded effect: the command table that would tell the engine what to
+do with it remains outside the readable image. The four engine-entry-body
+sites hand off to the adapter scene manager as a declared rewrite (next
+section, `SATD-bishop-entry-rewrite`); the other 22 sites stay the named stop.
+What stays undeclared: what the leading integers select, why two wait opcodes
+exist, and how the sampled opacity/position reach a screen — all under
+`SATD-bishop-bsx-semantics`.
 
 The retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`; the
 `0x08 boot_end` guard; `0x1e(name[0] black, 1); 0x27(1, 5);
@@ -447,6 +449,33 @@ The retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`; the
 (fps 29.97, frames 0–150, opacity 0 → 100), which is where the boot body's
 `150` also appears — the declared mapping acts on that pointer: `0x35(0,150)`
 waits the same 150 frames on the mounted track's clock.
+
+### Engine entry handoff (declared rewrite, 02.10g)
+
+The `0x37` engine effect is unreadable, so the four entry-body sites hand off
+to the adapter-owned scene manager under a **declared rewrite**
+(`SATD-bishop-entry-rewrite`): the handoff key is the machine's current label
+name, the staged name operand is recorded but does not drive the transition,
+and nothing here is an observed engine behaviour.
+
+| Entry-body site | Site shape | Scene-manager action |
+| --- | --- | --- |
+| `title`@0xf47 | last instruction of the body; next is the `opening` marker | the machine suspends at the site (pc does not advance, suspended steps are frame waits) and the scene becomes `title` |
+| `opening`@0x118f | followed by `0x03 goto prologue(17)` | named skip; the machine advances past the one-byte command and continues |
+| `staffroll`@0x2555 | last instruction of the body | named `Open`; the machine stays suspended |
+| `map_main`@0x514a | followed by an 18-byte operator and a branch | named `Open`; the machine stays suspended |
+
+The other 22 `0x37` sites (expression strings in `eyecatch_*` blocks) keep
+the named stop. The seams are `entry::{EntryKind, EntryHandoff, Scene,
+SceneManager}` and `Machine::{take_entry_handoff, suspended,
+advance_past_handoff}`; the scene state machine is `Boot → Title → Game →
+Blocked { message }`. 开始 (the title menu's start item) enters the game at
+`Machine::enter("prologue")`: `opening` ends in `0x03 goto prologue(17)` and
+`prologue` runs implemented operations up to `0x03 goto main(18)`, whose first
+`0x1B` stops by name (`SATD-bishop-bsx-semantics`). The entry-rewrite state
+machine is an engine-entry controller, not a script unit: it adds no
+`LoadExScript` registry entry and changes neither the boot chain nor
+`units()`.
 
 ### Script opcodes
 

@@ -488,15 +488,57 @@ plays). [`vm::EyecatchPlayback`](src/vm.rs) exposes the per-frame
 names a `define.bsa` mount. What stays undeclared: what the leading integers
 select, why two wait opcodes exist, and how the samples reach a screen (the
 shared `Visual` enum has no solid/alpha rectangle, so nothing is fabricated).
-`0x37` (26 sites, one name argument, the entry-body tail) stays the named
-stop: the name operand is the entry the block belongs to, but no effect is
-decoded.
+`0x37` (26 sites, one name argument, the entry-body tail) has no decoded
+effect. The four engine-entry-body sites (`title`@0xf47, `opening`@0x118f,
+`staffroll`@0x2555, `map_main`@0x514a) hand off to the adapter scene manager
+under the declared rewrite (`SATD-bishop-entry-rewrite`); the other 22 sites
+(expression strings inside `eyecatch_*` blocks) stay the named stop.
 
 **Retire when.** The compact command table and the operator result model are
 proven from the interpreter (or a licensed run), the declared
 `0x1E`/`0x27`/`0x35` mapping is either confirmed or replaced by the interpreter's
 command table, and each named refusal becomes an evaluated effect with a
 fixture anchor.
+
+## SATD-bishop-entry-rewrite — declared 0x37 entry-body handoff and scene manager
+
+**Scope.** [`entry`](src/entry.rs) (`EntryKind`, `EntryHandoff`,
+`SceneManager`) and the `0x37` seam in [`vm::Machine`](src/vm.rs)
+(`exec_entry_handoff`, `take_entry_handoff`, `suspended`,
+`advance_past_handoff`).
+
+**Evidence and the declared mapping.** `0x37`'s engine effect is unreadable:
+the command table and name registry behind it are not in the readable image
+(§02.10.7: 2.9 MB all-zero dark zone, 210 dumps with zero hits; the
+title/opening engine start functions are not locatable in readable code
+sections). Four of the 26 sites are the last instruction of an engine-entry
+body (`title`@0xf47, `opening`@0x118f, `staffroll`@0x2555, `map_main`@0x514a,
+§02.10.7 site table), and they hand off to the adapter-owned scene manager
+under an owner ruling (2026-12-08, design §02.10.8). **This is a declared
+rewrite, not an observed effect**: the handoff key is the current label name
+(the same label-name seam `Machine::enter` uses), the staged name operand is
+copied into the record as evidence but does not drive the transition, and
+nothing here claims the retail engine would route these labels this way.
+`title` suspends the machine at the site (the next instruction belongs to the
+`opening` body); `opening` records a named skip and resumes past the one-byte
+command (its body continues with `0x03 goto prologue(17)`); `staffroll` and
+`map_main` record a named `Open` and never resume (their scenes are not in the
+minimal rewrite). The other 22 sites keep the `SATD-bishop-bsx-semantics`
+named refusal. The 02.10f negative anchor's fixture moves to a non-entry site
+in the 02.10g anchor (`bishop_entry_bodies_hand_off_by_label` pins both
+sides); the two historical evidence tests keep their strings
+(`title:0xf47:0x37`) and only their assertion moved from "0x37 refused" to
+"0x37 handoff".
+
+**Open.** The retail engine's own entry selection and the `0x37` effect stay
+undecoded; the scene state machine (Boot→Title→Game/Blocked) is the adapter's
+own and no cross-scene behaviour is claimed. When a licensed run or a PlayDRM
+unpack makes the entry functions readable, the rewrite gives way to the
+original bodies (design §02.10.4 priority unchanged).
+
+**Retire when.** The engine-entry start functions or the `0x37` command table
+are recovered, the handoff becomes an observed mapping, and the entry bodies
+execute natively.
 
 ## SATD-bishop-native-calls
 

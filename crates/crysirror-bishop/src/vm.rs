@@ -94,7 +94,10 @@
 //!   on it (`title` → `title`, `opening` → `op`, `staffroll` → `staffroll`,
 //!   `map_main` → `custom map`) and the `eyecatch_*` blocks use expression
 //!   strings (`is animeted #result , 1`, `random bg`, `ActionType1`). No
-//!   effect is decoded, so it stays the named stop.
+//!   effect is decoded. The four entry-body sites hand off to the adapter
+//!   scene manager under the declared mapping of design §02.10.8
+//!   ([`crate::entry`], `SATD-bishop-entry-rewrite`); the other 22 sites stay
+//!   the named stop.
 //! - every other opcode is refused by name with its code offset and the
 //!   `SATD-bishop-bsx-semantics` key: the other 18-byte operators
 //!   (`0x0C`–`0x11`/`0x13`–`0x19`/`0x3A`–`0x3C`), `0x1A`–`0x1C`/`0x3D`, the
@@ -259,6 +262,7 @@
 //! `SATD-bishop-unit-entries`/`-parameters`/`-input` the rewrite's provisional
 //! entry surface.
 
+use crate::entry::{EntryHandoff, EntryKind};
 use crate::image::EyecatchTimeline;
 use crate::script::{BsxInstruction, BsxLabel, BsxProgram, MARKER};
 use crate::units::{UNITS, Unit, Units};
@@ -393,7 +397,7 @@ const SCRIPT_ARGUMENT_REGISTERS: usize = 4;
 
 /// The frame clock declared for `0x27`/`0x35` waits when no timeline plays.
 /// It is the machine's own tick constant, not an observed engine rate.
-const FRAME_MS: u64 = 16;
+pub const FRAME_MS: u64 = 16;
 
 /// One `0x1E` playback: the named object's animation track.
 ///
@@ -495,6 +499,10 @@ const SCRIPT_JUMP: u8 = 0x04;
 /// 18-byte operator family that produces their condition is decoded.
 const SCRIPT_TRUE_JUMP: u8 = 0x05;
 const SCRIPT_FALSE_JUMP: u8 = 0x06;
+/// `0x37 <name>`: the entry-body tail. The four engine-entry bodies hand off
+/// to the adapter scene manager (design §02.10.8, `crate::entry`); every
+/// other site stays the named stop.
+const SCRIPT_ENTRY_COMMAND: u8 = 0x37;
 /// Safety valve on the return stack, not a claim about the engine: a script
 /// that recurses this deep is treated as a defect instead of exhausting memory.
 const RETURN_STACK_LIMIT: usize = 65_536;
@@ -550,6 +558,19 @@ pub struct Machine {
     eyecatch: Option<EyecatchPlayback>,
     /// The last `0x27`/`0x35` frame wait the script executed, for evidence.
     last_wait: Option<FrameWait>,
+    /// The entry-body `0x37` handoff recorded by the last step (02.10g): the
+    /// current label names the entry body and the machine suspends at the
+    /// site. Taken by the adapter's scene manager through
+    /// [`Machine::take_entry_handoff`].
+    handoff: Option<EntryHandoff>,
+    /// The site of the recorded handoff, retained after the record is taken so
+    /// [`Machine::advance_past_handoff`] can move the pc past the one-byte
+    /// command.
+    handoff_pc: Option<usize>,
+    /// True from an entry-body handoff until [`Machine::advance_past_handoff`]
+    /// or [`Machine::enter`]: the machine executes nothing and each step is a
+    /// frame wait (`SATD-bishop-entry-rewrite`).
+    suspended: bool,
 }
 
 impl Machine {
@@ -584,6 +605,9 @@ impl Machine {
             eyecatch_tracks: BTreeMap::new(),
             eyecatch: None,
             last_wait: None,
+            handoff: None,
+            handoff_pc: None,
+            suspended: false,
         })
     }
 
@@ -713,9 +737,59 @@ impl Machine {
         self.pc = label.code_offset as usize;
         self.halted = false;
         self.current_label = Some(label.id);
+        self.handoff = None;
+        self.handoff_pc = None;
+        self.suspended = false;
         // A fresh engine entry has no caller to return to.
         self.return_stack.clear();
         Ok(label.id)
+    }
+
+    /// Takes the entry-body handoff the last step recorded (02.10g), if any.
+    ///
+    /// The machine keeps the recorded site until [`Machine::advance_past_handoff`]
+    /// or [`Machine::enter`], so taking the record does not resume anything.
+    pub fn take_entry_handoff(&mut self) -> Option<EntryHandoff> {
+        self.handoff.take()
+    }
+
+    /// Whether an entry-body handoff suspended the machine at its site
+    /// (`SATD-bishop-entry-rewrite`).
+    pub fn suspended(&self) -> bool {
+        self.suspended
+    }
+
+    /// Resumes after a recorded handoff: clears the suspension and moves the
+    /// pc past the one-byte `0x37` command.
+    ///
+    /// Only the `opening` entry continues (design §02.10.8.1: its body is
+    /// followed by `0x03 goto prologue(17)`); `title`/`staffroll`/`map_main`
+    /// leave the machine suspended, because resuming would execute an
+    /// unrelated body.
+    pub fn advance_past_handoff(&mut self) -> Result<()> {
+        let Some(pc) = self.handoff_pc else {
+            bail!(
+                "Bishop machine has no recorded entry handoff to advance past (SATD-bishop-entry-rewrite)"
+            );
+        };
+        let program = self.program.as_deref().context(
+            "Bishop machine has no BSXScript program to advance the handoff in (SATD-bishop-entry-rewrite)",
+        )?;
+        let Some(instruction) = program.instruction_at(pc as u32) else {
+            bail!(
+                "Bishop BSXScript handoff site 0x{pc:x} is not an instruction boundary (SATD-bishop-entry-rewrite)"
+            );
+        };
+        ensure!(
+            instruction.op == SCRIPT_ENTRY_COMMAND,
+            "Bishop BSXScript handoff site 0x{pc:x} holds opcode 0x{:02x}, not the 0x37 entry command (SATD-bishop-entry-rewrite)",
+            instruction.op
+        );
+        self.pc = pc + instruction.length as usize;
+        self.suspended = false;
+        self.handoff = None;
+        self.handoff_pc = None;
+        Ok(())
     }
 
     pub fn halted(&self) -> bool {
@@ -752,6 +826,12 @@ impl Machine {
     ) -> Result<VmYield> {
         if self.halted {
             return Ok(VmYield::Halted);
+        }
+        // An entry-body handoff suspends the machine at the `0x37` site: the
+        // pc does not advance and no instruction (not even the next label's
+        // marker) executes (`SATD-bishop-entry-rewrite`).
+        if self.suspended {
+            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
         // The rewritten units consume the owner tick: timed window expiry
         // first, then pointer input into a scroll-offset event. Before boot no
@@ -852,10 +932,12 @@ impl Machine {
     /// [`Machine::current_label`]), the `0x12` mov (writes the typed
     /// destination file, see [`ScriptStore`]), the `0x08` guard (enters the
     /// block it precedes; see [`Machine::exec_guard`]), the transfers
-    /// `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump), and the compact
+    /// `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump), the compact
     /// commands `0x1E` (start the named object's animation track) and
-    /// `0x27`/`0x35` (frame waits) under the module's declared mapping. The
-    /// remaining commands are refused by name with their measured argument
+    /// `0x27`/`0x35` (frame waits) under the module's declared mapping, and
+    /// `0x37` inside the four engine-entry bodies as a recorded handoff that
+    /// suspends the machine (`crate::entry`, `SATD-bishop-entry-rewrite`).
+    /// The remaining commands are refused by name with their measured argument
     /// registers. Every other opcode stops here by name with its code offset
     /// and `SATD-bishop-bsx-semantics`; a refused instruction does not advance
     /// the program counter.
@@ -900,6 +982,13 @@ impl Machine {
                 SCRIPT_JUMP => self.exec_jump(program, instruction)?,
                 0x1E => self.exec_eyecatch_start(program, instruction, now)?,
                 0x27 | 0x35 => return self.exec_frame_wait(program, instruction, now),
+                SCRIPT_ENTRY_COMMAND => {
+                    if self.entry_body_site(program, instruction.offset as usize) {
+                        self.exec_entry_handoff(program, instruction)?;
+                        return Ok(VmYield::WaitUntil(now + FRAME_MS));
+                    }
+                    return Err(unproven_instruction(program, instruction, &self.script));
+                }
                 _ => return Err(unproven_instruction(program, instruction, &self.script)),
             }
             spent += 1;
@@ -1004,6 +1093,74 @@ impl Machine {
         });
         self.pc += instruction.length as usize;
         Ok(VmYield::WaitUntil(until_ms))
+    }
+
+    /// Whether this instruction sits inside an engine-entry label's body: the
+    /// current label names one of the four entry bodies (`title`, `opening`,
+    /// `staffroll`, `map_main`) and the site lies between that label's marker
+    /// and the next label entry. A `0x37` anywhere else keeps the named
+    /// refusal of the compact engine-command family.
+    fn entry_body_site(&self, program: &BsxProgram, pc: usize) -> bool {
+        let Some(label) = self.current_label.and_then(|id| program.label(id)) else {
+            return false;
+        };
+        if EntryKind::from_label(&label.name).is_none() {
+            return false;
+        }
+        let start = label.code_offset as usize;
+        let end = program
+            .labels()
+            .iter()
+            .map(|candidate| candidate.code_offset as usize)
+            .filter(|offset| *offset > start)
+            .min()
+            .unwrap_or_else(|| program.code().len());
+        (start..end).contains(&pc)
+    }
+
+    /// Records the entry-body handoff and suspends the machine at the site
+    /// (design §02.10.8.1).
+    ///
+    /// The handoff key is the current label name. The staged name operand is
+    /// measured at all 26 sites (a descriptor 2/3 name) and is copied into the
+    /// record as evidence; it does not drive the transition — `0x37`'s engine
+    /// effect stays unreadable (`SATD-bishop-entry-rewrite`).
+    fn exec_entry_handoff(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let label = self
+            .current_label
+            .and_then(|id| program.label(id))
+            .expect("the caller resolved the entry-body label");
+        let kind = EntryKind::from_label(&label.name).expect("the caller resolved the entry kind");
+        let argument = self.argument_register(instruction, 1)?;
+        let ScriptValue::Name(name_id) = argument else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x37 stages {}, not the descriptor 2/3 name every site stages; the handoff records the staged name (SATD-bishop-entry-rewrite)",
+                instruction.offset,
+                argument_text(program, argument)
+            );
+        };
+        let Some(name) = program.name(name_id) else {
+            bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x37 names object {name_id}, outside the {}-entry descriptor 2/3 table (SATD-bishop-entry-rewrite)",
+                instruction.offset,
+                program.names().len()
+            );
+        };
+        let pc = instruction.offset as usize;
+        self.handoff = Some(EntryHandoff {
+            label: label.name.clone(),
+            kind,
+            name_id,
+            name: name.to_string(),
+            pc,
+        });
+        self.handoff_pc = Some(pc);
+        self.suspended = true;
+        Ok(())
     }
 
     /// The `arg1..arg2` argument registers a compact command consumes.
