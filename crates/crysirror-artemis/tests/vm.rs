@@ -272,6 +272,10 @@ struct Host {
     clock: std::cell::Cell<u64>,
     /// The synthetic font worker the `fontinit` records load through.
     fonts: Arc<Mutex<TestFontState>>,
+    /// `Some(error)` makes every play preparation receipt fail with that
+    /// error, proving how the adapter treats the shared engine's named
+    /// outcomes (decode failures vs a superseded intent).
+    audio_prep_fail: Option<String>,
 }
 
 /// The host clock worker the `var system="unixtime"` tag samples.
@@ -511,6 +515,13 @@ impl HostServices for Host {
     ) -> crysirror_core::Result<AudioPreparation> {
         assert_eq!(ticket, 12);
         self.log.record("audio_preparation");
+        if let Some(error) = &self.audio_prep_fail {
+            return Ok(AudioPreparation {
+                channel: 0,
+                phase: AudioPreparePhase::Failed,
+                error: Some(error.clone()),
+            });
+        }
         Ok(AudioPreparation {
             channel: 0,
             phase: AudioPreparePhase::Ready,
@@ -576,6 +587,7 @@ fn host() -> Host {
         step_ms: std::cell::Cell::new(0),
         clock: std::cell::Cell::new(NOW),
         fonts: Arc::default(),
+        audio_prep_fail: None,
     }
 }
 
@@ -1866,6 +1878,42 @@ fn test_vm_audio_fade_before_the_voice_waits_for_the_play() {
         play < fade,
         "the ramp must follow the publication it ramps: {calls:?}"
     );
+}
+
+/// A play preparation the shared engine superseded drops quietly: a newer
+/// request on the channel wins (the native order), the replaced voice never
+/// starts, and the adapter does not turn the receipt into a game error.
+#[test]
+fn test_vm_audio_superseded_preparation_is_dropped_not_failed() {
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\" gain=500]\n[stop]\n");
+    let mut host = host();
+    host.audio_prep_fail = Some("channel preparation superseded or stopped".to_string());
+    for _ in 0..3 {
+        machine
+            .step(&mut host, Default::default(), 64)
+            .expect("a superseded preparation is not a game error");
+    }
+    let calls = host.log.calls();
+    assert!(
+        calls.iter().any(|call| call == "audio_preparation"),
+        "the preparation was polled before it was dropped: {calls:?}"
+    );
+}
+
+/// A genuine preparation failure keeps its named error: only the shared
+/// engine's supersession receipt is benign.
+#[test]
+fn test_vm_audio_failed_preparation_is_named() {
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\" gain=500]\n[stop]\n");
+    let mut host = host();
+    host.audio_prep_fail = Some("decoder exploded".to_string());
+    let error = (0..3)
+        .find_map(|_| machine.step(&mut host, Default::default(), 64).err())
+        .expect("a real preparation failure stays an error");
+    let text = format!("{error:#}");
+    assert!(text.contains("decoder exploded"), "{text}");
 }
 
 /// `sfade`'s vocabulary is the two literals its body reads; `pan` belongs to

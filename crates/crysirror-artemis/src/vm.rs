@@ -5879,11 +5879,30 @@ impl Machine {
                             continue;
                         }
                         AudioPreparePhase::Failed => {
+                            let error = receipt
+                                .error
+                                .unwrap_or_else(|| "no error recorded".into());
+                            // A later request on this channel replaced the
+                            // play's preparation; the shared engine reports
+                            // the replaced intent as this receipt
+                            // (`channel_async.rs` "channel preparation
+                            // superseded or stopped"). The native lets the
+                            // newest request win and the replaced voice never
+                            // starts, so the entry is dropped without an error.
+                            if error.contains("superseded or stopped") {
+                                log::debug!(
+                                    target: "crysirror_artemis",
+                                    "audio preparation on channel {} was superseded by a \
+                                     later request; the replaced voice never starts",
+                                    pending.channel
+                                );
+                                self.pending_audio.remove(index);
+                                continue;
+                            }
                             self.pending_audio.remove(index);
                             bail!(
-                                "audio resource preparation failed on channel {}: {}",
-                                pending.channel,
-                                receipt.error.unwrap_or_else(|| "no error recorded".into())
+                                "audio resource preparation failed on channel {}: {error}",
+                                pending.channel
                             );
                         }
                         AudioPreparePhase::Ready => {
@@ -5923,11 +5942,25 @@ impl Machine {
                             continue;
                         }
                         AudioPreparePhase::Failed => {
+                            let error = receipt
+                                .error
+                                .unwrap_or_else(|| "no error recorded".into());
+                            // The same supersession receipt as the resource
+                            // stage: the replaced play never starts.
+                            if error.contains("superseded or stopped") {
+                                log::debug!(
+                                    target: "crysirror_artemis",
+                                    "audio publication on channel {} was superseded by a \
+                                     later request; the replaced voice never starts",
+                                    pending.channel
+                                );
+                                self.pending_audio.remove(index);
+                                continue;
+                            }
                             self.pending_audio.remove(index);
                             bail!(
-                                "audio publication failed on channel {}: {}",
-                                pending.channel,
-                                receipt.error.unwrap_or_else(|| "no error recorded".into())
+                                "audio publication failed on channel {}: {error}",
+                                pending.channel
                             );
                         }
                         AudioPreparePhase::Ready => {
