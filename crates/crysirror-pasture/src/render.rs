@@ -229,6 +229,26 @@ pub const DATA_TEXT_SITES: &[TextSite] = &[
         name: "settings-volume-value",
         rva: 0x30635,
     },
+    TextSite {
+        name: "item-screen-title",
+        rva: 0x15930,
+    },
+    TextSite {
+        name: "item-cell-count",
+        rva: 0x15d35,
+    },
+    TextSite {
+        name: "item-record-name",
+        rva: 0x15e82,
+    },
+    TextSite {
+        name: "item-record-description",
+        rva: 0x15ed6,
+    },
+    TextSite {
+        name: "item-record-effect",
+        rva: 0x15f2a,
+    },
 ];
 
 /// Resolve one DATA-screen text draw site the same way [`text_site`] resolves

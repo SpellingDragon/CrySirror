@@ -28,8 +28,8 @@ use crysirror_pasture::{
     adapter::{Screen, Screens},
     data::{self, SystemTable},
     game::{
-        self, CommandDispatch, CommandItem, CommandBar, GameScreen, HIGHLIGHT_SEGMENT,
-        ICON_SEGMENT, ITEMS, SITE,
+        self, CommandDispatch, CommandItem, CommandBar, GameScreen, ItemScreen, ItemSlot,
+        HIGHLIGHT_SEGMENT, ICON_SEGMENT, ITEMS, SITE,
     },
     render::{NATIVE_FACE, PicTable, Scene},
     rules::{self, CountingHook, GameState},
@@ -62,6 +62,20 @@ const TRSTR_SIZE: usize = 0x100;
 /// The relocation section the pool scan reads; a zero-size table terminates it.
 const RELOC_VA: u32 = 0x78000;
 const RELOC_SIZE: usize = 0x10;
+
+/// The item box's pool ids in draw order: the screen title (`0x4a348c` entry 1)
+/// then the eleven recovered record names.
+const ITEM_POOL_IDS: [u32; 12] = [
+    game::TITLE_POOL_ID,
+    0x4CF94, 0x4D014, 0x4D088, 0x4D0E0, 0x4D144, 0x4D1E0, 0x4D25C, 0x4D2C0, 0x4D328, 0x4D378,
+    0x4D3F4,
+];
+
+/// One fixture placeholder for `ITEM_POOL_IDS`; the units are escapes, never
+/// game text.
+fn item_placeholder(index: usize) -> String {
+    format!("\u{3042}\u{3044}i{index}")
+}
 
 /// The label-table pool ids the DATA screen references (pointer VA minus the
 /// image base; `0x4a2eac` table).
@@ -143,6 +157,10 @@ fn pe_with_labels() -> Vec<u8> {
     // One placeholder per label id. The units are escapes, never game text.
     for (index, id) in LABEL_IDS.iter().enumerate() {
         let text = format!("\u{3042}\u{3044}{index}");
+        put_segment(&mut image, *id, &text);
+    }
+    for (index, id) in ITEM_POOL_IDS.iter().enumerate() {
+        let text = item_placeholder(index);
         put_segment(&mut image, *id, &text);
     }
     image
@@ -240,6 +258,9 @@ impl Host {
     fn with_assets() -> Self {
         let mut files = BTreeMap::new();
         files.insert("pic/menu/map.tad".to_owned(), tad(5, 13));
+        // `pic\menu\item.tad` (literal RVA `0x763bc`): the panel plus the two
+        // cell frames the item body draws.
+        files.insert("pic/menu/item.tad".to_owned(), tad(7, 3));
         Self {
             files,
             ..Self::default()
@@ -367,6 +388,20 @@ fn text_visual(command: &Command) -> (u32, crysirror_core::state::TextRun) {
         },
         other => panic!("expected a put-visual, got {other:?}"),
     }
+}
+
+/// Every text run of one command batch, in draw order.
+fn text_runs(batch: &[Command]) -> Vec<String> {
+    batch
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some(run.text.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
 }
 
 fn synthetic_system() -> Vec<u8> {
@@ -629,9 +664,9 @@ fn pasture_game_menu_unknown_item_fails_by_name() {
         assert_eq!(CommandItem::from_index(index).unwrap().index(), index);
     }
 
-    // Slots 0–3 open screens whose objects are unrecovered: a named `Open`
-    // with the state they store and the dispatch address range.
-    for index in 0..4 {
+    // Slots 0, 2 and 3 open screens whose objects are unrecovered: a named
+    // `Open` with the state they store and the dispatch address range.
+    for index in [0, 2, 3] {
         let error = CommandItem::from_index(index)
             .unwrap()
             .dispatch()
@@ -651,6 +686,164 @@ fn pasture_game_menu_unknown_item_fails_by_name() {
         CommandItem::from_index(4).unwrap().dispatch().unwrap(),
         Some(CommandDispatch::Data)
     );
+    // Slot 1 stores screen state 5 (`0x42a1d1`), the item box `0x415280`.
+    assert_eq!(
+        CommandItem::from_index(1).unwrap().dispatch().unwrap(),
+        Some(CommandDispatch::Item)
+    );
+}
+
+#[test]
+fn pasture_item_screen_draws_pool_names() {
+    // The draw body `0x415790` reads the displayed record's name out of the
+    // table at `0x47bb58` and prints it through the shared text path; the name
+    // is read from the rebuilt pool, never embedded in this source.
+    assert_eq!(ITEM_POOL_IDS.len(), game::ITEM_NAME_IDS.len() + 1);
+    let image = pe_with_labels();
+    let table = crysirror_pasture::text::scan_pool(&image).unwrap();
+    let mut host = Host::with_assets();
+    let mut screen = ItemScreen::new();
+    assert_eq!(screen.slots(), &[ItemSlot::default(); game::SLOTS]);
+    screen.place(0, 1, 2).unwrap();
+    screen.place(1, 3, 120).unwrap();
+
+    // A left press on the first cell selects it (`0x4153f5`).
+    let (centre_x, centre_y) = game::cell_centre(0);
+    let update = screen.update(&press(centre_x as i32, centre_y as i32), false);
+    assert!(update.hit && !update.close, "a cell press selects, it does not close");
+    assert_eq!(screen.hover(), 1);
+    assert_eq!(screen.selected(), 1);
+
+    let mut scene = Scene::new(CLIENT, PicTable::scan(&image).unwrap());
+    screen.draw(&mut scene, &mut host, &table).expect("the item frame queues");
+    scene.finish(&mut host).unwrap();
+    let batch = host.batches.last().unwrap().clone();
+    // The panel, one frame per cell, one count per occupied cell, the title and
+    // the selected record's name.
+    assert_eq!(batch.len(), 1 + game::SLOTS + 2 + 1 + 1);
+    let (_, _, panel) = sprite(&batch[0]);
+    assert_eq!(panel, game::PANEL, "the panel quad");
+    let (_, _, first_cell) = sprite(&batch[1]);
+    assert_eq!(first_cell, game::cell_frame(0));
+    let texts = text_runs(&batch);
+    let title = item_placeholder(0);
+    assert_eq!(texts[0], "x2", "the first cell's count (`x%d` @ 0x15d35)");
+    assert_eq!(texts[1], "x99", "the count caps at 99 (`push 0x63` @ 0x15cde)");
+    assert_eq!(texts[2], title, "the screen title from the label table");
+    assert_eq!(
+        texts[3],
+        item_placeholder(1),
+        "the selected record's pool name"
+    );
+    assert!(
+        !texts.iter().any(|text| *text == item_placeholder(3)),
+        "only the selected record's name is drawn"
+    );
+
+    // Selecting the second cell swaps the name: the same pool table, read per
+    // record id.
+    let (centre_x, centre_y) = game::cell_centre(1);
+    screen.update(&press(centre_x as i32, centre_y as i32), false);
+    assert_eq!(screen.selected(), 2);
+    let mut scene = Scene::new(CLIENT, PicTable::scan(&image).unwrap());
+    screen.draw(&mut scene, &mut host, &table).unwrap();
+    scene.finish(&mut host).unwrap();
+    let texts = text_runs(&host.batches.last().unwrap().clone());
+    assert_eq!(texts[3], item_placeholder(3));
+    assert_eq!(texts[2], title);
+}
+
+#[test]
+fn pasture_item_screen_close_paths() {
+    // Entry and exit words: `0x42a1d1` stores state 5, `0x41551c`/`0x415526`
+    // store state 0 and clear the bar hover.
+    let mut screens = Screens::new();
+    screens.enter_game();
+    screens.bar_mut().pointer(1207, 217);
+    assert_eq!(screens.bar().hover(), 2, "slot 1 is hovered");
+    screens.open_item(ItemScreen::new());
+    assert_eq!(screens.game_screen(), GameScreen::Item);
+    assert_eq!(screens.game_screen().native(), 5);
+    assert!(screens.close_item());
+    assert_eq!(screens.game_screen(), GameScreen::Map);
+    assert_eq!(screens.bar().hover(), 0, "the close clears the bar hover");
+    assert!(screens.item().is_none());
+
+    // The close box (`0x415485`): x 1029..1067, y 102..140, left press.
+    let mut screen = ItemScreen::new();
+    screen.place(0, 1, 1).unwrap();
+    assert_eq!(game::CLOSE_BOX, Rect { x: 1029, y: 102, width: 38, height: 38 });
+    let update = screen.update(&press(1048, 121), false);
+    assert!(screen.close_hover());
+    assert!(update.hit && update.close, "the close box left press leaves");
+    let update = screen.update(&pointer(1048, 121), false);
+    assert!(!update.close, "hovering the close box does not leave");
+
+    // A right press closes only while nothing is selected (`0x4154db`).
+    let right = DataPointer {
+        x: 0,
+        y: 0,
+        right_pressed: true,
+        ..DataPointer::default()
+    };
+    let mut screen = ItemScreen::new();
+    screen.place(0, 1, 1).unwrap();
+    assert!(screen.update(&right, false).close, "no selection: the right press leaves");
+    let (centre_x, centre_y) = game::cell_centre(0);
+    screen.update(&press(centre_x as i32, centre_y as i32), false);
+    assert_eq!(screen.selected(), 1);
+    let right_cell = DataPointer {
+        x: centre_x as i32,
+        y: centre_y as i32,
+        right_pressed: true,
+        ..DataPointer::default()
+    };
+    let update = screen.update(&right_cell, false);
+    assert!(!update.close, "a right press over a cell selects, it does not leave");
+
+    // The port's back binding closes on the same path, and a press on an empty
+    // cell neither selects nor closes.
+    let update = screen.update(&right_cell, true);
+    assert!(update.close && update.hit, "the back binding leaves");
+    let mut screen = ItemScreen::new();
+    let update = screen.update(&press(centre_x as i32, centre_y as i32), false);
+    assert!(!update.close && !update.hit, "an empty cell is not a hit");
+    assert_eq!(screen.hover(), 0, "an empty cell holds no hover word");
+    assert_eq!(screen.selected(), 0);
+}
+
+#[test]
+fn pasture_item_screen_unknown_slot_stays_open_by_name() {
+    let mut screen = ItemScreen::new();
+    let error = screen.place(game::SLOTS, 1, 1).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains(&format!("cell {}", game::SLOTS)), "{text}");
+    assert!(text.contains("0xc4bcef4"), "the grid end bound: {text}");
+    let error = screen.clear(game::SLOTS).unwrap_err();
+    assert!(format!("{error:#}").contains("0xc4bce64"), "the grid start bound");
+
+    // A record outside the recovered table fails by name, and the failure
+    // leaves the cell empty.
+    let error = screen
+        .place(0, game::ITEM_NAME_IDS.len() + 1, 1)
+        .unwrap_err();
+    let text = format!("{error:#}");
+    assert!(
+        text.contains(&format!("record {}", game::ITEM_NAME_IDS.len() + 1)),
+        "{text}"
+    );
+    assert!(text.contains("0x47bb58"), "the record table base: {text}");
+    assert_eq!(screen.slots()[0], ItemSlot::default());
+
+    // The box is still open after both refusals: nothing closes it and the
+    // close paths stay reachable.
+    let update = screen.update(&DataPointer::default(), false);
+    assert!(!update.close);
+    let mut screens = Screens::new();
+    screens.enter_game();
+    screens.open_item(screen);
+    assert_eq!(screens.game_screen(), GameScreen::Item);
+    assert!(screens.item().is_some());
 }
 
 #[test]

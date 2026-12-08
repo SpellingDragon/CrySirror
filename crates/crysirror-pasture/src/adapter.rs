@@ -75,7 +75,7 @@
 use crate::{
     audio::{self, Group},
     data::SystemTable,
-    game::{CommandBar, CommandDispatch, GameScreen},
+    game::{CommandBar, CommandDispatch, GameScreen, ItemScreen},
     input::{self, SampledInput},
     render::{
         FormatArg, NativeDraw, PicTable, Scene, TextStyle, DIALOGUE_COLOR, DIALOGUE_SIZE_PX,
@@ -338,6 +338,7 @@ pub struct Screens {
     bar: CommandBar,
     data: Option<DataScreen>,
     settings: Option<Settings>,
+    item: Option<ItemScreen>,
     halted: bool,
 }
 
@@ -357,6 +358,7 @@ impl Screens {
             bar: CommandBar::new(),
             data: None,
             settings: None,
+            item: None,
             halted: false,
         }
     }
@@ -389,6 +391,16 @@ impl Screens {
     /// The open settings screen, for mutation.
     pub fn settings_mut(&mut self) -> Option<&mut Settings> {
         self.settings.as_mut()
+    }
+
+    /// The open item box, if any.
+    pub fn item(&self) -> Option<&ItemScreen> {
+        self.item.as_ref()
+    }
+
+    /// The open item box, for mutation.
+    pub fn item_mut(&mut self) -> Option<&mut ItemScreen> {
+        self.item.as_mut()
     }
 
     /// The game screen-state word (`0xc4bdf5c`).
@@ -522,6 +534,23 @@ impl Screens {
         } else {
             self.title.clear();
         }
+        open
+    }
+
+    /// The item-box entry (`0x42a1d1`): store screen state 5 and open the box.
+    /// The native entry also clears the two hover words (`0x42a1d8`), which
+    /// [`ItemScreen::new`] starts with.
+    pub fn open_item(&mut self, item: ItemScreen) {
+        self.game = GameScreen::Item;
+        self.item = Some(item);
+    }
+
+    /// The item-box close path (`0x41551c`/`0x415526`): leave the screen, store
+    /// game screen state 0 and clear the bar hover.
+    pub fn close_item(&mut self) -> bool {
+        let open = self.item.take().is_some();
+        self.game = GameScreen::Map;
+        self.bar.clear();
         open
     }
 
@@ -999,6 +1028,8 @@ fn draw_hud(
         // The settings screen owns the game frame (`0x42b55c` dispatches
         // state `0x15` to `0x42ec50`; the draw dispatch calls `0x42f7a0`).
         settings.draw(scene, host)?;
+    } else if let Some(item) = screens.item() {
+        item.draw(scene, host, text)?;
     } else if let Some(data) = screens.data() {
         data.draw(scene, host, text)?;
     } else if screens.command_bar_gate(script_state) || script_state != 0 {
@@ -1051,6 +1082,23 @@ fn route_game_ui(
         }
         return Ok(());
     }
+    if screens.item().is_some() {
+        let pointer = data_pointer(input);
+        // `InputFrame` carries no key bits (the shared contract), so the port's
+        // back binding arrives as `false` here; the native close box and the
+        // right-press fallback (`0x4154db`) are the paths this frame reaches.
+        let update = screens
+            .item_mut()
+            .expect("the item box is open")
+            .update(&pointer, false);
+        if update.close {
+            screens.close_item();
+        }
+        if update.hit || update.close {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
     if screens.data().is_some() {
         let pointer = data_pointer(input);
         let update = screens
@@ -1083,6 +1131,10 @@ fn route_game_ui(
     if hit.is_some() && input.buttons_pressed & buttons::MOUSE_LEFT != 0 {
         if let Some(item) = screens.bar().click(input.pointer_x, input.pointer_y)? {
             match item.dispatch()? {
+                Some(CommandDispatch::Item) => {
+                    // `0x42a1d1`: screen state 5 with both hover words cleared.
+                    screens.open_item(ItemScreen::new());
+                }
                 Some(CommandDispatch::Data) => {
                     let list = SlotList::scan(host, client)?;
                     screens.open_game_data(DataScreen::new(list, DataDirection::Save));
