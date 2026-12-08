@@ -292,7 +292,7 @@ The capability mapping is per route:
 | `call` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d707c; handler 0x157ad0 reads `file` (0x7d8a68) and `label` (0x7de200) | adapter control flow over shared `crysirror-lua` | Dispatched | `file` loads the other container and enters its label (the boot pre-caches the three ASB scripts, `system/first.iet:213-215`); without `file` the caller's stream is reused |
 | `return` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7084 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `exit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d708c | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
+| `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094; handler 0x158080 | adapter control flow over shared `crysirror-lua` | Dispatched | the dequeued tag's queue-selector keys (`eq`, and `trans_clear`'s `sys`/`wait`/`skip` at `system/extend/image_sys.lua:91`) are refused by name: the handler reads `function` first (0x7de284) and never looks them up, so accepting them is the queued-vocabulary batch (`SATD-artemis-queued-tag-attribute-vocabulary`) |
 | `callnative` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d709c | — | Fails visibly (Open) | native function registry lives in .data and cannot be separated statically |
 | `debug` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70a8 | — | Fails visibly (Open) | debug channel semantics not established |
 | `debugprint` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70b0 | — | Fails visibly (Open) | debug channel semantics not established |
@@ -399,7 +399,7 @@ The capability mapping is per route:
 | `setonsoundfinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7578 | — | Dispatched | the registration record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the event pump that fires records is not modelled (SATD-artemis-event-callbacks) |
 | `delonsoundfinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d758c | — | Dispatched | the registration record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the event pump that fires records is not modelled (SATD-artemis-event-callbacks) |
 | `flip` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a0; handler 0x172810 | host presents one frame at the `VmAdapter::step` boundary | Dispatched | — |
-| `trans` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a8 | — | Fails visibly (Open) | screen transition API not established |
+| `trans` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a8; handler RVA 0x172830; reads `type`/`time`/`rule`/`vague`/`input` only | adapter VM state: the request record (`Transition`, `[engine+0x3604]`) and its `atoi(time)` pacing yield (the instant form's `[engine+0xacc]` write at 0x17295c is native; the timed forms arm no deadline) | Dispatched | the pixel transition has no shared surface (`SATD-artemis-screen-transition`); the `input="2"` engine-byte gate is refused by name (`SATD-artemis-wait-predicates`) |
 | `takess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b0 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `savess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b8 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `splay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c0 | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
@@ -668,6 +668,65 @@ engine entry and `tests/vm.rs` freezes the state per name.
   so `brand_logo` and every later `trans` stop on it; recorded as
   `SATD-artemis-lua-or-assignment` (fixed in the shared compiler,
   `crysirror-lua` `assign`, commit `dbe87a37`, outside this adapter's surface).
+
+### Screen transitions (`trans`, batch 6)
+
+`trans{ fade=1000, sys=true }` (`system/init.lua:349`) is the first transition
+the boot reaches: `trans()` (`system/extend/image_sys.lua:16`) queues
+`{"trans", eq=1, type="1", input=1, time=1000}` through `tag()`
+(`system/adv/func.lua:4-9`, `eq` selects `e:enqueueTag`), and `tags.trans`
+(`system/adv/system.lua:248`) returns `0` for a transition it does not consume,
+so the queued request is the native handler's. The framework's own wait for the
+visible duration is a second queued tag — `eqwait{ time=(p.wait or 1),
+input="0" }` (`system/extend/image_sys.lua:90`) — not part of `trans`.
+
+The native handler (RVA 0x172830) opens with the debug-skip cell
+`[engine+0x33d0]` (0x172867): a set cell returns without a transition. It reads
+exactly five attribute literals — `type` (0x7de37c), `time` (0x7de434), `rule`
+(0x7dec68), `vague` (0x7ded0c) and `input` (0x7de428) — and dispatches on
+`type`:
+
+* `"0"` (0x7d7f1c) is the instant switch: it writes status 4 unless the status
+  cell already holds 13 (0x172915), stores the dispatch clock in the deadline
+  cell `[engine+0xacc]` (0x17295c) and jumps to the shared tail (0x172962),
+  whose timed-form byte is still 0, so `input` is never read on this form.
+* `"1"` (0x7d7f18) is the alpha fade: `time` is read with C `atoi` (0x172a5e),
+  a 0x90-byte fade object is allocated (0x1729fe) and its id stored at
+  `[engine+0x3604]` (0x172ad0).
+* `"2"` (0x7de378) is the rule transition: `rule` (0x172c49) and `vague`
+  (0x172e05) are read, the rule sheet is opened through the 0x173380 region
+  (the `.png` extension is appended when the name carries none, 0x1737c9, and
+  the `GameDataPath` name literal at 0x17380c takes part in the resolution —
+  the exact order is not isolated), and `time` (0x172eab) is the duration.
+
+Any other `type` matches none of the three literals and leaves through the
+shared tail at 0x17311a with neither a status nor a wait; the adapter refuses
+that value by name rather than dropping the request silently.
+
+Both timed forms reach the tail with the timed-form byte set and read `input`
+last (0x173124). That step is a presence find (0x12bd10, no `atoi` inside)
+followed by text compares, not an integer read: an absent key takes 0x173287
+and writes status 2 (0x173296); the text `"0"` (0x7d7f1c) writes 4
+(0x1731f2..0x173205); the text `"2"` (0x7de378) takes the same engine-byte gate
+as the `wait` tag (0x1434f0 reads `[engine+0x24]..[engine+0x26]` and the
+debug-skip cell) and writes 4 when the gate is clear or 2 when it holds; every
+other text — `"1"` and `"3"` included — writes 2. Both status writes store the
+previous value at `[engine+0xb64]` (0x1732a0, 0x172924) and skip a cell already
+holding 13 (0x173287, 0x1731f2).
+
+Only the instant form writes the clock cell `[engine+0xacc]` (0x17295c); the
+timed forms arm no deadline of their own. The per-frame tick clears the status
+once the host clock has passed a stored `[engine+0xacc]` deadline (0x1507d7 →
+the writer 0x1558a0 with 0 at 0x15085e); a following `[stop]` (0x157690)
+stores that cleared value at `+0xb64` (0x157720) before writing 3 (0x157726).
+
+The adapter records the request (`Transition`: kind, `time`, `input`), writes
+the same status and yields the transition's own `atoi(time)` window: with no
+shared transition surface (`SATD-artemis-screen-transition`) that yield is the
+adapter's pacing of the fade/rule duration, not a native cell, so a boot beat
+takes its native timing from the retail `wait` queued after `trans`. The
+`input="2"` gate fails by name (`SATD-artemis-wait-predicates`), and the
+status-13 skip is unreachable here because the adapter never writes 13.
 
 ### Duplicate names (07.8)
 

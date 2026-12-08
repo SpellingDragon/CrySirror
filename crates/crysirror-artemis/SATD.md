@@ -424,7 +424,9 @@ neither `id` nor a playing set, so `wait se=` fails by name and the
 registered-SE branch (flag + name + baseline count, completion when the play
 state reaches 0) is not implemented. (2) The `input=2` branch gates on engine
 bytes `[engine+0x24..0x26]` and the debug-skip cell `[engine+0x33d0]`; the
-adapter keeps neither cell. (3) The deadline branch of the tick prolongs the
+adapter keeps neither cell. The same gate is reached from the `trans` handler's
+`input="2"` tail (0x1434f0 at 0x173278), so that value is refused there too.
+(3) The deadline branch of the tick prolongs the
 wait while a pending voice (`[engine+0x3424]`..`[engine+0x3428]`) still
 plays, but only when `[engine+0x1b]` is set; that gate is not established, so
 the prolongation is not claimed. (4) `scenario=1` also calls the window
@@ -711,6 +713,91 @@ the stock semantics rest on. `crysirror-lua` `tests/assignment.rs` gates it
 circuit), and the `tests/vm.rs` anchor runs green without its `#[ignore]`. The shared
 fix is a capability of its own and landed as its own commit, separate from this
 adapter's record.
+
+## SATD-artemis-screen-transition
+
+**Scope and current location.** `src/vm.rs` `Machine::begin_transition`, the
+`Transition`/`TransitionKind` record and the `trans` row in `src/host_map.rs`
+(`TRANS_HANDLER`, `TRANS_ATTRIBUTES`).
+
+**Detail.** The native handler (RVA 0x172830) does two things the adapter splits:
+it writes the request's script status and it builds a 0x90-byte transition object
+that it stores at `[engine+0x3604]` and registers with the transition list
+(0x17fad0) — the fade form carries `atoi(time)` (0x172a5e) and the rule form
+carries the resolved rule sheet and `vague`. The per-frame tick advances that
+object and the renderer composites the alpha ramp or the rule mask over the
+presented frame. Only the instant form arms the clock cell `[engine+0xacc]`
+(0x17295c); the timed forms arm no deadline, so the script does not wait for the
+fade natively — the retail framework queues its own `wait` for the visible
+duration (`system/extend/image_sys.lua:90`). The workspace has no shared
+transition surface: `HostServices` publishes retained visuals and frames, not a
+cross-fade between two presented states, and the rule-mask path needs a shared
+image-mask composite. The adapter therefore records the request, writes the same
+status (4 for the instant form, 2 for the timed forms) and yields the
+transition's own `atoi(time)` window as its pacing — a choice of this adapter,
+not a native cell — but draws no transition; the layer switch happens at the
+dispatch frame instead of after `time` milliseconds.
+
+**Remaining work.** Add the shared transition capability (an alpha fade between
+the current and next composed frame, plus a rule-sheet mask composite), then
+have `begin_transition` submit it and drive its completion from the transition
+object instead of the adapter's own window. Replace the pacing yield with the
+native no-wait shape once the surface can present the frames the script used to
+run through.
+
+**Closure evidence.** A retail `brand_logo` where the background switch is
+visually late by `time`, and a rule transition whose mask is loaded from the
+named sheet, both observed through the host's composed frames.
+
+## SATD-artemis-tag-boolean-attribute
+
+**Scope and current location.** `src/bindings.rs` `attr_value`, the queued-tag
+attribute conversion (`e:tag`/`e:enqueueTag`).
+
+**Detail.** The framework's `tag()` helper passes the table through unchanged
+(`system/adv/func.lua:4-9`), so the retail `trans_clear` enqueue carries
+`sys=(p.sys)` and `eq=true` (`system/extend/image_sys.lua:91`). The native
+conversion (0x1c0760, walked from the `enqueueTag` body 0x1c06c0) does not abort
+the table walk on a non-string value: a non-string leaves the string branch at
+0x1c0c7c and the walk resumes at 0x1c115b. Only a successful full conversion
+reaches the queue push (0x17ef40); a failed one logs「tagの引数が不正です」
+(0x7e1b98) and drops the request. What the queue entry then holds for a boolean
+is not isolated — the region writes a `std::string` pair whose value source was
+not traced.
+
+**Remaining work.** Isolate the stored value (dropped, stringified, or a typed
+variant) and match it here. The adapter writes the Lua text form (`"true"`/
+`"false"`): it is the value's only script form and keeps the truthiness the
+consuming Lua sees, while recording no value (`None`) was rejected because it
+would make `trans_clear`'s `p.sys` falsy and change the boot's own control flow.
+
+**Closure evidence.** A native trace of the queue entry produced by an
+`e:enqueueTag{"calllua", sys=true, eq=true}` call, with the recorded bytes.
+
+## SATD-artemis-queued-tag-attribute-vocabulary
+
+**Scope and current location.** `src/vm.rs` `Machine::run_tag`'s `calllua` arm
+(`tag.only(&["function"])`) and the queue-selector keys `system/adv/func.lua:4-6`
+writes into every enqueued tag (`eq`, plus whatever the caller passes).
+
+**Detail.** The retail `trans_clear` enqueue is
+`tag{"calllua", ["function"]="trans_clear", wait=(p.wait), skip=(p.skip),
+sys=(p.sys), eq=true}` (`system/extend/image_sys.lua:91`), so the dequeued
+command carries `eq` — and `sys`/`wait`/`skip` when the caller sets them. The
+native handler (0x158080) looks up `function` first (0x7de284) and never reads
+those queue-side keys, while the adapter's `tag.only` refuses them by name. With
+the `trans` batch dispatched, the gated boot walks through `brand_logo` and stops
+at `game_start:27`: `tag `calllua`: attribute eq="true" is outside the accepted
+vocabulary ["function"]`.
+
+**Remaining work.** Establish which keys the native queue adds or rewrites
+between `e:enqueueTag` (conversion 0x1c0760, push 0x17ef40) and the handler,
+then accept exactly those on the tags whose retail sites pass them, dropping
+them where the handler has no read — the shape `wait` and `trans` already use
+for `eq`.
+
+**Closure evidence.** A gated `test_real_boot_passes_artemis_batch2` stop past
+`game_start:27` with the attribute-vocabulary refusal gone.
 
 ## SATD-artemis-adapter-snapshot
 
