@@ -497,10 +497,9 @@ fn diagnostics(machine: &Machine) -> String {
 ///
 /// A queued tag carries no file position, so the script-location arm cannot
 /// answer for it; the contract arms do. The attribute-vocabulary arm is the
-/// queue-selector seam: the framework's `tag()` writes `eq` into the table
-/// before `e:enqueueTag` (`system/adv/func.lua:4-6`), so a dequeued `calllua`
-/// carries `eq` that its native handler (0x158080) never looks up — it reads
-/// `function` first (0x7de284) — and the adapter refuses the extra key by name.
+/// queue-selector seam: `calllua` accepts the framework's `eq` plus the
+/// `wait`/`skip`/`sys` its retail enqueue passes, and an unlisted key still
+/// fails by name (`host_map::CALLLUA_ATTRIBUTES`).
 fn names_script_or_contract(stop: &str) -> bool {
     let Some(text) = stop.strip_prefix("error:") else {
         return true;
@@ -3920,8 +3919,8 @@ fn artemis_wait_unestablished_branches_fail_by_name() {
     }
 }
 
-/// `trans` (handler RVA 0x172830) records the request and paces the window it
-/// runs for.
+/// `trans` (handler RVA 0x172830) records the request and arms no VM wait on
+/// its timed forms.
 ///
 /// The retail call is `trans{ fade=1000, sys=true }` (`system/init.lua:349`),
 /// which the framework queues as `{"trans", eq=1, type="1", input=1,
@@ -3933,14 +3932,14 @@ fn artemis_wait_unestablished_branches_fail_by_name() {
 /// (0x173287..0x173296).
 ///
 /// The timed forms write no `[engine+0xacc]` cell — the only such write in the
-/// body is the instant form's 0x17295c — so the `WaitUntil` is the adapter's
-/// pacing of the transition window; the retail framework queues its own `wait`
-/// for the visible duration (`system/extend/image_sys.lua:90`). Once the tick
-/// clears the status (0x1558a0 from 0x15085e) the stream runs on to `[stop]`,
-/// whose handler (0x157690) stores the cleared value at `[engine+0xb64]`
-/// (0x157720) and writes 3 (0x157726).
+/// body is the instant form's 0x17295c — so the handler returns to the stream
+/// and the visible duration is the retail framework's own queued
+/// `eqwait{time=p.wait or 1}` (`system/extend/image_sys.lua:90`) and the
+/// `trans_clear` window (`...:102`). The stream therefore runs on to `[stop]`
+/// in the same step; its handler (0x157690) moves the still-set fade status
+/// into `[engine+0xb64]` (0x157720) and writes 3 (0x157726).
 #[test]
-fn artemis_trans_records_the_fade_request_and_arms_the_wait() {
+fn artemis_trans_records_the_fade_request_without_a_vm_wait() {
     let script = queued_boot(
         "e:tag{\"trans\", eq=\"1\", type=\"1\", input=\"1\", time=\"1000\"}",
     );
@@ -3956,25 +3955,13 @@ fn artemis_trans_records_the_fade_request_and_arms_the_wait() {
         .expect("the queued fade transition runs");
     assert_eq!(
         outcome,
-        VmYield::WaitUntil(NOW + 1000),
-        "the fade runs for the `time` window the adapter paces"
+        VmYield::Halted,
+        "the timed form arms no clock cell, so the stream continues past it"
     );
-    assert_eq!(machine.script_status(), 2, "the timed form writes status 2");
     let transition = machine.last_transition().expect("the request is recorded");
     assert_eq!(transition.kind(), &TransitionKind::Fade);
     assert_eq!(transition.time(), 1000);
     assert_eq!(transition.input(), 1);
-    // The deadline resumes the stream once the host clock passes it.
-    let mut resumed = VmYield::WaitUntil(NOW + 1000);
-    for _ in 0..64 {
-        resumed = machine
-            .step(&mut clock, Default::default(), 256)
-            .expect("the fade deadline expires");
-        if !matches!(resumed, VmYield::WaitUntil(_)) {
-            break;
-        }
-    }
-    assert_eq!(resumed, VmYield::Halted, "the stream continues past the fade");
     assert_eq!(
         machine.script_status(),
         3,
@@ -3982,15 +3969,16 @@ fn artemis_trans_records_the_fade_request_and_arms_the_wait() {
     );
     assert_eq!(
         machine.script_status_previous(),
-        0,
-        "the tick cleared the fade status 0 (0x15085e) before the stop wrote its own"
+        2,
+        "no tick cleared the fade status: only the instant form arms the deadline cell"
     );
 }
 
 /// The tail's `input` step compares text: the find at 0x12bd10 answers the
 /// absent key, the `"0"` literal (0x7d7f1c) writes status 4
 /// (0x1731f2..0x173205) and every other text writes 2 (0x173287..0x173296) —
-/// `"3"` included, which an integer read would have refused.
+/// `"3"` included, which an integer read would have refused. Neither text
+/// arms a clock cell on the timed form, so both run on to `[stop]`.
 #[test]
 fn artemis_trans_input_text_selects_the_tail_status() {
     for (input, status) in [("0", 4), ("3", 2)] {
@@ -4005,11 +3993,16 @@ fn artemis_trans_input_text_selects_the_tail_status() {
             machine
                 .step(&mut clock, Default::default(), 256)
                 .expect("the queued fade transition runs"),
-            VmYield::WaitUntil(NOW + 500),
+            VmYield::Halted,
             "input={input}"
         );
         assert_eq!(
             machine.script_status(),
+            3,
+            "input={input} wrote status {status}, then `[stop]` wrote 3"
+        );
+        assert_eq!(
+            machine.script_status_previous(),
             status,
             "input={input} selects status {status}"
         );
@@ -4017,10 +4010,11 @@ fn artemis_trans_input_text_selects_the_tail_status() {
 }
 
 
-/// The rule form reads `rule` and `vague` beside `time`; the instant form
-/// (`type="0"`) writes status 4, stores the dispatch clock as the deadline and
-/// returns from the shared tail before the `input` read, so an `input` value on
-/// that form is never looked at.
+/// The rule form reads `rule` and `vague` beside `time` and, like the fade,
+/// arms no window of its own. The instant form (`type="0"`) writes status 4,
+/// stores the dispatch clock as the deadline (0x17295c) and returns from the
+/// shared tail before the `input` read, so an `input` value on that form is
+/// never looked at.
 #[test]
 fn artemis_trans_rule_and_instant_forms_follow_the_handler() {
     let script = queued_boot(
@@ -4034,7 +4028,11 @@ fn artemis_trans_rule_and_instant_forms_follow_the_handler() {
     let outcome = machine
         .step(&mut clock, Default::default(), 256)
         .expect("the queued rule transition runs");
-    assert_eq!(outcome, VmYield::WaitUntil(NOW + 500));
+    assert_eq!(
+        outcome,
+        VmYield::Halted,
+        "the rule form arms no clock cell either"
+    );
     let transition = machine.last_transition().expect("the request is recorded");
     assert_eq!(
         transition.kind(),
@@ -4044,7 +4042,11 @@ fn artemis_trans_rule_and_instant_forms_follow_the_handler() {
         }
     );
     assert_eq!(transition.time(), 500);
-    assert_eq!(machine.script_status(), 2);
+    assert_eq!(
+        machine.script_status_previous(),
+        2,
+        "the rule form wrote the timed-tail status 2 (0x173296)"
+    );
 
     // `input="2"` on the instant form proves the tail is not reached: the
     // value is outside the established modes on the timed forms.
@@ -4062,6 +4064,48 @@ fn artemis_trans_rule_and_instant_forms_follow_the_handler() {
     assert_eq!(transition.kind(), &TransitionKind::Instant);
     assert_eq!(transition.input(), 0, "the instant form never reads `input`");
 }
+
+/// The retail pair: the framework queues the timed `trans` and then its own
+/// `eqwait{time=p.wait or 1}` (`system/extend/image_sys.lua:90`), so the
+/// window that holds the stream belongs to the wait tag — handler 0x15c480
+/// stores `atoi(time) + clock()` in `[engine+0xacc]` — and never to `trans`.
+#[test]
+fn artemis_timed_trans_leaves_the_window_to_the_queued_wait() {
+    let script = queued_boot(
+        "e:tag{\"trans\", eq=\"1\", type=\"1\", input=\"1\", time=\"1000\"}\n\
+         e:tag{\"wait\", time=\"40\", input=\"0\", eq=\"1\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    machine.step(&mut host, Default::default(), 256).expect("the `[wt]` frame boundary");
+    let mut clock = ticking_host(16);
+    assert_eq!(
+        machine
+            .step(&mut clock, Default::default(), 256)
+            .expect("the queued `trans` runs and the queued `wait` arms the clock"),
+        VmYield::WaitUntil(NOW + 40),
+        "the 40ms window is the wait tag's, not the transition's 1000ms"
+    );
+    assert_eq!(machine.script_status(), 4, "the wait tag writes status 4");
+    assert_eq!(
+        machine.last_transition().map(|transition| transition.time()),
+        Some(1000),
+        "the transition record keeps the request for the renderer"
+    );
+    // The deadline expires once the host clock passes it, and only then does
+    // the stream run on to `[stop]`.
+    let mut outcome = VmYield::WaitUntil(NOW + 40);
+    for _ in 0..8 {
+        outcome = machine
+            .step(&mut clock, Default::default(), 256)
+            .expect("the wait window expires");
+        if !matches!(outcome, VmYield::WaitUntil(_)) {
+            break;
+        }
+    }
+    assert_eq!(outcome, VmYield::Halted, "the stream continues past the wait");
+}
+
 
 /// The unestablished `trans` branches fail by name: an unknown `type` matches
 /// none of the three literals, the `input="2"` gate needs engine bytes the
@@ -4093,20 +4137,142 @@ fn artemis_trans_unestablished_branches_fail_by_name() {
     }
 }
 
+/// The queued `calllua` carries the framework's queue-selector keys and the
+/// function reads them back from its table argument.
+///
+/// `tag()` writes `eq` into the table before it selects the queue
+/// (`system/adv/func.lua:4-6`), and the retail `trans_clear` enqueue adds
+/// `wait`/`skip`/`sys` (`system/extend/image_sys.lua:91`); that function reads
+/// exactly those fields (`...:97-102`). The native handler (0x158080) builds
+/// one literal, `function` (0x7de284, 0x5580b5), and the tag's map at
+/// `[tag+0x1c]` is the table the Lua call receives (0x5bcfb1, 0x5c5e20), so
+/// the four keys are the function's own `p` fields and not native attributes.
+#[test]
+fn artemis_calllua_hands_the_queued_table_to_the_function() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function trans_clear(engine, p)\n\
+  p_function = p[\"function\"]\n\
+  p_wait = p.wait\n\
+  p_skip = p.skip\n\
+  p_sys = p.sys\n\
+  p_eq = p.eq\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lua]\n\
+e:tag{\"calllua\", [\"function\"]=\"trans_clear\", wait=\"40\", skip=\"1\", sys=\"1\", eq=true}\n\
+[/lua]\n\
+[wt]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = ticking_host(16);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let seen = |name: &str| match machine.global(name) {
+        crysirror_lua::Value::Str(bytes) => String::from_utf8(bytes.to_vec()).expect("UTF-8"),
+        other => panic!("`{name}` is {other:?}"),
+    };
+    assert_eq!(seen("p_function"), "trans_clear");
+    assert_eq!(seen("p_wait"), "40");
+    assert_eq!(seen("p_skip"), "1");
+    assert_eq!(seen("p_sys"), "1");
+    assert_eq!(
+        seen("p_eq"),
+        "true",
+        "the enqueue selector keeps its Lua text form"
+    );
+}
+
+/// An attribute the handler has no literal for still fails by name: the
+/// vocabulary is the handler's `function` literal plus the four queued
+/// parameters, never an open table.
+#[test]
+fn artemis_calllua_refuses_an_unknown_attribute_by_name() {
+    let script = queued_boot("e:tag{\"calllua\", [\"function\"]=\"trans_clear\", fade=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = ticking_host(16);
+    let text = drain_to_stop(&mut machine, &mut host);
+    for needle in ["fade=\"1\"", "outside the accepted vocabulary", "function"] {
+        assert!(text.contains(needle), "{text}");
+    }
+}
+
+/// The queue selector is transport, not a handler field: `lyc2` forwards
+/// `p.eq` into the queued `lyc` table (`system/adv/image.lua:430-434`) and the
+/// native `lyc` handler (0x166f90) has no literal for `eq`, so `Tag::only`
+/// exempts it for every tag. An unlisted key still fails by name.
+#[test]
+fn artemis_queue_selector_is_exempt_on_every_tag() {
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"500\", file=\"bg/bg99a\", eq=true}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_a = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_a), "halted");
+    assert!(
+        machine.layer_properties("500").is_some(),
+        "the tag carrying `eq` never ran"
+    );
+
+    // The width of the check is the handler's literals alone.
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"500\", file=\"bg/bg99a\", bogus=\"1\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("bogus"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
 /// Gated real boot past the batch-2 and batch-6 surfaces. Prints
 /// `boot_passed_artemis_batch2=<label>:<executed items>:<next stop>` and
 /// asserts the stop is a named outcome, never one of the batch names.
 ///
-/// Frozen 2026-12-08 (batch 6): the boot passes `brand_logo`'s
+/// Frozen 2026-12-08 (batch 6): the boot passed `brand_logo`'s
 /// `trans{ fade=1000, sys=true }` (`system/init.lua:349`) and its
-/// `trans_clear` enqueue, and stops at
+/// `trans_clear` enqueue, then stopped at
 /// `game_start:27:error:queued tag (label `game_start`, item 511): tag
 /// `calllua`: attribute eq="true" is outside the accepted vocabulary
-/// ["function"]`. The queue selector is the last key: `tag()` writes `eq`
-/// into the table (`system/adv/func.lua:4-6`) and `trans_clear` queues
-/// `calllua` with `sys`/`wait`/`skip` too (`system/extend/image_sys.lua:91`),
-/// while the native `calllua` handler (0x158080) reads `function` only — the
-/// next batch's attribute-vocabulary work, not this batch's.
+/// ["function"]` — the queue selector: `tag()` writes `eq` into the table
+/// (`system/adv/func.lua:4-6`) and `trans_clear` queues `calllua` with
+/// `sys`/`wait`/`skip` too (`system/extend/image_sys.lua:91`), while the
+/// native `calllua` handler (0x158080) reads `function` only.
+///
+/// Frozen 2026-12-08 (batch 7): that vocabulary and the queued `calllua`'s
+/// table argument are answered, the timed `trans` no longer yields a VM wait,
+/// and the boot runs the whole `system/first.iet` stream out:
+/// `title:34:halted` after `[loading off logo]`, `[lydel id="2"]`,
+/// `[calllua title_init]` and the `*title` block's own `[stop]`
+/// (`system/first.iet:51-57`). The next stop is the title screen's, not a
+/// refused contract.
 #[test]
 fn test_real_boot_passes_artemis_batch2() {
     let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {

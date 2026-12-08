@@ -379,20 +379,27 @@ impl Tag {
     /// Rejects every attribute outside the accepted vocabulary.
     ///
     /// A handled tag may not silently ignore a native field: an attribute this
-    /// leaf has not established fails visibly instead of being dropped.
+    /// leaf has not established fails visibly instead of being dropped. The
+    /// one exception is `eq`: `tag()` consumes it as the enqueue switch
+    /// (`system/adv/func.lua:4-6`) and the retail wrappers forward it into the
+    /// tag tables they hand on (`system/adv/image.lua:430-434`,
+    /// `system/extend/image_sys.lua:85`), while no native handler has a
+    /// literal for it. It is transport to the queue, never a handler field, so
+    /// it is exempt for every tag instead of per-tag.
     fn only(&self, allowed: &[&str]) -> Result<()> {
         for (name, value) in &self.attrs {
-            if !allowed.contains(&name.as_str()) {
-                let written = match value {
-                    Some(value) => format!("{name}=\"{}\"", String::from_utf8_lossy(value)),
-                    None => format!("`{name}`"),
-                };
-                bail!(
-                    "{}: tag `{}`: attribute {written} is outside the accepted vocabulary {allowed:?}",
-                    self.origin(),
-                    self.name
-                );
+            if allowed.contains(&name.as_str()) || name == "eq" {
+                continue;
             }
+            let written = match value {
+                Some(value) => format!("{name}=\"{}\"", String::from_utf8_lossy(value)),
+                None => format!("`{name}`"),
+            };
+            bail!(
+                "{}: tag `{}`: attribute {written} is outside the accepted vocabulary {allowed:?}",
+                self.origin(),
+                self.name
+            );
         }
         Ok(())
     }
@@ -833,9 +840,11 @@ fn atoi(raw: &str) -> i32 {
 /// folds into `left`/`top`, `system/adv/image.lua:439-440`), `zoom`
 /// (`image.lua:441-442` also folds it into `xscale`/`yscale`; the string
 /// does not occur anywhere in the executable), `anchorx`/`anchory`
-/// (`image.lua:61-62,131,183`) and `eq` (every `lyc2` call). A name outside
-/// these groups still fails by name: the adapter does not silently drop
-/// fields it has not established, even though the native lookup would.
+/// (`image.lua:61-62,131,183`). `eq`, which every `lyc2` call also carries,
+/// is exempted for every tag at the queue seam (`Tag::only`) because no
+/// native handler has a literal for it. A name outside these groups still
+/// fails by name: the adapter does not silently drop fields it has not
+/// established, even though the native lookup would.
 const LYPROP_ATTRIBUTES: &[&str] = &[
     "id",
     "file",
@@ -891,7 +900,6 @@ const LYPROP_ATTRIBUTES: &[&str] = &[
     "zoom",
     "anchorx",
     "anchory",
-    "eq",
 ];
 
 /// The leading integer of a native layer id path (`1.80.mw.adv` → 1,
@@ -1761,7 +1769,12 @@ impl Machine {
                 Ok(Some(VmYield::Halted))
             }
             "calllua" => {
-                tag.only(&["function"])?;
+                // The handler reads `function` (0x7de284) from the tag map and
+                // nothing else; the tag's map itself becomes the call's table
+                // argument, which is how the queued `trans_clear` enqueue's
+                // `wait`/`skip`/`sys` (`system/extend/image_sys.lua:91`) reach
+                // its Lua body. See `host_map::CALLLUA_ATTRIBUTES`.
+                tag.only(host_map::CALLLUA_ATTRIBUTES)?;
                 let name = tag.required_attr("function")?.to_string();
                 let function = self.lua.global(&name);
                 ensure!(
@@ -1769,11 +1782,12 @@ impl Machine {
                     "{}: `[calllua function=\"{name}\"]` is not a Lua function",
                     tag.origin()
                 );
+                let command = self.command_table(&tag)?;
                 self.sync_host_state();
                 self.lua
                     .call(
                         &function,
-                        vec![self.bindings.object()],
+                        vec![self.bindings.object(), command],
                         &mut self.bindings,
                     )
                     .with_context(|| {
@@ -3199,13 +3213,15 @@ impl Machine {
     /// The adapter keeps the request and writes the same status. The pixel
     /// transition has no shared surface (`SATD-artemis-screen-transition`).
     /// The timed forms arm no native clock cell — the only `[engine+0xacc]`
-    /// write in the body is the instant form's 0x17295c — so the yield is the
-    /// adapter's own pacing for the transition's `atoi(time)` window, not a
-    /// native wait; the retail framework queues its own `wait` for the visible
-    /// duration (`system/extend/image_sys.lua:90`). The `input=2` text gate
-    /// reads engine bytes this machine does not keep, so that value fails by
-    /// name like the `wait` tag's (`SATD-artemis-wait-predicates`), and the
-    /// status 13 skip is unreachable because the adapter never writes 13.
+    /// write in the body is the instant form's 0x17295c — so they return to
+    /// the stream with the status they wrote and no VM wait: the visible
+    /// duration is the retail framework's own queued `eqwait{time=p.wait or 1}`
+    /// (`system/extend/image_sys.lua:90`) and the `trans_clear` window
+    /// (`...:102`), not this handler's. The transition record stays for the
+    /// renderer's pacing. `input=2` gates on engine bytes this machine does
+    /// not keep, so that value fails by name like the `wait` tag's
+    /// (`SATD-artemis-wait-predicates`), and the status 13 skip is unreachable
+    /// because the adapter never writes 13.
     fn begin_transition(&mut self, tag: &Tag) -> Result<Option<VmYield>> {
         tag.only(host_map::TRANS_ATTRIBUTES)?;
         let Some(raw) = tag.attr("type") else {
@@ -3269,14 +3285,14 @@ impl Machine {
             2
         };
         self.transition = Some(Transition { kind, time, input });
-        let deadline = if instant {
-            self.now
-        } else {
-            self.now.saturating_add(time.max(0) as u64)
-        };
         self.set_script_status(status)?;
-        self.clock_wait = Some(ClockWait { deadline });
-        Ok(Some(VmYield::WaitUntil(deadline)))
+        if instant {
+            // The instant form writes the dispatch clock into the deadline
+            // cell (0x17295c), so its window is the zero-length native one.
+            self.clock_wait = Some(ClockWait { deadline: self.now });
+            return Ok(Some(VmYield::WaitUntil(self.now)));
+        }
+        Ok(None)
     }
 
     /// The native `wait` handler (RVA 0x15c480).

@@ -403,11 +403,11 @@ pub const WAIT_HANDLER: u32 = 0x15c480;
 ///
 /// The five literals above; `input=2` gates on engine bytes
 /// [engine+0x24..0x26] and the debug-skip cell [engine+0x33d0] and is not
-/// established. `eq` is not read natively: it is the Lua `tag()` helper's
-/// queue selector (`system/adv/func.lua:4-9` routes `p.eq` to
-/// `e:enqueueTag`), so it travels inside the queued command table and must
-/// not be refused as an unknown native field.
-pub const WAIT_ATTRIBUTES: &[&str] = &["input", "se", "time", "video", "scenario", "eq"];
+/// established. A queued command's `eq` is the Lua `tag()` helper's queue
+/// selector (`system/adv/func.lua:4-9` routes `p.eq` to `e:enqueueTag`), so
+/// the queue seam exempts it for every queued tag (`Tag::only`) instead of
+/// listing it here.
+pub const WAIT_ATTRIBUTES: &[&str] = &["input", "se", "time", "video", "scenario"];
 
 /// The native `trans` handler (RVA 0x172830).
 ///
@@ -422,12 +422,32 @@ pub const TRANS_HANDLER: u32 = 0x172830;
 ///
 /// The handler looks up `type` (0x7de37c) first, then `time` (0x7de434) on the
 /// fade form, `rule` (0x7dec68) and `vague` (0x7ded0c) on the rule form, and
-/// `input` (0x7de428) last. No other name has a literal in the body. `eq`
-/// still travels inside the queued command because the framework's `tag()`
-/// helper writes `eq=1` before the queue selector consumes it
-/// (`system/adv/func.lua:4-9`, `system/extend/image_sys.lua:85`), exactly as
-/// the `wait` tag's table does.
-pub const TRANS_ATTRIBUTES: &[&str] = &["type", "time", "rule", "vague", "input", "eq"];
+/// `input` (0x7de428) last. No other name has a literal in the body. The
+/// queued command's `eq` is exempted at the queue seam for every tag
+/// (`Tag::only`), the same shape `system/extend/image_sys.lua:85` enqueues.
+pub const TRANS_ATTRIBUTES: &[&str] = &["type", "time", "rule", "vague", "input"];
+
+/// The native `calllua` handler (RVA 0x158080).
+///
+/// The constructor pair is `push 0x7d8494` (`"calllua"`, 0x1495f8) and
+/// `mov edx, 0x558080` (0x149616), between `lua` and `callnative`.
+pub const CALLLUA_HANDLER: u32 = 0x158080;
+
+/// The `calllua` attribute vocabulary (handler RVA 0x158080).
+///
+/// The body builds one literal, `function` (0x7de284, `push 8` at 0x5580b5),
+/// and looks it up in the tag's map at `[tag+0x1c]` (0x5580e3). The same map
+/// is what the Lua call hands the function as its table argument: the helper
+/// (0x5bc7a0) reads `[engine+0x7c]+0x1c` (0x5bcfb1) and sets each entry into
+/// the call's table (0x5c5e20 at 0x5bd050). The three remaining keys are the
+/// queued command's own parameters, never native fields: the retail
+/// `trans_clear` enqueue passes `wait`/`skip`/`sys`
+/// (`system/extend/image_sys.lua:91`), which that function reads as
+/// `p.wait`/`p.skip`/`p.sys` (`system/extend/image_sys.lua:97-102`), and the
+/// queue selector `eq` beside them is exempted at the queue seam for every
+/// tag (`Tag::only`). No other name has a literal in the body, so an unlisted
+/// key still fails by name.
+pub const CALLLUA_ATTRIBUTES: &[&str] = &["function", "sys", "wait", "skip"];
 
 /// The native `save` handler (RVA 0x15a800).
 ///
@@ -444,11 +464,10 @@ pub const SAVE_HANDLER: u32 = 0x15a800;
 
 /// Attributes the native `save` handler reads.
 ///
-/// `file` is the only literal the body looks up. `eq` is not read natively: it
-/// is the Lua `tag()` helper's queue selector (`system/adv/func.lua:4-7`), so
-/// it travels inside the queued command table and must not be refused as an
-/// unknown native field.
-pub const SAVE_ATTRIBUTES: &[&str] = &["file", "eq"];
+/// `file` is the only literal the body looks up. `eq` is not a native field:
+/// it is the Lua `tag()` helper's queue selector (`system/adv/func.lua:4-7`),
+/// exempted for every tag at the queue seam (`Tag::only`).
+pub const SAVE_ATTRIBUTES: &[&str] = &["file"];
 
 /// The native `chgmsg` handler (RVA 0x162590, absolute 0x562590).
 ///
