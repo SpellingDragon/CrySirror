@@ -577,8 +577,9 @@ exposes no ranged reader to adapters) once per title prepare.
 
 **Open.** The layout/order/wording/behaviour are the rewrite's own; no retail
 screenshot comparison is a valid restoration measure (owner ruling
-2026-12-08, option (b)). Save/load (`SATD-bishop-save`), configuration,
-museum, opening movie and quit stay named unreachable in the menu. Cross-scene
+2026-12-08, option (b)). 读取 is implemented against the adapter's rewritten
+save store (design §02.10.10, `SATD-bishop-save`); configuration, museum,
+opening movie and quit stay named unreachable in the menu. Cross-scene
 gameplay is not claimed: `main`'s `0x1B`@0x121c is the Game scene's first named
 stop (`SATD-bishop-bsx-semantics`), and the first display line is the declared
 game-text start of `SATD-bishop-game-scene`, not a flow the retail engine was
@@ -828,20 +829,44 @@ anchored by a test.
 ## SATD-bishop-save
 
 **Scope and current location.** [`vm::Bridge`](src/vm.rs) dispatches the boot
-script's `OutputData`/`InputData` bindings and fails by name. The native save
-container (`save/common.dat`, `save/no000`…`no026`) is described in
-`docs/native-api/bishop.md` but not implemented.
+script's `OutputData`/`InputData` bindings; the adapter runs the script's own
+`StoreCommonData`/`RestoreCommonData` helpers and applies their requests at the
+tick boundary ([`adapter::BishopVm::save_session`/`load_session`](src/adapter.rs),
+[`save`](src/save.rs)). That store is the adapter's own
+**rewritten save — not a restoration** (design §02.10.10). The native save container
+(`save/common.dat`, `save/no000`…`no026`) stays unopened: its body layout is
+not established (`SATD-bishop-save-body`), and the rewritten save writes a
+different path (`bishop/rewrite/no###` on the client Save mount), never
+`save/no###`.
 
-**Remaining work.** Implement the native container and the two bindings on the
-client Save mount only, with the transactional commit the storage contract
-requires. The 32-byte ASCII hex prefix is a title constant, not a body hash.
+**What is implemented.** Each binding records one request (first argument =
+slot, integer or decimal string 0–26; the helper's `_out`/`_in` handle is
+defined as that slot; second = the script's data table, recorded and not
+interpreted). A schema-1 `SessionSnapshot`
+(`magic "BSXSAVE1" | schema | payload length | FNV-1a 32 | JSON`) carries the
+descriptor 6/7 variable table (validated against the loaded program's count),
+argument/engine registers, return stack, pending condition, Game execution
+switch, started-text flag, displayed `0x1d` line, pc, current label and title
+cursor. Writes go through `ClientStorage::write_atomic`; reads validate the
+whole envelope, the variable count, every instruction boundary and the label
+id/name pair before touching live state, and fail by name otherwise. Only the
+Game scene is savable; the title 读取 item lists the first slot, confirms into
+Game and shows a named diagnostic when the save is absent, corrupt or
+unreadable.
 
-**Closure evidence.** A save written and restored through the boot script's own
-`StoreCommonData`/`RestoreCommonData` path, with the original file untouched.
+**Remaining work.** The **native** container only: recover the field layout and
+the two native stream shapes, then design §02.10.10.4 gives the native files
+priority. The 32-byte ASCII hex prefix is a title constant, not a body hash.
+
+**Closure evidence.** A native save written and read by the original engine,
+field-level validated; the rewritten save's own evidence is the five
+`bishop_rewritten_save_*`/`bishop_title_load_item_*` anchors in
+`docs/validation/bishop.md`.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | 02.4 refused both bindings by name instead of writing a partial file. | The container format, both bindings and the commit path. |
+| 2026-12-09 | Owner ruling: the rewritten save (design §02.10.10) landed over the Game session — schema-1 `SessionSnapshot` under `bishop/rewrite/no###`, title 读取 enabled, bindings mapped to the store. Not a restoration of the native stream. | The native container's field layout and stream shapes (`SATD-bishop-save-body`). |
 
 
 ## SATD-bishop-snapshot — no state serialisation

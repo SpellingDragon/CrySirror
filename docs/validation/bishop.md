@@ -34,7 +34,14 @@ Source implemented in this crate (nothing below is a behavior claim):
   the dispatch that fails an `Open` row with its id and SATD key.
 - [`save`](../../crates/crysirror-bishop/src/save.rs): the native save envelope
   (32-byte ASCII-hex title prefix plus opaque body) with one atomic write per
-  slot on the client Save mount.
+  slot on the client Save mount, and the **rewritten save — not a restoration**
+  (design §02.10.10): a schema-1 `SessionSnapshot`
+  (`"BSXSAVE1" | schema | payload length | FNV-1a 32 | JSON`) under
+  `bishop/rewrite/no000`…`no026`, written through
+  `ClientStorage::write_atomic`, read fail-closed (magic/schema/length/checksum,
+  variable count, instruction boundaries, label id/name) before any live state
+  changes. The native `save/no###` files are never touched. Evidence anchors
+  below (`SATD-bishop-save`).
 - [`adapter`](../../crates/crysirror-bishop/src/adapter.rs): `Config`
   validation, `BishopVm` over `vm::Machine`, the `Factory`, and `register` for
   engine id `bishop`; the launch registration in
@@ -148,6 +155,27 @@ runs are read-only.
   `bishop_game_execution_*` tests, ten runs each (10/10 green, `5 passed` per
   run), and the whole crate `97 passed` (lib 14, adapter 5, archive 9, image
   10, system 7, vm 52) — the title anchors of the same target stay green.
+- 2026-12-09 — rewritten save — not a restoration, synthetic fixtures and the
+  read-only retail gate: `BISHOP_CENSUS_GAME="$HOME/Downloads/黑教室/解压/黒の教室"
+  cargo test -p crysirror-bishop --release` → exit 0, `102 passed` (lib 14,
+  adapter 5, archive 9, image 10, system 7, vm 57), including
+  `bishop_rewritten_save_round_trip_restores_variables_and_position`,
+  `bishop_title_load_item_lists_and_loads_the_first_slot`,
+  `bishop_rewritten_save_absent_is_named`,
+  `bishop_rewritten_save_corrupt_is_refused_by_name` and
+  `bishop_rewritten_save_script_binding_maps_to_store`. The five anchors pass
+  ten runs each (`5 passed` per run, 10/10 green). The round trip saves at the
+  `0x27` wait, drops the machine, boots a fresh `Machine`/`BishopVm` over the
+  same Save mount and loads it: variables `#day=7`/`#time=3`, argument 2, pc,
+  current label and the Game scene come back, and the restored point still
+  executes into its `0x00` stop. The corrupt anchor covers truncated,
+  mis-magicked, mis-schema'd, checksum-broken, broken-payload,
+  variable-count-broken and title-cursor-out-of-range slots; each fails by name
+  with the live scene/pc/label unchanged. The store is
+  `bishop/rewrite/no###` on the client Save mount; no native `save/no###` file
+  is written. The retail gate `bishop_retail_game_flow_crosses_a_scene` stays
+  green in the same run. No retail save behaviour is claimed: the native
+  container's body layout remains unread (`SATD-bishop-save-body`).
 - 未观察 (not observed): any frame, screen, sound, movie or save produced from
   the original program. The engine image is never executed — the copy carries no
   licence file, and the packer's self-check ends even an emulated run before any

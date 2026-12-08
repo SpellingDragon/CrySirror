@@ -88,12 +88,37 @@ real effects are not recovered: the table is the adapter's own reading, pinned
 by the `bishop_game_execution_*` tests and the gated
 `bishop_retail_game_flow_crosses_a_scene`.
 
+## Rewritten save
+
+Since 02.10.10 (design §02.10.10) the save face is the adapter's own:
+**rewritten save — not a restoration**. The native container's body layout is
+still unread (`SATD-bishop-save-body`), so a session is saved as a schema-1
+`SessionSnapshot` under `bishop/rewrite/no000`..`no026` on the client Save
+mount — the script-variable table, argument/engine registers, return stack,
+pending condition, Game-scene switch, started-text flag, displayed line and
+wait flag, pc, current label, scene and title cursor. The envelope is
+`magic "BSXSAVE1" | schema | payload length | FNV-1a checksum | JSON payload`;
+reads validate every field before touching the session, and writes use
+`ClientStorage::write_atomic` (temporary file, fsync, rename). Corrupt, absent
+and wrong-schema slots fail by name (`SATD-bishop-save`) and leave the session
+untouched.
+
+The title 读取 item is implemented: it lists the first slot, a second confirm
+restores the snapshot into the Game scene and removes the title layers, and a
+missing save is a named diagnostic. The script surface is `boot.lua`'s own
+`StoreCommonData`/`RestoreCommonData` helpers: `OutputData`/`InputData` record
+one request and the adapter applies it at the tick boundary (slot = the helper's
+`_out`/`_in`, integer or decimal string; the data table is not interpreted).
+`VmAdapter::snapshot`/`restore` still refuse — a rewritten save is not a Lua VM
+image (`SATD-bishop-snapshot`). `export_original_save`/`import_original_save`
+still refuse the **native** container.
+
 ## Mounts
 
 | Mount | Contents | Access |
 | --- | --- | --- |
 | `Mount::Asset` (game folder) | `data/*.bsa` (opened by the shared `bishop/bsa` index reader), `data/bsxx.dat`, `data/embed.bsa`, `bsxx.ini`, `bsxx.cfg` | read-only |
-| `Mount::Save` (client namespace) | `save/common.dat`, `save/no000`..`no026` | writable, one atomic blob per write |
+| `Mount::Save` (client namespace) | native `save/common.dat`, `save/no000`..`no026` (kept opaque); rewritten `bishop/rewrite/no000`..`no026` | writable, one atomic blob per write |
 
 The boot volume and the script pack are read as whole files (1,274 B and
 4.6 MB); the fifteen retail archives are never read whole — an index is three
@@ -109,11 +134,13 @@ a 32-byte ASCII-hex title prefix plus an opaque body; the body's field layout is
 not established, so it is carried byte for byte and a field-level read fails by
 name (`SATD-bishop-save-body`).
 
-Nothing is written today: `OutputData`/`InputData` have no recovered contract,
-so `export_original_save`/`import_original_save` refuse by name
-(`SATD-bishop-save`) rather than writing a guessed container.
-`snapshot`/`restore` refuse for the same reason one level up — the shared Lua VM
-exposes no state serialisation (`SATD-bishop-snapshot`).
+The rewritten save writes only `bishop/rewrite/no###`; the native
+`save/no###` files are never touched. The **native** original container has no
+recovered body layout, so `export_original_save`/`import_original_save` still
+refuse by name (`SATD-bishop-save-body`) rather than writing a guessed
+container. `snapshot`/`restore` refuse one level up — the shared Lua VM exposes
+no state serialisation (`SATD-bishop-snapshot`); the rewritten save is not a VM
+snapshot.
 
 ## Encoding policy
 

@@ -25,13 +25,13 @@ through the script call sites, because the engine binary is packed (see
 | Native area | CrySirror service / implementation | Return / completion |
 | --- | --- | --- |
 | `boot.lua` source, `split`/`Store*`/`Restore*` | Shared `crysirror-lua` (`compile` front end, `Dialect::Lua51`) | Native `math`, `os`, `string` results; no host coroutine crossing. |
-| `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. |
+| `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. Since 02.10.10 the two save bindings map the script's own `Store*`/`Restore*` helpers onto the rewritten session store (§Rewritten save); this is not the native stream. |
 | BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker, the `0x12` mov, the `0x08` guard and the `0x03`/`0x09`/`0x0A`/`0x04` transfers; `0x1E`/`0x27`/`0x35` run a keyframe-start / frame-wait declared mapping; the rest of the compact engine commands (`0x1F–0x32`/`0x37`/`0x3F–0x41`) and the conditional jumps stay ❓ (02.10e). |
 | `.layout` panels, buttons, fonts | Shared GlyphRun / retained UI / Layers | `base`, `"description font"`, `"category button"` keys; `max_state`, `pos`, `hit_region`. |
 | `*_anim_sc.txt` timelines | Shared animation over Layers | `<layer fps begin end continue count>` with `<frame no opacity pos …>`. |
 | `.bsg` / `.gsa` images, `BSS-Composition` layers | Shared `ImageDecoder` / `DecoderRegistry` | Decode is independent of this VM; layer spans compose through shared operations. |
 | `.ogg` (Ogg Vorbis), `movie/*.mpg` | Shared `crysirror-audio` / `crysirror-video` | `ogg.dll`/`vorbis.dll` are the native decoders; `DSOUND.dll`, `WINMM.dll` the native output. |
-| `save/common.dat`, `save/no###` | Client Save mount only | 32-byte ASCII hex prefix + binary body; native slot layout below. |
+| `save/common.dat`, `save/no###` | Client Save mount only | 32-byte ASCII hex prefix + binary body; native slot layout below. The rewritten save (02.10.10) writes `bishop/rewrite/no###` beside it and never touches these files. |
 | Canvas and D3D9 surface | Host window/GPU boundary | `Canvas.dll` creates the surface; the engine never owns the OS window. |
 
 ### ABI profiles
@@ -110,7 +110,7 @@ implemented yet; every entry names the shared service the adapter must call.
 | `crysirror_audio` (Ogg Vorbis) | `Voice*.bsa`, `bgm.bsa`, `sesys.bsa` | Native channel family per archive; `DSOUND.dll`/`WINMM.dll` are the reference output only. |
 | `crysirror_video` (MPEG-1/2) | `data/movie/op.mpg`, `data/movie/staffroll.mpg` | Playback completion only. |
 | `crysirror_lua` | `boot.lua` and every later `LoadExScript` unit | Dialect and library surface come from the shared VM; see the opcode ownership note. |
-| Client Save mount | `save/common.dat`, `save/no000 … no026` | Native container only; game data stays read-only. |
+| Client Save mount | `save/common.dat`, `save/no000 … no026`; `bishop/rewrite/no000 … no026` | Native container kept read-only; the rewritten session save is the adapter's own schema-1 file (design §02.10.10). Game data stays read-only. |
 
 Canvas and encoding facts used by the mapping:
 
@@ -141,7 +141,9 @@ Canvas and encoding facts used by the mapping:
   with the **same** prefix, so it is a title constant and not a body hash; a
   slot then holds a u32 at +0x20 and UTF-16LE `2026/03/27`, `13:15:36`,
   `map_base1b`, `place1_event_bar1`, `place4_event_bar2V` (a scene snapshot).
-  Deeper field semantics are unobserved.
+  Deeper field semantics are unobserved. The rewritten save (design §02.10.10)
+  is a separate adapter-defined file under `bishop/rewrite/no###`; it does not
+  parse, rewrite or overwrite this native container.
 
 ## Implementation tables
 
@@ -242,7 +244,7 @@ reached (or arrival unproven), nothing implemented or promised.
 | 13 | Input consumption (click, wheel, key to script wait) | ③ minimal path title/enter | 待实现 | vm.rs (02.10c) | crysirror_core InputFrame | SATD-bishop-unit-bindings |
 | 14 | Image, composition and layers (backgrounds, panels, buttons) | ③ minimal path title/first scene | 已实现 | image.rs/layout.rs | crysirror_image and crysirror_scene | — |
 | 15 | Audio (BGM, SE, voice) | ③ minimal path first scene | 待实现 | crysirror_audio binding (02.10c) | crysirror_audio | SATD-bishop-unit-bindings |
-| 16 | Save OutputData and InputData | ① boot.lua 42-54 | 待实现 | vm.rs + save.rs | crysirror_core Save mount | SATD-bishop-save |
+| 16 | Save OutputData and InputData | ① boot.lua 42-54 | 待实现（原生容器）；重写存档已实现（§Rewritten save） | vm.rs + save.rs | crysirror_core Save mount | SATD-bishop-save |
 | 17 | Variable-operand call targets (53 op 0x60 records) | ② census | Open | system.rs | adapter-only variable store | SATD-bishop-009 |
 
 Rows 1–16 are the design §02.10.2 entries in order (row 6 is its item 6 split
@@ -269,7 +271,7 @@ boundary token in their last-but-one column.
 | Image | `crysirror_image` decoders over `crysirror_scene` composition | `BSS-Composition` span order and resource lookup only |
 | Audio | `crysirror_audio` (Ogg Vorbis) | Native archive/channel family assignment and BGM/SE/voice policy |
 | Input | `crysirror_core InputFrame` | Click/wheel/key to script wait and choice settle; no private event loop |
-| Save | `crysirror_core Save mount` | Native container layout and transactional commit; game assets stay read-only |
+| Save | `crysirror_core Save mount` | Native container layout stays unread; the rewritten session snapshot (schema 1, `bishop/rewrite/no###`) and its transactional commit are the adapter's own (design §02.10.10); game assets stay read-only |
 
 **Dispatch seam.** `call_native(machine, host, id, args)` carries the design's
 machine/host parameters; the record machine's CALLHOST (0x60) and NATIVECALL
@@ -503,7 +505,7 @@ the title scene below is defined by this adapter, not reconstructed
 | Item | Asset (`Graphics.bsa`) | Caption (adapter string table) | Behaviour | State |
 | --- | --- | --- | --- | --- |
 | 1 | `system/title/title_menu_start.bsg` | 开始 | `SceneManager::start_game` → Game scene at `prologue` | implemented |
-| 2 | `system/title/title_menu_load.bsg` | 读取 | named diagnostic (`SATD-bishop-save`) | disabled |
+| 2 | `system/title/title_menu_load.bsg` | 读取 | lists the first rewritten save slot, a second confirm loads it into the Game scene; no save is a named diagnostic. **rewritten save — not a restoration** (§Rewritten save, `SATD-bishop-save`) | implemented |
 | 3 | `system/title/title_menu_config.bsg` | 设置 | named diagnostic (engine config UI unreadable) | disabled |
 | 4 | `system/title/title_menu_museum.bsg` | 博物馆 | named diagnostic (museum engine undecoded) | disabled |
 | 5 | `system/title/title_menu_opening.bsg` | 开场 | named diagnostic (`data/movie/op.mpg` exists, the playback mapping is not landed) | disabled |
@@ -662,6 +664,69 @@ Anchors: `bishop_game_execution_advances_the_main_loop`,
 `bishop_game_execution_unknown_operator_fails_by_name`, and the gated
 `bishop_retail_game_flow_crosses_a_scene`; the 02.10c `0x1B` stop becomes the
 declared timer inside the policy only.
+
+### Rewritten save (02.10.10)
+
+**rewritten save — not a restoration.** The native container's body layout is
+not in the readable data (`SATD-bishop-save-body`), so the save face is the
+adapter's own, defined by design §02.10.10. The native `save/common.dat` and
+`save/no###` files keep their existing opaque envelope behaviour; the
+rewritten save writes a different path and is not loadable by the original
+engine.
+
+**Scope.** A schema-1 snapshot carries the live session: the descriptor 6/7
+script-variable table (168 entries in the retail program, validated against the
+loaded program's own count), argument registers 1–4, the engine register, the
+return stack, the pending comparison condition, the Game-scene execution
+switch, the started-text flag, the displayed `0x1d` line
+(index/variant/speaker/text/pc) with its wait flag, the program counter, the
+current label (id and name), the scene and the title menu cursor. Saves are
+taken in the Game scene only; Boot/Title/Blocked carry no game progress and
+fail by name.
+
+**Storage and format.** The client Save mount (`HostServices::storage`, the
+host `state_dir`) under `bishop/rewrite/no000`–`no026`:
+
+```text
+magic 8 B "BSXSAVE1" | schema u32 LE (=1) | payload_len u32 LE | checksum u32 LE | payload
+```
+
+`payload` is the `serde_json` `SessionSnapshot` (`deny_unknown_fields`);
+`checksum` is FNV-1a 32 over the payload. Writes use
+`ClientStorage::write_atomic` (temporary file, fsync, rename), so a failed
+write leaves the previous slot intact. Reads validate the magic, schema,
+length, checksum and payload before any live state changes; loading also
+checks the variable count, every instruction boundary, and the label id/name
+pair against the freshly booted program. A truncated, mis-magicked,
+mis-schema'd, checksum-broken, unknown-field or wrong-arity slot fails by name
+(`Bishop rewritten save … (SATD-bishop-save)`) and leaves the session
+untouched.
+
+**Menu and script surface.** The title 读取 item is implemented: confirming it
+lists the first existing rewritten slot (a corrupt slot is still listed so the
+load can name the failure); a second confirm restores the snapshot and hands
+the scene to Game, removing the title layers. A missing save is a visible named
+diagnostic and cancel returns to the menu. No in-game menu is added (owner
+minimal scope). The script surface is `boot.lua`'s own
+`StoreCommonData`/`RestoreCommonData` helpers: the adapter calls the helper on
+the shared Lua VM, the helper calls `OutputData`/`InputData`, and the binding
+records one request that the adapter consumes at the machine tick boundary.
+The first argument is the slot (integer or decimal string, 0–26; the helper's
+`_out`/`_in` is defined as the slot), the second must be the script's data
+table (recorded, not interpreted). A boot script that calls the binding before
+the session booted, a non-slot argument or a missing helper fails by name; no
+request is dropped silently.
+
+**Not the VM snapshot.** `VmAdapter::snapshot`/`restore` still refuse: the
+shared Lua VM has no arena serialisation (`SATD-bishop-snapshot`). The rewritten
+save is a session snapshot of the BSXScript machine and the scene state, not a
+Lua VM image.
+
+Anchors: `bishop_rewritten_save_round_trip_restores_variables_and_position`,
+`bishop_title_load_item_lists_and_loads_the_first_slot`,
+`bishop_rewritten_save_absent_is_named`,
+`bishop_rewritten_save_corrupt_is_refused_by_name`,
+`bishop_rewritten_save_script_binding_maps_to_store`.
 
 ### Script opcodes
 
