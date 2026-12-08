@@ -1652,7 +1652,7 @@ under `SATD-srpgstudio-scene-table`.
 | Member | Handler | Reading |
 | --- | --- | --- |
 | 0 `initializeMetaSession` | `0x438F50` → `0x416360` | this section |
-| 1 `newGame` | `0x438F80` → `0x416530` | pushes scene 6 (battle setup) or 3, see below |
+| 1 `newGame` | `0x438F80` → `0x416530` | pushes the rest scene (6) or, after the start-map preparation, the battle-setup scene (3); see below and the point-shop section |
 | 2..15 (`getNextMapId` … `getSceneBackgroundImage`) | `0x438FA0..0x4394B0` | named by the type-library order; bodies mostly unread |
 
 ### `initializeMetaSession`
@@ -1717,3 +1717,112 @@ record table is not decoded, so `BaseData.getPointShop` is the next named stop
   `+0x56FA4`, sets `+0x56FA8` = 2 when `[0x503270]+0x37C` is non-zero, pushes
   scene 6 or 3 on the scene stack and calls `0x46EF50`; its scene tables stay
   unread (`SATD-srpgstudio-scene-table`).
+
+## The title's point shop and `newGame`'s start-map branch (2026-12-09)
+
+Appended by the point-shop leaf (the batch after the meta-session leaf). Same
+copy (`game.exe` 1.316), same read-only static rule. Addresses are virtual
+addresses (image base `0x400000`). This section turns the retail
+`BaseData.getPointShop` stop into an answer, corrects the `newGame` scene
+numbers, and records the last step before the first scene frame.
+
+### The `IScriptBaseData` slot calibration
+
+The base-data wrapper vtable `0x4DF1E8` carries eight entries before the first
+declared member: the seven IUnknown/IDispatch slots and one more. Two anchors
+fix that offset, so member index = vtable entry − 8:
+
+| Member (type-library run `.rdata 0x151d2c`..) | Entry | Implementation | Cell |
+| --- | --- | --- | --- |
+| 7 `getDifficultyList` | 15 (`+0x3C`) | `0x428530` | base-data `+0x3C` (class 201) |
+| 40 `getPointShop` | 48 | `0x428D60` | the static record `0x5105A0` |
+| 41 `getClearPointType` | 49 | `0x428E80` | project `+0x43C` |
+
+The name run lists each member as `[u32 flags][u32 offset][u16 length][u16
+hash][name]`, with parameter names marked by flags `0xFFFFFFFF`; the run is
+therefore the declaration order. Entry 48 builds `IScriptShopData` (wrapper
+vtable `0x4E07EC`), whose entries 8..11 are `getShopItemArray` (`0x43E4D0`),
+`getInventoryNumberArray` (`0x43E530`), `getShopLayout` (`0x42D9E0`) and
+`isShopDisplayable` (`0x43E590`) — exactly the four names of the interface's own
+run (`.rdata 0x1500E5`). Entry 49's project-word read matches a project-wide
+enum, not a base-data cell, which is why it is not a fifth list.
+
+### `BaseData.getPointShop` (`0x428D60`) and the empty shop
+
+1. The handler allocates a `0x14`-byte wrapper, sets vtable `0x4E07EC` and
+   points it at the static record `0x5105A0`; a guard at `0x5105E0` makes the
+   record's construction lazy (`0x47C850`).
+2. That record is data class `0xE1`: the class factory case is `0x48D014`
+   (`cmp ecx, 0xE1`, `0x40`-byte record, ctor `0x47C850`, vtable `0x4E1F60`),
+   and its loader `0x47C8B0` reads one word (`+0x20`), a table text (`+0x24`),
+   one word (`+0x28`), a `loadDataList` at `+0x2C` when that word is non-zero,
+   a blob (`+0x30`), two words (`+0x10`, `+0x14`), then two blobs (`+0x18`,
+   `+0x1C`); `0x48EFD0` is the blob reader (`u32` byte length, then that many
+   bytes).
+3. The record sits in the zero-filled tail of `.data`: `0x5105A0` is past the
+   section's raw end (`0x102600`), so it starts as zeros. Its only writer is
+   that ctor, which clears `+0x10..+0x38` and copies project `+0x438` into
+   `+0x20` and project `+0x430` into `+0x24` on every call. Nothing writes
+   `+0x18` or `+0x1C`.
+4. `getShopItemArray` (`0x43E4D0`) and `getInventoryNumberArray` (`0x43E530`)
+   convert the record's `+0x18`/`+0x1C` blob through `0x41E940` (class `0x2328`
+   when the record is not in the project's shop collection at `+0x730`, `0x2329`
+   when it is) and `[0x4C5284]`. With both blobs zero the conversion yields no
+   elements, so **both arrays are empty on this copy** — not a placeholder.
+
+What stays open: the blob element conversion itself (class 9000/9001), the
+layout wrapper `0x42D9E0` (it reads `+0x10`/`+0x14`), and
+`isShopDisplayable` (`0x43E590` looks the record's `+0x20` up in the project
+table at `+0x6D4`). `getBonusNumberArray` is not a member of
+`IScriptShopData` — it belongs to `IScriptRestShop` (`.rdata 0x1516A4`) — so
+`ClearPointFlowEntry._createScreenParam`'s call to it is dead on the point
+shop; only `_isScreenDisplayable` is on this path.
+
+### `newGame` (`0x438F80` → `0x416530`)
+
+1. `[0x503270]+0x374` is stored at `[0x502FB4]+0x56FA4`.
+2. When `[0x503270]+0x37C` is non-zero: the session mode cell `+0x56FA8` is set
+   to 2, `[0x503108]`/`[0x503110]` are reloaded from `[0x50310C]`/`[0x503104]`,
+   `+0x571FC` is cleared, the stack resets to one record (`0x449B60`, count 1,
+   base type 0, top **6**) and `0x46EF50(6, -1)` runs — `SceneType.REST`.
+3. Otherwise the start map is prepared first: `0x418A50` → `0x45A730` looks the
+   id up in the project map list at `+0xA0` (nodes keyed by `+8`, their cached
+   tables built by `0x480260`/`0x480370`), `0x47F270` allocates the map object
+   and `0x418E00` installs it; then the same stack reset with top **3** and
+   `0x46EF50(3, -1)` — `SceneType.BATTLESETUP`. The earlier "scene 6 (battle
+   setup) or 3" reading is corrected here: 6 is the rest scene.
+4. This copy's project config reads `tail_words = [0, 0, 1, 0, 0]`, so `+0x374`
+   is 1 and `+0x37C` is 0 — the map branch. The map record table is not
+   decoded, so `newGame` stops by name at that preparation, before any scene is
+   pushed: the native order prepares the map first, so pushing scene 3 without
+   it would present a scene this copy's engine never enters.
+
+### Behaviour evidence
+
+- Synthetic: `tests/host_api.rs`
+  `srpg_base_data_point_shop_answers_the_empty_shop` — both arrays are real
+  empty JS arrays, `getShopLayout`/`isShopDisplayable` fail by name through
+  `SATD-srpgstudio-base-data-lists`.
+- Synthetic: `tests/host_api.rs`
+  `srpg_scene_controller_new_game_names_the_branch_the_project_selects` — the
+  zero-`+0x37C` branch names `start map 1` and scene 3, the non-zero branch
+  names the rest scene and `+0x56FA8`.
+- Synthetic: `tests/project.rs` pins `tail_words` (`[1, 2, 3, 4, 9]` at tag
+  `0x524`, `[1, 2, 3, 4, 0]` below `0x43D`).
+- Retail: `srpg_title_real_copy_enter_draws_the_transition_fill` keeps
+  `title_enter_frames=91` and the same 26-step fill alpha ramp
+  (`[0, 10, …, 250]`); the run prints `P2A-SHOP items=0 inventory=0`, and its
+  first stop line moves from `BaseData.getPointShop is Open` to
+  `SceneController.newGame is Open (SATD-srpgstudio-scene-table); this copy's
+  project +0x37C is 0, so 0x416530 prepares start map 1 … before it enters
+  scene 3 (BATTLESETUP); the map record table is not decoded`.
+
+### What stays open
+
+- The map record table (`getMapList`, project `+0xA0`) and the preparation
+  chain `0x480260`/`0x480370`/`0x47F270`/`0x418E00`
+  (`SATD-srpgstudio-scene-table`).
+- The rest-scene branch (`+0x56FA8` = 2) and the rest-area tables RestScene
+  reads.
+- The point-shop blobs' element conversion, the layout wrapper and
+  `isShopDisplayable` (`SATD-srpgstudio-base-data-lists`).
