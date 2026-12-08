@@ -1009,3 +1009,105 @@ fn srpg_base_data_difficulty_list_answers_empty() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn srpg_scene_controller_initialize_meta_session_takes_the_title_gate() -> anyhow::Result<()> {
+    // `IScriptSceneController` member 0 (type-library order, wrapper vtable
+    // 0x4DFFA8 slot 7). Handler 0x438F50 reads the base scene record's type at
+    // [0x502FB4]+0x56FB8 and only calls 0x416360 when it is the title (0);
+    // 0x416360 stores the difficulty's id at [0x502FB4]+4, the cell
+    // `MetaSession.getDifficulty` (0x425080) matches the runtime difficulty
+    // records against. The port stores the selection in the meta session
+    // (`docs/native-api/srpgstudio.md`).
+    let mut ctx = Context::default();
+    ctx.eval(boa_engine::Source::from_bytes(
+        crysirror_srpgstudio::script_js::META_SESSION_JS.as_bytes(),
+    ))
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let controller = crysirror_srpgstudio::script_js::scene_controller(0, &mut ctx)?;
+    ctx.global_object()
+        .set(
+            boa_engine::JsString::from("__title_controller"),
+            controller,
+            false,
+            &mut ctx,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    // Positive: the title gate stores the chosen difficulty and the meta
+    // session answers the same object back (the stock call face is
+    // `root.getSceneController().initializeMetaSession(difficulty)` followed
+    // by `root.getMetaSession().getDifficulty()`).
+    let stored = ctx
+        .eval(boa_engine::Source::from_bytes(
+            b"var chosen = { difficultyOption: 4 }; \
+              __title_controller.initializeMetaSession(chosen); \
+              __p2a_metaSession.getDifficulty() === chosen",
+        ))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(stored.as_boolean(), Some(true), "the selection is stored");
+    // The stock `_startSession(0)` passes the empty list's `getData(0)` — null
+    // — and the meta session then answers null (the native id-0 fallback onto
+    // the first runtime record is not modeled; the runtime difficulty table
+    // is not decoded).
+    let nulled = ctx
+        .eval(boa_engine::Source::from_bytes(
+            b"__title_controller.initializeMetaSession(null); \
+              __p2a_metaSession.getDifficulty() === null",
+        ))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(nulled.as_boolean(), Some(true), "null is stored as null");
+    // Negative: a base scene that is not the title (6 is the battle-setup
+    // scene `newGame` pushes) never reaches 0x416360, so the selection stays
+    // untouched.
+    let kept = ctx
+        .eval(boa_engine::Source::from_bytes(
+            b"var kept = { difficultyOption: 2 }; \
+              __title_controller.initializeMetaSession(kept); \
+              __p2a_metaSession.getDifficulty() === kept",
+        ))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(kept.as_boolean(), Some(true));
+    let controller = crysirror_srpgstudio::script_js::scene_controller(6, &mut ctx)?;
+    ctx.global_object()
+        .set(
+            boa_engine::JsString::from("__other_controller"),
+            controller,
+            false,
+            &mut ctx,
+        )
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let bypassed = ctx
+        .eval(boa_engine::Source::from_bytes(
+            b"__other_controller.initializeMetaSession({ difficultyOption: 1 }); \
+              __p2a_metaSession.getDifficulty() === kept",
+        ))
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert_eq!(
+        bypassed.as_boolean(),
+        Some(true),
+        "the non-title base scene is a no-op"
+    );
+    Ok(())
+}
+
+#[test]
+fn srpg_base_data_point_shop_refuses_by_member() -> anyhow::Result<()> {
+    // `ClearPointFlowEntry._isScreenDisplayable` (`scene-title.js:963`) asks
+    // `root.getBaseData().getPointShop()` after the difficulty step. The type
+    // library declares `getPointShop([RetVal] shop As Object*)`; its record
+    // table is not decoded, so the member fails by name instead of answering
+    // an empty shop (an empty item array would tell the stock flow there is
+    // no clear point).
+    let mut ctx = Context::default();
+    let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
+    let base = value.as_object().expect("the base-data object");
+    let error = call_script_method(base, "getPointShop", &[], &mut ctx)
+        .expect_err("the point-shop table is not decoded");
+    let message = error.to_string();
+    assert!(message.contains("getPointShop"), "{message}");
+    assert!(
+        message.contains("SATD-srpgstudio-base-data-lists"),
+        "{message}"
+    );
+    Ok(())
+}

@@ -348,6 +348,12 @@ impl Session {
         self.top().map_or(0, |scene| scene.scene_type)
     }
 
+    /// The scene type of the base (first) record, zero when the stack is
+    /// empty. `0x56FB8` is the first record of the 36-byte record array.
+    fn base_scene(&self) -> i32 {
+        self.scenes.first().map_or(0, |scene| scene.scene_type)
+    }
+
     /// Whether an event command is running on the top record.
     fn in_event_scene(&self) -> bool {
         self.top().is_some_and(|scene| scene.scene_type == scene::EVENT_SCENE)
@@ -1246,10 +1252,13 @@ impl RootSurface {
 
     /// `root.getSceneController()`: the scene controller object.
     ///
-    /// The title asks for its background image. The project scene table is
-    /// not decoded yet, so the answer is null — the stock `ScrollBackground`
-    /// null branch draws nothing, and the title's own panel visuals still
-    /// commit. The game-session entry points fail by name
+    /// The title asks for its background image and calls
+    /// `initializeMetaSession(difficulty)` when the `NewGame` flow starts
+    /// (`scene-title.js:633`); the latter is answered behind the base-scene
+    /// gate and stores the selection in the meta session. The project scene
+    /// table is not decoded yet, so the background answer is null — the stock
+    /// `ScrollBackground` null branch draws nothing, and the title's own panel
+    /// visuals still commit. The remaining session entry points fail by name
     /// (SATD-srpgstudio-scene-table).
     fn scene_controller(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("getSceneController")
@@ -1259,7 +1268,8 @@ impl RootSurface {
             "srpgstudio: root.getSceneController is {:?}, not Handled",
             row.status
         );
-        crate::script_js::scene_controller(ctx)
+        let base_scene = self.session.borrow().base_scene();
+        crate::script_js::scene_controller(base_scene, ctx)
     }
 
     /// `root.getConfigInfo()`: the `IScriptConfigInfo` object (`06.11b`).
@@ -1736,7 +1746,7 @@ impl Session {
             "isEventSceneActived" => flag(self.in_event_scene()),
             // `0x425F20` / `0x425F50`: the top and the base record.
             "getCurrentScene" => number(self.current_scene()),
-            "getBaseScene" => number(self.scenes.first().map_or(0, |scene| scene.scene_type)),
+            "getBaseScene" => number(self.base_scene()),
             // `0x425EA0`: the stored slot count minus one.
             "getChainEventCount" => number(self.chain_slots.wrapping_sub(1)),
             // `0x426810`: the event layer is the screen effect and the async

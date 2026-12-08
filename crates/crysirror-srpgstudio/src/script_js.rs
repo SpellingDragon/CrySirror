@@ -1209,6 +1209,36 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     object
         .set(JsString::from("getDifficultyList"), difficulty, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: BaseData.getDifficultyList: {error}"))?;
+    // `ClearPointFlowEntry._isScreenDisplayable` (`scene-title.js:963`) reads
+    // `root.getBaseData().getPointShop()` right after the difficulty step; the
+    // type library declares the member (`getPointShop([RetVal] shop As
+    // Object*)`, name table beside `getMapColorList`/`getClearPointType`). The
+    // point-shop record table is not decoded (it shares the open dictionary
+    // boundary of this object), so the member fails by name instead of
+    // answering an empty shop — an empty item array would tell the stock flow
+    // there is no clear point.
+    let point_shop = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, name, ctx| {
+                let name = name
+                    .to_string(ctx)
+                    .map_err(|error| js_err(format!("BaseData: {error}")))?
+                    .to_std_string_escaped();
+                Err(js_err(format!(
+                    "srpgstudio: BaseData.{name} is Open (SATD-srpgstudio-base-data-lists); the \
+                     point-shop record table is not decoded (docs/native-api/srpgstudio.md)",
+                )))
+            },
+            JsValue::from(JsString::from("getPointShop")),
+        ),
+    )
+    .name(JsString::from("getPointShop"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getPointShop"), point_shop, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: BaseData.getPointShop: {error}"))?;
     Ok(object.into())
 }
 
@@ -2184,7 +2214,20 @@ fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
 }
 
 /// `root.getSceneController()`: the scene controller object.
-pub fn scene_controller(ctx: &mut Context) -> Result<JsValue> {
+///
+/// The object is the interface `[0x5032A0]` (wrapper vtable `0x4DFFA8`); its
+/// 16 members follow the type-library order of `IScriptSceneController`
+/// (`initializeMetaSession`, `newGame`, `getNextMapId`, `changeNextMapId`,
+/// `getRestSaveType`, `isSaveScreenDisplayable`, `getRecollectionTestEventId`,
+/// `completeGame`, `isEndingEventExecuted`, `isCompletedSaveFlag`,
+/// `isActivatedFromSaveFile`, `startNewMap`, `notifyBattleStart`,
+/// `notifyBattleEnd`, `isMapVictoryDisplayable`, `getSceneBackgroundImage`).
+/// `initializeMetaSession` is answered behind the title gate; the other
+/// session entry points fail by name (`SATD-srpgstudio-scene-table`) and
+/// `getSceneBackgroundImage` answers null (the project scene table is not
+/// decoded; `SATD-srpgstudio-scene-table`). `base_scene` is the base scene
+/// record's type, the gate the native handler reads.
+pub fn scene_controller(base_scene: i32, ctx: &mut Context) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let background = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -2196,11 +2239,33 @@ pub fn scene_controller(ctx: &mut Context) -> Result<JsValue> {
     object
         .set(JsString::from("getSceneBackgroundImage"), background, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: SceneController.getSceneBackgroundImage: {error}"))?;
+    // Member 0 of `IScriptSceneController` (type-library order). The handler
+    // `0x438F50` reads the base scene record's type at `[0x502FB4]+0x56FB8`
+    // and only calls `0x416360` when it is the title (0); `0x416360` stores
+    // the selected difficulty's id at `[0x502FB4]+4` (the cell
+    // `MetaSession.getDifficulty` at `0x425080` compares the difficulty
+    // records' `+8` against) and resets the native session tables
+    // (`SATD-srpgstudio-meta-session-tables`). The port stores the selection
+    // itself; the gate is the base scene type captured here. The stock
+    // `scene-title.js:633` call passes the list's `getData(0)` (null on this
+    // copy).
+    let initialize = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, base, ctx| initialize_meta_session(base, args, ctx),
+            JsValue::from(f64::from(base_scene)),
+        ),
+    )
+    .name(JsString::from("initializeMetaSession"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("initializeMetaSession"), initialize, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: SceneController.initializeMetaSession: {error}"))?;
     for name in [
         "newGame",
         "startNewMap",
         "completeGame",
-        "initializeMetaSession",
         "getNextMapId",
         "getRestSaveType",
         "isActivatedFromSaveFile",
@@ -2240,6 +2305,36 @@ pub fn scene_controller(ctx: &mut Context) -> Result<JsValue> {
 /// the stock null branch applies (nothing to scroll).
 fn scene_background_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
     Ok(JsValue::null())
+}
+
+/// `SceneController.initializeMetaSession(difficulty)` (member 0).
+///
+/// Handler `0x438F50`: the call is a no-op unless the base scene record's type
+/// is the title (`0x416360` is only reached from scene type 0). On the title
+/// it calls `0x416360` with the difficulty, which stores the difficulty's id
+/// at `[0x502FB4]+4` and rebuilds the session tables
+/// (`SATD-srpgstudio-meta-session-tables`). `MetaSession.getDifficulty`
+/// (`0x425080`) compares the runtime difficulty records' `+8` against that
+/// cell, so the port stores the selection in the meta-session object the
+/// stock flow reads back through `root.getMetaSession()`. The base scene gate
+/// is captured when the controller object is built.
+fn initialize_meta_session(base: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    if base.as_number().map_or(i32::MIN, |value| value as i32) != crate::scene::TITLE_SCENE {
+        return Ok(JsValue::undefined());
+    }
+    let meta = ctx
+        .global_object()
+        .get(JsString::from("__p2a_metaSession"), ctx)?;
+    let meta = meta
+        .as_object()
+        .ok_or_else(|| js_err("srpgstudio: MetaSession was not constructed during load".to_string()))?;
+    let setter = meta.get(JsString::from("setDifficulty"), ctx)?;
+    let setter = setter
+        .as_callable()
+        .ok_or_else(|| js_err("srpgstudio: MetaSession.setDifficulty is not a method".to_string()))?;
+    let difficulty = args.first().cloned().unwrap_or(JsValue::null());
+    setter.call(&meta.clone().into(), &[difficulty], ctx)?;
+    Ok(JsValue::undefined())
 }
 
 /// `root.getConfigInfo()`: the `IScriptConfigInfo` object.

@@ -1629,3 +1629,91 @@ stock null answer there (`SATD-srpgstudio-scene-table`).
 - The localization dictionary `[0x503364]` and the `0x494460` remainder.
 - The scene table: the reader of the six `0xD4` lists, and the
   `initializeMetaSession` session tables (`SATD-srpgstudio-scene-table`).
+
+## The title's `initializeMetaSession` and the meta-session difficulty chain (2026-12-09)
+
+Appended by the meta-session leaf (the batch after the scene-table leaf). Same
+copy (`game.exe` 1.316), same read-only static rule. Addresses are virtual
+addresses (image base `0x400000`). This section turns the retail
+`SceneController.initializeMetaSession` stop into an answer and records the
+next stop.
+
+### The interface and its handlers
+
+The type-library name run for `IScriptSceneController` (`.tlb` offset
+`0x11628`) lists the members in declaration order, and the wrapper vtable
+`0x4DFFA8` implements them at slots 7..22 in the same order: 16 members,
+ending with `getSceneBackgroundImage`. The member-0/1 handlers are read below;
+the remaining handlers read the scene record (`+0x56FB8` top, `+0x56FB4`
+index), the session cells `+0x56FA4`/`+0x56FA8`/`+0x56FAC`, the battle ids
+`+0x4F158..+0x4F164` and the event-test cell `+0x5713C`, and their bodies stay
+under `SATD-srpgstudio-scene-table`.
+
+| Member | Handler | Reading |
+| --- | --- | --- |
+| 0 `initializeMetaSession` | `0x438F50` → `0x416360` | this section |
+| 1 `newGame` | `0x438F80` → `0x416530` | pushes scene 6 (battle setup) or 3, see below |
+| 2..15 (`getNextMapId` … `getSceneBackgroundImage`) | `0x438FA0..0x4394B0` | named by the type-library order; bodies mostly unread |
+
+### `initializeMetaSession`
+
+1. The handler `0x438F50` reads the base scene record's type at
+   `[0x502FB4]+0x56FB8` and returns S_OK without a call when it is not the
+   title (0). Only the title runs the body.
+2. The body is `0x416360`, called with the difficulty's id (the thunk reads
+   `[arg+4]+8`; the `CScriptDifficulty` contract places the id at `+8`). The
+   routine stores the id at `[0x502FB4]+4` — the cell
+   `MetaSession.getDifficulty` compares against — then rebuilds the
+   difficulty-related session list `[0x502FB4]+0x1FC` from the project list
+   `[0x503270]+0x384` (each node's `+0xC` is matched against the class-201
+   records' `+8` at `[0x503270]+0x1F8`; the created record copies the id to
+   `+8` and the matched record's option bits (`+0x24 & 4`) to `+0x184`, then
+   `0x41E1D0(..., 2)`), calls `0x416B70` with `[0x503270]+0x36C` on entry,
+   clears the vector at `[0x502FB4]+0x571EC` (`0x496A80`), empties the list at
+   `[0x502FB4]+0x57140` and zeroes `[0x503178]`. What these cells carry
+   script-side is not decoded (`SATD-srpgstudio-meta-session-tables`).
+
+`MetaSession.getDifficulty` (`0x425080`) walks the runtime difficulty records
+at `[0x503270]+0x230`; a record whose `+8` equals the stored id is answered as
+its cached `+0x34` wrapper (`CScriptDifficulty`), and an unmatched id falls
+back to the first record. The stock call on this copy passes the empty
+class-201 list's `getData(0)` — null — so the selected id is the null/0 id and
+the answer is the record table's first entry; the port answers the stored
+selection (null) instead because the runtime record table is not decoded.
+
+### The next stop after the answered call
+
+The stock flow resumes in `ClearPointFlowEntry.enterFlowEntry`
+(`scene\scene-title.js:802`): `_isScreenDisplayable` asks
+`root.getBaseData().getPointShop()` and `getShopItemArray()` before the
+`root.getMetaSession().getDifficulty()` comment at line 963. The point-shop
+record table is not decoded, so `BaseData.getPointShop` is the next named stop
+(`SATD-srpgstudio-base-data-lists`).
+
+### Behaviour evidence
+
+- Synthetic: `tests/host_api.rs`
+  `srpg_scene_controller_initialize_meta_session_takes_the_title_gate` — the
+  title gate stores the chosen difficulty (the meta session answers the same
+  object; null stores null), and a base scene of 6 leaves the selection
+  untouched (the handler's early return).
+- Synthetic: `srpg_base_data_point_shop_refuses_by_member` — the new stop
+  refuses by name through `SATD-srpgstudio-base-data-lists`.
+- Retail: the title transition run keeps `title_enter_frames=91` and the same
+  26-step fill alpha ramp; its first stop line moves from
+  `SceneController.initializeMetaSession is Open` to
+  `BaseData.getPointShop is Open (SATD-srpgstudio-base-data-lists); the
+  point-shop record table is not decoded`.
+
+### What stays open
+
+- The `0x416B70` routine, the `+0x384` → `+0x1FC` records' fields and the
+  `0x571EC`/`0x57140`/`[0x503178]` resets
+  (`SATD-srpgstudio-meta-session-tables`).
+- The runtime difficulty records at `[0x503270]+0x230` (their boot pass and
+  the `+0x34` wrapper linkage) and a copy whose class-201 list carries
+  records.
+- `newGame` (`0x438F80` → `0x416530`): reads `[0x503270]+0x374` into
+  `+0x56FA4`, sets `+0x56FA8` = 2 when `[0x503270]+0x37C` is non-zero, pushes
+  scene 6 or 3 on the scene stack and calls `0x46EF50`; its scene tables stay
+  unread (`SATD-srpgstudio-scene-table`).

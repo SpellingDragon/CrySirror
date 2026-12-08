@@ -214,38 +214,78 @@ the dictionary data classes and delete this entry.
 | 2026-12-08 | The fill/draw-chain leaf recorded it while taking the interactive title through `NewGame`: `getDifficultyList` was an absent member (the call surfaced as a bare script `TypeError`), so it now refuses by name. | The difficulty and dictionary data classes. |
 | 2026-12-08 | Located the difficulty data class: dispatch vtable `0x003C`, implementation `0x428530`, loader `0x494160` → `loadDataList(0xC9)` into cell `+0x3C`; class 201's record loader `0x47B960` reads a text and a class-0xCA sub-list, and a test pins the named refusal. | The `IScriptDifficulty` field mapping, the class-201 list's section address, and the dictionary classes. |
 | 2026-12-08 | The scene-table leaf completed the class-0xCA grammar (fixed `0x4747C0` block at tag `0x524`, `0x9C6` id list) and re-ran the record-grammar scan over the whole section: no class-201 record run, so the list answers the empty container (`getCount` 0, `getData`/`getDataFromId` null; test `srpg_base_data_difficulty_list_answers_empty`). The retail title's stop moves to `SceneController.initializeMetaSession`; the section address, the record-carrying-copy risk and the three unread bodies remain. | The class-201 section address, the three unread member bodies, the dictionary classes. |
+| 2026-12-09 | The meta-session leaf answered `initializeMetaSession`, so the title's next stop is this object: `getPointShop` (declared beside `getMapColorList`/`getClearPointType`) now refuses by name (test `srpg_base_data_point_shop_refuses_by_member`) instead of surfacing as a bare script `TypeError`. | The point-shop record table and `getShopItemArray`, plus the list debts above. |
 
 ## SATD-srpgstudio-scene-table
 
 **Scope and current location.** [`scene_controller`](src/script_js.rs)
 (`root.getSceneController()`), the `getSceneBackgroundImage` answer and the
-session entry points (`initializeMetaSession`, `newGame`, `startNewMap`, ...),
-which fail by name. The affected behaviour is the stock `NewGame` flow calling
-the controller after the difficulty step.
+session entry points (`newGame`, `startNewMap`, `completeGame`, ...) other
+than `initializeMetaSession`, which fail by name. The affected behaviour is
+the stock `NewGame` flow calling the controller after the difficulty step.
 
 **Remaining work.** The controller interface is `[0x5032A0]` (handler
-`0x426540`, AddRef'd). `getSceneBackgroundImage` answers null (the stock null
-branch leaves the scroll background empty) because the project scene table is
-not decoded. The tables most likely behind it are now recorded: `0x494460`
+`0x426540`, AddRef'd). The interface has 16 members in type-library order
+(wrapper vtable `0x4DFFA8` slots 7..22); member 0 `initializeMetaSession` is
+now answered behind the title gate (see
+`SATD-srpgstudio-meta-session-tables` for its unread tables). Member 1
+`newGame` (`0x438F80` → `0x416530`) reads `[0x503270]+0x374` into
+`[0x502FB4]+0x56FA4`, sets `+0x56FA8` = 2 when `[0x503270]+0x37C` is non-zero
+and pushes scene 6 (battle setup) or 3 on the scene stack; its scene tables
+are unread, so the member still fails by name. `getSceneBackgroundImage`
+answers null (the stock null branch leaves the scroll background empty)
+because the project scene table is not decoded. The tables most likely behind
+it are now recorded: `0x494460`
 (called at `0x49436F`, before the project texts) loads six class-`0xD4` lists
 into project `+0x7C..+0x90` at tag `>= 0x3F5` (five at `0x3F4`, none below), a
 class-`0x196` list at `+0x94`, two class-`0xE3` lists at `+0x98`, a class-`0x9C6`
 list at `+0xA0` and a class-`0xDD` list at `+0xA4`; the class-`0xD4` record
 (`0x482530`) is two words, two texts, three words. The reader that picks a
 `0xD4` cell per scene type is not read, so whether these six lists are the
-scene table is unestablished. `initializeMetaSession` (the current retail
-stop) and the other session entry points are native session machinery whose
-tables are unread; the script flow passes the difficulty object (null on this
-copy) and expects a started session.
+scene table is unestablished.
 
 **Closure evidence.** Read `getSceneBackgroundImage`'s implementation, confirm
 or refute the six-`0xD4` mapping, answer the background per scene type, then
-read `initializeMetaSession`'s tables and session start; delete this entry
+read `newGame`'s scene tables and session start; delete this entry
 when the stock `NewGame` reaches the first scene frame.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-08 | Registered while the class-201 leaf left `initializeMetaSession` as the new `NewGame` stop; recorded the `0x494460` table run (six `0xD4` cells at `+0x7C`, their record grammar) as the scene-table candidates. | The `getSceneBackgroundImage` reader, the `initializeMetaSession` session tables. |
+| 2026-12-09 | The meta-session leaf decoded the interface (16 members, type-library order) and answered `initializeMetaSession` behind the title gate; `newGame`'s cells (`+0x374`/`+0x37C` → `+0x56FA4`/`+0x56FA8`, scene 6 or 3) are recorded but unread. | The `getSceneBackgroundImage` reader, `newGame`'s scene tables. |
+
+## SATD-srpgstudio-meta-session-tables
+
+**Scope and current location.** The tables `0x416360` (the body behind
+`SceneController.initializeMetaSession`, handler `0x438F50`) resets and
+rebuilds, in [`scene_controller`](src/script_js.rs) /
+[`initialize_meta_session`](src/script_js.rs) and
+[`meta_session`](src/adapter.rs). The affected behaviour is a new game whose
+meta-session state the native side initialises before `newGame`.
+
+**Remaining work.** The answered part is the difficulty selection: `0x416360`
+stores the difficulty's id at `[0x502FB4]+4`, which
+`MetaSession.getDifficulty` (`0x425080`) matches against the runtime
+difficulty records at `[0x503270]+0x230` (record id `+8`, cached wrapper
+`+0x34`, unmatched id falls back to the first record). The unread part:
+`0x416B70` called with `[0x503270]+0x36C`, the `+0x384` list whose nodes'
+`+0xC` selects class-201 records to copy into the `[0x502FB4]+0x1FC` runtime
+list (`+8` id, `+0x184` option bits, `0x41E1D0(..., 2)`), the clear of the
+`[0x502FB4]+0x571EC` vector (`0x496A80`), the emptied list at
+`[0x502FB4]+0x57140` and the zeroed `[0x503178]`. Their script-visible effect
+is not decoded, so the port stores the selection and leaves the rest of its
+meta-session state as it stands (a fresh title run has the same new-session
+defaults); it answers the stored selection (null on this copy) where the
+native id-0 fallback would answer the runtime record table's first entry.
+
+**Closure evidence.** Decode `0x416B70` and the `+0x384` record fields, then
+the `+0x1FC`/`0x571EC`/`0x57140`/`[0x503178]` cells; carry one retail
+`initializeMetaSession(null)` run whose meta-session reads match the native
+records; delete this entry.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-09 | Registered while answering `initializeMetaSession`: the difficulty id store is implemented, the session rebuild/reset tables are recorded but unread. | `0x416B70`, the `+0x384`/`+0x1FC` records, the `0x571EC`/`0x57140`/`[0x503178]` resets. |
 
 ## SATD-srpgstudio-project-fields
 
