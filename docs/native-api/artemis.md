@@ -653,8 +653,21 @@ engine entry and `tests/vm.rs` freezes the state per name.
   boot leaves `first.iet:40` (label `game_start`, item 26 total) and the next
   stop is the framework itself: `system/first.iet:43`, `[calllua
   function="brand_logo"]`, failing at `system/extend/image_bg.lua:57`
-  (`checkDashTime`: `r > 0` with `r` nil, a framework-side argument gap, not a
-  native-tag contract).
+  (`checkDashTime`: `r > 0` with `r` nil). The argument gap is *not* on the
+  host surface: the failing call is `trans{ fade=1000, sys=true }`
+  (`system/init.lua:349`) → `system/extend/image_sys.lua:41`, and a live
+  probe shows `p.fade="1000"`, `init["bg_fade"]=1000`, `init["1000"]` nil, so
+  stock Lua 5.1 answers `"1000"` from `time = init[time] or time` (line 38).
+  The shared VM instead answers nil: its single-local-target assignment
+  compiles the `or` into the destination register, the `GETTABLE` writes nil
+  over `time`, and the fallback operand then reads the clobbered register.
+  Isolated chunks through the same VM score `1000,2,nil,1000,nil` for
+  `init[q] or q`, `local z = 1 z = 2`, the else-branch shape, the bare
+  `or` chain and `t = init[t] or t` respectively — only the destination-alias
+  assignment breaks. The idiom pervades the framework (`t = <lookup> or t`),
+  so `brand_logo` and every later `trans` stop on it; recorded as
+  `SATD-artemis-lua-or-assignment` (fix belongs to the shared compiler,
+  `crysirror-lua` `assign`/`to_reg`, outside this adapter's surface).
 
 ### Duplicate names (07.8)
 

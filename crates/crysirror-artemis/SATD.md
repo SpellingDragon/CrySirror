@@ -651,6 +651,56 @@ escape. This record is not deleted: its closure evidence is the census re-run
 (746/746), which belongs to leaf 07.7, and the adapter-side message stays as
 the visible failure for any other shared rejection.
 
+## SATD-artemis-lua-or-assignment
+
+**Scope and current location.** The shared Lua 5.1 source compiler in
+`crysirror-lua` `src/compile.rs`: the `Expr::Bin("and" | "or")` arm of
+`to_reg` (the `TEST`/jump pair evaluated into the destination register) and the
+single-local-target fast path of `assign` (`Var::Local(l) => to_reg(rhs, l)`),
+outside this domain's write scope. The blocked retail site is
+`system/extend/image_sys.lua:38` (`time = init[time] or time`) reached from
+`system/init.lua:349` (`trans{ fade=1000, sys=true }`) inside `brand_logo`; the
+idiom `t = <lookup> or t` recurs throughout the framework's transition and
+image paths.
+
+**Detail.** Stock Lua 5.1 compiles an assignment's right side into a free
+register and stores it with `MOVE` (`lparser.c` `restassign`), so when the
+destination local is also an operand — `t = init[t] or t` — the fallback `t`
+still reads the pre-assignment value. The shared compiler instead evaluates
+the right side straight into the destination local's register; for `or`, the
+first operand's `GETTABLE` writes its result over `t`, and the fallback
+operand's `Name(t)` then resolves to that same (already nil) register and
+emits no `MOVE`. The fallback is lost whenever the lookup misses.
+
+Evidence (2026-12-12, gated real boot against the installed pack). The first
+`brand_logo` statement is `trans{ fade=1000, sys=true }`; a live probe in the
+same VM reports `p.time=nil`, `p.fade="1000"`, `init["bg_fade"]=1000`,
+`init["1000"]=nil`, and the failing call chain from a `debug.traceback()` at
+the nil argument: `system/init.lua:349` → `system/extend/image_sys.lua:41`
+(`checkDashTime`) → `system/extend/image_bg.lua:57` (`r > 0` comparing with
+nil). Isolated chunks through the same VM score `1000, 2, nil, 1000, nil` for
+`init[q] or q`, `local z = 1 z = 2`, the `trans` else-branch shape, the bare
+`p.time or p.fade or "bg_fade"` chain, and `t = init[t] or t` — only the
+destination-alias assignment breaks, which places the defect in the compiler,
+not in a host binding: the host answers `init["bg_fade"]=1000` from the retail
+`system/csv_windows.tbl` and the tag attributes hand `fade="1000"` unchanged.
+
+**Remaining work.** Fix the shared compiler: either add
+`Expr::Bin("and" | "or")` to the temporary-register detour already used for
+`Call`/`Method`/`Table`/`Paren` in `assign`'s single-local-target path, or make
+`to_reg` route the `or`/`and` fallback through a temp when the destination
+register is an operand register. Add shared-crate tests for `t = t[k] or t`,
+the `and` twin and a multi-statement branch line. This record was opened in
+the `brand_logo` batch, which is scoped to the Artemis crate; no shared bytes
+are changed here, so the retail boot keeps failing by name at
+`image_bg.lua:57` instead of being worked around in the game Lua.
+
+**Closure evidence.** `tests/vm.rs::artemis_lua_or_assignment_keeps_the_local`
+passes without its `#[ignore]` (both the direct and the `trans`-branch shape
+answer `"1000"`), and the gated
+`test_real_boot_passes_artemis_open_batch` reports a stop after `brand_logo`
+rather than `image_bg.lua:57`.
+
 ## SATD-artemis-adapter-snapshot
 
 **Scope and current location.** `src/adapter.rs` `ArtemisVm::snapshot` and

@@ -583,6 +583,91 @@ fn test_vm_unknown_tag_fails_with_source_location() {
     assert!(error.contains("item 3"), "{error}");
 }
 
+/// Stock Lua 5.1 keeps the local when the `or` right side falls through to it:
+/// `t = init[t] or t` reads `t` after `init[t]` answered nil.
+///
+/// The intact half of the same diagnostic: an `or` chain whose result lands in
+/// a register that no operand occupies answers the table value and the
+/// fallback exactly (`init[q] or q` and the two-step `init[key] or key`). The
+/// retail `trans` lookup surface is therefore clean — `init["bg_fade"]=1000`
+/// arrives from `system/csv_windows.tbl` and a miss answers nil — and the
+/// `brand_logo` stop is isolated to the destination-alias assignment below.
+#[test]
+fn artemis_lua_or_lookup_chain_answers_the_table_value() {
+    let script = "\
+*top\n\
+[lua]\n\
+local init = { bg_fade = 1000 }\n\
+function lookup_probe(engine)\n\
+\te = engine\n\
+\tlocal time = '1000'\n\
+\tlookup_hit = tostring(init[time] or time)\n\
+\tlocal key = 'bg_fade'\n\
+\tlookup_def = tostring(init[key] or key)\n\
+end\n\
+[/lua]\n\
+[calllua function=\"lookup_probe\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let mut host = host();
+    let outcome = machine.step(&mut host, Default::default(), 64).expect("probe runs to `[stop]`");
+    assert_eq!(outcome, VmYield::Halted);
+    for (name, expect) in [("lookup_hit", "1000"), ("lookup_def", "1000")] {
+        let value = machine.global(name);
+        let value = value.as_bytes().map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        assert_eq!(value.as_deref(), Some(expect), "`{name}` did not answer the lookup chain");
+    }
+}
+
+/// Stock Lua 5.1 keeps the local when the `or` right side falls through to it:
+/// `t = init[t] or t` reads `t` after `init[t]` answered nil.
+///
+/// The retail site is the framework's transition path
+/// (`system/extend/image_sys.lua:36-41`: `time = p.time or p.fade or "bg_fade"`
+/// then `time = init[time] or time`), so the real boot stops at
+/// `system/extend/image_bg.lua:57` when the shared compiler writes the lookup
+/// into the destination register before the fallback operand reads it: the
+/// `t` fallback then resolves to the already-clobbered register and the value
+/// is nil (`SATD-artemis-lua-or-assignment`). The two shapes below are the
+/// direct assignment and the framework's `trans` branch; both must answer the
+/// fade value.
+#[test]
+#[ignore = "crysirror-lua: the single-local-target assignment compiles `or` into the target register and clobbers the fallback operand (SATD-artemis-lua-or-assignment)"]
+fn artemis_lua_or_assignment_keeps_the_local() {
+    let script = "\
+*top\n\
+[lua]\n\
+local init = { bg_fade = 1000 }\n\
+local function direct()\n\
+\tlocal time = '1000'\n\
+\ttime = init[time] or time\n\
+\treturn time\n\
+end\n\
+local function branch(p)\n\
+\tlocal time = p.time or p.fade or 'bg_fade'\n\
+\tif nil then time = 0\n\
+\telse time = init[time] or time end\n\
+\treturn time\n\
+end\n\
+function or_probe(engine)\n\
+\te = engine\n\
+\tor_probe_direct = direct()\n\
+\tor_probe_branch = branch({ fade = '1000' })\n\
+end\n\
+[/lua]\n\
+[calllua function=\"or_probe\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let mut host = host();
+    let outcome = machine.step(&mut host, Default::default(), 64).expect("probe runs to `[stop]`");
+    assert_eq!(outcome, VmYield::Halted);
+    for name in ["or_probe_direct", "or_probe_branch"] {
+        let value = machine.global(name);
+        let value = value.as_bytes().map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        assert_eq!(value.as_deref(), Some("1000"), "`{name}` lost the local to the `or` assignment");
+    }
+}
+
 #[test]
 fn test_vm_reboot_reaches_same_first_wait() {
     let first = {
