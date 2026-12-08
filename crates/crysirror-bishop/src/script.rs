@@ -173,14 +173,15 @@ pub struct MessageOperands {
 }
 
 /// The measured operand of the 12-byte unary family (`0x1A`–`0x1C`/`0x3D`),
-/// the `0x12` destination field. The *effect* stays undecoded
-/// (`SATD-bishop-bsx-semantics`).
+/// the `0x12` destination field; the effect is recovered by [`crate::vm`]
+/// under the Game-scene execution policy (design §02.10.9.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UnaryOperand {
     pub op: u8,
     /// Destination kind at +6 (3 = script variable at every sample site).
     pub kind: u8,
-    /// Destination width byte at +7 (1 at every sample site).
+    /// The kind's high byte at +7 (1 at every sample site; the `u16` kind is
+    /// 0x0103).
     pub width: u8,
     /// Destination id at +8 (inside descriptor 6/7 at every sample site).
     pub id: u32,
@@ -519,16 +520,16 @@ impl BsxProgram {
             .map(|instruction| instruction.offset)
     }
 
-    /// The measured operand of the 12-byte unary family (`0x1A`–`0x1C`,
-    /// `0x3D`).
+    /// The operand of the 12-byte unary family (`0x1A`–`0x1C`, `0x3D`).
     ///
     /// Measured over the sample's 219 sites (218 `0x1B`, 1 `0x1C`, none of
-    /// `0x1A`/`0x3D`): the field layout is the `0x12` destination field — kind
-    /// at +6 (always 3, the script variable kind), width byte at +7 (always 1)
-    /// and the id `u32` at +8, always inside the 168-entry descriptor 6/7
-    /// table. The *effect* is not in the shipped data and the interpreter is not
-    /// in the readable image, so the machine still refuses the form by name with
-    /// this operand (`SATD-bishop-bsx-semantics`).
+    /// `0x1A`/`0x3D`): the field layout matches the `0x12` destination
+    /// field — kind at +6 (always 3, the script-variable kind), the kind's
+    /// high byte at +7 (always 1: the `u16` kind is 0x0103) and the id `u32`
+    /// at +8, always inside the 168-entry descriptor 6/7 table. The effect is
+    /// recovered from the runtime interpreter (`CScript::Fetch` 0x44A090;
+    /// step handler 0x44A513, neg/not 0x44A451/0x44A5BE) and runs under the
+    /// Game-scene execution policy (design §02.10.9.6; `crate::vm`).
     pub fn unary_operand(&self, instruction: &BsxInstruction) -> UnaryOperand {
         let at = instruction.offset as usize;
         UnaryOperand {

@@ -49,15 +49,16 @@
 //!
 //! ## The rewritten game-scene execution (02.10.9)
 //!
-//! The Game scene runs under the declared execution table
-//! ([`Machine::begin_game_execution`], design §02.10.9): the unread operators
-//! the flow meets (`0x1B` timer advance, the five comparison forms, conditional
-//! jumps, value operators and unread compact commands as recorded no-ops) run
-//! the adapter's own semantics and record one note per site
+//! The Game scene runs under the runtime execution table
+//! ([`Machine::begin_game_execution`], design §02.10.9.6): the operators the
+//! flow meets (the `0x1B`/`0x1C` steps, the six comparison forms, the
+//! arithmetic/logic family, `0x1A`/`0x3D`, `temp[0]` jumps) run their
+//! recovered interpreter semantics, and unread compact commands stay recorded
+//! no-ops; every executed definition records one note per site
 //! (`SATD-bishop-game-execution`). **This is `rewritten game-scene execution —
-//! not a restoration`**: the retail effects are in the unreadable engine, and
-//! operators outside the table still stop the session with their names, which
-//! the `Blocked` state draws.
+//! not a restoration`**: the compact command effects and the retail scene
+//! selection are still unrecovered, and operators outside the table still stop
+//! the session with their names, which the `Blocked` state draws.
 
 use crate::entry::{Scene, SceneManager};
 use crate::save::{self, SavedScene, SessionSnapshot};

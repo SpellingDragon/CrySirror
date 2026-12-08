@@ -68,25 +68,31 @@ the retail title UI.
 
 ## Rewritten game-scene execution
 
-Since 02.10.9 (design §02.10.9) the Game scene runs an adapter-defined
-execution table (`Machine::begin_game_execution`, turned on by
+Since 02.10.9 (design §02.10.9) the Game scene runs the runtime operator
+semantics (`Machine::begin_game_execution`, turned on by
 `SceneManager::start_game` and the declared text start):
-**rewritten game-scene execution — not a restoration**. `0x1B` advances its script variable
-as the timer, the five comparison forms (`0x0C`/`0x0D`/`0x0E`/`0x10`/`0x11`)
-leave a pending condition that the next `0x05`/`0x06` consumes, the other
-18-byte operators and the unread compact commands are recorded no-ops, and each
-definition notes its site once (`diagnostics.game_execution_notes`). Outside
-the policy every one of them keeps its named stop; an unset variable, a jump
-with no pending condition and every control byte stay named stops
+**rewritten game-scene execution — not a restoration**. The 2026-12-09 runtime
+dump recovered the interpreter (design §02.10.9.6: `CScript::Fetch` VA
+0x44A090, opcode table 0x44AB14): `0x1B`/`0x1C` step their script variable by
+±1 and mirror it into the three-dword temp file; the comparison forms
+(`0x0C`–`0x11`) read `>` `<` `>=` `<=` `!=` `==` from the handler's setcc
+bodies; the arithmetic/logic family (`0x13`–`0x19`/`0x3A`–`0x3C`) computes
+into `temp[destTemp]`; `0x1A`/`0x3D` are neg/not; `0x05`/`0x06` branch on
+`temp[0]`; and `0x12` source kind 5 reads the temp file. Each executed
+definition notes its site once (`diagnostics.game_execution_notes`). The
+compact commands stay recorded no-ops (the runtime command table is recovered
+only at the opcode→vtable level), and every form outside the table keeps its
+named stop; so do unset variables/temp cells and the native `idiv` fault cases
 (`SATD-bishop-game-execution`).
 
 Read-only retail evidence (`BISHOP_CENSUS_GAME`, 2026-12-09): the flow from
-`prologue` crosses `main` → `morning` → `L07_001`'s seven lines → `night` →
-`L01_022`'s first line (one scene crossing, 8 lines, 72 notes) and stops at
-`#w` holding `true` (pc 0x11c3) — a named stop, not a recovery. The engine's
-real effects are not recovered: the table is the adapter's own reading, pinned
-by the `bishop_game_execution_*` tests and the gated
-`bishop_retail_game_flow_crosses_a_scene`.
+`prologue` crosses `main` → `morning` → `L07_001`'s seven lines → `L02_000`'s
+first line (one scene crossing, 8 lines, 421 notes) and stops at `#idea`
+unset (pc 0x1b05) — the named stop design §02.10.9.4 predicted. The seven
+`L07_001` lines still lead into the next story segment, so the rewrite's
+execution face is pinned by the `bishop_game_execution_*` tests and the gated
+`bishop_retail_game_flow_crosses_a_scene`; the retail scene selection itself
+is still not reconstructed.
 
 ## Rewritten save
 
@@ -95,8 +101,8 @@ Since 02.10.10 (design §02.10.10) the save face is the adapter's own:
 still unread (`SATD-bishop-save-body`), so a session is saved as a schema-1
 `SessionSnapshot` under `bishop/rewrite/no000`..`no026` on the client Save
 mount — the script-variable table, argument/engine registers, return stack,
-pending condition, Game-scene switch, started-text flag, displayed line and
-wait flag, pc, current label, scene and title cursor. The envelope is
+the temp[0] condition predicate, Game-scene switch, started-text flag, displayed
+line and wait flag, pc, current label, scene and title cursor. The envelope is
 `magic "BSXSAVE1" | schema | payload length | FNV-1a checksum | JSON payload`;
 reads validate every field before touching the session, and writes use
 `ClientStorage::write_atomic` (temporary file, fsync, rename). Corrupt, absent
@@ -188,7 +194,8 @@ it.
   the container's own UTF-16LE text (`bishop:bsxx.dat#msg:<index>`) published
   through the shared text surface while the machine waits for input. Under the
   Game-scene execution policy the retail flow out of `prologue` reaches
-  `L07_001`'s seven lines and crosses into `L01_022` (2026-12-09 gate); outside
+  `L07_001`'s seven lines and crosses into `L02_000` (2026-12-09 gate, §02.10.9.6
+  semantics); outside
   the policy the Game scene's first line is a declared start at the program's
   first `0x1D` site (retail `#msg:0`) (`SATD-bishop-game-scene`).
 - **No behaviour over the retail copy.** No screen, frame or sound from the

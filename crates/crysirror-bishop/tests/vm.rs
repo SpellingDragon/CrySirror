@@ -3861,7 +3861,14 @@ fn bishop_bsx_mov_operand_misuse_fails_by_name() {
     cases.push((mov18(3, 0, 2, 0), "source kind 2 is not a measured form"));
     cases.push((mov18(3, 3, 0, 0), "outside the 3-entry descriptor 6/7 table"));
     cases.push((mov18(3, 0, 1, 2), "outside the 2-entry descriptor 2/3 table"));
-    cases.push((mov18(3, 0, 5, 2), "carries 2, not the constant 1"));
+    cases.push((
+        mov18(3, 0, 5, 3),
+        "outside the 3-entry temp file the runtime carries",
+    ));
+    cases.push((
+        mov18(3, 0, 5, 1),
+        "before any executed instruction wrote it",
+    ));
     cases.push((
         mov18(3, 0, 3, 1),
         "before any instruction wrote it",
@@ -4782,7 +4789,7 @@ fn bishop_title_start_enters_game_scene() {
     assert_eq!(
         vm.machine().script_variable(1),
         Some(ScriptValue::Integer(2)),
-        "the 0x1b timer form advanced #time under the declared table"
+        "the 0x1b timer form advanced #time under the execution policy"
     );
     match vm.scenes().scene() {
         Scene::Blocked { message } => {
@@ -4967,7 +4974,7 @@ fn bishop_message_line_reaches_shared_text() {
     assert_eq!(line.translation_key(), "bishop:bsxx.dat#msg:1");
 
     // A direction advances too; the next instructions are the timer form
-    // (which advances #time to 2 under the declared table) and the
+    // (which advances #time to 2 under the execution policy) and the
     // outside-table control byte 0x00, which keeps its named stop.
     let error = machine
         .step(
@@ -5244,11 +5251,27 @@ fn bishop_message_outside_pool_fails_by_name() {
 
 // ---- 02.10.9: the Game-scene execution rewrite (SATD-bishop-game-execution) --
 
-/// One 18-byte comparison form with the measured `0x12` operand layout:
-/// destination kind 3 at +6, source kind 0 at +12 (design §02.10.9.2).
+/// One 18-byte comparison form with the runtime operand layout
+/// (`bsx-runtime-opcodes.tsv`): destTemp 0 at +2, first operand kind 0x103
+/// at +6 with the variable id at +8, second operand kind 0x100 at +0xC with
+/// the literal at +0xE (design §02.10.9.6).
 fn compare18(op: u8, variable: u32, value: i32) -> Vec<u8> {
     let mut bytes = mov18(3, variable, 0, value as u32);
     bytes[0] = op;
+    bytes
+}
+
+/// One 18-byte operator in the runtime layout (`bsx-runtime-opcodes.tsv`):
+/// opcode at +0, `u32 destTemp` at +2, first operand `u16 kind`/`u32 value` at
+/// +6/+8, second at +0xC/+0xE (design §02.10.9.6).
+fn binary18(op: u8, dest_temp: u32, kind1: u16, v1: u32, kind2: u16, v2: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 18];
+    bytes[0] = op;
+    bytes[2..6].copy_from_slice(&dest_temp.to_le_bytes());
+    bytes[6..8].copy_from_slice(&kind1.to_le_bytes());
+    bytes[8..12].copy_from_slice(&v1.to_le_bytes());
+    bytes[12..14].copy_from_slice(&kind2.to_le_bytes());
+    bytes[14..18].copy_from_slice(&v2.to_le_bytes());
     bytes
 }
 
@@ -5344,7 +5367,7 @@ fn bishop_game_execution_advances_the_main_loop() {
         };
         machine
             .step(&mut host, input, 64)
-            .expect("the declared table advances the game flow");
+            .expect("the execution policy advances the game flow");
         host.now += 16;
         if let Some(line) = machine.message() {
             if last_pc != Some(line.pc) {
@@ -5408,16 +5431,24 @@ fn bishop_game_execution_advances_the_main_loop() {
     );
 }
 
-/// Anchor (α⁺, 02.10.9): the unread value operators and compact commands are
-/// recorded no-ops — they neither write the variable nor start a resource —
-/// and the `0x37` non-entry site stops being a refusal inside the policy.
+/// Anchor (α⁺, 02.10.9): the arithmetic operator computes into the runtime
+/// temp file (design §02.10.9.6, handler 0x44A166), the `0x12` source kind 5
+/// reads the cell back, the compact commands are still recorded no-ops, and
+/// the `0x37` non-entry site stops being a refusal inside the policy.
+///
+/// Refrozen 2026-12-09: the 02.10.9 definition read these forms as recorded
+/// no-ops (the `#day`-untouched assertion below was its product). The runtime
+/// dump settled `0x13`–`0x19`/`0x3A`–`0x3C` as arithmetic into `temp[dest]`
+/// and `0x12` kind 5 as a temp read, so the assertions now pin that chain.
 #[test]
 fn bishop_game_execution_defines_unread_operators() {
     let mut code = marker(0);
     code.extend(mov18(3, 1, 0, 1)); // #time = 1
-    code.extend(unary12(0x1B, 3, 1, 1)); // timer: 1 -> 2
-    code.extend(mov18(3, 0, 0, 2)); // #day = 2
-    code.extend(compare18(0x19, 0, 7)); // value operator: recorded, no write
+    code.extend(unary12(0x1B, 3, 1, 1)); // step up: 1 -> 2, temp[0] = 2
+    code.extend(mov18(3, 0, 0, 9)); // #day = 9
+    // 9 % 7 -> temp[1] = 2 (the runtime `idiv` remainder path).
+    code.extend(binary18(0x19, 1, 0x0103, 0, 0x0100, 7));
+    code.extend(mov18(3, 0, 5, 1)); // #day = temp[1] = 2
     code.extend(mov18(4, 1, 0, 0));
     code.extend(mov18(4, 2, 0, 0));
     code.push(0x26); // compact command: recorded
@@ -5437,24 +5468,24 @@ fn bishop_game_execution_defines_unread_operators() {
     assert_eq!(
         machine
             .step(&mut host, InputFrame::default(), 100)
-            .expect("the recorded operators advance the pc"),
+            .expect("the operators advance the pc"),
         VmYield::Halted,
         "the fixture ends after the recorded operators"
     );
     assert_eq!(
         machine.script_variable(1),
         Some(ScriptValue::Integer(2)),
-        "the timer form advanced #time"
+        "the step form advanced #time"
     );
     assert_eq!(
         machine.script_variable(0),
         Some(ScriptValue::Integer(2)),
-        "the 0x19 value operator did not write #day"
+        "9 % 7 = 2 reached #day through temp[1] and the kind-5 mov"
     );
     let notes = machine.execution_notes();
     let count = |needle: &str| notes.iter().filter(|note| note.contains(needle)).count();
     assert_eq!(count("timer advance"), 1, "{notes:?}");
-    assert_eq!(count("value operator 0x19"), 1, "{notes:?}");
+    assert_eq!(count("operator 0x19"), 1, "{notes:?}");
     assert_eq!(count("compact command 0x26"), 2, "one note per site: {notes:?}");
     assert_eq!(count("compact command 0x37"), 1, "{notes:?}");
     assert!(
@@ -5463,9 +5494,386 @@ fn bishop_game_execution_defines_unread_operators() {
     );
 }
 
-/// Anchor (α⁻, 02.10.9): the declared table is a closed set. Outside it the
-/// named refusal stays: the control byte `0x00`, a conditional jump with no
-/// pending comparison, and — with the policy off — the `0x1B` itself.
+/// Anchor (α⁺, 02.10.9): the six comparison forms follow the runtime
+/// directions (design §02.10.9.6: opcode table 0x44AC98 dispatches
+/// `setg`/`setl`/`setge`/`setle`/`setne`/`sete`), not the 02.10.9 declared
+/// table.
+///
+/// `#time` = 5 is compared with 4, 5 and 6 under every form; the three
+/// outcomes identify each direction (`0x0C` `>` 1/0/0, `0x0D` `<` 0/0/1,
+/// `0x0E` `>=` 1/1/0, `0x0F` `<=` 0/1/1, `0x10` `!=` 1/0/1, `0x11` `==`
+/// 0/1/0), a matrix the 02.10.9 table (`0x0C` ≥, `0x0D` >, `0x0E` ≤, no
+/// `0x0F`) cannot produce.
+#[test]
+fn bishop_game_execution_comparisons_follow_the_runtime_directions() {
+    let ops = [0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11];
+    let literals = [4i32, 5, 6];
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 5)); // #time = 5
+    // Each comparison writes temp[0]; a kind-5 mov copies it into the next
+    // script variable.
+    let mut slot = 2u32;
+    for op in ops {
+        for literal in literals {
+            code.extend(compare18(op, 1, literal));
+            code.extend(mov18(3, slot, 5, 0));
+            slot += 1;
+        }
+    }
+    let expected = [
+        [1, 0, 0], // 0x0C >
+        [0, 0, 1], // 0x0D <
+        [1, 1, 0], // 0x0E >=
+        [0, 1, 1], // 0x0F <=
+        [1, 0, 1], // 0x10 !=
+        [0, 1, 0], // 0x11 ==
+    ];
+    let mut variables: Vec<String> = vec!["#day".to_string(), "#time".to_string()];
+    variables.extend((0..18).map(|index| format!("#c{index:02}")));
+    let names: Vec<&str> = variables.iter().map(String::as_str).collect();
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &names);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("the comparison matrix executes"),
+        VmYield::Halted
+    );
+    for (op_index, op) in ops.iter().enumerate() {
+        for (literal_index, literal) in literals.iter().enumerate() {
+            let slot = 2 + op_index * 3 + literal_index;
+            assert_eq!(
+                machine.script_variable(slot as u32),
+                Some(ScriptValue::Integer(expected[op_index][literal_index])),
+                "0x{op:02x} against {literal} (`#time` = 5)"
+            );
+        }
+    }
+    let notes = machine.execution_notes();
+    for op in ops {
+        assert!(
+            notes
+                .iter()
+                .any(|note| note.contains(&format!("comparison 0x{op:02x}"))),
+            "{notes:?}"
+        );
+    }
+}
+
+/// Anchor (α⁺, 02.10.9): `0x1B` steps its script variable up and `0x1C` steps
+/// it down, with 32-bit wrapping and the new value mirrored into
+/// `temp[destTemp]` (handler 0x44A513, `cmp byte [edi], 0x1b` at 0x44A559;
+/// design §02.10.9.6). The 02.10.9 definition executed only `0x1B` and
+/// refused `0x1C`.
+#[test]
+fn bishop_game_execution_steps_up_and_down() {
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 5)); // #time = 5
+    code.extend(unary12(0x1B, 3, 1, 1)); // 5 -> 6, temp[0] = 6
+    code.extend(mov18(3, 0, 5, 0)); // #day = temp[0] = 6
+    code.extend(unary12(0x1C, 3, 1, 1)); // 6 -> 5, temp[0] = 5
+    code.extend(mov18(3, 2, 5, 0)); // #down = temp[0] = 5
+    // 32-bit wrapping: i32::MAX + 1 is i32::MIN in the native handler.
+    code.extend(mov18(3, 1, 0, 0x7FFF_FFFF));
+    code.extend(unary12(0x1B, 3, 1, 1));
+    code.extend(mov18(3, 3, 5, 0)); // #wrap = temp[0]
+    let variables = ["#day", "#time", "#down", "#wrap"];
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &variables);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("the step forms execute"),
+        VmYield::Halted
+    );
+    assert_eq!(
+        machine.script_variable(0),
+        Some(ScriptValue::Integer(6)),
+        "the step-up form mirrored 5 -> 6 into temp[0]"
+    );
+    assert_eq!(
+        machine.script_variable(2),
+        Some(ScriptValue::Integer(5)),
+        "the step-down form ran 6 -> 5"
+    );
+    assert_eq!(
+        machine.script_variable(1),
+        Some(ScriptValue::Integer(i32::MIN)),
+        "#time wrapped from i32::MAX"
+    );
+    assert_eq!(
+        machine.script_variable(3),
+        Some(ScriptValue::Integer(i32::MIN)),
+        "the wrap reached temp[0] too"
+    );
+    let notes = machine.execution_notes();
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("timer advance: script variable 1 `#time` 5 -> 6")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("timer step down: script variable 1 `#time` 6 -> 5")),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note
+            .contains("timer advance: script variable 1 `#time` 2147483647 -> -2147483648")),
+        "{notes:?}"
+    );
+}
+
+/// Anchor (α⁺, 02.10.9): the arithmetic/logic family computes into the temp
+/// file (shared handler 0x44A166, opcode table 0x44AC98, design §02.10.9.6),
+/// where the 02.10.9 definition recorded these forms as recorded no-ops. The
+/// operands cover all three runtime kinds the corpus carries (0x100 integer,
+/// 0x103 script variable, 0x105 temp), the destination slot, the `cl & 31`
+/// shift count and the sign rules of native `idiv`.
+#[test]
+fn bishop_game_execution_arithmetic_writes_the_temp_file() {
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 261)); // #time = 0x105
+    // temp[1] = 41 + 1 through the temp destination slot ...
+    code.extend(binary18(0x15, 0, 0x0100, 41, 0x0100, 1));
+    // ... then temp[1] = temp[0] + 8: the kind-0x105 operand.
+    code.extend(binary18(0x15, 1, 0x0105, 0, 0x0100, 8));
+    code.extend(mov18(3, 2, 5, 1)); // #temp_operand = temp[1] = 50
+    let ops = [0x13u8, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x3A, 0x3B, 0x3C];
+    for (index, op) in ops.iter().enumerate() {
+        // #time (kind 0x103) <op> 7 (kind 0x100) -> temp[0].
+        code.extend(binary18(*op, 0, 0x0103, 1, 0x0100, 7));
+        code.extend(mov18(3, 3 + index as u32, 5, 0));
+    }
+    // Shift counts are the low five bits (shl/sar esi, cl): 33 -> 1.
+    code.extend(binary18(0x3B, 0, 0x0100, 1, 0x0100, 33));
+    code.extend(mov18(3, 13, 5, 0)); // #shl33 = 2
+    code.extend(binary18(0x3C, 0, 0x0100, 16, 0x0100, 33));
+    code.extend(mov18(3, 14, 5, 0)); // #sar33 = 8
+    // idiv truncates toward zero and the remainder keeps the dividend's sign.
+    code.extend(binary18(0x18, 0, 0x0100, (-7i32) as u32, 0x0100, 2));
+    code.extend(mov18(3, 15, 5, 0)); // #quot = -3
+    code.extend(binary18(0x19, 0, 0x0100, (-7i32) as u32, 0x0100, 2));
+    code.extend(mov18(3, 16, 5, 0)); // #rem = -1
+    let variables = [
+        "#day",
+        "#time",
+        "#temp_operand",
+        "#or",
+        "#and",
+        "#add",
+        "#sub",
+        "#mul",
+        "#div",
+        "#mod",
+        "#xor",
+        "#shl",
+        "#sar",
+        "#shl33",
+        "#sar33",
+        "#quot",
+        "#rem",
+    ];
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &variables);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("the arithmetic family executes"),
+        VmYield::Halted
+    );
+    assert_eq!(
+        machine.script_variable(2),
+        Some(ScriptValue::Integer(50)),
+        "the kind-0x105 operand and the temp[1] destination"
+    );
+    // 261 against 7 through the runtime opcode table.
+    let expected = [
+        (3u32, 263, "0x13 or"),
+        (4, 5, "0x14 and"),
+        (5, 268, "0x15 add"),
+        (6, 254, "0x16 sub"),
+        (7, 1827, "0x17 imul"),
+        (8, 37, "0x18 idiv quotient"),
+        (9, 2, "0x19 idiv remainder"),
+        (10, 258, "0x3a xor"),
+        (11, 33408, "0x3b shl"),
+        (12, 2, "0x3c sar"),
+        (13, 2, "0x3b shl with count 33"),
+        (14, 8, "0x3c sar with count 33"),
+        (15, -3, "0x18 truncates -7 / 2 toward zero"),
+        (16, -1, "0x19 keeps the dividend's sign"),
+    ];
+    for (slot, value, form) in expected {
+        assert_eq!(
+            machine.script_variable(slot),
+            Some(ScriptValue::Integer(value)),
+            "{form}"
+        );
+    }
+    let notes = machine.execution_notes();
+    assert!(
+        notes.iter().any(|note| note.contains("operator 0x13 or")),
+        "{notes:?}"
+    );
+    assert!(
+        notes
+            .iter()
+            .any(|note| note.contains("operator 0x19 idiv remainder")),
+        "{notes:?}"
+    );
+}
+
+/// Anchor (α⁺, 02.10.9): the 12-byte value forms `0x1A` (negate, handler
+/// 0x44A451) and `0x3D` (complement, 0x44A5BE) compute into the temp file
+/// over the script-variable and temp operand kinds (design §02.10.9.6). The
+/// 02.10.9 definition refused both.
+#[test]
+fn bishop_game_execution_unary_value_forms() {
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 5)); // #time = 5
+    code.extend(unary12(0x1A, 3, 1, 1)); // temp[0] = -5
+    code.extend(mov18(3, 0, 5, 0)); // #neg = -5
+    code.extend(unary12(0x3D, 3, 1, 1)); // temp[0] = ~5 = -6
+    code.extend(mov18(3, 2, 5, 0)); // #not = -6
+    code.extend(unary12(0x1A, 5, 1, 0)); // temp[0] = -temp[0] = 6
+    code.extend(mov18(3, 3, 5, 0)); // #neg2 = 6
+    code.extend(unary12(0x3D, 5, 1, 0)); // temp[0] = ~6 = -7
+    code.extend(mov18(3, 4, 5, 0)); // #not2 = -7
+    let variables = ["#neg", "#time", "#not", "#neg2", "#not2"];
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &variables);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("the unary value forms execute"),
+        VmYield::Halted
+    );
+    for (slot, value) in [(0u32, -5), (2, -6), (3, 6), (4, -7)] {
+        assert_eq!(
+            machine.script_variable(slot),
+            Some(ScriptValue::Integer(value)),
+            "temp read-back after the value form at slot {slot}"
+        );
+    }
+    let notes = machine.execution_notes();
+    assert!(
+        notes.iter().any(|note| note.contains("operator 0x1a neg")),
+        "{notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note.contains("operator 0x3d not")),
+        "{notes:?}"
+    );
+}
+
+/// Anchor (α⁻, 02.10.9): the two `idiv` traps raise #DE in the native
+/// handler (`cdq; idiv ecx` at 0x44A33B/0x44A33C), which has no script value
+/// — a zero divisor and `i32::MIN / -1` fail by name (design §02.10.9.6),
+/// never a fabricated value.
+#[test]
+fn bishop_game_execution_division_edges_fail_by_name() {
+    // Zero divisor on the quotient form.
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 6)); // #time = 6
+    code.extend(binary18(0x18, 0, 0x0103, 1, 0x0100, 0));
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("a zero divisor is refused"),
+    );
+    assert!(text.contains("operator 0x18 divides 6 by zero"), "{text}");
+    assert!(text.contains("#DE"), "{text}");
+    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+
+    // i32::MIN / -1 overflows the quotient form.
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 0x8000_0000)); // #time = i32::MIN
+    code.extend(binary18(0x18, 0, 0x0103, 1, 0x0100, 0xFFFF_FFFF));
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the overflowing quotient is refused"),
+    );
+    assert!(text.contains("operator 0x18 overflows 32-bit `idiv`"), "{text}");
+    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+
+    // The remainder form has the same #DE trap.
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 0x8000_0000));
+    code.extend(binary18(0x19, 0, 0x0103, 1, 0x0100, 0xFFFF_FFFF));
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the overflowing remainder is refused"),
+    );
+    assert!(text.contains("operator 0x19 overflows 32-bit `idiv`"), "{text}");
+    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+}
+
+
+/// Anchor (α⁻, 02.10.9): the executed table is a closed set. The `0x00`
+/// control byte, a conditional jump over an unwritten `temp[0]`, the `0x33`
+/// payload and — with the policy off — the `0x1B` itself stay named refusals;
+/// the forms the 02.10.9 definition refused (`0x1C` step-down) execute now
+/// that the runtime table carries them.
+///
+/// Refrozen 2026-12-09: the 02.10.9 definition refused `0x1A`/`0x1C`/`0x3D`
+/// and read a jump as a missing "pending comparison condition". The runtime
+/// dump settled `0x1C` as the step-down twin of `0x1B` (handler 0x44A513) and
+/// the jump as a read of `temp[0]` (0x44A10C/0x44A11A), so the refusal set
+/// shrank to the forms the runtime table does not cover, and the jump's
+/// refusal now names the unwritten cell.
 #[test]
 fn bishop_game_execution_unknown_operator_fails_by_name() {
     // The control byte 0x00 is outside the table even inside the policy.
@@ -5487,7 +5895,8 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
     assert!(text.contains("opcode 0x00"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
-    // A conditional jump needs the comparison it consumes right before it.
+    // A conditional jump reads temp[0]; with no executed writer the cell is
+    // unset, and the rewrite refuses it instead of reading zero.
     let mut code = marker(0);
     code.extend(operand(0x06, 0));
     let pack = build_program(b"3.3", &code, &[("boot", 0)]);
@@ -5501,10 +5910,60 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 10)
-            .expect_err("a jump with no pending condition is refused"),
+            .expect_err("a jump over an unwritten temp[0] is refused"),
     );
-    assert!(text.contains("no pending comparison condition"), "{text}");
+    assert!(text.contains("false jump 0x06 reads temp[0]"), "{text}");
     assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+
+    // 0x1C was the 02.10.9 definition's refusal; the runtime step-down
+    // handler makes it execute now.
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 5)); // #time = 5
+    code.extend(unary12(0x1C, 3, 1, 1)); // #time 5 -> 4, temp[0] = 4
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    machine
+        .step(&mut host, InputFrame::default(), 10)
+        .expect("the runtime 0x1c step-down executes");
+    assert_eq!(
+        machine.script_variable(1),
+        Some(ScriptValue::Integer(4)),
+        "the step-down form ran where the 02.10.9 definition refused"
+    );
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("timer step down: script variable 1 `#time` 5 -> 4")),
+        "{:?}",
+        machine.execution_notes()
+    );
+
+    // The 0x33 payload stays outside the executed table.
+    let mut code = marker(0);
+    code.push(0x33);
+    code.extend([0u8; 12]);
+    let pack = build_program(b"3.3", &code, &[("boot", 0)]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the 0x33 payload stays refused"),
+    );
+    assert!(text.contains("opcode 0x33"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     // Without the policy the 0x1B keeps the 02.10c named stop: the table is a
     // Game-scene boundary, not a global VM change.
@@ -5525,21 +5984,29 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
     assert!(!machine.game_execution());
 }
 
-/// Anchor (α⁺, 02.10.9): the true jump `0x05` branches on the comparison it
-/// consumes, and the condition does not survive into the next jump — the
-/// timer form clears it, so a following `0x06` is refused by name.
+/// Anchor (α⁺, 02.10.9): the true jump `0x05` branches on the `temp[0]` the
+/// comparison wrote, and the cell is not consumed — the following step form
+/// rewrites `temp[0]`, and the next `0x06` reads the rewritten cell and falls
+/// through instead of being refused.
+///
+/// Refrozen 2026-12-09: the 02.10.9 definition had the comparison leave a
+/// one-shot `condition` that `0x05`/`0x06` consumed and every other form
+/// cleared, so a stale jump was refused by name (that refusal was its
+/// product). The runtime dump settled the jumps as plain reads of `temp[0]`
+/// (0x44A10C/0x44A11A) with no clearing, so the anchor keeps its 02.10.9
+/// name and the assertions pin the persistent cell.
 #[test]
 fn bishop_game_execution_true_jump_consumes_the_condition() {
     let mut code = marker(0);
     code.extend(mov18(3, 1, 0, 1)); // #time = 1
-    code.extend(compare18(0x11, 1, 1)); // #time == 1
+    code.extend(compare18(0x11, 1, 1)); // #time == 1 -> temp[0] = 1
     let true_jump = code.len();
     code.extend([0x05, 0, 0, 0, 0]); // true jump -> taken
     code.push(0x00); // the fall-through the true branch must skip
     let taken = code.len();
-    code.extend(unary12(0x1B, 3, 1, 1)); // timer: 1 -> 2, clears the condition
+    code.extend(unary12(0x1B, 3, 1, 1)); // #time 1 -> 2, temp[0] = 2
     let stale_jump = code.len();
-    code.extend([0x06, 0, 0, 0, 0]); // no pending condition left
+    code.extend([0x06, 0, 0, 0, 0]); // reads temp[0] = 2: not taken
     code[true_jump + 1..true_jump + 5].copy_from_slice(&(taken as u32).to_le_bytes());
     code[stale_jump + 1..stale_jump + 5].copy_from_slice(&(taken as u32).to_le_bytes());
     let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
@@ -5550,27 +6017,28 @@ fn bishop_game_execution_true_jump_consumes_the_condition() {
     machine
         .begin_game_execution()
         .expect("the Game-scene execution policy starts after boot");
-    let text = error_text(
-        &machine
+    assert_eq!(
+        machine
             .step(&mut host, InputFrame::default(), 10)
-            .expect_err("the stale jump has no pending condition"),
-    );
-    assert!(
-        text.contains("no pending comparison condition"),
-        "the 0x05 branch was taken and the timer cleared the condition: {text}"
+            .expect("the 0x05 branches and the 0x06 reads the rewritten cell"),
+        VmYield::Halted,
+        "the 0x05 branch was taken, and the 0x06 fell through to the end"
     );
     assert_eq!(
         machine.script_variable(1),
         Some(ScriptValue::Integer(2)),
-        "the true branch reached the timer form and skipped the 0x00 fall-through"
+        "the true branch reached the step form and skipped the 0x00 fall-through"
+    );
+    let notes = machine.execution_notes();
+    assert!(
+        notes.iter().any(|note| note.contains("comparison 0x11")),
+        "{notes:?}"
     );
     assert!(
-        machine
-            .execution_notes()
+        notes
             .iter()
-            .any(|note| note.contains("comparison 0x11")),
-        "{:?}",
-        machine.execution_notes()
+            .any(|note| note.contains("timer advance: script variable 1 `#time` 1 -> 2")),
+        "the true branch executed the step form: {notes:?}"
     );
 }
 
@@ -5632,9 +6100,9 @@ fn bishop_game_execution_unset_variable_fails_by_name() {
 
 /// Read-only retail evidence for the 02.10.9 arc: `BISHOP_CENSUS_GAME` names
 /// the installed copy, the real `boot.lua` chain reaches the title handoff,
-/// and starting at `prologue` under the declared table crosses `main` →
+/// and starting at `prologue` under the execution policy crosses `main` →
 /// `morning` → `L07_001`'s seven pool lines → the next story segment
-/// `L01_022`'s first line, then reports the farthest stop. The game root is
+/// `L02_000`'s first line, then reports the farthest stop. The game root is
 /// never written.
 #[test]
 fn bishop_retail_game_flow_crosses_a_scene() {
@@ -5713,7 +6181,7 @@ fn bishop_retail_game_flow_crosses_a_scene() {
         assert!(step < 3_999, "the retail flow did not reach the next segment");
     }
 
-    // L07_001's seven lines, in order, then L01_022's first line.
+    // L07_001's seven lines, in order, then L02_000's first line.
     let expected: [&str; 7] = [
         "「…………嗯，嗯……」",
         "被告知起床时间的闹钟声唤醒，我从深沉的梦境中缓缓苏醒过来。",
@@ -5734,13 +6202,13 @@ fn bishop_retail_game_flow_crosses_a_scene() {
     assert_eq!(l07[0].1, 36939, "the first L07_001 pool index");
     let next = lines
         .iter()
-        .find(|entry| entry.0 == "L01_022")
-        .expect("the flow crossed into the next story segment");
+        .find(|entry| entry.0 == "L02_000")
+        .unwrap_or_else(|| panic!("the flow crossed into the next story segment: {lines:?}"));
     assert_eq!(
-        next.2, "「那么……」",
-        "L01_022's first pool line is the crossing evidence: {lines:?}"
+        next.2, "「——那么，去看看情况吧」",
+        "L02_000's first pool line is the crossing evidence: {lines:?}"
     );
-    assert_eq!(next.1, 6210);
+    assert_eq!(next.1, 8808, "the first L02_000 pool index");
     assert!(machine.game_execution());
     assert!(
         machine
@@ -5839,9 +6307,10 @@ fn bishop_retail_first_message_is_message_pool_entry_zero() {
     );
 
     // The 0x1b census: the 12-byte unary family's operand field is the 0x12
-    // destination field at every site, `main`'s head is the Game scene's wall,
-    // and no handler exists to cite (the interpreter is not in the readable
-    // image), so the form stays a named stop (`SATD-bishop-game-scene`).
+    // destination field at every site, and `main`'s head is the Game scene's
+    // wall. The step effect is recovered from the runtime interpreter (handler
+    // 0x44A513, design §02.10.9.6); outside the Game-scene execution policy the
+    // form still keeps its named stop (`SATD-bishop-game-scene`).
     let mut family = std::collections::BTreeMap::new();
     for instruction in program.instructions() {
         if matches!(instruction.op, 0x1A..=0x1C | 0x3D) {

@@ -636,64 +636,86 @@ An unknown variant, an index outside the 37,086-entry pool, a body that leaves
 the block or is not NUL-terminated/UTF-16LE, and a second text start all fail by
 name; ⊘ blank line, ⊘ fabricated caption, ⊘ silent flow guess.
 
-**Open.** The `0x1B` effect, the 18-byte operator family and the retail scene
-selection stay undecoded; the first line is a declared start, not the retail
-one, and the following lines are whatever the program's own instruction order
-puts next (`L00_001_replay_begin` carries 938 `0x1D` sites) until an undecoded
-form stops the machine visibly. Under the Game-scene execution policy the
-declared table carries the flow to `L07_001`/`L01_022` text (that key's gate),
-which is still not the retail selection.
+**Open.** The compact command effects and the retail scene selection stay
+unrecovered; the first line is a declared start, not the retail one, and the
+following lines are whatever the program's own instruction order puts next
+(`L00_001_replay_begin` carries 938 `0x1D` sites) until an unread form stops
+the machine visibly. Under the Game-scene execution policy the runtime
+semantics carry the flow to `L07_001`/`L02_000` text (that key's gate), which
+is still not the retail selection.
 
 **Retire when.** The interpreter (or a licensed run) fixes the `0x1B` and
 operator semantics and the scene selection; the declared start then gives way to
 the executed flow and this key closes.
 
-## SATD-bishop-game-execution — the declared Game-scene execution table
+## SATD-bishop-game-execution — the Game-scene execution table
 
-**Scope.** [`vm::Machine::begin_game_execution`/`exec_game_timer`/
-`exec_game_compare`/`exec_game_jump`/`exec_game_record`/`note_once`](src/vm.rs),
+**Scope.** [`vm::Machine::begin_game_execution`/`exec_game_step`/
+`exec_game_compare`/`exec_game_binary`/`exec_game_unary`/`exec_game_jump`/
+`exec_game_record`/`operator_operand`/`divide`](src/vm.rs),
 [`entry::SceneManager::start_game`](src/entry.rs) and the
 `game_execution`/`game_execution_notes` diagnostics in
 [`adapter::BishopVm`](src/adapter.rs).
 
-**The rewrite.** Design §02.10.9 (owner ruling 2026-12-08) authorises the Game
-scene to run an adapter-defined table instead of stopping at each unread
-operator: `0x1B` advances its script variable's integer by one (the timer),
-`0x11`/`0x10`/`0x0C`/`0x0D`/`0x0E` leave a pending `var`-vs-literal condition
-(equal, not equal, greater-or-equal, greater, less-or-equal), `0x05`/`0x06`
-consume and clear it (true/false jump; no pending condition fails by name), the
-other 18-byte operators (`0x13`–`0x19`, `0x3A`–`0x3C`) and the unread compact
-commands (`0x1F`–`0x32`, `0x3F`–`0x41`, non-entry `0x37`) are recorded no-ops
-that write nothing and start no resource, and every value operator, command,
-message and timer clears the pending condition. `0x1A`/`0x1C`/`0x3D`, the
-control bytes, the payloads and `0x39` keep their named refusal. The switch is
-booted-only and idempotent; Boot, Title and every strict VM test keep the
-`SATD-bishop-bsx-semantics` stop. Each definition records one note per site.
-An unset variable is refused by name (⊘ unset read as zero), and a comparison
-over a non-integer (retail `#w` = `true`) is refused by name too (⊘ bool
-mapped to an integer).
+**The runtime evidence (2026-12-09, design §02.10.9.6).** One lldb attach to
+the Wine (Rosetta) run dumped the whole 32-bit address space (807 regions,
+159 MB). The decrypted interpreter is `CScript::Fetch` at VA 0x44A090
+(RVA 0x4A090), its opcode table at 0x44AB14 (0x42 entries). The operator
+effects are instruction-level:
+
+| Form | Runtime evidence | Semantics |
+| --- | --- | --- |
+| 18-byte layout | `+0 u16 op`, `+2 u32 destTemp`, `+6 u16 kind1`, `+8 u32 v1`, `+0xC u16 kind2`, `+0xE u32 v2`; kinds 0x100 immediate / 0x102 engine / 0x103 script variable / 0x104 local stack / 0x105 temp (3 dwords at `[obj+0x20]`) / 0x106 double | result to `temp[destTemp]` |
+| `0x0C`–`0x11` | opcode table 0x44AC98 → `setg`/`setl`/`setge`/`setle`/`setne`/`sete` at 0x44A264..0x44A2CB | `>` `<` `>=` `<=` `!=` `==` (the 02.10.9 definition had `0x0C`=≥, `0x0D`=>, `0x0E`=≤ and no `0x0F`: all four wrong/absent) |
+| `0x13`–`0x19`/`0x3A`–`0x3C` | same table, 0x44A2D0..0x44A354 | or/and/add/sub/imul/idiv quotient/idiv remainder/xor/shl/sar; shifts use `cl & 31`; `idiv` faults #DE on zero and on `i32::MIN / -1` (the 02.10.9 definition recorded them as no-ops: wrong) |
+| `0x1B`/`0x1C` | handler 0x44A513: `cmp byte [edi], 0x1b` / `add [cell], ecx` at 0x44A559, mirror to `temp[dest]` | `++var` / `--var` with 32-bit wrapping (0x1B was already +1; 0x1C was a refusal) |
+| `0x1A`/`0x3D` | 0x44A451 (kind table 0x44ACFC) / 0x44A5BE (0x44AD2C) | `temp[d] = -a` / `~a`; no sample site |
+| `0x05`/`0x06` | 0x44A10C/0x44A11A | branch on `temp[0] != 0` / `== 0`; the jump does not consume the cell |
+| `0x12` source kind 5 | mov handler 0x44A359 reading `[temp+id*4]` at 0x44A3FB | the temp file, **not** a boolean constant: all 215 sites read temp 1 right after the arithmetic site that writes it (the 02.10.9 "true" reading is superseded) |
+
+**What still yields to the declaration.** The compact commands
+(`0x1E`–`0x32`/`0x34`–`0x39`/`0x3F`–`0x41`) are recovered only at the
+opcode→vtable level (command dispatch 0x40F4E0 with the byte index 0x40F570;
+the runtime carries no per-command name table), so they stay recorded no-ops
+under the existing declaration. The `0x00`–`0x02`/`0x0B` control bytes, the
+payloads (`0x33`/`0x34`/`0x36`/`0x3E`) and `0x39` keep their named refusal.
+
+**Policy boundary.** The switch is booted-only and idempotent; Boot, Title and
+every strict VM test keep the `SATD-bishop-bsx-semantics` stop. Each executed
+definition records one note per site. An unset variable or temp cell and a
+non-integer variable are refused by name (⊘ unset read as zero), and the
+native `idiv` #DE cases are refused by name instead of inventing a value.
+The schema-1 save's `condition` field carries `temp[0]`'s predicate; every
+stop a save can be taken at refuses before consuming an operand, so the exact
+cell value is not needed across a restore.
 
 **Evidence.** Read-only gate `bishop_retail_game_flow_crosses_a_scene`
-(`BISHOP_CENSUS_GAME`, 2026-12-09): from the retail boot handoff the flow runs
-`main` → `morning` → `L07_001`'s seven pool lines (36939–36945) → `night` →
-`L01_022`'s first line (6210), 8 lines and 72 notes, then stops at
-`Bishop BSXScript pc 0x11c3: comparison 0x11 reads script variable 10 `#w`,
-which holds True, not an integer (SATD-bishop-game-execution)`. Synthetic
-anchors: `bishop_game_execution_advances_the_main_loop`,
+(`BISHOP_CENSUS_GAME`, 2026-12-09, re-run after the §02.10.9.6 landing): from
+the retail boot handoff the flow runs `main` → `morning` → `L07_001`'s seven
+pool lines (36939–36945) → `L02_000`'s first line (8808, 「——那么，去看看情况吧」),
+8 lines and 421 notes, then stops at
+`Bishop BSXScript pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 `#idea` before any executed instruction wrote it (SATD-bishop-game-execution)`
+— the named stop design §02.10.9.4 predicted. The 02.10.9 definition crossed
+to `L01_022` (6210) because its `0x0D` read `>` kept the label-20 branch
+unentered on ticks 2–6; the runtime `<` runs it, and the seven `L07_001`
+lines now lead to `L02_000`. Synthetic anchors:
+`bishop_game_execution_advances_the_main_loop`,
 `bishop_game_execution_defines_unread_operators`,
 `bishop_game_execution_true_jump_consumes_the_condition`,
+`bishop_game_execution_comparisons_follow_the_runtime_directions`,
+`bishop_game_execution_steps_up_and_down`,
+`bishop_game_execution_arithmetic_writes_the_temp_file`,
+`bishop_game_execution_unary_value_forms`,
+`bishop_game_execution_division_edges_fail_by_name`,
 `bishop_game_execution_unset_variable_fails_by_name`,
 `bishop_game_execution_unknown_operator_fails_by_name`.
 
-**Open.** The retail effects (the `0x1B` reading, the five comparison
-directions, the compact command table) are the adapter's own; the `map` branch
-(`#time > 7`) stays unentered and the `#w` non-integer stop names where the
-declared reading runs out.
+**Open.** The compact command effects (beyond the opcode→vtable level) and the
+retail scene selection stay unrecovered; the farthest stop (`#idea` unset)
+names where the executed flow runs out.
 
-**Retire when.** The interpreter (or a licensed run) fixes the timer, the
-comparison directions and the command table; the table rows then swap their
-declared entries for observed ones without changing the anchors (design
-§02.10.9.3).
+**Retire when.** The command table's per-command names/effects (or a licensed
+run) close the remaining rows; the anchors do not change.
 
 ## SATD-bishop-native-calls
 
@@ -845,7 +867,7 @@ defined as that slot; second = the script's data table, recorded and not
 interpreted). A schema-1 `SessionSnapshot`
 (`magic "BSXSAVE1" | schema | payload length | FNV-1a 32 | JSON`) carries the
 descriptor 6/7 variable table (validated against the loaded program's count),
-argument/engine registers, return stack, pending condition, Game execution
+argument/engine registers, return stack, the temp[0] condition, Game execution
 switch, started-text flag, displayed `0x1d` line, pc, current label and title
 cursor. Writes go through `ClientStorage::write_atomic`; reads validate the
 whole envelope, the variable count, every instruction boundary and the label
