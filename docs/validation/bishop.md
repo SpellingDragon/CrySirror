@@ -155,6 +155,14 @@ runs are read-only.
   `bishop_game_execution_*` tests, ten runs each (10/10 green, `5 passed` per
   run), and the whole crate `97 passed` (lib 14, adapter 5, archive 9, image
   10, system 7, vm 52) — the title anchors of the same target stay green.
+- 2026-12-09（真语义勘误，先前条目作废不改写）— 上一条跨段证据（`L01_022` /
+  `#w` / `notes:72`）是**定义语义 v1** 的产物；运行时取证（design §02.10.9.6：
+  0x0C=`>`、0x0D=`<`、0x0E=`>=`、0x0F=`<=`、0x1C=`--`、0x13–0x19/0x3A–0x3C 算术逻辑族）
+  落地后按**真语义**复跑同一门控 `bishop_retail_game_flow_crosses_a_scene`：跨段仍成立，
+  但下一段为 `L02_000` pool 8808 「——那么，去看看情况吧」（8 行 / 421 注），新停点
+  `pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 `#idea` before any
+  executed instruction wrote it`（unset≠0 严格执行）。锚名不变；`97 passed` 的计数随新锚
+  变为 `107 passed`（见提交 `f9e700dc`）。
 - 2026-12-09 — rewritten save — not a restoration, synthetic fixtures and the
   read-only retail gate: `BISHOP_CENSUS_GAME="$HOME/Downloads/黑教室/解压/黒の教室"
   cargo test -p crysirror-bishop --release` → exit 0, `102 passed` (lib 14,
