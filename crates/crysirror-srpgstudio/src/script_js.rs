@@ -1234,7 +1234,62 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     object
         .set(JsString::from("getPointShop"), point_shop, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: BaseData.getPointShop: {error}"))?;
+    // `singleton\singleton-rendercontrol.js:1274/1285` reads
+    // `root.getBaseData().getMapList()` and then `list.getDataFromId(mapId)` /
+    // `mapInfo.getName()`. The list is project cell `+0xA0`, a class-`0x190`
+    // `loadDataList` (`0x494CE0` at `0x494CF8..0x494CFF` calls `0x48F120` with
+    // `0x190` and `&project+0xA0`); the container is the generic `0x30`-byte
+    // object of `0x45D7C0` (class id at `+8`, head sentinel whose `+8` is `-1`,
+    // records linked through `+4` with the list index at `+8`), the record is
+    // the `0x320`-byte object of factory case `0x48D7D7` (ctor `0x47F270`,
+    // vtable `0x4E1350`), and its loader is vtable slot 2 = `0x47FA80`:
+    // width `+0x20`, height `+0x24`, one `w*h*8` array at `+0x30`, `+0x2C`,
+    // `+0x1E0`, `+0x1C0`, `+0x1C4`, the gated `+0x1C8`/`+0x1CC`/`+0x1D0`, a
+    // `0x38`-byte block at `+0x1E8`, two `w*h*4` arrays at `+0x220`/`+0x224`,
+    // two texts at `+0x28C`/`+0x290`, two words at `+0x10`/`+0x14`, the name at
+    // `+0x18` and the description at `+0x1C`, then the six sub-lists
+    // `0x196`/`0x196`/`0xCE`/`0`/`0`/`0` at
+    // `+0x280`/`+0x284`/`+0x260`/`+0x228`/`+0x230`/`+0x294`. What the port
+    // cannot do is *address* the list: the project block is the
+    // `0x45CE5A` framing walk's record (`0x45CCC0` starts the stream at
+    // `[file+0x40] + [file+0x60] + 0xA8`), that walk is not decoded, and a scan
+    // of this copy's 21,919,990-byte data section for the record grammar finds
+    // 464 prefix-shaped sites whose longest id chain is 3 and none of them a map
+    // run, so the count is not established (not zero). The member therefore
+    // fails by name instead of answering a count or a placeholder record
+    // (`SATD-srpgstudio-scene-table`).
+    let map_list = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(base_map_list),
+    )
+    .name(JsString::from("getMapList"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getMapList"), map_list, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList: {error}"))?;
     Ok(object.into())
+}
+
+/// `getMapList()`: the project's map list.
+///
+/// The native getter answers the base-data cell that wraps project `+0xA0`
+/// (class-`0x190` `loadDataList`); its records carry the name `getName` reads at
+/// `+0x18` (see [`base_data`]). The section stream that holds the list is the
+/// project block the `0x45CE5A` framing walk addresses, which the port does not
+/// decode, so the member refuses by name rather than answering a count it has
+/// not measured.
+fn base_map_list(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    eprintln!("P2A-MAP count=unread");
+    Err(js_err(
+        "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the project map \
+         list is the class-0x190 loadDataList at project +0xA0 (0x494CE0 -> 0x48F120, record \
+         loader 0x47FA80: index at +8, width +0x20, height +0x24, name +0x18), but the project \
+         block is the 0x45CE5A framing walk's record and that walk is not decoded; a scan of \
+         this copy's 21,919,990-byte data section finds no class-0x190 record run, so the \
+         count is unread (docs/native-api/srpgstudio.md)"
+            .to_string(),
+    ))
 }
 
 /// `getPointShop()`: the `IScriptShopData` object.
@@ -2449,9 +2504,12 @@ fn new_game_refusal(start: NewGameStart) -> String {
     } else {
         format!(
             "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
-             copy's project +0x37C is 0, so 0x416530 prepares start map {} (0x418A50 follows \
-             the project map list at +0xA0, 0x418E00 installs it) before it enters scene 3 \
-             (BATTLESETUP); the map record table is not decoded",
+             copy's project +0x37C is 0, so 0x416530 prepares start map {} (0x418A50 -> 0x45A730 \
+             looks the id up in the project map list at +0xA0, a class-0x190 loadDataList whose \
+             record loader is 0x47FA80, then 0x47F270 builds the 0x320-byte map object and \
+             0x418E00 installs it) before it enters scene 3 (BATTLESETUP); the project block is \
+             the 0x45CE5A framing walk's record and that walk is not decoded, so the map record \
+             table is not decoded",
             start.start_map
         )
     }

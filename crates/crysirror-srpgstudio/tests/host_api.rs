@@ -1140,6 +1140,32 @@ fn srpg_base_data_point_shop_answers_the_empty_shop() -> anyhow::Result<()> {
 }
 
 #[test]
+fn srpg_base_data_map_list_refuses_by_name() -> anyhow::Result<()> {
+    // `singleton\singleton-rendercontrol.js:1274/1285` reads
+    // `root.getBaseData().getMapList()` and then `list.getDataFromId(mapId)` /
+    // `mapInfo.getName()`. The list is project `+0xA0`, a class-`0x190`
+    // `loadDataList` (`0x494CE0` -> `0x48F120`), the record is the `0x320`-byte
+    // object of factory case `0x48D7D7` (ctor `0x47F270`) and its loader is
+    // `0x47FA80`. The project block is the `0x45CE5A` framing walk's record, so
+    // the port cannot address the list: the member refuses by name instead of
+    // answering a count it has not measured (`SATD-srpgstudio-scene-table`).
+    let mut ctx = Context::default();
+    let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
+    let base = value.as_object().expect("the base-data object");
+    let error = call_script_method(base, "getMapList", &[], &mut ctx)
+        .expect_err("the project map list is not addressed");
+    let message = error.to_string();
+    assert!(message.contains("getMapList"), "{message}");
+    assert!(
+        message.contains("SATD-srpgstudio-scene-table"),
+        "{message}"
+    );
+    assert!(message.contains("class-0x190"), "{message}");
+    assert!(message.contains("count is unread"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyhow::Result<()> {
     // `newGame` is member 1 of `IScriptSceneController` (handler `0x438F80` →
     // `0x416530`). The handler stores project `+0x374` and forks on project

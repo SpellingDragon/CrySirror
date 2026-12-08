@@ -1257,8 +1257,11 @@ impl RootSurface {
     /// (`scene-title.js:633`), then `newGame` when the flow ends
     /// (`scene-title.js:417`). The former is answered behind the base-scene
     /// gate and stores the selection in the meta session; the latter stops by
-    /// name at the start-map preparation this copy's project `+0x37C` selects
-    /// (the map record table is not decoded). The project scene table is not
+    /// name at the start-map preparation this copy's project `+0x37C` selects:
+    /// the map list is project `+0xA0`, a class-`0x190` `loadDataList` whose
+    /// record grammar is decoded (`0x47FA80`), but the project block is the
+    /// `0x45CE5A` framing walk's record and that walk is not decoded, so the
+    /// list is not addressed and the record table is not decoded. The project scene table is not
     /// decoded either, so the background answer is null — the stock
     /// `ScrollBackground` null branch draws nothing, and the title's own panel
     /// visuals still commit. The remaining session entry points fail by name

@@ -253,26 +253,33 @@ push (the native order prepares the map first). `getSceneBackgroundImage`
 answers null (the stock null branch leaves the scroll background empty)
 because the project scene table is not decoded. The tables most likely behind
 it are now recorded: `0x494460`
-(called at `0x49436F`, before the project texts) loads six class-`0xD4` lists
-into project `+0x7C..+0x90` at tag `>= 0x3F5` (five at `0x3F4`, none below), a
-class-`0x196` list at `+0x94`, two class-`0xE3` lists at `+0x98`, a class-`0x9C6`
-list at `+0xA0` and a class-`0xDD` list at `+0xA4`; the class-`0xD4` record
-(`0x482530`) is two words, two texts, three words. The reader that picks a
+(called at `0x49436F`, before the project texts; its `this` is the project
+`+0x1F8` sub-block, so the cells below are sub-block relative) loads six
+class-`0xD4` lists into `+0x7C..+0x90` (project `+0x274..+0x288`) at tag
+`>= 0x3F5` (five at `0x3F4`, none below), a class-`0x196` list at `+0x94`
+(project `+0x28C`), two class-`0xE3` lists at `+0x98` (project `+0x290`), a
+class-`0x9C6` list at `+0xA0` (project `+0x298`, not the map list at project
+`+0xA0`) and a class-`0xDD` list at `+0xA4` (project `+0x29C`); the class-`0xD4`
+record (`0x482530`) is two words, two texts, three words. The reader that picks a
 `0xD4` cell per scene type is not read, so whether these six lists are the
 scene table is unestablished.
 
 **Closure evidence.** Read `getSceneBackgroundImage`'s implementation, confirm
 or refute the six-`0xD4` mapping, answer the background per scene type, then
-decode the map record table (`getMapList`, project `+0xA0`, records keyed by
-`+8`) and the preparation `0x480260`/`0x480370`/`0x47F270`, and the rest-area
-tables of the `+0x37C` branch; delete this entry when the stock `NewGame`
-reaches the first scene frame.
+address the project block (the `0x45CCC0`/`0x45CE5A` framing walk) so the
+class-`0x190` map list at project `+0xA0` can be read (record grammar `0x47FA80`
+is decoded: index `+8`, width `+0x20`, height `+0x24`, name `+0x18`, the six
+sub-lists; the class-`0` loader `0x475940` and the `0xCE` record `0x482690` are
+still unread), then the preparation `0x480260`/`0x480370`/`0x47F270`/`0x418E00`,
+and the rest-area tables of the `+0x37C` branch; delete this entry when the
+stock `NewGame` reaches the first scene frame.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-08 | Registered while the class-201 leaf left `initializeMetaSession` as the new `NewGame` stop; recorded the `0x494460` table run (six `0xD4` cells at `+0x7C`, their record grammar) as the scene-table candidates. | The `getSceneBackgroundImage` reader, the `initializeMetaSession` session tables. |
 | 2026-12-09 | The meta-session leaf decoded the interface (16 members, type-library order) and answered `initializeMetaSession` behind the title gate; `newGame`'s cells (`+0x374`/`+0x37C` → `+0x56FA4`/`+0x56FA8`, scene 6 or 3) are recorded but unread. | The `getSceneBackgroundImage` reader, `newGame`'s scene tables. |
 | 2026-12-09 | The point-shop leaf decoded `newGame`'s fork and corrected the scene numbers (6 = `SceneType.REST`, 3 = `SceneType.BATTLESETUP`), read the project tail words (this copy `+0x374` = 1, `+0x37C` = 0 → map branch) and named the stop at the map preparation (`0x418A50`, project map list `+0xA0`), so the member no longer refuses for an unnamed reason (test `srpg_scene_controller_new_game_names_the_branch_the_project_selects`). | The map record table and its preparation chain, the rest-scene branch, the `getSceneBackgroundImage` reader. |
+| 2026-12-09 | The map-list leaf decoded the list's carrier and record grammar: project `+0xA0` is a class-`0x190` `loadDataList` (`0x494CE0` → `0x48F120`, container `0x45D7C0`, record factory case `0x48D7D7` = `0x320` bytes / ctor `0x47F270` / vtable `0x4E1350`, record loader `0x47FA80`: index `+8`, width `+0x20`, height `+0x24`, name `+0x18`, the two `w*h*4` arrays and the six sub-lists), and corrected the `0x494460` cell table to sub-block offsets (its `+0xA0` is project `+0x298`, not the map list). Two scans of this copy's 21,919,990-byte section find no class-`0x190` run (639 count-shaped starts, longest 6 records; 464 prefix-shaped sites, longest id chain 3, all event data), so the count is unread, not zero, and `BaseData.getMapList` fails by name (`P2A-MAP count=unread`, test `srpg_base_data_map_list_refuses_by_name`). | The `0x45CCC0`/`0x45CE5A` framing walk that addresses the project block, the class-`0` loader `0x475940`, the `0xCE` record `0x482690`, the lazy tables `0x480260`/`0x480370`. |
 
 ## SATD-srpgstudio-meta-session-tables
 
