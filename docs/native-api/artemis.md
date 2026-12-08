@@ -651,8 +651,8 @@ every name in it is a `Handled` row.
 `artemis_framework_helpers_are_lua_side` pins them: no name may enter the native
 constructor table, every closure name must stay `Handled`, and the ten/two/one
 liveness split is frozen. The liveness column is a statement about the `.lua`
-corpus only; `.iet`/`.asb` records are read by `container_tags`, and none of the
-thirteen appears there.
+source the census decodes; a `.asb` record is not decoded to source here, so a
+stream-side call is outside what this table claims.
 
 ### The Ω batch's Open rows (2026-12-08)
 
