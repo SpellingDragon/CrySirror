@@ -66,6 +66,28 @@ through the shared `Visual::Sprite`, and 开始 enters the Game scene at
 wording, input and behaviour are the rewrite's own; nothing here reconstructs
 the retail title UI.
 
+## Rewritten game-scene execution
+
+Since 02.10.9 (design §02.10.9) the Game scene runs an adapter-defined
+execution table (`Machine::begin_game_execution`, turned on by
+`SceneManager::start_game` and the declared text start):
+**rewritten game-scene execution — not a restoration**. `0x1B` advances its script variable
+as the timer, the five comparison forms (`0x0C`/`0x0D`/`0x0E`/`0x10`/`0x11`)
+leave a pending condition that the next `0x05`/`0x06` consumes, the other
+18-byte operators and the unread compact commands are recorded no-ops, and each
+definition notes its site once (`diagnostics.game_execution_notes`). Outside
+the policy every one of them keeps its named stop; an unset variable, a jump
+with no pending condition and every control byte stay named stops
+(`SATD-bishop-game-execution`).
+
+Read-only retail evidence (`BISHOP_CENSUS_GAME`, 2026-12-09): the flow from
+`prologue` crosses `main` → `morning` → `L07_001`'s seven lines → `night` →
+`L01_022`'s first line (one scene crossing, 8 lines, 72 notes) and stops at
+`#w` holding `true` (pc 0x11c3) — a named stop, not a recovery. The engine's
+real effects are not recovered: the table is the adapter's own reading, pinned
+by the `bishop_game_execution_*` tests and the gated
+`bishop_retail_game_flow_crosses_a_scene`.
+
 ## Mounts
 
 | Mount | Contents | Access |
@@ -112,9 +134,12 @@ it.
 
 ## Limits and remaining gaps
 
-- **The retail boot stalls.** `LoadExScript` has no readable unit bodies in the
-  shipped `data/`, so a session reaches the sixth-listed request and fails with
-  its name. Nothing here is a playable title.
+- **The retail boot runs on rewritten units.** The six `LoadExScript` unit
+  bodies are in no shipped `data/` file, so the crate serves its own rewritten
+  bodies ([`units`](src/units)); the retail boot chain then reaches the title
+  handoff (`bishop_rewritten_units_reach_title_frame`). These units are the
+  adapter's rewrite, not the engine's scripts, and nothing here is a playable
+  title.
 - **The native denominator is static.** 638 native targets: 580 distinct `op
   0x60` immediate targets, 53 variable-operand records and 5 named host
   entries. 3 are `Handled` (byte-verified complete contracts), 635 are `Open`
@@ -134,13 +159,11 @@ it.
 - **The game text starts by declaration.** `0x1D` display messages execute —
   variant, message-pool index and speaker index are measured, and the line is
   the container's own UTF-16LE text (`bishop:bsxx.dat#msg:<index>`) published
-  through the shared text surface while the machine waits for input. The retail
-  flow out of `prologue` does not reach a line: it stops at `main`'s 12-byte
-  unary `0x1B`, whose operand field is measured and whose effect is not in the
-  shipped data, and the `morning`/`map`/`night` selection is the undecoded
-  18-byte operator family. The Game scene's first line is therefore a declared
-  start at the program's first `0x1D` site (retail `#msg:0`), not an observed
-  flow (`SATD-bishop-game-scene`).
+  through the shared text surface while the machine waits for input. Under the
+  Game-scene execution policy the retail flow out of `prologue` reaches
+  `L07_001`'s seven lines and crosses into `L01_022` (2026-12-09 gate); outside
+  the policy the Game scene's first line is a declared start at the program's
+  first `0x1D` site (retail `#msg:0`) (`SATD-bishop-game-scene`).
 - **No behaviour over the retail copy.** No screen, frame or sound from the
   original program was observed. Anything a command has not produced is 未观察
   (not observed) in `docs/validation/bishop.md`; this README makes no behaviour
@@ -164,10 +187,11 @@ produced it).
 | Switch | not connected | not connected | not connected |
 | Headless replay | release compiled | release compiled | not connected |
 
-No cell is `behavior observed`: the only retail run is the read-only census
-(`examples/bishop_census.rs`), which exercises the crate's public surface
-against an installed copy and is not gameplay. Behaviour, when it exists,
-belongs in `docs/validation/bishop.md` with its command and date.
+No cell is `behavior observed`: the retail runs are the read-only census
+(`examples/bishop_census.rs`) and the read-only script-flow gate
+(`bishop_retail_game_flow_crosses_a_scene`), both against an installed copy and
+neither a host/window run. Behaviour, when it exists, belongs in
+`docs/validation/bishop.md` with its command and date.
 
 The adapter owns no window, device, pixel decoder, PCM decoder, shader or clock:
 archives mount through `crysirror_resource`, `boot.lua` runs on

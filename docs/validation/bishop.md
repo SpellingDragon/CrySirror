@@ -6,7 +6,8 @@ Engine: Bishop / `BSXX`. ABI profiles `bishop-bsa-v3`, `bishop-bsa-v1`,
 Sample: one local retail copy at `~/Downloads/黑教室/解压/黒の教室/`, read-only,
 never copied into this repository. The three evidence classes are kept apart: a
 green build says nothing about the game, a decoded image says nothing about a
-playable title, and the retail boot does not reach gameplay at all.
+playable title, and the retail boot reaches no gameplay; the declared execution
+table carries the script flow to story text, which is still not a playable title.
 
 ## 实现
 
@@ -47,6 +48,15 @@ Source implemented in this crate (nothing below is a behavior claim):
   captions, `title_base.bsg` through the shared sprite surface, 开始 →
   `prologue`). The layout, order, wording and input are the rewrite's own
   (`SATD-bishop-entry-rewrite`, `SATD-bishop-title-scene`).
+- [`vm`](../../crates/crysirror-bishop/src/vm.rs) (design §02.10.9): the
+  **rewritten game-scene execution — not a restoration**. `Machine::
+  begin_game_execution` runs the declared table for the unread operators the
+  Game flow meets (`0x1B` timer, the five comparison forms, the conditional
+  jumps that consume their condition, recorded no-ops for the other 18-byte
+  operators and unread compact commands) and records one note per site; outside
+  the policy the same operators keep their `SATD-bishop-bsx-semantics` named
+  stop, and an unset variable or a jump with no pending condition fails by name
+  (`SATD-bishop-game-execution`).
 - [`bootstrap`](../../crates/crysirror-bishop/src/bootstrap.rs):
   `BISHOP_SIGNATURES`, `SCRIPT_SIGNATURE` and the bounded `probe_archive` over
   one byte source, driven by the caller's `Cancellation`.
@@ -120,6 +130,24 @@ runs are read-only.
   `Graphics.bsa`/`BSXScript` fixtures. This is crate behaviour under the
   declared rewrite; no retail title frame, layout or input behaviour is
   claimed and no retail run produced these anchors.
+- 2026-12-09 — rewritten game-scene execution — not a restoration, read-only
+  retail gate: `BISHOP_CENSUS_GAME="$HOME/Downloads/黑教室/解压/黒の教室"
+  cargo test -p crysirror-bishop --test vm
+  bishop_retail_game_flow_crosses_a_scene -- --nocapture` → `1 passed`, and the
+  gate's own output `retail_game_flow=lines:8 notes:72 stop:Bishop BSXScript pc
+  0x11c3: comparison 0x11 reads script variable 10 `#w`, which holds True, not
+  an integer (SATD-bishop-game-execution)`. The eight lines are `L07_001` pool
+  36939–36945 (「…………嗯，嗯……」 to 「好，从今天开始就要彻底搞定那群家伙了，一定要干劲十足地去执行才行……！」)
+  then the next story segment `L01_022` pool 6210 「那么……」 — one scene
+  crossing. The notes carry `main`'s timer (pc 0x111c, `#time` 0→1), the
+  `#time >= 6` night branch (0x1165), `#time > 7` (0x1149), night's own
+  comparisons and the post-night `#day` timer (0x1193, `#day` 1→2). Erratum to
+  design §02.10.9.4's prediction: the farthest stop is not `#idea` unset but
+  `#w`, written `true` by the program's own `0x12` (source kind 5) at 0x11b1
+  and refused as a non-integer at 0x11c3. Synthetic anchors: the five
+  `bishop_game_execution_*` tests, ten runs each (10/10 green, `5 passed` per
+  run), and the whole crate `97 passed` (lib 14, adapter 5, archive 9, image
+  10, system 7, vm 52) — the title anchors of the same target stay green.
 - 未观察 (not observed): any frame, screen, sound, movie or save produced from
   the original program. The engine image is never executed — the copy carries no
   licence file, and the packer's self-check ends even an emulated run before any

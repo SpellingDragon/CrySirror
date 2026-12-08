@@ -618,7 +618,10 @@ executes that one.
 
 **The declared game text.** The prologue label's own body carries no `0x1D`
 (measured), and the `morning`/`map`/`night` selection is the undecoded 18-byte
-operator family, so no retail flow from `prologue` reaches a line. **This is a
+operator family, so before 02.10.9 no retail flow from `prologue` reached a
+line. The Game-scene execution table (`SATD-bishop-game-execution`) now carries
+that flow to the story text; this declared start stays the `Blocked` leg's
+entry. **This is a
 declared rewrite, not an observed engine behaviour** (owner ruling 2026-12-08
 "扩重写" extended to the Game scene): confirming the visible `Blocked` stop
 starts the text at the program's **first display-message instruction in code
@@ -636,11 +639,60 @@ name; ⊘ blank line, ⊘ fabricated caption, ⊘ silent flow guess.
 selection stay undecoded; the first line is a declared start, not the retail
 one, and the following lines are whatever the program's own instruction order
 puts next (`L00_001_replay_begin` carries 938 `0x1D` sites) until an undecoded
-form stops the machine visibly.
+form stops the machine visibly. Under the Game-scene execution policy the
+declared table carries the flow to `L07_001`/`L01_022` text (that key's gate),
+which is still not the retail selection.
 
 **Retire when.** The interpreter (or a licensed run) fixes the `0x1B` and
 operator semantics and the scene selection; the declared start then gives way to
 the executed flow and this key closes.
+
+## SATD-bishop-game-execution — the declared Game-scene execution table
+
+**Scope.** [`vm::Machine::begin_game_execution`/`exec_game_timer`/
+`exec_game_compare`/`exec_game_jump`/`exec_game_record`/`note_once`](src/vm.rs),
+[`entry::SceneManager::start_game`](src/entry.rs) and the
+`game_execution`/`game_execution_notes` diagnostics in
+[`adapter::BishopVm`](src/adapter.rs).
+
+**The rewrite.** Design §02.10.9 (owner ruling 2026-12-08) authorises the Game
+scene to run an adapter-defined table instead of stopping at each unread
+operator: `0x1B` advances its script variable's integer by one (the timer),
+`0x11`/`0x10`/`0x0C`/`0x0D`/`0x0E` leave a pending `var`-vs-literal condition
+(equal, not equal, greater-or-equal, greater, less-or-equal), `0x05`/`0x06`
+consume and clear it (true/false jump; no pending condition fails by name), the
+other 18-byte operators (`0x13`–`0x19`, `0x3A`–`0x3C`) and the unread compact
+commands (`0x1F`–`0x32`, `0x3F`–`0x41`, non-entry `0x37`) are recorded no-ops
+that write nothing and start no resource, and every value operator, command,
+message and timer clears the pending condition. `0x1A`/`0x1C`/`0x3D`, the
+control bytes, the payloads and `0x39` keep their named refusal. The switch is
+booted-only and idempotent; Boot, Title and every strict VM test keep the
+`SATD-bishop-bsx-semantics` stop. Each definition records one note per site.
+An unset variable is refused by name (⊘ unset read as zero), and a comparison
+over a non-integer (retail `#w` = `true`) is refused by name too (⊘ bool
+mapped to an integer).
+
+**Evidence.** Read-only gate `bishop_retail_game_flow_crosses_a_scene`
+(`BISHOP_CENSUS_GAME`, 2026-12-09): from the retail boot handoff the flow runs
+`main` → `morning` → `L07_001`'s seven pool lines (36939–36945) → `night` →
+`L01_022`'s first line (6210), 8 lines and 72 notes, then stops at
+`Bishop BSXScript pc 0x11c3: comparison 0x11 reads script variable 10 `#w`,
+which holds True, not an integer (SATD-bishop-game-execution)`. Synthetic
+anchors: `bishop_game_execution_advances_the_main_loop`,
+`bishop_game_execution_defines_unread_operators`,
+`bishop_game_execution_true_jump_consumes_the_condition`,
+`bishop_game_execution_unset_variable_fails_by_name`,
+`bishop_game_execution_unknown_operator_fails_by_name`.
+
+**Open.** The retail effects (the `0x1B` reading, the five comparison
+directions, the compact command table) are the adapter's own; the `map` branch
+(`#time > 7`) stays unentered and the `#w` non-integer stop names where the
+declared reading runs out.
+
+**Retire when.** The interpreter (or a licensed run) fixes the timer, the
+comparison directions and the command table; the table rows then swap their
+declared entries for observed ones without changing the anchors (design
+§02.10.9.3).
 
 ## SATD-bishop-native-calls
 

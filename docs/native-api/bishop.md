@@ -485,7 +485,9 @@ advance_past_handoff}`; the scene state machine is `Boot → Title → Game →
 Blocked { message }`. 开始 (the title menu's start item) enters the game at
 `Machine::enter("prologue")`: `opening` ends in `0x03 goto prologue(17)` and
 `prologue` runs implemented operations up to `0x03 goto main(18)`, whose first
-`0x1B` stops by name (`SATD-bishop-bsx-semantics`). The entry-rewrite state
+`0x1B` runs the declared timer inside the Game-scene execution policy
+(§Rewritten game-scene execution below) and keeps the
+`SATD-bishop-bsx-semantics` named stop outside it. The entry-rewrite state
 machine is an engine-entry controller, not a script unit: it adds no
 `LoadExScript` registry entry and changes neither the boot chain nor
 `units()`.
@@ -521,10 +523,11 @@ unreadable, so the mapping is the adapter's own: directions move the cursor
 cyclically, confirm activates, cancel resets the cursor and clears the
 diagnostic line. `title_hit.bsg` hit semantics are not established ⚠️, so the
 pointer is not consumed and the button bitmaps are item-set evidence only. 开始
-switches to the Game scene: the machine runs `prologue` and stops at `main`'s
-`0x1B`@0x121c by name, which becomes a visible `Blocked` diagnostic drawn
-through the shared text surface and kept in `diagnostics` — the session stays
-alive, and confirming that stop opens the declared game text (next section).
+switches to the Game scene: the machine runs `prologue` under the Game-scene
+execution policy (below), and an operator outside the declared table becomes a
+visible `Blocked` diagnostic drawn through the shared text surface and kept in
+`diagnostics` — the session stays alive, and confirming a stop opens the
+declared game text (next section).
 Missing or undecodable title assets are decorative diagnostics and the text
 menu continues (⊘ silent empty panel).
 
@@ -547,10 +550,12 @@ Read-only census of the installed `data/bsxx.dat` (4,573,162 B, SHA-256
 | Independent cross-check ⚠️ | `crskycode/BSXScript_Tool` names `0x1A` `neg` and `0x3D` `not` (both 12-byte) and leaves `0x1B`/`0x1C` `?`; format cross-check only, no code taken |
 | Re-run | `BISHOP_CENSUS_GAME=<installed copy> cargo test -p crysirror-bishop --release --test vm bishop_retail_first_message` re-derives every row above from the copy (read-only) |
 
-The effect is therefore not claimed: the machine keeps the
-`SATD-bishop-bsx-semantics` named stop and the refusal now names that measured
-operand (`kind 3`, `width 1`, the variable name) instead of saying the layout is
-undecoded (`SATD-bishop-game-scene`, `bishop_message_line_reaches_shared_text`).
+The effect is therefore not claimed: outside the Game-scene execution policy the
+machine keeps the `SATD-bishop-bsx-semantics` named stop and the refusal names
+that measured operand (`kind 3`, `width 1`, the variable name) instead of saying
+the layout is undecoded (`SATD-bishop-game-scene`,
+`bishop_message_line_reaches_shared_text`). Inside the policy the `0x1B` runs
+the declared timer reading (next section), which is the adapter's own.
 
 **The executed message carrier (`0x1D`).** This is the one command whose
 operands *and* text source are both measured: variant at +1 (`0..=2` in this
@@ -573,9 +578,13 @@ The `0x3E` list form has **zero** sites in the retail code block (`0x3E` ×0 of
 128,338 instructions and absent from the 46 measured opcode values), so its
 refusal is unreachable on this corpus and nothing waits on it.
 
-**The declared game-text start.** The prologue body carries no `0x1D`
-(measured), and `main`'s `morning`/`map`/`night` selection is the undecoded
-18-byte operator family, so no retail flow from `prologue` reaches a line.
+**The declared game-text start.** `prologue` carries no `0x1D` (measured), and
+before 02.10.9 the `main` `morning`/`map`/`night` selection was the undecoded
+18-byte operator family, so no retail flow from `prologue` reached a line. The
+Game-scene execution policy (next section) now carries that flow to the story
+text; this declared start stays the Blocked leg's entry — the first
+display-message instruction in code order — and the retail gate is the 02.10.9
+anchor.
 **This is a declared rewrite, not an observed engine behaviour**: confirming the
 visible `Blocked` stop starts the text at the program's **first display-message
 instruction in code order** — retail pc 0x37b35 inside `L00_001_replay_begin`
@@ -587,10 +596,72 @@ instruction order puts next (that label carries 938 `0x1D` sites) until an
 undecoded form stops the machine visibly again. Anchors:
 `bishop_game_scene_first_line_reaches_shared_text` (the Game scene's first line
 reaches the shared text surface after 开始 → `Blocked` → confirm) and
-`bishop_message_line_reaches_shared_text` (the line, its key, the wait and the
-`0x1B` refusal), with the read-only retail evidence
+`bishop_message_line_reaches_shared_text` (the line, its key, the wait, the
+declared timer advance and the outside-table stop), with the read-only retail evidence
 `bishop_retail_first_message_is_message_pool_entry_zero` gated by
 `BISHOP_CENSUS_GAME`.
+
+### Rewritten game-scene execution (02.10.9)
+
+**rewritten game-scene execution — not a restoration.** The retail effects of
+the 12-byte `0x1B`, the directions of the five comparison forms and the compact
+command table all sit in the unreadable interpreter (§02.10.6 ❓), so the Game
+scene runs an adapter-defined table instead of stopping at every unread
+operator. The switch is `Machine::begin_game_execution` (booted only,
+idempotent); `SceneManager::start_game` and `Machine::begin_declared_game_text`
+turn it on. Outside it — Boot, Title, every strict VM test — the same operators
+keep their `SATD-bishop-bsx-semantics` named stop
+(`SATD-bishop-game-execution`).
+
+| Operator | Form | Declared semantics |
+| --- | --- | --- |
+| `0x1B` | 12-byte unary, dest kind 3 | timer advance: the target script variable's integer +1; one note per site |
+| `0x11` | 18-byte | equal — pending condition `var == literal` |
+| `0x10` | 18-byte | not equal |
+| `0x0C` | 18-byte | greater or equal |
+| `0x0D` | 18-byte | greater |
+| `0x0E` | 18-byte | less or equal |
+| `0x05`/`0x06` | 5-byte offset | conditional true/false jump: consume and clear the pending condition; no pending condition fails by name |
+| `0x13–0x19`/`0x3A–0x3C` | 18-byte | recorded no-op: clear the pending condition, one note, no variable write |
+| compact commands `0x1F–0x32`/`0x3F–0x41` and non-entry `0x37` | 1 byte + staged argument writes | recorded no-op: one note with the measured arity, no resource starts |
+| `0x1A`/`0x1C`/`0x3D`, control bytes, payloads, `0x39` | — | the named refusal stays |
+
+The five comparison opcodes are corpus-pinned: all 1,410 `0x05`/`0x06` sites
+are preceded by one of them, and their directions are the table's reading, not
+an observed engine effect. An unset variable is refused by name — the rewrite
+does not read unset as zero — and every value operator, command, message and
+timer clears the pending condition, so a jump never branches on a stale one.
+Each definition records one note per site in `Machine::execution_notes`; the
+adapter publishes `game_execution` and `game_execution_notes` in `diagnostics`.
+
+**Retail evidence (2026-12-09, read-only gate
+`bishop_retail_game_flow_crosses_a_scene`).** Re-run:
+`BISHOP_CENSUS_GAME=~/Downloads/黑教室/解压/黒の教室 cargo test -p
+crysirror-bishop --test vm bishop_retail_game_flow_crosses_a_scene --
+--nocapture`. From the retail boot handoff, `prologue` under the table runs
+`main` → `morning` → `L07_001`'s seven lines (pool entries 36939–36945,
+「…………嗯，嗯……」 to 「好，从今天开始就要彻底搞定那群家伙了，一定要干劲十足地去执行才行……！」)
+→ `night` → the next story segment `L01_022`'s first line (pool 6210,
+「那么……」): one scene crossing, 8 lines, 72 notes. The farthest stop is
+
+```text
+Bishop BSXScript pc 0x11c3: comparison 0x11 reads script variable 10 `#w`, which holds True, not an integer (SATD-bishop-game-execution)
+```
+
+`#w` is written `true` by the program's own `0x12` (source kind 5) at 0x11b1
+right before the comparison; the rewrite refuses a non-integer rather than
+inventing a bool-to-integer reading (⊘). That stop is farther than design
+§02.10.9.4 predicted (`#idea` unset): the `#time >= 6` night branch, night's own
+comparisons and the post-night `#day` advance all executed before it (erratum
+in `docs/validation/bishop.md`, 2026-12-09).
+
+Anchors: `bishop_game_execution_advances_the_main_loop`,
+`bishop_game_execution_defines_unread_operators`,
+`bishop_game_execution_true_jump_consumes_the_condition`,
+`bishop_game_execution_unset_variable_fails_by_name`, the negative
+`bishop_game_execution_unknown_operator_fails_by_name`, and the gated
+`bishop_retail_game_flow_crosses_a_scene`; the 02.10c `0x1B` stop becomes the
+declared timer inside the policy only.
 
 ### Script opcodes
 
