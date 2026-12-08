@@ -539,6 +539,37 @@ pub struct CallbackRecord {
     pub key_repeat: bool,
 }
 
+/// One `lyevent` registration: which Lua function one layer event names.
+///
+/// `lyevent` is the layer form of the `seton*` family: `csvbtn3`
+/// (`system/ui/button.lua:100`) writes one per button layer with
+/// `click`/`over`/`out` naming framework handlers, and the native handler
+/// (RVA 0x16a460) maps `type` through the six names at RVA 0x3deb54..0x3deb80
+/// — `click`, `rollover`, `rollout`, `dragin`, `drag`, `dragout` — exactly the
+/// six [`host_map::NativeEvent`] layer variants. The handler publishes the
+/// event on the layer object's vtable `+0x80` (0x16a9b7) with the tag copy as
+/// its payload; the pump that turns a hit into a `calllua` is not modelled
+/// ([`SATD.md`] SATD-artemis-event-callbacks), so this record is the
+/// established part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayerEvent {
+    /// Value: the Lua function the event names.
+    pub handler: String,
+    /// `penetration` attribute: whether the layer also reports the event when
+    /// a layer above it is hit.
+    pub penetration: bool,
+}
+
+/// The six `lyevent` attribute names and the event each selects.
+const LAYER_EVENT_ATTRIBUTES: [(&str, host_map::NativeEvent); 6] = [
+    ("click", host_map::NativeEvent::Click),
+    ("rollover", host_map::NativeEvent::Rollover),
+    ("rollout", host_map::NativeEvent::Rollout),
+    ("dragin", host_map::NativeEvent::DragIn),
+    ("drag", host_map::NativeEvent::Drag),
+    ("dragout", host_map::NativeEvent::DragOut),
+];
+
 /// Boot-path flag state written by the native mode tags.
 ///
 /// Each field names the engine cell the handler writes (`docs/native-api/
@@ -840,7 +871,11 @@ fn atoi(raw: &str) -> i32 {
 /// folds into `left`/`top`, `system/adv/image.lua:439-440`), `zoom`
 /// (`image.lua:441-442` also folds it into `xscale`/`yscale`; the string
 /// does not occur anywhere in the executable), `anchorx`/`anchory`
-/// (`image.lua:61-62,131,183`). `eq`, which every `lyc2` call also carries,
+/// (`image.lua:61-62,131,183`); and `clip`, which sits in the layer name
+/// block at VA 0x7df630–0x7df6b0 (`anchorx,anchory,reversex,reversey,clip,
+/// grayscale,colormultiply,shader,…`) and which `csvbtn3`/`btn_over`/
+/// `btn_out`/`setBtnStat` queue onto a button layer's sheet
+/// (`system/ui/button.lua`, `clip=` on every state switch). `eq`, which every `lyc2` call also carries,
 /// is exempted for every tag at the queue seam (`Tag::only`) because no
 /// native handler has a literal for it. A name outside these groups still
 /// fails by name: the adapter does not silently drop fields it has not
@@ -900,6 +935,7 @@ const LYPROP_ATTRIBUTES: &[&str] = &[
     "zoom",
     "anchorx",
     "anchory",
+    "clip",
 ];
 
 /// The leading integer of a native layer id path (`1.80.mw.adv` → 1,
@@ -1056,6 +1092,10 @@ pub struct Machine {
     flags: TagFlags,
     /// One record per `seton*` registration, keyed by event and its selector.
     callbacks: BTreeMap<(host_map::NativeEvent, i64), CallbackRecord>,
+    /// One record per `lyevent` registration, keyed by event and the layer id
+    /// the event names. The id is the layer tree key, not its leading integer:
+    /// `csvbtn3` registers `500.bt.2`, `500.bt.3`, … which share a prefix.
+    layer_events: BTreeMap<(host_map::NativeEvent, String), LayerEvent>,
     /// Last `caption data=` title published through the engine log; the host
     /// has no window-title surface (SATD-artemis-window-caption).
     caption: String,
@@ -1073,8 +1113,6 @@ pub struct Machine {
     frame: u64,
     /// Input of the running step.
     input: InputFrame,
-    /// A `[wt]` yielded for queued work; the next step drains it first.
-    waiting: bool,
     /// A click wait (`[wait]`/`[@]`) yielded `WaitForInput`; the next step
     /// leaves status 1 before the stream resumes.
     click_wait: bool,
@@ -1139,6 +1177,7 @@ impl Machine {
             message_layouts: BTreeMap::new(),
             flags: TagFlags::default(),
             callbacks: BTreeMap::new(),
+            layer_events: BTreeMap::new(),
             caption: String::new(),
             pending_audio: Vec::new(),
             pending_fonts: Vec::new(),
@@ -1149,7 +1188,6 @@ impl Machine {
             now: 0,
             frame: 0,
             input: InputFrame::default(),
-            waiting: false,
             click_wait: false,
             clock_wait: None,
             transition: None,
@@ -1253,6 +1291,13 @@ impl Machine {
         self.callbacks.get(&(event, selector))
     }
 
+    /// Every `lyevent` record, keyed by event and layer id.
+    pub fn layer_events(
+        &self,
+    ) -> &BTreeMap<(host_map::NativeEvent, String), LayerEvent> {
+        &self.layer_events
+    }
+
     /// The last `caption data=` title (host has no window-title surface; the
     /// title is published through the engine log).
     pub fn caption(&self) -> &str {
@@ -1303,9 +1348,6 @@ impl Machine {
         input: InputFrame,
         budget: u32,
     ) -> Result<VmYield> {
-        if self.halted {
-            return Ok(VmYield::Halted);
-        }
         self.input = input;
         self.now = host.now_ms();
         self.frame = self.frame.wrapping_add(1);
@@ -1315,6 +1357,17 @@ impl Machine {
         // the fire sits between sampling the frame and driving the stream.
         self.fire_event(EventSlot::EnterFrame)?;
         self.drain_host_requests()?;
+        self.poll_audio(host)?;
+        self.poll_fonts(host)?;
+        // A script parked at `[stop]` (status 3) is not a stopped engine: the
+        // native tick keeps sampling input, firing `onEnterFrame` and polling
+        // the media services, which is how the title screen reacts to a button
+        // (`docs/validation/artemis-title-interaction.md` §1, §4). Only the
+        // stream is parked, so the frame services above stay in front of this
+        // return.
+        if self.halted {
+            return Ok(VmYield::Halted);
+        }
         // A click wait that yielded `WaitForInput` on the previous step leaves
         // status 1 when the stream resumes; the native status writer 0x1558a0
         // fires `onClickWaitOut` on that transition.
@@ -1334,40 +1387,43 @@ impl Machine {
                 return Ok(VmYield::WaitUntil(wait.deadline));
             }
         }
-        self.poll_audio(host)?;
-        self.poll_fonts(host)?;
         let mut used = 0u32;
         loop {
-            if self.waiting {
-                // A `[wt]` yielded for queued work: drain the queue before the
-                // stream resumes.
-                if !self.bindings.queue_empty() {
-                    if used >= budget {
-                        return Ok(VmYield::BudgetExhausted);
-                    }
-                    let queued = self
-                        .bindings
-                        .take_tag()
-                        .context("the tag queue reported work but yielded nothing")?;
-                    let tag = Tag {
-                        name: queued.name,
-                        attrs: queued.attrs,
-                        source: "queued tag".to_string(),
-                        line: None,
-                        index: self.queued_index,
-                        label: self.label.clone(),
-                    };
-                    self.queued_index += 1;
-                    used += 1;
-                    if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
-                        return Ok(yielded);
-                    }
-                    continue;
-                }
-                self.waiting = false;
-            }
             if self.halted {
                 return Ok(VmYield::Halted);
+            }
+            // The native tick drains `engine+0xb0c` to empty *before* the
+            // script stream advances: status 0 enters at 0x14f819, a non-empty
+            // `_Mysize` (`+0xb1c`) sends it to the copy/destroy/pop_front
+            // sequence at 0x14fb57, the tag runs through the same dispatcher
+            // `e:tag` uses (0x154e70) from 0x14fbd7, and 0x14fbeb re-reads the
+            // status and loops back to 0x14f7fa, so the queue empties first and
+            // only then does the stream step. Status 3 (stopped) has no such
+            // edge, which is why a `[stop]` parks the stream instead of
+            // discarding pending work (`docs/validation/artemis-title-interaction.md`
+            // §2, §4). `[wt]` is the one item that stands aside: it owns the
+            // frame yield below.
+            while !self.next_item_is_wait() && !self.bindings.queue_empty() {
+                if used >= budget {
+                    return Ok(VmYield::BudgetExhausted);
+                }
+                let queued = self
+                    .bindings
+                    .take_tag()
+                    .context("the tag queue reported work but yielded nothing")?;
+                let tag = Tag {
+                    name: queued.name,
+                    attrs: queued.attrs,
+                    source: "queued tag".to_string(),
+                    line: None,
+                    index: self.queued_index,
+                    label: self.label.clone(),
+                };
+                self.queued_index += 1;
+                used += 1;
+                if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
+                    return Ok(yielded);
+                }
             }
             if used >= budget {
                 return Ok(VmYield::BudgetExhausted);
@@ -1421,8 +1477,10 @@ impl Machine {
                     }
                     if tag.name == "wt" {
                         tag.only(&[])?;
+                        // `[wt]` is the framework's own yield for queued work
+                        // (`system/first.iet:18-21`); the queue drain itself is
+                        // the loop head's job, so this only spends the frame.
                         if !self.bindings.queue_empty() {
-                            self.waiting = true;
                             return Ok(VmYield::WaitUntil(self.now));
                         }
                         continue;
@@ -1441,6 +1499,23 @@ impl Machine {
         frame.at += 1;
         self.item_index += 1;
         Some(item)
+    }
+
+    /// Whether the stream's next item is the framework's `[wt]`.
+    ///
+    /// The retail idiom is `[calllua…][wt]` pairs whose purpose is "let the
+    /// queued work run, then continue" (`system/first.iet:18-21`). The native
+    /// `[wt]` is the `wait` handler with no predicate (status 4), so natively
+    /// the queue drains before it like before any other item; here `[wt]` keeps
+    /// the frame yield it has always owned (`VmYield::WaitUntil`) and the drain
+    /// stands aside for it, which preserves the host's one-yield-per-frame
+    /// pacing without changing where queued work runs relative to the stream.
+    fn next_item_is_wait(&self) -> bool {
+        self.frames
+            .last()
+            .and_then(|frame| frame.items.get(frame.at))
+            .map(|item| matches!(&item.kind, ItemKind::Tag { name, .. } if name == "wt"))
+            .unwrap_or(false)
     }
 
     /// Fires one registered event handler at its real engine seam.
@@ -1824,6 +1899,10 @@ impl Machine {
             }
             "lyprop" => {
                 self.apply_layer_properties(host, &tag)?;
+                Ok(None)
+            }
+            "lyevent" => {
+                self.register_layer_event(&tag)?;
                 Ok(None)
             }
             "lysave" => {
@@ -2276,6 +2355,90 @@ impl Machine {
         };
         host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
             .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
+        Ok(())
+    }
+
+    /// Stores one `lyevent` registration.
+    ///
+    /// The native tag carries **one** event per tag: `type` names it and
+    /// `function` names the Lua handler the engine would `calllua`. The retail
+    /// writer is the framework wrapper `lyevent(param)`
+    /// (`system/adv/keyconfig.lua:442-498`), which expands one call into a tag
+    /// per present `click`/`over`/`out`/`drag` key with
+    /// `handler="calllua"`, `mode = param.mode or "init"` and
+    /// `["function"] = p.click`/`p.over`/`p.out` (bracket form: `function` is a
+    /// Lua keyword). The handler body (RVA 0x16a460, registered for the name at
+    /// 0x14ad41) pushes exactly four attribute names: `id` (0x3de38c), `type`
+    /// (0x3de37c) matched against the six event names (0x3deb54..0x3deb80),
+    /// `mode` (0x3de2b0) and `penetration` (0x3deb88); it copies the whole tag
+    /// (`0x16aa71` reserves 0x40 bytes and `0x5510c0` takes the tag) before it
+    /// publishes the event on the layer's vtable `+0x80` (0x16a9b7), so
+    /// `function` and the framework's own `name`/`key`/`no` ride along in the
+    /// record untouched.
+    ///
+    /// The wrapper hands on `local p = tcopy(param)` (`system/adv/func.lua:
+    /// 211-217`), so a retail tag also carries the caller's sibling
+    /// `click`/`over`/`out`/`dragin`/`drag`/`dragout` keys (`csvbtn3` sends
+    /// all three event keys, `system/ui/button.lua:100`); they are the
+    /// wrapper's input fields, never handler fields, and are accepted here for
+    /// that reason. `mode` has four established values — `init` (0x3de518),
+    /// `reset` (0x3d8538), `enable` (0x3deb94), `disable` (0x3deb9c) — and only
+    /// the `init` registration is modelled; the other three fail by name
+    /// (`SATD-artemis-event-callbacks`).
+    fn register_layer_event(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&[
+            "id",
+            "type",
+            "function",
+            "handler",
+            "mode",
+            "penetration",
+            "name",
+            "key",
+            "no",
+            "click",
+            "over",
+            "out",
+            "dragin",
+            "drag",
+            "dragout",
+        ])?;
+        let id = tag.required_attr("id")?.into_owned();
+        let kind = tag.required_attr("type")?.into_owned();
+        let event = LAYER_EVENT_ATTRIBUTES
+            .iter()
+            .find(|(name, _)| *name == kind)
+            .map(|(_, event)| *event)
+            .with_context(|| {
+                format!(
+                    "{}: tag `lyevent`: `type=\"{kind}\"` is none of {}",
+                    tag.origin(),
+                    LAYER_EVENT_ATTRIBUTES
+                        .iter()
+                        .map(|(name, _)| format!("`{name}`"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+        let handler = tag.required_attr("function")?.into_owned();
+        let mode = tag.attr("mode").map(|mode| mode.into_owned()).unwrap_or_default();
+        ensure!(
+            mode.is_empty() || mode == "init",
+            "{}: tag `lyevent`: `mode=\"{mode}\"` is not the `init` registration shape \
+             (`btnstat`'s enable/disable form is not established)",
+            tag.origin()
+        );
+        let penetration = tag
+            .attr("penetration")
+            .map(|value| value != "0")
+            .unwrap_or(false);
+        self.layer_events.insert(
+            (event, id),
+            LayerEvent {
+                handler,
+                penetration,
+            },
+        );
         Ok(())
     }
 

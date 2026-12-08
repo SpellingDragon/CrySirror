@@ -1521,10 +1521,14 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
     let first = machine
         .step(&mut host, Default::default(), 256)
         .expect("boot chain reaches the first wait");
+    // `system/init.lua`'s `e:tag{"seplay"}` runs at the loop head before
+    // `[lyc]` (the native tick drains `engine+0xb0c` ahead of the stream,
+    // 0x14f819 → 0x14fb57), so by the time the stream reaches the bare `[wt]`
+    // the queue is empty and the step continues to the `[@]` click wait.
     assert_eq!(
         first,
-        VmYield::WaitUntil(NOW),
-        "the first [wt] yields the frame"
+        VmYield::WaitForInput,
+        "the stream did not reach the click wait"
     );
 
     // Every handled capability family reached its shared service.
@@ -1554,17 +1558,20 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
     let report = diagnostics(&machine);
     assert!(report.contains("\"layers\":[\"3\"]"), "{report}");
     assert!(report.contains("\"boot\":\"system/first.iet\""), "{report}");
-    assert!(report.contains("\"queued\":1"), "{report}");
-
-    // The queued `seplay` is dispatched on the next step, after which the
-    // stream reaches the input `[@]`.
-    let second = machine.step(&mut host, Default::default(), 256).unwrap();
-    assert_eq!(second, VmYield::WaitForInput);
+    // The framework file's `e:tag{"seplay"}` ran at the loop head of this
+    // same step, so the queue is empty by the yield and the second audio
+    // resource is already published.
+    assert!(report.contains("\"queued\":0"), "{report}");
     assert!(
         host.log.count("begin_encoded_audio_resource") >= 2,
         "the `e:tag` queue entry never reached the audio service: {:?}",
         host.log.calls()
     );
+
+    // The click wait resumes on the next step, which runs the trailing
+    // `[stop]`.
+    let second = machine.step(&mut host, Default::default(), 256).unwrap();
+    assert_eq!(second, VmYield::Halted);
     assert!(
         host.log.contains("audio_resource_preparation"),
         "worker receipts were not polled: {:?}",
@@ -4575,4 +4582,183 @@ fn test_real_boot_passes_if_gate() {
         );
     }
     assert!(!stop.contains("native tag `if` is Open"), "the boot still stops at if: {stop}");
+}
+
+// ---- the queued-work seam ---------------------------------------------------
+
+/// `e:tag` is a dispatch, not a queue entry, and the tick drains the queue
+/// before it advances the stream.
+///
+/// Native: `tag`'s body (RVA 0x1c0620) converts the table and calls the
+/// dispatcher 0x154e70 at 0x1c0691, while `enqueueTag` (0x1c06c0) pushes onto
+/// the deque at `engine+0xb0c` (0x1c072b). The frame tick enters at 0x14f819
+/// on script status 0, copies/destroys/pops one element at 0x14fb57 and runs it
+/// through the same dispatcher, then loops back to 0x14f7fa — so pending work
+/// runs before the next script item, not after the next `[wt]`.
+///
+/// The probe reads the variable the queued `var` wrote from a later item: the
+/// adapter queues both `tag` and `enqueueTag`, so without the loop-head drain
+/// the second item still sees the unset variable.
+#[test]
+fn artemis_queued_tag_runs_before_the_next_stream_item() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function raise() e:tag{\"var\", name=\"t.one\", data=\"1\"} end\n\
+function probe() seen = e:var(\"t.one\") end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"raise\"]\n\
+[calllua function=\"probe\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    run_to_halt(&mut machine);
+    assert_eq!(
+        machine.global("seen").as_bytes().map(<[u8]>::to_vec),
+        Some(b"1".to_vec()),
+        "the queued `var` had not run when the next item read it"
+    );
+}
+
+/// The title's own shape: a `[calllua]` moves the cursor into another container
+/// and the `[stop]` that follows in the *old* file is never reached.
+///
+/// `title_init` (`system/ui/title.lua:53-56`) ends with
+/// `e:tag{"jump", file="system/ui.asb", label="title1_next"}` and
+/// `system/first.iet:55` is the `*title` block's `[stop]`. The native `jump`
+/// handler moves the script cursor inside the `calllua` (0x1577a0 →
+/// 0x1579f7 `call 0x144a30`), so the stop belongs to the target container, not
+/// to the caller. Before the loop-head drain the adapter ran the `[stop]` and
+/// parked at `title:34`.
+#[test]
+fn artemis_jump_queued_from_a_call_outruns_the_following_stop() {
+    const BOOT: &str = "*title\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function title_init()\n\
+\tgscr = gscr or {}\n\
+\te:tag{\"jump\", file=\"system/ui.iet\", label=\"title1_next\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"title_init\"]\n\
+[stop]\n";
+    const UI: &str = "*title1_next\n\
+[lua]\n\
+function title_button() reached = 1 end\n\
+[/lua]\n\
+[calllua function=\"title_button\"]\n\
+*title1_next2\n\
+[stop]\n";
+    // The target container is a stand-in for `system/ui.asb`: a `jump`
+    // builds one `Frame` whatever the extension, and what this test pins is
+    // where queued work runs relative to the cursor move.
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", BOOT.as_bytes().to_vec()),
+        ("system/ui.iet", UI.as_bytes().to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..64 {
+        match machine.step(&mut host, Default::default(), 64).expect("the stream passes") {
+            VmYield::Halted => {
+                stop = "halted".to_string();
+                break;
+            }
+            _ => {}
+        }
+    }
+    let (label, _) = machine.position();
+    assert!(flag(&machine, "reached"), "the target container never ran");
+    assert_eq!(label, "title1_next2", "the stop is not the target container's");
+    assert_eq!(stop, "halted");
+}
+
+/// `lyevent` stores one record per tag, keyed by the event `type` and the
+/// layer id.
+///
+/// The retail writer is the framework wrapper `lyevent(param)`
+/// (`system/adv/keyconfig.lua:442-498`), which expands one
+/// `lyevent{id=…, click=…, over=…}` call into a tag per event with
+/// `type` = `click`/`rollover`/`rollout` and `["function"]` = the handler name
+/// (bracket form, because `function` is a Lua keyword). The wrapper hands on
+/// `local p = tcopy(param)` (`system/adv/func.lua:211-217`), so the tag also
+/// carries the caller's sibling `click`/`over`/`out` keys; `csvbtn3` sends all
+/// three (`system/ui/button.lua:100`). The native handler (RVA 0x16a460,
+/// registered for the name at 0x14ad41) maps `type` through the six names at
+/// RVA 0x3deb54..0x3deb80.
+#[test]
+fn artemis_lyevent_registers_the_layer_event_handlers() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function reg()\n\
+\te:tag{\"lyevent\", id=\"500.bt.2\", type=\"click\",\n\
+\t       click=\"btn_click\", over=\"btn_over\", out=\"btn_out\",\n\
+\t       [\"function\"]=\"btn_clickex\", handler=\"calllua\", mode=\"init\",\n\
+\t       penetration=\"1\", name=\"ttl1\", key=\"bt_start\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"reg\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    run_to_halt(&mut machine);
+    let click = machine
+        .layer_events()
+        .get(&(host_map::NativeEvent::Click, "500.bt.2".to_string()))
+        .expect("the click handler was not registered");
+    assert_eq!(click.handler, "btn_clickex");
+    assert!(click.penetration, "`penetration` was dropped");
+    assert_eq!(
+        machine.layer_events().len(),
+        1,
+        "one tag registers exactly one event"
+    );
+}
+
+/// The `lyevent` shapes the retail registration path does not send fail by
+/// name instead of silently doing nothing: a missing `type`, an event name
+/// outside the six, and a `mode` other than `init`.
+///
+/// The native handler (`0x16a460`) compares `mode` against `init` (0x3de518),
+/// `reset` (0x3d8538), `enable` (0x3deb94) and `disable` (0x3deb9c); only the
+/// `init` registration is modelled (`SATD-artemis-event-callbacks`).
+#[test]
+fn artemis_lyevent_refuses_an_unestablished_shape() {
+    for (probe, want) in [
+        (
+            "e:tag{\"lyevent\", id=\"500.bt.2\", [\"function\"]=\"btn_clickex\"}",
+            "requires `type`",
+        ),
+        (
+            "e:tag{\"lyevent\", id=\"500.bt.2\", type=\"over\", [\"function\"]=\"btn_over\"}",
+            "is none of",
+        ),
+        (
+            "e:tag{\"lyevent\", id=\"500.bt.2\", type=\"click\", [\"function\"]=\"f\", mode=\"disable\"}",
+            "not the `init` registration shape",
+        ),
+    ] {
+        let script = format!(
+            "*top\n[lua]\nfunction boot(engine) e = engine end\nfunction reg() {probe} end\n[/lua]\n\
+[calllua function=\"boot\"]\n[calllua function=\"reg\"]\n[stop]\n"
+        );
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        let mut error = String::new();
+        for _ in 0..16 {
+            match machine.step(&mut host, Default::default(), 64) {
+                Ok(VmYield::Halted) => break,
+                Ok(_) => {}
+                Err(cause) => {
+                    error = format!("{cause:#}");
+                    break;
+                }
+            }
+        }
+        assert!(error.contains(want), "`{probe}` did not fail as {want}: {error}");
+    }
 }

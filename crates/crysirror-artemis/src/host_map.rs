@@ -276,7 +276,11 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "lyrename", route: Route::Open("attribute naming the new layer id not established") },
     Entry { name: "lyprop", route: Route::Layer },
     Entry { name: "lyshader", route: Route::Unsupported("D3DX9 custom shader profile has no shared shader path") },
-    Entry { name: "lyevent", route: Route::Open("native editor model not established") },
+    // The layer form of the `seton*` family: registers a Lua handler name per
+    // layer event. `csvbtn3` writes one per button layer before the title
+    // screen parks on `[stop]`, so the registrations have to survive the
+    // queue drain that now runs before the stream advances.
+    Entry { name: "lyevent", route: Route::Control },
     Entry { name: "lydrag", route: Route::Open("native editor model not established") },
     Entry { name: "lyedit", route: Route::Open("native editor model not established") },
     Entry { name: "lysave", route: Route::Capture },
