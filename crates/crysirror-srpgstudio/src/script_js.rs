@@ -1249,63 +1249,95 @@ pub fn base_data(
     // `project+0x00` then the leading word), so the count is measured; the
     // record walk stops at the class-0 placement records, which is why the
     // member still refuses by name (see `crate::map_list`).
-    let (map_facts, map_refusal) = match map_list {
-        Some(Ok(list)) => {
-            let first = list.records.first();
-            let facts = match first {
-                Some(record) => format!(
-                    "count={} walked={} first={} name={}",
-                    list.count,
-                    list.records.len(),
-                    record.index,
-                    record.name
-                ),
-                None => format!("count={} walked=0", list.count),
-            };
-            let refusal = if list.complete() {
-                String::new()
-            } else {
-                format!(
-                    "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the \
-                     project map list at {:#x} declares {} record(s) and the walk reached {}; {} \
-                     (docs/native-api/srpgstudio.md)",
-                    list.at,
-                    list.count,
-                    list.records.len(),
-                    list.stop
-                        .clone()
-                        .unwrap_or_else(|| format!(
+    // The walk's state, and the records it finished. `0x45A730` walks project
+    // `+0xA0` comparing each record's `+8`, so a member only answers a record the
+    // walk measured; an id outside that set fails by name with the walk's own
+    // stop instead of reading as null.
+    let mut records = String::new();
+    let mut facts = String::from("count=unread");
+    let mut refusal = String::from(
+        "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the project map \
+         list at project +0xA0 is read only after the data section is decrypted",
+    );
+    if let Some(result) = map_list {
+        match result {
+            Ok(list) => {
+                facts = format!("count={} walked={}", list.count, list.records.len());
+                if let Some(first) = list.records.first() {
+                    facts.push_str(&format!(" first={} name={}", first.index, first.name));
+                }
+                for record in &list.records {
+                    records.push_str(&format!(
+                        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\n",
+                        record.index, record.width, record.height, record.name, record.description
+                    ));
+                }
+                refusal = if list.complete() {
+                    String::new()
+                } else {
+                    format!(
+                        "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the \
+                         project map list at {:#x} declares {} record(s) and the walk reached {}; \
+                         {} (docs/native-api/srpgstudio.md)",
+                        list.at,
+                        list.count,
+                        list.records.len(),
+                        list.stop.clone().unwrap_or_else(|| format!(
                             "the walk ended on a short list (crate::map_list, {})",
                             crate::map_list::SATD_MAP_LIST
                         ))
-                )
-            };
-            (facts, refusal)
+                    )
+                };
+            }
+            Err(reason) => {
+                refusal = format!(
+                    "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the \
+                     project map list at project +0xA0 is not decoded: {reason}"
+                );
+            }
         }
-        Some(Err(reason)) => (
-            "count=unread".to_string(),
-            format!(
-                "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the \
-                 project map list at project +0xA0 is not decoded: {reason}"
+    }
+    eprintln!("P2A-MAP {facts}");
+    let list_object = JsObject::with_object_proto(ctx.intrinsics());
+    // `list.getDataFromId(mapId)`: `0x45A730`'s lookup, over the walked records.
+    let from_id = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, payload, ctx| map_record_from_id(args, payload, ctx),
+            JsValue::from(JsString::from(records)),
+        ),
+    )
+    .name(JsString::from("getDataFromId"))
+    .length(1)
+    .build();
+    list_object
+        .set(JsString::from("getDataFromId"), from_id, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList.getDataFromId: {error}"))?;
+    // The member itself answers the list; only an undecoded list keeps it a
+    // refusal, so a caller that never looks a record up still gets the list.
+    let refusal_for_member = refusal.clone();
+    if refusal_for_member.is_empty() {
+        let payload = JsValue::from(list_object);
+        let member = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, value, _ctx| Ok(value.clone()),
+                payload,
             ),
-        ),
-        None => (
-            "count=unread".to_string(),
-            "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the project \
-             map list at project +0xA0 is read only after the data section is decrypted"
-                .to_string(),
-        ),
-    };
-    let payload = JsString::from(format!("{map_facts}\u{1}{map_refusal}"));
+        )
+        .name(JsString::from("getMapList"))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from("getMapList"), member, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList: {error}"))?;
+        return Ok(object.into());
+    }
+    let payload = JsString::from(refusal_for_member);
     let member = FunctionObjectBuilder::new(
         ctx.realm(),
         NativeFunction::from_copy_closure_with_captures(
-            |_this, _args, payload, _ctx| {
-                let text = payload.to_std_string_escaped();
-                let (facts, refusal) = text.split_once('\u{1}').unwrap_or((text.as_str(), ""));
-                eprintln!("P2A-MAP {facts}");
-                Err(js_err(refusal.to_string()))
-            },
+            |_this, _args, message, _ctx| Err(js_err(message.to_std_string_escaped())),
             payload,
         ),
     )
@@ -2339,6 +2371,64 @@ fn media_active_time(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> 
     Ok(JsValue::from(MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow().1)))
 }
 
+/// `list.getDataFromId(mapId)`: `0x45A730`'s lookup over the walked records.
+///
+/// The record object answers the four readers the stock units use
+/// (`singleton\singleton-rendercontrol.js:1274/1285` calls `getName`). An id the
+/// walk did not reach fails by name: `0x45A730` would compare every record's
+/// `+8` and find it, and this port has not read those records.
+fn map_record_from_id(
+    args: &[JsValue],
+    payload: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let id = js_int_arg(args, 0, "MapList.getDataFromId", ctx)? as u32;
+    let text = payload.to_string(ctx)?.to_std_string_escaped();
+    for line in text.lines() {
+        let mut fields = line.split('\u{1}');
+        let Some(index) = fields.next() else { continue };
+        let Ok(index) = index.parse::<u32>() else {
+            continue;
+        };
+        let width = fields.next().unwrap_or("0");
+        let height = fields.next().unwrap_or("0");
+        let name = fields.next().unwrap_or("");
+        let description = fields.next().unwrap_or("");
+        if index != id {
+            continue;
+        }
+        let record = JsObject::with_object_proto(ctx.intrinsics());
+        record
+            .set(JsString::from("getId"), JsValue::from(f64::from(index)), false, ctx)
+            .map_err(|error| js_err(format!("MapInfo.getId: {error}")))?;
+        for (key, value) in [
+            ("getName", name),
+            ("getDescription", description),
+        ] {
+            let owned = JsValue::from(JsString::from(value));
+            constant_method(&record, "MapInfo", key, owned, ctx)
+                .map_err(|error| js_err(error.to_string()))?;
+        }
+        for (key, value) in [("getWidth", width), ("getHeight", height)] {
+            let number = value.parse::<f64>().unwrap_or(0.0);
+            constant_method(
+                &record,
+                "MapInfo",
+                key,
+                JsValue::from(number),
+                ctx,
+            )
+            .map_err(|error| js_err(error.to_string()))?;
+        }
+        return Ok(record.into());
+    }
+    Err(js_err(format!(
+        "srpgstudio: MapList.getDataFromId({id}) is Open (SATD-srpgstudio-scene-table); 0x45A730 \
+         compares each record's +8 and the walk did not reach id {id} (crate::map_list, {})",
+        crate::map_list::SATD_MAP_LIST
+    )))
+}
+
 fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let value = js_int_arg(args, 0, "MediaManager.setActiveMusicTime", ctx)?;
     MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().1 = f64::from(value));
@@ -2354,6 +2444,13 @@ pub struct NewGameStart {
     /// Project `+0x37C`: non-zero sets the session mode cell `+0x56FA8` to 2
     /// and enters the rest scene (6) instead of preparing the start map.
     pub rest_entry: u32,
+    /// Whether the map walk finished a record whose `+8` is [`Self::start_map`],
+    /// which is the lookup `0x45A730` performs before `0x418E00` installs it.
+    pub start_map_walked: bool,
+    /// The declared record count of the project map list.
+    pub map_count: u32,
+    /// How many records the walk finished.
+    pub map_walked: usize,
 }
 
 /// `root.getSceneController()`: the scene controller object.
@@ -2527,17 +2624,30 @@ fn new_game_refusal(start: NewGameStart) -> String {
              decoded (docs/native-api/srpgstudio.md)",
             start.rest_entry
         )
+    } else if start.start_map_walked {
+        format!(
+            "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
+             copy's project +0x37C is 0, so 0x416530 prepares start map {}: 0x45A730 found the \
+             record's +8 in the project map list at +0xA0, 0x47F270 builds the 0x320-byte map \
+             object and 0x418E00 would install it, and the scene stack resets with top 3 before \
+             0x46EF50(3, -1) enters SceneType.BATTLESETUP; the install itself (the session cells \
+             +0x3C/+0x40 and the BATTLESETUP scene's first frame) is not decoded \
+             (crate::map_list)",
+            start.start_map
+        )
     } else {
         format!(
             "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
              copy's project +0x37C is 0, so 0x416530 prepares start map {} (0x418A50 -> 0x45A730 \
-             looks the id up in the project map list at +0xA0, a class-0x190 loadDataList whose \
-             record loader is 0x47FA80, then 0x47F270 builds the 0x320-byte map object and \
-             0x418E00 installs it) before it enters scene 3 (BATTLESETUP); that list starts at \
-             the section's hand-off cursor and its count is measured, but the record walk stops \
-             at the class-0 placement records (0x475940), so the start map's record is not read \
-             (crate::map_list, SATD-srpgstudio-map-list)",
-            start.start_map
+             compares each record's +8 in the project map list at +0xA0, then 0x47F270 builds the \
+             0x320-byte map object and 0x418E00 installs it) before it enters scene 3 \
+             (BATTLESETUP); the walk reached {} of {} records and none carries id {}, so the start \
+             map's record is not read (crate::map_list, {})",
+            start.start_map,
+            start.map_walked,
+            start.map_count,
+            start.start_map,
+            crate::map_list::SATD_MAP_LIST
         )
     }
 }

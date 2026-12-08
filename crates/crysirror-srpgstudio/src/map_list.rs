@@ -15,66 +15,80 @@
 //! header to `reader+0x4C` (`0x45C84C..0x45C856`), so `reader+0x60` is header
 //! word `+0x14`; on this copy that word plus `0xA8` is the first byte of the
 //! plaintext section. **The project block therefore starts at the section
-//! start**, not after a class-list run:
-//!
-//! 1. `0x45CE2E..0x45CE34`: 16 bytes → `project+0x00`.
-//! 2. `0x45CE3D..0x45CE49`: one leading word; `0xFF` selects one more skipped
-//!    word (`0x45CE4C..0x45CE57`).
-//! 3. `0x45CE5A`: `0x494CE0(project+0xA0, reader)`, whose first call is
-//!    `0x48F120(0x190, project+0xA0)` (`0x494CF8`) — the map list.
-//!
-//! Steps 1 and 2 are exactly [`crate::event::DataSection`]'s key-material copy
-//! and leading word, so the map list's count sits at `DataSection::cursor()`
-//! (`0x14` here, leading word `238`). The other project cells follow it
-//! (`+0xA4`..`+0xB0`, then `+0x130`, the base-data lists at `+0x1F8`, the UI
-//! tables), and the six window texts the project-config leaf scans for sit at
-//! `+0x2D8` of the same block — which is why that leaf could address the block
-//! by grammar while the map list, at its start, was not read.
+//! start**, and the map list's count sits at [`crate::event::DataSection::cursor`]
+//! (`0x14`, leading word `238`).
 //!
 //! # The record
 //!
-//! `0x48F120` reads the count, then per record one `u32` index into the
-//! record's `+8` and the class's `load` (vtable slot 2). The class-`0x190`
-//! record is the `0x320`-byte object of factory case `0x48D7D7` (vtable
-//! `0x4E1350`, ctor `0x47F270`), and `0x47FA80` reads, in order: width
-//! `+0x20`, height `+0x24`, a region count `+0x28` with `count*8` bytes into
-//! `+0x30`, `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4` (the last one's advance is
-//! the `0x47FB21..0x47FB2A` block), `+0x1C8` (tag `>= 0x406`, else `1`),
-//! `+0x1CC`/`+0x1D0` (tag `>= 0x43D`, else `0`/`-1`), `+0x1D8`/`+0x1DC`,
-//! `0x38` bytes into `+0x1E8`, then `width*height*4` bytes twice (the cell
-//! arrays at `+0x220`/`+0x224`), two texts `+0x28C`/`+0x290`, the words
-//! `+0x10`/`+0x14`, the name `+0x18`, the description `+0x1C`, and six
-//! sub-lists `0x196`/`0x196`/`0xCE`/`0`/`0`/`0` (the last gated at tag
-//! `>= 0x3EE`) into `+0x280`/`+0x284`/`+0x260`/`+0x228`/`+0x230`/`+0x294`.
+//! `0x48F120` reads a `u32` count, then per record one `u32` list index (written
+//! to the record's `+8`) and the class's `load` (vtable slot 2). The class-`0x190`
+//! record is the `0x320`-byte object of factory case `0x48D7D7` (ctor `0x47F270`,
+//! vtable `0x4E1350`), and `0x47FA80` reads, in order: `+0x20` width, `+0x24`
+//! height, `+0x28` region count with `count*8` bytes into `+0x30`, `+0x2C`,
+//! `+0x1E0`, `+0x1C0`, `+0x1C4`, `+0x1C8` (tag `>= 0x406`), `+0x1CC`/`+0x1D0`
+//! (tag `>= 0x43D`), `+0x1D8`/`+0x1DC`, `0x38` bytes at `+0x1E8`, then
+//! `width*height*4` bytes twice (the cell arrays at `+0x220`/`+0x224`), two texts
+//! `+0x28C`/`+0x290`, the words `+0x10`/`+0x14`, the name `+0x18`, the
+//! description `+0x1C`, six sub-lists (`0x196`/`0x196`/`0xCE`/`0`/`0`/`0`, the
+//! last gated at tag `>= 0x3EE`) and then the tail `0x47FEDC`.
 //!
 //! Tag `0x524` (this copy) passes every gate. The editor-only copy branch
-//! (`[0x510554]`, and tag `< 0x404` through `0x47DA60`) is not reached by a
-//! player run and is refused by name.
+//! (`[0x510554]`) is not reached by a player run and is refused by name.
 //!
-//! # Sub-list grammars
+//! # The record classes
 //!
-//! | Class | Loader | Record |
-//! | --- | --- | --- |
-//! | `0x196` | `0x47DD70` (vtable `0x4E1620` slot 2) | one text |
-//! | `0xCE` | `0x482690` (vtable `0x4E2338` slot 2) | two words, two texts, one word |
-//! | `0` | `0x475940` (vtable `0x4E1800` slot 2) | not decoded |
+//! Every class below is the factory's list-element class (`0x48D7D7`), whose
+//! vtable slot 2 is the loader named in the table. `0x1F7` in particular is
+//! **two** objects: the list element is the `0x14`-byte object of vtable
+//! `0x4E1560` (the `0x197` grammar), while command type `0x1F7` is the `0x24`-byte
+//! object of vtable `0x4E2140`, whose load reads three `0x1F7` lists.
+//!
+//! | Class | Load | Reads |
+//! | ---: | ---: | --- |
+//! | `0x196` | `0x47DD70` | one text |
+//! | `0xCE` | `0x482690` | two words, two texts, one word |
+//! | `0x9C6` | `0x47DDF0` | one word |
+//! | `0x9CC` | `0x484370` | two words |
+//! | `0x9CE` | `0x47DE60` | two words |
+//! | `0x9D2` | `0x4771C0` | three `0x9CC` lists |
+//! | `0xD8` | `0x47D7D0` | two words, tag `>= 0x41F` two words |
+//! | `0xD3` | `0x47D600` | one word, `0x483E60`, a `0x9C6` list, tag `>= 0x4CE` a `0x1FE` list |
+//! | `0xD6` | `0x47DAF0` | one word, tag `>= 0x462` a `0x195` list |
+//! | `0x197` | `0x47D3C0` | two words |
+//! | `0x191` | `0x482030` | one class-`0` list |
+//! | `0x192` | `0x482730` | two words, a `0x193` list |
+//! | `0x193` | `0x4827A0` | five words, one skipped word, tag `>= 0x446` one word, two words, a `0x48A800` block when the second is set |
+//! | `0x194` | `0x482E00` | two words (the second gates `0x48A800`), a type sub-record, one word, a `0x9C6` list, one word, tag `>= 0x424` a word with a `0x9C6` list (high half gates `0x483F60`), tag `>= 0x40D` a word with a `0x9CE` list |
+//! | `0x195` | `0x482120` | two words, tag `>= 0x43D` one word and a `0x9C6` list, tag `>= 0x4F3` a `0x1FE` list |
+//! | `0x1F4` | `0x489A20` | the event: type word, `+0x5C`, the type body, two words, a `0x1F5` list, a text, two words, name, description |
+//! | `0x1F5` | `0x48A760` | one condition word (gates a `0x48A800` block), a `0x1F6` list |
+//! | `0x1F6` | `0x4856D0` | the type word, one word, a `+0x20` text when its high half is `1`, a `+0x14` word (gates `0x48A800`), a word into the command object's `+8`, then the command class's own load |
+//! | `0x1FA` | `0x482A40` | five words, tag `>= 0x488` one word, one word, `0x483F60`, four words, a count word, a `0x9C6` list, tag `>= 0x4FD` `0x483F60` when its high half is set, tag `>= 0x442` two words |
+//! | `0x1FE` | `0x4828C0` | thirteen words, tag `>= 0x4D5` one word |
+//! | `0` | `0x475940` | the placement record: the prefix below, then six lists |
+//!
+//! # The class-`0` prefix
+//!
+//! `0x475940` reads from `C` (the byte after the list index), and `+0xE8` is a
+//! **`u16`** (`0x475AA4` loads `ax`, `0x475AAF` advances two), so the stream is
+//! two-byte granular from `C+0xA0` on. The measured checkpoints on this copy are
+//! `0xC0A` (`+0x40`), `0xC1C` (`+0x44`), `0xC96` (`0x483B50` flag), `0xCC6`
+//! (`+0x134` script), `0xED8` (`0xD3` list), `0xF3C` (`0x9CC` list) and `0x1344`
+//! (the record's end) for record 1's only placement record at `0xB40`.
 //!
 //! # What the walk still needs
 //!
-//! The three class-`0` sub-lists hold the map's own placement records: the
-//! `0x475940` loader reads a `0x50`-byte block, `0x28` and `8`-byte skips, the
-//! `0x429`/`0x46B` gated words, two texts, then its own lists (`0x9C6`,
-//! `0x1F4`, `0x194`, `0x2710`, `0xD3`, `0x9CC`). Until that grammar is decoded
-//! the walk stops at the first record with a non-empty class-`0` list, which is
-//! the retail list's **first** record. [`MapList::records`] therefore reports
-//! the records the walk actually finished, [`MapList::stop`] names the
-//! obstacle, and the count alone is measured.
+//! Record 1 (index `149`) ends at `0x136C`, which is a boundary and not a lucky
+//! stop: record 2 begins there (`90`, `26x22`, name `異星の守護者`). The walk
+//! continues into record 2 and stops at the first construct this port cannot
+//! price; [`MapList::stop`] names the class, the offset and the command type, and
+//! never reports a record it did not finish.
 
 use anyhow::{Context, Result, bail};
 
 use crate::event::DataSection;
 
-/// Debt id: the class-`0` placement records the map walk reaches first.
+/// Debt id: the map record classes this port still prices by table only.
 pub const SATD_MAP_LIST: &str = "SATD-srpgstudio-map-list";
 
 /// The class of the map list (`0x494CF8`).
@@ -91,23 +105,33 @@ pub const MAP_FLAG_TAG: u32 = 0x406;
 pub const MAP_PAIR_TAG: u32 = 0x43D;
 /// The sixth sub-list exists from this tag on (`0x47FD62`).
 pub const MAP_SIXTH_TAG: u32 = 0x3EE;
-/// Below this tag the loader reads the editor block through `0x47DA60`.
+/// The editor branch is entered below this tag (`0x47DA60`).
 pub const MAP_EDITOR_TAG: u32 = 0x404;
+/// The `0x48A800` condition object's arms exist from this tag on (`0x48B1E6`).
+pub const CONDITION_TAG: u32 = 0x432;
+/// The `0x1FA` count word's high half gates `0x483F60` from this tag on.
+pub const CONDITION_COUNT_TAG: u32 = 0x4FD;
 
 /// Upper bound on one list count, so a corrupt count fails by name.
 const MAX_RECORDS: u32 = 1 << 16;
 /// Upper bound on one text (`0x48EFD0` reads a byte length and copies it).
 const MAX_TEXT_BYTES: u32 = 1 << 16;
-/// The region block is `count*8` bytes copied into a `0x38`-byte field
-/// (`lea ebx+0x30` then `0x49F770`); a larger count would overflow it.
+/// The region block is `count*8` bytes copied into a `0x38`-byte field.
 const MAX_REGIONS: u32 = (0x38 / 8) as u32;
-/// Upper bound on one map's cell count, so a corrupt width/height fails
-/// before the byte count can wrap.
+/// Upper bound on one map's cell count, so a corrupt width/height fails first.
 const MAX_CELLS: u32 = 1 << 24;
+/// Upper bound on the counted blobs the record classes carry.
+const MAX_BLOB: u32 = 1 << 20;
 /// The loader's fixed `0x38`-byte transform block (`0x47FBD9..0x47FC06`).
 const TRANSFORM_BYTES: usize = 0x38;
+/// The class-`0` prefix's `0x50`-byte block (`C+0x10`).
+const PLACE_BLOCK: usize = 0x50;
+/// The `0x4834B0` block: four words, the tag word, then a `0x195` list.
+const TAIL_BLOCK: usize = 0x14;
+/// Depth guard: the classes nest (`0x191` holds class-`0` records).
+const MAX_DEPTH: usize = 32;
 
-/// The six sub-list classes, in loader order.
+/// The six sub-list classes, in loader order (`0x47FD05..0x47FD74`).
 const SUB_LIST_CLASSES: [u32; 6] = [
     MAP_EVENT_CLASS,
     MAP_EVENT_CLASS,
@@ -128,12 +152,22 @@ pub struct MapRecord {
     pub height: u32,
     /// `+0x28`: the count of the `+0x30` region pairs.
     pub regions: u32,
+    /// `+0x28C`: the tile text (`南中学校前` on record 2).
+    pub tile_text: String,
+    /// `+0x290`.
+    pub tile_note: String,
+    /// `+0x10`.
+    pub kind: u32,
+    /// `+0x14`.
+    pub style: u32,
     /// `+0x18`, read after the two `+0x10`/`+0x14` words.
     pub name: String,
     /// `+0x1C`.
     pub description: String,
     /// The six sub-list counts, in loader order.
     pub sub_lists: [u32; 6],
+    /// The offset the record ends at (the next record's `u32` index).
+    pub end: usize,
 }
 
 /// One decoded map list.
@@ -143,16 +177,26 @@ pub struct MapList {
     pub at: usize,
     /// The declared record count.
     pub count: u32,
-    /// The records whose header *and* six sub-lists the walk finished.
+    /// The records whose header, six sub-lists and tail the walk finished.
     pub records: Vec<MapRecord>,
     /// Why the walk stopped before [`Self::count`], when it did.
     pub stop: Option<String>,
+    /// The offset the walk stopped at.
+    pub stop_at: usize,
 }
 
 impl MapList {
     /// Whether the walk reached every declared record.
     pub fn complete(&self) -> bool {
         self.stop.is_none() && self.records.len() == self.count as usize
+    }
+
+    /// The record whose `+8` index is `id`, among the ones the walk finished.
+    ///
+    /// `0x45A730` walks project `+0xA0` comparing `record+8`; a caller only gets
+    /// an answer for a record the walk measured.
+    pub fn record_with_index(&self, id: u32) -> Option<&MapRecord> {
+        self.records.iter().find(|record| record.index == id)
     }
 }
 
@@ -162,30 +206,31 @@ impl MapList {
 /// and names why it stopped, so a caller never answers records it did not
 /// measure.
 pub fn decode(section: &DataSection, tag: u32) -> Result<MapList> {
-    let bytes = section.bytes();
-    let at = section.cursor();
-    let count = word(bytes, at, "map list count")?;
+    let mut cursor = Reader {
+        bytes: section.bytes(),
+        at: section.cursor(),
+        tag,
+    };
+    let at = cursor.at;
+    let count = cursor.word("map list count")?;
     if count > MAX_RECORDS {
         bail!(
             "srpgstudio map: the list at {at:#x} declares {count} records (limit {MAX_RECORDS})"
         );
     }
-    let mut cursor = at + 4;
     let mut records = Vec::new();
     let mut stop = None;
+    let mut stop_at = cursor.at;
     for ordinal in 0..count {
-        let (record, after_fields) = record(bytes, cursor, tag)?;
-        match sub_lists(bytes, after_fields) {
-            Ok(end) => {
+        let start = cursor.at;
+        match record(&mut cursor, start) {
+            Ok(record) => {
                 records.push(record);
-                cursor = end;
+                stop_at = cursor.at;
             }
-            Err(reason) => {
-                stop = Some(format!(
-                    "map record {} of {count} at {cursor:#x} (index {}): {reason}",
-                    ordinal + 1,
-                    record.index
-                ));
+            Err(error) => {
+                stop = Some(format!("map record {} of {count} at {start:#x}: {error}", ordinal + 1));
+                stop_at = cursor.at;
                 break;
             }
         }
@@ -195,196 +240,904 @@ pub fn decode(section: &DataSection, tag: u32) -> Result<MapList> {
         count,
         records,
         stop,
+        stop_at,
     })
 }
 
-/// Decode one map record's own fields (`0x47FA80` up to the sub-lists).
-fn record(bytes: &[u8], at: usize, tag: u32) -> Result<(MapRecord, usize)> {
-    let index = word(bytes, at, "record index")?;
-    let mut cursor = at + 4;
-    let width = word(bytes, cursor, "map width")?;
-    let height = word(bytes, cursor + 4, "map height")?;
-    let regions = word(bytes, cursor + 8, "map region count")?;
-    cursor += 12;
+/// Decode one map record: the loader `0x47FA80`, the six sub-lists and the tail
+/// `0x47FEDC`.
+fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
+    cursor.at = start;
+    let index = cursor.word("record index")?;
+    let width = cursor.word("map width")?;
+    let height = cursor.word("map height")?;
+    let regions = cursor.word("map region count")?;
     if width == 0 || height == 0 {
-        bail!("srpgstudio map: record {index} declares a {width}x{height} map");
+        bail!("record {index} declares a {width}x{height} map");
     }
     if regions > MAX_REGIONS {
         bail!(
-            "srpgstudio map: record {index} declares {regions} region pairs; the loader copies \
-             count*8 bytes into a {TRANSFORM_BYTES:#x}-byte field, so at most {MAX_REGIONS} fit"
+            "record {index} declares {regions} region pairs; the loader copies count*8 bytes into \
+             a {TRANSFORM_BYTES:#x}-byte field, so at most {MAX_REGIONS} fit"
         );
     }
-    cursor += regions as usize * 8;
+    cursor.take(regions as usize * 8, "region block")?;
     let cells = width
         .checked_mul(height)
         .filter(|cells| *cells <= MAX_CELLS)
         .ok_or_else(|| {
-            anyhow::anyhow!(
-                "srpgstudio map: record {index} declares {width}x{height} cells (limit {MAX_CELLS})"
-            )
+            anyhow::anyhow!("record {index} declares {width}x{height} cells (limit {MAX_CELLS})")
         })?;
     // `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`; the last one's advance is the
     // `0x47FB21..0x47FB2A` block, so the run is exactly 16 bytes.
-    cursor += 16;
-    if tag < MAP_EDITOR_TAG {
+    cursor.take(16, "record words +0x2C..+0x1C4")?;
+    if cursor.tag < MAP_EDITOR_TAG {
         bail!(
-            "srpgstudio map: record {index} is read at container tag {tag:#x}; below \
-             {MAP_EDITOR_TAG:#x} the loader reads the editor block through 0x47DA60, which this \
-             port does not model ({SATD_MAP_LIST})"
+            "record {index} is read at container tag {:#x}; below {MAP_EDITOR_TAG:#x} the loader \
+             reads the editor block through 0x47DA60, which this port does not model \
+             ({SATD_MAP_LIST})",
+            cursor.tag
         );
     }
-    if tag >= MAP_FLAG_TAG {
-        cursor += 4;
+    if cursor.tag >= MAP_FLAG_TAG {
+        cursor.word("record word +0x1C8")?;
     }
-    if tag >= MAP_PAIR_TAG {
-        cursor += 8;
+    if cursor.tag >= MAP_PAIR_TAG {
+        cursor.word("record word +0x1CC")?;
+        cursor.word("record word +0x1D0")?;
     }
-    cursor += 8;
-    cursor += TRANSFORM_BYTES;
+    cursor.word("record word +0x1D8")?;
+    cursor.word("record word +0x1DC")?;
+    cursor.take(TRANSFORM_BYTES, "record transform block")?;
     // The two `width*height*4` cell arrays (`0x47FC32..0x47FCBE`).
     let array = cells as usize * 4;
-    cursor = cursor
-        .checked_add(array * 2)
-        .filter(|end| *end <= bytes.len())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "srpgstudio map: record {index} needs {array} bytes per cell array from \
-                 {cursor:#x}, past the {}-byte section",
-                bytes.len()
-            )
-        })?;
-    let _left = text(bytes, &mut cursor, "map text +0x28C")?;
-    let _right = text(bytes, &mut cursor, "map text +0x290")?;
-    // `+0x10`/`+0x14`.
-    let _kind = word(bytes, cursor, "map word +0x10")?;
-    let _style = word(bytes, cursor + 4, "map word +0x14")?;
-    cursor += 8;
-    let name = text(bytes, &mut cursor, "map name")?;
-    let description = text(bytes, &mut cursor, "map description")?;
-    if tag < MAP_SIXTH_TAG {
+    cursor.take(array, "map cell array +0x220")?;
+    cursor.take(array, "map cell array +0x224")?;
+    let tile_text = cursor.text("map text +0x28C")?;
+    let tile_note = cursor.text("map text +0x290")?;
+    let kind = cursor.word("map word +0x10")?;
+    let style = cursor.word("map word +0x14")?;
+    let name = cursor.text("map name")?;
+    let description = cursor.text("map description")?;
+    if cursor.tag < MAP_SIXTH_TAG {
         bail!(
-            "srpgstudio map: record {index} is read at container tag {tag:#x}; below \
-             {MAP_SIXTH_TAG:#x} the sixth sub-list is not in the stream ({SATD_MAP_LIST})"
+            "record {index} is read at container tag {:#x}; below {MAP_SIXTH_TAG:#x} the sixth \
+             sub-list is not in the stream ({SATD_MAP_LIST})",
+            cursor.tag
         );
     }
-    Ok((
-        MapRecord {
-            index,
-            width,
-            height,
-            regions,
-            name: name.trim_end_matches('\0').to_string(),
-            description: description.trim_end_matches('\0').to_string(),
-            sub_lists: [0; 6],
-        },
-        cursor,
-    ))
-}
-
-/// Walk the six sub-lists at `at`, or name the record class that blocks them.
-///
-/// Each sub-list is one `0x48F120` call (`0x47FD05..0x47FD74`), so the stream
-/// carries **each list's count followed by that list's records**, not six
-/// counts up front.
-fn sub_lists(bytes: &[u8], at: usize) -> std::result::Result<usize, String> {
-    let mut cursor = at;
+    // The six sub-lists are interleaved: one `0x48F120` call each, so the stream
+    // is `count, records` six times (`0x47FD05..0x47FD74`).
+    let mut sub_lists = [0u32; 6];
     for (slot, class) in SUB_LIST_CLASSES.iter().copied().enumerate() {
-        let count = word(bytes, cursor, "map sub-list count")
-            .map_err(|error| format!("the record's sub-list {} count: {error}", slot + 1))?;
-        cursor += 4;
-        if count > MAX_RECORDS {
-            return Err(format!(
-                "the class-{class:#x} sub-list declares {count} records (limit {MAX_RECORDS})"
-            ));
-        }
-        if count == 0 {
-            continue;
-        }
-        match class {
-            MAP_EVENT_CLASS => {
-                // `0x47DD70`: the list index, then one text per record.
-                for _ in 0..count {
-                    cursor += 4;
-                    text(bytes, &mut cursor, "map event text").map_err(|error| error.to_string())?;
-                }
-            }
-            MAP_PLACE_CLASS => {
-                // `0x482690`, after the shared index: two words, two texts and
-                // one word per record.
-                for _ in 0..count {
-                    cursor += 12;
-                    text(bytes, &mut cursor, "map place text +0x18")
-                        .map_err(|error| error.to_string())?;
-                    text(bytes, &mut cursor, "map place text +0x1C")
-                        .map_err(|error| error.to_string())?;
-                    cursor += 4;
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "the class-{class:#x} placement sub-list carries {count} record(s) at \
-                     {cursor:#x}; 0x475940 reads a 0x50-byte block, two texts and then its own \
-                     0x9C6/0x1F4/0x194/0x2710/0xD3/0x9CC lists per record and that grammar is not \
-                     decoded ({SATD_MAP_LIST})"
-                ));
-            }
-        }
+        sub_lists[slot] = cursor.list(class, 0, "map sub-list")?;
     }
-    // `0x47FEDC` continues the record after the sixth list: the class-`0` lists
-    // at `+0x22C`/`+0x234`/`+0x298`, six class-`0x1F4` lists, then `0x192`,
-    // `0x197`, a variable-class call and the `0x4FD`-gated run. Until that tail
-    // is decoded a record cannot be counted as walked.
-    Err(format!(
-        "the record's list tail after its sixth list is not decoded (0x47FEDC: class-0 lists at \
-         +0x22C/+0x234/+0x298, six 0x1F4 lists, 0x192, 0x197, a variable-class call and the \
-         0x4FD-gated run; the six lists ended at {cursor:#x}) ({SATD_MAP_LIST})"
-    ))
+    // The tail `0x47FEDC`, player path.
+    cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x22C")?;
+    cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x234")?;
+    if cursor.tag >= MAP_SIXTH_TAG {
+        cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x298")?;
+    }
+    for _ in 0..6 {
+        cursor.list(EVENT_CLASS, 0, "map tail event list")?;
+    }
+    cursor.list(R_192, 0, "map tail +0x250")?;
+    cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x254")?;
+    cursor.word("map tail word +0x258")?;
+    cursor.list(R_191, 0, "map tail +0x25C")?;
+    // `0x4834B0`: four words, the `0x43D` word, then a `0x195` list.
+    cursor.take(TAIL_BLOCK, "map tail 0x4834B0")?;
+    cursor.list(R_195, 0, "map tail +0x27C")?;
+    cursor.list(R_197, 0, "map tail +0x288")?;
+    if cursor.tag >= MAP_EDITOR_TAG {
+        cursor.list(R_D6, 0, "map tail +0x288")?;
+    }
+    // Entry 17's count word is also the field source: its low `u16` is `+0x29C`
+    // and its high `u16` gates the `0x483F60` block at `+0x2A4`.
+    let mut gated = 0u32;
+    if cursor.tag >= 0x48A {
+        gated = cursor.word("map tail count word +0x29C")?;
+    }
+    if cursor.tag >= CONDITION_COUNT_TAG && (gated >> 16) != 0 {
+        condition_block(cursor)?;
+    }
+    if cursor.tag >= 0x48A {
+        cursor.list(R_9C6, 0, "map tail +0x2A0")?;
+    }
+    Ok(MapRecord {
+        index,
+        width,
+        height,
+        regions,
+        tile_text: tile_text.trim_end_matches('\0').to_string(),
+        tile_note: tile_note.trim_end_matches('\0').to_string(),
+        kind,
+        style,
+        name: name.trim_end_matches('\0').to_string(),
+        description: description.trim_end_matches('\0').to_string(),
+        sub_lists,
+        end: cursor.at,
+    })
 }
 
-/// The `u32` at `at`, or a named error carrying the offset.
-fn word(bytes: &[u8], at: usize, what: &str) -> Result<u32> {
-    let slice = bytes
-        .get(at..at + 4)
-        .with_context(|| format!("srpgstudio map: the section ends before {what} at {at:#x}"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+// The record classes the tables name, as constants so the dispatch and the
+// error text cannot drift apart.
+const R_D3: u32 = 0xD3;
+const R_D6: u32 = 0xD6;
+const R_191: u32 = 0x191;
+const R_192: u32 = 0x192;
+const R_193: u32 = 0x193;
+const R_194: u32 = 0x194;
+const R_195: u32 = 0x195;
+const R_197: u32 = 0x197;
+const R_9C6: u32 = 0x9C6;
+const R_9CC: u32 = 0x9CC;
+const R_9CE: u32 = 0x9CE;
+const R_9D2: u32 = 0x9D2;
+const R_D8: u32 = 0xD8;
+const R_1F4: u32 = 0x1F4;
+const R_1F5: u32 = 0x1F5;
+const R_1F6: u32 = 0x1F6;
+const R_1F7: u32 = 0x1F7;
+const R_1FA: u32 = 0x1FA;
+const R_1FE: u32 = 0x1FE;
+const R_1F9: u32 = 0x1F9;
+const R_1FC: u32 = 0x1FC;
+/// The map event class, used by the tail's six event lists.
+const EVENT_CLASS: u32 = 0x1F4;
+
+/// One class's `load`, keyed by the factory's list-element class.
+fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
+    if depth > MAX_DEPTH {
+        bail!("the record classes nest past {MAX_DEPTH} levels at {:#x}", cursor.at);
+    }
+    match class {
+        MAP_EVENT_CLASS => {
+            cursor.text("map event text")?;
+        }
+        MAP_PLACE_CLASS => {
+            cursor.word("place word +0x10")?;
+            cursor.word("place word +0x14")?;
+            cursor.text("place text +0x18")?;
+            cursor.text("place text +0x1C")?;
+            cursor.word("place word +0x20")?;
+        }
+        R_9C6 => {
+            cursor.word("0x9C6 word")?;
+        }
+        R_9CC | R_9CE => {
+            cursor.word("0x9CC word +0x10")?;
+            cursor.word("0x9CC word +0x14")?;
+        }
+        R_9D2 => {
+            for _ in 0..3 {
+                cursor.list(R_9CC, depth + 1, "0x9D2 list")?;
+            }
+        }
+        R_D8 => {
+            cursor.word("0xD8 word")?;
+            cursor.word("0xD8 word")?;
+            if cursor.tag >= 0x41F {
+                cursor.word("0xD8 word +0x18")?;
+                cursor.word("0xD8 word +0x1C")?;
+            }
+        }
+        R_D3 => {
+            cursor.word("0xD3 word")?;
+            // `0x483E60`: six words, then the tag `>= 0x4EC` word, contiguous.
+            cursor.take(28, "0xD3 0x483E60 block")?;
+            cursor.list(R_9C6, depth + 1, "0xD3 0x9C6 list")?;
+            if cursor.tag >= 0x4CE {
+                cursor.list(R_1FE, depth + 1, "0xD3 0x1FE list")?;
+            }
+        }
+        R_D6 => {
+            cursor.word("0xD6 word")?;
+            if cursor.tag >= 0x462 {
+                cursor.list(R_195, depth + 1, "0xD6 0x195 list")?;
+            }
+        }
+        R_195 => {
+            cursor.word("0x195 word +0x10")?;
+            cursor.word("0x195 word +0x14")?;
+            if cursor.tag >= 0x43D {
+                cursor.word("0x195 word +0x18")?;
+                cursor.list(R_9C6, depth + 1, "0x195 0x9C6 list")?;
+            }
+            if cursor.tag >= 0x4F3 {
+                cursor.list(R_1FE, depth + 1, "0x195 0x1FE list")?;
+            }
+        }
+        R_197 => {
+            cursor.word("0x197 word +0x10")?;
+            cursor.word("0x197 word +0x14")?;
+        }
+        R_191 => {
+            cursor.list(MAP_OBJECT_CLASS, depth + 1, "0x191 class-0 list")?;
+        }
+        R_192 => {
+            cursor.word("0x192 word +0x10")?;
+            cursor.word("0x192 word +0x14")?;
+            cursor.list(R_193, depth + 1, "0x192 0x193 list")?;
+        }
+        R_193 => {
+            for _ in 0..5 {
+                cursor.word("0x193 word")?;
+            }
+            cursor.word("0x193 skipped word")?;
+            if cursor.tag >= 0x446 {
+                cursor.word("0x193 word +0x28")?;
+            }
+            cursor.word("0x193 word +0x2C")?;
+            let gate = cursor.word("0x193 gate word")?;
+            if gate != 0 {
+                condition(cursor, depth)?;
+            }
+        }
+        R_194 => {
+            let kind = cursor.word("0x194 word +0xC")?;
+            let gate = cursor.word("0x194 word +0x10")?;
+            if gate != 0 {
+                condition(cursor, depth)?;
+            }
+            match kind {
+                0 | 1 => {
+                    cursor.word("0x194 type word")?;
+                }
+                2 => {
+                    cursor.take(0x10, "0x194 type-2 block")?;
+                    if cursor.tag >= 0x3F1 {
+                        cursor.word("0x194 type-2 word")?;
+                    }
+                }
+                0x64 => {
+                    cursor.text("0x194 type-0x64 text")?;
+                }
+                other => bail!(
+                    "the 0x194 record at {:#x} carries type {other:#x}, whose sub-record this port \
+                     does not price ({SATD_MAP_LIST})",
+                    cursor.at
+                ),
+            }
+            cursor.word("0x194 word +0x30")?;
+            cursor.list(R_9C6, depth + 1, "0x194 0x9C6 list")?;
+            cursor.word("0x194 word +0x34")?;
+            if cursor.tag >= 0x424 {
+                let gated = cursor.word("0x194 word +0x38")?;
+                cursor.list(R_9C6, depth + 1, "0x194 0x9C6 list")?;
+                if (gated >> 16) != 0 {
+                    condition_block(cursor)?;
+                }
+            }
+            if cursor.tag >= 0x40D {
+                cursor.word("0x194 word +0x44")?;
+                cursor.list(R_9CE, depth + 1, "0x194 0x9CE list")?;
+            }
+        }
+        R_1F4 => event(cursor, depth)?,
+        R_1F5 => {
+            let condition_word = cursor.word("0x1F5 condition word")?;
+            if condition_word != 0 {
+                condition(cursor, depth)?;
+            }
+            cursor.list(R_1F6, depth + 1, "0x1F5 command list")?;
+        }
+        R_1F6 => {
+            let kind = cursor.word("command type")?;
+            let word = cursor.word("command word +0x10")?;
+            if (word >> 16) == 1 {
+                cursor.text("command text")?;
+            }
+            let flags = cursor.word("command word +0x14")?;
+            if flags != 0 {
+                condition(cursor, depth)?;
+            }
+            cursor.word("command object word +8")?;
+            command(cursor, kind)?;
+        }
+        R_1F7 => {
+            // The 0x24-byte command object of vtable 0x4E2140: three 0x1F7 lists.
+            for _ in 0..3 {
+                cursor.list(R_1F7, depth + 1, "0x1F7 list")?;
+            }
+        }
+        R_1FA => {
+            for _ in 0..5 {
+                cursor.word("0x1FA word")?;
+            }
+            if cursor.tag >= 0x488 {
+                cursor.word("0x1FA word +0x20")?;
+            }
+            cursor.word("0x1FA word +0x24")?;
+            condition_block(cursor)?;
+            for _ in 0..4 {
+                cursor.word("0x1FA word")?;
+            }
+            let count_word = cursor.word("0x1FA count word")?;
+            cursor.list(R_9C6, depth + 1, "0x1FA 0x9C6 list")?;
+            if cursor.tag >= CONDITION_COUNT_TAG && (count_word >> 16) != 0 {
+                condition_block(cursor)?;
+            }
+            if cursor.tag >= 0x442 {
+                cursor.word("0x1FA word +0x108")?;
+                cursor.word("0x1FA word +0x10C")?;
+            }
+        }
+        R_1FE => {
+            // Thirteen words, plus one at tag >= 0x4D5.
+            cursor.take(0x34, "0x1FE block")?;
+            if cursor.tag >= 0x4D5 {
+                cursor.word("0x1FE word +0x38")?;
+            }
+        }
+        MAP_OBJECT_CLASS => place(cursor, depth)?,
+        R_1F9 | R_1FC => bail!(
+            "the list record at {:#x} carries class {class:#x}; 0x48A800's bit arms reach it and \
+             its own load is unread in this copy ({SATD_MAP_LIST})",
+            cursor.at
+        ),
+        other => bail!(
+            "the list record at {:#x} carries class {other:#x}, which this port has no measured \
+             end for ({SATD_MAP_LIST})",
+            cursor.at
+        ),
+    }
+    Ok(())
 }
 
-/// One text: `u32` byte length, then that many UTF-16LE bytes (`0x48EFD0`).
-fn text(bytes: &[u8], cursor: &mut usize, what: &str) -> Result<String> {
-    let length = word(bytes, *cursor, what)?;
-    if length > MAX_TEXT_BYTES {
+/// One list: the count, then its records (`0x48F120`).
+fn list(cursor: &mut Reader, class: u32, depth: usize, what: &str) -> Result<u32> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
         bail!(
-            "srpgstudio map: {what} at {:#x} declares {length} bytes (limit {MAX_TEXT_BYTES})",
-            *cursor
+            "the {what} at {at:#x} declares {count} class-{class:#x} records (limit {MAX_RECORDS})"
         );
     }
-    if length % 2 != 0 {
-        bail!(
-            "srpgstudio map: {what} at {:#x} declares an odd byte length {length}",
-            *cursor
-        );
-    }
-    let start = *cursor + 4;
-    let end = start
-        .checked_add(length as usize)
-        .filter(|end| *end <= bytes.len())
-        .with_context(|| {
-            format!(
-                "srpgstudio map: {what} at {:#x} declares {length} bytes, past the {}-byte section",
-                *cursor,
-                bytes.len()
-            )
+    for ordinal in 0..count {
+        // `0x48F191`: the record's `u32` list index, then the class's `load`.
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
         })?;
-    let slice = &bytes[start..end];
-    let mut units = Vec::with_capacity(slice.len() / 2);
-    for pair in slice.chunks_exact(2) {
-        units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        class_one(cursor, class, depth).with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count} (index {index})", ordinal + 1)
+        })?;
     }
-    *cursor = end;
-    Ok(String::from_utf16_lossy(&units))
+    Ok(count)
 }
 
+/// One record of `class`, after its list index.
+fn class_one(cursor: &mut Reader, class_id: u32, depth: usize) -> Result<()> {
+    class(cursor, class_id, depth)
+}
+
+/// The `0x1F4` event: the type word, `+0x5C`, the type body, two words, the
+/// page list, a text, two words, the name and the description (`0x489A20`).
+fn event(cursor: &mut Reader, depth: usize) -> Result<()> {
+    let kind = cursor.word("event type")?;
+    cursor.word("event word +0x5C")?;
+    match kind {
+        0 => {
+            for _ in 0..3 {
+                cursor.word("event type-0 word")?;
+            }
+            // Skip one word, then the `0x14`-byte block read by `0x489B9B`.
+            cursor.word("event type-0 skipped word")?;
+            cursor.take(0x14, "event type-0 block +0x0C")?;
+            // The embedded `0xD6` at `+0x38` loading its `0x195` list.
+            cursor.word("event type-0 0xD6 word")?;
+            if cursor.tag >= 0x462 {
+                cursor.list(R_195, depth + 1, "event type-0 0x195 list")?;
+            }
+            cursor.word("event type-0 word +0x20")?;
+            cursor.word("event type-0 word +0x24")?;
+            cursor.word("event type-0 word +0x28")?;
+            let length = cursor.word("event type-0 blob length")?;
+            if length > MAX_BLOB {
+                bail!(
+                    "the 0x1F4 type-0 blob at {:#x} declares {length} bytes (limit {MAX_BLOB})",
+                    cursor.at
+                );
+            }
+            cursor.take(length as usize, "event type-0 blob")?;
+            if cursor.tag >= 0x3F7 {
+                cursor.word("event type-0 word +0x30")?;
+                cursor.word("event type-0 word +0x34")?;
+            }
+            if cursor.tag >= 0x4D2 {
+                cursor.word("event type-0 word +0x58")?;
+                cursor.word("event type-0 word +0x5C")?;
+                cursor.word("event type-0 word +0x60")?;
+            }
+        }
+        1 | 4 | 5 => {}
+        2 => {
+            cursor.word("event type-2 word")?;
+            cursor.word("event type-2 word")?;
+            if cursor.tag >= 0x3F7 {
+                cursor.word("event type-2 word +0x8")?;
+            }
+            if cursor.tag >= 0x42D {
+                cursor.word("event type-2 word +0xC")?;
+            }
+        }
+        3 => {
+            // Erratum: two words, not three.
+            cursor.word("event type-3 word")?;
+            cursor.word("event type-3 word")?;
+            if cursor.tag >= 0x3F6 {
+                cursor.text("event type-3 text +0x8")?;
+            }
+            if cursor.tag >= 0x469 {
+                cursor.text("event type-3 text +0xC")?;
+            }
+        }
+        6 => {
+            cursor.word("event type-6 word")?;
+        }
+        7 => {
+            if cursor.tag >= 0x406 {
+                cursor.take(0x20, "event type-7 block")?;
+            }
+        }
+        9 => {
+            if cursor.tag >= 0x455 {
+                cursor.take(0x1C, "event type-9 block")?;
+            }
+        }
+        12 => {
+            let which = cursor.word("event type-12 selector")?;
+            if which != u32::MAX {
+                cursor.take(0x18, "event type-12 block")?;
+            }
+        }
+        other => bail!(
+            "the 0x1F4 event at {:#x} carries type {other:#x}, whose body this port does not price \
+             ({SATD_MAP_LIST})",
+            cursor.at
+        ),
+    }
+    cursor.word("event word +0x50")?;
+    cursor.word("event word +0x54")?;
+    cursor.list(R_1F5, depth + 1, "event page list")?;
+    cursor.text("event text +0x58")?;
+    cursor.word("event word +0x10")?;
+    cursor.word("event word +0x14")?;
+    cursor.text("event name")?;
+    cursor.text("event description")?;
+    Ok(())
+}
+
+/// The `0x475940` placement record on the player path: the prefix, then
+/// `0x4760C0`'s tables and the three lists at `0x475E2C..0x475E50`.
+fn place(cursor: &mut Reader, depth: usize) -> Result<()> {
+    // `C+0x00..+0x0C`: `+0x48`, `+0x4C`, `+0x50`, `+0x54`.
+    for _ in 0..4 {
+        cursor.word("place word +0x48")?;
+    }
+    cursor.take(PLACE_BLOCK, "place block +0x58")?;
+    cursor.take(0x28, "place block +0x10C")?;
+    cursor.word("place word +0x104")?;
+    cursor.word("place word +0x108")?;
+    cursor.word("place word +0xA8")?;
+    cursor.word("place word +0xAC")?;
+    cursor.word("place word +0xDC")?;
+    cursor.word("place word +0xE4")?;
+    // `+0xE8` is a `u16`: the stream leaves the four-byte grid from `C+0xA0` on.
+    if cursor.tag >= 0x429 {
+        cursor.half("place word +0xE8")?;
+    }
+    if cursor.tag >= 0x46B {
+        cursor.word("place word +0xEC")?;
+    }
+    cursor.word("place word +0xE0")?;
+    cursor.word("place word +0xF0")?;
+    cursor.word("place word +0xF4")?;
+    cursor.word("place word +0xF8")?;
+    cursor.word("place word +0xFC")?;
+    cursor.word("place word +0x100")?;
+    cursor.word("place word +0x38")?;
+    cursor.word("place word +0x3C")?;
+    cursor.text("place text +0x40")?;
+    cursor.text("place text +0x44")?;
+    // Ten words `+0x168`..`+0x190`.
+    cursor.take(0x28, "place words +0x168..+0x190")?;
+    // `0x483A10` is `0x2C` bytes at tag >= 0x418 and `0x28` below it.
+    cursor.take(if cursor.tag >= 0x418 { 0x2C } else { 0x28 }, "place 0x483A10 block")?;
+    // `0x483B50`: the flag word, then eleven words only when it is zero.
+    let flag = cursor.word("place 0x483B50 flag")?;
+    if flag == 0 {
+        cursor.take(0x2C, "place 0x483B50 block")?;
+    }
+    cursor.text("place script +0x134")?;
+    cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x144")?;
+    // `0x4760C0`, player path.
+    if cursor.tag >= 0x3EF {
+        cursor.list(R_D3, depth + 1, "place 0xD3 list +0x148")?;
+    }
+    if cursor.tag >= 0x3F1 {
+        cursor.list(R_9CC, depth + 1, "place 0x9CC list +0x150")?;
+    }
+    if cursor.tag >= 0x446 {
+        cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x154")?;
+    }
+    if cursor.tag >= 0x491 {
+        cursor.list(R_9D2, depth + 1, "place 0x9D2 list +0x158")?;
+    }
+    if cursor.tag >= 0x406 {
+        cursor.list(R_D8, depth + 1, "place 0xD8 list +0x14C")?;
+    }
+    if cursor.tag >= 0x43F {
+        for _ in 0..3 {
+            cursor.list(R_9CC, depth + 1, "place 0x9CC list +0x15C")?;
+        }
+    }
+    if cursor.tag >= 0x4A4 {
+        cursor.word("place word +0x198")?;
+        cursor.text("place text +0x19C")?;
+    }
+    if cursor.tag >= 0x4A5 {
+        cursor.word("place word +0x1A4")?;
+    }
+    // `0x475E1A` and `0x475E2C..0x475E50`.
+    cursor.list(R_1F4, depth + 1, "place 0x1F4 list +0x144 tail")?;
+    cursor.list(R_194, depth + 1, "place 0x194 list +0x138")?;
+    cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x140")?;
+    Ok(())
+}
+
+/// A command object's own `load`, keyed by the `0x1F6` type word (`0x4857E0`).
+///
+/// Every arm is a measured body: the type word, then the words the class reads.
+/// A type this port has no body for stops the walk by name.
+fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
+    match kind {
+        0 | 0x64 => {
+            for _ in 0..4 {
+                cursor.word("command word +0x10")?;
+            }
+            cursor.text("command text +0xC")?;
+        }
+        1 | 0x579 => {
+            // `0x486B80`: three words.
+            for _ in 0..3 {
+                cursor.word("command word")?;
+            }
+        }
+        2 => {
+            cursor.word("command word +0x10")?;
+            cursor.word("command word +0x14")?;
+            if cursor.tag >= 0x40F {
+                cursor.word("command word +0x18")?;
+                cursor.word("command word +0x1C")?;
+            }
+            cursor.text("command text +0xC")?;
+        }
+        3 => {
+            cursor.word("command word +0x10")?;
+            cursor.word("command word +0x14")?;
+            if cursor.tag >= 0x40F {
+                cursor.word("command word +0x18")?;
+            }
+            cursor.text("command text +0xC")?;
+        }
+        0x65 => {
+            cursor.word("command word +0x10")?;
+            cursor.word("command word +0x14")?;
+            cursor.text("command text +0xC")?;
+        }
+        0x12C => {
+            // `0x1F6` type `0x12C`: four words.
+            for _ in 0..4 {
+                cursor.word("command 0x12C word")?;
+            }
+        }
+        0x12D | 0x12F => {
+            cursor.word("command word")?;
+            cursor.word("command word")?;
+        }
+        0x12E => {
+            for _ in 0..4 {
+                cursor.word("command 0x12E word")?;
+            }
+        }
+        0x130 => {
+            cursor.word("command word")?;
+            cursor.word("command word")?;
+            if cursor.tag >= 0x45E {
+                cursor.word("command 0x130 word +0x18")?;
+            }
+        }
+        0x1F7 => {
+            // The 0x24-byte command object of vtable 0x4E2140 holds three
+            // `0x1F7` lists, whose elements are the `0x197` grammar.
+            for _ in 0..3 {
+                cursor.list(R_1F7, 0, "command 0x1F7 list")?;
+            }
+        }
+        0x3E8 | 0x3E9 => {
+            // Seven words, the seventh gated at tag >= 0x461.
+            for _ in 0..6 {
+                cursor.word("command 0x3E8 word")?;
+            }
+            if cursor.tag >= 0x461 {
+                cursor.word("command 0x3E8 word +0x20")?;
+            }
+        }
+        0x3EA => {
+            // `0x488A70`: five words, an `n*4` blob (`n` = `+0x1C`), three
+            // words, a `0x431`-gated run, a `0x3E8` body when `+0x44` is `1`, a
+            // `0x3E9` body when the following word is set, and a `0x503` word.
+            for _ in 0..4 {
+                cursor.word("command 0x3EA word")?;
+            }
+            let length = cursor.word("command 0x3EA blob length")?;
+            if length > MAX_BLOB {
+                bail!(
+                    "the 0x3EA blob at {:#x} declares {length} elements (limit {MAX_BLOB})",
+                    cursor.at
+                );
+            }
+            cursor.take(length as usize * 4, "command 0x3EA blob")?;
+            cursor.word("command 0x3EA word +0x2C")?;
+            cursor.word("command 0x3EA word +0x24")?;
+            if cursor.tag >= 0x47F {
+                cursor.word("command 0x3EA word +0x28")?;
+            }
+            cursor.word("command 0x3EA word +0x30")?;
+            cursor.word("command 0x3EA word +0x40")?;
+            let selector = cursor.word("command 0x3EA word +0x44")?;
+            if cursor.tag >= 0x431 {
+                cursor.word("command 0x3EA word +0x48")?;
+                cursor.word("command 0x3EA word +0x4C")?;
+                cursor.take(0x10, "command 0x3EA block +0x50")?;
+            }
+            if selector == 1 {
+                // The nested 0x3E8 object of vtable 0x4E1578.
+                for _ in 0..6 {
+                    cursor.word("command 0x3EA nested 0x3E8 word")?;
+                }
+                if cursor.tag >= 0x461 {
+                    cursor.word("command 0x3EA nested 0x3E8 word +0x20")?;
+                }
+            }
+            let gate = cursor.word("command 0x3EA gate word")?;
+            if gate != 0 {
+                // The nested 0x3E9 object of vtable 0x4E2350.
+                for _ in 0..6 {
+                    cursor.word("command 0x3EA nested 0x3E9 word")?;
+                }
+                if cursor.tag >= 0x461 {
+                    cursor.word("command 0x3EA nested 0x3E9 word +0x20")?;
+                }
+            }
+            if cursor.tag >= 0x503 {
+                cursor.word("command 0x3EA word +0x60")?;
+            }
+        }
+        0x644 => {
+            cursor.word("command 0x644 word")?;
+            cursor.take(0xC, "command 0x644 block")?;
+            cursor.word("command 0x644 word")?;
+            cursor.word("command 0x644 word")?;
+        }
+        other => bail!(
+            "the 0x1F6 command at {:#x} carries type {other:#x}, whose body this port has no \
+             measured end for ({SATD_MAP_LIST})",
+            cursor.at
+        ),
+    }
+    Ok(())
+}
+
+/// The `0x48A800` condition object: one flags word, then only the bits set read
+/// anything (`0x48A81B..0x48AEAC`, bit order ascending).
+fn condition(cursor: &mut Reader, depth: usize) -> Result<()> {
+    let at = cursor.at;
+    let flags = cursor.word("condition flags")?;
+    if cursor.tag < CONDITION_TAG {
+        bail!(
+            "the condition object at {at:#x} is read at container tag {:#x}; below \
+             {CONDITION_TAG:#x} 0x48B1D0 reads a different framing that this port does not model \
+             ({SATD_MAP_LIST})",
+            cursor.tag
+        );
+    }
+    if flags & 0x1 != 0 {
+        cursor.word("condition bit-1 word")?;
+        cursor.word("condition bit-1 word")?;
+        cursor.list(R_9C6, depth + 1, "condition bit-1 0x9C6 list")?;
+    }
+    if flags & 0x2 != 0 {
+        for _ in 0..3 {
+            cursor.list(R_1F7, depth + 1, "condition bit-2 0x1F7 list")?;
+        }
+    }
+    if flags & 0x4 != 0 && cursor.tag >= 0x4CE {
+        cursor.list(R_1FE, depth + 1, "condition bit-4 0x1FE list")?;
+    }
+    if flags & 0x8 != 0 {
+        cursor.word("condition bit-8 word")?;
+        cursor.word("condition bit-8 word")?;
+    }
+    if flags & 0x10 != 0 {
+        cursor.take(0x14, "condition bit-0x10 block")?;
+    }
+    if flags & 0x20 != 0 {
+        cursor.take(0x14, "condition bit-0x20 block")?;
+    }
+    if flags & 0x40 != 0 {
+        cursor.take(0xC, "condition bit-0x40 block")?;
+    }
+    if flags & 0x80 != 0 {
+        cursor.list(R_1F9, depth + 1, "condition bit-0x80 0x1F9 list")?;
+    }
+    if flags & 0x100 != 0 {
+        cursor.list(R_1FA, depth + 1, "condition bit-0x100 0x1FA list")?;
+    }
+    if flags & 0x200 != 0 {
+        cursor.take(0x14, "condition bit-0x200 block")?;
+        cursor.list(R_1FC, depth + 1, "condition bit-0x200 0x1FC list")?;
+        cursor.list(R_1FC, depth + 1, "condition bit-0x200 0x1FC list")?;
+        if cursor.tag >= 0x442 {
+            condition_pair(cursor)?;
+        }
+    }
+    if flags & 0x400 != 0 {
+        cursor.take(0xC, "condition bit-0x400 block")?;
+        cursor.list(R_9C6, depth + 1, "condition bit-0x400 0x9C6 list")?;
+        cursor.word("condition bit-0x400 word")?;
+        cursor.word("condition bit-0x400 word")?;
+        cursor.list(R_9C6, depth + 1, "condition bit-0x400 0x9C6 list")?;
+        condition_pair(cursor)?;
+        if cursor.tag >= 0x4FE {
+            cursor.word("condition bit-0x400 word +0x??")?;
+        }
+    }
+    if flags & 0x800 != 0 {
+        cursor.take(0x14, "condition bit-0x800 block")?;
+        cursor.list(R_9C6, depth + 1, "condition bit-0x800 0x9C6 list")?;
+        if cursor.tag >= 0x487 {
+            condition_pair(cursor)?;
+        }
+    }
+    if flags & 0x1000 != 0 {
+        cursor.take(0x10, "condition bit-0x1000 block")?;
+    }
+    if flags & 0x2000 != 0 {
+        cursor.take(0x4C, "condition bit-0x2000 block")?;
+    }
+    if flags & 0x4000 != 0 {
+        cursor.take(0xC, "condition bit-0x4000 block")?;
+    }
+    if flags & 0x8000 != 0 {
+        cursor.word("condition bit-0x8000 word")?;
+        cursor.word("condition bit-0x8000 word")?;
+    }
+    if flags & 0x10000 != 0 {
+        cursor.word("condition bit-0x10000 word")?;
+        cursor.word("condition bit-0x10000 word")?;
+    }
+    if flags & 0x20000 != 0 {
+        cursor.word("condition bit-0x20000 word")?;
+        cursor.list(R_9C6, depth + 1, "condition bit-0x20000 0x9C6 list")?;
+    }
+    if flags & 0x40000 != 0 {
+        cursor.word("condition bit-0x40000 word")?;
+        cursor.text("condition bit-0x40000 text")?;
+    }
+    if flags & 0x80000 != 0 {
+        cursor.word("condition bit-0x80000 word")?;
+        cursor.word("condition bit-0x80000 word")?;
+        cursor.list(R_9C6, depth + 1, "condition bit-0x80000 0x9C6 list")?;
+    }
+    if flags & 0x100000 != 0 {
+        cursor.take(0x10, "condition bit-0x100000 block")?;
+        condition_pair(cursor)?;
+    }
+    Ok(())
+}
+
+/// `0x483F60`: `0x30` bytes at tag `>= 0x418`, `0x30` more through `0x4747C0` at
+/// tag `>= 0x4F9`, then one word at tag `>= 0x41B`.
+fn condition_block(cursor: &mut Reader) -> Result<()> {
+    if cursor.tag >= 0x418 {
+        cursor.take(0x30, "0x483F60 block")?;
+    }
+    if cursor.tag >= 0x4F9 {
+        cursor.take(0x30, "0x483F60 second block")?;
+    }
+    if cursor.tag >= 0x41B {
+        cursor.word("0x483F60 word")?;
+    }
+    Ok(())
+}
+
+/// `0x484050`: one word (its low `u16` is a count, its high half gates
+/// `0x483F60` at tag `>= 0x4FD`), then a `0x9C6` list.
+fn condition_pair(cursor: &mut Reader) -> Result<()> {
+    let word = cursor.word("0x484050 word")?;
+    cursor.list(R_9C6, 0, "0x484050 0x9C6 list")?;
+    if cursor.tag >= 0x4FD && (word >> 16) != 0 {
+        condition_block(cursor)?;
+    }
+    Ok(())
+}
+
+/// A byte cursor over the section, carrying the container tag.
+///
+/// Every read names itself, so a corrupt stream fails at a named field and
+/// offset instead of reading past the section.
+struct Reader<'a> {
+    bytes: &'a [u8],
+    at: usize,
+    tag: u32,
+}
+
+impl Reader<'_> {
+    /// The `u32` at the cursor, and two bytes past it.
+    fn word(&mut self, what: &str) -> Result<u32> {
+        let at = self.at;
+        let slice = self.bytes.get(at..at + 4).with_context(|| {
+            format!("srpgstudio map: the section ends before {what} at {at:#x}")
+        })?;
+        self.at = at + 4;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    /// The `u16` at the cursor, and two bytes past it (`0x475AAF`).
+    fn half(&mut self, what: &str) -> Result<u16> {
+        let at = self.at;
+        let slice = self.bytes.get(at..at + 2).with_context(|| {
+            format!("srpgstudio map: the section ends before {what} at {at:#x}")
+        })?;
+        self.at = at + 2;
+        Ok(u16::from_le_bytes([slice[0], slice[1]]))
+    }
+
+    /// `length` bytes the loader copies without interpreting (`0x49F770`).
+    fn take(&mut self, length: usize, what: &str) -> Result<()> {
+        let at = self.at;
+        self.at = at
+            .checked_add(length)
+            .filter(|end| *end <= self.bytes.len())
+            .with_context(|| {
+                format!(
+                    "srpgstudio map: {what} at {at:#x} needs {length} bytes, past the {}-byte \
+                     section",
+                    self.bytes.len()
+                )
+            })?;
+        Ok(())
+    }
+
+    /// One list at the cursor: its count, then its records (`0x48F120`).
+    fn list(&mut self, class: u32, depth: usize, what: &str) -> Result<u32> {
+        list(self, class, depth, what)
+    }
+
+    /// One text: `u32` byte length, then that many UTF-16LE bytes (`0x48EFD0`).
+    fn text(&mut self, what: &str) -> Result<String> {
+        let at = self.at;
+        let length = self.word(what)?;
+        if length > MAX_TEXT_BYTES {
+            bail!(
+                "srpgstudio map: {what} at {at:#x} declares {length} bytes (limit {MAX_TEXT_BYTES})"
+            );
+        }
+        if length % 2 != 0 {
+            bail!("srpgstudio map: {what} at {at:#x} declares an odd byte length {length}");
+        }
+        let start = self.at;
+        self.take(length as usize, what)?;
+        let slice = &self.bytes[start..self.at];
+        let mut units = Vec::with_capacity(slice.len() / 2);
+        for pair in slice.chunks_exact(2) {
+            units.push(u16::from_le_bytes([pair[0], pair[1]]));
+        }
+        Ok(String::from_utf16_lossy(&units))
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -400,6 +1153,10 @@ mod tests {
         DataSection::open(bytes, &MATERIAL).expect("the fixture key copy matches")
     }
 
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|value| value.to_le_bytes()).collect()
+    }
+
     fn push_text(body: &mut Vec<u8>, text: &str) {
         // The length is the byte count of the UTF-16LE body (`0x48EFD0`), not
         // the UTF-8 length of the literal.
@@ -410,28 +1167,83 @@ mod tests {
         }
     }
 
-    /// A one-record list with a `2x3` map and the given sub-list counts. The
-    /// records of the two decoded sub-list classes are appended; a non-empty
-    /// class-`0` count is left without records on purpose.
-    fn one_record(name: &str, sub_lists: [u32; 6]) -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(&1u32.to_le_bytes()); // count
-        body.extend_from_slice(&149u32.to_le_bytes()); // index
-        body.extend_from_slice(&2u32.to_le_bytes()); // width
-        body.extend_from_slice(&3u32.to_le_bytes()); // height
-        body.extend_from_slice(&5u32.to_le_bytes()); // regions
+    /// The class-`0` placement record's prefix, in the loader's field groups.
+    ///
+    /// `name` lands at `+0x40` and `script` at `+0x134`; the `u16` at `+0xE8`
+    /// puts every later field off the four-byte grid, which is the arrangement
+    /// the retail copy measures (`0xC0A`, `0xC1C`, `0xC96`, `0xCC6`).
+    fn place_prefix(name: &str, script: &str, tail: &[u8]) -> Vec<u8> {
+        let mut body = words(&[0, 0, 0, 0]); // +0x48, +0x4C, +0x50, +0x54
+        body.extend_from_slice(&[0u8; PLACE_BLOCK]); // +0x58
+        body.extend_from_slice(&[0u8; 0x28]); // +0x10C
+        body.extend_from_slice(&words(&[0, 1])); // +0x104, +0x108
+        body.extend_from_slice(&words(&[0, 0, 0, 0])); // +0xA8, +0xAC, +0xDC, +0xE4
+        body.extend_from_slice(&[0xFF, 0xFF]); // +0xE8: the u16
+        body.extend_from_slice(&words(&[0])); // +0xEC
+        body.extend_from_slice(&words(&[0, 0, 0, 0, 0, 0])); // +0xE0..+0x100
+        body.extend_from_slice(&words(&[0, 0])); // +0x38, +0x3C
+        push_text(&mut body, name); // +0x40
+        push_text(&mut body, ""); // +0x44
+        body.extend_from_slice(&[0u8; 0x28]); // the ten words +0x168..+0x190
+        body.extend_from_slice(&[0u8; 0x2C]); // 0x483A10
+        body.extend_from_slice(&words(&[0])); // 0x483B50 flag: zero
+        body.extend_from_slice(&[0u8; 0x2C]); // its eleven words
+        push_text(&mut body, script); // +0x134
+        body.extend_from_slice(tail);
+        body
+    }
+
+    /// The placement record's own lists after the script: `0x9C6`, `0xD3`,
+    /// `0x9CC`, `0x9C6`, `0x9D2`, `0xD8`, the three `0x9CC`, the `0x198` word
+    /// with its `0x19C` text, the `0x1A4` word, the `0x1F4` list, then the
+    /// `0x194` and `0x9C6` lists.
+    fn place_tail(events: &[u8]) -> Vec<u8> {
+        let mut body = words(&[0; 9]);
+        body.extend_from_slice(&words(&[0])); // +0x198
+        push_text(&mut body, ""); // +0x19C
+        body.extend_from_slice(&words(&[0])); // +0x1A4
+        body.extend_from_slice(events);
+        body.extend_from_slice(&words(&[0])); // the 0x194 list
+        body.extend_from_slice(&words(&[0])); // the last 0x9C6 list
+        body
+    }
+
+    /// One `0x1F4` event of type `4` (no body): one empty page with one command
+    /// of type `0x579` (`0x486B80`: three words), an empty text, name and
+    /// description.
+    fn one_event() -> Vec<u8> {
+        let mut body = words(&[1]); // the 0x1F4 list count
+        body.extend_from_slice(&words(&[0, 4, 1])); // index, type, +0x5C
+        body.extend_from_slice(&words(&[0, 0])); // +0x50, +0x54
+        body.extend_from_slice(&words(&[1])); // the 0x1F5 page list count
+        body.extend_from_slice(&words(&[0, 0])); // page index, condition word
+        body.extend_from_slice(&words(&[1])); // the 0x1F6 command list count
+        body.extend_from_slice(&words(&[0, 0x579, 1])); // index, type, +0x10
+        body.extend_from_slice(&words(&[0, 0])); // +0x14, the object's +8
+        body.extend_from_slice(&words(&[0, 0, 0])); // the 0x579 body
+        push_text(&mut body, ""); // +0x58
+        body.extend_from_slice(&words(&[0, 0x20000])); // +0x10, +0x14
+        push_text(&mut body, "新規イベント");
+        push_text(&mut body, "");
+        body
+    }
+
+    /// One map record with `2x3` cells and the given sub-list counts. A non-zero
+    /// class-`0` count appends one placement record carrying `events`.
+    fn one_record(name: &str, sub_lists: [u32; 6], events: &[u8]) -> Vec<u8> {
+        let mut body = words(&[1, 149, 2, 3, 5]); // count, index, width, height, regions
         body.extend_from_slice(&[0u8; 5 * 8]); // +0x30
         body.extend_from_slice(&[0u8; 16]); // +0x2C, +0x1E0, +0x1C0, +0x1C4
-        body.extend_from_slice(&[0u8; 4]); // +0x1C8
-        body.extend_from_slice(&[0u8; 8]); // +0x1CC, +0x1D0
-        body.extend_from_slice(&[0u8; 8]); // +0x1D8, +0x1DC
+        body.extend_from_slice(&words(&[0])); // +0x1C8
+        body.extend_from_slice(&words(&[0, u32::MAX])); // +0x1CC, +0x1D0
+        body.extend_from_slice(&words(&[0, 0])); // +0x1D8, +0x1DC
         body.extend_from_slice(&[0u8; TRANSFORM_BYTES]); // +0x1E8
         body.extend_from_slice(&[0u8; 2 * (2 * 3 * 4)]); // the two cell arrays
-        body.extend_from_slice(&0u32.to_le_bytes()); // +0x28C
-        body.extend_from_slice(&0u32.to_le_bytes()); // +0x290
-        body.extend_from_slice(&[0u8; 8]); // +0x10, +0x14
+        push_text(&mut body, "南中学校前"); // +0x28C
+        push_text(&mut body, ""); // +0x290
+        body.extend_from_slice(&words(&[0, 0x20000])); // +0x10, +0x14
         push_text(&mut body, name);
-        body.extend_from_slice(&0u32.to_le_bytes()); // description
+        push_text(&mut body, "");
         // Each sub-list is one `0x48F120` call: its count, then its records.
         for (slot, count) in sub_lists.iter().enumerate() {
             body.extend_from_slice(&count.to_le_bytes());
@@ -439,21 +1251,30 @@ mod tests {
                 match slot {
                     // `0x47DD70`: the list index, then one text.
                     0 | 1 => {
-                        body.extend_from_slice(&0u32.to_le_bytes());
+                        body.extend_from_slice(&words(&[0]));
                         push_text(&mut body, "");
                     }
                     // `0x482690`: two words, two texts, one word.
                     2 => {
-                        body.extend_from_slice(&[0u8; 12]);
+                        body.extend_from_slice(&words(&[0, 0]));
+                        push_text(&mut body, "新規スイッチ");
                         push_text(&mut body, "");
-                        push_text(&mut body, "");
-                        body.extend_from_slice(&[0u8; 4]);
+                        body.extend_from_slice(&words(&[2]));
                     }
-                    // The class-`0` grammar is not decoded: the walk stops here.
-                    _ => {}
+                    // `0x475940`: the placement record.
+                    _ => body.extend_from_slice(&place_prefix("鳥型", "{ }", &place_tail(events))),
                 }
             }
         }
+        // The tail: three class-0 lists, six event lists, `0x192`, one class-0
+        // list, the inline word, `0x191`, `0x4834B0`, `0x195`, `0x197`, `0xD6`,
+        // the count word and the last `0x9C6` list — all empty.
+        body.extend_from_slice(&words(&[0; 3]));
+        body.extend_from_slice(&words(&[0; 6]));
+        body.extend_from_slice(&words(&[0, 0, 0, 0])); // 0x192, class-0, inline word, 0x191
+        body.extend_from_slice(&[0u8; TAIL_BLOCK]);
+        body.extend_from_slice(&words(&[0; 4])); // 0x195, 0x197, 0xD6, count word
+        body.extend_from_slice(&words(&[0])); // the last 0x9C6 list
         body
     }
 
@@ -466,32 +1287,92 @@ mod tests {
         assert_eq!(section.cursor(), 0x14);
     }
 
-    /// The count and the record's own fields decode, and the placement list
-    /// stops the walk by name.
+    /// A record with no placement records walks complete: the header, the six
+    /// sub-lists and the tail are enough, and the record is counted.
     #[test]
-    fn the_count_and_the_first_record_decode() {
-        let section = section(&one_record("新規マップ", [3, 0, 0, 1, 0, 2]));
+    fn a_list_without_placement_records_walks_complete() {
+        let section = section(&one_record("新規マップ", [1, 0, 1, 0, 0, 0], &[]));
         let list = decode(&section, 0x524).expect("the fixture list decodes");
         assert_eq!(list.at, 0x14);
         assert_eq!(list.count, 1);
-        assert!(list.records.is_empty(), "an unterminated record is not counted");
-        let stop = list.stop.expect("the stop is named");
-        assert!(stop.contains("index 149"), "{stop}");
-        assert!(stop.contains("0x475940"), "{stop}");
-        assert!(stop.contains(SATD_MAP_LIST), "{stop}");
+        assert!(list.complete(), "{:?}", list.stop);
+        let record = &list.records[0];
+        assert_eq!(record.index, 149);
+        assert_eq!((record.width, record.height), (2, 3));
+        assert_eq!(record.tile_text, "南中学校前");
+        assert_eq!(record.name, "新規マップ");
+        assert_eq!(record.sub_lists, [1, 0, 1, 0, 0, 0]);
     }
 
-    /// The two decoded sub-list grammars walk inside a record: the `0x196` and
-    /// `0xCE` records are consumed before the record's unread tail stops it.
+    /// The placement record walks: its `0x40` text and its `0x134` script land
+    /// where the retail copy measures them, so the `u16` at `+0xE8` is priced.
     #[test]
-    fn the_decoded_sub_list_grammars_walk_inside_a_record() {
-        let section = section(&one_record("マップ", [1, 0, 1, 0, 0, 0]));
+    fn a_placement_record_walks_through_its_prefix() {
+        let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &[]));
         let list = decode(&section, 0x524).expect("the fixture list decodes");
-        assert!(list.records.is_empty(), "the tail is unread, so nothing is counted");
-        let stop = list.stop.expect("the stop is named");
-        // The walk passed the three lists of the fixture (1 event, 0, 1 place)
-        // and stopped on the tail, which the fixture leaves empty.
-        assert!(stop.contains("sixth list"), "{stop}");
+        assert!(list.complete(), "{:?}", list.stop);
+        assert_eq!(list.records.len(), 1);
+        assert_eq!(list.records[0].sub_lists, [0, 0, 0, 1, 0, 0]);
+    }
+
+    /// An event's page and its command walk: the `0x1F4` type-4 body is absent,
+    /// the `0x1F5` page reads one command, and `0x579` is three words.
+    #[test]
+    fn an_event_and_its_command_walk() {
+        let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &one_event()));
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        assert!(list.complete(), "{:?}", list.stop);
+        assert_eq!(list.records.len(), 1);
+    }
+
+    /// An unpriced event type stops the walk by name.
+    #[test]
+    fn an_unpriced_event_type_stops_by_name() {
+        // Type `0xC8` is not in `0x489A20`'s arms.
+        let mut event = words(&[1, 0, 0xC8, 1]);
+        event.extend_from_slice(&words(&[0, 0, 0, 0, 0, 0, 0]));
+        let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &event));
+        let error = decode(&section, 0x524).expect_err("0xC8 is not priced");
+        let text = format!("{error:#}");
+        assert!(text.contains("0x1f4"), "{text}");
+        assert!(text.contains("0xc8"), "{text}");
+        assert!(text.contains(SATD_MAP_LIST), "{text}");
+    }
+
+    /// An unpriced command type stops the walk by name.
+    #[test]
+    fn an_unpriced_command_type_stops_by_name() {
+        let mut event = one_event();
+        // The command type word sits after the list count and the three header
+        // words: index, type, +0x10.
+        let at = 4 + 12 + 8 + 4 + 8 + 4;
+        event[at..at + 4].copy_from_slice(&0x2710u32.to_le_bytes());
+        let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &event));
+        let error = decode(&section, 0x524).expect_err("0x2710 is not a command body");
+        let text = format!("{error:#}");
+        assert!(text.contains("command"), "{text}");
+        assert!(text.contains("0x2710"), "{text}");
+        assert!(text.contains(SATD_MAP_LIST), "{text}");
+    }
+
+    /// A record class the tables do not name is refused with its number.
+    #[test]
+    fn an_unpriced_record_class_stops_by_name() {
+        let mut body = words(&[1, 5, 1, 1, 0]); // count, index, 1x1, no regions
+        body.extend_from_slice(&[0u8; 16 + 4 + 8 + 8 + TRANSFORM_BYTES]);
+        body.extend_from_slice(&[0u8; 8]); // the two cell arrays of a 1x1 map
+        push_text(&mut body, "");
+        push_text(&mut body, "");
+        body.extend_from_slice(&words(&[0, 0]));
+        push_text(&mut body, "map");
+        push_text(&mut body, "");
+        body.extend_from_slice(&words(&[0x2710, 0, 0, 0, 0, 0]));
+        body.extend_from_slice(&words(&[1, 0])); // one record of the unpriced class
+        let section = section(&body);
+        let error = decode(&section, 0x524).expect_err("0x2710 is not priced");
+        let text = format!("{error:#}");
+        assert!(text.contains("0x2710"), "{text}");
+        assert!(text.contains(SATD_MAP_LIST), "{text}");
     }
 
     /// A truncated section fails by name instead of reading past its end.
@@ -499,14 +1380,14 @@ mod tests {
     fn a_short_section_fails_by_name() {
         let section = section(&1u32.to_le_bytes());
         let error = decode(&section, 0x524).expect_err("the record is truncated");
-        assert!(error.to_string().contains("before record index"), "{error}");
+        assert!(error.to_string().contains("before map width"), "{error}");
     }
 
     /// A region count the fixed field cannot hold is refused, not truncated.
     #[test]
     fn an_oversized_region_count_fails_by_name() {
-        let mut body = one_record("map", [0; 6]);
-        body[16..20].copy_from_slice(&9u32.to_le_bytes());
+        let mut body = one_record("map", [0; 6], &[]);
+        body[8..12].copy_from_slice(&9u32.to_le_bytes());
         let section = section(&body);
         let error = decode(&section, 0x524).expect_err("nine regions do not fit 0x38 bytes");
         assert!(error.to_string().contains("region pairs"), "{error}");
@@ -515,8 +1396,29 @@ mod tests {
     /// A container tag below the editor gate is refused by name.
     #[test]
     fn an_editor_tag_is_refused_by_name() {
-        let section = section(&one_record("map", [0; 6]));
+        let section = section(&one_record("map", [0; 6], &[]));
         let error = decode(&section, 0x400).expect_err("the editor block is not modelled");
         assert!(error.to_string().contains("0x47DA60"), "{error}");
+    }
+
+    /// An odd text length is refused rather than decoded as garbage.
+    #[test]
+    fn an_odd_text_length_fails_by_name() {
+        let mut body = one_record("map", [0; 6], &[]);
+        // The tile text `+0x28C` sits right after the two cell arrays.
+        let at = 4 + 4 + 12 + 40 + 16 + 4 + 8 + 8 + TRANSFORM_BYTES + 2 * (2 * 3 * 4);
+        body[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
+        let section = section(&body);
+        let error = decode(&section, 0x524).expect_err("3 bytes is an odd text");
+        assert!(error.to_string().contains("odd byte length"), "{error}");
+    }
+
+    /// `record_with_index` answers only records the walk finished.
+    #[test]
+    fn the_lookup_answers_only_walked_records() {
+        let section = section(&one_record("新規マップ", [0; 6], &[]));
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        assert!(list.record_with_index(149).is_some());
+        assert!(list.record_with_index(1).is_none());
     }
 }

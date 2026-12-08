@@ -1140,21 +1140,20 @@ fn srpg_base_data_point_shop_answers_the_empty_shop() -> anyhow::Result<()> {
 }
 
 #[test]
-fn srpg_base_data_map_list_refuses_by_name() -> anyhow::Result<()> {
+fn srpg_base_data_map_list_refuses_without_a_section() -> anyhow::Result<()> {
     // `singleton\singleton-rendercontrol.js:1274/1285` reads
     // `root.getBaseData().getMapList()` and then `list.getDataFromId(mapId)` /
     // `mapInfo.getName()`. The list is project `+0xA0`, a class-`0x190`
     // `loadDataList` (`0x494CE0` -> `0x48F120`), the record is the `0x320`-byte
     // object of factory case `0x48D7D7` (ctor `0x47F270`) and its loader is
-    // `0x47FA80`. The list starts at the data section's hand-off cursor and its
-    // count is measured (`crate::map_list`); the record walk stops at the
-    // class-0 placement records, so the member refuses by name for the table
-    // (`SATD-srpgstudio-scene-table`).
+    // `0x47FA80`. Without a decrypted section there is no list to answer, so the
+    // member refuses by name; `srpg_map_list_answers_walked_records` covers the
+    // decoded path.
     let mut ctx = Context::default();
     let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
     let error = call_script_method(base, "getMapList", &[], &mut ctx)
-        .expect_err("the project map list's records are not walked");
+        .expect_err("the project map list is not decoded without a section");
     let message = error.to_string();
     assert!(message.contains("getMapList"), "{message}");
     assert!(
@@ -1166,6 +1165,79 @@ fn srpg_base_data_map_list_refuses_by_name() -> anyhow::Result<()> {
         message.contains("read only after the data section is decrypted"),
         "{message}"
     );
+    Ok(())
+}
+
+#[test]
+fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
+    // A list whose walk finished two records: the member answers the list and
+    // `getDataFromId` answers each record; an id the walk did not reach fails by
+    // name, because `0x45A730` would have compared it against every record's `+8`.
+    let list = crysirror_srpgstudio::map_list::MapList {
+        at: 0x14,
+        count: 169,
+        records: vec![
+            crysirror_srpgstudio::map_list::MapRecord {
+                index: 149,
+                width: 20,
+                height: 15,
+                regions: 5,
+                tile_text: String::new(),
+                tile_note: String::new(),
+                kind: 0,
+                style: 0x20000,
+                name: "新規マップ".to_string(),
+                description: String::new(),
+                sub_lists: [3, 3, 1, 0, 0, 0],
+                end: 0x136C,
+            },
+            crysirror_srpgstudio::map_list::MapRecord {
+                index: 90,
+                width: 26,
+                height: 22,
+                regions: 0,
+                tile_text: "南中学校前".to_string(),
+                tile_note: String::new(),
+                kind: 0,
+                style: 0x20000,
+                name: "異星の守護者".to_string(),
+                description: String::new(),
+                sub_lists: [4, 4, 1, 0, 0, 0],
+                end: 0x2000,
+            },
+        ],
+        stop: Some("map record 3 of 169 at 0x2000: a named stop".to_string()),
+        stop_at: 0x2000,
+    };
+    let decoded = Ok(list);
+    let mut ctx = Context::default();
+    let value = crysirror_srpgstudio::script_js::base_data(&[], Some(&decoded), &mut ctx)?;
+    let base = value.as_object().expect("the base-data object");
+    let returned = call_script_method(base, "getMapList", &[], &mut ctx)
+        .expect("the walked list answers");
+    let list_object = returned.as_object().expect("the list is an object");
+    let found = call_script_method(list_object, "getDataFromId", &[149.into()], &mut ctx)
+        .expect("record 1 is walked");
+    let record = found.as_object().expect("the record is an object");
+    let name = call_script_method(record, "getName", &[], &mut ctx)?;
+    assert_eq!(
+        name.to_string(&mut ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .to_std_string_escaped(),
+        "新規マップ"
+    );
+    let width = call_script_method(record, "getWidth", &[], &mut ctx)?;
+    assert_eq!(
+        width
+            .to_number(&mut ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))?,
+        20.0
+    );
+    let error = call_script_method(list_object, "getDataFromId", &[1.into()], &mut ctx)
+        .expect_err("start map 1 is not among the walked records");
+    let message = error.to_string();
+    assert!(message.contains("getDataFromId(1)"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
     Ok(())
 }
 
@@ -1183,6 +1255,7 @@ fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyh
         crysirror_srpgstudio::script_js::NewGameStart {
             start_map: 1,
             rest_entry: 0,
+            ..Default::default()
         },
         &mut ctx,
     )?;
@@ -1202,6 +1275,7 @@ fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyh
         crysirror_srpgstudio::script_js::NewGameStart {
             start_map: 1,
             rest_entry: 7,
+            ..Default::default()
         },
         &mut ctx,
     )?;

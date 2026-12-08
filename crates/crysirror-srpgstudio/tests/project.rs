@@ -301,10 +301,11 @@ fn srpg_project_config_real_copy_reports_fields() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The retail map list is addressed at the section's hand-off cursor: its count
-/// is measured, and the walk names the class-0 placement list that stops it.
+/// The retail map list is addressed at the section's hand-off cursor: the count
+/// is measured, record 1 walks to its measured end `0x136C`, and the walk names
+/// the construct that stops it.
 #[test]
-fn srpg_map_list_real_copy_measures_the_count() -> anyhow::Result<()> {
+fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
         println!("skipped: SRPG_CENSUS_GAME is not set (retail map list)");
         return Ok(());
@@ -314,9 +315,13 @@ fn srpg_map_list_real_copy_measures_the_count() -> anyhow::Result<()> {
     println!("map_list_at={:#x}", list.at);
     println!("map_list_count={}", list.count);
     println!("map_list_walked={}", list.records.len());
-    if let Some(first) = list.records.first() {
-        println!("map_list_first={} {}x{}", first.index, first.width, first.height);
+    for record in list.records.iter().take(4) {
+        println!(
+            "map_list_record=index {} {}x{} regions {} name {} end {:#x}",
+            record.index, record.width, record.height, record.regions, record.name, record.end
+        );
     }
+    println!("map_list_stop_at={:#x}", list.stop_at);
     println!(
         "map_list_stop={}",
         list.stop.clone().unwrap_or_else(|| "-".to_string())
@@ -327,25 +332,36 @@ fn srpg_map_list_real_copy_measures_the_count() -> anyhow::Result<()> {
         section.cursor(),
         list.at
     );
-    anyhow::ensure!(list.count >= 1, "the retail list is not empty");
+    anyhow::ensure!(list.count == 169, "the retail list declares 169 records");
+    let first = list.records.first().expect("record 1 walks");
+    anyhow::ensure!(first.index == 149, "record 1's index is 149");
+    anyhow::ensure!(
+        (first.width, first.height) == (20, 15),
+        "record 1 is 20x15"
+    );
+    anyhow::ensure!(first.name == "新規マップ", "record 1's name is the default");
+    anyhow::ensure!(
+        first.end == 0x136C,
+        "record 1 ends where the copy measures it: {:#x}",
+        first.end
+    );
     if !list.complete() {
         let stop = list.stop.unwrap_or_default();
-        // The stop names the unread record grammar: the class-0 placement
-        // loader 0x475940, or the list tail after the sixth sub-list.
-        anyhow::ensure!(
-            stop.contains("0x475940") || stop.contains("0x47FEDC"),
-            "the stop names the unread record grammar: {stop}"
-        );
         anyhow::ensure!(
             stop.contains("SATD-srpgstudio-map-list"),
             "the stop carries its debt id: {stop}"
+        );
+        anyhow::ensure!(
+            stop.contains("map record 2"),
+            "the walk stops inside record 2, the first record it cannot finish: {stop}"
         );
     }
     Ok(())
 }
 
 /// Decrypt the retail data section (`data.dts` + `system.dat`), read only.
-fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {    let system_path = dir.join("system.dat");
+fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {
+    let system_path = dir.join("system.dat");
     let system = std::fs::read(&system_path)
         .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", system_path.display()))?;
     let material = record_material(&system)?;
@@ -358,13 +374,7 @@ fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {    let system_pat
 }
 
 /// One project UI record: `{id, image, graphics, group, display, key}`.
-fn ui_record(
-    id: u32,
-    graphics: u32,
-    group: u32,
-    display: &str,
-    key: &str,
-) -> Vec<u8> {
+fn ui_record(id: u32, graphics: u32, group: u32, display: &str, key: &str) -> Vec<u8> {
     let mut bytes = words(&[id, 0, graphics, group]);
     bytes.extend_from_slice(&text(display));
     bytes.extend_from_slice(&text(&format!("{key}\0")));

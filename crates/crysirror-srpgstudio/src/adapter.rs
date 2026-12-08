@@ -1323,10 +1323,23 @@ impl RootSurface {
             .as_ref()
             .and_then(|config| config.as_ref().ok())
             .map_or([0; 5], |config| config.tail_words);
+        // `0x45A730` compares each map record's `+8` against the id; the walk's
+        // finished records are what the member can honestly look the id up in.
+        let (map_count, map_walked, start_map_walked) = match session.map_list.as_ref() {
+            Some(Ok(list)) => (
+                list.count,
+                list.records.len(),
+                list.record_with_index(tail[2]).is_some(),
+            ),
+            _ => (0, 0, false),
+        };
         drop(session);
         let start = crate::script_js::NewGameStart {
             start_map: tail[2],
             rest_entry: tail[4],
+            start_map_walked,
+            map_count,
+            map_walked,
         };
         crate::script_js::scene_controller(base_scene, start, ctx)
     }

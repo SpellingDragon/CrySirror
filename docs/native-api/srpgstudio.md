@@ -1937,29 +1937,36 @@ times, not six counts up front. On the retail copy those six lists are
 `3/3/1/0/0/0` and they end at `0xA9E`, where the class-`0` placement lists
 (`+0x22C`, `+0x234`, `+0x298`) and the `0x1F4`×6, `0x192`, `0x197` run follows
 (`0x47FEDC`) — so `0xA9E` is the measured end of the decoded part of record 1.
-`src/map_list.rs` reproduces that decode and refuses by name at the first
-class-`0` list or at the unread tail. The class-`0` record (`0x475940`, vtable `0x4E1800` slot 2)
-reads a `0x50`-byte block, `0x28`/`8`-byte skips, the `0x429`/`0x46B` gated
-words and two texts before its own `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/`0x9CC`
-lists, so the retail map table needs that grammar before `getMapList` can
-answer records or `newGame` can read start map `1`.
+`src/map_list.rs` reproduces that decode **and the class-`0` record**; the port
+now walks record 1 to its measured end (§"The class-`0` prefix" below). The
+class-`0` record (`0x475940`, vtable `0x4E1800` slot 2) reads a `0x50`-byte
+block, a `0x28`-byte block, the `0x429`/`0x46B` gated words and two texts before
+its own `0x9C6`/`0x1F4`/`0x194`/`0x27010`/`0xD3`/`0x9CC` lists, and `getMapList`
+answers the records the walk finished; `newGame` looks start map `1` up in that
+same set and names the lookup when the id is not in it.
 
 ### Behaviour evidence
 
-- Synthetic: `src/map_list.rs` `the_map_list_starts_at_the_handoff_cursor`,
-  `the_count_and_the_first_record_decode` (count, index, `2x3`, name, the six
-  counts, and the class-`0` stop naming `0x475940`),
-  `a_list_without_placement_records_walks_complete` (the `0x196`/`0xCE`
-  grammars walk when no class-`0` list is non-empty),
-  `a_short_section_fails_by_name`, `an_oversized_region_count_fails_by_name`,
-  `an_editor_tag_is_refused_by_name`.
-- Synthetic: `tests/host_api.rs` `srpg_base_data_map_list_refuses_by_name` — the
-  member fails by name through `SATD-srpgstudio-scene-table`, naming project
-  `+0xA0` and the unread table.
+- Synthetic: `src/map_list.rs` `the_map_list_starts_at_the_handoff_cursor` (the
+  count sits at `0x14`), `a_list_without_placement_records_walks_complete` (the
+  `0x196`/`0xCE` grammars and the tail walk, with the record counted),
+  `a_placement_record_walks_through_its_prefix` (the `u16` at `+0xE8` keeps the
+  stream off the four-byte grid), `an_event_and_its_command_walk` (the `0x1F4`
+  type-4 body, the `0x1F5` page and the `0x579` command), and the named stops:
+  `an_unpriced_event_type_stops_by_name`,
+  `an_unpriced_command_type_stops_by_name`,
+  `an_unpriced_record_class_stops_by_name`, `a_short_section_fails_by_name`,
+  `an_oversized_region_count_fails_by_name`, `an_editor_tag_is_refused_by_name`,
+  `an_odd_text_length_fails_by_name`, `the_lookup_answers_only_walked_records`.
+- Synthetic: `tests/host_api.rs` `srpg_map_list_answers_walked_records` — the
+  member answers the list and `getDataFromId` answers a walked record's name and
+  width, while an id the walk did not reach fails by name; the
+  `..._refuses_without_a_section` case keeps the undecoded path named.
 - Retail (`SRPG_CENSUS_GAME`): `tests/project.rs`
-  `srpg_map_list_real_copy_measures_the_count` prints `map_list_at`,
-  `map_list_count`, `map_list_walked` and `map_list_stop`, and requires the walk
-  stop to name `0x475940`.
+  `srpg_map_list_real_copy_walks_record_one` prints `map_list_at`,
+  `map_list_count`, `map_list_walked`, each record's end and `map_list_stop`,
+  and requires count `169`, record 1 (`149`, `20x15`, `新規マップ`) to end at
+  `0x136C`.
 - Retail: the title transition test keeps `title_enter_frames=91` and its fill
   ramp; its first stop line keeps `SceneController.newGame is Open`.
 
@@ -2333,3 +2340,80 @@ words), `0x644` (one word, `0xC` bytes, two words). Record 2 stops at
 `0x42D6` on type `0x3EA` (`0x488A70`: five words, an `n*4` blob, seven words
 with two tag gates, and two nested class loads) — the next leaf's first item,
 not a boundary error. `169` records still need the remaining command classes.
+
+## The record-class table, and record 1's end reproduced in the port (2026-12-10)
+
+Appended by the map-list port leaf. Same copy (`game.exe` 1.316, data.dts tag
+`0x524`), read-only. The port now carries the whole documented grammar, and its
+walk reproduces the measured end of record 1 (`0x136C`).
+
+### Two id spaces, one number
+
+`0x48F120` builds its container through `0x45D7C0`, which resolves the class in
+the **general object factory** `0x48D7D7`; a command object is built by the
+**command factory** `0x4857E0`. The two id spaces overlap, so one number can
+name two objects. `0x1F7` is the case that matters here:
+
+| Where | Vtable | Slot 2 (load) | Reads |
+| --- | ---: | ---: | --- |
+| list element `0x1F7` (general factory) | `0x4E1560` | `0x47D3C0` | two words — the `0x197` grammar |
+| command type `0x1F7` (command factory) | `0x4E2140` | `0x487660` | three `0x1F7` lists |
+
+`0x48A800`'s bit `0x2` arm (`0x48A9D6..0x48A9FC`) builds the *command* object, so
+the three lists it reads have `0x1F7` **elements** of the `0x197` grammar: an
+index plus two words, twelve bytes. Reading them as three more `0x1F7` commands
+recurses without end. The other classes resolve one-to-one:
+
+| Class | Vtable | Load |
+| ---: | ---: | ---: |
+| `0x190` | `0x4E1350` | `0x47FA80` |
+| `0x191` | `0x4E1200` | `0x482030` |
+| `0x192` | `0x4E2068` | `0x482730` |
+| `0x193` | `0x4E1D6C` | `0x4827A0` |
+| `0x194` | `0x4E1CDC` | `0x482E00` |
+| `0x195` | `0x4E1518` | `0x482120` |
+| `0x196` | `0x4E1620` | `0x47DD70` |
+| `0x197` | `0x4E17B8` | `0x47D3C0` |
+| `0xCE` | `0x4E2338` | `0x482690` |
+| `0x9C6` | `0x4E18FC` | `0x47DDF0` |
+| `0x9CC` | `0x4E1E2C` | `0x484370` |
+| `0x1F4` | `0x4E195C` | `0x489A20` |
+| `0x1F5` | `0x4E1F18` | `0x48A760` |
+| `0x1F6` | `0x4E1944` | `0x4856D0` |
+| `0x1FA` | `0x4E1C94` | `0x482A40` |
+| `0x1FE` | `0x4E1CAC` | `0x4828C0` |
+| `0x3EA` (command) | `0x4E1C1C` | `0x481410` |
+
+### The `0x1F4` type-`0` body has no `8`-byte skip
+
+`0x489C06..0x489C29` reads two words, then **one** word `+0x28`; the earlier
+"two words, skip `8` + one word" priced twelve bytes where the copy carries
+eight. With that fixed the event at `0xABA` still ends at `0xB20`, so record 1
+does not move; the type-`0` arm only appears in record 2's events.
+
+### The `0x3EA` command, exactly
+
+`0x488A70`, at tag `0x524`: `+0xC`, `+0x10`, `+0x14`, `+0x18`, `+0x1C` (five
+words), then a blob of `(+0x1C)*4` bytes copied through `0x49F770`; then `+0x2C`,
+`+0x24`, tag `>= 0x47F` `+0x28`; then `+0x30`, `+0x40`, `+0x44`; tag `>= 0x431`
+`+0x48`, `+0x4C` and `0x10` bytes; then, when `+0x44` is `1`, a nested `0x3E8`
+body (`0x4E1578`, seven words); then one word that, when set, selects a nested
+`0x3E9` body (`0x4E2350`); then tag `>= 0x503` `+0x60`.
+
+### Measured on this copy, with the port
+
+| Offset | Fact |
+| --- | --- |
+| `0x136C` | record 1 ends; the port's walk reports `map_list_record=index 149 20x15 regions 5 name 新規マップ end 0x136c` |
+| `0x2696`, `0x2876` | record 2's first two placement records, each named `鳥型` at `+0x40` |
+| `0x42CA` | the `0x3EA` command the previous leaf stopped on; its body starts `0x42D6` |
+| `0x43AA` | the walk's current stop: the `0x1FA` record's `0x9C6` list count does not decode there |
+
+### What stays open
+
+Record 2's placement records and its event commands are read from `0x2696` on,
+but the walk still stops inside the map tail's event list (`0x4202`, six events;
+the event at `0x4206` carries a twenty-four command page). The `0x1FA` record at
+`0x4312` and the `0x1F9`/`0x1FC` list classes remain unread, and the port refuses
+at them by number (`SATD-srpgstudio-map-list`) instead of answering a record it
+did not finish.
