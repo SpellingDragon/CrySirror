@@ -2108,7 +2108,8 @@ fn artemis_used_surface_contract_complete() {
         "@", "call", "calllua", "exit", "flip", "if", "jump", "lyc", "lydel", "lyprop",
         "lytweendel", "return", "seplay", "sestop", "stop", "wait",
     ];
-    let open_tags = ["dialog", "reset", "tag"];
+    let unsupported_tags = ["dialog", "load"];
+    let open_tags = ["reset", "tag"];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
         "setEventHandler", "setFlickSensitivity", "setMagicPath", "setTagFilter",
@@ -2129,7 +2130,7 @@ fn artemis_used_surface_contract_complete() {
             .unwrap_or_else(|| panic!("`{}` has no inventory row", used.name));
         let expected = match used.namespace {
             Namespace::Tag if handled_tags.contains(&used.name) => State::Handled,
-            Namespace::Tag if used.name == "load" => State::Unsupported,
+            Namespace::Tag if unsupported_tags.contains(&used.name) => State::Unsupported,
             Namespace::Tag if open_tags.contains(&used.name) => State::Open,
             Namespace::Method if handled_methods.contains(&used.name) => State::Handled,
             Namespace::Method if open_methods.contains(&used.name) => State::Open,
@@ -2179,10 +2180,16 @@ fn artemis_used_surface_contract_complete() {
         }
     }
 
-    // Every Open used tag names what is missing, so a caller sees the gap.
-    for name in ["dialog", "reset", "tag"] {
+    // Every Open used tag names what is missing, so a caller sees the gap, and
+    // every refused one names the boundary it keeps.
+    for name in ["reset", "tag"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
+        assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
+    }
+    for name in ["dialog"] {
+        let row = inventory.find(Namespace::Tag, name).expect(name);
+        assert_eq!(row.entry.route.state(), State::Unsupported, "`{name}`");
         assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
     }
 
@@ -2310,6 +2317,56 @@ fn artemis_framework_helpers_are_lua_side() {
                 "the live census reports `{name}` natively"
             );
         }
+    }
+}
+
+/// The five inventory rows the Ω batch moved from Open to a decided refusal
+/// each cite the handler body that makes the refusal, and driving the tag
+/// answers that reason.
+///
+/// The negative anchor is the point: a refusal is only honest if the call
+/// fails visibly and names the handler, so a later widening has to change this
+/// table instead of slipping a silent no-op in.
+#[test]
+fn artemis_decided_refusals_name_their_handler() {
+    let inventory = host_map::Inventory::build();
+    let rows = [
+        ("goto", "0x157230"),
+        ("dialog", "0x1590d0"),
+        ("lydrag", "0x16b940"),
+        ("lyedit", "0x16ba90"),
+        ("file", "0x17d550"),
+    ];
+    for (name, handler) in rows {
+        let row = inventory
+            .find(Namespace::Tag, name)
+            .unwrap_or_else(|| panic!("`{name}` has no inventory row"));
+        assert_eq!(row.entry.route.state(), State::Unsupported, "`{name}`");
+        let reason = row.entry.route.reason().unwrap_or_default();
+        assert!(
+            reason.contains(handler),
+            "`{name}` refuses without citing {handler}: {reason}"
+        );
+
+        let script = queued_boot(&format!("e:tag{{\"{name}\", id=\"1\"}}"));
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        let text = drain_to_stop(&mut machine, &mut host);
+        assert!(text.contains(name), "{name}: {text}");
+        assert!(text.contains("is unsupported"), "{name}: {text}");
+        assert!(text.contains(handler), "{name}: {text}");
+    }
+
+    // The four rows still Open keep a reason that names what is missing; none
+    // of them is a bare "not established" any more.
+    for name in ["lyrename", "reset", "rt", "tweenset"] {
+        let row = inventory.find(Namespace::Tag, name).expect(name);
+        assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
+        let reason = row.entry.route.reason().unwrap_or_default();
+        assert!(
+            reason.contains("handler 0x1"),
+            "`{name}` does not name its handler: {reason}"
+        );
     }
 }
 
@@ -4261,9 +4318,9 @@ fn artemis_rp_follows_the_writebacklog_flag() {
     assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
 }
 
-/// `dialog` stays a named Open row; the batch-4 text family `print`/`ruby`/
-/// `/ruby` is dispatched through the message container records and publishes
-/// through the shared `TextRun` surface.
+/// `dialog` is a decided refusal (no modal dialog surface); the batch-4 text
+/// family `print`/`ruby`/`/ruby` is dispatched through the message container
+/// records and publishes through the shared `TextRun` surface.
 #[test]
 fn artemis_message_text_rows_follow_the_batch4_contract() {
     for (tag, handler) in [("dialog", "0x1590d0")] {
@@ -4272,7 +4329,7 @@ fn artemis_message_text_rows_follow_the_batch4_contract() {
         let mut host = host();
         let text = drain_to_stop(&mut machine, &mut host);
         assert!(text.contains(tag), "{tag}: {text}");
-        assert!(text.contains("is Open"), "{tag}: {text}");
+        assert!(text.contains("is unsupported"), "{tag}: {text}");
         assert!(text.contains(handler), "{tag}: {text}");
     }
     let inventory = host_map::Inventory::build();

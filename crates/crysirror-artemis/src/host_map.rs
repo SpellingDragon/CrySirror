@@ -214,7 +214,13 @@ impl Inventory {
 /// bound, not the accepted command set.
 pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "backlog", route: Route::Control },
-    Entry { name: "goto", route: Route::Open("`goto` vs `jump` distinction not established") },
+    // The native `goto` (handler 0x157230) is unreachable from the framework
+    // path: every one of its four corpus call sites is a stream command, and
+    // `tags.goto` (`system/extend/script.lua:109`) consumes it with an
+    // unconditional `1` after running `gotoScript` (`DUAL_PRECEDENCE`). A
+    // queued `goto` has no producer in the corpus, so the body stays a refusal
+    // rather than an unverified implementation.
+    Entry { name: "goto", route: Route::Unsupported("shadowed by the framework's own `tags.goto` (system/extend/script.lua:109 returns 1 unconditionally); the native body 0x157230 is unreachable from the framework path and no corpus site queues `goto`") },
     Entry { name: "tag", route: Route::Open("native `tag` vs `e:tag` relationship not established") },
     Entry { name: "stop", route: Route::Control },
     Entry { name: "jump", route: Route::Control },
@@ -226,7 +232,13 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "debug", route: Route::Open("the debug channel sink is not established: handler 0x158430 writes to the native debug console") },
     Entry { name: "debugprint", route: Route::Open("debug channel semantics not established") },
     Entry { name: "debugreload", route: Route::Open("debug channel semantics not established") },
-    Entry { name: "dialog", route: Route::Open("the handler (RVA 0x1590d0) reads `varname`/`textfield`/`textfieldsize`/`message`/`title` and builds a native text-field dialog through the window object; HostServices publishes no modal dialog surface") },
+    // Handler 0x1590d0 reads exactly five literals -- `varname` (0x7de?), `textfield`,
+    // `textfieldsize`, `message`, `title` -- and builds a native text-field
+    // dialog through the window object. The two corpus sites are notifications
+    // (`system/init.lua:149`, `system/ui/title.lua:191`) that pass `title` and
+    // `message` only. `HostServices` publishes no modal dialog surface, so the
+    // refused capability is the dialog itself, not the attribute vocabulary.
+    Entry { name: "dialog", route: Route::Unsupported("handler 0x1590d0 builds a modal text-field dialog (attributes `varname`, `textfield`, `textfieldsize`, `message`, `title`); HostServices publishes no modal dialog surface") },
     Entry { name: "caption", route: Route::Control },
     Entry { name: "statusbar", route: Route::Control },
     Entry { name: "openbrowser", route: Route::Unsupported("external browser process") },
@@ -238,12 +250,19 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "save", route: Route::ClientSave },
     Entry { name: "load", route: Route::Save },
     Entry { name: "unison", route: Route::Open("native input-wait grammar not established") },
-    Entry { name: "reset", route: Route::Open("native reset semantics not established") },
+    // Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute. It builds an
+    // empty std::string, calls `0x14dcb0` (which loads the engine's `ini.Boot`
+    // record through 0x527a80), then `[engine+0x74]` through 0x1cd3c0(0, 1)
+    // and `[engine+0x64]` through vtable +0x1c.
+    Entry { name: "reset", route: Route::Open("handler 0x15afe0 reads no attribute and calls three engine resets: 0x14dcb0 reloads the `ini.Boot` record, `[engine+0x74]` runs 0x1cd3c0(0, 1) and `[engine+0x64]` runs vtable +0x1c. What each reset owns is not isolated, so the adapter has no destination") },
     Entry { name: "slider", route: Route::Open("UI widget model not established") },
     Entry { name: "uidel", route: Route::Open("UI widget model not established") },
     Entry { name: "@", route: Route::Input },
     Entry { name: "wait", route: Route::Input },
-    Entry { name: "rt", route: Route::Open("real-time wait grammar not established") },
+    // Handler 0x15d3a0 (0x200 bytes) reads `omitblankline` (0x7de4c4) only,
+    // compares its value with `"0"` (0x7d7f1c) and calls `[engine+0x10]+0x5c`
+    // through vtable +0xd4 with one boolean.
+    Entry { name: "rt", route: Route::Open("handler 0x15d3a0 reads `omitblankline` (0x7de4c4), compares it with `\"0\"` and calls the object at `[engine+0x10]+0x5c` through vtable +0xd4 with one boolean; that method's effect is not isolated") },
     Entry { name: "scein", route: Route::Unsupported("PS Vita SCE platform API") },
     Entry { name: "sceout", route: Route::Unsupported("PS Vita SCE platform API") },
     Entry { name: "fontdefault", route: Route::Open("default-face binding not established") },
@@ -276,7 +295,10 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "exec", route: Route::Control },
     Entry { name: "lyc", route: Route::Layer },
     Entry { name: "lydel", route: Route::Layer },
-    Entry { name: "lyrename", route: Route::Open("attribute naming the new layer id not established") },
+    // Handler 0x168000 reads `id` (0x7de38c) and `to` (0x7de?), resolves the
+    // id through the layer-tree walk (vtable +0xa0, the same walk `lyprop`
+    // uses) and reports a miss through 0x7dea68.
+    Entry { name: "lyrename", route: Route::Open("handler 0x168000 reads `id` and `to`, resolves `id` through the layer-tree walk (vtable +0xa0) and builds the new name from the old one; whether the tree node or only its id string is rewritten is not isolated, and the only corpus site is commented out (system/extend/image_sys.lua:63)") },
     Entry { name: "lyprop", route: Route::Layer },
     Entry { name: "lyshader", route: Route::Unsupported("D3DX9 custom shader profile has no shared shader path") },
     // The layer form of the `seton*` family: registers a Lua handler name per
@@ -284,8 +306,16 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // screen parks on `[stop]`, so the registrations have to survive the
     // queue drain that now runs before the stream advances.
     Entry { name: "lyevent", route: Route::Control },
-    Entry { name: "lydrag", route: Route::Open("native editor model not established") },
-    Entry { name: "lyedit", route: Route::Open("native editor model not established") },
+    // Handler 0x16b940 (0x150 bytes) reads `id` only, resolves the node through
+    // the tree walk (vtable `+0xa0`) and calls the node's own `+0x88` method;
+    // both corpus sites are commented out (`system/adv/button.lua:496,590`).
+    Entry { name: "lydrag", route: Route::Unsupported("handler 0x16b940 resolves `id` and calls the node method at vtable +0x88 (the native editor's drag handle); the adapter has no pointer-drag editor surface, and both corpus sites are commented out") },
+    // Handler 0x16ba90 (0x310 bytes) reads `id` itself and hands the whole tag
+    // map to the node's vtable `+0x110` method; the caller's `mode`
+    // (`add`/`multiply`/`negative`) and `color` are that method's own keys
+    // (`system/adv/image.lua:284-286`). The shared scene publishes a sprite
+    // with one multiply tint, so no compositing mode has a destination.
+    Entry { name: "lyedit", route: Route::Unsupported("handler 0x16ba90 reads `id` and hands the tag map to the node method at vtable +0x110, which consumes `mode` (add/multiply/negative) and `color`; the shared sprite carries one multiply tint, so no blend-mode or layer-colour destination exists") },
     Entry { name: "lysave", route: Route::Capture },
     // The tween pair: `lytween` starts one record on the layer and
     // `lytweendel` removes the records of one id (handlers 0x16c600 and
@@ -295,7 +325,10 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // two modelled curves are in `vm::Tween`.
     Entry { name: "lytween", route: Route::Layer },
     Entry { name: "lytweendel", route: Route::Layer },
-    Entry { name: "tweenset", route: Route::Open("tween model has no shared mapping yet") },
+    // Handler 0x16f140 (0xc0 bytes) reads no attribute: when
+    // `[engine+0x3608]` is null it allocates a 0x18-byte record with vtable
+    // 0x7d734c and an empty list sentinel, then stores it.
+    Entry { name: "tweenset", route: Route::Open("handler 0x16f140 reads no attribute and lazily builds the engine's tween-set record at `[engine+0x3608]` (0x18 bytes, vtable 0x7d734c, list sentinel); which tags join the set and when it is applied is not isolated") },
     Entry { name: "/tweenset", route: Route::Open("tween model has no shared mapping yet") },
     // The animation pair. `anime` (RVA 0x16f560) builds one frame timeline per
     // id and submits nothing, so its state is adapter-side
@@ -370,7 +403,12 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "if", route: Route::Control },
     Entry { name: "elseif", route: Route::Control },
     Entry { name: "loop", route: Route::Open("`loop` grammar not established") },
-    Entry { name: "file", route: Route::Open("script-file switching by a native tag not established") },
+    // Handler 0x17d550 (0x690 bytes) dispatches on `command`: `copy` reads
+    // `src`/`dst`, `delete` reads `target`, and a third arm clears a cache.
+    // The two corpus sites are `delete` (`system/adv/fileio.lua:91,276`).
+    // Writing or deleting under the game install is outside the service
+    // contract -- the adapter's only write authority is `ClientStorage`.
+    Entry { name: "file", route: Route::Unsupported("handler 0x17d550 dispatches on `command`: `copy` (`src`, `dst`), `delete` (`target`), cache clear; the corpus uses `delete` only (system/adv/fileio.lua:91,276), and deleting under the game install is outside the service contract -- ClientStorage is the only write authority") },
     Entry { name: "httpget", route: Route::Unsupported("network request") },
     Entry { name: "httppost", route: Route::Unsupported("network request") },
     Entry { name: "purchase", route: Route::Unsupported("storefront platform service") },
