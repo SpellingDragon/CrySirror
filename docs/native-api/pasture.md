@@ -196,7 +196,13 @@ quad `0x76830`/`0x76a14` = client `882..1172`, `y = 254 + 85i +- 13` from
 (`push edi` at `0x44623`, segment `i + 3`, quad `0x3ed1999a`/`0x3f4ccccd` =
 client `902..1152`, `y = 238 + 85i +- 30` from `0x476d48`/`0x476b54`); the
 ribbon is queued first, is 20 px wider than the label on each side, and both
-are drawn 1:1 (290x26 and 250x60). The only time-driven frame in the boot
+are drawn 1:1 (290x26 and 250x60) as straight-alpha sprites: the label segments
+carry their own alpha holes (`pic/title.tad` segment 3 is 250x60 with 11
+transparent columns per side, rows 0..4 and 54..59 empty and interior holes in
+every covered row), so the ribbon stays visible through the label's band - 3,498
+of its 3,914 alpha pixels for item 0, against 0 if the label were a filled quad -
+and only a port that flattened that channel could make the selection band read
+as two flanks. The only time-driven frame in the boot
 chain is
 the logo fade of states 1/2 (alpha `0xc4bec8c` stepped +-3/+-5 at `0x410d7`
 and `0x4129c`), which ends at the terminal store `0x41341` before mode 1 is

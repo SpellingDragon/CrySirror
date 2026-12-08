@@ -48,6 +48,14 @@
 //! (`0x438f47`–`0x438f69`) never appears and the injection is invisible to the
 //! game.
 //!
+//! That `PtInRect` jump is the *poll's* rule, and a phone has no cursor to pass
+//! it: the host reports an untouched pointer as `[-1, -1]` (`Viewport::pointer`
+//! outside the letterboxed presentation), which is outside the 1280x720 canvas,
+//! so a pointer-gated key read never runs there. The delivery bits have no
+//! native poll site to be skipped by that jump, so [`InputMap::sample`] reads
+//! them outside the gate; the measured sites keep the previous latch the jump
+//! leaves them, which is the native behaviour and stays pinned by test.
+//!
 //! The window, event loop and device stay in `crysirror-host`; this module only
 //! turns the host's held bits and client-space pointer into the poll results the
 //! native tick would have computed. Focus is the host's fact, not a second latch
@@ -123,6 +131,19 @@ pub fn map_key(vk: u32) -> Result<u64> {
     })
 }
 
+/// The host bits the 15 measured poll sites can raise.
+///
+/// The `PtInRect` jump skips those reads only; this mask is what the latches
+/// keep across such a frame, so a bit the program never polls cannot be carried
+/// through one.
+fn polled_mask() -> Result<u64> {
+    let mut mask = 0;
+    for site in POLL_SITES {
+        mask |= map_key(site.vk)?;
+    }
+    Ok(mask)
+}
+
 /// Host bits the port reads on top of [`POLL_SITES`], with no native source.
 ///
 /// The measured inventory is the program's whole key surface: no arrow, ESC,
@@ -167,10 +188,13 @@ pub fn back_pressed(input: &InputFrame) -> bool {
 pub struct SampledInput {
     /// Client-space pointer, kept even when it leaves the canvas.
     pub pointer: [i32; 2],
-    /// `PtInRect` result; keys are only polled while this is true.
+    /// `PtInRect` result; the measured poll sites are only read while this is
+    /// true.
     pub inside: bool,
-    /// Latched held mask: the last accepted poll, plus any press this frame
-    /// carried without its held bit (the one-frame latch in [`InputMap::sample`]).
+    /// Latched held mask: the last accepted poll of the measured sites, plus
+    /// any press this frame carried without its held bit (the one-frame latch
+    /// in [`InputMap::sample`]). The delivery bits are read on every frame, so
+    /// they appear here whether or not the pointer is inside the canvas.
     pub down: u64,
     /// Keys held now that were not held at the previous accepted poll.
     pub pressed: u64,
@@ -197,34 +221,31 @@ impl InputMap {
     /// key sites only while the pointer is inside the client extent.
     ///
     /// Outside that extent the native body jumps over every read (`je` at
-    /// `0x25bb5`), leaving the latches at their previous value. The sample
-    /// therefore reports the last accepted mask with no edges, never an
-    /// all-zero release.
+    /// `0x25bb5`), leaving the latches at their previous value, so the measured
+    /// sites report their last accepted mask with no edges. The delivery bits
+    /// are not read at those sites: the phone's parked pointer is outside this
+    /// canvas (module doc), and gating them there dropped every D-pad press the
+    /// delivery frame sends before the first touch.
     pub fn sample(&mut self, input: &InputFrame) -> Result<SampledInput> {
         let pointer = [input.pointer_x, input.pointer_y];
         let inside = (0..CANVAS[0]).contains(&input.pointer_x)
             && (0..CANVAS[1]).contains(&input.pointer_y);
-        if !inside {
-            return Ok(SampledInput {
-                pointer,
-                inside,
-                down: self.previous_down,
-                pressed: 0,
-                released: 0,
-            });
-        }
         let mut down = 0;
         let mut host_pressed = 0;
-        for site in POLL_SITES {
-            let bit = map_key(site.vk)?;
-            if input.buttons_down & bit != 0 {
-                down |= bit;
+        if inside {
+            for site in POLL_SITES {
+                let bit = map_key(site.vk)?;
+                if input.buttons_down & bit != 0 {
+                    down |= bit;
+                }
+                // The host reports the press edge for clicks that end inside one
+                // tick; the native poll latch alone would drop such a tap.
+                if input.buttons_pressed & bit != 0 {
+                    host_pressed |= bit;
+                }
             }
-            // The host reports the press edge for clicks that end inside one
-            // tick; the native poll latch alone would drop such a tap.
-            if input.buttons_pressed & bit != 0 {
-                host_pressed |= bit;
-            }
+        } else {
+            down |= self.previous_down & polled_mask()?;
         }
         for bit in DELIVERY_KEYS {
             if input.buttons_down & bit != 0 {

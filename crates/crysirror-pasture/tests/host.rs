@@ -339,6 +339,80 @@ fn test_unmapped_bits_and_held_directions_do_not_move_the_sample() {
 }
 
 #[test]
+fn test_parked_pointer_delivers_the_port_keys_and_keeps_the_native_gate() {
+    // The delivery frame's D-pad arrives before the phone's first touch, and an
+    // untouched pointer is the host's outside sentinel: the presentation
+    // letterboxes 1280x720 into the device surface, so `Viewport::pointer`
+    // reports `[-1, -1]`. The device round of the four-plane sequence showed
+    // the title frame byte-identical across all four keys because the sample
+    // dropped them at the native `PtInRect` jump (`0x25bb5`, the pointer is
+    // first inside for a *touch*, which is why the taps worked).
+    let parked = at(-1, -1);
+    let mut map = input::InputMap::new();
+    for bit in input::DELIVERY_KEYS {
+        let tapped = InputFrame {
+            buttons_pressed: bit,
+            ..parked
+        };
+        let press = map.sample(&tapped).unwrap();
+        assert!(!press.inside, "the parked pointer is outside the canvas");
+        assert_eq!(
+            (press.down, press.pressed),
+            (bit, bit),
+            "delivery bit {bit:#x} is sampled at a parked pointer"
+        );
+        let release = map.sample(&parked).unwrap();
+        assert_eq!(
+            (release.down, release.released),
+            (0, bit),
+            "{bit:#x} is a one-frame press there too"
+        );
+    }
+
+    // Negative anchor: the 15 measured poll sites keep the native rule. The
+    // jump skips those reads, so a press at a parked pointer moves nothing.
+    for bit in [buttons::MOUSE_LEFT, buttons::MOUSE_RIGHT, buttons::CTRL] {
+        let mut gated = input::InputMap::new();
+        let press = gated
+            .sample(&InputFrame {
+                buttons_pressed: bit,
+                ..parked
+            })
+            .unwrap();
+        assert_eq!(
+            (press.down, press.pressed, press.released),
+            (0, 0, 0),
+            "poll-site bit {bit:#x} stays behind the native gate"
+        );
+    }
+
+    // And a held poll-site bit keeps its latch across the jump: the native body
+    // leaves the value alone rather than reporting a release.
+    let mut latched = input::InputMap::new();
+    let held = InputFrame {
+        buttons_down: buttons::CTRL,
+        ..at(640, 360)
+    };
+    assert_eq!(latched.sample(&held).unwrap().pressed, buttons::CTRL);
+    let kept = latched
+        .sample(&InputFrame {
+            buttons_down: buttons::CTRL,
+            ..parked
+        })
+        .unwrap();
+    assert_eq!(
+        (kept.down, kept.pressed, kept.released),
+        (buttons::CTRL, 0, 0),
+        "the jump keeps the measured latch"
+    );
+    assert_eq!(
+        latched.sample(&at(640, 360)).unwrap().released,
+        buttons::CTRL,
+        "the release appears once the pointer is back inside"
+    );
+}
+
+#[test]
 fn test_cancel_edge_reads_the_right_button_and_the_port_escape_key() {
     let frame = |down: u64, pressed: u64| InputFrame { buttons_down: down, buttons_pressed: pressed, ..at(640, 360) };
 

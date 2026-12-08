@@ -133,6 +133,25 @@ fn tad(seed: u8, segments: usize) -> Vec<u8> {
     out
 }
 
+/// The same container built from explicit surfaces, so a fixture can carry a
+/// segment whose shape lives in its alpha channel.
+fn tad_of(surfaces: &[ImageSurface]) -> Vec<u8> {
+    let pngs: Vec<Vec<u8>> = surfaces
+        .iter()
+        .map(|surface| encode_png(surface).unwrap())
+        .collect();
+    let mut out = pngs.len().to_string().into_bytes();
+    out.extend_from_slice(b" q");
+    for png in &pngs {
+        out.extend_from_slice(png.len().to_string().as_bytes());
+        out.extend_from_slice(b" q");
+    }
+    for png in &pngs {
+        out.extend_from_slice(png);
+    }
+    out
+}
+
 // -- host doubles ------------------------------------------------------------
 
 /// Client Save namespace contents, plus every write the port performed.
@@ -634,6 +653,97 @@ fn pasture_title_selected_ribbon_draws_the_highlight_layer() {
 }
 
 #[test]
+fn pasture_title_label_segments_keep_their_own_alpha() {
+    // The label segments' shape is their alpha, not a filled 250x60 quad: in
+    // the shipped `pic/title.tad` segment 3 carries 11 transparent columns per
+    // side, rows 0..4 and 54..59 empty and a few transparent pixels inside
+    // every covered row, so the ribbon queued under a label stays visible
+    // through it (measured: 3498 of the ribbon's 6,062 alpha pixels show
+    // between the labels' edges, 3914 once the 20-px flanks are added).
+    // The port therefore must not touch that channel: the upload is the
+    // decoded RGBA byte for byte (no premultiply, no opaque fast path) and the
+    // draw is a straight-alpha sprite under a white tint.
+    let mut segments: Vec<ImageSurface> = (0..8).map(|seed| surface(2, 2, seed)).collect();
+    // The ribbon stays a solid slab; the label gets a transparent column and a
+    // transparent row, so both directions of the channel are exercised.
+    segments[MENU_HIGHLIGHT_SEGMENT] = ImageSurface {
+        width: 4,
+        height: 2,
+        rgba: vec![9, 9, 9, 255].repeat(8),
+    };
+    let mut label = vec![7u8, 7, 7, 255].repeat(8);
+    for pixel in [1usize, 7] {
+        label[pixel * 4 + 3] = 0;
+        label[pixel * 4..pixel * 4 + 3].copy_from_slice(&[0, 0, 0]);
+    }
+    segments[3] = ImageSurface {
+        width: 4,
+        height: 2,
+        rgba: label.clone(),
+    };
+    let bytes = tad_of(&segments);
+    let mut host = Host::with_title();
+    host.files.insert("pic/title.tad".to_owned(), bytes.clone());
+    let atlas = crysirror_pasture::image::decode_tad(&bytes).unwrap();
+    assert_eq!(
+        atlas.segments[3].rgba[3], 255,
+        "the fixture decodes with its alpha intact"
+    );
+    assert_eq!(
+        atlas.segments[3].rgba[4 + 3],
+        0,
+        "the fixture keeps a transparent pixel"
+    );
+
+    let mut scene = Scene::new(CLIENT, title_pictures());
+    let mut screen = TitleScreen::new();
+    assert_eq!(screen.hover(1027, MENU_Y), Some(0), "item 0 is selected");
+    screen.draw(&mut scene, &mut host).expect("the title frame queues");
+    scene.finish(&mut host).expect("the frame submits");
+
+    // Upload order is first use, so the third resource is the ribbon and the
+    // fourth is the selected item's label.
+    assert_eq!(host.uploads.len(), 8, "eight distinct segments are published");
+    for (upload, segment) in host.uploads.iter().zip(&atlas.segments) {
+        assert_eq!(
+            &upload.3, &segment.rgba,
+            "segment pixels and alpha reach the upload unchanged"
+        );
+    }
+    let label_upload = &host.uploads[3];
+    assert_eq!(label_upload.3, label, "the label's holes survive the upload");
+    assert!(
+        label_upload.3.chunks(4).any(|texel| texel[3] == 0),
+        "a flattened label would have no transparent texel at all"
+    );
+    assert!(
+        host.uploads[MENU_HIGHLIGHT_SEGMENT]
+            .3
+            .chunks(4)
+            .all(|texel| texel[3] == 255),
+        "negative anchor: the ribbon is a solid slab, not a port-punched shape"
+    );
+
+    // The mix is the shader's straight-alpha one: the tint is opaque white, so
+    // the sampled alpha is what reaches the blend, and the label is drawn after
+    // the ribbon so it lies over it.
+    let mut label_slot = None;
+    let mut ribbon_slot = None;
+    for (slot, command) in host.batches[0].iter().enumerate() {
+        let (_, _, bounds, tint) = sprite(command);
+        assert_eq!(tint, title::TINT, "slot {slot} carries no alpha override");
+        assert_eq!(tint.0[3], 255, "slot {slot} keeps the sampled alpha");
+        if bounds.height == MENU_STRIP_HALF as u32 * 2 {
+            ribbon_slot = Some(slot);
+        } else if bounds == bar(0) {
+            label_slot = Some(slot);
+        }
+    }
+    assert_eq!(ribbon_slot, Some(2), "the ribbon is the third slot");
+    assert_eq!(label_slot, Some(3), "item 0's label follows it");
+}
+
+#[test]
 fn pasture_title_start_reaches_begin_day() {
     // The mode machine: boot -> title on the terminal store, and item 0 routes
     // the start.
@@ -882,6 +992,49 @@ fn pasture_dpad_moves_the_title_selection_on_every_press() {
     // The latch is what made that possible: each injection was held on its own
     // frame and released on the next one.
     assert_eq!(map.sample(&at(640, 360)).unwrap().released, buttons::RIGHT);
+
+    // The device condition is the same four keys with the phone's pointer
+    // parked outside the canvas: `Viewport::pointer` reports `[-1, -1]` until
+    // the first touch, and the four-plane round measured a byte-identical title
+    // frame on every one of them. The selection, its strip and the submitted
+    // frame must move from there as well.
+    let mut parked_map = input::InputMap::new();
+    let mut parked_screens = Screens::new();
+    parked_screens.enter_title();
+    let (parked_cold, cold_strips) = draws(&parked_screens, &mut host, &mut scene);
+    assert!(cold_strips.is_empty(), "no bar is highlighted before any input");
+    for (bit, expected) in [
+        (buttons::UP, MENU_ITEMS as u32),
+        (buttons::DOWN, 1),
+        (buttons::LEFT, MENU_ITEMS as u32),
+        (buttons::RIGHT, 1),
+    ] {
+        let parked = InputFrame {
+            buttons_pressed: bit,
+            ..at(-1, -1)
+        };
+        let sampled = parked_map.sample(&parked).unwrap();
+        assert_eq!(
+            sampled.pressed, bit,
+            "{bit:#x} reaches the sample at a parked pointer"
+        );
+        parked_screens.title_navigate(sampled.pressed);
+        assert_eq!(
+            parked_screens.title().selected(),
+            expected,
+            "{bit:#x} selects bar {expected} at a parked pointer"
+        );
+        let (frame, strips) = draws(&parked_screens, &mut host, &mut scene);
+        assert_eq!(
+            strips,
+            vec![title::strip(expected as usize - 1)],
+            "{bit:#x} highlights the selected bar's strip at a parked pointer"
+        );
+        assert_ne!(
+            frame, parked_cold,
+            "{bit:#x} changes the submitted frame at a parked pointer"
+        );
+    }
 
     // Negative anchor: a mode that owns the frame keeps the menu unmoved, and
     // a bit outside `input::DELIVERY_KEYS` moves nothing.
