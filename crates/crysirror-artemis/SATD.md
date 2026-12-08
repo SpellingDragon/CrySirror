@@ -94,8 +94,8 @@ load path.
 
 **Scope and current location.** `src/vm.rs` `create_layer`/`remove_layer`;
 rows `lyrename`, `lyprop`, `lytween`, `lytweendel`, `tweenset`, `/tweenset`,
-`anime`, `animedel`, `lyevent`, `lydrag`, `lyedit`, `flip`, `trans`, plus
-`e:loadPngComments`.
+`anime`, `animedel`, `lydrag`, `lyedit`, `flip`, `trans`, plus
+`e:loadPngComments` (`lyevent` moved to `SATD-artemis-event-callbacks`).
 
 **Detail.** `lyc` reads exactly the six native literals of its handler (RVA
 0x166f90) — `file` 0x7d8a68, `width` 0x7d8014, `height` 0x7d801c, `color`
@@ -466,9 +466,10 @@ global `tags` in effect.
 ## SATD-artemis-event-callbacks
 
 **Scope and current location.** Rows for the `seton*`/`delon*` pairs
-(`setonclick` … `delondirchg`, 40 names) in `src/host_map.rs`, and the two
-`e:setEventHandler` trigger faces that stay stored but unwired: Load and
-InputEvent (`src/vm.rs`, `bindings::EventSlot`).
+(`setonclick` … `delondirchg`, 40 names) and `lyevent` in `src/host_map.rs`;
+`src/vm.rs` `CallbackRecord`/`LayerEvent` and `Machine::register_layer_event`;
+and the two `e:setEventHandler` trigger faces that stay stored but unwired:
+Load and InputEvent (`src/vm.rs`, `bindings::EventSlot`).
 
 **Detail.** The `e:setEventHandler` registration face (body 0x1c2f20) is
 closed: the eight table keys write seven engine string slots
@@ -493,10 +494,27 @@ up (they belong to the Lua `setonpush_calllua` dispatcher). The event pump
 that would fire a record from the native seams is not modelled, so the
 registry is the established part.
 
+The layer form is `lyevent` (handler RVA 0x16a460, registered at 0x14ad41 for
+the name at RVA 0x3d8690), `Dispatched` since batch 8. Its body pushes four
+attribute names — `id` 0x3de38c, `type` 0x3de37c, `mode` 0x3de2b0, `penetration`
+0x3deb88 — and copies the whole 0x40-byte tag (`0x16aa71`, `0x5510c0`) before
+publishing the event on the layer object's vtable `+0x80` (0x16a9b7), so the
+Lua handler name (`function`, written by the wrapper in bracket form because
+`function` is a keyword, `system/adv/keyconfig.lua:452`) and the framework's
+`name`/`key`/`no` ride along in the record. `mode` has four values in the body
+— `init` 0x3de518, `reset` 0x3d8538, `enable` 0x3deb94, `disable` 0x3deb9c —
+and only `init` stores a `LayerEvent`; the other three (the `btnstat` state
+switch, `system/ui/button.lua:639-646`) fail by name. The wrapper's own
+`click`/`over`/`out`/`dragin`/`drag`/`dragout` keys reach the tag because it
+hands on `tcopy(param)` (`system/adv/func.lua:211-217`); they are transport and
+are accepted, unread.
+
 **Remaining work.** Wire `onLoad` when the native `load` path lands; either
 find an `onInputEvent` trigger or keep the key documented as stored but dead;
 establish the per-event firing seams and dispatch order for the 40
-`seton*`/`delon*` records.
+`seton*`/`delon*` records; establish the `lyevent` pump (the hit test that walks
+the layer tree and hands the stored tag to `0x154e70`) and the `reset`/`enable`/
+`disable` state switches.
 
 **Closure evidence.** Each registered event fired from its real seam and
 observed by the registering script (the click-wait, save and debug-skip cases
@@ -774,6 +792,25 @@ would make `trans_clear`'s `p.sys` falsy and change the boot's own control flow.
 
 **Closure evidence.** A native trace of the queue entry produced by an
 `e:enqueueTag{"calllua", sys=true, eq=true}` call, with the recorded bytes.
+
+**Update 2026-12-08 (batch 8).** Closed by a negative on the reader side
+instead of the trace. `eq` as a *tag attribute* has no native reader: the only
+`eq` string any code compares against is RVA 0x314e30, and it sits in the
+comparison-operator block `le`/`ne`/`lt`/`ge`/`eq`/`gt`
+(0x314e24..0x314e34) consumed at 0x3547f..0x35493 as an operator code — a
+different semantic unit, not a tag field. No handler pushes the attribute name:
+the push-immediate scan over the three standalone `eq` strings finds none, and
+the handlers of the tags that carry it (`lyc`, `lyprop`, `calllua`) hold no
+such literal. The value is consumed only by the Lua helper
+`system/adv/func.lua:5` (`if p.eq then e:enqueueTag(p)`), which runs before the
+conversion; every extracted retail site derives it as `p.eq = p.eq or eq`
+(`system/adv/func.lua:452`, `syswait`'s `v.eq = true` at `:460-462`), so the
+extracted corpus only ever sends `true` or leaves the key out.
+The stored text therefore has no observable consumer, and the adapter keeps the
+Lua text form for the one reader that could exist (a Lua handler receiving the
+tag map as its `p` argument, `0x5bc7a0`/`0x5bba50`): the text keeps the
+truthiness `sys=true` needs. Reopens if a native body or a retail `tags.*`
+handler is found reading the field.
 
 ## SATD-artemis-queued-tag-attribute-vocabulary
 

@@ -52,6 +52,7 @@
 
 因为第 5 步回到分派而不是回到取流，**一次 tick 内队列被清空后才轮到脚本流前进一项**。
 适配器把队列挂在 `[wt]` 后面（`vm.rs` `step` 的 `if self.waiting`），形状相近，触发点不同。
+〔勘误 2026-12-08：该触发点已按本节替换，现为取流项前的循环头清空，见 §10.1。〕
 
 ## 3. `e:tag` 与 `e:enqueueTag` 是两个动作
 
@@ -107,7 +108,9 @@ luabind 登记链在 `0x1bc0d4..`（`push 体; push 名` 成对，名串取自 `
 2. `scr.uifunc = 'ttl1'`、`title_page()`（`title.lua:32-33`）切普通/おまけ两页；
 3. `flg.ui = {}`、`setonpush_ui(true)`（`title.lua:36-37`）装键盘/手柄推入；
 4. `e:tag{"var", name="t.bgm"}` 与 `e:tag{"jump", file="system/ui.asb",
-   label="title1_next"}`（`title.lua:53-56`；android 走 `title_android`）。
+   label="title1_next"}`（`title.lua:52-66`；`title1_next` 只在
+   `titlepage or conf.sysani == 0` 分支，`android` 走 `title_android`，其余走
+   `title_windows`——实跑取后者，见 §10.3）。
 
 第 4 步是 `e:tag`，**原生在其内部立即派发**：`jump` 处理器（`0x1577a0`）读 `label`
 与 `file`，经 `0x1579f7 call 0x144a30`（`0x144a99 call 0x154360` 定位标签）把脚本游标
@@ -131,16 +134,17 @@ luabind 登记链在 `0x1bc0d4..`（`push 体; push 名` 成对，名串取自 `
 
 ## 6. 输入与按钮
 
-`csvbtn3` 给每个按钮层挂一条 `lyevent`（`system/ui/button.lua:120`）：
+`csvbtn3` 给每个按钮层挂一条 `lyevent`（`system/ui/button.lua:100`）：
 
 ```lua
 lyevent{ id=(id..p.id..'.0'), click="btn_click", over="btn_over", out="btn_out",
          name=(name), key=(k) }
 ```
 
-`lyevent` 是原生标签（名串 RVA `0x3d8690`，7 字节；属性词汇块在 `0x3deb53` 起：
-`click`/`rollover`/`rollout`/`dragin`/`drag`/`dragout`/`penetration`/`enable`/`disable`），
-处理器 RVA 与"层命中→回调"的泵未定位（❓ 见 §9）。键盘侧另有
+`lyevent` 是原生标签（名串 RVA `0x3d8690`，7 字节；事件名块在 `0x3deb54`..`0x3deb80`：
+`click`/`rollover`/`rollout`/`dragin`/`drag`/`dragout`，另有 `penetration` `0x3deb88`、
+`enable` `0x3deb94`、`disable` `0x3deb9c`），处理器 RVA `0x16a460` 已定位、
+"层命中→回调"的泵未定位（❓ 见 §9，进展见 §10.5）。键盘侧另有
 `setonpush`：`keyconfig.lua:382-391` 把注册改写成
 `e:tag{"setonpush", key=…, handler="calllua", ["function"]="setonpush_calllua", …}`，
 原生 `setonpush` 处理器在 `0x1708b0`，泵到 `setonpush_calllua`（`keyconfig.lua:85`）。
@@ -211,6 +215,8 @@ D1 与 D2 的**可观测差异只有一处**：`e:tag` 在 Lua 调用**内部**�
 约束），把 `[wt]` 从"触发器"降为"一个普通等待"。这一条就能让 `title_init` 的
 `jump` 在 `[stop]` 之前生效，停点从 `title:34:halted` 前进到 `ui.asb` 的
 `title1_next2`（项 233，源行 338）。
+〔勘误 2026-12-08：实跑落在 `title_windows`（`title_init` 的 else 分支），停点是
+`title_windows:38` 的 `lytween` Open 行，不是 `title1_next2`——见 §10.3。〕
 
 同一步必须顺带处理 `csvbtn3` 的 `lyevent`：队列一旦真的清空，`lyevent` 会被派发，
 而 `host_map` 现在把它记为 `Route::Open("native editor model not established")`
@@ -233,3 +239,76 @@ D1 与 D2 的**可观测差异只有一处**：`e:tag` 在 Lua 调用**内部**�
 4. **`call_lua(param, name)`**：`button.lua:192` 调用的助手在
    `system/adv/func.lua`（本批未解出该文件），它把 `exec` 名字交给
    `e:tag{"calllua"}` 还是直接调 Lua 全局未证。
+
+## 10. 落地记录（batch 8，2026-12-08）
+
+本节记 §1–§9 落地后的实际代码位置与实测结果；基线为 `fork-main-integration`
+`8dd10e64`（代码+测试）。§2 末段所记的 `if self.waiting` 触发点已被勘误。
+
+### 10.1 代码位置
+
+| 面 | 位置 | 做什么 |
+| --- | --- | --- |
+| 队列先行 | `crates/crysirror-artemis/src/vm.rs:1406` | 每轮取流项前先清空 `engine+0xb0c`（`0x14f819` → `0x14fb57` → `0x14f7fa`），一项一项派发，受 `budget` 约束 |
+| `[wt]` | `vm.rs:1478`（`tag.name == "wt"` 臂）、`vm.rs:1513` `next_item_is_wait` | `[wt]` 只保留帧让出（`VmYield::WaitUntil`）；清空让位给它，维持"每帧一次 yield"。原生 `[wt]` 是 `wait` 无谓词形态（状态 4），排在清空之后；适配器让它先花掉这一帧，排队项在此后的下一帧、后随流项之前运行 |
+| `[stop]` 后仍在帧 | `vm.rs:1368` | `halted` 的返回移到 `fire_event`（`0x14f68c`）/`drain_host_requests`/`poll_audio`/`poll_fonts` 之后：状态 3 只停流，不停 tick |
+| 状态 3 不取队列 | `vm.rs:1392` | 流内 `[stop]` 之后仍按原生"状态 3 不取队列"停住，队列留着 |
+
+### 10.2 测试钉住
+
+- `artemis_queued_tag_runs_before_the_next_stream_item`（`tests/vm.rs:4603`）：排队的
+  `var` 在下一流项读到时已生效（对照 `tag` 体 `0x1c0620` → `0x1c0691` 立即派发，
+  `enqueueTag` `0x1c06c0` → `0x1c072b` 入队）。
+- `artemis_jump_queued_from_a_call_outruns_the_following_stop`（`tests/vm.rs:4634`）：
+  `calllua` 里的 `e:tag{"jump"}` 使游标先移走，旧文件的 `[stop]` 不再执行（原生
+  `jump` `0x1577a0` → `0x1579f7` → `0x144a30`）。
+- `test_vm_handled_tags_dispatch_to_host_services`：框架 `system/init.lua` 的
+  `e:tag{"seplay"}` 在首帧循环头派发，`queued:0`，随后落到 `[@]` 点击等待。
+
+### 10.3 实测停点
+
+`ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> cargo test -p crysirror-artemis
+--release`（`8dd10e64`，2026-12-08）的 `test_real_boot_passes_if_gate` 原文：
+
+```
+boot_passed_if=title_windows:38:error:queued tag (label `title_windows`, item 748): native tag `lytween` is Open: tween model has no shared mapping yet
+```
+
+即：`title_init` 的 `jump` 现在生效，流离开 `system/first.iet` 的 `*title` 进入
+`system/ui.asb` 的标题容器（`title_init` 的 else 分支，`system/ui/title.lua:55-66`；
+`game.os` 取原生系统查询的答案 `windows`，`bindings.rs:982`/`host_map.rs:877`），
+在派发第 748 个排队标签（`origin` 记作 `queued tag`，序号来自 `Machine::queued_index`）
+时停在 `lytween`——`SATD-artemis-layer-and-tween` 的既有 Open 行，
+不是本批引入的失败。上一批的停点是 `title:34:halted`（`SATD-artemis-queued-tag-attribute-vocabulary`
+batch 7 记录），已经被越过。
+
+### 10.4 标题交互的实际状态：未交互
+
+本轮只跑 boot 探针，**没有驱动任何输入**，探针的 `HostServices` 不产生按键/点击：
+
+- 点击路径要 `lyevent` 登记之后的命中泵（层命中 → 把存下的标签交给 `0x154e70`）才
+  会到 `btn_clickex`，该泵未建模（`SATD-artemis-event-callbacks`）；
+- 键盘路径要 `setonpush` 记录的泵，同样未建模；
+- 因此点「开始」不会走 `title_click` → `title_start(1)`（`title.lua:122-153`,
+  `291-309`）。"能进正篇"仍是 §9 ❓1 的脚本侧可读、引擎侧未证。
+
+标题层是否已画出来：本轮无截图，不作断言；可确认的是流已停在标题容器内的 `lytween`，
+容器尚未走完，稳态 `[stop]`（`ui.asb` 项 233）未到达。
+
+### 10.5 §9 待证的进展
+
+- ❓1（状态 3 的复位点）仍开放；§10.1 只证明 tick 在状态 3 继续跑，未定位写回 0 的手。
+- ❓2 已定位处理器：`lyevent` 体 RVA `0x16a460`（名串 `0x3d8690`，绑定点 `0x14ad41`
+  `mov edx,0x56a460`）。体只推四个属性名——`id` `0x3de38c`、`type` `0x3de37c`、
+  `mode` `0x3de2b0`、`penetration` `0x3deb88`——`type` 过六个名字
+  `0x3deb54..0x3deb80`；它先把 0x40 字节标签整体复制（`0x16aa71` 预留、`0x5510c0`
+  取标签），再把事件发布到层对象 vtable `+0x80`（`0x16a9b7`）。`mode` 有四值：
+  `init` `0x3de518`、`reset` `0x3d8538`、`enable` `0x3deb94`、`disable` `0x3deb9c`。
+  命中→`calllua` 的泵仍未定位。
+- ❓3 已解：`over`/`out` 是 Lua 包装器 `lyevent(param)` 的输入键
+  （`system/adv/keyconfig.lua:442-498`，`system/adv/func.lua:487-520`），标签上的
+  `type` 才写 `rollover`/`rollout`。包装器把 `tcopy(param)` 交出去
+  （`system/adv/func.lua:211-217`），输入键原样进标签，故两者并存于同一标签。
+- ❓4 已解：`call_lua(p, com)`（`system/adv/system.lua:221-226`）写
+  `p[1]="calllua"`、`p["function"]=com` 后调 `tag(p)`（`system/adv/func.lua:4-6`，
+  `p.eq` 决定 `e:tag` 或 `e:enqueueTag`），不直接调 Lua 全局。
