@@ -477,6 +477,43 @@ machine is an engine-entry controller, not a script unit: it adds no
 `LoadExScript` registry entry and changes neither the boot chain nor
 `units()`.
 
+### Rewritten title scene (02.10h)
+
+**rewritten title scene — not a restoration.** The retail title UI's layout,
+order, wording, input and behaviour all sit in the unreadable engine (the
+title/opening start functions are not locatable in readable code sections), so
+the title scene below is defined by this adapter, not reconstructed
+(`SATD-bishop-title-scene`). What the shipped data supports:
+
+| Item | Asset (`Graphics.bsa`) | Caption (adapter string table) | Behaviour | State |
+| --- | --- | --- | --- | --- |
+| 1 | `system/title/title_menu_start.bsg` | 开始 | `SceneManager::start_game` → Game scene at `prologue` | implemented |
+| 2 | `system/title/title_menu_load.bsg` | 读取 | named diagnostic (`SATD-bishop-save`) | disabled |
+| 3 | `system/title/title_menu_config.bsg` | 设置 | named diagnostic (engine config UI unreadable) | disabled |
+| 4 | `system/title/title_menu_museum.bsg` | 博物馆 | named diagnostic (museum engine undecoded) | disabled |
+| 5 | `system/title/title_menu_opening.bsg` | 开场 | named diagnostic (`data/movie/op.mpg` exists, the playback mapping is not landed) | disabled |
+| 6 | `system/title/title_menu_quit.bsg` | 退出 | named diagnostic (session close belongs to the host) | disabled |
+
+The item set is the readable `Graphics.bsa` index (the six entries are
+present in the retail index in exactly this order; the `bsxx.dat` text pool has
+zero exact matches for the captions, so the captions are not passed off as
+script text). The background is `system/title/title_base.bsg` decoded with
+`decode_bsg` (`BSS-Composition` layers split by `composition_parts`),
+published through `HostServices::publish_image_resource` and drawn as a shared
+`Visual::Sprite` on the 1024×768 canvas; the menu is six shared `TextRun`s
+with `SIMPLE_TEXT_LAYOUT`, the selected item highlighted with a leading `▶`
+cursor. Input is the shared `InputFrame` with `buttons::{UP, DOWN, ENTER,
+ESCAPE}` — the native key table beyond `boot.lua`'s four key constants is
+unreadable, so the mapping is the adapter's own: directions move the cursor
+cyclically, confirm activates, cancel resets the cursor and clears the
+diagnostic line. `title_hit.bsg` hit semantics are not established ⚠️, so the
+pointer is not consumed and the button bitmaps are item-set evidence only. 开始
+switches to the Game scene: the machine stops at `main`'s `0x1B`@0x121c by
+name, which becomes a visible `Blocked` diagnostic drawn through the shared
+text surface and kept in `diagnostics` — the session stays alive. Missing or
+undecodable title assets are decorative diagnostics and the text menu
+continues (⊘ silent empty panel).
+
 ### Script opcodes
 
 **Ownership correction (design §02.10.6).** The 102-value catalogue below is

@@ -17,8 +17,13 @@
 //! tables; the 02.10d/02.10e anchors decode the bytecode program, execute its
 //! label markers and refuse every unproven opcode by name.
 
+use crysirror_bishop::adapter::BishopVm;
 use crysirror_bishop::entry::{EntryKind, Scene, SceneManager};
 use crysirror_bishop::image::EyecatchTimeline;
+use crysirror_bishop::title_scene::{
+    BACKGROUND_ASSET, DIAGNOSTIC_VISUAL_ID, GRAPHICS_ARCHIVE, ItemStatus, MENU, MENU_VISUAL_BASE,
+    MenuAction, TitleEvent, TitleMenu,
+};
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_script_pack};
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
@@ -26,9 +31,12 @@ use crysirror_bishop::vm::{
     OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
-use crysirror_core::service::{FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT};
+use crysirror_core::image_processing::ImageResource;
+use crysirror_core::service::{
+    FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, UploadedImage, buttons,
+};
 use crysirror_core::state::{ClientId, Command, Visual};
-use crysirror_core::vm::VmYield;
+use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_lua::{Dialect, Lua, Value};
 use std::collections::BTreeSet;
 
@@ -228,6 +236,8 @@ struct FixtureHost {
     /// The shared command stream the machine submitted, in order: the
     /// observable frame the 02.10c anchors inspect.
     commands: Vec<Command>,
+    /// The sizes of the image resources the title scene published.
+    published: Vec<[u32; 2]>,
 }
 
 impl FixtureHost {
@@ -239,6 +249,7 @@ impl FixtureHost {
                 .collect(),
             now: NOW,
             commands: Vec::new(),
+            published: Vec::new(),
         }
     }
 }
@@ -273,6 +284,26 @@ impl HostServices for FixtureHost {
 
     fn now_ms(&self) -> u64 {
         self.now
+    }
+
+    fn publish_image_resource(
+        &mut self,
+        client: ClientId,
+        id: u32,
+        image: std::sync::Arc<dyn ImageResource>,
+    ) -> crysirror_core::Result<UploadedImage> {
+        assert_eq!(client, CLIENT);
+        let size = image.size();
+        let path = VfsPath::new(
+            Mount::Asset,
+            &format!("__image_resource/{}-{id}", self.published.len()),
+        )?;
+        self.published.push(size);
+        Ok(UploadedImage {
+            path,
+            size,
+            opaque: image.opaque(),
+        })
     }
 }
 
@@ -4139,4 +4170,396 @@ fn bishop_map_main_entry_is_open() {
             == VmYield::WaitUntil(host.now + 16)
     );
     assert_eq!(machine.pc(), site, "the machine never resumes into the branch");
+}
+
+// ---- 02.10h: the rewritten title menu --------------------------------------
+
+/// An uncompressed 32-bit `BSS-Graphics` frame filled with one pixel (stored
+/// BGRA, rows bottom-up; the payload is one row).
+fn bsg_flat(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
+    let unpacked = width as usize * height as usize * 4;
+    let mut file = vec![0u8; 0x40];
+    file[..13].copy_from_slice(b"BSS-Graphics\0");
+    file[0x12..0x16].copy_from_slice(&(unpacked as i32).to_le_bytes());
+    file[0x16..0x18].copy_from_slice(&width.to_le_bytes());
+    file[0x18..0x1A].copy_from_slice(&height.to_le_bytes());
+    file[0x30] = 0;
+    file[0x31] = 0;
+    file[0x32..0x36].copy_from_slice(&(0x40i32).to_le_bytes());
+    file[0x36..0x3A].copy_from_slice(&(unpacked as i32).to_le_bytes());
+    let mut data = vec![0u8; unpacked];
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+    }
+    file.extend_from_slice(&data);
+    file
+}
+
+/// A `Graphics.bsa` in the retail shape: the six `title_menu_*.bsg` entries in
+/// index order plus the decodable background.
+fn graphics_bsa() -> Vec<u8> {
+    let background = bsg_flat(4, 3, [0x20, 0x30, 0x40, 0xFF]);
+    let menu: &[u8] = b"menu";
+    build_bsa(&[
+        (BACKGROUND_ASSET, &background),
+        (MENU[0].asset, menu),
+        (MENU[1].asset, menu),
+        (MENU[2].asset, menu),
+        (MENU[3].asset, menu),
+        (MENU[4].asset, menu),
+        (MENU[5].asset, menu),
+    ])
+}
+
+/// Anchor: the six readable `Graphics.bsa` items map onto the menu (item order
+/// = archive index order, captions = the adapter string table) and only 开始 is
+/// implemented; the background reaches the screen through the shared
+/// `Visual::Sprite` after publication (`SATD-bishop-title-scene`).
+#[test]
+fn bishop_title_menu_maps_readable_items_to_scenes() {
+    // The item set is the readable title entries, in the retail index order.
+    let assets: Vec<&str> = MENU.iter().map(|item| item.asset).collect();
+    assert_eq!(
+        assets,
+        vec![
+            "system/title/title_menu_start.bsg",
+            "system/title/title_menu_load.bsg",
+            "system/title/title_menu_config.bsg",
+            "system/title/title_menu_museum.bsg",
+            "system/title/title_menu_opening.bsg",
+            "system/title/title_menu_quit.bsg",
+        ]
+    );
+    let captions: Vec<&str> = MENU.iter().map(|item| item.caption).collect();
+    assert_eq!(captions, vec!["开始", "读取", "设置", "博物馆", "开场", "退出"]);
+    let actions: Vec<MenuAction> = MENU.iter().map(|item| item.action).collect();
+    assert_eq!(
+        actions,
+        vec![
+            MenuAction::Start,
+            MenuAction::Load,
+            MenuAction::Config,
+            MenuAction::Museum,
+            MenuAction::Opening,
+            MenuAction::Quit,
+        ]
+    );
+    let statuses: Vec<ItemStatus> = MENU.iter().map(|item| item.status).collect();
+    assert_eq!(
+        statuses,
+        vec![
+            ItemStatus::Implemented,
+            ItemStatus::Disabled,
+            ItemStatus::Disabled,
+            ItemStatus::Disabled,
+            ItemStatus::Disabled,
+            ItemStatus::Disabled,
+        ],
+        "只有开始 implemented；余五项具名不可达"
+    );
+
+    let mut host = FixtureHost::new(&[(GRAPHICS_ARCHIVE, graphics_bsa())]);
+    let mut menu = TitleMenu::new();
+    assert_eq!(
+        menu.tick(CLIENT, InputFrame::default(), &mut host)
+            .expect("the menu prepares"),
+        TitleEvent::Idle
+    );
+    for (index, item) in MENU.iter().enumerate() {
+        assert_eq!(
+            menu.item_present(index),
+            Some(true),
+            "`{}` is readable in the fixture index",
+            item.asset
+        );
+    }
+    assert!(menu.asset_diagnostics().is_empty(), "no decorative miss");
+
+    // The background: one published layer drawn as a full-canvas sprite.
+    assert_eq!(host.published, vec![[4, 3]]);
+    let sprites: Vec<_> = host
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite),
+                Visual::Text(_) => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sprites.len(), 1, "one background layer");
+    assert_eq!(sprites[0].bounds.width, CANVAS[0]);
+    assert_eq!(sprites[0].bounds.height, CANVAS[1]);
+    assert_eq!(sprites[0].asset.relative(), "__image_resource/0-13701120");
+
+    // The six text items, cursor on the start item.
+    let texts: Vec<(&str, [u8; 4])> = host
+        .commands
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some((run.text.as_str(), run.color.0)),
+                Visual::Sprite(_) => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 6);
+    assert_eq!(texts[0].0, "▶ 开始", "the cursor marks the selected item");
+    assert_eq!(texts[1].0, "  读取");
+    assert_eq!(texts[5].0, "  退出");
+    assert_ne!(texts[0].1, texts[1].1, "selection is highlighted");
+
+    // Directions cycle the cursor; 开始 stays the only implemented item.
+    menu.tick(
+        CLIENT,
+        InputFrame {
+            buttons_pressed: buttons::DOWN,
+            ..Default::default()
+        },
+        &mut host,
+    )
+    .expect("down moves the cursor");
+    assert_eq!(menu.cursor(), 1);
+    menu.tick(
+        CLIENT,
+        InputFrame {
+            buttons_pressed: buttons::UP,
+            ..Default::default()
+        },
+        &mut host,
+    )
+    .expect("up moves the cursor back");
+    assert_eq!(menu.cursor(), 0);
+    assert_eq!(
+        menu.tick(
+            CLIENT,
+            InputFrame {
+                buttons_pressed: buttons::UP,
+                ..Default::default()
+            },
+            &mut host,
+        )
+        .expect("up wraps to the last item"),
+        TitleEvent::Idle
+    );
+    assert_eq!(menu.cursor(), 5, "the cursor cycles");
+}
+
+/// Anchor (negative): each unreachable item draws a visible named diagnostic
+/// with its SATD key and no scene change; cancel resets the cursor and clears
+/// the line (`SATD-bishop-title-scene`).
+#[test]
+fn bishop_title_menu_unreachable_item_is_named() {
+    let mut host = FixtureHost::new(&[(GRAPHICS_ARCHIVE, graphics_bsa())]);
+    let mut menu = TitleMenu::new();
+    menu.tick(CLIENT, InputFrame::default(), &mut host)
+        .expect("the menu prepares");
+    let cases = [
+        (1, MenuAction::Load, "SATD-bishop-save"),
+        (2, MenuAction::Config, "system_config_ex.layout"),
+        (3, MenuAction::Museum, "museum"),
+        (4, MenuAction::Opening, "op.mpg"),
+        (5, MenuAction::Quit, "request_close"),
+    ];
+    for (index, action, key) in cases {
+        assert_eq!(menu.cursor(), index - 1, "the loop walks the menu downward");
+        menu.tick(
+            CLIENT,
+            InputFrame {
+                buttons_pressed: buttons::DOWN,
+                ..Default::default()
+            },
+            &mut host,
+        )
+        .expect("down moves the cursor");
+        assert_eq!(menu.cursor(), index);
+        assert_eq!(MENU[menu.cursor()].action, action);
+        let event = menu
+            .tick(
+                CLIENT,
+                InputFrame {
+                    buttons_pressed: buttons::ENTER,
+                    ..Default::default()
+                },
+                &mut host,
+            )
+            .expect("confirming an unreachable item is a named diagnostic");
+        assert_eq!(event, TitleEvent::Idle, "no scene change from a disabled item");
+        let diagnostic = menu.diagnostic().expect("the reason is visible").to_owned();
+        assert!(diagnostic.contains(key), "{diagnostic}");
+        assert!(diagnostic.contains("SATD-bishop-title-scene"), "{diagnostic}");
+        let drawn = host
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::PutVisual { id, node } if *id == DIAGNOSTIC_VISUAL_ID => match &node.visual {
+                    Visual::Text(run) => Some(run.text.clone()),
+                    Visual::Sprite(_) => None,
+                },
+                _ => None,
+            })
+            .expect("the diagnostic line is drawn");
+        assert_eq!(drawn, diagnostic);
+    }
+    // Cancel: the cursor resets and the line is removed from the shared surface.
+    let before = host.commands.len();
+    menu.tick(
+        CLIENT,
+        InputFrame {
+            buttons_pressed: buttons::ESCAPE,
+            ..Default::default()
+        },
+        &mut host,
+    )
+    .expect("cancel resets the menu");
+    assert_eq!(menu.cursor(), 0);
+    assert!(menu.diagnostic().is_none(), "cancel clears the diagnostic");
+    assert!(
+        host.commands[before..].iter().any(|command| matches!(
+            command,
+            Command::RemoveVisual { id } if *id == DIAGNOSTIC_VISUAL_ID
+        )),
+        "the cleared diagnostic is removed from the surface"
+    );
+}
+
+/// Anchor: 开始 enters the Game scene at `prologue`; the machine runs the
+/// implemented operations up to `main`'s `0x1B`, which becomes a visible
+/// `Blocked` diagnostic through the shared text surface — the session stays
+/// alive (design §02.10.8.2, `SATD-bishop-title-scene`).
+#[test]
+fn bishop_title_start_enters_game_scene() {
+    // boot → title (handoff); prologue calls init_variable/init_position and
+    // jumps to main, whose first `0x1B` (12-byte unary form) stops by name.
+    let mut code = marker(0);
+    code.extend([0x03, 0, 0, 0, 0]);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let prologue = code.len();
+    code.extend(marker(2));
+    for label in [3u32, 4] {
+        code.push(0x09);
+        code.extend(label.to_le_bytes());
+    }
+    code.push(0x03);
+    code.extend(5u32.to_le_bytes());
+    let init_variable = code.len();
+    code.extend(marker(3));
+    code.extend(mov18(3, 0, 0, 0));
+    code.push(0x0A);
+    let init_position = code.len();
+    code.extend(marker(4));
+    code.extend(mov18(3, 1, 0, 1));
+    code.push(0x0A);
+    let main = code.len();
+    code.extend(marker(5));
+    code.push(0x1B);
+    code.extend([0u8; 11]);
+    code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
+    let labels = [
+        ("boot", 0x00),
+        ("title", title as u32),
+        ("prologue", prologue as u32),
+        ("init_variable", init_variable as u32),
+        ("init_position", init_position as u32),
+        ("main", main as u32),
+    ];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day", "#time"]);
+
+    let mut host = FixtureHost::new(&[
+        (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+        (SCRIPT_PACK, pack),
+        (GRAPHICS_ARCHIVE, graphics_bsa()),
+    ]);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+
+    // Boot script, then the boot body's goto runs the title body's handoff.
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot body reaches the title handoff");
+    assert_eq!(vm.scenes().scene(), &Scene::Title);
+    assert!(vm.machine().suspended(), "Title keeps the machine suspended");
+    assert_eq!(vm.machine().pc(), title + 5 + 18);
+
+    // The Title tick eats the input: the menu prepares and draws.
+    let before = host.commands.len();
+    vm.step(&mut host, InputFrame::default(), 100)
+        .expect("the title menu draws");
+    assert!(
+        host.commands[before..]
+            .iter()
+            .any(|command| matches!(command, Command::PutVisual { id, .. } if *id == MENU_VISUAL_BASE)),
+        "the menu text reaches the shared surface"
+    );
+
+    // 开始: the Game scene starts at `prologue` and the title layers leave.
+    let before = host.commands.len();
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("开始 enters the game");
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert_eq!(vm.machine().current_label(), Some(2), "the prologue marker");
+    assert!(!vm.machine().suspended());
+    assert!(
+        host.commands[before..].iter().any(|command| matches!(
+            command,
+            Command::RemoveVisual { id } if *id == MENU_VISUAL_BASE
+        )),
+        "the title layers are removed on the scene change"
+    );
+
+    // The Game tick runs prologue → main and turns the 0x1B stop into a
+    // visible Blocked diagnostic; the session survives.
+    let before = host.commands.len();
+    let yielded = vm
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the 0x1B stop is a visible Blocked state, not a dead session");
+    assert_eq!(yielded, VmYield::WaitUntil(host.now + 16));
+    match vm.scenes().scene() {
+        Scene::Blocked { message } => {
+            assert!(message.contains("opcode 0x1b"), "{message}");
+            assert!(message.contains("pc 0x"), "{message}");
+            assert!(message.contains("SATD-bishop-bsx-semantics"), "{message}");
+        }
+        other => panic!("expected Blocked, got {other:?}"),
+    }
+    let drawn: Vec<String> = host.commands[before..]
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { id, node } if *id == DIAGNOSTIC_VISUAL_ID => match &node.visual {
+                Visual::Text(run) => Some(run.text.clone()),
+                Visual::Sprite(_) => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(drawn.len(), 1, "the Blocked message is drawn once");
+    assert!(drawn[0].contains("opcode 0x1b"));
+    // Blocked ticks are frame waits; the session stays alive.
+    assert_eq!(
+        vm.step(&mut host, InputFrame::default(), 100)
+            .expect("a blocked tick stays alive"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
+    assert_eq!(diagnostics["scene"], "blocked");
+    assert!(
+        diagnostics["scene_diagnostics"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("opcode 0x1b")))),
+        "the stop is kept in diagnostics"
+    );
 }

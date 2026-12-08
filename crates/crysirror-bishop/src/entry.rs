@@ -34,6 +34,7 @@
 //! entry controller, not a script-side unit: it adds no `LoadExScript`
 //! registry entry and changes neither `boot_chain` nor `units()`.
 
+use crate::title_scene::TitleMenu;
 use crate::vm::Machine;
 use anyhow::{Result, ensure};
 
@@ -88,6 +89,8 @@ pub enum Scene {
 #[derive(Debug, Default)]
 pub struct SceneManager {
     scene: Scene,
+    /// The rewritten title menu (design §02.10.8.2): the `Title` scene's UI.
+    menu: TitleMenu,
     handoffs: Vec<EntryHandoff>,
     diagnostics: Vec<String>,
 }
@@ -165,6 +168,15 @@ impl SceneManager {
 
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    /// The rewritten title menu's state.
+    pub fn menu(&self) -> &TitleMenu {
+        &self.menu
+    }
+
+    pub fn menu_mut(&mut self) -> &mut TitleMenu {
+        &mut self.menu
     }
 
     /// The recorded entry-body handoffs, in execution order.

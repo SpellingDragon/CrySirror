@@ -52,6 +52,20 @@ Step 2 is where the retail boot stops: the six unit bodies are in no shipped
 record form and refuses every effect it has not recovered
 (`SATD-bishop-opcodes`, `SATD-bishop-native-calls`).
 
+## Rewritten title scene
+
+Since 02.10g/h (design §02.10.8) the four `0x37` engine-entry bodies hand off
+to an adapter-owned scene manager. The `title` handoff shows the
+**rewritten title scene — not a restoration** ([`title_scene`](src/title_scene.rs)): the
+six readable `Graphics.bsa` `system/title/title_menu_*.bsg` entries name the
+items, the captions are the adapter's own string table (开始/读取/设置/博物馆/
+开场/退出), the background decodes from `system/title/title_base.bsg` and draws
+through the shared `Visual::Sprite`, and 开始 enters the Game scene at
+`prologue`. `opening` is a named skip; `staffroll`/`map_main` stay named `Open`
+(`SATD-bishop-entry-rewrite`, `SATD-bishop-title-scene`). The layout, order,
+wording, input and behaviour are the rewrite's own; nothing here reconstructs
+the retail title UI.
+
 ## Mounts
 
 | Mount | Contents | Access |

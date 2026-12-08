@@ -9,5 +9,6 @@ pub mod layout;
 pub mod save;
 pub mod script;
 pub mod system;
+pub mod title_scene;
 pub mod units;
 pub mod vm;

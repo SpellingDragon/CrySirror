@@ -540,6 +540,49 @@ original bodies (design §02.10.4 priority unchanged).
 are recovered, the handoff becomes an observed mapping, and the entry bodies
 execute natively.
 
+## SATD-bishop-title-scene — rewritten title menu and game entry
+
+**Scope.** [`title_scene`](src/title_scene.rs): the six-item title menu, its
+drawing/input, and the Game-scene start (`SceneManager::start_game`,
+`note_game_stop` in [`entry`](src/entry.rs)).
+
+**Evidence and the declared rewrite.** The retail title UI's layout, order,
+wording, input and behaviour are in the unreadable engine (design §02.10.8:
+the title/opening start functions are not locatable in readable code
+sections), so **the title scene is rewritten — not a restoration**. What the
+shipped data supports: the six `system/title/title_menu_*.bsg` entries are in
+the `Graphics.bsa` index in the menu's order (10,894–14,923 B each; the
+`define.bsa` 37 entries are layout/anim/eyecatch text with no images, so the
+title background is not sourced there); the background
+`system/title/title_base.bsg` is a 1,597,080 B `BSS-Graphics` document; the
+`bsxx.dat` text pool (37,086 strings) has zero exact matches for the six
+captions, so the captions are the adapter's own string table (中文直书, the 09
+overlay seam) and not script text; `title_hit.bsg` hit semantics are not
+established ⚠️, so the pointer is not consumed and the button bitmaps are
+item-set evidence only. The native key table beyond `boot.lua`'s
+`KEY_A=0x41`/`KEY_B=0x42`/`KEY_WU=0x3c`/`KEY_WD=0x3e` is unreadable, so the
+input mapping (`buttons::{UP, DOWN, ENTER, ESCAPE}`) is the adapter's own.
+The Game scene starts at `prologue` per the label-flow inference (`opening`
+ends in `0x03 goto prologue`; `prologue` = two `0x09` calls to blocks of
+`0x12`+`0x0A` and `0x03 goto main`) — a declared choice, not an observed
+engine entry. A VM stop in `Game` becomes `Scene::Blocked { message }` (drawn
+through the shared text surface, recorded in `diagnostics`; the session stays
+alive, ⊘ kill and ⊘ silence); missing/undecodable title assets are decorative
+diagnostics and the text menu continues (⊘ silent empty panel). `Graphics.bsa`
+is read through the whole-file `FileSystem::read` (the shared file seam
+exposes no ranged reader to adapters) once per title prepare.
+
+**Open.** The layout/order/wording/behaviour are the rewrite's own; no retail
+screenshot comparison is a valid restoration measure (owner ruling
+2026-12-08, option (b)). Save/load (`SATD-bishop-save`), configuration,
+museum, opening movie and quit stay named unreachable in the menu. Cross-scene
+gameplay is not claimed: `main`'s `0x1B`@0x121c is the Game scene's first named
+stop (`SATD-bishop-bsx-semantics`).
+
+**Retire when.** A licensed run or a PlayDRM unpack makes the retail title
+scene readable and executable, at which point the rewrite gives way to the
+original bodies (design §02.10.4 priority unchanged).
+
 ## SATD-bishop-native-calls
 
 **Scope and current location.** [`vm::Record::execute`](src/vm.rs) decodes

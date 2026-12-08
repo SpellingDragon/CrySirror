@@ -40,6 +40,13 @@ Source implemented in this crate (nothing below is a behavior claim):
   [`crysirror-launch/src/core.rs`](../../crates/crysirror-launch/src/core.rs)
   and the detector in
   [`crysirror-launch/src/detect/bishop.rs`](../../crates/crysirror-launch/src/detect/bishop.rs).
+- [`entry`](../../crates/crysirror-bishop/src/entry.rs) and
+  [`title_scene`](../../crates/crysirror-bishop/src/title_scene.rs): the
+  declared `0x37` entry-body handoff and the **rewritten title scene — not a
+  restoration** (six readable `Graphics.bsa` items, adapter string-table
+  captions, `title_base.bsg` through the shared sprite surface, 开始 →
+  `prologue`). The layout, order, wording and input are the rewrite's own
+  (`SATD-bishop-entry-rewrite`, `SATD-bishop-title-scene`).
 - [`bootstrap`](../../crates/crysirror-bishop/src/bootstrap.rs):
   `BISHOP_SIGNATURES`, `SCRIPT_SIGNATURE` and the bounded `probe_archive` over
   one byte source, driven by the caller's `Cancellation`.
@@ -105,6 +112,14 @@ runs are read-only.
   `find ~/Downloads/黑教室/解压/黒の教室 -newer /tmp/bishop-census-marker | wc -l`
   → `0`. No file under the game root was created, modified or renamed; the
   census reads `data/embed.bsa`, `data/bsxx.dat` and `data/define.bsa` only.
+- 2026-12-08 — rewritten title scene — not a restoration, synthetic fixtures
+  only: `cargo test -p crysirror-bishop --release --test vm` →
+  `bishop_title_menu_maps_readable_items_to_scenes`,
+  `bishop_title_start_enters_game_scene` and
+  `bishop_title_menu_unreachable_item_is_named` pass over hand-built
+  `Graphics.bsa`/`BSXScript` fixtures. This is crate behaviour under the
+  declared rewrite; no retail title frame, layout or input behaviour is
+  claimed and no retail run produced these anchors.
 - 未观察 (not observed): any frame, screen, sound, movie or save produced from
   the original program. The engine image is never executed — the copy carries no
   licence file, and the packer's self-check ends even an emulated run before any

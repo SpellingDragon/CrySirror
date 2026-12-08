@@ -33,14 +33,25 @@
 //! `snapshot`/`restore` refuse by name because the shared Lua VM exposes no
 //! state serialisation (`SATD-bishop-snapshot`): a snapshot that cannot restore
 //! the script state would be a save file that silently loses the game.
+//!
+//! ## The rewritten entry and title scene (02.10g/h)
+//!
+//! The four `0x37` engine-entry bodies hand off to [`crate::entry::SceneManager`]
+//! (design §02.10.8): the `title` handoff shows the rewritten title menu
+//! (`crate::title_scene` — rewritten title scene, not a restoration), 开始
+//! enters the Game scene at `prologue`, and a VM stop in `Game` becomes a
+//! visible `Blocked` diagnostic that keeps the session alive. The other three
+//! handoffs are a named skip (`opening`) or a named `Open`
+//! (`staffroll`/`map_main`).
 
-use crate::entry::SceneManager;
-use crate::vm::{BOOT_ARCHIVE, CANVAS, Machine, PROFILE, SCRIPT_PACK};
-use anyhow::{Context, Result, ensure};
+use crate::entry::{Scene, SceneManager};
+use crate::title_scene::{DIAGNOSTIC_VISUAL_ID, TitleEvent};
+use crate::vm::{BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK};
+use anyhow::{Context, Result, anyhow, ensure};
 use crysirror_core::{
     Error,
-    service::{HostServices, InputFrame},
-    state::ClientId,
+    service::{HostServices, InputFrame, SIMPLE_TEXT_LAYOUT},
+    state::{ClientId, Color, Command, Rect, TextRun, Visual, VisualNode},
     vm::{VmAdapter, VmYield},
 };
 use crysirror_runtime::{AdapterRegistry, model::ClientSpec, runtime::VmFactory};
@@ -108,6 +119,94 @@ impl BishopVm {
         self.error = Some(message.clone());
         Error::Io(message)
     }
+
+    /// One machine tick: entry-body handoffs reach the scene manager; a VM
+    /// stop in the `Game` scene becomes a visible `Blocked` state instead of
+    /// killing the session (design §02.10.8.2). `Boot` keeps the fail-by-name
+    /// chain unchanged.
+    fn tick_machine(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        instruction_budget: u32,
+        game: bool,
+    ) -> crysirror_core::Result<VmYield> {
+        match self.machine.step(host, input, instruction_budget) {
+            Ok(yielded) => {
+                if let Some(handoff) = self.machine.take_entry_handoff() {
+                    if let Err(error) = self.scenes.on_handoff(&mut self.machine, handoff) {
+                        return Err(self.fail(error));
+                    }
+                }
+                Ok(yielded)
+            }
+            Err(error) => {
+                if !game {
+                    return Err(self.fail(error));
+                }
+                let message = format!("{error:#}");
+                if let Err(note) = self.scenes.note_game_stop(message) {
+                    return Err(self.fail(note));
+                }
+                self.draw_blocked(host)?;
+                Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS))
+            }
+        }
+    }
+
+    /// One `Title` tick: the rewritten menu eats the input (the machine stays
+    /// suspended). 开始 enters the Game scene at `prologue` and removes the
+    /// title layers.
+    fn tick_title(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+    ) -> crysirror_core::Result<VmYield> {
+        let event = match self.scenes.menu_mut().tick(self.client, input, host) {
+            Ok(event) => event,
+            Err(error) => return Err(self.fail(error)),
+        };
+        if event == TitleEvent::Start {
+            if let Err(error) = self.scenes.start_game(&mut self.machine) {
+                return Err(self.fail(error));
+            }
+            if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                return Err(self.fail(error));
+            }
+        }
+        Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS))
+    }
+
+    /// Draws the `Blocked` message through the shared text surface.
+    fn draw_blocked(&mut self, host: &mut dyn HostServices) -> crysirror_core::Result<()> {
+        let Scene::Blocked { message } = self.scenes.scene() else {
+            return Ok(());
+        };
+        let text = message.clone();
+        let command = Command::PutVisual {
+            id: DIAGNOSTIC_VISUAL_ID,
+            node: VisualNode {
+                z: 0x3000,
+                visual: Visual::Text(TextRun {
+                    text,
+                    font: String::new(),
+                    size_px: 24,
+                    bounds: Rect {
+                        x: 64,
+                        y: 640,
+                        width: 896,
+                        height: 60,
+                    },
+                    color: Color([0xFF, 0x80, 0x60, 0xFF]),
+                    layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                }),
+            },
+        };
+        if let Err(error) = host.submit(self.client, &[command]) {
+            return Err(self.fail(anyhow!("Bishop Blocked diagnostic draw: {error}")));
+        }
+        Ok(())
+    }
 }
 
 impl VmAdapter for BishopVm {
@@ -126,27 +225,24 @@ impl VmAdapter for BishopVm {
         100_000
     }
 
-    /// One owner tick on the machine.
+    /// One owner tick: the scene decides who consumes it (design §02.10.8.2).
     ///
-    /// The budget is passed through unchanged: zero is an admitted tick with no
-    /// instruction allowance, which the machine reports as
-    /// [`VmYield::BudgetExhausted`] instead of running.
+    /// In the `Title` scene the rewritten menu eats the input and the machine
+    /// stays suspended; in `Game` the machine gets every input; while
+    /// `Blocked`, the tick is a frame wait and the session stays alive.
     fn step(
         &mut self,
         host: &mut dyn HostServices,
         input: InputFrame,
         instruction_budget: u32,
     ) -> crysirror_core::Result<VmYield> {
-        match self.machine.step(host, input, instruction_budget) {
-            Ok(yielded) => {
-                if let Some(handoff) = self.machine.take_entry_handoff() {
-                    if let Err(error) = self.scenes.on_handoff(&mut self.machine, handoff) {
-                        return Err(self.fail(error));
-                    }
-                }
-                Ok(yielded)
+        match self.scenes.scene() {
+            Scene::Title => self.tick_title(host, input),
+            Scene::Blocked { .. } => Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS)),
+            Scene::Boot | Scene::Game => {
+                let game = matches!(self.scenes.scene(), Scene::Game);
+                self.tick_machine(host, input, instruction_budget, game)
             }
-            Err(error) => Err(self.fail(error)),
         }
     }
 
@@ -207,6 +303,9 @@ impl VmAdapter for BishopVm {
             },
             "scene_handoffs": scenes.handoffs().len(),
             "scene_diagnostics": scenes.diagnostics(),
+            "title_menu_cursor": scenes.menu().cursor(),
+            "title_menu_diagnostic": scenes.menu().diagnostic(),
+            "title_menu_assets": scenes.menu().asset_diagnostics(),
             "error": self.error,
         });
         serde_json::to_vec(&value).unwrap_or_default()
