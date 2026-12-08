@@ -663,10 +663,13 @@ fn global(machine: &Machine, name: &str) -> String {
 /// produces, and an unproven key fails with its name and the handler RVA.
 #[test]
 fn artemis_var_system_queries_follow_the_native_handler() {
-    // The contract table the dispatcher reads: four entries, each with the
+    // The contract table the dispatcher reads: five entries, each with the
     // comparison address that proves it in `启动程序.exe`.
     let keys: Vec<&str> = host_map::SYSTEM_QUERIES.iter().map(|query| query.key).collect();
-    assert_eq!(keys, ["os", "screen_width", "screen_height", "fullscreen"]);
+    assert_eq!(
+        keys,
+        ["os", "screen_width", "screen_height", "fullscreen", "unixtime"]
+    );
     for query in host_map::SYSTEM_QUERIES {
         assert!(
             (0x178380..0x17d778).contains(&query.compare),

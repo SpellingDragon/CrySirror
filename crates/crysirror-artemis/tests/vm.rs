@@ -454,6 +454,16 @@ impl HostServices for Host {
                     "begin_audio.SetPan.{channel}.pan={pan:.3}.fade={fade_ms:.0}"
                 ));
             }
+            AudioRequest::FadeGain {
+                channel,
+                gain,
+                fade_ms,
+                stop_after,
+            } => {
+                self.log.record(&format!(
+                    "begin_audio.FadeGain.{channel}.gain={gain:.3}.fade={fade_ms:.0}.stop={stop_after}"
+                ));
+            }
             other => self.log.record(&format!("begin_audio.{other:?}")),
         }
         Ok(12)
@@ -1560,8 +1570,16 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
     let span = inventory.find(Namespace::Tag, "span").expect("span");
     assert_eq!(span.entry.route.state(), State::Handled);
     assert!(span.entry.route.capability().contains("SetPan"));
+    // `sfade`, `sxfade`, `sefade` and `sepan` left it with the shared channel
+    // controls: the fade pair reaches `AudioRequest::FadeGain`, the cross-fade
+    // plays on the BGM channel and `sepan` reaches the same `SetPan`.
+    for name in ["sfade", "sxfade", "sefade", "sepan"] {
+        let row = inventory.find(Namespace::Tag, name).expect(name);
+        assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
+        assert!(row.entry.route.capability().contains("begin_audio"));
+    }
     // Open rows carry a reason and stay visibly open.
-    for name in ["sfadein", "sxfade"] {
+    for name in ["sfadein", "sfadeout", "sefadein", "sefadeout"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(row.entry.route.reason().is_some());
@@ -1758,6 +1776,83 @@ fn test_vm_span_defers_pan_until_the_splay_voice_is_live() {
     assert!(play < pan, "the pan must follow the publication: {calls:?}");
 }
 
+/// The gain fades and the SE pan run on the shared channel controls.
+///
+/// `sfade` (RVA 0x174be0) reads `time` and `gain` and nothing else — `pan`
+/// lives in the neighbouring `span` body — and `sefade` (0x176360) reads
+/// `id`/`time`/`gain`; both reach the same fade call their play uses, so the
+/// shared `FadeGain` carries the per-mille gain and the millisecond ramp
+/// unchanged. `sepan` (0x1768a0) applies `pan` to the SE record `id` names;
+/// the shared mixer has no id registry, so it targets the SFX channel.
+#[test]
+fn test_vm_audio_fades_ramp_the_named_channel() {
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n\
+         [splay file=\"se/bgm01.ogg\" gain=500]\n\
+         [wait time=\"1\"]\n\
+         [sfade gain=250 time=300]\n\
+         [seplay file=\"se/bgm01.ogg\" gain=1000]\n\
+         [wait time=\"1\"]\n\
+         [sefade id=\"901\" gain=400 time=150]\n\
+         [sepan id=\"901\" pan=-500 time=50]\n\
+         [stop]\n",
+    );
+    let mut host = ticking_host(16);
+    for _ in 0..12 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "begin_audio.FadeGain.0.gain=0.250.fade=300.stop=false"),
+        "the `sfade` ramp never reached the BGM channel: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "begin_audio.FadeGain.1.gain=0.400.fade=150.stop=false"),
+        "the `sefade` ramp never reached the SFX channel: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "begin_audio.SetPan.1.pan=0.250.fade=50"),
+        "the `sepan` position never reached the SFX channel: {calls:?}"
+    );
+}
+
+/// A fade that arrives before the channel's play is live waits on that entry
+/// and ramps the voice the play publishes, in the native order (play, then the
+/// amplitude ramp); it is never dropped and never rewrites the play's own gain.
+#[test]
+fn test_vm_audio_fade_before_the_voice_waits_for_the_play() {
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n[splay file=\"se/bgm01.ogg\" gain=500]\n[sfade gain=250 time=300]\n[stop]\n",
+    );
+    let mut host = host();
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    let play = calls
+        .iter()
+        .position(|call| call
+            == "begin_audio.PlayResource.0.gain=0.500.pan=0.500.loop=true.fade=0")
+        .unwrap_or_else(|| panic!("the splay was not published: {calls:?}"));
+    let fade = calls
+        .iter()
+        .position(|call| call == "begin_audio.FadeGain.0.gain=0.250.fade=300.stop=false")
+        .unwrap_or_else(|| panic!("the fade never reached the live voice: {calls:?}"));
+    assert!(
+        play < fade,
+        "the ramp must follow the publication it ramps: {calls:?}"
+    );
+}
+
+/// `sfade`'s vocabulary is the two literals its body reads; `pan` belongs to
+/// `span` (0x174f30), whose body starts where `sfade`'s ends, so a `pan` on
+/// `sfade` fails by name instead of being silently ignored.
 #[test]
 fn test_vm_sound_records_refuse_foreign_and_out_of_range_fields() {
     // `vol` is the adapter's old percent word; the handler has no such literal,
@@ -3169,6 +3264,48 @@ end\n\
     let text = drain_to_stop(&mut machine, &mut host_d);
     assert!(text.contains("alpha=300"), "{text}");
     assert!(text.contains("outside 0..=255"), "{text}");
+}
+
+/// `alpha` is a float the handler reads with `atof`, so a non-numeric text is
+/// 0, not a refusal.
+///
+/// The `lyprop` body builds the literal `alpha` (push 0x7d8060 at 0x169de2),
+/// reads the sheet entry (0x582730 at 0x169e0b), calls `atof` (0x6c879f at
+/// 0x169e1f), divides by the 255.0 constant at 0x85bd48 (0x169e24) and stores
+/// the float (0x169e31). The retail writer is `mw_alpha`
+/// (`system/extend/adv_mw.lua:85-91`): `alpha=(p)` where `p` is
+/// `repercent(conf.mw_alpha, 255)` and can be `false`, which reaches the tag as
+/// the text `false`. `atof` reads a leading number or nothing, so the honest
+/// answer is 0 — the gated `poptag01` stop is exactly this call.
+#[test]
+fn artemis_lyprop_reads_alpha_with_the_handlers_atof() {
+    let script = queued_boot(
+        "e:tag{\"lyc\", id=\"1.80.bg01\", file=\"bg/bg99a\"}\n\
+         e:tag{\"lyprop\", id=\"1.80.bg01\", alpha=\"false\"}",
+    );
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let props = machine
+        .layer_properties("1.80.bg01")
+        .expect("the layer sheet");
+    assert_eq!(
+        props.get("alpha"),
+        Some("false"),
+        "the sheet keeps the value the tag carried"
+    );
+    assert!(
+        host.log
+            .contains("submit.PutVisual.tint:Color([255, 255, 255, 0])"),
+        "`atof(\"false\")` is 0, so the tint alpha is 0: {:?}",
+        host.log.calls()
+    );
 }
 
 /// A `lyc` whose image the pack does not hold keeps the native empty node.
@@ -4608,6 +4745,56 @@ e:tag{\"calllua\", [\"function\"]=\"tags.ex\", func=\"autosave\"}\n\
         "autosave",
         "the command's own key did not ride along"
     );
+}
+
+/// A command name with no native row runs the game's own `tags.<name>`.
+///
+/// The dispatcher resolves a Lua tag filter before the native catalogue
+/// (`run_tag`: `lua_tag` first, then `host_map::native_tag`), and a name the
+/// catalogue does not hold falls through to `run_lua_tag`. The framework's
+/// whole command vocabulary rides that path — `menuon`/`menuoff`
+/// (`system/adv/system.lua:180-181`), `uitrans`, `tween`, `WA`, `savess`'s
+/// siblings — and the retail scripts never test whether a name is native.
+/// Two origins are pinned here because they enter at different points: an
+/// `.iet` item (`Origin::Stream`, the Lua-first arm) and an `e:tag` dispatch
+/// (`Origin::Queue`, the native arm's fall-through).
+#[test]
+fn artemis_command_without_a_native_row_runs_the_lua_handler() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\ttags = {}\n\
+\tmenu_calls = 0\n\
+\tfunction tags.menuoff(engine, p) menu_calls = menu_calls + 1 return 1 end\n\
+\te:setTagFilter(tags)\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[menuoff]\n\
+[lua]\n\
+e:tag{\"menuoff\"}\n\
+[/lua]\n\
+[wt]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = ticking_host(16);
+    assert_eq!(
+        drain_to_stop(&mut machine, &mut host),
+        "halted",
+        "a `tags.menuoff` command did not run"
+    );
+    match machine.global("menu_calls") {
+        crysirror_lua::Value::Int(count) => assert_eq!(
+            count, 2,
+            "the stream item and the `e:tag` dispatch both had to reach the handler"
+        ),
+        crysirror_lua::Value::Num(count) => assert_eq!(
+            count, 2.,
+            "the stream item and the `e:tag` dispatch both had to reach the handler"
+        ),
+        other => panic!("`menu_calls` is {other:?}"),
+    }
 }
 
 /// The event trigger resolves its name through the same helper as `calllua`:

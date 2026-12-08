@@ -961,6 +961,8 @@ enum Stage {
     Voice,
     /// A `span` pan waiting on the control submission its ticket belongs to.
     Pan,
+    /// A `sfade`/`sefade` amplitude ramp waiting on the same kind of ticket.
+    Gain,
 }
 
 /// Where a dispatched tag came from.
@@ -984,6 +986,10 @@ struct PendingAudio {
     /// `SetPan` is a no-op without a playing voice, so it is submitted once the
     /// publication is ready, matching the native play-then-pan order.
     deferred_pan: Option<(f32, f32)>,
+    /// A `sfade`/`sefade` that arrived before this entry's play was live: the
+    /// shared `FadeGain` needs a voice to ramp, so it is submitted once the
+    /// publication lands, after the play.
+    deferred_gain: Option<(f32, f32)>,
 }
 
 /// One `var system="unixtime"` answer still on the host clock worker.
@@ -2415,11 +2421,15 @@ impl Machine {
                     .with_context(|| format!("{}: tag `savess`", tag.origin()))?;
                 Ok(None)
             }
-            "splay" | "seplay" | "voice" => {
+            "splay" | "seplay" | "voice" | "sxfade" => {
                 self.play_audio(host, &tag)?;
                 Ok(None)
             }
-            "span" => {
+            "sfade" | "sefade" => {
+                self.fade_audio(host, &tag)?;
+                Ok(None)
+            }
+            "span" | "sepan" => {
                 self.pan_audio(host, &tag)?;
                 Ok(None)
             }
@@ -2900,16 +2910,21 @@ impl Machine {
         };
         let mut alpha = None;
         if let Some(raw) = tag.attr("alpha") {
-            let value = raw.parse::<i64>().with_context(|| {
-                format!(
-                    "{}: tag `lyprop`: `alpha=\"{raw}\"` is not an integer",
-                    tag.origin()
-                )
-            })?;
+            // The handler parses the sheet through one shared reader, not per
+            // field: `alpha` is looked up by name (push 0x7d8060 at 0x169de2,
+            // map read 0x582730 at 0x169e0b), the value goes through `atof`
+            // (0x6c879f, call 0x169e1f), the quotient is divided by the
+            // 255.0 constant at 0x85bd48 (0x169e24) and stored as a float
+            // (0x169e31). So the field is a float with `atof`'s tolerance,
+            // not an integer: `mw_alpha` sends `alpha=(p)` where `p` is
+            // `repercent(conf.mw_alpha, 255)` and can be `false`
+            // (`system/extend/adv_mw.lua:85-91`), which `atof` reads as 0.
+            let value = atof(&raw).round();
             ensure!(
-                (0..=255).contains(&value),
+                (0.0..=255.0).contains(&value),
                 "{}: tag `lyprop`: `alpha={value}` is outside 0..=255 \
-                 (the tween parser divides alpha by 255.0 at 0x85be00)",
+                 (the handler divides alpha by 255.0 at 0x85bd48 and the shared \
+                 tint is one byte per channel)",
                 tag.origin()
             );
             alpha = Some(value as u8);
@@ -3607,9 +3622,16 @@ impl Machine {
     /// the same `loop`/`buffer`/`file`/`gain` and adds `id`/`skippable`; it
     /// has no `pan` and no `time` literal, so `time` is wrapper transport
     /// there (`system/media/sound.lua:91`).
+    ///
+    /// `sxfade` (0x174490) is the same file/loop/gain/pan/time record as
+    /// `splay` with the previous voice still live
+    /// (`system/media/bgm.lua:36-38` picks it over `splay` while `scr.bgm.file`
+    /// is set), so it runs here with the cross-fade reading as the `time`
+    /// fade-in the shared `PlayResource` already carries.
     fn play_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         let (channel, vocabulary) = match tag.name.as_str() {
             "splay" => (BGM_CHANNEL, host_map::SPLAY_ATTRIBUTES),
+            "sxfade" => (BGM_CHANNEL, host_map::SXFADE_ATTRIBUTES),
             "seplay" => (SFX_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
             _ => (VOICE_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
         };
@@ -3719,62 +3741,86 @@ impl Machine {
             stage: Stage::Resource,
             parameters,
             deferred_pan: None,
+            deferred_gain: None,
         });
         Ok(())
     }
 
-    /// The native `span` handler (RVA 0x174f30): a stereo position on the BGM
-    /// handle the last `splay` stored at `[engine+0x3958]`.
+    /// The native stereo positions: `span` (RVA 0x174f30) on the BGM handle the
+    /// last `splay` stored at `[engine+0x3958]`, and `sepan` (0x1768a0) on the
+    /// SE record its `id` resolves.
     ///
-    /// The body reads `time` (0x7de434) first and then `pan` (0x7ded68) into
-    /// 0x53d210, the same setter `splay` uses, with `time` as the fade. It
+    /// `span`'s body reads `time` (0x7de434) first and then `pan` (0x7ded68)
+    /// into 0x53d210, the same setter `splay` uses, with `time` as the fade. It
     /// fetches `pan` without a presence test, so an absent key would parse as
     /// `atoi("") = 0` and hard-pan left; the adapter requires the key instead
-    /// of reproducing that default. The shared `SetPan` is a no-op on a
-    /// channel with no playing voice, so a pan that arrives while the `splay`
-    /// is still preparing waits on that entry and is submitted once the voice
-    /// is live (the native order is play-then-pan as well).
+    /// of reproducing that default. `sepan` reads `id`, `time` and `pan` in the
+    /// same order and applies the position to the record it looked up; the
+    /// shared mixer has no id-keyed SE registry, so `id` is recorded and the
+    /// position targets the one SFX channel (`SATD-artemis-audio-record`). The
+    /// shared `SetPan` is a no-op on a channel with no playing voice, so a pan
+    /// that arrives while the play is still preparing waits on that entry and
+    /// is submitted once the voice is live (the native order is play-then-pan
+    /// as well).
     fn pan_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
-        tag.only(host_map::SPAN_ATTRIBUTES)?;
+        let (channel, vocabulary) = match tag.name.as_str() {
+            "span" => (BGM_CHANNEL, host_map::SPAN_ATTRIBUTES),
+            _ => (SFX_CHANNEL, host_map::SEPAN_ATTRIBUTES),
+        };
+        tag.only(vocabulary)?;
         let pan = tag.int("pan")?.with_context(|| {
             format!(
-                "{}: tag `span` requires `pan`: the handler reads it without a presence \
+                "{}: tag `{}` requires `pan`: the handler reads it without a presence \
                  test, so an absent key would parse as 0 and hard-pan left",
-                tag.origin()
+                tag.origin(),
+                tag.name
             )
         })?;
         ensure!(
             (-1000..=1000).contains(&pan),
-            "{}: tag `span`: `pan` {pan} is outside the native range -1000..=1000 \
+            "{}: tag `{}`: `pan` {pan} is outside the native range -1000..=1000 \
              (`system/media/sound.lua:99-122` answers -1000..1000 with 0 centred)",
-            tag.origin()
+            tag.origin(),
+            tag.name
         );
         let time = tag.int("time")?.unwrap_or(0);
         ensure!(
             time >= 0,
-            "{}: tag `span`: `time` {time} is negative; the handler feeds it to the pan \
+            "{}: tag `{}`: `time` {time} is negative; the handler feeds it to the pan \
              setter as a millisecond fade",
-            tag.origin()
+            tag.origin(),
+            tag.name
         );
+        if channel == SFX_CHANNEL
+            && let Some(id) = tag.attr("id")
+        {
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `sepan`: `id` \"{id}\" has no shared SE registry; the pan targets \
+                 the shared SFX channel",
+                tag.origin()
+            );
+        }
         let pan = sound_pan(pan);
         let fade_ms = time as f32;
         if let Some(pending) = self
             .pending_audio
             .iter_mut()
-            .find(|pending| pending.channel == BGM_CHANNEL)
+            .find(|pending| pending.channel == channel)
         {
             pending.deferred_pan = Some((pan, fade_ms));
             return Ok(());
         }
         let playing = host
-            .audio_playing(self.client, BGM_CHANNEL)
-            .with_context(|| format!("{}: tag `span` channel {BGM_CHANNEL}", tag.origin()))?;
+            .audio_playing(self.client, channel)
+            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
         if !playing {
             log::debug!(
                 target: "crysirror_artemis",
-                "{}: tag `span`: the BGM channel has no live voice, so there is no shared \
+                "{}: tag `{}`: channel {channel} has no live voice, so there is no shared \
                  pan target; the native handle exists but is silent",
-                tag.origin()
+                tag.origin(),
+                tag.name
             );
             return Ok(());
         }
@@ -3782,18 +3828,115 @@ impl Machine {
             .begin_audio(
                 self.client,
                 AudioRequest::SetPan {
-                    channel: BGM_CHANNEL,
+                    channel,
                     pan,
                     fade_ms,
                 },
             )
-            .with_context(|| format!("{}: tag `span` channel {BGM_CHANNEL}", tag.origin()))?;
+            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
         self.pending_audio.push(PendingAudio {
-            channel: BGM_CHANNEL,
+            channel,
             ticket,
             stage: Stage::Pan,
             parameters: AudioParameters::default(),
             deferred_pan: None,
+            deferred_gain: None,
+        });
+        Ok(())
+    }
+
+    /// The native gain fades: `sfade` (RVA 0x174be0) on the BGM handle and
+    /// `sefade` (0x176360) on the SE record.
+    ///
+    /// Both read `gain` and `time` and nothing else (`pan` and `loop` sit in
+    /// the neighbouring `span` body, not in `sfade`). `gain` is the same
+    /// per-mille value `splay` installs through 0x53d080 and `time` the
+    /// millisecond ramp both handlers hand to their fade call, so the shared
+    /// `AudioRequest::FadeGain` carries the pair unchanged. The retail writers
+    /// are `bgm_fade` (`system/media/bgm.lua:76-86`) and the SE/voice fades
+    /// (`system/media/se.lua:68`, `sound.lua:151`, `voice.lua:58`).
+    ///
+    /// A fade that arrives while the channel's play is still preparing waits on
+    /// that entry and is submitted once the voice is live, after the play — the
+    /// native handle it ramps is the one the play creates.
+    fn fade_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        let (channel, vocabulary) = match tag.name.as_str() {
+            "sfade" => (BGM_CHANNEL, host_map::SFADE_ATTRIBUTES),
+            _ => (SFX_CHANNEL, host_map::SEFADE_ATTRIBUTES),
+        };
+        tag.only(vocabulary)?;
+        let gain = tag.int("gain")?.with_context(|| {
+            format!(
+                "{}: tag `{}` requires `gain`: the handler reads it as the fade \
+                 target, so an absent key would parse as 0 and fade to silence",
+                tag.origin(),
+                tag.name
+            )
+        })?;
+        ensure!(
+            (0..=1000).contains(&gain),
+            "{}: tag `{}`: `gain` {gain} is outside the native per-mille range 0..=1000 \
+             (`system/media/sound.lua:125-133` answers 0..1000 with 1000 = unity)",
+            tag.origin(),
+            tag.name
+        );
+        let time = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            time >= 0,
+            "{}: tag `{}`: `time` {time} is negative; the handler feeds it to the fade \
+             as milliseconds",
+            tag.origin(),
+            tag.name
+        );
+        if channel == SFX_CHANNEL
+            && let Some(id) = tag.attr("id")
+        {
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `sefade`: `id` \"{id}\" has no shared SE registry; the fade targets \
+                 the shared SFX channel",
+                tag.origin()
+            );
+        }
+        let gain = sound_gain(gain);
+        let fade_ms = time as f32;
+        if let Some(pending) = self.pending_audio.iter_mut().find(|pending| {
+            pending.channel == channel && matches!(pending.stage, Stage::Resource | Stage::Voice)
+        }) {
+            pending.deferred_gain = Some((gain, fade_ms));
+            return Ok(());
+        }
+        let playing = host
+            .audio_playing(self.client, channel)
+            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
+        if !playing {
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `{}`: channel {channel} has no live voice, so there is no shared \
+                 amplitude to ramp",
+                tag.origin(),
+                tag.name
+            );
+            return Ok(());
+        }
+        let ticket = host
+            .begin_audio(
+                self.client,
+                AudioRequest::FadeGain {
+                    channel,
+                    gain,
+                    fade_ms,
+                    stop_after: false,
+                },
+            )
+            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
+        self.pending_audio.push(PendingAudio {
+            channel,
+            ticket,
+            stage: Stage::Gain,
+            parameters: AudioParameters::default(),
+            deferred_pan: None,
+            deferred_gain: None,
         });
         Ok(())
     }
@@ -3863,6 +4006,7 @@ impl Machine {
             stage: Stage::Voice,
             parameters: AudioParameters::default(),
             deferred_pan: None,
+            deferred_gain: None,
         });
         Ok(())
     }
@@ -5297,6 +5441,7 @@ impl Machine {
                                 stage: Stage::Voice,
                                 parameters: pending.parameters,
                                 deferred_pan: pending.deferred_pan,
+                                deferred_gain: pending.deferred_gain,
                             };
                             index += 1;
                             continue;
@@ -5334,13 +5479,36 @@ impl Machine {
                                     stage: Stage::Pan,
                                     parameters: AudioParameters::default(),
                                     deferred_pan: None,
+                                    deferred_gain: None,
+                                });
+                            }
+                            // A fade that waited for this play ramps the voice
+                            // the play just published, in the native order
+                            // (play, then the amplitude ramp).
+                            if let Some((gain, fade_ms)) = pending.deferred_gain {
+                                let ticket = host.begin_audio(
+                                    client,
+                                    AudioRequest::FadeGain {
+                                        channel: pending.channel,
+                                        gain,
+                                        fade_ms,
+                                        stop_after: false,
+                                    },
+                                )?;
+                                self.pending_audio.push(PendingAudio {
+                                    channel: pending.channel,
+                                    ticket,
+                                    stage: Stage::Gain,
+                                    parameters: AudioParameters::default(),
+                                    deferred_pan: None,
+                                    deferred_gain: None,
                                 });
                             }
                             self.pending_audio.remove(index);
                         }
                     }
                 }
-                Stage::Pan => {
+                Stage::Pan | Stage::Gain => {
                     let receipt = host.audio_preparation(client, pending.ticket)?;
                     match receipt.phase {
                         AudioPreparePhase::Pending => {
@@ -5350,7 +5518,7 @@ impl Machine {
                         AudioPreparePhase::Failed => {
                             self.pending_audio.remove(index);
                             bail!(
-                                "audio pan control failed on channel {}: {}",
+                                "audio channel control failed on channel {}: {}",
                                 pending.channel,
                                 receipt.error.unwrap_or_else(|| "no error recorded".into())
                             );

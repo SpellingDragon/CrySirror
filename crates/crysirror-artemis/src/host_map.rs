@@ -354,15 +354,15 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "sfadein", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sfadeout", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sstop", route: Route::Audio },
-    Entry { name: "sxfade", route: Route::Open("fade curve and fade-record semantics not established") },
-    Entry { name: "sfade", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "sxfade", route: Route::Audio },
+    Entry { name: "sfade", route: Route::Audio },
     Entry { name: "span", route: Route::Audio },
     Entry { name: "seplay", route: Route::Audio },
     Entry { name: "sefadein", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sefadeout", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sestop", route: Route::Audio },
-    Entry { name: "sefade", route: Route::Open("fade curve and fade-record semantics not established") },
-    Entry { name: "sepan", route: Route::Open("pan has no shared channel property") },
+    Entry { name: "sefade", route: Route::Audio },
+    Entry { name: "sepan", route: Route::Audio },
     Entry { name: "voice", route: Route::Audio },
     Entry { name: "/voice", route: Route::Audio },
     Entry { name: "video", route: Route::Unsupported("video frame presentation has no shared decoder frame path") },
@@ -523,6 +523,59 @@ pub const SESTOP_HANDLER: u32 = 0x175fb0;
 /// id-keyed SE registry, so the value is recorded and the stop targets the
 /// channel (`SATD-artemis-audio-record`).
 pub const SESTOP_ATTRIBUTES: &[&str] = &["id", "time"];
+
+/// The native `sxfade` handler (RVA 0x174490).
+///
+/// The constructor pair is `push 0x7d89e4` (`"sxfade"`, 0x14c508) and
+/// `mov edx, 0x574490` (0x14c529). The body reads `loop` (0x7d8a60) against
+/// `"0"` (0x7d7f1c), `buffer` (0x7d5470), `file` (0x7d8a68), `time` (0x7de434),
+/// `gain` (0x7ded60) and `pan` (0x7ded68) — the `splay` vocabulary plus the
+/// cross-fade. The retail writer picks it over `splay` only while another BGM
+/// is live (`system/media/bgm.lua:36-38`: `local cf = scr.bgm and scr.bgm.file`
+/// → `sxfade` instead of `splay`), which is why the file and the fade ride the
+/// same tag.
+pub const SXFADE_HANDLER: u32 = 0x174490;
+
+/// The `sxfade` attribute vocabulary (handler RVA 0x174490).
+pub const SXFADE_ATTRIBUTES: &[&str] = &["file", "loop", "buffer", "time", "gain", "pan"];
+
+/// The native `sfade` handler (RVA 0x174be0).
+///
+/// The constructor pair is `push 0x7d89ec` (`"sfade"`, 0x14c56e) and
+/// `mov edx, 0x574be0` (0x14c58f). The body reads exactly two literals —
+/// `time` (0x7de434, 0x174c24) and `gain` (0x7ded60, 0x174ca5) — and hands them
+/// to the BGM handle at `[engine+0x3958]`; the body ends at 0x174f0a, before
+/// `span` (0x174f30), so `pan` and `loop` are *not* its fields. The retail
+/// writer is `bgm_fade` (`system/media/bgm.lua:76-86`): `e:tag{"sfade",
+/// time=(time), gain=(gain)}` with `gain = sound_gain(param.vol or 100)`.
+pub const SFADE_HANDLER: u32 = 0x174be0;
+
+/// The `sfade` attribute vocabulary (handler RVA 0x174be0).
+pub const SFADE_ATTRIBUTES: &[&str] = &["time", "gain"];
+
+/// The native `sefade` handler (RVA 0x176360).
+///
+/// The constructor pair is `push 0x7d8a24` (`"sefade"`, 0x14c7d2) and
+/// `mov edx, 0x576360` (0x14c7f3). The body resolves `id` (0x7de38c) in the SE
+/// registries and reads `time` (0x7de434) and `gain` (0x7ded60); its last
+/// return is at 0x176873, before `sepan` (0x1768a0). The retail writers send
+/// both keys (`system/media/se.lua:68`, `sound.lua:151`, `voice.lua:58`).
+pub const SEFADE_HANDLER: u32 = 0x176360;
+
+/// The `sefade` attribute vocabulary (handler RVA 0x176360).
+pub const SEFADE_ATTRIBUTES: &[&str] = &["id", "time", "gain"];
+
+/// The native `sepan` handler (RVA 0x1768a0).
+///
+/// The constructor pair is `push 0x7d8a2c` (`"sepan"`, 0x14c838) and
+/// `mov edx, 0x5768a0` (0x14c859). The body reads `id` (0x7de38c), `time`
+/// (0x7de434) and `pan` (0x7ded68) and applies the pan to the SE record it
+/// resolved; it ends at 0x176eb0, before `/voice` (0x176ec0). The retail writer
+/// is `system/media/se.lua:78` (`sepan id= pan= time=`).
+pub const SEPAN_HANDLER: u32 = 0x1768a0;
+
+/// The `sepan` attribute vocabulary (handler RVA 0x1768a0).
+pub const SEPAN_ATTRIBUTES: &[&str] = &["id", "time", "pan"];
 
 /// The native `calllua` handler (RVA 0x158080).
 ///
