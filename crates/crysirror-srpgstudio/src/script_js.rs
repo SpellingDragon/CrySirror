@@ -1182,10 +1182,14 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     }
     // `DifficultyFlowEntry._createDifficultyArray` (`scene-title.js`) reads
     // `getDifficultyList().getCount()/getData(i)` before the new-game session
-    // starts. The difficulty data class is not decoded, so the member fails by
-    // name instead of answering an empty list — an empty list would tell the
-    // stock flow there is no difficulty at all, a value the undecoded table
-    // does not establish (`SATD-srpgstudio-base-data-lists`).
+    // starts. The difficulty data class is located (201: the section walker's
+    // loader fills base-data cell +0x3C through `loadDataList(0xC9)`, and the
+    // class-201 record loader reads a text and a class-0xCA sub-list), but the
+    // field mapping behind `IScriptDifficulty` and the list's section address
+    // are not decoded, so the member fails by name instead of answering an
+    // empty list — an empty list would tell the stock flow there is no
+    // difficulty at all, a value the undecoded table does not establish
+    // (`SATD-srpgstudio-base-data-lists`).
     let difficulty = FunctionObjectBuilder::new(
         ctx.realm(),
         NativeFunction::from_copy_closure(base_difficulty_list),
@@ -1199,11 +1203,12 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     Ok(object.into())
 }
 
-/// `getDifficultyList()`: the difficulty data class is not decoded.
+/// `getDifficultyList()`: data class 201 is located, its fields are not.
 fn base_difficulty_list(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
     Err(js_err(
-        "srpgstudio: BaseData.getDifficultyList is Open (SATD-srpgstudio-base-data-lists); the \
-         difficulty data class is not decoded"
+        "srpgstudio: BaseData.getDifficultyList is Open (SATD-srpgstudio-base-data-lists); \
+         data class 201 is located but the IScriptDifficulty fields and the list's section \
+         address are not decoded"
             .to_string(),
     ))
 }

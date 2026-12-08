@@ -1397,12 +1397,33 @@ title_stop=I/O: srpgstudio: ScriptCall_Move failed: srpg: ScriptCall_Move: Error
 ```
 
 The step after the fade is `DifficultyFlowEntry._createDifficultyArray`, which
-reads `root.getBaseData().getDifficultyList()`. The difficulty data class is
-not decoded, so the member fails by name (`SATD-srpgstudio-base-data-lists`)
+reads `root.getBaseData().getDifficultyList()`. (The quoted stop text predates
+the class-201 location below; the current build still refuses by name, now
+naming the located class and its open field mapping.) The difficulty data
+class is located (below) but its `IScriptDifficulty` field mapping is not
+decoded, so the member fails by name (`SATD-srpgstudio-base-data-lists`)
 instead of answering an empty list — an empty list would tell the stock flow
 there is no difficulty, a value the undecoded table does not establish. The
-next layer is that data class and `SceneController.initializeMetaSession`
+next layer is that field mapping and `SceneController.initializeMetaSession`
 (`SATD-srpgstudio-scene-table`).
+
+### The difficulty data class (evidence, 2026-12-08)
+
+Read statically from the same copy; nothing executed. Addresses are virtual.
+
+| Step | Evidence | Reading |
+| --- | --- | --- |
+| Interface | type library `IScriptDifficulty` (`MyScriptLib`): `getId`, `getName`, `getDescription`, `getIconResourceHandle`, `getBaseExperience`, `getDifficultyOption`, `getFusionReferenceList`, `isGlobalSwitchOn`, `custom` | the object behind the list exposes nine members |
+| Getter | `IScriptBaseData::getDifficultyList` is dispatch vtable `0x003C`; the implementation (base-data vtable `0x4DF1E8`, slot 15) at `0x428530` copies cell `+0x3C` with AddRef | the list is the base-data collection's cell `+0x3C` |
+| Loader | the section walker `0x45CE5A` calls `0x494160` with `ecx = [0x503270]+0x1F8` (`0x45CE7F..0x45CE85`); that loader runs `loadDataList(0xC9)` into `[ebx+0x3C]` (`0x494287..0x494291`) | the difficulty data class is **201 (`0xC9`)** |
+| Record class | factory case `0xC9` (`0x48CCA2`) builds a `0x18`-byte record with vtable `0x4E1548`; its `load` (`0x47B960`) reads one text (`0x48EFD0`) into `+0x10`, then `loadDataList(0xCA)` into `+0xC` | a difficulty record is `{index, text, sub-list 0xCA}` |
+| Sub-record | class `0xCA` (`0x47B9E0`): one `u32` at `+0xC`, a `0x30`-byte field block (`0x28` below header `0x418`), a structure through `0x4747C0` at `+0x40`, and a class-`0x9C6` list at `+0x70` | the sub-list is not a plain id table |
+
+This establishes the class id, the loader call and the record prefix. It does
+not establish how `IScriptDifficulty`'s name/description/icon/base-experience/
+option/switch members map onto the record and its sub-list, nor the section
+address of the class-201 list, so `getDifficultyList` keeps failing by name
+rather than answering an empty or guessed list.
 
 ### Behaviour evidence
 
@@ -1420,8 +1441,9 @@ next layer is that data class and `SceneController.initializeMetaSession`
 
 ### What stays open
 
-- The difficulty data class and the dictionary lists behind `getBaseData`
-  (`SATD-srpgstudio-base-data-lists`).
+- The difficulty list: data class 201 is located and its record prefix read,
+  but the `IScriptDifficulty` field mapping is not established; the dictionary
+  lists behind `getBaseData` are not located (`SATD-srpgstudio-base-data-lists`).
 - The cache pixel effects `setColor`/`drawParts` — `TitleRenderer`'s title
   parts and `CacheControl` atlas slicing (`SATD-srpgstudio-project-ui`).
 - The new-game session behind `initializeMetaSession` and the scene table

@@ -179,10 +179,18 @@ script reading one data-class list the port has not decoded.
 the structurally addressed layout run. Two families it also answers are
 placeholders. (1) `getDifficultyList` fails by name: the title's new-game flow
 reaches it through `DifficultyFlowEntry._createDifficultyArray`
-(`scene\scene-title.js:665`, `getCount`/`getData(i)`/`isGlobalSwitchOn`), and
-the difficulty data class is not decoded; answering an empty list would tell
-the stock flow there is no difficulty, so the member refuses instead. (2) The
-five dictionary lists (`getRecollectionEventList`,
+(`scene\scene-title.js:665`, `getCount`/`getData(i)`/`isGlobalSwitchOn`).
+The data class behind the list is now located: `IScriptBaseData::getDifficultyList`
+reads base-data cell `+0x3C` (`0x428530`, dispatch vtable `0x003C`), and the
+section walker's loader (`0x494160`, called at `0x45CE85` with
+`[0x503270]+0x1F8`) fills that cell with `loadDataList(0xC9)` — data class
+**201**. The class-201 record (`0x18` bytes, vtable `0x4E1548`) is loaded by
+`0x47B960` as `{index, one text at +0x10, class-0xCA sub-list at +0xC}`;
+class 0xCA's own load is `0x47B9E0`. The mapping from these fields onto
+`IScriptDifficulty`'s name/description/icon/base-experience/option/switch
+members is not decoded, and the class-201 list has not been addressed in the
+section, so the member keeps refusing instead of answering an empty list or a
+guessed value. (2) The five dictionary lists (`getRecollectionEventList`,
 `getCharacterDictionaryList`, `getWordDictionaryList`,
 `getGalleryDictionaryList`, `getMediaDictionaryList`) answer an empty list
 because their tables are not decoded either; `ExtraControl.isLaunchable` then
@@ -190,15 +198,17 @@ skips the title's EXTRA item where the retail data would show it. The class
 loaders that fill these lists (the `0x45CE5A` chain before the project block,
 `SATD-srpgstudio-project-config`) are not read.
 
-**Closure evidence.** Decode the difficulty and dictionary data classes from
-the section, answer each list's `getCount`/`getData` from the decoded records,
-have a test read one record's fields, and the retail title reach
-`SceneController.initializeMetaSession` without the refusal; then delete this
-entry.
+**Closure evidence.** Finish the class-201 decode (the `IScriptDifficulty`
+field order and the list's section address), answer each list's
+`getCount`/`getData` from the decoded records, have a test read one record's
+fields, and the retail title reach
+`SceneController.initializeMetaSession` without the refusal; then decode the
+dictionary data classes and delete this entry.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-08 | The fill/draw-chain leaf recorded it while taking the interactive title through `NewGame`: `getDifficultyList` was an absent member (the call surfaced as a bare script `TypeError`), so it now refuses by name. | The difficulty and dictionary data classes. |
+| 2026-12-08 | Located the difficulty data class: dispatch vtable `0x003C`, implementation `0x428530`, loader `0x494160` → `loadDataList(0xC9)` into cell `+0x3C`; class 201's record loader `0x47B960` reads a text and a class-0xCA sub-list, and a test pins the named refusal. | The `IScriptDifficulty` field mapping, the class-201 list's section address, and the dictionary classes. |
 
 ## SATD-srpgstudio-project-fields
 

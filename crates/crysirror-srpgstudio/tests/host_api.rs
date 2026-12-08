@@ -948,3 +948,50 @@ fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {
     let plaintext = read_data_section(&mut file, &header, Some(&derive_data_schedule()))?;
     Ok(DataSection::open(plaintext, &material)?)
 }
+
+/// Calls one script-visible method of a native object.
+fn call_script_method(
+    object: &boa_engine::JsObject,
+    name: &str,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> anyhow::Result<JsValue> {
+    let method = object
+        .get(boa_engine::JsString::from(name), ctx)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let callable = method
+        .as_callable()
+        .unwrap_or_else(|| panic!("{name} is not a method"));
+    callable
+        .call(&object.clone().into(), args, ctx)
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[test]
+fn srpg_base_data_difficulty_list_refuses_by_name() -> anyhow::Result<()> {
+    // `IScriptBaseData::getDifficultyList` (dispatch vtable 0x003C) reads the
+    // base-data cell +0x3C, which the section walker fills with data class 201
+    // (`loadDataList(0xC9)` at 0x494287). The class-201 record loader
+    // (0x47B960) reads a text and a class-0xCA sub-list; the mapping onto
+    // `IScriptDifficulty`'s nine members is not decoded, so the member keeps
+    // failing by name instead of answering a guessed list
+    // (`SATD-srpgstudio-base-data-lists`, docs/native-api/srpgstudio.md).
+    let mut ctx = Context::default();
+    let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
+    let base = value.as_object().expect("the base-data object");
+
+    let layouts = call_script_method(base, "getCommandLayoutList", &[JsValue::from(0)], &mut ctx)?;
+    let layouts = layouts.as_object().expect("the layout list is an object");
+    let count = call_script_method(layouts, "getCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(0.0), "no layout lists: count 0");
+
+    let error = call_script_method(base, "getDifficultyList", &[], &mut ctx)
+        .expect_err("the difficulty list refuses until its data class is decoded");
+    let message = error.to_string();
+    assert!(message.contains("getDifficultyList"), "{message}");
+    assert!(
+        message.contains("SATD-srpgstudio-base-data-lists"),
+        "{message}"
+    );
+    Ok(())
+}
