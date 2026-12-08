@@ -491,6 +491,22 @@ impl Bindings {
             .insert(name.to_string(), value.as_ref().to_vec());
     }
 
+    /// Drops every variable the native `reset` clears (handler RVA 0x15afe0).
+    ///
+    /// The engine's third call (`[engine+0x64]` vtable `+0x1c`, 0x13f880)
+    /// walks the variable store and erases each record whose key does not begin
+    /// with `g.` (0x7d8304) or `s.` (0x7d8308) — the two classes the save
+    /// manager also reads — so the `t.` class and any unprefixed name go. The
+    /// store itself is reached exactly as the `var` handler reaches it
+    /// (`0x17845e`/`0x17846a`), which is how the class is identified. Answers
+    /// how many names were dropped, for evidence.
+    pub fn clear_transient_variables(&mut self) -> usize {
+        let before = self.variables.len();
+        self.variables
+            .retain(|name, _| name.starts_with("g.") || name.starts_with("s."));
+        before - self.variables.len()
+    }
+
     /// The native variable table, for the save writer and evidence tests.
     pub fn variables(&self) -> &BTreeMap<String, Vec<u8>> {
         &self.variables
@@ -743,9 +759,27 @@ impl Bindings {
             Some(value) => path_arg(value, "include")?,
             None => bail!("CLua `include` needs the script path as its first argument"),
         };
-        let (resolved, bytes) = self
-            .resolve(&path)
-            .with_context(|| format!("CLua include `{path}`: the pack holds no such Lua source"))?;
+        // The source reader behind `CLua` resolves the magic table before the
+        // pack lookup, exactly as `isFileExists` does (0x1aac10): the framework
+        // hands `include` the composed `:name/rest` path
+        // (`system/adv/image.lua:41,49`), and `isFileExists` on the same string
+        // answers true, so the include must resolve it too.
+        let (resolved, bytes) = match self.resolve_magic_path(&path) {
+            MagicPath::Plain(plain) => self
+                .resolve(&plain)
+                .with_context(|| format!("CLua include `{path}`: the pack holds no such Lua source"))?,
+            MagicPath::Resolved(resolved) => {
+                let bytes = self
+                    .source
+                    .read_script(&resolved)
+                    .with_context(|| format!("CLua include `{path}`: no `{resolved}` entry"))?;
+                (resolved, bytes)
+            }
+            MagicPath::Unknown { name, path } => bail!(
+                "CLua include `{path}`: the magic-path name `{name}` is not in the \
+                 `e:setMagicPath` table (resolver 0x1aac10 fails the path)"
+            ),
+        };
         // `CLua::include` (RVA 0x1be150) checks that its argument is a string,
         // reads the pack entry and hands the bytes to the Lua loader; it never
         // dispatches on the extension, which is why the framework includes

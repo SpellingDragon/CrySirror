@@ -309,7 +309,7 @@ The capability mapping is per route:
 | `save` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7120 | `export_original_save` / `import_original_save` (default Unsupported) | Refused visibly | native container (`BOWG`/`BOWX` + Pluto) not implemented |
 | `load` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7128 | `export_original_save` / `import_original_save` (default Unsupported) | Refused visibly | native container (`BOWG`/`BOWX` + Pluto) not implemented |
 | `unison` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7130 | — | Fails visibly (Open) | native input-wait grammar not established |
-| `reset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7138; handler RVA 0x15afe0 (0x50 bytes, `ret 8`), reads no attribute | — | Fails visibly (Open) | three calls, two identified: `[engine+0x74]` is the save manager and `0x1cd3c0(0, 1, "")` (0x15b013) takes the 0x1cd5df branch, which rebuilds the save-slot map at `[engine+0xaa0]` and never reaches the `onSave` slot at `[engine+0x88]+0x39c8` — a discard, not a write; `0x14dcb0(1)` reloads the `ini.Boot` record (key built at 0x14dd01). The third call, `[engine+0x64]` vtable +0x1c (0x15b026), has no established class. See `SATD-artemis-reset-scope` |
+| `reset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7138; handler RVA 0x15afe0 (0x50 bytes, `ret 8`), reads no attribute | adapter VM state: the variable store's temporary class | Dispatched | three calls, all identified: (1) `[engine+0x74]` is the save manager and `0x1cd3c0(0, 1, "")` (0x15b013) takes the 0x1cd5df branch, which rebuilds the save-slot map at `[engine+0xaa0]` and never reaches the `onSave` slot at `[engine+0x88]+0x39c8` — a discard, not a write; (2) `0x14dcb0(1)` reloads the `ini.Boot` record (key built at 0x14dd01); (3) `[engine+0x64]` vtable +0x1c (0x15b026) is the **variable store** — the constructor 0x13eca0 installs vtable 0x7d6b74 onto a 0x50-byte object created at 0x148c72, and the native `var` handler reaches the same cell at 0x17845e/0x17846a. Slot 0x13f880 walks the store and erases every record whose key does not begin with `g.` (0x7d8304) or `s.` (0x7d8308): the temporary `t.` class and unprefixed names. Only that call has an adapter substrate — the save family is a deliberate refusal and `Boot` is read once — so the first two are named in the handler arm, not fabricated. Retail sites: `system/adv/func.lua:95` via `system/adv/system.lua:156` (quick return to title), `system/first.iet:66` (Android resume) |
 | `slider` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7140 | — | Fails visibly (Open) | UI widget model not established |
 | `uidel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7148 | — | Fails visibly (Open) | UI widget model not established |
 | `@` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7150; handler 0x15c320; status writer 0x1558a0 | adapter VM state: click wait enters script status 1, fires `onClickWaitIn` and yields `WaitForInput`; the resume leaves 1 and fires `onClickWaitOut` | Dispatched | the handler reads no attribute for an immediate click (the script queue supplies `time` separately) |
@@ -343,7 +343,7 @@ The capability mapping is per route:
 | `exec` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d725c | — | Dispatched | `automode`/`skip` toggle the runtime switch; `rclick`/`hide`/`backlog`/`fullscreen`/`minimize` fail by name (no window request surface); no process starts |
 | `lyc` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7264; handler 0x166f90; reads `file`/`width`/`height`/`color`/`mask`/`id` only | `upload_encoded_image` + `HostServices::submit` | Dispatched | `id` is the native 32-bit signed int (`atoi`), mapped bit-for-bit onto the shared `u32` handle (the corpus passes `-273`); a script path without extension gets the platform `.png` (`rule_ext`, `system/csv_windows.tbl`) appended; a name the pack does not hold keeps the native empty node (the handler inserts the tree node without testing the entry and its only "file not found" report at 0x16759f is the no-`file` arm) — the retail `game_start` queues `file=":bg/white"` (`system/ui.asb:357`) and no volume carries it, while the framework's own white sheet is `system/csv_windows.tbl` `["white"] = ":bg/bg99b"` (`image/bg/bg99b.png`); the miss is named in `Machine::image_misses` and the engine log, nothing is drawn; `width`/`height`/`color`/`mask` fail by name until a shared solid-colour or masked layer exists; `path` composes in Lua (`system/adv/image.lua:29,41`) and is not a native `lyc` field |
 | `lydel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7268; handler 0x167e80 hands `id` to the layer-tree walker 0x1dc890 (no `atoi`) | `HostServices::submit` (`RemoveVisual`) | Dispatched | an integer id removes the matching scene layer; a dotted path (`{"lydel", id="500.100"}`, `system/ui/backlog.lua:256`) names a tree node the flat handle cannot address and removes no shared visual; an unresolved node erases nothing natively either (`SATD-artemis-layer-path`) |
-| `lyrename` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7270; handler RVA 0x168000; reads `id` (0x7de38c) and `to` (0x7dea64) | — | Fails visibly (Open) | the body resolves `id` through the layer-tree walk (vtable +0xa0), logs a miss with `「指定されたレイヤーが見つかりません。」` (0x3dea68), then inserts the **same** node under `to` through vtable +0xb4 (0x1681fc) — the insert `lyc` uses — so the tree holds one node under two keys; the node's own id is not rewritten. The immediate-path tail rewrites a second registry `[[engine+0x74]+0x34]` to `node_name[id_len..] + to`. This adapter's layer map stores nodes by value, so a second key would copy the node; a faithful alias needs shared node ownership (`SATD-artemis-layer-path`). The only corpus site is commented out (`system/extend/image_sys.lua:63`) |
+| `lyrename` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7270; handler RVA 0x168000; reads `id` (0x7de38c) and `to` (0x7dea64) | adapter VM state: one node, two tree keys (`Machine::layer_aliases`, resolved by `node_key`) | Dispatched | the body resolves `id` through the layer-tree walk (vtable +0xa0), logs a miss with `「指定されたレイヤーが見つかりません。」` (0x3dea68) and returns without inserting, then inserts the **same** node under `to` through vtable +0xb4 (0x1681fc) — the insert `lyc` uses — so the tree holds one node under two keys; the node's own id is not rewritten. The adapter records the second key as an alias on the one node, so a sheet written through either name lands on the same layer and the original `id` keeps resolving; a by-value copy would have diverged on the first `lyprop`. How the native erase treats an aliased entry when `lydel` fires is unestablished, so the adapter removes the node and every alias naming it (`SATD-artemis-layer-path`). The only corpus site is commented out (`system/extend/image_sys.lua:63`) |
 | `lyprop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d727c; handler 0x168e50 | adapter VM state (`Layer::properties`, `LYPROP_ATTRIBUTES`) + `HostServices::submit` | Dispatched | the sheet is stored per layer and `alpha` (0–255) reaches the retained `Sprite` tint; geometry/text properties stay verbatim until a shared transform/text surface exists (`SATD-artemis-layer-and-tween`) |
 | `lyshader` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7284 | — | Refused visibly | D3DX9 custom shader profile has no shared shader path |
 | `lyevent` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7290; handler 0x16a460; reads `id`/`type`/`mode`/`penetration` | adapter VM state (`Machine::layer_events`, `LayerEvent`) | Dispatched | one record per tag keyed by the event `type` and the layer id; the six `type` names sit at 0x3deb54..0x3deb80 and are the only accepted values; the wrapper's sibling `click`/`over`/`out`/`dragin`/`drag`/`dragout` keys ride along (`tcopy`, `system/adv/keyconfig.lua:442-498`) and are accepted as transport; `mode` is `init`/`reset`/`enable`/`disable` (0x3de518/0x3d8538/0x3deb94/0x3deb9c) and only `init` is modelled — the other three fail by name; the hit pump is modelled in `Machine::pump_input` (pointer move sends `rollout`/`rollover`, a press sends `click` before the same step's key push) and reads the hit area from the sheet: the layer's `clip` extent at its nearest ancestor's `left`/`top`, because `csvbtn3` places the button on the parent (`system/ui/button.lua:63`) — the native walk itself is not located (`SATD-artemis-event-callbacks`) |
@@ -590,7 +590,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 
 | Used `e:` method | Evidence (name-table offset) | State |
 | --- | --- | --- |
-| `include` | 0x3e0308 | Handled |
+| `include` | 0x3e0308 | Handled: the name resolves through the `e:setMagicPath` table first (resolver 0x1aac10, the same one `isFileExists` uses) and then through the pack; an unbound `:name` is the resolver failure |
 | `now` | 0x3e0334 | Handled |
 | `isFileExists` | 0x3e0348 | Handled |
 | `enqueueTag` | 0x3e0368 | Handled |
@@ -669,10 +669,10 @@ body actually touches:
 | `lydrag` | 0x16b940, 0x150 bytes | `id` only, then the node method at vtable +0x88; both corpus sites are commented out (`system/adv/button.lua:496,590`) | Unsupported (no pointer-drag editor) |
 | `lyedit` | 0x16ba90, 0x310 bytes | `id` only; the node method at vtable +0x110 consumes `mode`/`color` | Unsupported (no blend-mode destination; the sprite carries one multiply tint) |
 | `file` | 0x17d550, 0x690 bytes | `command` = `copy` (`src`, `dst`) / `delete` (`target`) / cache clear; the corpus uses `delete` only | Unsupported (no install writes; `ClientStorage` is the only authority) |
-| `reset` | 0x15afe0, 0x50 bytes | no attribute; three engine resets | Open: the ownership of each reset is not isolated |
+| `reset` | 0x15afe0, 0x50 bytes | no attribute; three engine resets | Dispatched: save discard + `ini.Boot` reload + the variable store's temporary-class clear (`[engine+0x64]` = the store the `var` handler reads, slot 0x13f880) |
 | `rt` | 0x15d3a0, 0x200 bytes | `omitblankline` only, compared with `"0"`; one boolean into `[engine+0x10]+0x5c` vtable +0xd4 | Open: that method's effect is not isolated |
 | `tweenset` | 0x16f140, 0xc0 bytes | no attribute; lazily builds the tween-set record at `[engine+0x3608]` | Open: which tags join the set, and when it applies, is not isolated |
-| `lyrename` | 0x168000 | `id` and `to`; tree walk vtable +0xa0, miss reported through 0x7dea68 | Open: node-vs-id-string rewrite not isolated; the only site is commented out |
+| `lyrename` | 0x168000 | `id` and `to`; tree walk vtable +0xa0, miss reported through 0x3dea68, same node inserted under `to` through vtable +0xb4 | Dispatched as one node under two keys; the only site is commented out |
 
 The five refusals are pinned by `artemis_decided_refusals_name_their_handler`,
 which drives each tag and requires the answer to name the handler RVA. The four
@@ -689,8 +689,22 @@ those two branches, not by a tag list. `rt` is the message-text line break
 calls are identified (save-manager discard + `ini.Boot` reload) and only
 `[engine+0x64]` vtable `+0x1c` is still unknown; `lyrename`'s tree half is
 settled (one node under two keys, inserted through vtable `+0xb4`), and what
-blocks it is the adapter's by-value node storage, not the native contract. See
-the row table above, `SATD-artemis-reset-scope` and `SATD-artemis-layer-path`.
+blocked it was the adapter's by-value node storage, not the native contract
+(superseded by the erratum below). See the row table above,
+`SATD-artemis-reset-scope` and `SATD-artemis-layer-path`.
+
+**Erratum 2026-12-10 (tail batch).** Both remaining rows are dispatched.
+`[engine+0x64]` is the variable store: its constructor 0x13eca0 installs
+vtable 0x7d6b74, the `var` handler reads the same cell (0x17845e/0x17846a),
+and slot 0x13f880 erases every name not prefixed `g.` (0x7d8304) or `s.`
+(0x7d8308), so the third call is the temporary-variable clear — the same three
+prefixes the save writer splits on (`SATD-artemis-native-save`). `lyrename`
+lands as an alias on one node rather than a shared-ownership rewrite of the
+layer map; how the native erase treats an aliased key is the one boundary the
+alias leaves (`SATD-artemis-layer-path`). `e:include` also resolves the magic
+table before the pack lookup, which is what the retail chain needs: the ADV
+stop at `main:205` is gone and the content chain uploads its background and
+foreground parts (`docs/validation/artemis-title-interaction.md` §17).
 
 ### `if` / `elseif` and the `estimate` language (batch 5)
 

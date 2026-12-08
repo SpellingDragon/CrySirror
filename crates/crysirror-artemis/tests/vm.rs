@@ -2106,10 +2106,10 @@ fn artemis_used_surface_contract_complete() {
     // this table, so a silent widening or a silent drop fails here.
     let handled_tags = [
         "@", "call", "calllua", "exit", "flip", "if", "jump", "lyc", "lydel", "lyprop",
-        "lytweendel", "return", "seplay", "sestop", "stop", "wait",
+        "lytweendel", "reset", "return", "seplay", "sestop", "stop", "wait",
     ];
     let unsupported_tags = ["dialog", "load"];
-    let open_tags = ["reset", "tag"];
+    let open_tags = ["tag"];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
         "setEventHandler", "setFlickSensitivity", "setMagicPath", "setTagFilter",
@@ -2182,7 +2182,7 @@ fn artemis_used_surface_contract_complete() {
 
     // Every Open used tag names what is missing, so a caller sees the gap, and
     // every refused one names the boundary it keeps.
-    for name in ["reset", "tag"] {
+    for name in ["tag"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
@@ -2371,15 +2371,17 @@ fn artemis_decided_refusals_name_their_handler() {
         rt.entry.route.capability()
     );
 
-    // The two rows still Open keep a reason that names what is missing; neither
-    // is a bare "not established" any more.
+    // The two rows the game batch narrowed are now dispatched: `reset`
+    // (0x15afe0) clears the temporary variable class, `lyrename` (0x168000)
+    // gives one node a second tree key. Their behaviour is pinned by
+    // `artemis_reset_*` and `artemis_lyrename_*`; the census still counts
+    // `reset` as a used row.
     for name in ["lyrename", "reset"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
-        assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
-        let reason = row.entry.route.reason().unwrap_or_default();
+        assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
         assert!(
-            reason.contains("handler 0x1"),
-            "`{name}` does not name its handler: {reason}"
+            !row.entry.route.capability().is_empty(),
+            "`{name}` names no shared capability"
         );
     }
 }
@@ -5311,32 +5313,160 @@ e:tag{\"/tweenset\"}\n\
     assert!(text.contains("outside the accepted vocabulary"), "{text}");
 }
 
-/// `lyrename` stays a named contract: the native body aliases one node under
-/// two tree keys, which this adapter's by-value layer map cannot reproduce.
+/// `lyrename` (handler RVA 0x168000) gives one node a second tree key.
 ///
-/// The handler (RVA 0x168000) reads `id` (0x7de38c) and `to` (0x7dea64),
-/// resolves `id` through the layer-tree walk (vtable `+0xa0`) and inserts the
-/// *same* node under `to` through vtable `+0xb4` (0x1681fc) — the insert `lyc`
-/// uses — so one node answers to two keys. Its miss is the logged no-op
-/// 「指定されたレイヤーが見つかりません。」 (0x3dea68). The only retail site is
-/// commented out (`system/extend/image_sys.lua:63`).
+/// The body reads `id` (0x7de38c) and `to` (0x7dea64), resolves `id` through
+/// the layer-tree walk (vtable `+0xa0`) and inserts the *same* node under `to`
+/// through vtable `+0xb4` (0x1681fc) — the insert `lyc` uses — so one node
+/// answers to two keys while its own id is not rewritten. A sheet written
+/// through either name must land on that one node; a by-value copy would carry
+/// its own sheet and diverge on the first `lyprop`.
+///
+/// Its miss is the logged no-op 「指定されたレイヤーが見つかりません。」
+/// (0x3dea68): the walk collects nothing and nothing is renamed. The only
+/// retail site is commented out (`system/extend/image_sys.lua:63`).
 #[test]
-fn artemis_lyrename_names_the_alias_contract() {
+fn artemis_lyrename_aliases_one_node_under_both_keys() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lyc id=\"7\" file=\"bg/bg99a\"]\n\
+[lyprop id=\"7\" left=\"10\" top=\"20\"]\n\
+[lyrename id=\"7\" to=\"9\"]\n\
+[lyprop id=\"9\" left=\"30\"]\n\
+[lyrename id=\"nope\" to=\"8\"]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", PROBE.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+
+    let old = machine.layer_properties("7").expect("node 7");
+    let alias = machine
+        .layer_properties("9")
+        .expect("`lyrename` did not make `9` an alias of `7`");
+    assert_eq!(
+        alias.get("left"),
+        Some("30"),
+        "the second key wrote nowhere: {alias:?}"
+    );
+    assert_eq!(
+        old.get("left"),
+        Some("30"),
+        "the two keys diverged into separate nodes: {old:?}"
+    );
+    assert_eq!(
+        old.get("top"),
+        Some("20"),
+        "the alias lost the original sheet: {old:?}"
+    );
+    // The miss is a logged no-op: an id the tree does not hold renames
+    // nothing and the stream continues to the stop instead of failing.
+    assert!(machine.layer_properties("nope").is_none());
+    assert!(machine.layer_properties("8").is_none());
+}
+
+/// `reset` (handler RVA 0x15afe0) clears the temporary variable class.
+///
+/// The handler reads no attribute and makes three calls: the save manager's
+/// slot-table rebuild `0x1cd3c0(0, 1, "")` (0x15b013, a discard that never
+/// reaches the `onSave` slot), the `ini.Boot` re-read `0x14dcb0(1)` (0x15b01c)
+/// and `[engine+0x64]` vtable `+0x1c` (0x15b026) — the variable store the
+/// `var` handler reaches at 0x17845e. That slot (0x13f880) erases every record
+/// whose key does not begin with `g.` (0x7d8304) or `s.` (0x7d8308), so the
+/// `t.` class and unprefixed names go while the save/global classes stay.
+#[test]
+fn artemis_reset_drops_temporary_variables_and_keeps_the_persistent_classes() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[var name=\"g.keep\" data=\"1\"]\n\
+[var name=\"s.keep\" data=\"2\"]\n\
+[var name=\"t.drop\" data=\"3\"]\n\
+[var name=\"plain\" data=\"4\"]\n\
+[reset]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+
+    let variables = machine.variables();
+    assert_eq!(variables.get("g.keep").map(Vec::as_slice), Some(&b"1"[..]));
+    assert_eq!(variables.get("s.keep").map(Vec::as_slice), Some(&b"2"[..]));
+    assert!(
+        !variables.contains_key("t.drop"),
+        "the temporary class survived the reset: {variables:?}"
+    );
+    assert!(
+        !variables.contains_key("plain"),
+        "an unprefixed name survived the reset: {variables:?}"
+    );
+    // The two identity records the engine seeds are `s.` names and stay.
+    assert!(variables.contains_key("s.engineversion"));
+}
+
+/// `e:include` resolves the magic table before the pack lookup.
+///
+/// The retail framework composes the part name as `path..file` with `path`
+/// defaulting to `":bg/"` (`system/adv/image.lua:29,41`), gates the branch on
+/// `e:isFileExists(px..'.ipt')` (`:48`) — a probe that already resolves the
+/// magic table — and then includes the same string (`:49`). The inclusion
+/// therefore resolves `:name/rest` through the `e:setMagicPath` table
+/// (resolver 0x1aac10), not as a literal pack name; without that the retail
+/// chain stops at `main:205`.
+#[test]
+fn artemis_include_resolves_the_magic_table() {
     const PROBE: &str = "*top\n\
 [lua]\n\
 function boot(engine) e = engine end\n\
 [/lua]\n\
 [calllua function=\"boot\"]\n\
 [lua]\n\
-e:tag{\"lyrename\", id=\"1\", to=\"2\"}\n\
+e:setMagicPath{\"part\", \"image/part\"}\n\
+e:include(\":part/one.ipt\")\n\
 [/lua]\n\
+[wt]\n\
 [stop]\n";
-    let (_dir, mut machine) = boot_machine(PROBE);
-    let mut host = ticking_host(16);
-    let text = drain_to_stop(&mut machine, &mut host);
-    for needle in ["lyrename", "0x168000", "0x1681fc", "SATD-artemis-layer-path"] {
-        assert!(text.contains(needle), "`{needle}` missing from: {text}");
-    }
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", PROBE.as_bytes().to_vec()),
+        ("image/part/one.ipt", b"included = true\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(
+        truth(&machine, "included"),
+        "the magic-prefixed include never ran its chunk"
+    );
+
+    // A name the magic table does not hold is the native resolver failure, and
+    // it names the table instead of the pack.
+    const MISS: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lua]\n\
+e:include(\":unbound/one.ipt\")\n\
+[/lua]\n\
+[wt]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(MISS);
+    let mut host_b = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("magic-path name `unbound`"), "{text}");
+    assert!(text.contains("0x1aac10"), "{text}");
 }
 
 /// `rt` (handler RVA 0x15d3a0, 0x200 bytes) is the message-text line break —
@@ -6556,7 +6686,7 @@ fn test_real_boot_title_button_answers_a_pointer() {
             }
             let (past_label, past_items) = machine.position();
             println!("title_click_past_stop={presses}:{past_label}:{past_items}:{past}");
-            if past != "input" || presses >= 4 {
+            if past != "input" || presses >= 12 {
                 break;
             }
         }
@@ -6565,6 +6695,29 @@ fn test_real_boot_title_button_answers_a_pointer() {
             "the stop past `click2`'s click wait names neither a script location nor a contract: {past}"
         );
     }
+
+    // What the walk drew: every uploaded image the pack answered and every
+    // text run the message containers published. The ADV chain after
+    // `main:205` runs `tags.fg` -> `e:include` -> `lyc2`, so a sprite upload
+    // here is the content chain reaching a drawable layer.
+    let calls = host.log.calls();
+    let uploads: Vec<&str> = calls
+        .iter()
+        .filter_map(|call| call.strip_prefix("upload_encoded_image.name:"))
+        .collect();
+    let texts: Vec<&str> = calls
+        .iter()
+        .filter_map(|call| call.strip_prefix("submit.PutVisual.text:"))
+        .collect();
+    println!("title_click_uploads={uploads:?}");
+    println!("title_click_text_runs={}", texts.len());
+    for text in texts.iter().take(3) {
+        println!("title_click_text={text}");
+    }
+    println!(
+        "title_click_sprites={}",
+        host.log.count("submit.PutVisual") - texts.len()
+    );
 
     // `game_start:98` queues `lyc id="1" file=":bg/white"` and no volume
     // holds that name; the native handler inserts the layer without testing

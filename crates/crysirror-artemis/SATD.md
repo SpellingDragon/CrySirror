@@ -167,8 +167,8 @@ removes no shared visual and an absent node is tolerated
 ## SATD-artemis-layer-path
 
 **Scope and current location.** `src/vm.rs` `layer_handle`/`remove_layer`/
-`detached_sheets`; rows `lydel`, `lyrename`, `lysave`, and the `lyprop` path
-ids.
+`detached_sheets`/`layer_aliases`; rows `lydel`, `lysave`, and the `lyprop`
+path ids (`lyrename` left this record for the alias, see the update below).
 
 **Detail.** The native layer store is a tree keyed by the `id` string: `lyc`
 (0x166f90) copies the `id` bytes into the tree call at vtable `+0xb4`, and
@@ -185,7 +185,7 @@ unestablished: whether the erase spans the named node's sibling range (the
 walker collects a sibling chain before the caller erases each name).
 
 **Remaining work.** Replace the `u32` layer map with a string-keyed tree (or
-a name registry) so paths, `lyrename` and non-integer ids address their native
+a name registry) so dotted paths and non-integer ids address their native
 nodes; then apply the walk's erase range and decide whether `lysave` should
 capture only the named node. `detached_sheets` is the stop-gap the pump reads:
 a `lyprop` whose id has no `lyc` node keeps its sheet so an ancestor's
@@ -225,9 +225,23 @@ a storage change for every resolution site (`layer_handle`,
 The only corpus site is commented out (`system/extend/image_sys.lua:63`), so the
 row stays `Open` with this reason instead of being guessed.
 
+**Update 2026-12-10 (tail batch): the alias landed without the tree.**
+`Machine::layer_aliases` records `to -> node key`, `Machine::node_key` resolves
+every layer lookup through it (property sheet, text, `lysave`, `hit_test`,
+`layer_z`, `rect`, `publish_message_text`, `lydel`), and a second `lyc` under
+an alias key replaces the entry (the native insert overwrites the tree slot).
+One node therefore keeps one sheet and one handle, which is what
+`artemis_lyrename_aliases_one_node_under_both_keys` pins. The boundary the
+alias leaves: the native `lydel` erases tree entries, so an aliased key's
+erase semantics (does the other key survive with a dangling node?) are not
+established; the adapter removes the node and every alias naming it rather
+than leave a dangling key. The dotted-path side of this record is unchanged —
+the tree is still flat.
+
 **Closure evidence (unchanged, now scoped to the alias).** One node written
 through both keys with one `PutVisual` per change, driven by a synthetic
-`lyrename` whose old key keeps resolving.
+`lyrename` whose old key keeps resolving — met by the test above; the tree
+itself stays open for dotted paths.
 
 ## SATD-artemis-image-pack-paths (resolved 2026-12-09)
 
@@ -458,48 +472,61 @@ percent range becomes a validated conversion).
 **Closure evidence.** A fade whose measured gain matches the native ramp, and a
 `vol` above 100 accepted through the established unit.
 
-## SATD-artemis-reset-scope
+## SATD-artemis-reset-scope (resolved 2026-12-10)
 
-**Scope and current location.** The `reset` row of `src/host_map.rs`; no
-adapter destination exists, so the row stays `Route::Open` and the tag fails
-visibly at its call site.
+**Scope and current location.** The `reset` row of `src/host_map.rs` is
+`Route::Control`; `src/vm.rs`'s `reset` arm and
+`Bindings::clear_transient_variables` carry the one call that has an adapter
+substrate.
 
-**Detail.** Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute and makes
-three calls, in this order:
+**Detail (the three calls, all identified).** Handler 0x15afe0 (0x50 bytes,
+`ret 8`) reads no attribute and calls, in this order:
 
 1. `[engine+0x74]` through `0x1cd3c0(0, 1, std::string{})` (0x15b00c..0x15b013;
    the empty string is the narrow literal at 0x32ecea assigned by 0x4a7f70).
-   `[engine+0x74]` is the save manager — the same object the `@` click wait
-   reaches for its `autosave.dat` write (0x15c461) and whose `onSave` hook sits
-   at `[engine+0x88]+0x39c8` (0x1cd42a). With an empty name and `arg2 == 1`
-   the call takes the 0x1cd5df branch: it allocates a 0x38-byte record and
-   rebuilds the save-slot map at `[engine+0xaa0]`, and it never reaches the
-   `onSave` slot. That is a discard of the in-memory save/load state, not a
-   write.
+   `[engine+0x74]` is the save manager; with an empty name and `arg2 == 1` the
+   call takes the 0x1cd5df branch, which rebuilds the save-slot map at
+   `[engine+0xaa0]` and never reaches the `onSave` slot
+   `[engine+0x88]+0x39c8` (0x1cd42a). A discard, not a write.
 2. `0x14dcb0(1)` (0x15b01c): builds the key `"ini.Boot"` (0x14dd01/0x14dd03)
    and reads the record through `0x527a80` — a boot-configuration reload.
-3. `[engine+0x64]` through vtable `+0x1c` with no argument (0x15b021..0x15b026).
-   The class at `[engine+0x64]` is not identified, so the third reset's owner
-   is unknown.
+3. `[engine+0x64]` vtable `+0x1c` with no argument (0x15b021..0x15b026). The
+   cell is the **variable store**: the engine constructor writes a shared_ptr
+   to a 0x50-byte object there (0x148c72; the object's constructor 0x13eca0
+   installs vtable 0x7d6b74 at `+0`, a 1.0 float at `+0x10`, a tree at
+   `+0x38` and a byte at `+0x4c`), and the native `var` handler reaches the
+   same cell (0x17845e/0x17846a). Slot `+0x1c` is 0x13f880: it walks the
+   records and erases every one whose key does not begin with `g.` (0x7d8304)
+   or `s.` (0x7d8308), testing a `find`-at-position-0 (0x18c3d0, the
+   `memchr`-based substring find at 0x6b4f70) and skipping the erase on a
+   match. The two prefixes are the same classes the save writer splits on
+   (`g.` global store, `s.` system store, `t.` temporary — adjacent literals
+   at file 0x3d6f04, `write_save`'s record), so the call clears the temporary
+   class and every unprefixed name.
 
-**Remaining work.** Identify `[engine+0x64]`'s class and the `+0x1c` slot's
-body, then decide whether the adapter can express the three together: the
-adapter has no save-slot map to discard, and its boot record is mounted once at
-`Machine::boot`, so a `reset` would have to re-read `system.ini` and the boot
-script mid-stream. Until both halves exist the row stays Open rather than
-becoming a partial reset that leaves the three stores inconsistent.
+**What the adapter does.** The third call is implemented: the arm calls
+`Bindings::clear_transient_variables`, which keeps `g.*`/`s.*` and drops the
+rest, and logs the count. The first two have no adapter substrate and are
+named in the arm instead of fabricated: the save family is a deliberate
+refusal (`SATD-artemis-native-save`), so there is no in-memory slot map to
+discard, and `Boot` is read once from `system.ini` at `Machine::boot`, so a
+re-read would answer the same bytes. Retail sites: `system/adv/func.lua:95`
+(through `system/adv/system.lua:156`, the quick return to title) and
+`system/first.iet:66` (the Android resume routine).
 
-**Closure evidence.** A `reset` that discards the same state the native three
-calls do, observed from a script that resets after a save and after a boot
-record change, with the `[engine+0x64]` slot cited.
+**Closure evidence.** `artemis_reset_drops_temporary_variables_and_keeps_the_
+persistent_classes`: a script writes `g.keep`, `s.keep`, `t.drop` and an
+unprefixed name, tags `reset`, and the store afterwards holds the two
+persistent names (plus the seeded `s.engineversion`/`s.savedataversion`) and
+neither of the others.
 
 ## SATD-artemis-input-keys
 
 **Scope and current location.** `src/bindings.rs` (`isDown`/`isDownEdge`/
 `isUpEdge`/`overrideKey` in `Host::call`, the `released`/`key_overrides`
 state), `src/host_map.rs` `KEY_BINDINGS`/`key_button`, and the `wait`/`@`
-branch of `src/vm.rs`. The still-open rows are `rt`, `avoid`, `unison`,
-`uidel`, `slider` and `reset`.
+branch of `src/vm.rs`. The still-open rows are `avoid`, `unison`, `uidel` and
+`slider` (`rt` moved out with the message batch, `reset` with the tail batch).
 
 **Detail.** The key state (`in.isDown` RVA 0x143680; bodies
 0x1c4110/0x1c4190/0x1c4210 through input-object vtable +0x10/+0x14/+0x18) is
@@ -521,10 +548,14 @@ them — a recorded boundary, not an established native lifetime. `@`/`wait`
 enter status 1 through the status writer and fire the click-wait events (see
 `SATD-artemis-event-callbacks`).
 
-**Remaining work.** Establish the `rt` real-time wait grammar, the
-`avoid`/`unison` input-wait grammar and the UI widget modes; isolate the
-native input-poll writer to replace the per-step override lifetime; add a
-shared multi-touch/flick source for the synthesised codes. Batch 2 moved
+**Remaining work.** Establish the `avoid`/`unison` input-wait grammar and the
+UI widget modes; isolate the native input-poll writer to replace the per-step
+override lifetime; add a shared multi-touch/flick source for the synthesised
+codes. The text-entry path stays unmodelled on purpose: the `ime` row
+(`SATD-artemis-message-text`) has zero corpus calls, and the title's
+`click2:141` stop is `VmYield::WaitForInput` from the `@` handler (0x15c320) —
+a pointer click wait, not a text box — so there is no retail input box to
+route into a `TextRun`. Batch 2 moved
 `keyconfig` (role→key map `[engine+0x40]`), `mouse` (`left`/`top` warp
 through `HostServices::warp_pointer`, `hide`/`autohide` as adapter state) and
 `rclick` (`allow`/`file` cells) to `Dispatched`; the input pump and rclick

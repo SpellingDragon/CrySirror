@@ -250,21 +250,25 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "save", route: Route::ClientSave },
     Entry { name: "load", route: Route::Save },
     Entry { name: "unison", route: Route::Open("native input-wait grammar not established") },
-    // Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute. It builds an
-    // empty std::string, calls `0x14dcb0` (which loads the engine's `ini.Boot`
-    // record through 0x527a80), then `[engine+0x74]` through 0x1cd3c0(0, 1)
-    // and `[engine+0x64]` through vtable +0x1c.
-    // Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute. Three calls,
-    // two of them now identified: (1) `[engine+0x74]` is the save manager and
+    // Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute and makes
+    // three calls: (1) `[engine+0x74]` is the save manager and
     // `0x1cd3c0(0, 1, "")` is its empty-name + arg2=1 path (0x1cd5df), which
     // rebuilds the save-slot map at `[engine+0xaa0]` without reaching the
     // `onSave` slot at `[engine+0x88]+0x39c8` (0x1cd42a) — a discard, not a
     // write; (2) `0x14dcb0(1)` builds the key `"ini.Boot"` (0x14dd01/0x14dd03)
-    // and reads it through 0x527a80. (3) `[engine+0x64]` calls vtable `+0x1c`
-    // with no argument and its class is still unidentified, so the adapter has
-    // no destination for the pair's combined effect
-    // (`SATD-artemis-reset-scope`).
-    Entry { name: "reset", route: Route::Open("handler 0x15afe0 reads no attribute; the save-manager discard (0x1cd3c0(0,1,\"\") at 0x15b013) and the `ini.Boot` reload (0x14dcb0) are identified, but the third call `[engine+0x64]` vtable +0x1c (0x15b026) has no established class and the adapter has no transaction that can discard save state and reload boot config together (SATD-artemis-reset-scope)") },
+    // and reads it through 0x527a80; (3) `[engine+0x64]` vtable `+0x1c`
+    // (0x15b026) is the variable store (its constructor 0x13eca0 installs
+    // 0x7d6b74 and the `var` handler reaches the same cell at 0x17845e), and
+    // the slot 0x13f880 erases every record whose key does not begin with `g.`
+    // (0x7d8304) or `s.` (0x7d8308) — the temporary `t.` class — so the call
+    // is the temporary-variable clear. Only that third call has an adapter
+    // substrate: the save family is a deliberate refusal
+    // (`SATD-artemis-native-save`) and `Boot` is read once at boot, so the two
+    // are named in the handler arm instead of fabricated. The retail sites are
+    // the framework's `reset()` wrapper (`system/adv/func.lua:95`, called by
+    // `system/adv/system.lua:156` on the quick return to title) and the Android
+    // resume routine (`system/first.iet:66`).
+    Entry { name: "reset", route: Route::Control },
     Entry { name: "slider", route: Route::Open("UI widget model not established") },
     Entry { name: "uidel", route: Route::Open("UI widget model not established") },
     Entry { name: "@", route: Route::Input },
@@ -312,19 +316,17 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "exec", route: Route::Control },
     Entry { name: "lyc", route: Route::Layer },
     Entry { name: "lydel", route: Route::Layer },
-    // Handler 0x168000 reads `id` (0x7de38c) and `to` (0x7de?), resolves the
-    // id through the layer-tree walk (vtable +0xa0, the same walk `lyprop`
-    // uses) and reports a miss through 0x7dea68.
     // Handler 0x168000 reads `id` (0x7de38c) and `to` (0x7dea64), resolves the
     // id through the layer-tree walk (vtable +0xa0, the same walk `lyprop`
     // uses) and logs a miss through 0x3dea68; it then inserts the resolved node
     // under `to` through vtable +0xb4 (0x1681fc) — the same insert `lyc` uses —
     // so the tree gains a second key aliasing one node rather than rewriting
-    // it. The adapter's node map stores nodes by value, so a second key would
-    // copy the node and the two keys would diverge; a faithful alias needs
-    // shared node ownership (`SATD-artemis-layer-path`). The only corpus site is
-    // commented out (`system/extend/image_sys.lua:63`).
-    Entry { name: "lyrename", route: Route::Open("handler 0x168000 resolves `id` (0x7de38c) through the layer-tree walk (vtable +0xa0) and inserts the *same* node under `to` (0x7dea64) through vtable +0xb4 at 0x1681fc, so the native tree holds one node under two keys; this adapter's layer map stores nodes by value and a second key would copy it, so the alias needs shared node ownership first (SATD-artemis-layer-path)") },
+    // it. The adapter resolves every layer lookup through the alias
+    // (`Machine::node_key`) so the two keys keep one sheet and one handle; how
+    // the native erase treats an aliased entry is unestablished and named on
+    // `lydel`. The only corpus site is commented out
+    // (`system/extend/image_sys.lua:63`), so no retail run reaches it.
+    Entry { name: "lyrename", route: Route::Layer },
     Entry { name: "lyprop", route: Route::Layer },
     Entry { name: "lyshader", route: Route::Unsupported("D3DX9 custom shader profile has no shared shader path") },
     // The layer form of the `seton*` family: registers a Lua handler name per
@@ -1021,8 +1023,13 @@ pub const FONT_ATTRIBUTES: &[&str] = &[
 /// `id`, `button` and `penetration`. The framework additionally passes
 /// `handler`/`function`/`adv`/`ui`/`btn`, which the native body never looks
 /// up (they belong to the Lua `setonpush_calllua` dispatcher), so they are
-/// carried through like the `eq` queue selector.
+/// carried through like the `eq` queue selector. `head` joins them for the
+/// same reason: `voice_play` queues `setonsoundfinish` with
+/// `head=(head)` (`system/media/voice.lua:86`) and the registered
+/// `voice_end` reads it back off the parameter (`:95`), so the key is the
+/// dispatcher's field and no native handler has a literal for it.
 pub const CALLBACK_SET_ATTRIBUTES: &[&str] = &[
+    "head",
     "file",
     "label",
     "keyrepeat",

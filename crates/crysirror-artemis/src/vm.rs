@@ -1357,6 +1357,11 @@ pub struct Machine {
     /// Native layer nodes keyed by the exact `id` string (the native tree
     /// key). `handle` on the node is the shared scene handle.
     layers: BTreeMap<String, Layer>,
+    /// Second keys one node answers to (`lyrename`, handler RVA 0x168000):
+    /// the native tree inserts the *same* node under `to` (0x1681fc, the insert
+    /// `lyc` uses) and leaves its own `id` alone, so the alias key resolves to
+    /// the node key recorded here.
+    layer_aliases: BTreeMap<String, String>,
     /// Layer image names the pack does not hold, as `lyc` resolved them
     /// (`image/bg/white` for the retail `game_start` mask). The native
     /// handler builds the layer without testing the entry, so the node stays
@@ -1507,6 +1512,7 @@ impl Machine {
             bindings,
             frames: vec![frame],
             layers: BTreeMap::new(),
+            layer_aliases: BTreeMap::new(),
             image_misses: BTreeSet::new(),
             next_layer_handle: 0x8000_0000,
             next_layer_z: 2_000,
@@ -1582,6 +1588,12 @@ impl Machine {
     /// A Lua global of the running machine, for evidence and diagnostics.
     pub fn global(&self, name: &str) -> Value {
         self.lua.global(name)
+    }
+
+    /// The native variable table as the machine holds it (the `var` tag
+    /// writes it, `reset` prunes it), published for evidence.
+    pub fn variables(&self) -> &BTreeMap<String, Vec<u8>> {
+        self.bindings.variables()
     }
 
     /// The handler registered for one `e:setEventHandler` slot, if any, for
@@ -1696,7 +1708,9 @@ impl Machine {
     /// The last property sheet a node stored (`lyprop`, and the message
     /// container's `font` record, which writes the same native record).
     pub fn layer_properties(&self, id: &str) -> Option<&PropertySheet> {
-        self.layers.get(id).map(|layer| &layer.properties)
+        self.layers
+            .get(&self.node_key(id))
+            .map(|layer| &layer.properties)
     }
 
     /// The sheet an id without a node was tagged with (`detached_sheets`).
@@ -1712,7 +1726,7 @@ impl Machine {
     /// The message text a container accumulated through `print` and
     /// `ruby`…`/ruby`.
     pub fn layer_text(&self, id: &str) -> Option<&MessageText> {
-        self.layers.get(id).map(|layer| &layer.text)
+        self.layers.get(&self.node_key(id)).map(|layer| &layer.text)
     }
 
     /// The open `ruby text=` block: `(base, ruby)`, as the native buffers
@@ -2415,6 +2429,36 @@ impl Machine {
                 self.apply_layer_properties(host, &tag)?;
                 Ok(None)
             }
+            // The rename (0x168000) gives one node a second tree key.
+            "lyrename" => {
+                self.rename_layer(&tag)?;
+                Ok(None)
+            }
+            // The engine reset (0x15afe0) reads no attribute and makes three
+            // calls in this order: the save manager's slot-table rebuild
+            // (`[engine+0x74]` -> 0x1cd3c0(0, 1, "") at 0x15b013, the
+            // 0x1cd5df branch that rebuilds `[engine+0xaa0]` and does *not*
+            // fire the `onSave` slot — a discard, not a write), the `ini.Boot`
+            // re-read (0x14dcb0(1) at 0x15b01c), and `[engine+0x64]` vtable
+            // `+0x1c` (0x15b026) — the variable store (the `var` handler
+            // reaches the same object at 0x17845e) clearing every name that
+            // does not begin with `g.` (0x7d8304) or `s.` (0x7d8308), i.e. the
+            // temporary `t.` class. Only the last has an adapter substrate:
+            // the save family is a deliberate refusal
+            // (`SATD-artemis-native-save`) and `Boot` is read once at boot, so
+            // the first two calls are named here instead of fabricated.
+            "reset" => {
+                tag.only(&[])?;
+                let cleared = self.bindings.clear_transient_variables();
+                log::debug!(
+                    target: "crysirror_artemis",
+                    "{}: tag `reset`: {cleared} temporary variable(s) cleared; the save \
+                     discard (0x1cd3c0(0,1,\"\")) and the `ini.Boot` reload (0x14dcb0) have \
+                     no adapter substrate",
+                    tag.origin()
+                );
+                Ok(None)
+            }
             // The tween pair: `lytween` (0x16c600) starts one record and
             // `lytweendel` (0x16eb50) removes the records of one layer. The
             // frame list at 0x14f644 advances them (see `advance_tweens`).
@@ -2448,7 +2492,7 @@ impl Machine {
             "lysave" => {
                 tag.only(&["id"])?;
                 let id = tag.required_attr("id")?.into_owned();
-                let layer = self.layers.get(&id).with_context(|| {
+                let layer = self.layers.get(&self.node_key(&id)).with_context(|| {
                     format!("{}: tag `lysave`: no layer `{id}` exists", tag.origin())
                 })?;
                 host.begin_layer_prefix_image(self.client, self.boot.canvas, [layer.z, layer.z + 1])
@@ -2817,6 +2861,7 @@ impl Machine {
                     .collect::<Vec<_>>()
                     .join(" or ")
             );
+            self.layer_aliases.remove(&id);
             self.layers.insert(
                 id,
                 Layer {
@@ -2846,6 +2891,7 @@ impl Machine {
                 tint: Color([255, 255, 255, 255]),
             }),
         };
+        self.layer_aliases.remove(&id);
         self.layers.insert(
             id,
             Layer {
@@ -2915,14 +2961,70 @@ impl Machine {
         z
     }
 
+    /// The node key one layer name addresses.
+    ///
+    /// `lyrename` (handler RVA 0x168000) inserts the node it walked to under a
+    /// second key (`to`, 0x1681fc) and never rewrites the node's own `id`, so
+    /// the native tree holds one node under two names. The adapter keeps the
+    /// node once and records the second name here; every lookup resolves
+    /// through it. Chains are followed for a bounded number of hops so a
+    /// pathological rename cannot loop.
+    fn node_key(&self, id: &str) -> String {
+        let mut key = id;
+        for _ in 0..16 {
+            match self.layer_aliases.get(key) {
+                Some(next) if next.as_str() != key => key = next,
+                _ => break,
+            }
+        }
+        key.to_string()
+    }
+
+    /// The native `lyrename` (handler RVA 0x168000).
+    ///
+    /// The body reads two literals — `id` (0x7de38c) and `to` (0x7dea64) —
+    /// and walks `id` through the layer tree (window vtable `+0xa0`, walker
+    /// 0x1dc890). A walk that collects nothing logs「指定されたレイヤーが見つかり
+    /// ません。」(0x3dea68, the literal immediately before `to`) and returns
+    /// without inserting, so a missing id is not a script failure. Otherwise it
+    /// copies the node handle and calls the same insert `lyc` uses (vtable
+    /// `+0xb4`, 0x1681fc) with `to`, which is why the node answers to both keys
+    /// while its own id stays as it was. The adapter records the second name as
+    /// an alias on the one node instead of copying the node: a copy would carry
+    /// its own sheet and diverge from the original on the first `lyprop`.
+    fn rename_layer(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["id", "to"])?;
+        let id = tag.required_attr("id")?.into_owned();
+        let to = tag.required_attr("to")?.into_owned();
+        let from = self.node_key(&id);
+        if !self.layers.contains_key(&from) {
+            log::warn!(
+                target: "crysirror_artemis",
+                "{}: tag `lyrename`: no layer `{id}` exists; the native walk collects \
+                 nothing and logs 0x3dea68, so nothing is renamed",
+                tag.origin()
+            );
+            return Ok(());
+        }
+        let target = self.node_key(&to);
+        if target == from {
+            // The walk resolves `to` to the node `id` already names: the tree
+            // insert is already satisfied.
+            return Ok(());
+        }
+        self.layer_aliases.insert(to, from);
+        Ok(())
+    }
+
     /// Creates the node for one id on first use, like the native tree lookup
     /// that copies the default container record. Only what the tags write is
     /// stored; the default record itself is not established
     /// (`SATD-artemis-message-text`).
     fn ensure_layer(&mut self, tag: &Tag, id: &str) -> Result<()> {
-        if !self.layers.contains_key(id) {
+        if !self.layers.contains_key(&self.node_key(id)) {
             let handle = self.layer_handle(tag, id)?;
             let z = self.layer_z(id);
+            self.layer_aliases.remove(id);
             self.layers.insert(
                 id.to_string(),
                 Layer {
@@ -2975,7 +3077,8 @@ impl Machine {
             );
             alpha = Some(value as u8);
         }
-        let Some(layer) = self.layers.get_mut(&id) else {
+        let node_key = self.node_key(&id);
+        let Some(layer) = self.layers.get_mut(&node_key) else {
             // The native walk over an absent node applies nothing (the node
             // vector is tested at 0x569067) and never fails; keep the same
             // tolerance as `lydel`. The sheet is still recorded because the
@@ -3222,8 +3325,9 @@ impl Machine {
         };
         let container = self.current_container(tag)?;
         self.ensure_layer(tag, &container)?;
+        let key = self.node_key(&container);
         self.layers
-            .get_mut(&container)
+            .get_mut(&key)
             .expect("the container node was ensured above")
             .text
             .push_plain("\n");
@@ -3501,7 +3605,11 @@ impl Machine {
             {
                 continue;
             }
-            let z = self.layers.get(id).map(|layer| layer.z).unwrap_or(0);
+            let z = self
+                .layers
+                .get(&self.node_key(id))
+                .map(|layer| layer.z)
+                .unwrap_or(0);
             let better = match best {
                 None => true,
                 Some((chosen, chosen_z)) => (z, id.as_str()) > (chosen_z, chosen.as_str()),
@@ -3541,7 +3649,7 @@ impl Machine {
     /// stored for an id that has no node (`detached_sheets`).
     fn sheet(&self, key: &str) -> Option<&PropertySheet> {
         self.layers
-            .get(key)
+            .get(&self.node_key(key))
             .map(|layer| &layer.properties)
             .or_else(|| self.detached_sheets.get(key))
     }
@@ -3589,7 +3697,11 @@ impl Machine {
                 (parts[2], parts[3])
             }
             None => {
-                let Some(node) = self.layers.get(id).and_then(|layer| layer.node.as_ref()) else {
+                let Some(node) = self
+                    .layers
+                    .get(&self.node_key(id))
+                    .and_then(|layer| layer.node.as_ref())
+                else {
                     return Ok(None);
                 };
                 match &node.visual {
@@ -3631,11 +3743,17 @@ impl Machine {
         // nothing. Whether the erase spans the named node's sibling range is
         // not established (`SATD-artemis-layer-path`), so the adapter erases
         // exactly the named key.
-        let Some(layer) = self.layers.remove(&id) else {
+        let key = self.node_key(&id);
+        let Some(layer) = self.layers.remove(&key) else {
             // The native walk over an absent node removes nothing and never
             // fails; keep the same tolerance.
             return Ok(());
         };
+        // The node is gone, so every second key `lyrename` gave it names
+        // nothing any more. How the native erase treats an aliased entry is
+        // not established (`SATD-artemis-layer-path`); the adapter keeps the
+        // store consistent instead of leaving a dangling alias.
+        self.layer_aliases.retain(|_, target| *target != key);
         host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
             .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
         Ok(())
@@ -4899,8 +5017,9 @@ impl Machine {
         }
         let container = self.current_container(tag)?;
         self.ensure_layer(tag, &container)?;
+        let key = self.node_key(&container);
         self.layers
-            .get_mut(&container)
+            .get_mut(&key)
             .expect("the container node was ensured above")
             .text
             .push_plain(&data);
@@ -4959,8 +5078,9 @@ impl Machine {
         };
         let container = self.current_container(tag)?;
         self.ensure_layer(tag, &container)?;
+        let key = self.node_key(&container);
         self.layers
-            .get_mut(&container)
+            .get_mut(&key)
             .expect("the container node was ensured above")
             .text
             .push_ruby(open.base, open.ruby);
@@ -5000,7 +5120,8 @@ impl Machine {
         tag: &Tag,
         id: &str,
     ) -> Result<()> {
-        let Some(layer) = self.layers.get(id) else {
+        let node_key = self.node_key(id);
+        let Some(layer) = self.layers.get(&node_key) else {
             return Ok(());
         };
         if layer.text.is_empty() {
@@ -5107,7 +5228,7 @@ impl Machine {
             z,
             visual: Visual::Text(run),
         };
-        if let Some(layer) = self.layers.get_mut(id) {
+        if let Some(layer) = self.layers.get_mut(&node_key) {
             layer.node = Some(node.clone());
         }
         host.submit(self.client, &[Command::PutVisual { id: handle, node }])
