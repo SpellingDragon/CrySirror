@@ -732,18 +732,19 @@ fade natively — the retail framework queues its own `wait` for the visible
 duration (`system/extend/image_sys.lua:90`). The workspace has no shared
 transition surface: `HostServices` publishes retained visuals and frames, not a
 cross-fade between two presented states, and the rule-mask path needs a shared
-image-mask composite. The adapter therefore records the request, writes the same
-status (4 for the instant form, 2 for the timed forms) and yields the
-transition's own `atoi(time)` window as its pacing — a choice of this adapter,
-not a native cell — but draws no transition; the layer switch happens at the
-dispatch frame instead of after `time` milliseconds.
+image-mask composite. The adapter therefore records the request and writes the same
+status (4 for the instant form, 2 for the timed forms); since batch 7 it also
+follows the cell: only the instant form arms the zero-length deadline and
+yields, the timed forms return to the stream with no VM wait, as the handler
+does (the framework's queued `eqwait` at `system/extend/image_sys.lua:90`
+carries the visible duration). It draws no transition; the layer switch happens
+at the dispatch frame instead of after `time` milliseconds.
 
 **Remaining work.** Add the shared transition capability (an alpha fade between
 the current and next composed frame, plus a rule-sheet mask composite), then
 have `begin_transition` submit it and drive its completion from the transition
-object instead of the adapter's own window. Replace the pacing yield with the
-native no-wait shape once the surface can present the frames the script used to
-run through.
+object. The pacing yield is gone (batch 7): the timed forms already follow the
+native no-wait shape, so what remains is the composite itself.
 
 **Closure evidence.** A retail `brand_logo` where the background switch is
 visually late by `time`, and a rule transition whose mask is loaded from the
@@ -798,6 +799,25 @@ for `eq`.
 
 **Closure evidence.** A gated `test_real_boot_passes_artemis_batch2` stop past
 `game_start:27` with the attribute-vocabulary refusal gone.
+
+**Update 2026-12-08 (batch 7).** Closed by the queue seam rather than per-tag
+lists. The `calllua` handler (RVA 0x158080, registered by `push 0x7d8494` at
+RVA 0x1495f8 / `mov edx, 0x558080` at 0x149616) builds one literal, `function`
+(0x7de284, `push 8` at 0x5580b5), and looks it up in the tag's map at
+`[tag+0x1c]` (0x5580e3); the call helper 0x5bc7a0 hands that same map to the Lua
+function as its argument table (0x5bcfb1 reads `[engine+0x7c]+0x1c`, 0x5bba50
+walks it, 0x638230/0x5c5e20 push each key and set the field). So
+`wait`/`skip`/`sys` from the retail `trans_clear` enqueue
+(`system/extend/image_sys.lua:91`) are the function's own `p` fields
+(`...:97-102`) and are accepted by name (`host_map::CALLLUA_ATTRIBUTES`), while
+`eq` is now exempt for every tag at `Tag::only`: `tag()` consumes it as the
+enqueue switch (`system/adv/func.lua:4-6`) and the wrappers forward it
+(`system/adv/image.lua:430-434`), so it is transport, never a handler field —
+the per-tag `eq` entries in `WAIT_ATTRIBUTES`/`TRANS_ATTRIBUTES`/
+`SAVE_ATTRIBUTES`/`LYPROP_ATTRIBUTES` are gone with it. Gated evidence: the
+boot passes `game_start:27` (item 511, the `calllua` `eq` refusal) and
+`game_start:29` (item 540, the same refusal on a queued `lyc`) and runs to
+`title:34:halted`. An unlisted key still fails by name.
 
 ## SATD-artemis-adapter-snapshot
 

@@ -292,7 +292,7 @@ The capability mapping is per route:
 | `call` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d707c; handler 0x157ad0 reads `file` (0x7d8a68) and `label` (0x7de200) | adapter control flow over shared `crysirror-lua` | Dispatched | `file` loads the other container and enters its label (the boot pre-caches the three ASB scripts, `system/first.iet:213-215`); without `file` the caller's stream is reused |
 | `return` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7084 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `exit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d708c | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094; handler 0x158080 | adapter control flow over shared `crysirror-lua` | Dispatched | the dequeued tag's queue-selector keys (`eq`, and `trans_clear`'s `sys`/`wait`/`skip` at `system/extend/image_sys.lua:91`) are refused by name: the handler reads `function` first (0x7de284) and never looks them up, so accepting them is the queued-vocabulary batch (`SATD-artemis-queued-tag-attribute-vocabulary`) |
+| `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094; handler 0x158080 reads `function` (0x7de284) only and hands the tag's attribute map to the Lua call as its table argument | adapter control flow over shared `crysirror-lua` | Dispatched | the queued `trans_clear` enqueue's `sys`/`wait`/`skip` (`system/extend/image_sys.lua:91`) are the function's own `p` fields, and `eq` is exempt at the queue seam for every tag; an unlisted key still fails by name |
 | `callnative` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d709c | — | Fails visibly (Open) | native function registry lives in .data and cannot be separated statically |
 | `debug` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70a8 | — | Fails visibly (Open) | debug channel semantics not established |
 | `debugprint` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70b0 | — | Fails visibly (Open) | debug channel semantics not established |
@@ -399,7 +399,7 @@ The capability mapping is per route:
 | `setonsoundfinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7578 | — | Dispatched | the registration record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the event pump that fires records is not modelled (SATD-artemis-event-callbacks) |
 | `delonsoundfinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d758c | — | Dispatched | the registration record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the event pump that fires records is not modelled (SATD-artemis-event-callbacks) |
 | `flip` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a0; handler 0x172810 | host presents one frame at the `VmAdapter::step` boundary | Dispatched | — |
-| `trans` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a8; handler RVA 0x172830; reads `type`/`time`/`rule`/`vague`/`input` only | adapter VM state: the request record (`Transition`, `[engine+0x3604]`) and its `atoi(time)` pacing yield (the instant form's `[engine+0xacc]` write at 0x17295c is native; the timed forms arm no deadline) | Dispatched | the pixel transition has no shared surface (`SATD-artemis-screen-transition`); the `input="2"` engine-byte gate is refused by name (`SATD-artemis-wait-predicates`) |
+| `trans` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a8; handler RVA 0x172830; reads `type`/`time`/`rule`/`vague`/`input` only | adapter VM state: the request record (`Transition`, `[engine+0x3604]`); only the instant form arms `[engine+0xacc]` (0x17295c) and yields, the timed forms return to the stream | Dispatched | the pixel transition has no shared surface (`SATD-artemis-screen-transition`); the `input="2"` engine-byte gate is refused by name (`SATD-artemis-wait-predicates`) |
 | `takess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b0 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `savess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b8 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `splay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c0 | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
@@ -721,12 +721,48 @@ the writer 0x1558a0 with 0 at 0x15085e); a following `[stop]` (0x157690)
 stores that cleared value at `+0xb64` (0x157720) before writing 3 (0x157726).
 
 The adapter records the request (`Transition`: kind, `time`, `input`), writes
-the same status and yields the transition's own `atoi(time)` window: with no
-shared transition surface (`SATD-artemis-screen-transition`) that yield is the
-adapter's pacing of the fade/rule duration, not a native cell, so a boot beat
-takes its native timing from the retail `wait` queued after `trans`. The
+the same status and follows the cell: the instant form arms the zero-length
+window (deadline = the dispatch clock) and yields, while both timed forms
+return to the stream with no VM wait, exactly as the handler does. The visible
+duration is the retail framework's own queued `eqwait{time=p.wait or 1}`
+(`system/extend/image_sys.lua:90`) and the `trans_clear` window
+(`...:102`), never this tag's; the record stays so a future shared transition
+surface can pace the composite (`SATD-artemis-screen-transition`). The
 `input="2"` gate fails by name (`SATD-artemis-wait-predicates`), and the
 status-13 skip is unreachable here because the adapter never writes 13.
+
+### Queued commands and the `calllua` vocabulary (batch 7)
+
+The framework's `tag()` helper consumes `eq` as the enqueue switch
+(`system/adv/func.lua:4-6`: `if p.eq then e:enqueueTag(p) else e:tag(p) end`)
+and the retail wrappers forward it into the tables they build
+(`lyc2` at `system/adv/image.lua:430-434`, `trans`/`trans_clear` at
+`system/extend/image_sys.lua:85,91`). It is therefore transport into the queue,
+not a field of any native handler, and the adapter exempts it by name at the
+vocabulary seam for every tag (`Tag::only`) instead of enumerating it per tag.
+Every other unlisted attribute still fails by name.
+
+`calllua`'s handler (RVA 0x158080; registered by `push 0x7d8494` at RVA
+0x1495f8 and `mov edx, 0x558080` at 0x149616, between `lua` and `callnative`)
+builds exactly one literal, `function` (0x7de284, `push 8` at 0x5580b5), and
+looks it up in the tag's map at `[tag+0x1c]` (0x5580e3). The map itself is what
+the Lua call receives: the call helper (0x5bc7a0) converts `[engine+0x7c]+0x1c`
+into the argument table (0x5bcfb1 reads the map, 0x5bba50 walks it, 0x638230
+pushes each key and 0x5c5e20 sets the field at 0x5bd050), which is the same
+`(engine, p)` shape the framework's own `tags.<name>` handlers take. A failed
+lookup reports `%s` with the command's name (0x7d5d5c, 0x556a10). The retail
+`trans_clear` enqueue passes `wait`/`skip`/`sys` beside `eq`
+(`system/extend/image_sys.lua:91`) because its body reads exactly those fields
+(`...:97-102`), so the adapter's `calllua` vocabulary is `function` plus those
+three, and the tag's table is passed to the function as `p`.
+
+**Behaviour evidence (2026-12-08, gated real boot).** With `eq` exempt and the
+queue table handed over, the boot passes the batch-6 stop
+(`game_start:27`, item 511, the `calllua` `eq` refusal) and the next one
+(`game_start:29`, item 540, the same refusal on a queued `lyc`), then runs the
+whole `system/first.iet` stream out: `title:34:halted`, after `[loading off
+logo]`, `[lydel id="2"]`, `[calllua title_init]` and the `*title` block's own
+`[stop]` (`system/first.iet:51-57`).
 
 ### Duplicate names (07.8)
 
