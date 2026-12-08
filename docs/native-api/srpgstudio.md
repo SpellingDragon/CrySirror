@@ -3155,7 +3155,9 @@ synthetic element.
 
 ### What stays open
 
-The class record's parameter table behind `unit.getClass()` (the next stop),
+The `IScriptClass` object's own writer behind `unit.getClass()` (see the class
+record section below: the record and its three parameter tables are decoded,
+the object at `+0x144` is read but its writer is not located),
 the item-id resolution the player-mode loader does not perform,
 `getMapCommonEventList`'s `session+0x56F88` object, `joinGuestUnit`, the
 class-`0x12C` chip record's picture layout behind the sixteen lists at
@@ -3163,3 +3165,208 @@ class-`0x12C` chip record's picture layout behind the sixteen lists at
 map-state gate are decoded above; the `+0x4D0` block has no loader in this
 image), and the async event object `session+0x56F68` behind `0x426810` — all
 under `SATD-srpgstudio-battle-setup`.
+
+## The class record behind `IScriptUnit.getClass` (2026-12-09)
+
+Appended by the narrow forensic probe for the battle-setup stop. Same copy
+(`game.exe` 1.316), same read-only static rule. Addresses are virtual addresses
+(image base `0x400000`). The probe disassembler is
+`~/.pc2android/analysis/srpg-getclass/disasm.py` (PE section mapping plus
+capstone 5; it lives outside this repository and writes nothing).
+
+### What `0x42C4C0` reads
+
+The function is the unit member that resolves the element's class id in the
+session class list. Its whole body:
+
+```
+0042C4C0  push ebp
+0042C4C1  mov ebp, esp
+0042C4C3  mov ecx, [ebp + 8]        ; arg0: IScriptUnit wrapper
+0042C4C6  mov ecx, [ecx + 4]        ; wrapper+4: the unit element
+0042C4C9  call 0x401090             ; eax = effective class id
+0042C4CE  mov ecx, [0x503270]       ; base data singleton
+0042C4D4  mov ecx, [ecx + 0x1FC]    ; the class list (class-1 records)
+0042C4DA  mov ecx, [ecx + 4]        ; list sentinel
+0042C4DD  mov edx, [ecx + 4]        ; first node
+0042C4E0  mov ecx, edx
+0042C4E2  test ecx, ecx
+0042C4E4  je 0x42C4F2
+0042C4E6  cmp [ecx + 8], eax        ; node+8 == class id?
+0042C4E9  je 0x42C4F4
+0042C4EB  mov ecx, [ecx + 4]        ; node+4: next
+0042C4EE  test ecx, ecx
+0042C4F0  jne 0x42C4E6
+0042C4F2  mov ecx, edx               ; unmatched: fall back to the head node
+0042C4F4  push esi
+0042C4F5  mov esi, [ecx + 0x144]    ; the IScriptClass object
+0042C4FB  test esi, esi
+0042C4FD  je 0x42C505
+0042C4FF  mov eax, [esi]
+0042C501  push esi
+0042C502  call [eax + 4]            ; AddRef
+0042C505  mov eax, [ebp + 0xC]      ; arg1: out pointer
+0042C508  mov [eax], esi
+0042C50A  xor eax, eax               ; S_OK
+0042C50C  pop esi
+0042C50D  pop ebp
+0042C50E  ret 8
+```
+
+| Read | Width | Meaning |
+| --- | --- | --- |
+| `[arg0+4]` | 4 | the unit element |
+| `[element+0x54]` | 4 | class id, via `0x401090` |
+| `[element+0x288]`, `[element+0x280]` | 4 | when `+0x288 != 0` and `+0x280 != -2`, `0x401090` rewrites the id from the `project+0x2A4` list (`[node+8] == element+0x280`, answer `[node+0x20]`) |
+| `[0x503270]+0x1FC` | 4 | the class list object |
+| `[list+4]`, `[node+4]` | 4 | list sentinel and next links |
+| `[node+8]` | 4 | record id compared with the class id |
+| `[node+0x144]` | 4 | the `IScriptClass` object; AddRef'd and returned through arg1 |
+
+`0x42C4C0` reads **no other class-record field**. In particular it does not
+read `+0xC`, `+0x1C`, `+0x28` or `+0x304`; those belong to other objects (see
+the corrections below). The vtable entry is `0x4DFB04+0x48`, i.e. slot 18 of
+the `IScriptUnit` function table: seven COM prologue entries plus method 11.
+The earlier "slot 14" in this document was a miscount.
+
+### Which records the list holds
+
+`0x494160` loads the base-data list block. Its first calls pin the offsets:
+
+```
+push 0      ; class 0 -> project+0x1F8
+push 1      ; class 1 -> project+0x1FC
+push 2      ; class 2 -> project+0x200
+```
+
+so `[0x503270]+0x1FC` is the **class-1 data list**, not a class-0 container.
+`0x48C98C` is the class-1 case of the record factory: it allocates `0x168`
+bytes, sets vtable `0x4E1D0C` and zeroes the tail. The record's `load` is
+vtable slot 2 = `0x477240`.
+
+### The class-1 record (`0x168` bytes, load `0x477240`)
+
+Every entry below is a store performed by the load; a "list N" entry is a
+`loadDataList` call (`0x48F120`) with class id N, and a "text" entry is
+`0x48EFD0`.
+
+| Offset | Width | Meaning | Load site |
+| --- | --- | --- | --- |
+| `+0x08` | 4 | record id; the list key `0x42C4C0` matches | `0x48F194` |
+| `+0x10`, `+0x14` | 4 + 4 | graphics handle pair; constructor defaults `0`, `0x20000` | `0x4773F5..0x47740B` |
+| `+0x18` | text | first text | `0x47740E` |
+| `+0x1C` | text | second text | `0x477413` |
+| `+0x20` | 4 | class type; `0x414F88` accepts only `0`, `1` and `2` | `0x477257` |
+| `+0x24` | 4 | variant/tag; `0x477430` rewrites `0 -> 1 -> 2 -> 4` while moving the motion pair | `0x477266` |
+| `+0x28` | 4 | third leading word (a flag or option word) | `0x477275` |
+| `+0x30`, `+0x34` | 4 + 4 | motion/anime pair candidate; defaults `0`, `0x20000` | `0x477288` |
+| `+0x48`, `+0x4C` | 4 + 4 | two words; `getMaxLv` candidates | `0x47729A`, `0x4772A9` |
+| `+0x50` | 4 | version-gated word; `getBonusExp` candidate | `0x477312` |
+| `+0x54` | list `0x9CA` | one reference list | `0x47736F` |
+| `+0x58`, `+0x5C` | list `0x9C6` | two reference lists | `0x47731D`, `0x47732C` |
+| `+0x60` | list `0x9C6` | third reference list, version `>= 0x461` | `0x4772BF` |
+| `+0x64` | 4 | word; `getClassOption` candidate | `0x47735A` |
+| `+0x6C` | 11 x 4 | parameter base table | `0x47733E` -> `0x483B50` |
+| `+0x98` | 11 x 4 | parameter growth table | `0x477348` -> `0x483B50` |
+| `+0xC4`, `+0xC8`, `+0xCC` | list `0x9D0` | three reference lists, version `>= 0x43F`; older copies build three arrays instead (`0x476AA0`) | `0x476AA0` |
+| `+0xD0` | 4 | object created and loaded here; `getPrototypeInfo` candidate | `0x47737E..0x4773DA` |
+| `+0xD4` | 11 x 4 | maximum-parameter table | `0x477430` -> `0x474860` |
+| `+0x130` | text | third text | `0x4773E5` |
+| `+0x144` | 4 | `IScriptClass` object pointer; the constructor zeroes it and the load does not write it (writer not located, see below) | `0x48CA09` |
+
+### The parameter tables
+
+Three 11-word (`0x2C`-byte) tables, indexed `0..10` in the same order as
+`IScriptUnit.getParamValue` (`element+0xC+4*i`):
+
+* `+0x6C` - base parameters. `0x483B50` first reads a presence word: a
+  non-zero word stores eleven zeros (`0x483B91..0x483BD6`), zero reads the
+  eleven words. `0x45D860` takes the sign of each entry into the ceiling for
+  that index: non-negative uses `+0xD4[i]`, negative uses `unit[i] - entry`
+  (`0x45D901..0x45D936`). `0x45DAB0` applies the table to the unit's
+  `+0xC..+0x34`, adding the entry or its negation depending on its flag
+  argument (`0x45DB41..0x45DB5C`).
+* `+0x98` - the same 11-word encoding and reader (`0x483B50`). The consumer is
+  not located; by position and by the interface list it is the growth array.
+* `+0xD4` - maximum parameters. `0x474860` copies `0x2C` bytes from the
+  section; for version `< 0x418` it copies only nine words and writes `0x1E`
+  (30) to indices 9 and 10 (`0x4748B9..0x4748C0`). `0x45D860` clamps each of
+  the unit's eleven stats to this table, flooring the first at 1 and the rest
+  at 0 (`0x45D971..0x45DA9C`).
+
+Every entry is a signed 32-bit integer: the clamp compares with `jns/jl`,
+divides with `idiv`, and the base table's sign selects add versus subtract.
+No string or boolean lives in these tables; the flag-like words are the
+leading `+0x20` (`0/1/2`), `+0x24` (tag) and `+0x64`/`+0x50` words. The
+eleven kinds follow the unit's `getParamValue` order; index 0 is the measured
+MHP cell (`+0x168` on the unit), the remaining kind names are not proven by
+this probe.
+
+### Members the returned object can answer
+
+The `IScriptClass` descriptor list (file offset `0x14EC74`, interface hash
+`0x0F3C`) names sixteen members: `getEquipmentWeaponTypeReferenceList`,
+`getClassMotionFlag`, `getClassType`, `isClassTypeMatched`, `getClassOption`,
+`getBonusExp`, `getRaceReferenceList`, `getClassRank`, `getParameterBonus`,
+`getClassAnime`, `getMotionIdCollection`, `getMaxParameter`, `getMaxLv`,
+`getPrototypeInfo`, `getPrototypeGrowthArray`, `getCharChipLoopType`.
+
+| Member | Offset | Evidence and status |
+| --- | --- | --- |
+| `getClassType` | `+0x20` | field is loaded (`0x477257`) and `0x414F88` accepts exactly `0/1/2`; binding to the member name is inferred |
+| `isClassTypeMatched` | `+0x20` | same comparison family as `0x414F88`; inferred |
+| `getParameterBonus(i)` | `+0x6C + 4*i` | table proven as the stat modifier by `0x45D860`/`0x45DAB0`; member binding inferred |
+| `getMaxParameter(i)` | `+0xD4 + 4*i` | table proven as the stat ceiling by `0x45D860`; member binding inferred |
+| `getPrototypeGrowthArray(i)` | `+0x98 + 4*i` | eleven-word table with the same reader; name-to-offset binding not proven |
+| `getPrototypeInfo` | `+0xD0` | object field and its `load`; member binding not proven |
+| `getBonusExp` | `+0x50` | only version-gated scalar left unclaimed; inferred |
+| `getMaxLv` | `+0x48` or `+0x4C` | one of the two words; which one is not proven |
+| `getClassOption` / `getClassMotionFlag` / `getClassRank` | `+0x64`, `+0x28`, `+0x24` | candidate words only; not proven |
+| `getClassAnime` / `getMotionIdCollection` | `+0x58`/`+0x5C`/`+0x60` | three `0x9C6` lists exist; which list is which is not proven |
+| `getEquipmentWeaponTypeReferenceList` / `getRaceReferenceList` | `+0xC4`/`+0xC8`/`+0xCC` | three `0x9D0` lists exist; which is which is not proven |
+| `getCharChipLoopType` | - | no candidate field yet |
+
+No `name` member appears in the `IScriptClass` list: the class record carries
+three texts (`+0x18`, `+0x1C`, `+0x130`), but which one is the display name,
+if any is exposed, is not proven. The unit's `getName` (slot 8) reads the unit
+record, not this one.
+
+### Corrections to the earlier stop note
+
+* `+0xC` is not a class-1 field. Neither `0x48C98C` nor `0x477240` touches it;
+  it belongs to the class-`0x12C` chip record, a different data class.
+* `+0x1C` **is** a field, but it is a length-prefixed text (`0x477413` ->
+  `0x48EFD0`), not a frame list. The frame list at `+0x1C` belongs to the
+  class-`0x12C` chip record.
+* `+0x28` is a single 32-bit word of this record (`0x477275`).
+* `+0x304` is a **session** field, not a record field. `0x4068F3` and
+  `0x430432` form it as `[0x502FB4]+0x304` and pair it with
+  `[session+0x270]`; the class-1 record is only `0x168` bytes.
+
+### What stays open
+
+The writer of the `IScriptClass` object at `+0x144` (the record constructor
+zeroes the slot and the load never stores it; no store to `+0x144` from the
+class list was found, so either a post-load pass or the script binder creates
+it), the exact member-name-to-offset binding for the sixteen `IScriptClass`
+members, the consumer of the `+0x98` growth table, and which text is the class
+display name.
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42C4C0 24 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x401090 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x494160 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C98C 30
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x477240 110
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x483B50 60
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x474860 30
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x45D860 110
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x45DAB0 50
+```
+
+The script accepts an address with or without the `0x400000` image base and
+prints `address  mnemonic  operands`; `--bytes` adds the raw encoding. The
+class-1 vtable is at `0x4E1D0C` (slot 2 = `0x477240`), and the `IScriptUnit`
+vtable at `0x4DFB04` (slot 18 = `0x42C4C0`).
