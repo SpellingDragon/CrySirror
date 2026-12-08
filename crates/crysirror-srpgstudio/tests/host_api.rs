@@ -1455,3 +1455,60 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
     }
     Ok(())
 }
+
+#[test]
+fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result<()> {
+    // `MapLayer` calls the three map draw entries as `drawMapSet(0, 0)` (`:192`),
+    // `drawMapGrid(0x0, 64)` (`:194`) and `drawUnitSet(true, true, true, i, i2)`
+    // (`:215`). Each records no operation: the chip cell arrays and the chip
+    // graphics set are undecoded, and an empty unit list is the native empty
+    // state. The argument shape is still the native one, so a drifting call
+    // site is told by name instead of silently drawing nothing.
+    let mut ctx = Context::default();
+    let record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 20,
+        height: 15,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        tile_text: String::new(),
+        tile_note: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "新規マップ".to_string(),
+        description: String::new(),
+        sub_lists: [0, 0, 0, 0, 0, 0],
+        end: 0x136C,
+    };
+    let calls: [(&str, &[f64]); 3] = [
+        ("drawMapSet", &[0.0, 0.0]),
+        ("drawMapGrid", &[0.0, 64.0]),
+        ("drawUnitSet", &[1.0, 1.0, 1.0, 0.0, 0.0]),
+    ];
+    for (member, args) in calls {
+        let args: Vec<JsValue> = args.iter().copied().map(JsValue::from).collect();
+        for installed in [false, true] {
+            let value = crysirror_srpgstudio::script_js::game_session(
+                installed.then_some(&record),
+                &mut ctx,
+            )?;
+            let session = value.as_object().expect("the session object");
+            let answer = call_script_method(session, member, &args, &mut ctx)?;
+            assert!(
+                answer.is_undefined(),
+                "{member} records no operation: {answer:?}"
+            );
+            let short = &args[..args.len() - 1];
+            let error = call_script_method(session, member, short, &mut ctx)
+                .expect_err("the native argument count is enforced");
+            let message = error.to_string();
+            assert!(message.contains(member), "{message}");
+            assert!(message.contains("argument(s)"), "{message}");
+        }
+    }
+    Ok(())
+}

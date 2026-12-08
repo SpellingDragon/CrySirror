@@ -323,15 +323,19 @@ delete this entry then.
 behaviour is everything `SceneType.BATTLESETUP` reads and draws between
 `ScriptCall_Enter(3, -1)` and its first committed frame.
 
-**What is measured.** The entry runs and the stop is its first member:
-`IScriptMapInfo.getMapWidth` (`singleton\singleton-currentmap.js:15`), with the
-record's own facts in the refusal (`+8` index `1`, `25x18`, `OP`, end
-`0x4587AC`). The frame's whole drawing is `session.drawMapSet(0, 0)` /
-`drawMapGrid` (layer 0), `session.drawUnitSet` (layer 1) and
-`root.drawAsyncEventData` (layer 1); the port answers the first three as
-declared no-draw members and the last with no output, and the panels that draw
-beside them need unit state the port does not carry, so no operation reaches
-`DrawState::commit`.
+**What is measured.** The entry runs past the map's size cells: `getMapWidth`/
+`getMapHeight` answer the record's `+0x20`/`+0x24` (the cells `0x445B50` bounds
+an index with: `[+0x24]*[+0x20]`, stride `0x24`), so `CurrentMap.prepareMap`
+finishes and the stop is the map's custom object — `SortieSetting.isNGForceSortie`
+(`OT_NGSortie\MapNGSortie.js:130`) reads `mapInfo.custom.OT_NGSortie`, and the
+record's custom block is not decoded (`SATD-srpgstudio-map-info`). The frame's
+whole drawing is `session.drawMapSet(0, 0)` / `drawMapGrid` (layer 0),
+`session.drawUnitSet` (layer 1) and `root.drawAsyncEventData` (layer 1); the
+port answers the first three as declared no-draw members
+(`script_js::session_draw_no_map` maps each call site to the shared-draw input
+it would need, and an empty unit list is the native empty state) and the last
+with no output, and the panels that draw beside them need unit state the port
+does not carry, so no operation reaches `DrawState::commit`.
 
 **Remaining work.** Four tables, in the order the entry meets them:
 
@@ -363,6 +367,39 @@ stock `NewGame` commits a battle-setup frame.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-10 | Registered while the scene-3 leaf pinned the driver chain: `newGame` → install → stack top 3 → `ScriptCall_Enter(3, -1)` after the frame's `Move`, observable through `diagnostics.scene`/`installed_map`; the entry stops at `IScriptMapInfo.getMapWidth` and the first frame's drawing is three declared no-draw members plus the screen effect. | The four tables above; the `CommandLayoutType.BATTLESETUP` list behind the command labels. |
+| 2026-12-10 | The map-info leaf answered the twelve members whose native getters read record cells, so the entry now passes `prepareMap` and its next stop is `IScriptMapInfo.custom` (the `OT_NGSortie` extension's `SortieSetting.isNGForceSortie`), registered as `SATD-srpgstudio-map-info`. The three draw entries now carry the call site and the missing shared-draw input in their own doc table. | The custom object, the chip cell arrays and chip graphics set, the unit/player tables, the screen effect's drawing. |
+
+## SATD-srpgstudio-map-info
+
+**Scope and current location.** [`script_js::session_current_map_info`](src/script_js.rs)
+and the [`MapRecord`](src/map_list.rs) cells. The affected behaviour is every
+`IScriptMapInfo` member read between `ScriptCall_Enter(3, -1)` and the frame's
+drawing.
+
+**What is measured.** The object is the `IScriptMapData` wrapper `0x480260`
+builds into the record's `+0x30C` cache; `[wrapper+4]` is the class-`0x190`
+record. Twelve members answer one record cell each (`getId` `+8`, `getName`
+`+0x18`, `getMapName` `+0x28C`, `getMapWidth` `+0x20`, `getMapHeight` `+0x24`,
+`getChapterNumber` `+0x2C`, `getSortieMaxCount` `+0x28`, `getSortiePosX/Y` the
+`+0x30` pairs with `-1` outside `0..+0x28`, `getMapType` `+0x1C4`,
+`isBattleSetupScreenDisplayable` `+0x1C0 != 0`, `isMapScroll` `+0x1C8 != 0`).
+The `+0x20`/`+0x24` answer is the engine's own bound: `0x445B50` bounds a chip
+index by `[+0x24]*[+0x20]` and then indexes a `0x24`-byte element array.
+
+**Remaining work.** `custom` (the per-map extension object the `OT_NGSortie`
+extension reads), `getDescription` (`+0x1C`), `getIconResourceHandle`,
+`getFixedBackgroundImage`, the seven music handles, `getReinforcementPosCount`/
+`getReinforcementPos`, `getForceSortieCount`/`getForceSortie` (`+0x27C`),
+`getSortieAggregation`, `getLocalSwitchTable`, `getVictoryCondition`/
+`getDefeatCondition`, `getShopDataList`, `getListFromUnitGroup`.
+
+**Closure evidence.** Decode each remaining cell or list and its getter, answer
+the member from it, and delete this entry when the `get` trap has no name left
+to refuse.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-10 | Registered when the twelve record-cell members began answering; the map record keeps `+0x28`/`+0x30`/`+0x2C`/`+0x1C0`/`+0x1C4`/`+0x1C8` and the test `srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads` pins the answers and the `-1` bound. | The list above. |
 
 ## SATD-srpgstudio-meta-session-tables
 

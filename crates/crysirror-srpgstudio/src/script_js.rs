@@ -2085,8 +2085,18 @@ fn session_create_map_simulator(
     map_simulator(ctx).map_err(|error| js_err(format!("srpgstudio: {error:#}")))
 }
 
-/// One no-draw map member: the session carries no map, so the frame records no
-/// operation. The arguments are still consumed as the native method takes them.
+/// The three map draw entries: the call sites and argument shapes are measured,
+/// the native drawing behind each is not, and this port records no operation.
+///
+/// | Entry | Call site | What the native draws | What a shared-draw mapping needs |
+/// | --- | --- | --- | --- |
+/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips | the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`, walked and discarded by [`crate::map_list`]) and the chip graphics set the pool carries |
+/// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the grid over the chips | the cell boundary is the project record's chip size (`+0x708`/`+0x70C`, `root.getMapChipWidth`/`getMapChipHeight`); the line's colour and inset are the unread session handler's |
+/// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | each unit of the session's unit list at its cell | the session's unit/player tables; with no unit installed the native loop draws nothing, which is the state the port stays in |
+///
+/// The entries therefore answer `undefined` and append no [`crate::draw::DrawState`]
+/// operation; they still consume the native argument shape, so a call site that
+/// drifts is told by name instead of drawing something the engine would not.
 fn session_draw_no_map(
     args: &[JsValue],
     method: &str,
@@ -2105,14 +2115,18 @@ fn session_draw_no_map(
     Ok(JsValue::undefined())
 }
 
+/// `session.drawMapSet(x, y)`: see [`session_draw_no_map`] for the mapping.
 fn session_draw_map_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_no_map(args, "game session.drawMapSet", 2, ctx)
 }
 
+/// `session.drawMapGrid(x, y)`: see [`session_draw_no_map`] for the mapping.
 fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_no_map(args, "game session.drawMapGrid", 2, ctx)
 }
 
+/// `session.drawUnitSet(a, b, c, index, index2)`: see [`session_draw_no_map`]
+/// for the mapping; the empty unit list is the native empty state.
 fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_no_map(args, "game session.drawUnitSet", 5, ctx)
 }

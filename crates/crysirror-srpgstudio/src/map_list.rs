@@ -83,13 +83,13 @@
 //! ending at `0xB91FEE`; the independent Python model
 //! (`~/.pc2android/analysis/residue/walk28.py`, reading the same decrypted
 //! section) walks the same 169 records and reports the same per-record index,
-//! size, region count, name and end offset. `tests/project.rs`
+//! size, the `+0x28` count, name and end offset. `tests/project.rs`
 //! `srpg_map_list_real_copy_walks_all_records` pins the first record (`0x136C`),
 //! record 2 (`0x987C`, `南中学校前`, `異星の守護者`), the last record
 //! (`0xB91FEE`, `明日に架かる橋`) and one FNV-1a digest over all 169 records'
 //! measured fields, so a port that drifts anywhere in the walk fails.
 //!
-//! The walk *retains* each record's header (`index`, size, region count), its
+//! The walk *retains* each record's header (`index`, size, the `+0x28` count), its
 //! two `+0x28C`/`+0x290` texts, the `+0x10`/`+0x14` words, name, description
 //! and the six sub-list counts. The bodies it walks — the placement records,
 //! events, pages and commands — are priced and discarded, so no sub-list
@@ -2008,15 +2008,16 @@ mod tests {
         assert!(text.contains(SATD_MAP_LIST) || text.contains("section ends"), "{text}");
     }
 
-    /// A region count the fixed field cannot hold is refused, not truncated.
+    /// A sortie-position count the fixed field cannot hold is refused, not
+    /// truncated.
     #[test]
-    fn an_oversized_region_count_fails_by_name() {
+    fn an_oversized_sortie_count_fails_by_name() {
         let mut body = one_record("map", [0; 6], &[]);
-        body[16..20].copy_from_slice(&(MAX_REGIONS + 1).to_le_bytes()); // the region count
+        body[16..20].copy_from_slice(&(MAX_REGIONS + 1).to_le_bytes()); // the +0x28 count
         let section = section(&body);
         let list = decode(&section, 0x524).expect("the count is measured");
         let text = list.stop.expect("a count past the fixed field is refused");
-        assert!(text.contains("region pairs"), "{text}");
+        assert!(text.contains("sortie positions"), "{text}");
         assert!(text.contains(&format!("at most {MAX_REGIONS} fit")), "{text}");
     }
 

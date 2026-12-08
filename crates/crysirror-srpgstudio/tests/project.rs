@@ -418,7 +418,7 @@ fn map_record_digest(records: &[crysirror_srpgstudio::map_list::MapRecord]) -> u
 }
 
 /// The retail map list is addressed at the section's hand-off cursor and walks
-/// all 169 records: every record's index, size, region count, name and end
+/// all 169 records: every record's index, size, `+0x28` count, name and end
 /// offset is the one the independent Python walk measures, the first record
 /// ends at `0x136C`, and the last ends at `0xB91FEE`. A stop would have to name
 /// the construct it stopped at and carry its debt id.

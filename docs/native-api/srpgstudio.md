@@ -881,7 +881,9 @@ a map simulator before any map exists. `root.getCurrentSession` (`0x426660`,
 setters (`disableMapUnit`/`disableTerrain`/`disableRestrictedPass`/
 `disableMove` record flags; `startSimulation` fails by name — the cost
 computation is not decoded), `getCurrentMapInfo` answers null, and
-`drawMapSet`/`drawMapGrid`/`drawUnitSet` record no operation. The scroll, turn
+`drawMapSet`/`drawMapGrid`/`drawUnitSet` consume their native argument shapes
+and record no operation (the chip inputs stay undecoded; an empty unit list is
+the native empty state). The scroll, turn
 and unit members of the map scene fail by name. `root.getMaterialManager`
 (`0x426620`) answers `createImage` as an opaque image handle (the material
 tables are not decoded) and its voice entry points fail by name.
@@ -1926,7 +1928,7 @@ grammar scan reached them while the list at the block's start was unread.
 | --- | --- |
 | List offset | `0x14` (`DataSection::cursor()`) |
 | Declared count | **169** |
-| Record 1 | index `149`, `20x15`, region count `5`, name `新規マップ`, empty description, sub-lists `3/0/0/1/0/2` |
+| Record 1 | index `149`, `20x15`, `+0x28` count `5` (the sortie-position count), name `新規マップ`, empty description, sub-lists `3/0/0/1/0/2` |
 | Walk reached | `0` records: record 1's six lists end at `0xA9E` and its tail (`0x47FEDC`) is unread — **corrected: 169 of 169**, ending `0xB91FEE` (§"The 169-record walk and the start-map install" below) |
 
 Record 1's own fields decode exactly through the `0x47FA80` order above; its two
@@ -2314,7 +2316,7 @@ older framing only.
 | `0x1310` | the class-`0` record's `0x194` list, `1` record of type `0`, `0x2C` bytes |
 | `0x1344` | the class-`0` record ends (start `0xB44`, `0x800` bytes) |
 | `0x1344`..`0x136C` | the map tail: `0x4834B0` (`0x14`), the `0x195`, `0x197`, `0xD6` lists, one word, the `0x9C6` list |
-| `0x136C` | **record 1 ends**; record 2 begins (index `90`, `26x22`, no regions) |
+| `0x136C` | **record 1 ends**; record 2 begins (index `90`, `26x22`, no sortie positions) |
 
 Record 2 decodes as a real map — name `異星の守護者`, tile text `南中学校前`,
 four `0x196` records `敵の全滅`/`全ての敵を倒せ！`/`味方の全滅`/`主人公の死亡` —
@@ -2406,7 +2408,7 @@ body (`0x4E1578`, seven words); then one word that, when set, selects a nested
 
 | Offset | Fact |
 | --- | --- |
-| `0x136C` | record 1 ends; the port's walk reports `map_list_record=index 149 20x15 regions 5 name 新規マップ end 0x136c` |
+| `0x136C` | record 1 ends; the port's walk reports `map_list_record=1 at=0x18 end=0x136c index=149 20x15 n=5 name=新規マップ` |
 | `0x2696`, `0x2876` | record 2's first two placement records, each named `鳥型` at `+0x40` |
 | `0x42CA` | the `0x3EA` command the previous leaf stopped on; its body starts `0x42D6` |
 | `0x43AA` | the walk's current stop: the `0x1FA` record's `0x9C6` list count does not decode there |
@@ -2509,7 +2511,7 @@ and records the first scene the title's Enter hands over to.
 `src/map_list.rs` walks all 169 records the list declares and ends at
 `0xB91FEE`. The independent model (`walk28.py`, `~/.pc2android/analysis/residue`,
 reading the same decrypted section with its own grammar) reports the same 169
-records: identical start, end, `+8` index, width, height, region count and name
+records: identical start, end, `+8` index, width, height, `+0x28` count and name
 for every record, so the port's per-class ends are the model's and not a
 coincidence of one record. The command and list spans the earlier leaves left
 open (`0x44C`..`0x44F`, `0x4B0`..`0x4B3`, `0x5DC`..`0x5E0`, `0x640`..`0x648`,
@@ -2518,7 +2520,7 @@ classes) are priced in that completion: each record's end is one the grammar
 predicts from the record before it.
 
 `tests/project.rs` `srpg_map_list_real_copy_walks_all_records` pins the whole
-list with one FNV-1a digest over `(index, width, height, region count, end,
+list with one FNV-1a digest over `(index, width, height, `+0x28` count, end,
 name)` in walk order — `0x271571013E62242E` — plus record 1 (`0x136C`), record 2
 (`0x987C`, `南中学校前`, `異星の守護者`), the last record (`0xB91FEE`,
 `明日に架かる橋`) and the list's own end. A port that drifts by one byte
@@ -2535,7 +2537,7 @@ not the walk.
 1. Project `+0x37C` is `0`, so `0x416530` takes the map branch: `0x418A50` →
    `0x45A730` looks project `+0x374` (`1`) up in the project map list at
    `+0xA0`, and the walked table answers record 63 — `+8` index `1`, `25x18`,
-   region count `0`, name `OP`, sub-lists `4/4/1/1/0/0`, end `0x4587AC`.
+   `+0x28` count `0`, name `OP`, sub-lists `4/4/1/1/0/0`, end `0x4587AC`.
 2. `0x47F270` builds the `0x320`-byte map object and `0x418E00` installs it.
    The port stores the record at `Session::installed_map`: the cells
    `+0x3C`/`+0x40` receive the record's third and fourth sub-list containers
@@ -2552,20 +2554,30 @@ not the walk.
 of a refusal; the rest branch (`+0x37C` non-zero) and a map id the walk does not
 carry still fail by name.
 
-### The stop: the map object's script interface
+### The stop: the map object's custom object
 
 `ScriptCall_Enter(3, -1)` → `SceneManager.enterSceneManagerCycle(3)` →
 `BattleSetupScene.setSceneData` → `SceneManager.resetCurrentMap` →
 `session.getCurrentMapInfo()` → `CurrentMap.prepareMap` →
-`mapInfo.getMapWidth()`. The map object's script interface is not decoded, so
-the port answers a map-info object whose every member fails by name. The tables
-that stop the BATTLESETUP first frame, named:
+`mapInfo.getMapWidth()` (`:15`) / `getMapHeight()` (`:16`). Both answer the
+record's own `+0x20`/`+0x24`, so `prepareMap` finishes and the entry runs on to
+the map's custom object: `SortieSetting.isNGForceSortie`
+(`OT_NGSortie\MapNGSortie.js:130`) reads `mapInfo.custom.OT_NGSortie`, and the
+record's custom block is not decoded. The port answers the twelve members whose
+native getters read record cells and keeps the refusal for every other name.
+
+The record-cell answer is the engine's own: `0x445B50` bounds a chip index by
+`[+0x24] * [+0x20]` and then indexes a `0x24`-byte element array, so a
+`getMapWidth`/`getMapHeight` that answered anything but those cells would
+disagree with the engine's bound check.
+
+The tables that stop the BATTLESETUP first frame, named:
 
 | Table | Evidence | Members the frame reads |
 | --- | --- | --- |
-| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the interface's implementation addresses are unread | `getMapWidth`/`getMapHeight` (`singleton\singleton-currentmap.js:15/16`), `isBattleSetupScreenDisplayable`, `isMapScroll` (`scene\scene-battlesetup.js`), `getId`, `getName`, `getShopDataList`, `getLocalSwitchTable`, `getSortieMaxCount` (other unit call sites) |
+| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the wrapper is `0x4DEFF8`, the record's `+0x30C` cache `0x480260` builds | answered: `getId` `+8`, `getName` `+0x18`, `getMapName` `+0x28C`, `getMapWidth`/`getMapHeight` `+0x20`/`+0x24`, `getChapterNumber` `+0x2C`, `getSortieMaxCount` `+0x28`, `getSortiePosX`/`getSortiePosY` the `+0x30` pairs, `getMapType` `+0x1C4`, `isBattleSetupScreenDisplayable` `+0x1C0`, `isMapScroll` `+0x1C8`; still named: `custom`, `getForceSortieCount`, `getShopDataList`, `getLocalSwitchTable`, `getDescription` and the rest (`SATD-srpgstudio-map-info`) |
 | The session's unit and player tables | the session object `0x426660` (interface built at `0x409F3F`); the record loader behind its members is unread | `joinGuestUnit`, `getOpeningEventList`, `setStartEndType`, `PlayerList`/`SortieSetting` |
-| The map chip graphics and the map layer's preparation | `MapLayer.prepareMapLayer` → `MouseControl.prepareMouseControl` → `_checkMapBoundaryValue` | the map chip asset set and the map layer's boundary tables |
+| The map chip graphics and the map layer's drawing | `MapLayer.drawMapLayer` `:192`/`:194`, `drawUnitLayer` `:215`; the session handlers are unread | the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`, walked and discarded) and the chip graphics set the pool carries |
 
 Behind them the map preparation chain `0x480260`/`0x480370` (the record's
 lazy `+0x30C`/`+0x308` caches `0x45A730` builds) stays unread.
@@ -2580,24 +2592,32 @@ lazy `+0x30C`/`+0x308` caches `0x45A730` builds) stays unread.
   first stop line moves from the `newGame` refusal to:
 
   ```
-  I/O: srpgstudio: ScriptCall_Enter failed: ... srpgstudio: IScriptMapInfo.getMapWidth
-  is Open (SATD-srpgstudio-scene-table); the installed start map is record index 1
-  (25x18, name "OP", ...) ...
+  I/O: srpgstudio: ScriptCall_Enter failed: ... srpgstudio: IScriptMapInfo.custom
+  is Open (SATD-srpgstudio-map-info); the installed start map is record index 1
+  (25x18, name "OP", sortie positions 0, ...) ...
   ```
 
   and the test asserts the `ScriptCall_Enter` stage and that member name.
+- Retail: `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup`
+  prints the same stop line, `battle_setup_scene=3` and
+  `battle_setup_installed_map={"index":1,"width":25,"height":18,"name":"OP"}`.
 - Synthetic: `tests/host_api.rs` `srpg_scene_controller_new_game_names_the_branch_the_project_selects`
   (the map branch answers `undefined` and requests the install; the missing-id
   branch names `169 of 169` and the map-list debt; the rest branch keeps its
-  named refusal) and `srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads`
-  (`getCurrentMapInfo` is null before the install and names `IScriptMapInfo`
-  after it).
+  named refusal), `srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads`
+  (`getCurrentMapInfo` is null before the install, then every answered member
+  returns its record cell — `20x15`, `新規マップ`, the two `+0x30` pairs and the
+  `-1` outside `0..+0x28` — and an undecoded member names
+  `SATD-srpgstudio-map-info`) and
+  `srpg_session_draw_members_take_the_native_argument_shapes` (the three draw
+  entries take `(0, 0)` / `(0, 64)` / `(true, true, true, i, i2)` and record no
+  operation with or without a map).
 
 ### What stays open
 
-The map object's script interface, the session's unit/player tables, the map
-chip graphics, the map-preparation caches and the rest-scene branch
-(`SATD-srpgstudio-scene-table`).
+The map object's custom object and its other unread members
+(`SATD-srpgstudio-map-info`), the session's unit/player tables, the map chip
+graphics, the map-preparation caches and the rest-scene branch.
 
 ## The battle-setup entry: the driver chain, the first frame, and the text surface
 
@@ -2622,29 +2642,40 @@ driver that pushed the scene without the install (or the reverse) cannot pass:
 command), `scene_command` and `installed_map` (`index`, `width`, `height`,
 `name`, `end`).
 
-### The stop is the map object's script interface
+### The stop is the map object's custom object
 
 `ScriptCall_Enter(3, -1)` → `SceneManager.enterSceneManagerCycle(3)` →
 `BattleSetupScene.setSceneData` → `SceneManager.resetCurrentMap` →
 `session.getCurrentMapInfo()` → `CurrentMap.prepareMap`
 (`singleton\singleton-currentmap.js:9`) → `mapInfo.getMapWidth()`
-(`:15/16`). The port answers a map-info object whose every member fails by
-name; the retail run therefore stops with
+(`:15/16`). Both size members answer the record's `+0x20`/`+0x24`, so
+`prepareMap` finishes; the entry then reaches the sortie setting
+(`_completeSceneMemberData` → `startSortieSetting` →
+`SortieSetting.isNGForceSortie`, `OT_NGSortie\MapNGSortie.js:130`), which reads
+`mapInfo.custom.OT_NGSortie`. That cell is the record's custom block, which is
+not decoded, so the retail run stops with
 
 ```
-srpgstudio: ScriptCall_Enter failed: ... srpgstudio: IScriptMapInfo.getMapWidth
-is Open (SATD-srpgstudio-scene-table); the installed start map is record index 1
-(25x18, name "OP", region count 0, sub-lists [4, 4, 1, 1, 0, 0], end 0x4587ac) ...
+srpgstudio: ScriptCall_Enter failed: ... srpgstudio: IScriptMapInfo.custom
+is Open (SATD-srpgstudio-map-info); the installed start map is record index 1
+(25x18, name "OP", sortie positions 0, sub-lists [4, 4, 1, 1, 0, 0], end 0x4587ac) ...
 ```
 
-The line references above are measured: the two reads sit at
+The line references above are measured: the two size reads sit at
 `singleton\singleton-currentmap.js:15/16`, three lines below the `:12/13` the
 earlier table and the refusal used to cite (`:12` is `MapLayer.resetMapLayer`),
-so both are corrected here.
+so both are corrected here. The save/date in the refusal is the `+0x28` word,
+the sortie-position count the loader copies `count*8` bytes for.
 
-Past that member the entry reads `getMapHeight` (same site), then finishes
-`prepareMap`: `prepareDivisionAreaArray` (pure JS, `getCol`/`getRow` from
-`root.getGameAreaWidth`/`Height`), `MapLayer.prepareMapLayer`
+`custom` is the map's per-map extension object: the `OT_NGSortie` extension
+stores its `OT_NGSortie` and `OT_NGSortieList` keys on it, and the battle-result
+screen reads `this._map.custom.fog` (`:0x231e99` of the store). An empty object
+answer is not measured for this copy, so the member stays a named refusal rather
+than a guessed `null` that would make `custom.OT_NGSortie` throw on `null`.
+
+Past that member the entry finishes `prepareMap`: `prepareDivisionAreaArray`
+(pure JS, `getCol`/`getRow` from `root.getGameAreaWidth`/`Height`),
+`MapLayer.prepareMapLayer`
 (`UnitCounter`/`UnitRangePanel`/`MapChipLight`/`MarkingPanel`), then
 `MouseControl.prepareMouseControl` and `_checkMapBoundaryValue(true)` →
 `session.setMapBoundaryValue(1)` when `DataConfig.isMapEdgePassable()` is
@@ -2664,8 +2695,8 @@ layer 1 per frame. For scene 3 the first frame's whole drawing is:
 
 | Layer | Call | What it draws natively | Port state |
 | --- | --- | --- | --- |
-| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid` when the system setting is on) | the visible map chips through the layer's scroll/cursor state | `drawMapSet`/`drawMapGrid` are declared no-draw members (`session_draw_no_map`): the native drawing is not decoded |
-| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light | `drawUnitSet` is a declared no-draw member; the marking/range panels need the unit tables |
+| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state | `drawMapSet`/`drawMapGrid` consume the native argument shape and record no operation: the record's two `width*height*4` cell arrays are walked and discarded and the chip graphics set lives in the pool (`session_draw_no_map`'s table names both) |
+| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light | `drawUnitSet` records no operation; an empty unit list is the native empty state, and the marking/range panels need the unit tables |
 | 1 | `root.drawAsyncEventData` (`0x426810`) | the screen effect and the async event list | `Handled` with no output (ADR 0105: the fade has no `Visual` variant) |
 
 `BattleSetupScene.setSceneData` calls `SceneManager.setEffectAllRange(true)`
@@ -2681,7 +2712,7 @@ The tables in front of a drawn frame, named:
 
 | Table | Evidence | Members the entry/frame reads |
 | --- | --- | --- |
-| The map object's script interface (`IScriptMapInfo`) | record class `0x190`, ctor `0x47F270`, vtable `0x4E1350`; the interface wrapper is unidentified | `getMapWidth`, `getMapHeight`, `isBattleSetupScreenDisplayable`, `isMapScroll`, `getId`, `getName`, `getForceSortieCount` (+ the unit sites' `getShopDataList`, `getLocalSwitchTable`, `getSortieMaxCount`) |
+| The map object's script interface (`IScriptMapInfo`) | record class `0x190`, ctor `0x47F270`, vtable `0x4E1350`, wrapper `0x4DEFF8` (the `+0x30C` cache `0x480260` builds) | answered from record cells: `getMapWidth`/`getMapHeight`, `getId`, `getName`, `getMapName`, `getChapterNumber`, `getSortieMaxCount`, `getSortiePosX`/`getSortiePosY`, `getMapType`, `isBattleSetupScreenDisplayable`, `isMapScroll`; still named: `custom`, `getForceSortieCount`, `getShopDataList`, `getLocalSwitchTable` (`SATD-srpgstudio-map-info`) |
 | The map chip draw path | `session.drawMapSet`/`drawMapGrid`/`drawUnitSet` (`0x428...` handlers unread); the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`) are walked and discarded, and the chip asset set lives in the pool | the layer's scroll origin, the chip index per cell, the chip graphics |
 | The session's unit/player tables | the session interface built at `0x409F3F` | `setStartEndType`, `setMapBoundaryValue`, `getOpeningEventList`, `joinGuestUnit`, `PlayerList`/`SortieSetting` behind `FilterControl` |
 | The screen effect's drawing | `setEffectAllRange(true)` → alpha 255 / range `ALL`; the drawing sits in `0x426810` | the effect colour, its range, the per-frame fill |
@@ -2691,9 +2722,9 @@ Two measurements for the next leaf:
 - The map object's own `+0x20`/`+0x24` are its dimensions, not only the record
   stream's fields: `0x445B50` reads `[0x502FB4]+0x264` (the current map), bounds
   an index by `[+0x24] * [+0x20]` (`imul ecx, dword ptr [eax+0x20]`) and then
-  indexes a `0x24`-byte element array at `[+4]` → `[+4]` by `index*0x24`. So a
-  `getMapWidth` that answers anything but that cell would disagree with the
-  engine's own bound check.
+  indexes a `0x24`-byte element array at `[+4]` → `[+4]` by `index*0x24`. The
+  two answered getters read those same cells, so they agree with the engine's
+  own bound check by construction (`map_info_member`).
 - The three "field getter" sites near it (`0x445C43`, `0x445C93`, `0x445F93`)
   are **not** map getters: each sits inside a function that switches on
   `[ecx+0x10]` (a type word) and then reads `[ecx+4]`, `[ecx+8]` or `[ecx+0xC]`
@@ -2731,7 +2762,7 @@ layout list is the next text source behind the command labels.
 - Retail: `tests/title.rs`
   `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup` —
   two Enter presses, stop at `ScriptCall_Enter` /
-  `IScriptMapInfo.getMapWidth`, `battle_setup_scene=3`,
+  `IScriptMapInfo.custom`, `battle_setup_scene=3`,
   `battle_setup_installed_map={"index":1,"width":25,"height":18,"name":"OP"}`.
 - Retail: `srpg_title_real_copy_enter_draws_the_transition_fill` keeps
   `title_enter_frames=91` and the 26-step fill ramp.
@@ -2739,14 +2770,17 @@ layout list is the next text source behind the command labels.
   `textui_records=42`, `ui_records=30`, `project_text_chars=41`,
   `textui_chars=356`, `setupcommand_title` and `sortie_panel` resolve.
 - Synthetic: `tests/host_api.rs`
-  `srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads` — the
-  eight member names the entry and its frames read (plus one unlisted name)
-  each refuse through the same trap and name the record.
+  `srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads` —
+  every answered member returns its recorded cell (including the `-1` outside
+  `0..+0x28`) and an undecoded member names `SATD-srpgstudio-map-info`; plus
+  `srpg_session_draw_members_take_the_native_argument_shapes` for the three draw
+  entries' argument shapes.
 
 ### What stays open
 
-The map object's script interface, the map chip draw path, the session's
-unit/player tables and the screen effect's drawing
+The map object's custom object and its other unread members
+(`SATD-srpgstudio-map-info`), the map chip draw path, the session's unit/player
+tables and the screen effect's drawing
 (`SATD-srpgstudio-battle-setup`). The rest-scene branch, the map-preparation
 caches `0x480260`/`0x480370` and the `getSceneBackgroundImage` reader stay as
 recorded.

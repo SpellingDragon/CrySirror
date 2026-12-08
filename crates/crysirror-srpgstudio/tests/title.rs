@@ -1166,17 +1166,18 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
                 "the retail path stopped on an unattributed member lookup: {stop}"
             );
             // The stop sits inside `ScriptCall_Enter` for scene 3: `newGame`
-            // installed the start map and the reset stack entered BATTLESETUP,
-            // whose first frame reads the map object's interface. A run that
-            // stopped anywhere else did not reach the scene the newGame branch
-            // selects.
+            // installed the start map and the reset stack entered BATTLESETUP;
+            // the size members answer, so the entry runs on to the map's custom
+            // object (`SortieSetting.isNGForceSortie`), which is not decoded. A
+            // run that stopped anywhere else did not reach the scene the
+            // newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("IScriptMapInfo.getMapWidth"),
-                "the BATTLESETUP first frame names the map interface it misses: {first}"
+                stop.contains("IScriptMapInfo.custom"),
+                "the BATTLESETUP entry names the map custom object it misses: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1191,9 +1192,10 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 ///
 /// The two facts the driver leaves behind are observable without a log line:
 /// the scene stack's top is 3 and `Session::installed_map` carries the retail
-/// record (`+8` index 1, `25x18`, name `OP`). The entry then stops at the map
-/// object's script interface, which is not decoded, so the run names that
-/// member instead of drawing a battle-setup frame from invented fields.
+/// record (`+8` index 1, `25x18`, name `OP`). The entry then answers the map's
+/// size cells and stops at the map's custom object, which is not decoded, so
+/// the run names that member instead of drawing a battle-setup frame from
+/// invented fields.
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1258,9 +1260,21 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
         stop.contains("ScriptCall_Enter"),
         "the stop is the BATTLESETUP entry: {first}"
     );
+    // The size members answer, so `CurrentMap.prepareMap` finishes and the
+    // entry reaches the sortie setting: `SortieSetting.isNGForceSortie`
+    // (`OT_NGSortie\MapNGSortie.js:130`) reads the map's custom object, whose
+    // record block is not decoded.
     anyhow::ensure!(
-        stop.contains("IScriptMapInfo.getMapWidth"),
-        "the BATTLESETUP first frame names the map interface it misses: {first}"
+        stop.contains("IScriptMapInfo.custom"),
+        "the BATTLESETUP entry stops at the map's custom object: {first}"
+    );
+    anyhow::ensure!(
+        stop.contains("record index 1") && stop.contains("25x18"),
+        "the stop names the installed record: {first}"
+    );
+    anyhow::ensure!(
+        stop.contains("SATD-srpgstudio-map-info"),
+        "the stop cites the map-info debt: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
