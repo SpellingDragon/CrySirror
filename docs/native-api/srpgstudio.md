@@ -2116,7 +2116,8 @@ code but not yet exercised by measured data, and `0x1FE`/`0x1F7`/`0x1FC`/`0x1F9`
 Appended by the class-`0` prefix leaf. Same copy (`game.exe` 1.316, `data.dts` tag
 `0x524`), read-only static evidence. Three advances in the earlier tables above
 were mispriced; this section replaces them. Record 1's class-`0` record now
-carries a measured end for its own fields and six of its nine tail lists.
+walks through its `+0x134` script and all nine of its own tail lists, so its
+field extent is measured up to `0xED4` and its tail extent up to `0x1058`.
 
 ### The prefix, with cursor `C` = the byte after the list index
 
