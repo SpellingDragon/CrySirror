@@ -666,8 +666,8 @@ Bishop BSXScript pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 
 
 — the named stop design §02.10.9.4 predicted (`#idea` is written by a night
 segment the flow does not reach). The 02.10.9 definition crossed to `L01_022`
-(6210) because its `0x0D` read `>` kept the label-20 branch unentered on ticks
-2–6; the runtime `<` runs it, and the same seven `L07_001` lines now lead to
+(6210) under its direction table (`0x0D` = `>`); the runtime `0x0D` = `<`
+selects a different branch, and the same seven `L07_001` lines now lead to
 `L02_000`. The anchor name is unchanged; the crossing evidence is the new
 first line (refrozen 2026-12-09, `docs/validation/bishop.md` carries the
 02.10.9-era note and is not rewritten here).

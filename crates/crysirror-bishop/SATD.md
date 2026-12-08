@@ -696,9 +696,9 @@ pool lines (36939–36945) → `L02_000`'s first line (8808, 「——那么，�
 8 lines and 421 notes, then stops at
 `Bishop BSXScript pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 `#idea` before any executed instruction wrote it (SATD-bishop-game-execution)`
 — the named stop design §02.10.9.4 predicted. The 02.10.9 definition crossed
-to `L01_022` (6210) because its `0x0D` read `>` kept the label-20 branch
-unentered on ticks 2–6; the runtime `<` runs it, and the seven `L07_001`
-lines now lead to `L02_000`. Synthetic anchors:
+to `L01_022` (6210) under its direction table (`0x0D` = `>`); the runtime
+`0x0D` = `<` selects a different branch, and the seven `L07_001` lines now
+lead to `L02_000`. Synthetic anchors:
 `bishop_game_execution_advances_the_main_loop`,
 `bishop_game_execution_defines_unread_operators`,
 `bishop_game_execution_true_jump_consumes_the_condition`,
