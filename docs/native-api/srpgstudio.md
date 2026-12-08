@@ -1971,3 +1971,137 @@ answer records or `newGame` can read start map `1`.
   `0x194`, `0x2710`, `0xD3`, `0x9CC`).
 - The two lazy record tables `0x480260`/`0x480370` and `0x45C040`'s seven
   pointers; the rest-scene branch (`+0x56FA8` = 2).
+
+## The map record's tail: `0x47FEDC` and the record classes it calls (2026-12-08)
+
+Appended by the map-list tail leaf. Same copy (`game.exe` 1.316, `data.dts` tag
+`0x524`), read-only static evidence; addresses are virtual addresses (image base
+`0x400000`). The tail's **list run is now read end to end**; the walk still does
+not reach record 2, and the open point is named at the end.
+
+### Every record starts with its list index
+
+`0x48F120` stores the record's `u32` list index at `+8` **before** calling the
+class's `load` (`0x48F191`..`0x48F19F`), so a record's stream is
+`u32 index` then the class fields. The previous round's sub-list and tail counts
+were priced without that word; the retail record 1's six-list run (`0xA30`..
+`0xA9E`) and its tail are therefore unaffected, but the class-`0` and `0x191`
+lists are not: `+0x254` and the class-`0` list inside `0x191` carry one record
+each once the index is counted.
+
+### The tail run (`0x47FEDC`, player path)
+
+`0x47FD98`..`0x47FEDC` is the editor branch: it copies `+0x22C`..`+0x304` from
+the sibling record `0x45A730(record+8)` when `[0x510554]` is set and its `+0x34`
+is non-zero, and a player run jumps straight to `0x47FEDC`. In order:
+
+| # | Class | Cell | Code |
+| ---: | ---: | --- | --- |
+| 1 | `0` | `+0x22C` | `0x47FEDC`..`0x47FEE6` |
+| 2 | `0` | `+0x234` | `0x47FEEB`..`0x47FEF5` |
+| 3 | `0` | `+0x298` | `0x47FF09`..`0x47FF13` (tag `>= 0x3EE`; the gate's `jl` arm replaces `+0x294`, not `+0x298`) |
+| 4..9 | `0x1F4` ×6 | `+0x238`, `+0x23C`, `+0x240`, `+0x244`, `+0x248`, `+0x24C` | `0x47FF37`..`0x47FF9E` |
+| 10 | `0x192` | `+0x250` | `0x47FFA3`..`0x47FFB0` |
+| 11 | `0` | `+0x254` | `0x47FFB5`..`0x47FFBF` |
+| 12 | — | `+0x258` | one inline word, `0x47FFC4`..`0x47FFDF` |
+| 13 | `0x191` | `+0x25C` | `0x47FFCF`..`0x47FFE3` |
+| 14 | — | `+0x264` | inline `0x4834B0`, `0x47FFEB`..`0x47FFF2` |
+| 15 | `0x197` | `+0x27C` | `0x47FFF7`..`0x480004` |
+| 16 | `0xD6` | `+0x288` | `0x480018`..`0x480025` (tag `>= 0x404`) |
+| 17 | `0x9C6` | `+0x2A0` | `0x480039`..`0x480059` (tag `>= 0x48A`) |
+
+Entry 17's **count word is also the field source**: `+0x29C` is its low `u16`
+(`0x48005C`), and its high `u16`, at tag `>= 0x4FD`, gates the `0x483F60` block
+at `+0x2A4` (`0x48005F`..`0x480080`). There is no register-passed class in this
+run: every `0x48F120` call pushes an immediate, and the only non-immediate class
+in the tail is the container rebuild `0x45D7C0` inside the two `0x3EE` gate arms.
+
+### The inline blocks
+
+| Routine | Reads | Source |
+| --- | --- | --- |
+| `0x4834B0` (`+0x264`) | four words, one skipped word, tag `>= 0x43D` one word, one `0x195` list | `0x4834BA`..`0x483525` |
+| `0x483A10` (`+0xC` of a `0` record) | nine words, one skipped word, tag `>= 0x418` two words = `0x30` bytes | `0x483A1A`..`0x483AF7` |
+| `0x483B50` (`+0xB0` of a `0` record) | one word; **only when it is zero** an `0x2C`-byte block follows (eleven words); non-zero leaves the target zeroed | `0x483B73`..`0x483C84` |
+| `0x483F60` (`+0x2A4`) | tag `>= 0x418` `0x30` bytes, then `0x4747C0` copies `0x30` more at tag `>= 0x4F9`, then tag `>= 0x41B` one word | `0x483F60`..`0x484001` |
+| `0x48A800` (a `0x300`-byte object) | one **flags** word, then only the bits set read anything (bit 0: one word + one `0x9C6` list, bit 1 …); zero flags read nothing else | `0x48A81B`..`0x48AEAC` |
+
+### The class-`0` record (`0x475940`, vtable `0x4E1800` slot 2)
+
+Player path (`[0x510554]` null), in read order; `C` is the cursor after the
+index:
+
+1. `+0x48`, `+0x4C`, `+0x50`, `+0x54` — four words.
+2. Skip one word, copy `0x50` bytes from `C+0x10` (the `+0x58` block).
+3. Copy `0x28` bytes from `C+0x60`, then skip `0x28`, and read two words
+   (`+0x104`/`+0x108`) at `C+0x88`.
+4. Skip `8`; `+0xA8`; `+0xAC`; `+0xDC`; `+0xE4`; one skipped word.
+5. Tag `>= 0x429` one word into `+0xE8` (else `-1`); tag `>= 0x46B` one word
+   into `+0xEC` (else `0`).
+6. `+0xE0`, then `+0xF0`/`+0xF4`, `+0xF8`/`+0xFC`, `+0x100`, `+0x38`/`+0x3C`
+   with the `0x475B41` advances.
+7. Two texts `+0x40`/`+0x44`.
+8. Ten words: `+0x168`, `+0x16C`, `+0x178`, `+0x17C`, `+0x180`, `+0x184`,
+   `+0x18C`, `+0x170`, `+0x174`, `+0x190`, then one skipped word.
+9. `0x483A10` at `+0xC`, `0x483B50` at `+0xB0`, a text `+0x134`, one `0x9C6`
+   list `+0x144`, then `0xD3` → `+0x148`, `0x9CC` → `+0x150`, `0x9C6` →
+   `+0x154`, `0x1F4` → `+0x13C`, `0x194` → `+0x138`, `0x9C6` → `+0x140`.
+
+The twenty-entry id table and the `0x2710` list at `0x475E80`/`0x475EF8` are
+inside the editor arm, so a player run never reads them.
+
+### The sub-record classes
+
+| Class | Load | Reads |
+| ---: | --- | --- |
+| `0x9C6` | `0x47DDF0` | one word |
+| `0xD6` | `0x47DAF0` | one word; tag `>= 0x462` one `0x195` list |
+| `0x195` | `0x482120` | two words; tag `>= 0x43D` one word + one `0x9C6` list; tag `>= 0x4F3` one `0x1FE` list |
+| `0x197` | `0x47D3C0` | two words |
+| `0x191` | `0x482030` | one `0` list |
+| `0x192` | `0x482730` | two words + one `0x193` list |
+| `0x193` | `0x4827A0` | five words, one skipped word, tag `>= 0x446` one word, two words, and when the second is non-zero one `0x48A800` block (tag `>= 0x432`) |
+| `0x194` | `0x482E00` | two words, and when the second is non-zero one `0x48A800` block, then one word |
+| `0x1F4` | `0x489A20` | the type word, one word `+0x5C`, the type's body, two words `+0x50`/`+0x54`, one `0x1F5` list `+0x4C`, one text `+0x58`, two words `+0x10`/`+0x14`, the name `+0x18`, the description `+0x1C` |
+| `0x1F5` | `0x48A760` | one condition word; when set one `0x48A800` block; one `0x1F6` list `+0xC` |
+| `0x1F6` | `0x4856D0` | the type word `+0xC`, one word, a text `+0x20` when that word's high half is `1`, `+0x10` = its low half, one word `+0x14` (when set one `0x48A800` block), one word into the command object's `+8`, then that command class's own `load` (`0x4857E0`) |
+
+`0x1F4` type bodies: type `0` three words into the `+0x24` object, skip one,
+`0x14` bytes, the embedded `0xD6` at `+0x38` loading its `0x195` list
+(`0x489BDD`), then two words, skip `8` + one word, a counted blob (`u32 n` then
+`n` bytes), tag `>= 0x3F7` two words, tag `>= 0x4D2` three words; types `1`,
+`4`, `5` no body; type `2` three words, tag `>= 0x3F7` one word, tag `>= 0x42D`
+one word; type `3` three words, tag `>= 0x3F6` a text, tag `>= 0x469` a text;
+type `6` one word; type `7` tag `>= 0x406` `0x20` bytes; type `9` tag `>= 0x455`
+`0x1C` bytes; type `12` one word, `-1` leaves the defaults, otherwise `0x18`
+bytes.
+
+### Measured on this copy (record 1, index 149)
+
+| Offset | Fact |
+| --- | --- |
+| `0xA30` | the six record lists, decoded: `3/3/1/0/0/0`, ending at `0xA9E` |
+| `0xA9E` | the tail: three empty class-`0` lists, then the six `0x1F4` counts `0/0/0/1/0/0` |
+| `0xAB6` | the one event's list: record at `0xABA`, index `0` |
+| `0xABE` | the event's type `4` and its `+0x5C` word `1` |
+| `0xAC6` | two zero words, then the page list at `0xACE` (count `1`) |
+| `0xAD2` | the page: index `0`, condition `0`, command list at `0xADA` (count `1`) |
+| `0xADE` | the command: index `0`, type `0x579`, second word `1`, `+0x14` `0`, object id `0` |
+| `0xAF2` | the `0x579` load (`0x486B80`: three words), ending at `0xAFE` |
+| `0xAFE` | the event's `+0x58` text (empty), two words `0`/`0x20000` at `0xB02`/`0xB06` |
+| `0xB0A` | the event's name `新規イベント` (`0x0E` bytes at `0xB0E`..`0xB1C`), description empty, event ends `0xB20` |
+| `0xB20` | the `0x1F4` lists 5/6 empty; `0x192` `0`; class-`0` `0`; the inline word `0` |
+| `0xB34` | `0x191` = 1: one `0` list at `0xB3C` = 1, so one class-`0` record at `0xB40` |
+| `0xB54` | the class-`0` record's `0x50`-byte block is the `-1` run `0xB70`..`0xBA4`, its `0x28`-byte block sits at `0xBA4` |
+
+### What stays open
+
+The class-`0` record at `0xB40` is record 1's last construct, and its prefix is
+not exactly priced yet: the tag-gated word lands at `0xBEA`, two bytes off the
+four-byte grid every other read uses, and walking the record to its `+0x134`
+text reaches `0xCF2` on a `6,881,390`-byte length. One advance in step 3..6 above
+is therefore still mispriced, and **record 1 has no measured end**; until it does
+the `169`-record walk cannot start and `getMapList` answers no records.
+`0x1F4` type `0`'s counted blob and the `0x4D2`/`0x3F7` blocks are read from the
+code but not yet exercised by measured data, and `0x1FE`/`0x1F7`/`0x1FC`/`0x1F9`
+(`0x48A800`'s bit arms) are unread.
