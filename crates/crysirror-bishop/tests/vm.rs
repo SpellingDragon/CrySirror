@@ -5425,6 +5425,111 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
     assert!(!machine.game_execution());
 }
 
+/// Anchor (α⁺, 02.10.9): the true jump `0x05` branches on the comparison it
+/// consumes, and the condition does not survive into the next jump — the
+/// timer form clears it, so a following `0x06` is refused by name.
+#[test]
+fn bishop_game_execution_true_jump_consumes_the_condition() {
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 1)); // #time = 1
+    code.extend(compare18(0x11, 1, 1)); // #time == 1
+    let true_jump = code.len();
+    code.extend([0x05, 0, 0, 0, 0]); // true jump -> taken
+    code.push(0x00); // the fall-through the true branch must skip
+    let taken = code.len();
+    code.extend(unary12(0x1B, 3, 1, 1)); // timer: 1 -> 2, clears the condition
+    let stale_jump = code.len();
+    code.extend([0x06, 0, 0, 0, 0]); // no pending condition left
+    code[true_jump + 1..true_jump + 5].copy_from_slice(&(taken as u32).to_le_bytes());
+    code[stale_jump + 1..stale_jump + 5].copy_from_slice(&(taken as u32).to_le_bytes());
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the stale jump has no pending condition"),
+    );
+    assert!(
+        text.contains("no pending comparison condition"),
+        "the 0x05 branch was taken and the timer cleared the condition: {text}"
+    );
+    assert_eq!(
+        machine.script_variable(1),
+        Some(ScriptValue::Integer(2)),
+        "the true branch reached the timer form and skipped the 0x00 fall-through"
+    );
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("comparison 0x11")),
+        "{:?}",
+        machine.execution_notes()
+    );
+}
+
+/// Anchor (α⁻, 02.10.9): an unwritten script variable is refused by name at
+/// both the comparison and the timer form — the rewrite never treats unset as
+/// zero (design §02.10.9.2).
+#[test]
+fn bishop_game_execution_unset_variable_fails_by_name() {
+    // A comparison over a variable no executed instruction wrote.
+    let mut code = marker(0);
+    code.extend(compare18(0x11, 1, 1)); // #time == 1, never written
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the comparison over an unset variable is refused"),
+    );
+    assert!(text.contains("script variable 1 `#time`"), "{text}");
+    assert!(
+        text.contains("before any executed instruction wrote it"),
+        "{text}"
+    );
+    assert!(
+        text.contains("does not treat an unset variable as zero"),
+        "{text}"
+    );
+    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+
+    // The timer form over the same unwritten variable.
+    let mut code = marker(0);
+    code.extend(unary12(0x1B, 3, 1, 1));
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the timer form over an unset variable is refused"),
+    );
+    assert!(text.contains("script variable 1 `#time`"), "{text}");
+    assert!(
+        text.contains("before any executed instruction wrote it"),
+        "{text}"
+    );
+    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+}
+
 /// Read-only retail evidence for the 02.10.9 arc: `BISHOP_CENSUS_GAME` names
 /// the installed copy, the real `boot.lua` chain reaches the title handoff,
 /// and starting at `prologue` under the declared table crosses `main` →
@@ -5563,9 +5668,18 @@ fn bishop_retail_game_flow_crosses_a_scene() {
         host.now += 16;
         farther += 1;
     }
+    // The gate's own record: every displayed line with its label and pool
+    // index, the declared-semantics notes, then the farthest stop's text.
+    for (label, index, text) in &lines {
+        println!("retail_line={label} pool:{index} {text}");
+    }
+    for note in machine.execution_notes() {
+        println!("retail_note={note}");
+    }
     println!(
-        "retail_game_flow=lines:{} stop:{}",
+        "retail_game_flow=lines:{} notes:{} stop:{}",
         lines.len(),
+        machine.execution_notes().len(),
         stop.as_deref().unwrap_or("<none>")
     );
 }
