@@ -402,20 +402,20 @@ The capability mapping is per route:
 | `trans` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a8; handler RVA 0x172830; reads `type`/`time`/`rule`/`vague`/`input` only | adapter VM state: the request record (`Transition`, `[engine+0x3604]`); only the instant form arms `[engine+0xacc]` (0x17295c) and yields, the timed forms return to the stream | Dispatched | the pixel transition has no shared surface (`SATD-artemis-screen-transition`); the `input="2"` engine-byte gate is refused by name (`SATD-artemis-wait-predicates`) |
 | `takess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b0 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `savess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b8 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
-| `splay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c0 | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
-| `sfadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c8 | — | Fails visibly (Open) | volume unit and fade curve not established |
-| `sfadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75d0 | — | Fails visibly (Open) | volume unit and fade curve not established |
+| `splay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c0; handler RVA 0x173bd0; reads `file`/`loop`/`gain`/`pan`/`buffer`/`time` only | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | `buffer` has no shared decoder counterpart; the loader's use of it is not isolated (`SATD-artemis-audio-record`) |
+| `sfadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c8 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sfadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75d0 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
 | `sstop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75dc | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
-| `sxfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75e4 | — | Fails visibly (Open) | volume unit and fade curve not established |
-| `sfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75ec | — | Fails visibly (Open) | volume unit and fade curve not established |
-| `span` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75f4 | — | Fails visibly (Open) | pan has no shared channel property |
-| `seplay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75fc | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
-| `sefadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7604 | — | Fails visibly (Open) | volume unit and fade curve not established |
-| `sefadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7610 | — | Fails visibly (Open) | volume unit and fade curve not established |
+| `sxfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75e4 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75ec | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `span` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75f4; handler RVA 0x174f30; reads `pan`/`time` only | `AudioRequest::SetPan` on the BGM channel, submitted after the `splay` publication | Dispatched | — |
+| `seplay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75fc; handler RVA 0x175280; reads `file`/`loop`/`gain`/`buffer`/`id`/`skippable` | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | `id`/`skippable` have no shared counterpart and fail by name (`SATD-artemis-audio-record`) |
+| `sefadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7604 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sefadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7610 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
 | `sestop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d761c | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
-| `sefade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7624 | — | Fails visibly (Open) | volume unit and fade curve not established |
-| `sepan` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d762c | — | Fails visibly (Open) | pan has no shared channel property |
-| `voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7634 | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
+| `sefade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7624 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sepan` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d762c | — | Fails visibly (Open) | the native SE record is id-keyed; the shared pan targets a channel, and no shared SE registry exists (`SATD-artemis-audio-record`) |
+| `voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7634; handler RVA 0x176de0, which delegates to `seplay` (0x576e17) with the same map | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | shares `seplay`'s `id`/`skippable` gap |
 | `/voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d763c | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
 | `video` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7644 | — | Refused visibly | video frame presentation has no shared decoder frame path |
 | `vibrate` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d764c | — | Refused visibly | device vibration outside the host contract |
@@ -762,6 +762,58 @@ duration is the retail framework's own queued `eqwait{time=p.wait or 1}`
 surface can pace the composite (`SATD-artemis-screen-transition`). The
 `input="2"` gate fails by name (`SATD-artemis-wait-predicates`), and the
 status-13 skip is unreachable here because the adapter never writes 13.
+
+### Sound records (`splay`, `span`, batch 8)
+
+`splay` (RVA 0x173bd0; `push 0x7d89c0` at 0x14c370 and `mov edx, 0x573bd0` at
+0x14c39a) builds six literals and reads them through the tag map at
+`[tag+0x1c]` (0x52bd10 presence find, 0x582730 value fetch): `loop`
+(0x7d8a60), `buffer` (0x7d5470), `file` (0x7d8a68), `gain` (0x7ded60), `pan`
+(0x7ded68) and `time` (0x7de434). It reads no `vol`.
+
+| field | native read | unit and default |
+| --- | --- | --- |
+| `file` | 0x582730, then the loader 0x614230 | pack name; a miss takes the Shift-JIS "file not found or unsupported" literal (0x7dea24, 0x556a10) |
+| `loop` | presence find, then a text compare with `"0"` (0x4aa770 against 0x7d7f1c) | absent loops; only the exact text `"0"` clears it, every other text keeps looping |
+| `gain` | `atoi` 0x6cbcef → 0x53d080 | 0..1000 per-mille, 1000 = unity, which is the range `sound_gain` answers (`system/media/sound.lua:125-133`); absent keeps the loader default |
+| `pan` | `atoi` → 0x53d210 | -1000..1000 with 0 centred, the range `sound_pan` answers (`...:99-122`); absent keeps the centre |
+| `buffer` | `atoi` → third argument of the loader 0x614230 | integer, default 0; the loader's use of it is not isolated |
+| `time` | `atoi` → third argument of the play call 0x6146c0 | milliseconds, default 0; the fade the playback starts with |
+
+`gain` and `pan` are installed only when the key is present, so an absent key
+keeps the loader default instead of an adapter-invented zero. The fourth
+argument of 0x6146c0 is the loop byte; the 0x174291 tail stores it on the
+window object (`[engine+0x74]+0x44`) only when the handler's third parameter
+byte is 0. The debug-skip cell `[engine+0x33d0]` is tested first (0x173d47) and
+returns before any sound load.
+
+`span` (RVA 0x174f30; `push 0x7d89f4` at 0x14c5d4 and `mov edx, 0x574f30` at
+0x14c5f5) reads `time` (0x7de434) and `pan` (0x7ded68) and calls the same
+0x53d210 setter on the handle the last `splay` stored at `[engine+0x3958]`,
+with `time` as the fade. Its `pan` fetch has no presence test, so an absent key
+would be `atoi("") = 0`, i.e. hard left; the adapter requires the key instead
+of reproducing that default.
+
+`seplay` (RVA 0x175280) reads the same `loop`/`buffer`/`file`/`gain` and adds
+`id` (0x7de38c) and `skippable` (0x7ded6c). It has no `pan` and no `time`
+literal, so the `time` the wrapper passes (`system/media/sound.lua:91`) is
+transport. `voice` (RVA 0x176de0) delegates to it (0x576e17) with the same map.
+`sfadein` (RVA 0x174490) carries the full `splay` record, but the fade family
+itself stays Open on its curve (`SATD-artemis-audio-record`).
+
+**Mapping.** The adapter feeds `gain/1000` into `AudioParameters.gain` and
+`(pan+1000)/2000` into `AudioParameters.pan` (0.5 centred), `loop` into
+`looping`, `time` into `fade_ms`. `span` becomes `AudioRequest::SetPan` with
+`time` as `fade_ms`; because the shared setter is a no-op on a channel with no
+playing voice, a pan that arrives while the `splay` is still preparing is
+submitted once the publication is ready, which keeps the native play-then-pan
+order.
+
+**Behaviour evidence (2026-12-08, gated real boot).** With the native record
+accepted, the stop at `title_windows:36` (item 747, `splay gain="1000"` outside
+`["file", "loop", "vol"]`) is gone and the title stream runs out:
+`boot_passed_if=title1_next2:90:halted`, `141 passed; 0 failed` including the 14
+gated probes.
 
 ### Queued commands and the `calllua` vocabulary (batch 7)
 

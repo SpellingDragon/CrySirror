@@ -494,3 +494,89 @@ boot_passed_if=title_windows:36:error:queued tag (label `title_windows`, item 74
   `title_click` → `title_start(1)`（`title.lua:122-153`、`291-309`）仍未触达。
 - **title 是否可点：未证**。本批把墙从 `uitrans` 挪到音频记录，标题容器仍未走到稳态
   `[stop]`（`ui.asb` 项 233）。§9 ❓1（状态 3 的复位点）仍开放。
+
+## 13. 落地记录（batch 11，2026-12-08）
+
+### 13.1 原生契约：`splay` 与 `span`
+
+`splay`（handler RVA 0x173bd0，`push 0x7d89c0`@0x14c370、`mov edx, 0x573bd0`@0x14c39a）
+只读六个字段，字段名由 `push` 的字面量确定：`loop`(0x7d8a60)、`buffer`(0x7d5470)、
+`file`(0x7d8a68)、`gain`(0x7ded60)、`pan`(0x7ded68)、`time`(0x7de434)。没有 `vol`。
+
+| 字段 | 原生读法 | 单位与缺省 |
+| --- | --- | --- |
+| `file` | 0x582730 取值 → 装载器 0x614230 | 包内名；未命中走 Shift-JIS「ファイルは見つからないか、対応形式です。」（0x7dea24，0x556a10） |
+| `loop` | 有值后按文本与 `"0"` 比较（0x4aa770 / 0x7d7f1c） | 缺省即循环；只有精确文本 `"0"` 关循环，其它文本仍循环 |
+| `gain` | `atoi`(0x6cbcef) → 0x53d080 | 0..1000 千分比，1000=unity，即 `sound_gain` 的值域（`system/media/sound.lua:125-133`）；缺省保留装载默认 |
+| `pan` | `atoi` → 0x53d210 | -1000..1000，0 居中，即 `sound_pan` 的值域（`...:99-122`）；缺省保留居中 |
+| `buffer` | `atoi` → 0x614230 第三参 | 整数，缺省 0；装载器内部用法未隔离 |
+| `time` | `atoi` → 播放调用 0x6146c0 第三参 | 毫秒，缺省 0；起播淡入时长 |
+
+`gain`/`pan` 只在键存在时下发给声音对象（0x53d080/0x53d210），缺键即装载默认值。
+0x6146c0 的第四参是循环字节，0x174291 的尾段在 handler 第三参字节为 0 时把它写进
+窗口对象 `[engine+0x74]+0x44`。调试跳过单元 `[engine+0x33d0]` 最先判（0x173d47），
+置位时任何声音装载都不发生。
+
+`span`（RVA 0x174f30，`push 0x7d89f4`@0x14c5d4、`mov edx, 0x574f30`@0x14c5f5）读
+`time`(0x7de434) 与 `pan`(0x7ded68)，对上一次 `splay` 存在 `[engine+0x3958]` 的句柄
+调用同一个 0x53d210，`time` 作淡入时长。`pan` 取值前没有存在性判断，缺键等于
+`atoi("")=0`，即硬左；适配器要求该键而不是复制这个默认。
+
+`seplay`（RVA 0x175280）读同一组 `loop`/`buffer`/`file`/`gain` 之外还读 `id`(0x7de38c)
+与 `skippable`(0x7ded6c)，无 `pan` 无 `time` 字面量——零售包装 `system/media/sound.lua:91`
+传的 `time` 是运输字段。`voice`（RVA 0x176de0）以同一张表转调 `seplay`（0x576e17）。
+`sfadein`（RVA 0x174490）携带完整 `splay` 记录，但淡变族仍停在曲线语义上。
+
+### 13.2 映射到共享音频
+
+- `gain/1000` → `AudioParameters.gain`（共享混音器按线性幅度乘样本，1=unity）；
+  `(pan+1000)/2000` → `AudioParameters.pan`（0..1，0.5 居中）；`loop` → `looping`；
+  `time` → `fade_ms`。
+- `span` → `AudioRequest::SetPan { channel: BGM, pan, fade_ms: time }`。共享 `SetPan`
+  对没有在播声音的通道是空操作，所以早于发布到达的 pan 挂在该 pending 记录上，
+  发布就绪后再提交，保持原生「先播后 pan」的顺序。
+- `buffer`、`seplay` 的 `id`/`skippable` 无共享对应物：`buffer` 接受并记 debug 日志，
+  `id`/`skippable` 留在词汇表之外按名拒绝（`SATD-artemis-audio-record`）。
+
+### 13.3 代码位置
+
+- `crates/crysirror-artemis/src/vm.rs`：`play_audio`（每标签词汇表）、`pan_audio`
+  （`span`）、`sound_gain`/`sound_pan` 换算、`Stage::Pan` 与 `PendingAudio::deferred_pan`。
+- `crates/crysirror-artemis/src/host_map.rs`：`SPLAY_HANDLER`/`SPLAY_ATTRIBUTES`、
+  `SEPLAY_HANDLER`/`SEPLAY_ATTRIBUTES`、`SPAN_HANDLER`/`SPAN_ATTRIBUTES`；`span` 行
+  改为 `Route::Audio`；淡变族理由改为「fade curve and fade-record semantics not
+  established」（音量单位已由本批确定）。
+
+### 13.4 测试钉住（`tests/vm.rs`）
+
+- `test_vm_splay_record_maps_gain_pan_loop_and_fade`：`gain=1000 pan=-1000 loop=0
+  time=250` 发布为 `gain=1.000 pan=0.000 loop=false fade=250`。
+- `test_vm_splay_record_defaults_to_unity_centre_loop_and_no_fade`：缺省为
+  unity/居中/循环/无淡入；`loop="00"` 不是 `"0"`，仍循环。
+- `test_vm_span_defers_pan_until_the_splay_voice_is_live`：`span pan=500 time=100`
+  在 `PlayResource` 之后提交为 `SetPan.0.pan=0.750.fade=100`。
+- `test_vm_sound_records_refuse_foreign_and_out_of_range_fields`：`vol=80` 按名出词汇表，
+  `gain=1001`、`pan=-1001` 按名越界，`span` 缺 `pan` 按名拒绝，`seplay id=3` 按名拒绝。
+- 四条新测连续运行 10 次均 `4 passed; 0 failed`。
+
+### 13.5 实测停点
+
+`ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> cargo test -p crysirror-artemis
+--release --`（2026-12-08，`141 passed; 0 failed`，`tests/vm.rs` 86 项含 14 个 gated
+探针）的 `boot_passed_if` 原文：
+
+```
+boot_passed_if=title1_next2:90:halted
+```
+
+读法：第 12.5 节的 `title_windows:36`（item 747）不再是停点，且**停点后移**到
+`title1_next2:90` 的自然 `[stop]`（`halted`）。音频记录不再是标题链的墙；`bgm_play`
+的 `splay`/`span` 成对通过，标题流跑到自身结尾。
+
+### 13.6 标题交互的实际状态：仍未交互
+
+- 本轮仍只跑 boot 探针，`HostServices` 不产生按键/点击，`title_click` →
+  `title_start(1)` 未触达；标题画面是否可点仍未证。
+- 遗留：`sfade`/`sfadein`/`sfadeout`/`sxfade`/`sefade*` 与 `sepan` 仍 Open；
+  `splay` 的 `buffer` 语义未隔离；`seplay` 的 `id`/`skippable` 无共享对应物。
+- §9 ❓1（状态 3 的复位点）仍开放。
