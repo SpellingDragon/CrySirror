@@ -2205,6 +2205,114 @@ fn artemis_used_surface_contract_complete() {
     }
 }
 
+/// The thirteen names the usage census reports as native gaps are framework
+/// functions, and the adapter owes them no native body.
+///
+/// Three claims are pinned here. First, no helper name is a native tag: the
+/// engine construct's literal table cannot push a name that is in no engine
+/// byte, and the table quotes the offsets its own names resolve at. Second,
+/// every native tag a helper's body reaches is `Handled`, so a helper cannot
+/// lose its dependency to an `Open` row. Third, the liveness split (ten live,
+/// two commented out, one undefined) is frozen: a site that comes back to life
+/// has to pass through this test.
+#[test]
+fn artemis_framework_helpers_are_lua_side() {
+    let names: Vec<&str> = host_map::FRAMEWORK_HELPERS
+        .iter()
+        .map(|helper| helper.name)
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "eqtag", "pushTag", "eqwait", "bgm_stop", "bgm_play", "allsound_stop", "gotoScript",
+            "del_cache", "menu_on", "mw_faceimage", "se_play", "system_se_play", "voice_play",
+        ],
+        "the census' helper set moved"
+    );
+
+    let mut live = 0;
+    let mut commented = 0;
+    let mut undefined = 0;
+    for helper in host_map::FRAMEWORK_HELPERS {
+        // Negative anchor: a helper is not a native tag. If one of these
+        // names ever enters the constructor table this fails, because the
+        // adapter would then owe it a native body.
+        assert!(
+            host_map::native_tag(helper.name).is_none(),
+            "`{}` is a native tag, not a framework helper",
+            helper.name
+        );
+        assert!(
+            helper.call_site.contains(".lua:"),
+            "`{}` cites no Lua call site: {}",
+            helper.name,
+            helper.call_site
+        );
+        match helper.liveness {
+            host_map::Liveness::Live => {
+                live += 1;
+                assert!(
+                    helper.definition.contains(".lua:"),
+                    "`{}` is live but names no definition: {}",
+                    helper.name,
+                    helper.definition
+                );
+            }
+            host_map::Liveness::Commented => {
+                commented += 1;
+                assert!(
+                    helper.definition == "(none)" || helper.definition.contains(".lua:"),
+                    "`{}` cites a definition it cannot have: {}",
+                    helper.name,
+                    helper.definition
+                );
+            }
+            host_map::Liveness::Undefined => {
+                undefined += 1;
+                assert_eq!(helper.definition, "(none)", "`{}`", helper.name);
+                assert!(
+                    helper.closure.is_empty(),
+                    "`{}` is undefined but claims a closure",
+                    helper.name
+                );
+            }
+        }
+        // A commented-out helper reaches nothing: its body never runs.
+        if helper.liveness == host_map::Liveness::Commented {
+            assert!(
+                helper.closure.is_empty(),
+                "`{}` is commented out but claims a closure",
+                helper.name
+            );
+        }
+        for dependency in helper.closure {
+            let row = host_map::native_tag(dependency)
+                .unwrap_or_else(|| panic!("`{}` reaches unknown tag `{dependency}`", helper.name));
+            assert_eq!(
+                row.route.state(),
+                State::Handled,
+                "`{}` reaches `{dependency}`, which is not Handled",
+                helper.name
+            );
+        }
+        assert!(!helper.note.is_empty(), "`{}` has no note", helper.name);
+    }
+    assert_eq!((live, commented, undefined), (10, 2, 1), "liveness split");
+
+    // The live census, when the installed title is at hand, must agree that
+    // none of these names is part of the native tag surface.
+    if let Some(root) = std::env::var_os("ARTEMIS_CENSUS_GAME") {
+        let pack = mount(std::path::Path::new(&root)).expect("the four volumes mount");
+        let census = crysirror_artemis::bindings::Census::run(&pack).expect("census");
+        for name in &names {
+            assert!(
+                !census.native_tags_used().contains(name),
+                "the live census reports `{name}` natively"
+            );
+        }
+    }
+}
+
 /// The six names both tables own are decided per name, with the native handler
 /// entry and the framework's own handler as evidence.
 ///

@@ -619,6 +619,41 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `random` | script usage only; the table omits it | Open: native random stream |
 | `debug` | `exe` 0x3d70a8 + script usage | Open: debug channel |
 
+### Framework helpers the usage census reads as tags (Ω batch, 2026-12-08)
+
+The usage census lexes `name {` as a command head, so a framework function called
+with table-call sugar (`eqtag{…}`, `bgm_play{…}`) lands in the "used but absent
+from the table" bucket. Thirteen names were reported that way. None of them is a
+native tag: a byte search of `启动程序.exe` finds no occurrence of any name, while
+the same search resolves the constructor's own literals exactly at the offsets
+the inventory quotes (`splay` 0x3d75c0, `sstop` 0x3d75dc, `lyrename` 0x3d7270).
+A name in no engine byte cannot be pushed at 0x148a70, so the adapter owes these
+no native body — the closure column is the body's own native dependency, and
+every name in it is a `Handled` row.
+
+| name | definition | native closure | liveness | what the body does |
+| --- | --- | --- | --- | --- |
+| `eqtag` | `system/adv/func.lua:9` | — | live (41) | `e:enqueueTag(p)`; the queued name is the caller's own table `[1]` |
+| `eqwait` | `system/adv/func.lua:465` | `wait` | live (6) | `wait(p, true)`; a bare number becomes `{time=…}`, `se` passes through |
+| `pushTag` | `system/adv/system.lua:412` | `jump` | live (16) | appends to `scr.tagstack`; `popTag` (system.lua:420) jumps to `system/script.asb` `poptagNN` |
+| `bgm_stop` | `system/media/bgm.lua:55` | `sstop` | live (7) | `sstop{time=…}` plus a deferred `sstop{time="0"}` when its wait is positive |
+| `bgm_play` | `system/media/bgm.lua:10` | `splay`, `sxfade`, `span` | live (5) | `sxfade` while another BGM is live, `splay` otherwise, then `span` |
+| `allsound_stop` | `system/media/sound.lua:36` | `sstop`, `sestop` | live (4) | `systemsound("stop")` fans out to BGM, one `sestop` per SE slot and per voice id |
+| `gotoScript` | `system/adv/mainloop.lua:63` | `jump`, `var`, `call` | live (4) | `readScript` then `jump` to `system/script.asb` `main`; the error arm writes `var` and `call`s `error` |
+| `se_play` | `system/media/se.lua:9` | `seplay` | live (1) | `csv.se` lookup, `:se/<file><soundext>`, `seplay(id, path, p)` |
+| `system_se_play` | `system/media/sysse.lua:5` | `seplay` | live (1) | `:sysse/<file><soundext>`, `seplay(900+no, path, p)`, rotating below `init.sysse_limit` |
+| `voice_play` | `system/media/voice.lua:34` | `seplay`, `setonsoundfinish`, `sefade` | live (1) | `seplay` then `eqtag{"setonsoundfinish", handler="calllua", function="voice_end"}`; a loop voice is faded with `sefade` |
+| `del_cache` | (none) | — | undefined (1) | `clear_memory` (cache.lua:254) calls `tags.del_cache(e, param)` with the handler's own `e`/`param`, which are not in that scope; no `function tags.del_cache` exists in the pack — a shipped defect, not a tag |
+| `menu_on` | (none) | — | commented (1) | the only occurrence is `--\t\ttags.menu_on(e)` (system.lua:242); the live siblings are `tags.menuon` (system.lua:180) and `menuoff` (system.lua:179) |
+| `mw_faceimage` | `system/extend/image_fg.lua:575` | — | commented (1) | its definition and its only call sit inside the `--[[ ]]` block at image_fg.lua:549-606 (`face_view`, `mw_face`, `mw_faceimage`, `mw_facedel`) |
+
+`host_map::FRAMEWORK_HELPERS` carries the same rows, and
+`artemis_framework_helpers_are_lua_side` pins them: no name may enter the native
+constructor table, every closure name must stay `Handled`, and the ten/two/one
+liveness split is frozen. The liveness column is a statement about the `.lua`
+corpus only; `.iet`/`.asb` records are read by `container_tags`, and none of the
+thirteen appears there.
+
 ### `if` / `elseif` and the `estimate` language (batch 5)
 
 `[if estimate="$t.load != 0"][load file="$t.load"][/if]`

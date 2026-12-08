@@ -1393,6 +1393,181 @@ pub const USED_SURFACE: &[UsedName] = &[
     UsedName { namespace: Namespace::Method, name: "debug", evidence: "exe 0x3d70a8; script usage only" },
 ];
 
+/// Whether the shipped corpus can reach one framework helper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Liveness {
+    /// A call site is live Lua.
+    Live,
+    /// Every call site sits in a `--` line comment or a `--[[ ]]` block.
+    Commented,
+    /// No `function` defines the name anywhere in the shipped Lua.
+    Undefined,
+}
+
+/// One name the retail Lua calls with table-call sugar (`name{…}`) that is a
+/// **framework function, not a native tag**.
+///
+/// The usage census lexes `name {` as a command head, so a `name{…}` call in a
+/// `.lua` file reads like a tag use and lands in the "absent from the table"
+/// bucket. The thirteen names here are framework functions, and the engine
+/// bytes say so: a plain byte search of `启动程序.exe` finds none of them,
+/// while the constructor's own literals resolve exactly at the offsets
+/// [`NATIVE_TAGS`] quotes (`splay` 0x3d75c0, `sstop` 0x3d75dc, `lyrename`
+/// 0x3d7270). A name that is in no engine byte cannot be pushed at
+/// 0x148a70, so the adapter owes these no native body.
+///
+/// What the adapter does owe is the closure: the native tags each body
+/// actually reaches. Every name in [`FrameworkHelper::closure`] is a
+/// `Handled` native entry, so a helper cannot lose its dependency to an
+/// `Open` row without failing `artemis_framework_helpers_are_lua_side`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameworkHelper {
+    pub name: &'static str,
+    /// `file:line` of the `function` that defines the name, or `"(none)"`.
+    pub definition: &'static str,
+    /// One shipped call site (`file:line`).
+    pub call_site: &'static str,
+    /// Native tags the body reaches, in dispatch order. Empty when none.
+    pub closure: &'static [&'static str],
+    pub liveness: Liveness,
+    /// What the body does, in one sentence.
+    pub note: &'static str,
+}
+
+/// The thirteen framework helpers the Ω census reported as native gaps.
+///
+/// Ordered by the census' descending use count.
+pub const FRAMEWORK_HELPERS: &[FrameworkHelper] = &[
+    FrameworkHelper {
+        name: "eqtag",
+        definition: "system/adv/func.lua:9 `function eqtag(p) e:enqueueTag(p) end`",
+        call_site: "system/adv/adv.lua:406",
+        closure: &[],
+        liveness: Liveness::Live,
+        note: "hands the caller's own table to `e:enqueueTag`; the queued name belongs to the \
+               caller, so the closure is whatever that table's `[1]` names",
+    },
+    FrameworkHelper {
+        name: "pushTag",
+        definition: "system/adv/system.lua:412 `function pushTag(p)`",
+        call_site: "system/adv/message.lua:18",
+        closure: &["jump"],
+        liveness: Liveness::Live,
+        note: "appends the table to `scr.tagstack`; the counterpart `popTag` (system.lua:420) \
+               jumps to `system/script.asb` label `poptagNN`, and `poptagsfunc` (system.lua:432) \
+               re-dispatches the popped entry through the `tag()` helper",
+    },
+    FrameworkHelper {
+        name: "eqwait",
+        definition: "system/adv/func.lua:465 `function eqwait(p) wait(p, true) end`",
+        call_site: "system/adv/autoskip.lua:251",
+        closure: &["wait"],
+        liveness: Liveness::Live,
+        note: "`wait(p, true)` (func.lua:447) normalises a bare number into `{time=…}`, keeps \
+               `se` untouched and sets `p[1]=\"wait\"` before the queue selector",
+    },
+    FrameworkHelper {
+        name: "bgm_stop",
+        definition: "system/media/bgm.lua:55 `function bgm_stop(p, flag)`",
+        call_site: "system/extra/bgm.lua:207",
+        closure: &["sstop"],
+        liveness: Liveness::Live,
+        note: "`e:tag{\"sstop\", time=…}` plus, when an unwatched `wait` is positive, \
+               `eqwait(time)` and a deferred `e:enqueueTag{\"sstop\", time=\"0\"}`",
+    },
+    FrameworkHelper {
+        name: "bgm_play",
+        definition: "system/media/bgm.lua:10 `function bgm_play(p)`",
+        call_site: "system/extra/bgm.lua:199",
+        closure: &["splay", "sxfade", "span"],
+        liveness: Liveness::Live,
+        note: "`sxfade` while another BGM is live and `splay` otherwise, then `span` for the \
+               position; the file comes from `csv.extra_bgm`",
+    },
+    FrameworkHelper {
+        name: "allsound_stop",
+        definition: "system/media/sound.lua:36 `function allsound_stop(p)`",
+        call_site: "system/adv/adv.lua:22",
+        closure: &["sstop", "sestop"],
+        liveness: Liveness::Live,
+        note: "`systemsound(\"stop\", time)` fans out to `bgm_stop` (`sstop`), `allse_stop` \
+               (one `sestop` per `init.se_limit` slot) and `voice_stopallex` (`sestop` per \
+               `csv.voice` id), then clears `scr.bgm`/`scr.se`",
+    },
+    FrameworkHelper {
+        name: "gotoScript",
+        definition: "system/adv/mainloop.lua:63 `function gotoScript(p)`",
+        call_site: "system/adv/mainloop.lua:85",
+        closure: &["jump", "var", "call"],
+        liveness: Liveness::Live,
+        note: "`readScript` then `jump` to `system/script.asb` label `main`; the error arm \
+               writes `var t.error` and `call` label `error`",
+    },
+    FrameworkHelper {
+        name: "del_cache",
+        definition: "(none)",
+        call_site: "system/adv/cache.lua:255",
+        closure: &[],
+        liveness: Liveness::Undefined,
+        note: "`clear_memory` (cache.lua:254) calls `tags.del_cache(e, param)` with the \
+               handler's own `e`/`param`, which are not in that scope, and no `function \
+               tags.del_cache` exists in the pack; the call is a shipped defect, not a tag",
+    },
+    FrameworkHelper {
+        name: "menu_on",
+        definition: "(none)",
+        call_site: "system/adv/system.lua:242",
+        closure: &[],
+        liveness: Liveness::Commented,
+        note: "the only occurrence is `--\t\ttags.menu_on(e)` inside the `exskip` arm; the \
+               live sibling is `tags.menuon` (system.lua:180) and `menuoff` (system.lua:179)",
+    },
+    FrameworkHelper {
+        name: "mw_faceimage",
+        definition: "system/extend/image_fg.lua:575 `function mw_faceimage(p)`",
+        call_site: "system/extend/image_fg.lua:562",
+        closure: &[],
+        liveness: Liveness::Commented,
+        note: "the definition and its only call both sit inside the `--[[ ]]` block that spans \
+               image_fg.lua:549-606 (`face_view`, `mw_face`, `mw_faceimage`, `mw_facedel`)",
+    },
+    FrameworkHelper {
+        name: "se_play",
+        definition: "system/media/se.lua:9 `function se_play(p)`",
+        call_site: "system/media/se.lua:101",
+        closure: &["seplay"],
+        liveness: Liveness::Live,
+        note: "resolves the file through `csv.se`, composes `:se/<file><soundext>` and calls \
+               `seplay(id, path, p)`; the id-keyed record stays in `scr.se`",
+    },
+    FrameworkHelper {
+        name: "system_se_play",
+        definition: "system/media/sysse.lua:5 `function system_se_play(p)`",
+        call_site: "system/media/sysse.lua:50",
+        closure: &["seplay"],
+        liveness: Liveness::Live,
+        note: "composes `:sysse/<file><soundext>` and calls `seplay(900+no, path, p)`, \
+               rotating `flg.sysseid` below `init.sysse_limit`",
+    },
+    FrameworkHelper {
+        name: "voice_play",
+        definition: "system/media/voice.lua:34 `function voice_play(p, flag)`",
+        call_site: "system/media/sysse.lua:92",
+        closure: &["seplay", "setonsoundfinish", "sefade"],
+        liveness: Liveness::Live,
+        note: "`seplay(getSEID(\"voice\", v.id), path, p)` then, for an ADV voice, \
+               `eqtag{\"setonsoundfinish\", handler=\"calllua\", function=\"voice_end\"}`; a \
+               live loop voice is faded with `sefade`",
+    },
+];
+
+/// Looks up one framework helper by the name the census reports.
+pub fn framework_helper(name: &str) -> Option<&'static FrameworkHelper> {
+    FRAMEWORK_HELPERS
+        .iter()
+        .find(|helper| helper.name == name)
+}
+
 /// One name that both the native catalogue and the Lua `tags.*` set own.
 ///
 /// The ruling is the framework's own: a script command whose name has a
