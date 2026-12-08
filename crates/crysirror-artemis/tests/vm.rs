@@ -4704,6 +4704,119 @@ fn artemis_container_face_still_loading_fails_by_name() {
     assert!(error.contains("container `m`"), "{error}");
 }
 
+/// A container face that is a pack path and was never passed to `fontinit`
+/// loads through the shared worker the way the native font cache opens it.
+///
+/// The retail framework resolves `csv.font`'s symbolic face through its `init`
+/// table before the tag (`system/init.lua:443` → `system/csv_windows.tbl:29`
+/// `font01 = "font/VL-Gothic-Regular.ttf"`), and the boot's first text is the
+/// `basefont.font01` warm-up in `system/adv/cache.lua:290-304`, with no
+/// `fontinit` anywhere in the pack's scripts. The draw opens the same pack
+/// entry, publishes the canonical alias the worker returned (never the raw
+/// path), and a second print reuses that binding instead of queueing another
+/// job.
+#[test]
+fn artemis_container_face_from_the_pack_loads_without_fontinit() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"basefont.font01\", layered=\"1\"}\n\
+         e:tag{\"font\", face=\"font/main.ttf\", size=\"12\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\"}\n\
+         e:tag{\"print\", data=\"　\"}\n\
+         e:tag{\"print\", data=\"x\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = host();
+
+    // The `[wt]` after the queue-building block spends the first frame while
+    // the queued tags wait; the draw then starts the face job and leaves the
+    // publication for the frame whose `poll_fonts` reads the receipt. The
+    // frame yields instead of publishing a raw path alias or waiting inside
+    // the draw.
+    assert_eq!(
+        machine
+            .step(&mut host, Default::default(), 256)
+            .expect("the queue-building frame"),
+        VmYield::WaitUntil(NOW)
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, Default::default(), 256)
+            .expect("the draw defers the face"),
+        VmYield::WaitUntil(NOW)
+    );
+    assert!(
+        !host
+            .log
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("submit.PutVisual.text:")),
+        "the draw published text before the face was published: {:?}",
+        host.log.calls()
+    );
+    assert_eq!(machine.layer_text("basefont.font01").unwrap().text(), "　");
+
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let texts: Vec<String> = host
+        .log
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("submit.PutVisual.text:"))
+        .collect();
+    let last = texts.last().expect("the container text was never published");
+    assert!(
+        last.contains("　x|__font/7/font/main.ttf|12|0,0,400,80"),
+        "the run does not carry the canonical alias the face job published: {last}"
+    );
+    assert!(
+        !last.contains("|font/main.ttf|"),
+        "the raw pack path reached the shared layer: {last}"
+    );
+    assert_eq!(
+        host.log
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "font_library.begin")
+            .count(),
+        1,
+        "the second print queued a duplicate face job: {:?}",
+        host.log.calls()
+    );
+    assert!(machine.pending_ruby().is_none());
+}
+
+/// A face that is neither a `fontinit` binding nor a pack entry keeps the
+/// named failure and now says both reasons: no binding and no pack path.
+#[test]
+fn artemis_container_face_absent_from_the_pack_fails_by_name() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"basefont.font01\", layered=\"1\"}\n\
+         e:tag{\"font\", face=\"font/missing.ttf\", size=\"12\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\"}\n\
+         e:tag{\"print\", data=\"x\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = host();
+    let error = drain_to_stop(&mut machine, &mut host);
+    assert!(
+        error.contains("face `font/missing.ttf` was never loaded through `fontinit` (loaded: none)"),
+        "{error}"
+    );
+    assert!(
+        error.contains("the pack cannot open it as a face path"),
+        "{error}"
+    );
+    assert!(
+        !host
+            .log
+            .calls()
+            .iter()
+            .any(|call| call.starts_with("submit.PutVisual.text:")),
+        "a missing face still published text: {:?}",
+        host.log.calls()
+    );
+}
+
 /// The native `wait` handler (0x15c480): the clock cell `[engine+0xacc]` takes
 /// `time + clock()`, `input=1` selects the click status 1 (the writer
 /// 0x1558a0 fires `onClickWaitIn`/`onClickWaitOut` on the transitions), the

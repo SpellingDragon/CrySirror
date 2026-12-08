@@ -992,6 +992,32 @@ struct PendingAudio {
     deferred_gain: Option<(f32, f32)>,
 }
 
+/// One font job still on the shared font worker.
+///
+/// `fontinit` starts a job and the message draw resolves its binding from
+/// [`Machine::fonts`] once [`Machine::poll_fonts`] reads the receipt.
+#[derive(Clone)]
+struct PendingFont {
+    job: FontJob,
+    /// The binding name the job was started under: the `fontinit` tag's
+    /// `name` (else its `file`), or the face path a message draw opened.
+    alias: String,
+    /// The job was started by a text draw from a container face that is a
+    /// pack path, not by `fontinit`. A draw that outruns a `fontinit` binding
+    /// keeps naming that binding as loading; a draw that outruns its own
+    /// face job defers the publication instead.
+    face: bool,
+}
+
+/// One message-text publication a draw left for the frame whose
+/// `poll_fonts` can hand back the face.
+struct DeferredText {
+    /// The tag that drew the text, for the retry's error locations.
+    tag: Tag,
+    /// The message container the text belongs to.
+    container: String,
+}
+
 /// One `var system="unixtime"` answer still on the host clock worker.
 ///
 /// The native body (0x17a88f) reads the CRT clock and writes the decimal
@@ -1457,15 +1483,19 @@ pub struct Machine {
     /// has no window-title surface (SATD-artemis-window-caption).
     caption: String,
     pending_audio: Vec<PendingAudio>,
-    pending_fonts: Vec<(FontJob, String)>,
+    pending_fonts: Vec<PendingFont>,
     /// A `var system="unixtime"` answer the host civil clock has not produced
     /// yet (`host_map::SystemValue::UnixSeconds`).
     pending_variable: Option<PendingVariable>,
     /// `fontinit` binding name (the tag's `name`, else its `file`) → the
     /// canonical library alias the worker published for it. The message
     /// record's `face` is the binding name; the shared `TextRun` only knows
-    /// the canonical alias.
+    /// the canonical alias. A container face that is a pack path instead of a
+    /// binding is bound here under the path itself (`publish_message_text`).
     fonts: BTreeMap<String, String>,
+    /// Message containers whose `TextRun` a draw had to leave for a later
+    /// frame because its face was still on the font worker.
+    deferred_text: BTreeMap<String, DeferredText>,
     /// Label of the executing item, used in failure locations.
     label: String,
     item_index: usize,
@@ -1558,6 +1588,7 @@ impl Machine {
             pending_fonts: Vec::new(),
             pending_variable: None,
             fonts: BTreeMap::new(),
+            deferred_text: BTreeMap::new(),
             label: "first".to_string(),
             item_index: 0,
             queued_index: 0,
@@ -1800,6 +1831,10 @@ impl Machine {
         self.drain_host_requests()?;
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
+        // A face a draw opened from a pack path binds here once the worker
+        // publishes it; the container's text is then published with the
+        // canonical alias the draw deferred.
+        self.retry_deferred_text(host)?;
         self.poll_pending_variable()?;
         // Input is pumped before the `halted` return for the same reason the
         // frame services are: status 3 parks the stream, not the engine, and a
@@ -1819,6 +1854,14 @@ impl Machine {
         self.pump_input()?;
         if let Some(yielded) = self.run_pump_tags(host, pending, budget)? {
             return Ok(yielded);
+        }
+        // A text publication a draw left for a later frame is waiting on the
+        // face job it started; hold the frame the same way a pending `var`
+        // sample does, so the text reaches the host before the next item (and
+        // before a `[stop]`) runs. The hold sits in front of the `halted`
+        // return because a parked machine's input handler can draw text too.
+        if !self.deferred_text.is_empty() {
+            return Ok(VmYield::WaitUntil(self.now));
         }
         // A script parked at `[stop]` (status 3) is not a stopped engine: the
         // native tick keeps sampling input, firing `onEnterFrame` and polling
@@ -2444,10 +2487,9 @@ impl Machine {
                 self.remove_layer(host, &tag)?;
                 Ok(None)
             }
-            "lyprop" => {
-                self.apply_layer_properties(host, &tag)?;
-                Ok(None)
-            }
+            "lyprop" => Ok(self
+                .apply_layer_properties(host, &tag)?
+                .then_some(VmYield::WaitUntil(self.now))),
             // The rename (0x168000) gives one node a second tree key.
             "lyrename" => {
                 self.rename_layer(&tag)?;
@@ -2500,10 +2542,9 @@ impl Machine {
                 self.close_tween_set(&tag)?;
                 Ok(None)
             }
-            "rt" => {
-                self.break_text_line(host, &tag)?;
-                Ok(None)
-            }
+            "rt" => Ok(self
+                .break_text_line(host, &tag)?
+                .then_some(VmYield::WaitUntil(self.now))),
             "lyevent" => {
                 self.register_layer_event(&tag)?;
                 Ok(None)
@@ -2634,18 +2675,16 @@ impl Machine {
             // The message text family: `print` (0x15ccb0), `ruby` (0x1618d0)
             // and `/ruby` (0x161a60) append to the current container's text
             // and publish it through the shared `TextRun` surface.
-            "print" => {
-                self.print_text(host, &tag)?;
-                Ok(None)
-            }
+            "print" => Ok(self
+                .print_text(host, &tag)?
+                .then_some(VmYield::WaitUntil(self.now))),
             "ruby" => {
                 self.open_ruby(&tag)?;
                 Ok(None)
             }
-            "/ruby" => {
-                self.close_ruby(host, &tag)?;
-                Ok(None)
-            }
+            "/ruby" => Ok(self
+                .close_ruby(host, &tag)?
+                .then_some(VmYield::WaitUntil(self.now))),
             "rp" => {
                 self.run_backlog_annotation(&tag)?;
                 Ok(None)
@@ -3073,10 +3112,14 @@ impl Machine {
     /// and the `TextRun` fields the same sheet names (`left`/`top`/`size`/
     /// `color`/`alpha`/`face`). Everything else is stored verbatim on the
     /// node (`SATD-artemis-layer-and-tween`).
-    fn apply_layer_properties(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+    fn apply_layer_properties(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: &Tag,
+    ) -> Result<bool> {
         tag.only(LYPROP_ATTRIBUTES)?;
         let Some(id) = tag.attr("id").map(|id| id.into_owned()) else {
-            return Ok(());
+            return Ok(false);
         };
         let mut alpha = None;
         if let Some(raw) = tag.attr("alpha") {
@@ -3117,7 +3160,7 @@ impl Machine {
                         .unwrap_or_default(),
                 );
             }
-            return Ok(());
+            return Ok(false);
         };
         for (name, value) in &tag.attrs {
             layer.properties.values.insert(
@@ -3134,7 +3177,7 @@ impl Machine {
                 .as_ref()
                 .is_some_and(|node| matches!(node.visual, Visual::Text(_)));
         if is_text {
-            self.publish_message_text(host, tag, &id)?;
+            return self.publish_message_text(host, tag, &id);
         } else if let Some(alpha) = alpha {
             if let Some(node) = layer.node.as_ref() {
                 let mut node = node.clone();
@@ -3146,7 +3189,7 @@ impl Machine {
                     .with_context(|| format!("{}: tag `lyprop` scene submission", tag.origin()))?;
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Starts one `lytween` animation (handler RVA 0x16c600).
@@ -3339,7 +3382,7 @@ impl Machine {
     /// (`[[engine+0x74]+4][[engine+0x3450]]`, 0x40-byte records built with
     /// vtable 0x7d7148), i.e. the break is a queued command for the container
     /// the adapter's `MessageText` already models.
-    fn break_text_line(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+    fn break_text_line(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<bool> {
         tag.only(host_map::RT_ATTRIBUTES)?;
         self.omit_blank_line = match tag.attr("omitblankline") {
             Some(value) => value != "0",
@@ -5035,7 +5078,7 @@ impl Machine {
     /// layout engine and are not modelled (`SATD-artemis-message-text`); the
     /// adapter appends the text and draws it through the shared `TextRun`
     /// surface instead of a private renderer.
-    fn print_text(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+    fn print_text(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<bool> {
         tag.only(&["data"])?;
         let data = tag
             .attr("data")
@@ -5043,7 +5086,7 @@ impl Machine {
             .unwrap_or_default();
         if let Some(ruby) = self.ruby.as_mut() {
             ruby.base.push_str(&data);
-            return Ok(());
+            return Ok(false);
         }
         let container = self.current_container(tag)?;
         self.ensure_layer(tag, &container)?;
@@ -5095,7 +5138,7 @@ impl Machine {
     /// text. The `-1`/`-2` fitting outcomes and the `@`/`rp` commands they
     /// queue on the script queue (`[engine+0xb0c]`) are unmodelled with the
     /// native layout.
-    fn close_ruby(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+    fn close_ruby(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<bool> {
         tag.only(&[])?;
         let Some(open) = self.ruby.take() else {
             log::warn!(
@@ -5104,7 +5147,7 @@ impl Machine {
                  (message 0x7de7fc); nothing is drawn",
                 tag.origin()
             );
-            return Ok(());
+            return Ok(false);
         };
         let container = self.current_container(tag)?;
         self.ensure_layer(tag, &container)?;
@@ -5146,21 +5189,32 @@ impl Machine {
     /// without those keys is a named boundary, not a silent style.
     ///
     /// The record's `face` names a `fontinit` binding (the tag's `name`, else
-    /// its `file`), not a shared font alias: the run carries the canonical
-    /// alias the worker published for that binding, and a face outside the
-    /// table fails here by name instead of reaching the shared alias check.
+    /// its `file`) or, when no such binding exists, one pack face path. The
+    /// retail framework resolves `csv.font`'s symbolic face through its `init`
+    /// table before the tag (`system/init.lua:443` → `system/csv_windows.tbl:29`
+    /// `font01 = "font/VL-Gothic-Regular.ttf"`), and the boot's first text
+    /// draws into `basefont.font01` from `system/adv/cache.lua:290-304` with no
+    /// `fontinit` anywhere in the corpus: the native `font` handler opens the
+    /// path through its font cache. This adapter opens the same pack entry
+    /// through the shared `font_library`; the run carries the canonical alias
+    /// the worker published, never the raw record string, and a face the pack
+    /// cannot open fails here by name instead of reaching the shared alias
+    /// check.
+    ///
+    /// Returns true when the face is still on the worker and the publication
+    /// moved to [`Machine::retry_deferred_text`] on a later frame.
     fn publish_message_text(
         &mut self,
         host: &mut dyn HostServices,
         tag: &Tag,
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let node_key = self.node_key(id);
         let Some(layer) = self.layers.get(&node_key) else {
-            return Ok(());
+            return Ok(false);
         };
         if layer.text.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(node) = &layer.node {
             ensure!(
@@ -5191,26 +5245,33 @@ impl Machine {
             tag.origin(),
             tag.name
         );
-        // The record's `face` is a `fontinit` binding name, not a shared font
-        // alias: the shared text layer resolves the canonical alias the worker
+        // The shared text layer resolves the canonical alias the worker
         // published (`__font/<client>/…`) and reports an unbound one as a bare
         // alias miss. A `fontinit` earlier in this queue drain has only queued
         // the worker job (the native handler loads the face synchronously), so
-        // flush the receipt before the lookup and keep every unbound face
+        // flush the receipt before the lookup and keep every unresolved face
         // here, by name.
         self.poll_fonts(host)?;
         let font = match self.fonts.get(&face) {
             Some(alias) => alias.clone(),
             None => {
-                let loaded = if self.fonts.is_empty() {
-                    "none".to_string()
-                } else {
-                    self.fonts.keys().cloned().collect::<Vec<_>>().join(", ")
-                };
+                let loaded = self.loaded_faces();
                 if self
                     .pending_fonts
                     .iter()
-                    .any(|(_, alias)| alias == &face)
+                    .find(|pending| pending.alias == face)
+                    .is_some_and(|pending| pending.face)
+                {
+                    // This draw already started the face job; a second print
+                    // before it lands reuses that job instead of queueing a
+                    // duplicate.
+                    self.defer_message_text(tag, id);
+                    return Ok(true);
+                }
+                if self
+                    .pending_fonts
+                    .iter()
+                    .any(|pending| pending.alias == face)
                 {
                     bail!(
                         "{}: tag `{}`: container `{id}` face `{face}` is still loading: \
@@ -5219,12 +5280,41 @@ impl Machine {
                         tag.name
                     );
                 }
-                bail!(
-                    "{}: tag `{}`: container `{id}` face `{face}` was never loaded \
-                     through `fontinit` (loaded: {loaded})",
-                    tag.origin(),
-                    tag.name
-                );
+                // No binding and no job: the retail boot draws this very path
+                // with no `fontinit` in the corpus, so the native opens it
+                // itself through its font cache (engine strings `font_cache`,
+                // `loadFontCache`, `index.dat`; RTTI `CRenderedFontFile`). Open
+                // the same pack entry through the shared worker and bind it
+                // under the path.
+                let bytes = match self.pack.open(&face) {
+                    Ok(bytes) => bytes,
+                    Err(error) => bail!(
+                        "{}: tag `{}`: container `{id}` face `{face}` was never loaded \
+                         through `fontinit` (loaded: {loaded}) and the pack cannot open \
+                         it as a face path: {error:#}",
+                        tag.origin(),
+                        tag.name
+                    ),
+                };
+                let library = host.font_library(self.client).with_context(|| {
+                    format!("{}: tag `{}` face `{face}`", tag.origin(), tag.name)
+                })?;
+                let job = library
+                    .begin(FontLoadSpec {
+                        name: face.clone(),
+                        source: FontLoadSource::Bytes(bytes.into()),
+                        face_index: 0,
+                    })
+                    .with_context(|| {
+                        format!("{}: tag `{}` face `{face}`", tag.origin(), tag.name)
+                    })?;
+                self.pending_fonts.push(PendingFont {
+                    job,
+                    alias: face.clone(),
+                    face: true,
+                });
+                self.defer_message_text(tag, id);
+                return Ok(true);
             }
         };
         let size = field("size");
@@ -5304,6 +5394,44 @@ impl Machine {
         }
         host.submit(self.client, &[Command::PutVisual { id: handle, node }])
             .with_context(|| format!("{}: tag `{}` text submission", tag.origin(), tag.name))?;
+        Ok(false)
+    }
+
+    /// The binding names the draw can resolve, for a named failure.
+    fn loaded_faces(&self) -> String {
+        if self.fonts.is_empty() {
+            "none".to_string()
+        } else {
+            self.fonts.keys().cloned().collect::<Vec<_>>().join(", ")
+        }
+    }
+
+    /// Leaves one container's publication for the next frame, when
+    /// [`Machine::poll_fonts`] has read the face job the draw started.
+    fn defer_message_text(&mut self, tag: &Tag, container: &str) {
+        self.deferred_text.insert(
+            self.node_key(container),
+            DeferredText {
+                tag: tag.clone(),
+                container: container.to_string(),
+            },
+        );
+    }
+
+    /// Republishes the containers whose face the draw had to wait for.
+    ///
+    /// The frame's `poll_fonts` runs first: a face that landed binds here and
+    /// the container's accumulated text reaches the host with the canonical
+    /// alias. A face still on the worker re-inserts its own entry through
+    /// [`Machine::publish_message_text`], so the frame boundary holds again.
+    fn retry_deferred_text(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.deferred_text.is_empty() {
+            return Ok(());
+        }
+        let deferred = std::mem::take(&mut self.deferred_text);
+        for pending in deferred.into_values() {
+            let _ = self.publish_message_text(host, &pending.tag, &pending.container)?;
+        }
         Ok(())
     }
 
@@ -5708,7 +5836,11 @@ impl Machine {
                 face_index: 0,
             })
             .with_context(|| format!("{}: tag `fontinit` face `{alias}`", tag.origin()))?;
-        self.pending_fonts.push((job, alias));
+        self.pending_fonts.push(PendingFont {
+            job,
+            alias,
+            face: false,
+        });
         Ok(())
     }
 
@@ -5854,16 +5986,16 @@ impl Machine {
         let library = host.font_library(self.client)?;
         let mut index = 0;
         while index < self.pending_fonts.len() {
-            let (job, alias) = self.pending_fonts[index].clone();
-            match library.status(job)? {
+            let pending = self.pending_fonts[index].clone();
+            match library.status(pending.job)? {
                 crysirror_core::service::FontLoadState::Pending => index += 1,
                 crysirror_core::service::FontLoadState::Ready(info) => {
-                    self.fonts.insert(alias, info.alias);
+                    self.fonts.insert(pending.alias, info.alias);
                     self.pending_fonts.remove(index);
                 }
                 crysirror_core::service::FontLoadState::Failed(error) => {
                     self.pending_fonts.remove(index);
-                    bail!("font `{alias}` failed to load: {error}");
+                    bail!("font `{}` failed to load: {error}", pending.alias);
                 }
             }
         }
