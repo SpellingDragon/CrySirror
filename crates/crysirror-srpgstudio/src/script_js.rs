@@ -953,7 +953,7 @@ fn call_member(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let name = member.to_string(ctx)?.to_std_string_escaped();
-    eprintln!("P2A-ROOT root.{name} args={}", args.len());
+    log::debug!("P2A-ROOT root.{name} args={}", args.len());
     let Some(mut calling) = Calling::take() else {
         return Err(JsNativeError::error()
             .with_message(format!(
@@ -1148,7 +1148,7 @@ pub fn base_data(
     map_list: Option<&std::result::Result<crate::map_list::MapList, String>>,
     ctx: &mut Context,
 ) -> Result<JsValue> {
-    eprintln!("P2A-BASE lists={}", layouts.len());
+    log::debug!("P2A-BASE lists={}", layouts.len());
     LAYOUTS.with(|slot| *slot.borrow_mut() = layouts.to_vec());
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let method = FunctionObjectBuilder::new(
@@ -1301,7 +1301,7 @@ pub fn base_data(
             }
         }
     }
-    eprintln!("P2A-MAP {facts}");
+    log::debug!("P2A-MAP {facts}");
     let list_object = JsObject::with_object_proto(ctx.intrinsics());
     // `list.getDataFromId(mapId)`: `0x45A730`'s lookup, over the walked records.
     let from_id = FunctionObjectBuilder::new(
@@ -1361,7 +1361,7 @@ pub fn base_data(
 /// `isShopDisplayable` fail by name because their record sources are unread
 /// (see [`base_data`]).
 fn base_point_shop(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    eprintln!("P2A-SHOP items=0 inventory=0");
+    log::debug!("P2A-SHOP items=0 inventory=0");
     let object = JsObject::with_object_proto(ctx.intrinsics());
     for name in ["getShopItemArray", "getInventoryNumberArray"] {
         let method = FunctionObjectBuilder::new(
@@ -1428,7 +1428,7 @@ fn base_difficulty_list(
     _args: &[JsValue],
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    eprintln!("P2A-DIFF count=0");
+    log::debug!("P2A-DIFF count=0");
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let count_method = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -1504,7 +1504,7 @@ fn base_get_command_layout_list(
             .get(type_id as usize)
             .map_or(0, |list| list.records.len())
     });
-    eprintln!("P2A-LIST type={type_id} count={count}");
+    log::debug!("P2A-LIST type={type_id} count={count}");
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let count_method = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -1530,7 +1530,7 @@ fn base_get_command_layout_list(
                         .get(type_value_as_usize(type_value))
                         .and_then(|list| list.records.get(index as usize).cloned())
                 });
-                eprintln!("P2A-DATA i={index} hit={}", record.is_some());
+                log::debug!("P2A-DATA i={index} hit={}", record.is_some());
                 match record {
                     Some(record) => command_layout_record(&record, ctx).map_err(|error| {
                         js_err(format!("CommandLayoutList.getData({index}): {error:#}"))
@@ -1578,7 +1578,7 @@ fn command_layout_record(
     record: &crate::event::LayoutRecord,
     ctx: &mut Context,
 ) -> Result<JsValue, boa_engine::JsError> {
-    eprintln!("P2A-REC act={} name={}", record.action, record.name);
+    log::debug!("P2A-REC act={} name={}", record.action, record.name);
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let mut set = |name: &str, value: JsValue| -> JsResult<()> {
         let method = FunctionObjectBuilder::new(
