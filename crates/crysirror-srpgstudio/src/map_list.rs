@@ -222,10 +222,50 @@ pub struct MapRecord {
     pub name: String,
     /// `+0x1C`.
     pub description: String,
-    /// The six sub-list counts, in loader order.
+    /// The six sub-list counts, in loader order (`0x47FD05..0x47FD74`): two
+    /// class-`0x196` event lists, one class-`0xCE` place list, then three
+    /// class-0 object lists. The object lists are the ones the session's unit
+    /// members answer — `+0x228` (index 3) is the enemy list, `+0x230` (4) the
+    /// ally list and `+0x294` (5) the guest list — because `0x418A50` copies
+    /// `+0x228`/`+0x230` into the map object's `+0x3C`/`+0x40`
+    /// (`[0x502FB4]+0x28C`/`+0x290`, what `0x43D3A0`/`0x43D3D0` read) and
+    /// `0x43D400` reads `[+0x264]+0x294` for the guest list.
     pub sub_lists: [u32; 6],
+    /// The six event-list counts at `+0x238`..`+0x24C`
+    /// (`0x47FF3C..0x47FF9E`, class `0x1F4`), in stream order. The six
+    /// members slots 11..16 of `IScriptGameSession` answer them in the same
+    /// order: `getPlaceEventList` (`0x43D430`), `getAutoEventList`
+    /// (`0x43D470`), `getTalkEventList` (`0x43D4B0`), `getOpeningEventList`
+    /// (`0x43D4F0`), `getEndingEventList` (`0x43D530`) and
+    /// `getCommunicationEventList` (`0x43D570`).
+    pub tail_events: [u32; 6],
     /// The offset the record ends at (the next record's `u32` index).
     pub end: usize,
+}
+
+impl MapRecord {
+    /// The element count of the list one `IScriptGameSession` member answers.
+    ///
+    /// `None` for `getMapCommonEventList`, which reads `session+0x56F88`'s
+    /// `[+0] -> +0x1C` cell rather than a record list and is not modelled.
+    /// The offsets are the ones the loader writes (`0x47FD05..0x47FF9E`) and
+    /// the ones each getter reads, so the answer is the engine's own count, not
+    /// a guess.
+    pub fn script_list_count(&self, member: &str) -> Option<(&'static str, u32)> {
+        let (offset, count) = match member {
+            "getEnemyList" => ("+0x228", self.sub_lists[3]),
+            "getAllyList" => ("+0x230", self.sub_lists[4]),
+            "getGuestList" => ("+0x294", self.sub_lists[5]),
+            "getPlaceEventList" => ("+0x238", self.tail_events[0]),
+            "getAutoEventList" => ("+0x23C", self.tail_events[1]),
+            "getTalkEventList" => ("+0x240", self.tail_events[2]),
+            "getOpeningEventList" => ("+0x244", self.tail_events[3]),
+            "getEndingEventList" => ("+0x248", self.tail_events[4]),
+            "getCommunicationEventList" => ("+0x24C", self.tail_events[5]),
+            _ => return None,
+        };
+        Some((offset, count))
+    }
 }
 
 /// One decoded map list.
@@ -391,8 +431,12 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     if cursor.tag >= MAP_SIXTH_TAG {
         cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x298")?;
     }
-    for _ in 0..6 {
-        cursor.list(EVENT_CLASS, 0, "map tail event list")?;
+    // `0x47FF3C..0x47FF9E`: six class-`0x1F4` lists written to `+0x238`,
+    // `+0x23C`, `+0x240`, `+0x244`, `+0x248`, `+0x24C` in this order, which is
+    // the order the six event members of `IScriptGameSession` read them in.
+    let mut tail_events = [0u32; 6];
+    for (slot, count) in tail_events.iter_mut().enumerate() {
+        *count = cursor.list(EVENT_CLASS, 0, &format!("map tail event list {slot}"))?;
     }
     cursor.list(R_192, 0, "map tail +0x250")?;
     cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x254")?;
@@ -436,6 +480,7 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         name: name.trim_end_matches('\0').to_string(),
         description: description.trim_end_matches('\0').to_string(),
         sub_lists,
+        tail_events,
         end: cursor.at,
     })
 }

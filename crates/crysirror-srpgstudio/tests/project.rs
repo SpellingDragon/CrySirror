@@ -510,6 +510,43 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         "record 2's name is 異星の守護者: {}",
         second.name
     );
+    // The start map is the record `newGame` installs (`+8` index 1, the `OP`
+    // map at end `0x4587AC`). Its list cells are the ones the ten
+    // `IScriptGameSession` list members answer: the three class-0 object lists
+    // at `+0x228`/`+0x230`/`+0x294` (`sub_lists[3..6]`, the enemy/ally/guest
+    // lists `0x418A50` and `0x43D400` read) and the six class-`0x1F4` event
+    // lists at `+0x238`..`+0x24C`. These counts are what the battle-setup entry
+    // walks, so a wrong cell here would surface as a wrong unit list.
+    let start = list.record_with_index(1).expect("the start map (index 1) walks");
+    println!(
+        "map_list_start_lists=sub_lists{:?} tail_events{:?}",
+        start.sub_lists, start.tail_events
+    );
+    anyhow::ensure!(
+        start.sub_lists == [4, 4, 1, 1, 0, 0],
+        "the start map's six sub-lists are {:?}",
+        start.sub_lists
+    );
+    anyhow::ensure!(
+        start.tail_events == [0, 3, 0, 1, 0, 0],
+        "the start map's six event lists are {:?}",
+        start.tail_events
+    );
+    // The two cell arrays are the record's `width * height` words; the start map
+    // keeps an ascending low-half id (`0x2002_0001`, `0x2002_0002`, ...) and the
+    // second array the same word with the high half `0x3002`, so the two arrays
+    // differ only in that flag.
+    anyhow::ensure!(
+        start.cells.len() == (start.width * start.height) as usize,
+        "the start map keeps 25*18 cell words: {}",
+        start.cells.len()
+    );
+    anyhow::ensure!(
+        start.cells[1] == 0x2002_0001 && start.cells_second[1] == 0x3002_0001,
+        "the cell word's low half is the chip id: {:#x}/{:#x}",
+        start.cells[1],
+        start.cells_second[1]
+    );
     // The last record ends the list; the walk ends at the same offset.
     let last = list.records.last().expect("records are non-empty");
     anyhow::ensure!(last.index == 101, "record 169's index is 101");
