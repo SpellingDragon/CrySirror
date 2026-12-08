@@ -1206,7 +1206,9 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 end: 0x2000,
             },
         ],
-        stop: Some("map record 3 of 169 at 0x2000: a named stop".to_string()),
+        stop: Some(
+            "map record 3 of 169 at 0x2000: a named stop (SATD-srpgstudio-map-list)".to_string(),
+        ),
         stop_at: 0x2000,
     };
     let decoded = Ok(list);

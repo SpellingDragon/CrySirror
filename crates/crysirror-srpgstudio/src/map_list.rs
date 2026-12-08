@@ -229,7 +229,12 @@ pub fn decode(section: &DataSection, tag: u32) -> Result<MapList> {
                 stop_at = cursor.at;
             }
             Err(error) => {
-                stop = Some(format!("map record {} of {count} at {start:#x}: {error}", ordinal + 1));
+                // The whole chain: the record's position, then every context the
+                // walk added, then the byte-level reason.
+                stop = Some(format!(
+                    "map record {} of {count} at {start:#x}: {error:#}",
+                    ordinal + 1
+                ));
                 stop_at = cursor.at;
                 break;
             }
@@ -827,10 +832,10 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             cursor.text("command text +0xC")?;
         }
         0x12C => {
-            // `0x1F6` type `0x12C`: four words.
-            for _ in 0..4 {
-                cursor.word("command 0x12C word")?;
-            }
+            // `0x4871F0`: two words, then one more (`add [edi+4], 8` then 4).
+            cursor.word("command 0x12C word")?;
+            cursor.word("command 0x12C word")?;
+            cursor.word("command 0x12C word +0x18")?;
         }
         0x12D | 0x12F => {
             cursor.word("command word")?;
@@ -914,6 +919,20 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             if cursor.tag >= 0x503 {
                 cursor.word("command 0x3EA word +0x60")?;
             }
+        }
+        0xC8 => {
+            // `0x487440`: four words, a `0x10`-byte block, two words.
+            for _ in 0..4 {
+                cursor.word("command 0xC8 word")?;
+            }
+            cursor.take(0x10, "command 0xC8 block")?;
+            cursor.word("command 0xC8 word +0x30")?;
+            cursor.word("command 0xC8 word +0x34")?;
+        }
+        0x1F6 => {
+            // The factory's `0x1F6` case is the `0x10`-byte object of vtable
+            // `0x4E19E0`; its load `0x47DDF0` reads one word.
+            cursor.word("command 0x1F6 word")?;
         }
         0x644 => {
             cursor.word("command 0x644 word")?;
@@ -1202,6 +1221,9 @@ mod tests {
         body.extend_from_slice(&words(&[0])); // +0x198
         push_text(&mut body, ""); // +0x19C
         body.extend_from_slice(&words(&[0])); // +0x1A4
+        // The `0x1F4` list: its count, then the events.
+        let count = (!events.is_empty()) as u32;
+        body.extend_from_slice(&count.to_le_bytes());
         body.extend_from_slice(events);
         body.extend_from_slice(&words(&[0])); // the 0x194 list
         body.extend_from_slice(&words(&[0])); // the last 0x9C6 list
@@ -1212,8 +1234,7 @@ mod tests {
     /// of type `0x579` (`0x486B80`: three words), an empty text, name and
     /// description.
     fn one_event() -> Vec<u8> {
-        let mut body = words(&[1]); // the 0x1F4 list count
-        body.extend_from_slice(&words(&[0, 4, 1])); // index, type, +0x5C
+        let mut body = words(&[0, 4, 1]); // index, type, +0x5C
         body.extend_from_slice(&words(&[0, 0])); // +0x50, +0x54
         body.extend_from_slice(&words(&[1])); // the 0x1F5 page list count
         body.extend_from_slice(&words(&[0, 0])); // page index, condition word
@@ -1245,15 +1266,15 @@ mod tests {
         push_text(&mut body, name);
         push_text(&mut body, "");
         // Each sub-list is one `0x48F120` call: its count, then its records.
+        // Every record starts with its `u32` list index (`0x48F191`), whichever
+        // class's load follows.
         for (slot, count) in sub_lists.iter().enumerate() {
             body.extend_from_slice(&count.to_le_bytes());
             for _ in 0..*count {
+                body.extend_from_slice(&words(&[0]));
                 match slot {
-                    // `0x47DD70`: the list index, then one text.
-                    0 | 1 => {
-                        body.extend_from_slice(&words(&[0]));
-                        push_text(&mut body, "");
-                    }
+                    // `0x47DD70`: one text.
+                    0 | 1 => push_text(&mut body, ""),
                     // `0x482690`: two words, two texts, one word.
                     2 => {
                         body.extend_from_slice(&words(&[0, 0]));
@@ -1329,47 +1350,47 @@ mod tests {
     #[test]
     fn an_unpriced_event_type_stops_by_name() {
         // Type `0xC8` is not in `0x489A20`'s arms.
-        let mut event = words(&[1, 0, 0xC8, 1]);
+        let mut event = words(&[0, 0xC8, 1]); // index, type, +0x5C
         event.extend_from_slice(&words(&[0, 0, 0, 0, 0, 0, 0]));
         let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &event));
-        let error = decode(&section, 0x524).expect_err("0xC8 is not priced");
-        let text = format!("{error:#}");
-        assert!(text.contains("0x1f4"), "{text}");
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        let text = list.stop.expect("0xC8 is not priced");
+        assert!(text.contains("0x1F4"), "{text}");
         assert!(text.contains("0xc8"), "{text}");
         assert!(text.contains(SATD_MAP_LIST), "{text}");
+        assert!(list.records.is_empty(), "the record did not finish");
     }
 
     /// An unpriced command type stops the walk by name.
     #[test]
     fn an_unpriced_command_type_stops_by_name() {
         let mut event = one_event();
-        // The command type word sits after the list count and the three header
-        // words: index, type, +0x10.
-        let at = 4 + 12 + 8 + 4 + 8 + 4;
+        // The command type word sits after the record index, the event's type
+        // and `+0x5C`, `+0x50`/`+0x54`, the page list count, the page's index and
+        // condition, and the command list count and index.
+        let at = 4 + 4 + 4 + 8 + 4 + 4 + 4 + 4 + 4;
         event[at..at + 4].copy_from_slice(&0x2710u32.to_le_bytes());
         let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &event));
-        let error = decode(&section, 0x524).expect_err("0x2710 is not a command body");
-        let text = format!("{error:#}");
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        let text = list.stop.expect("0x2710 is not a command body");
         assert!(text.contains("command"), "{text}");
         assert!(text.contains("0x2710"), "{text}");
         assert!(text.contains(SATD_MAP_LIST), "{text}");
     }
 
-    /// A record class the tables do not name is refused with its number.
+    /// A class the tables do not name is refused with its number. The map walk's
+    /// own classes are fixed by `SUB_LIST_CLASSES`, so the dispatch is exercised
+    /// directly.
     #[test]
     fn an_unpriced_record_class_stops_by_name() {
-        let mut body = words(&[1, 5, 1, 1, 0]); // count, index, 1x1, no regions
-        body.extend_from_slice(&[0u8; 16 + 4 + 8 + 8 + TRANSFORM_BYTES]);
-        body.extend_from_slice(&[0u8; 8]); // the two cell arrays of a 1x1 map
-        push_text(&mut body, "");
-        push_text(&mut body, "");
-        body.extend_from_slice(&words(&[0, 0]));
-        push_text(&mut body, "map");
-        push_text(&mut body, "");
-        body.extend_from_slice(&words(&[0x2710, 0, 0, 0, 0, 0]));
-        body.extend_from_slice(&words(&[1, 0])); // one record of the unpriced class
+        let body = 0x2710u32.to_le_bytes();
         let section = section(&body);
-        let error = decode(&section, 0x524).expect_err("0x2710 is not priced");
+        let mut cursor = Reader {
+            bytes: section.bytes(),
+            at: section.cursor(),
+            tag: 0x524,
+        };
+        let error = class(&mut cursor, 0x2710, 0).expect_err("0x2710 is not priced");
         let text = format!("{error:#}");
         assert!(text.contains("0x2710"), "{text}");
         assert!(text.contains(SATD_MAP_LIST), "{text}");
@@ -1379,26 +1400,32 @@ mod tests {
     #[test]
     fn a_short_section_fails_by_name() {
         let section = section(&1u32.to_le_bytes());
-        let error = decode(&section, 0x524).expect_err("the record is truncated");
-        assert!(error.to_string().contains("before map width"), "{error}");
+        let list = decode(&section, 0x524).expect("the count is measured");
+        let text = list.stop.expect("the record is truncated");
+        assert!(text.contains("before record index"), "{text}");
+        assert!(text.contains(SATD_MAP_LIST) || text.contains("section ends"), "{text}");
     }
 
     /// A region count the fixed field cannot hold is refused, not truncated.
     #[test]
     fn an_oversized_region_count_fails_by_name() {
         let mut body = one_record("map", [0; 6], &[]);
-        body[8..12].copy_from_slice(&9u32.to_le_bytes());
+        body[16..20].copy_from_slice(&9u32.to_le_bytes()); // the region count
         let section = section(&body);
-        let error = decode(&section, 0x524).expect_err("nine regions do not fit 0x38 bytes");
-        assert!(error.to_string().contains("region pairs"), "{error}");
+        let list = decode(&section, 0x524).expect("the count is measured");
+        let text = list.stop.expect("nine regions do not fit 0x38 bytes");
+        assert!(text.contains("region pairs"), "{text}");
+        assert!(text.contains("at most 7 fit"), "{text}");
     }
 
     /// A container tag below the editor gate is refused by name.
     #[test]
     fn an_editor_tag_is_refused_by_name() {
         let section = section(&one_record("map", [0; 6], &[]));
-        let error = decode(&section, 0x400).expect_err("the editor block is not modelled");
-        assert!(error.to_string().contains("0x47DA60"), "{error}");
+        let list = decode(&section, 0x400).expect("the count is measured");
+        let text = list.stop.expect("the editor block is not modelled");
+        assert!(text.contains("0x47DA60"), "{text}");
+        assert!(text.contains(SATD_MAP_LIST), "{text}");
     }
 
     /// An odd text length is refused rather than decoded as garbage.
@@ -1409,8 +1436,9 @@ mod tests {
         let at = 4 + 4 + 12 + 40 + 16 + 4 + 8 + 8 + TRANSFORM_BYTES + 2 * (2 * 3 * 4);
         body[at..at + 4].copy_from_slice(&3u32.to_le_bytes());
         let section = section(&body);
-        let error = decode(&section, 0x524).expect_err("3 bytes is an odd text");
-        assert!(error.to_string().contains("odd byte length"), "{error}");
+        let list = decode(&section, 0x524).expect("the count is measured");
+        let text = list.stop.expect("3 bytes is an odd text");
+        assert!(text.contains("odd byte length"), "{text}");
     }
 
     /// `record_with_index` answers only records the walk finished.
@@ -1421,4 +1449,5 @@ mod tests {
         assert!(list.record_with_index(149).is_some());
         assert!(list.record_with_index(1).is_none());
     }
+
 }

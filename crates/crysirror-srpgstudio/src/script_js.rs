@@ -1255,6 +1255,10 @@ pub fn base_data(
     // stop instead of reading as null.
     let mut records = String::new();
     let mut facts = String::from("count=unread");
+    // Why the walk stopped, when it did: `getDataFromId` reports it for an id
+    // the walk never reached, so a caller sees the measured obstacle rather
+    // than a bare "not found".
+    let mut stop = String::new();
     let mut refusal = String::from(
         "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the project map \
          list at project +0xA0 is read only after the data section is decrypted",
@@ -1272,22 +1276,22 @@ pub fn base_data(
                         record.index, record.width, record.height, record.name, record.description
                     ));
                 }
-                refusal = if list.complete() {
-                    String::new()
-                } else {
-                    format!(
-                        "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the \
-                         project map list at {:#x} declares {} record(s) and the walk reached {}; \
-                         {} (docs/native-api/srpgstudio.md)",
-                        list.at,
-                        list.count,
-                        list.records.len(),
-                        list.stop.clone().unwrap_or_else(|| format!(
-                            "the walk ended on a short list (crate::map_list, {})",
+                // The list answers whenever it was decoded: its entries are the
+                // records the walk measured, and `getDataFromId` refuses an id
+                // outside that set with the walk's own stop.
+                refusal = String::new();
+                if !list.complete() {
+                    stop = list.stop.clone().unwrap_or_else(|| {
+                        format!(
+                            "the walk ended on a short list at {:#x} after {} of {} record(s) \
+                             (crate::map_list, {})",
+                            list.stop_at,
+                            list.records.len(),
+                            list.count,
                             crate::map_list::SATD_MAP_LIST
-                        ))
-                    )
-                };
+                        )
+                    });
+                }
             }
             Err(reason) => {
                 refusal = format!(
@@ -1304,7 +1308,7 @@ pub fn base_data(
         ctx.realm(),
         NativeFunction::from_copy_closure_with_captures(
             |_this, args, payload, ctx| map_record_from_id(args, payload, ctx),
-            JsValue::from(JsString::from(records)),
+            JsValue::from(JsString::from(records + "\u{2}" + &stop)),
         ),
     )
     .name(JsString::from("getDataFromId"))
@@ -2384,6 +2388,8 @@ fn map_record_from_id(
 ) -> JsResult<JsValue> {
     let id = js_int_arg(args, 0, "MapList.getDataFromId", ctx)? as u32;
     let text = payload.to_string(ctx)?.to_std_string_escaped();
+    // The payload is the walked records, `\u{2}`, then the walk's stop.
+    let (text, stop) = text.split_once('\u{2}').unwrap_or((&text, ""));
     for line in text.lines() {
         let mut fields = line.split('\u{1}');
         let Some(index) = fields.next() else { continue };
@@ -2422,10 +2428,14 @@ fn map_record_from_id(
         }
         return Ok(record.into());
     }
+    let stop = if stop.is_empty() {
+        format!("the walk ended on a short list (crate::map_list, {})", crate::map_list::SATD_MAP_LIST)
+    } else {
+        stop.to_string()
+    };
     Err(js_err(format!(
         "srpgstudio: MapList.getDataFromId({id}) is Open (SATD-srpgstudio-scene-table); 0x45A730 \
-         compares each record's +8 and the walk did not reach id {id} (crate::map_list, {})",
-        crate::map_list::SATD_MAP_LIST
+         compares each record's +8 and the walk did not reach id {id}: {stop}"
     )))
 }
 
