@@ -470,8 +470,15 @@ impl HostServices for Host {
                     parameters.gain, parameters.pan, parameters.looping, parameters.fade_ms
                 ));
             }
+            other => self.log.record(&format!("begin_audio.{other:?}")),
+        }
+        Ok(12)
+    }
+
+    fn submit_audio(&mut self, _: ClientId, request: AudioRequest) -> crysirror_core::Result<()> {
+        match request {
             AudioRequest::Stop { channel, .. } => {
-                self.log.record(&format!("begin_audio.Stop.{channel}"));
+                self.log.record(&format!("submit_audio.Stop.{channel}"));
             }
             AudioRequest::SetPan {
                 channel,
@@ -479,7 +486,7 @@ impl HostServices for Host {
                 fade_ms,
             } => {
                 self.log.record(&format!(
-                    "begin_audio.SetPan.{channel}.pan={pan:.3}.fade={fade_ms:.0}"
+                    "submit_audio.SetPan.{channel}.pan={pan:.3}.fade={fade_ms:.0}"
                 ));
             }
             AudioRequest::FadeGain {
@@ -489,12 +496,12 @@ impl HostServices for Host {
                 stop_after,
             } => {
                 self.log.record(&format!(
-                    "begin_audio.FadeGain.{channel}.gain={gain:.3}.fade={fade_ms:.0}.stop={stop_after}"
+                    "submit_audio.FadeGain.{channel}.gain={gain:.3}.fade={fade_ms:.0}.stop={stop_after}"
                 ));
             }
-            other => self.log.record(&format!("begin_audio.{other:?}")),
+            other => self.log.record(&format!("submit_audio.{other:?}")),
         }
-        Ok(12)
+        Ok(())
     }
 
     fn audio_preparation(
@@ -1822,7 +1829,7 @@ fn test_vm_span_defers_pan_until_the_splay_voice_is_live() {
         .unwrap_or_else(|| panic!("the splay was not published: {calls:?}"));
     let pan = calls
         .iter()
-        .position(|call| call == "begin_audio.SetPan.0.pan=0.750.fade=100")
+        .position(|call| call == "submit_audio.SetPan.0.pan=0.750.fade=100")
         .unwrap_or_else(|| panic!("the span pan never reached SetPan: {calls:?}"));
     assert!(play < pan, "the pan must follow the publication: {calls:?}");
 }
@@ -1856,19 +1863,19 @@ fn test_vm_audio_fades_ramp_the_named_channel() {
     assert!(
         calls
             .iter()
-            .any(|call| call == "begin_audio.FadeGain.0.gain=0.250.fade=300.stop=false"),
+            .any(|call| call == "submit_audio.FadeGain.0.gain=0.250.fade=300.stop=false"),
         "the `sfade` ramp never reached the BGM channel: {calls:?}"
     );
     assert!(
         calls
             .iter()
-            .any(|call| call == "begin_audio.FadeGain.1.gain=0.400.fade=150.stop=false"),
+            .any(|call| call == "submit_audio.FadeGain.1.gain=0.400.fade=150.stop=false"),
         "the `sefade` ramp never reached the SFX channel: {calls:?}"
     );
     assert!(
         calls
             .iter()
-            .any(|call| call == "begin_audio.SetPan.1.pan=0.250.fade=50"),
+            .any(|call| call == "submit_audio.SetPan.1.pan=0.250.fade=50"),
         "the `sepan` position never reached the SFX channel: {calls:?}"
     );
 }
@@ -1893,7 +1900,7 @@ fn test_vm_audio_fade_before_the_voice_waits_for_the_play() {
         .unwrap_or_else(|| panic!("the splay was not published: {calls:?}"));
     let fade = calls
         .iter()
-        .position(|call| call == "begin_audio.FadeGain.0.gain=0.250.fade=300.stop=false")
+        .position(|call| call == "submit_audio.FadeGain.0.gain=0.250.fade=300.stop=false")
         .unwrap_or_else(|| panic!("the fade never reached the live voice: {calls:?}"));
     assert!(
         play < fade,

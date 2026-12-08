@@ -959,10 +959,6 @@ pub struct Animation {
 enum Stage {
     Resource,
     Voice,
-    /// A `span` pan waiting on the control submission its ticket belongs to.
-    Pan,
-    /// A `sfade`/`sefade` amplitude ramp waiting on the same kind of ticket.
-    Gain,
 }
 
 /// Where a dispatched tag came from.
@@ -4137,24 +4133,18 @@ impl Machine {
             );
             return Ok(());
         }
-        let ticket = host
-            .begin_audio(
-                self.client,
-                AudioRequest::SetPan {
-                    channel,
-                    pan,
-                    fade_ms,
-                },
-            )
-            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
-        self.pending_audio.push(PendingAudio {
-            channel,
-            ticket,
-            stage: Stage::Pan,
-            parameters: AudioParameters::default(),
-            deferred_pan: None,
-            deferred_gain: None,
-        });
+        // Channel controls are immediate requests, not prepared playback: the
+        // shared `submit` path applies them to the live voice (the prepared
+        // path only admits Play-family requests and rejects this one by name).
+        host.submit_audio(
+            self.client,
+            AudioRequest::SetPan {
+                channel,
+                pan,
+                fade_ms,
+            },
+        )
+        .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
         Ok(())
     }
 
@@ -4232,25 +4222,17 @@ impl Machine {
             );
             return Ok(());
         }
-        let ticket = host
-            .begin_audio(
-                self.client,
-                AudioRequest::FadeGain {
-                    channel,
-                    gain,
-                    fade_ms,
-                    stop_after: false,
-                },
-            )
-            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
-        self.pending_audio.push(PendingAudio {
-            channel,
-            ticket,
-            stage: Stage::Gain,
-            parameters: AudioParameters::default(),
-            deferred_pan: None,
-            deferred_gain: None,
-        });
+        // Immediate control, the same reason as `span` above.
+        host.submit_audio(
+            self.client,
+            AudioRequest::FadeGain {
+                channel,
+                gain,
+                fade_ms,
+                stop_after: false,
+            },
+        )
+        .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
         Ok(())
     }
 
@@ -4304,23 +4286,15 @@ impl Machine {
         if !playing {
             return Ok(());
         }
-        let ticket = host
-            .begin_audio(
-                self.client,
-                AudioRequest::Stop {
-                    channel,
-                    fade_ms: fade_ms as f32,
-                },
-            )
-            .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
-        self.pending_audio.push(PendingAudio {
-            channel,
-            ticket,
-            stage: Stage::Voice,
-            parameters: AudioParameters::default(),
-            deferred_pan: None,
-            deferred_gain: None,
-        });
+        // Immediate control, the same reason as `span`.
+        host.submit_audio(
+            self.client,
+            AudioRequest::Stop {
+                channel,
+                fade_ms: fade_ms as f32,
+            },
+        )
+        .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
         Ok(())
     }
 
@@ -5910,8 +5884,12 @@ impl Machine {
                             );
                         }
                         AudioPreparePhase::Ready => {
+                            // A pan or fade that waited for this play applies
+                            // to the voice the play just published, in the
+                            // native order (play, then the control) — as the
+                            // immediate control requests they are.
                             if let Some((pan, fade_ms)) = pending.deferred_pan {
-                                let ticket = host.begin_audio(
+                                host.submit_audio(
                                     client,
                                     AudioRequest::SetPan {
                                         channel: pending.channel,
@@ -5919,20 +5897,12 @@ impl Machine {
                                         fade_ms,
                                     },
                                 )?;
-                                self.pending_audio.push(PendingAudio {
-                                    channel: pending.channel,
-                                    ticket,
-                                    stage: Stage::Pan,
-                                    parameters: AudioParameters::default(),
-                                    deferred_pan: None,
-                                    deferred_gain: None,
-                                });
                             }
                             // A fade that waited for this play ramps the voice
                             // the play just published, in the native order
                             // (play, then the amplitude ramp).
                             if let Some((gain, fade_ms)) = pending.deferred_gain {
-                                let ticket = host.begin_audio(
+                                host.submit_audio(
                                     client,
                                     AudioRequest::FadeGain {
                                         channel: pending.channel,
@@ -5941,35 +5911,7 @@ impl Machine {
                                         stop_after: false,
                                     },
                                 )?;
-                                self.pending_audio.push(PendingAudio {
-                                    channel: pending.channel,
-                                    ticket,
-                                    stage: Stage::Gain,
-                                    parameters: AudioParameters::default(),
-                                    deferred_pan: None,
-                                    deferred_gain: None,
-                                });
                             }
-                            self.pending_audio.remove(index);
-                        }
-                    }
-                }
-                Stage::Pan | Stage::Gain => {
-                    let receipt = host.audio_preparation(client, pending.ticket)?;
-                    match receipt.phase {
-                        AudioPreparePhase::Pending => {
-                            index += 1;
-                            continue;
-                        }
-                        AudioPreparePhase::Failed => {
-                            self.pending_audio.remove(index);
-                            bail!(
-                                "audio channel control failed on channel {}: {}",
-                                pending.channel,
-                                receipt.error.unwrap_or_else(|| "no error recorded".into())
-                            );
-                        }
-                        AudioPreparePhase::Ready => {
                             self.pending_audio.remove(index);
                         }
                     }
