@@ -2563,7 +2563,7 @@ that stop the BATTLESETUP first frame, named:
 
 | Table | Evidence | Members the frame reads |
 | --- | --- | --- |
-| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the interface's implementation addresses are unread | `getMapWidth`/`getMapHeight` (`singleton\singleton-currentmap.js:12/13`), `isBattleSetupScreenDisplayable`, `isMapScroll` (`scene\scene-battlesetup.js`), `getId`, `getName`, `getShopDataList`, `getLocalSwitchTable`, `getSortieMaxCount` (other unit call sites) |
+| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the interface's implementation addresses are unread | `getMapWidth`/`getMapHeight` (`singleton\singleton-currentmap.js:15/16`), `isBattleSetupScreenDisplayable`, `isMapScroll` (`scene\scene-battlesetup.js`), `getId`, `getName`, `getShopDataList`, `getLocalSwitchTable`, `getSortieMaxCount` (other unit call sites) |
 | The session's unit and player tables | the session object `0x426660` (interface built at `0x409F3F`); the record loader behind its members is unread | `joinGuestUnit`, `getOpeningEventList`, `setStartEndType`, `PlayerList`/`SortieSetting` |
 | The map chip graphics and the map layer's preparation | `MapLayer.prepareMapLayer` → `MouseControl.prepareMouseControl` → `_checkMapBoundaryValue` | the map chip asset set and the map layer's boundary tables |
 
@@ -2627,8 +2627,8 @@ command), `scene_command` and `installed_map` (`index`, `width`, `height`,
 `ScriptCall_Enter(3, -1)` → `SceneManager.enterSceneManagerCycle(3)` →
 `BattleSetupScene.setSceneData` → `SceneManager.resetCurrentMap` →
 `session.getCurrentMapInfo()` → `CurrentMap.prepareMap`
-(`singleton\singleton-currentmap.js:8`) → `mapInfo.getMapWidth()`
-(`:12/13`). The port answers a map-info object whose every member fails by
+(`singleton\singleton-currentmap.js:9`) → `mapInfo.getMapWidth()`
+(`:15/16`). The port answers a map-info object whose every member fails by
 name; the retail run therefore stops with
 
 ```
@@ -2637,13 +2637,18 @@ is Open (SATD-srpgstudio-scene-table); the installed start map is record index 1
 (25x18, name "OP", region count 0, sub-lists [4, 4, 1, 1, 0, 0], end 0x4587ac) ...
 ```
 
+The line references above are measured: the two reads sit at
+`singleton\singleton-currentmap.js:15/16`, three lines below the `:12/13` the
+earlier table and the refusal used to cite (`:12` is `MapLayer.resetMapLayer`),
+so both are corrected here.
+
 Past that member the entry reads `getMapHeight` (same site), then finishes
 `prepareMap`: `prepareDivisionAreaArray` (pure JS, `getCol`/`getRow` from
 `root.getGameAreaWidth`/`Height`), `MapLayer.prepareMapLayer`
 (`UnitCounter`/`UnitRangePanel`/`MapChipLight`/`MarkingPanel`), then
 `MouseControl.prepareMouseControl` and `_checkMapBoundaryValue(true)` →
 `session.setMapBoundaryValue(1)` when `DataConfig.isMapEdgePassable()` is
-false. `_completeSceneMemberData` (`scene\scene-battlesetup.js:124`) then reads
+false. `_completeSceneMemberData` (`scene\scene-battlesetup.js:106`) then reads
 `SceneController.isActivatedFromSaveFile`, calls
 `session.setStartEndType`, builds `SetupEdit`/`MapEdit` and the two
 `StraightFlow`s, and `enterStraightFlow` enters `OpeningEventFlowEntry`, which
@@ -2654,7 +2659,7 @@ asks `root.isOpeningEventSkip`, `SceneManager.getActiveScene()
 
 ### Why no battle-setup frame can be committed yet
 
-`ScriptCall_Draw` (`executive\executive-scriptcall.js:114`) runs layer 0 and
+`ScriptCall_Draw` (`executive\executive-scriptcall.js:108`) runs layer 0 and
 layer 1 per frame. For scene 3 the first frame's whole drawing is:
 
 | Layer | Call | What it draws natively | Port state |

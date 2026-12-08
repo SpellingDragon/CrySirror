@@ -1970,7 +1970,7 @@ fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
          start map is {record}, and the map object 0x418A50 builds and 0x418E00 installs \
          (0x320 bytes, class 0x190, vtable 0x4E1350) has no decoded script member. The \
          SceneType.BATTLESETUP first frame reads getMapWidth/getMapHeight \
-         (singleton\\singleton-currentmap.js:12/13), isBattleSetupScreenDisplayable and \
+         (singleton\\singleton-currentmap.js:15/16), isBattleSetupScreenDisplayable and \
          isMapScroll (scene\\scene-battlesetup.js); the session's unit/player tables \
          (joinGuestUnit, getOpeningEventList), the map chip graphics and the map object's \
          own tables stay unread (docs/native-api/srpgstudio.md, crate::map_list)"
