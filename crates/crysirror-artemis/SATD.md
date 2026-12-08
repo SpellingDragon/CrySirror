@@ -301,9 +301,13 @@ text-layer consumers of the flag and layout state batch 2 stores
 (`src/vm.rs` `TagFlags`, `MessageLayoutSpec`).
 
 **Detail.** `fontinit` loads a pack face into the shared `font_library`
-asynchronously and polls the receipt. The message container itself is open: the
-layout policy (ruby, indent, word parts, link hotspots), the default face and
-font stack, the backlog model, the window caption/status bar surfaces, the IME
+asynchronously and polls the receipt; the container record's `face` names one
+of those bindings (the tag's `name`, else its `file`), and the draw resolves it
+to the canonical alias the worker published, refusing a face outside the table
+by name (loading and never-bound are named apart). The message container itself
+is open: the layout policy (ruby, indent, word parts, link hotspots), the
+`fontdefault` binding and the face stack (`rubyface` is stored, no draw path
+reads it), the backlog model, the window caption/status bar surfaces, the IME
 session binding and the native font-cache container are all unestablished.
 `text` (28,240 `.ast` occurrences) is dispatched to the game's own
 `tags.text`, which reaches these native tags; the dispatch point exists, the
