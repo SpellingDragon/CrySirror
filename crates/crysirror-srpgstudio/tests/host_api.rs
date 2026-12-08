@@ -1520,3 +1520,93 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
     }
     Ok(())
 }
+
+#[test]
+fn srpg_session_stores_the_two_words_the_battlesetup_entry_sets() -> anyhow::Result<()> {
+    // `scene\scene-battlesetup.js:111` stores `session.setStartEndType(
+    // StartEndType.NONE)` and `singleton\singleton-currentmap.js:170` stores
+    // `session.setMapBoundaryValue(1)`. The native cells are
+    // `[0x502FB4]+0x56F70` (`0x43D7C0` stores the word, `0x43D7A0` reads it) and
+    // `[0x502FB4]+0x4F200` (`0x43D690` stores `max(value, 0)`, `0x43D670` reads
+    // it). The constructor's values are measured: `0x402305` writes `7`
+    // (`StartEndType.NONE`) and `0x401251` writes `0`.
+    crysirror_srpgstudio::script_js::reset_session_scalars();
+    let mut ctx = Context::default();
+    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    for (member, expected) in [("getStartEndType", 7.0), ("getMapBoundaryValue", 0.0)] {
+        let answer = call_script_method(session, member, &[], &mut ctx)?;
+        assert_eq!(answer.as_number(), Some(expected), "{member} at start-up");
+    }
+    // The setter stores the argument (`0x43D7C0` has no range check).
+    for (setter, getter, argument, expected) in [
+        ("setStartEndType", "getStartEndType", 9.0, 9.0),
+        ("setMapBoundaryValue", "getMapBoundaryValue", 2.0, 2.0),
+        // `0x43D690` clamps a negative argument to `0` (`cmovg`).
+        ("setMapBoundaryValue", "getMapBoundaryValue", -4.0, 0.0),
+    ] {
+        call_script_method(session, setter, &[JsValue::from(argument)], &mut ctx)?;
+        let answer = call_script_method(session, getter, &[], &mut ctx)?;
+        assert_eq!(answer.as_number(), Some(expected), "{setter}({argument})");
+    }
+    // A fresh host re-seeds the constructor's values, so one playthrough cannot
+    // inherit the previous one's words.
+    crysirror_srpgstudio::script_js::reset_session_scalars();
+    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let answer = call_script_method(session, "getStartEndType", &[], &mut ctx)?;
+    assert_eq!(answer.as_number(), Some(7.0), "a new host starts at NONE");
+    // The member the entry stops at today still fails by name, so a later
+    // reader cannot mistake the refusal for a value.
+    let error = call_script_method(session, "getEnemyList", &[], &mut ctx)
+        .expect_err("the current map's enemy list is not decoded");
+    let message = error.to_string();
+    assert!(message.contains("does not declare \"getEnemyList\""), "{message}");
+    Ok(())
+}
+
+#[test]
+fn srpg_meta_session_total_player_list_is_the_empty_data_list() -> anyhow::Result<()> {
+    // `PlayerList.getMainList()` is `root.getMetaSession().getTotalPlayerList()`
+    // (`singleton\singleton-unitlist.js:98`) and every `AllUnitList.*` reader
+    // walks the answer with `getCount`/`getData`. The stock `EnemyList`/
+    // `AllyList` fallback builds `StructureBuilder.buildDataList()` with an
+    // empty `setDataArray` (`:120`/`:144`), which is the shape a new session
+    // with no unit answers. The fixture below is that builder
+    // (`singleton\singleton-struct.js:466`); it stands in for the stock unit so
+    // the port's own unit can be read without the retail store.
+    let mut ctx = Context::default();
+    ctx.eval(boa_engine::Source::from_bytes(
+        b"var StructureBuilder = {
+            buildDataList: function () {
+              return {
+                _arr: null,
+                setDataArray: function (arr) { this._arr = arr; },
+                getCount: function () { return this._arr.length; },
+                getData: function (index) { return this._arr[index]; }
+              };
+            }
+          };",
+    ))
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    ctx.eval(boa_engine::Source::from_bytes(
+        crysirror_srpgstudio::script_js::META_SESSION_JS.as_bytes(),
+    ))
+    .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let meta = crysirror_srpgstudio::script_js::meta_session(&mut ctx)?;
+    let meta = meta.as_object().expect("the meta session");
+    let list = call_script_method(meta, "getTotalPlayerList", &[], &mut ctx)?;
+    let list = list.as_object().expect("a list object, not a bare array");
+    assert!(!list.is_array(), "the DataList shape is an object");
+    let count = call_script_method(list, "getCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(0.0), "no unit before a save loads");
+    let first = call_script_method(list, "getData", &[JsValue::from(0)], &mut ctx)?;
+    assert!(first.is_undefined(), "index 0 beyond the empty list: {first:?}");
+    // The list is rebuilt per call, like the native member's fresh wrapper.
+    let again = call_script_method(meta, "getTotalPlayerList", &[], &mut ctx)?;
+    assert!(
+        !again.strict_equals(&JsValue::from(list.clone())),
+        "each read answers its own list object"
+    );
+    Ok(())
+}

@@ -1801,8 +1801,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The meta-session singleton unit (`root.getMetaSession()`).
+///
+/// `getTotalPlayerList` answers the *empty* `DataList` a new session holds:
+/// `PlayerList.getMainList()` is this member and every `AllUnitList.*` reader
+/// walks the answer with `getCount`/`getData`, so a bare array is the wrong
+/// shape. The stock `EnemyList`/`AllyList` fallback builds exactly
+/// `StructureBuilder.buildDataList()` + `setDataArray([])`
+/// (`singleton\singleton-unitlist.js` `:120`/`:144`), which is the empty state
+/// this unit builds; a session that never loaded an original save holds no unit,
+/// and this port never loads one ([`crate::adapter`] `export_original_save`/
+/// `import_original_save` answer `Unsupported`).
 pub const META_SESSION_JS: &str = "(function(){
   if (globalThis.__p2a_metaSession) { return globalThis.__p2a_metaSession; }
+  function emptyDataList() {
+    var list = StructureBuilder.buildDataList();
+    list.setDataArray([]);
+    return list;
+  }
   var meta = {
     _gold: 0,
     _difficulty: { custom: {} },
@@ -1822,7 +1838,7 @@ pub const META_SESSION_JS: &str = "(function(){
     getBonus: function () { return 0; },
     setBonus: function (value) {},
     getStockItemArray: function () { return []; },
-    getTotalPlayerList: function () { return []; }
+    getTotalPlayerList: function () { return emptyDataList(); }
   };
   globalThis.__p2a_metaSession = meta;
   return meta;
@@ -1862,6 +1878,14 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
 /// belong to the map scene the port does not step ([`crate::adapter`]
 /// `SATD-srpgstudio-map-scene`), so they are not declared and fail through the
 /// object's `get` trap by name.
+///
+/// Two pairs are declared beyond the draws: `getStartEndType`/`setStartEndType`
+/// (`+0x56F70`, the constructor writes `StartEndType.NONE` at `0x402305`) and
+/// `getMapBoundaryValue`/`setMapBoundaryValue` (`+0x4F200`, written `0` at
+/// `0x401251`, and the setter clamps a negative argument to `0` at `0x43D690`).
+/// They are the two session words the battle-setup entry stores by value
+/// (`scene\scene-battlesetup.js:111`, `singleton\singleton-currentmap.js:170`),
+/// so the values live in [`SESSION_SCALARS`] rather than in a guess.
 pub fn game_session(
     installed: Option<&crate::map_list::MapRecord>,
     ctx: &mut Context,
@@ -1900,6 +1924,22 @@ pub fn game_session(
         (
             "drawUnitSet",
             NativeFunction::from_copy_closure(session_draw_unit_set),
+        ),
+        (
+            "getStartEndType",
+            NativeFunction::from_copy_closure(session_get_start_end_type),
+        ),
+        (
+            "setStartEndType",
+            NativeFunction::from_copy_closure(session_set_start_end_type),
+        ),
+        (
+            "getMapBoundaryValue",
+            NativeFunction::from_copy_closure(session_get_map_boundary_value),
+        ),
+        (
+            "setMapBoundaryValue",
+            NativeFunction::from_copy_closure(session_set_map_boundary_value),
         ),
     ] {
         let method = FunctionObjectBuilder::new(ctx.realm(), function)
@@ -2190,6 +2230,80 @@ fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
 /// for the mapping; the empty unit list is the native empty state.
 fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_no_map(args, "game session.drawUnitSet", 5, ctx)
+}
+
+/// `StartEndType.NONE`, the session constructor's `+0x56F70` value
+/// (`0x402305: mov dword ptr [edi + 0x56f70], 0x7`).
+pub const START_END_NONE: i64 = 7;
+
+thread_local! {
+    /// The two session cells the entry stores by value: `+0x56F70` (the start
+    /// and end type, [`START_END_NONE`] from the constructor at `0x402305`) and
+    /// `+0x4F200` (the map boundary value, written `0` at `0x401251`).
+    ///
+    /// The native storage is the session singleton, so the port keeps the two
+    /// words the same way it keeps the screen effect ([`crate::draw`]
+    /// `SCREEN_EFFECT`): one cell per script host, re-seeded by
+    /// [`reset_session_scalars`] when a host loads.
+    static SESSION_SCALARS: std::cell::Cell<(i64, i64)> =
+        const { std::cell::Cell::new((START_END_NONE, 0)) };
+}
+
+/// Re-seed [`SESSION_SCALARS`] to the constructor's values for a new host.
+pub fn reset_session_scalars() {
+    SESSION_SCALARS.with(|slot| slot.set((START_END_NONE, 0)));
+}
+
+/// `session.getStartEndType()`: the `+0x56F70` cell (`0x43D7A0` reads it into
+/// the out-parameter).
+fn session_get_start_end_type(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _ctx: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(SESSION_SCALARS.with(|slot| slot.get().0)))
+}
+
+/// `session.setStartEndType(type)`: `[+0x56F70] = type` (`0x43D7C0`, one word,
+/// no range check). `scene\scene-battlesetup.js:111` passes `StartEndType.NONE`
+/// when the battle-setup scene completes its member data.
+fn session_set_start_end_type(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let value = js_int_arg(args, 0, "game session.setStartEndType", ctx)?;
+    SESSION_SCALARS.with(|slot| {
+        let (_, boundary) = slot.get();
+        slot.set((i64::from(value), boundary));
+    });
+    Ok(JsValue::undefined())
+}
+
+/// `session.getMapBoundaryValue()`: the `+0x4F200` cell (`0x43D670`).
+fn session_get_map_boundary_value(
+    _this: &JsValue,
+    _args: &[JsValue],
+    _ctx: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(SESSION_SCALARS.with(|slot| slot.get().1)))
+}
+
+/// `session.setMapBoundaryValue(value)`: `[+0x4F200] = max(value, 0)`
+/// (`0x43D690`: `xor ecx, ecx; test eax, eax; cmovg ecx, eax` — a negative
+/// argument stores `0`). `singleton\singleton-currentmap.js:170` passes `1`
+/// when `DataConfig.isMapEdgePassable()` is false.
+fn session_set_map_boundary_value(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let value = js_int_arg(args, 0, "game session.setMapBoundaryValue", ctx)?;
+    SESSION_SCALARS.with(|slot| {
+        let (start_end, _) = slot.get();
+        slot.set((start_end, i64::from(value).max(0)));
+    });
+    Ok(JsValue::undefined())
 }
 
 /// A map simulator: the configuration setters the store reaches, as state

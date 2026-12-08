@@ -503,6 +503,9 @@ impl SrpgVm {
     /// every unit of the store in definition order.
     fn load(&mut self, host: &mut dyn HostServices, mut file: File, store: Store) -> Result<()> {
         let mut js = Js::new(&SRPG_STUDIO_JS)?;
+        // The session singleton's by-value cells start at the constructor's
+        // values for a fresh host (`script_js::reset_session_scalars`).
+        crate::script_js::reset_session_scalars();
         js.set_dispatch(Box::new(RootSurface {
             session: Rc::clone(&self.session),
         }));
