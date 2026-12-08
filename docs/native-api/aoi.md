@@ -708,6 +708,13 @@ order in which the four-byte ground fields (`+0x19e`, `+0x1a1`, `+0x1ce`,
 `+0x1cf`) are written upstream is 未知; they are carried as read, never
 rewritten, and a session that imports no save starts them zeroed.
 
+**Scene layer ownership (static).** The `tit_*` layers belong to the territory
+the `Title` task creates (`0x409d92`: 640×1440); `_AgsTaskFree` on that task
+runs its teardown `0x409d74`, which deletes the territory, so the hand-over to
+`GameStart`/`Office` **removes** the title's own layers instead of hiding them.
+Which entries that single delete covers is 未知; the adapter removes every scene
+id the task published (`native::TitleTask::close`).
+
 ### Input block (static)
 
 - The only input source is the AGS.dll input block `[0x1002ad4c]+0x13c`.
@@ -1016,15 +1023,17 @@ static fact):
   button press. Touch has no right button or Esc, so the native `0x1002`
   return is the only return and a window opened on a touch-only host names
   that gap in the host log.
-- The snapshot schema is `AOIVMS9`: it adds the title's `GameSave(0)` window
-  state (the `+0x08` load window; the same `0x421b10` field set the Office
-  window carries) to the `AOIVMS8` `MessageWnd` producing script frame
-  (`0x403006`'s `interp`), the `AOIVMS7` session history lines (`0x4010de`,
-  outside the `0x44450` save block) and open `LogWnd` (top line, visual ids),
-  the `AOIVMS6` hundred-slot `GameSave` page state (page, occupancy, ten row
-  bands, ten page tabs), the `SystemWnd` mode/volumes/exits and
-  `ground+0x34`; `AOIVMS8` and older are refused by name.
-  `AoiVm::snapshot_schema` reports 9.
+- The snapshot schema is `AOIVMS10`: it adds the title's published scene ids
+  (so a restored title still removes its own layers when a later hand-over
+  frees it) to the `AOIVMS9` title `GameSave(0)` window state (the `+0x08` load
+  window; the same `0x421b10` field set the Office window carries), the
+  `AOIVMS8` `MessageWnd` producing script frame (`0x403006`'s `interp`), the
+  `AOIVMS7` session history lines (`0x4010de`, outside the `0x44450` save
+  block) and open `LogWnd` (top line, visual ids), the `AOIVMS6` hundred-slot
+  `GameSave` page state (page, occupancy, ten row bands, ten page tabs), the
+  `SystemWnd` mode/volumes/exits and `ground+0x34`; `AOIVMS9` and older are
+  refused by name.
+  `AoiVm::snapshot_schema` reports 10.
 
 ### Input bit table (`_AgsKeyRun`, static)
 

@@ -240,6 +240,10 @@ impl AoiVm {
                 let outcome = (|| -> anyhow::Result<VmYield> {
                     let script = crate::native::game_start(&self.mount)?;
                     let idle = InputFrame::default();
+                    // `0x40a1d9`: the poll frees the `Title` task it dispatched
+                    // from, and that task's teardown deletes its territory, so
+                    // the title layers leave the scene before `Office` paints.
+                    self.machine.close_title(host, self.client)?;
                     // Frames 1 and 2: the new-game reset and the pro00 task.
                     self.machine.begin_new_game(script)?;
                     let _ =
@@ -321,7 +325,7 @@ impl VmAdapter for AoiVm {
     }
 
     fn snapshot_schema(&self) -> u32 {
-        9
+        10
     }
 
     fn step(

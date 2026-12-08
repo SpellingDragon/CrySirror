@@ -21,7 +21,7 @@ use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
     ClientStorage, FileSystem, FontLibrary, HostServices, InputFrame, LogReceipt, SIMPLE_TEXT_LAYOUT,
 };
-use crysirror_core::state::{ClientId, Command, Sprite, Visual};
+use crysirror_core::state::{ClientId, Command, Limits, SceneState, Sprite, Visual};
 use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_runtime::AdapterRegistry;
 
@@ -94,6 +94,31 @@ fn published_entry(sprite: &Sprite) -> &str {
     relative
         .rsplit_once('/')
         .map_or(relative, |(_, entry)| entry)
+}
+
+/// Fold every recorded command into the host's scene model.
+///
+/// `RecordingHost` only records; `SceneState::apply_batch` is what a host does
+/// with the batch. The fold therefore answers "what is drawn now", not "what
+/// was published at some point" — a `RemoveVisual` drops its id.
+fn scene_of(host: &RecordingHost) -> SceneState {
+    let mut scene = SceneState::default();
+    scene
+        .apply_batch(CLIENT, host.commands(), Limits::default())
+        .expect("the recorded commands apply to the scene model");
+    scene
+}
+
+/// Sprite asset paths the scene draws, in draw order.
+fn scene_entries(scene: &SceneState) -> Vec<String> {
+    scene
+        .draw_order()
+        .iter()
+        .filter_map(|(_, node)| match &node.visual {
+            Visual::Sprite(sprite) => Some(sprite.asset.relative().to_string()),
+            _ => None,
+        })
+        .collect()
 }
 
 fn fixture_dir(tag: &str) -> PathBuf {
@@ -971,6 +996,110 @@ fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
         "aoi native: first entry dispatched GameStart, {} drew {} and the office territory",
         vm.machine().script().label,
         "__aoi/test/game.iph"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// `0x40a1d9` frees the `Title` task, whose teardown `0x409d74` deletes the
+/// task's own territory: the title's layers leave the scene at the hand-over.
+///
+/// Negative anchor: while the title runs, the folded scene draws the scroll
+/// territory, the background pair, the assembly backdrop and the four retail
+/// buttons, so the positive half cannot pass vacuously. Positive anchor: after
+/// the `GameStart` dispatch the scene draws no `tit_*` sprite at all, only the
+/// in-game layers. Device frame 09.4 showed the SYS/SAVE/LOAD/系統/終了
+/// bitmaps still over the first in-game screen.
+#[test]
+fn aoi_title_layers_leave_the_scene_on_hand_over() {
+    let dir = title_menu_fixture("title-layer-teardown");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    assert_eq!(
+        vm.step(&mut host, NO_INPUT, 8)
+            .expect("the halting entry script hands over to the title task"),
+        VmYield::WaitForInput
+    );
+    drive_title_to_poll(&mut vm, &mut host);
+    let during = scene_entries(&scene_of(&host));
+    for entry in [
+        "__aoi/test/tit_a00.iph",
+        "__aoi/test/tit_b00.iph",
+        "__aoi/test/tit_b01.iph",
+        "__aoi/test/tit_a01.iph",
+        "__aoi/test/tit_a04.iph",
+    ] {
+        assert!(
+            during.iter().any(|drawn| drawn == entry),
+            "the title scene draws {entry}: {during:?}"
+        );
+    }
+    let layers = vm
+        .machine()
+        .title()
+        .expect("the title task runs")
+        .visuals()
+        .to_vec();
+    assert_eq!(
+        layers.len(),
+        7,
+        "the territory, the background pair, the assembly backdrop and four buttons: {layers:?}"
+    );
+    // Schema `AOIVMS10` carries the ids, so a restored title removes the same
+    // layers a live one does; the reader consumes exactly what the writer wrote.
+    let bytes = vm.snapshot().expect("snapshot the title machine");
+    let mut restored = Machine::load(vm.machine().script().clone()).expect("load the same script");
+    restored
+        .restore(&bytes)
+        .expect("restore the title snapshot");
+    assert_eq!(
+        restored
+            .title()
+            .expect("the title survives the snapshot")
+            .visuals(),
+        layers.as_slice(),
+        "a restored title keeps the ids it published"
+    );
+    let press = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0x0002,
+        pointer_x: 1,
+        pointer_y: 1,
+    };
+    assert_eq!(
+        vm.step(&mut host, press, 16)
+            .expect("the poll segment dispatches GameStart"),
+        VmYield::WaitForInput
+    );
+    assert!(vm.machine().title().is_none(), "0x40a1d9 freed the title");
+    let after = scene_entries(&scene_of(&host));
+    let left: Vec<&String> = after
+        .iter()
+        .filter(|entry| {
+            entry
+                .rsplit_once('/')
+                .map_or(entry.as_str(), |(_, name)| name)
+                .starts_with("tit_")
+        })
+        .collect();
+    assert!(
+        left.is_empty(),
+        "no title layer may survive the hand-over: {left:?}"
+    );
+    for entry in ["__aoi/test/game.iph", "__aoi/test/ofc_a00.iph"] {
+        assert!(
+            after.iter().any(|drawn| drawn == entry),
+            "the in-game scene draws {entry}: {after:?}"
+        );
+    }
+    eprintln!(
+        "aoi native: the title's {} layers left the scene; the game scene draws {after:?}",
+        layers.len()
     );
     assert_eq!(vm.last_error(), None);
     fs::remove_dir_all(&dir).ok();

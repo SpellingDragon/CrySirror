@@ -831,15 +831,28 @@ impl Machine {
         Ok(())
     }
 
+    /// `0x40a1d9`: the poll segment frees the `Title` task it dispatched from.
+    ///
+    /// `_AgsTaskFree` runs the task's teardown `0x409d74`, which deletes the
+    /// territory the task created (see [`crate::native::TitleTask::close`]), so
+    /// the title's own layers leave the scene at the hand-over instead of
+    /// staying under the `Office` territory.
+    pub fn close_title(&mut self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        match self.title.take() {
+            Some(title) => title.close(host, client),
+            None => Ok(()),
+        }
+    }
+
     /// `0x422ce0(-1)` frames 1 and 2: the new-game reset and the `pro00`
     /// child script.
     ///
     /// Frame 1 (`0x422d0e`, `arg != 0`) clears `ground+0x33a0` and stores the
     /// three scalars; frame 2 (`0x422d72`) calls `0x402334(work, "pro.box",
     /// 0, 0)`, which starts `pro.box/pro00.txt` as a child task. The `Title`
-    /// task the poll dispatched from is freed (`0x40a1d9` `_AgsTaskFree`), so
-    /// it no longer exists and the session's ground block passes to the new
-    /// script task.
+    /// task the poll dispatched from is freed (`0x40a1d9` `_AgsTaskFree`, by
+    /// [`Machine::close_title`] before this frame), so it no longer exists and
+    /// the session's ground block passes to the new script task.
     pub fn begin_new_game(&mut self, script: Script) -> Result<()> {
         ensure!(
             !script.code.is_empty(),
@@ -1068,7 +1081,10 @@ impl Machine {
         mount: &Mount,
         client: ClientId,
     ) -> Result<()> {
-        self.title = None;
+        // `0x4228af`'s `_AgsTaskFreeChildAll(0)` frees the task the window was
+        // opened from; a title-opened window therefore takes the title's own
+        // layers with it (teardown `0x409d74`).
+        self.close_title(host, client)?;
         self.office = None;
         self.stack.clear();
         self.wait = None;
@@ -2140,7 +2156,11 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS9` adds the title's `GameSave(0)` window state (the
+    /// Schema `AOIVMS10` adds the title's published scene ids, so a restored
+    /// title still removes its own layers when a later hand-over frees it.
+    /// The magic field is eight bytes, so the two-digit schema spells
+    /// `AOIVMS10` without the NUL the one-digit schemas carry.
+    /// `AOIVMS9` added the title's `GameSave(0)` window state (the
     /// `+0x08` load window; the same `0x421b10` field set the Office window
     /// already carried), so a snapshot taken on the title restores the open
     /// window instead of dropping it. `AOIVMS8` added the `MessageWnd`'s
@@ -2155,7 +2175,7 @@ impl Machine {
     /// predates the per-tick `_CTaskWait` predicate; all are refused for the
     /// same reason: a snapshot is never reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS9\0".to_vec();
+        let mut out = b"AOIVMS10".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -2248,6 +2268,10 @@ impl Machine {
                 }
                 out.push(title.dispatched().map_or(0, MenuAction::code));
                 push_save(&mut out, title.save());
+                out.extend_from_slice(&(title.visuals().len() as u32).to_le_bytes());
+                for id in title.visuals() {
+                    out.extend_from_slice(&id.to_le_bytes());
+                }
             }
         }
         match &self.office {
@@ -2365,16 +2389,18 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS9\0",
-            "not an aoi machine snapshot (schema AOIVMS9); an AOIVMS8 snapshot carried the \
-             MessageWnd's producing script frame but not the title's GameSave window, an \
-             AOIVMS7 snapshot carried the LogWnd history but not that frame, an AOIVMS6 \
-             snapshot carried the hundred-slot GameSave page model but not that history, an \
-             AOIVMS5 snapshot carried the Office poll and single-page GameSave state but not \
-             that model, an AOIVMS4 snapshot carried the message state without those windows, \
-             an AOIVMS3 snapshot carried the ground block but no message buffer, an AOIVMS2 \
-             snapshot kept the ground block inside the title task and an AOIVMS1 snapshot \
-             predates the per-tick `_CTaskWait` predicate; none is reinterpreted"
+            cursor.take(8)? == b"AOIVMS10",
+            "not an aoi machine snapshot (schema AOIVMS10); an AOIVMS9 snapshot carried the \
+             title's GameSave window but not its published scene ids, an AOIVMS8 snapshot \
+             carried the MessageWnd's producing script frame but not the title's GameSave \
+             window, an AOIVMS7 snapshot carried the LogWnd history but not that frame, an \
+             AOIVMS6 snapshot carried the hundred-slot GameSave page model but not that \
+             history, an AOIVMS5 snapshot carried the Office poll and single-page GameSave \
+             state but not that model, an AOIVMS4 snapshot carried the message state without \
+             those windows, an AOIVMS3 snapshot carried the ground block but no message \
+             buffer, an AOIVMS2 snapshot kept the ground block inside the title task and an \
+             AOIVMS1 snapshot predates the per-tick `_CTaskWait` predicate; none is \
+             reinterpreted"
         );
         let frames = cursor.u32()? as usize;
         ensure!(
@@ -2532,6 +2558,17 @@ impl Machine {
                     ),
                 };
                 let save = read_save(&mut cursor)?;
+                let count = cursor.u32()? as usize;
+                ensure!(
+                    count <= crate::native::TITLE_BUTTONS.len() + 3,
+                    "snapshot holds {count} title visual ids; the chain publishes the territory, \
+                     the background pair, the assembly backdrop and {} buttons",
+                    crate::native::TITLE_BUTTONS.len()
+                );
+                let mut visuals = Vec::with_capacity(count);
+                for _ in 0..count {
+                    visuals.push(cursor.u32()?);
+                }
                 Some(TitleTask::from_parts(
                     phase,
                     scroll_frames,
@@ -2546,6 +2583,7 @@ impl Machine {
                     crate::ui::UiPanel::from_parts(entries, assembled),
                     dispatched,
                     save,
+                    visuals,
                 ))
             }
             other => bail!("snapshot holds title flag {other}"),

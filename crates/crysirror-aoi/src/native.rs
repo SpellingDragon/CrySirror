@@ -240,6 +240,10 @@ pub struct TitleTask {
     save: Option<SaveTask>,
     /// `0x409d92`: `_AgsTerritoryChangeEffect(0xb, 0xffff)` after the paint.
     transition: Transition,
+    /// Scene ids this task published: the territory the scroll repaints and
+    /// every one-shot layer (background pair, assembly backdrop, buttons).
+    /// [`TitleTask::close`] removes them when the task is freed.
+    visuals: Vec<u32>,
 }
 
 impl TitleTask {
@@ -279,6 +283,7 @@ impl TitleTask {
             dispatched: None,
             save: None,
             transition,
+            visuals: vec![id],
         })
     }
 
@@ -319,6 +324,33 @@ impl TitleTask {
         self.save.take()
     }
 
+    /// Scene ids this task published; [`TitleTask::close`] removes them.
+    pub fn visuals(&self) -> &[u32] {
+        &self.visuals
+    }
+
+    /// Teardown `0x409d74`: the task's territory leaves the scene with it.
+    ///
+    /// The teardown body is read as `_AgsTerritoryDelete` plus
+    /// `_AgsTerritoryChangeEffect(0xb, 0xffff)` (`docs/native-api/aoi.md`,
+    /// `Title` chain). Which entries that delete covers is not decoded: the
+    /// membership of `tit_b*`/`tit_a*` is inferred from the segments that
+    /// publish them, so the adapter removes every id the task published
+    /// (`Self::visuals`). The adapter's minimal meaning: a scene switch removes
+    /// the title's own layers instead of hiding them, so the two territories
+    /// (the 640×1440 scroll and the Office's 640×480) never share a screen.
+    pub fn close(self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if self.visuals.is_empty() {
+            return Ok(());
+        }
+        let batch: Vec<Command> = self
+            .visuals
+            .iter()
+            .map(|id| Command::RemoveVisual { id: *id })
+            .collect();
+        Ok(host.submit(client, &batch)?)
+    }
+
     /// Rebuild a snapshot's title task; `vm::Machine::restore` validated it.
     pub(crate) fn from_parts(
         phase: TitlePhase,
@@ -327,6 +359,7 @@ impl TitleTask {
         panel: UiPanel,
         dispatched: Option<MenuAction>,
         save: Option<SaveTask>,
+        visuals: Vec<u32>,
     ) -> Self {
         Self {
             phase,
@@ -336,6 +369,7 @@ impl TitleTask {
             dispatched,
             save,
             transition: Transition::from_progress(scroll_frames),
+            visuals,
         }
     }
 
@@ -389,16 +423,20 @@ impl TitleTask {
             TitlePhase::Background => {
                 // `0x409eaf`: the pair is selected by ground+0x58 (0/1/2).
                 let entry = format!("tit_b{}0.iph", ground.scenery());
-                submit_entry(host, mount, client, &entry, 0, 0, 1, *next_id)?;
+                let id = *next_id;
+                submit_entry(host, mount, client, &entry, 0, 0, 1, id)?;
                 *next_id += 1;
+                self.visuals.push(id);
                 self.phase = TitlePhase::Assemble;
                 Ok(TitleTick::Waiting)
             }
             TitlePhase::Assemble => {
                 // `0x409f11`: scene backdrop, the five buttons, the panel.
                 let entry = format!("tit_b{}1.iph", ground.scenery());
-                submit_entry(host, mount, client, &entry, 0, 0, 1, *next_id)?;
+                let id = *next_id;
+                submit_entry(host, mount, client, &entry, 0, 0, 1, id)?;
                 *next_id += 1;
+                self.visuals.push(id);
                 let mut cursor = 0i32;
                 for (entry, action) in TITLE_BUTTONS {
                     let enabled = match action {
@@ -409,9 +447,11 @@ impl TitleTask {
                     if !enabled {
                         continue;
                     }
+                    let id = *next_id;
                     let (width, height) =
-                        submit_entry(host, mount, client, entry, 0, cursor, 2, *next_id)?;
+                        submit_entry(host, mount, client, entry, 0, cursor, 2, id)?;
                     *next_id += 1;
+                    self.visuals.push(id);
                     self.panel.bind(
                         entry.to_string(),
                         action,
