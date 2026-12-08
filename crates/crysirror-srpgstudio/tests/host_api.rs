@@ -1372,5 +1372,34 @@ fn srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads() -> an
     assert!(message.contains("20x15"), "{message}");
     assert!(message.contains("SATD-srpgstudio-scene-table"), "{message}");
     assert!(message.contains("BATTLESETUP"), "{message}");
+
+    // The whole member face the BATTLESETUP entry and its first frames read:
+    // `CurrentMap.prepareMap` asks for the size, `_moveBeforeSetup` /
+    // `AutoScrollFlowEntry._isContinue` / `SortieSetting` ask for the two
+    // flags, and the unit/player tables ask for the id, the name and the force
+    // sortie count. None of them may answer a zero: the interface is one table,
+    // so the refusal is the same for every member and names the record.
+    for member in [
+        "getMapWidth",
+        "getMapHeight",
+        "isBattleSetupScreenDisplayable",
+        "isMapScroll",
+        "getId",
+        "getName",
+        "getForceSortieCount",
+        // A member outside the measured call sites refuses through the same
+        // trap, so no unlisted name can silently answer `undefined`.
+        "getNoSuchMapMember",
+    ] {
+        let error = call_script_method(map, member, &[], &mut ctx)
+            .expect_err("every member of the undecoded interface refuses");
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("IScriptMapInfo.{member}")),
+            "{message}"
+        );
+        assert!(message.contains("record index 1"), "{message}");
+        assert!(message.contains("SATD-srpgstudio-scene-table"), "{message}");
+    }
     Ok(())
 }
