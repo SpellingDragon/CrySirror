@@ -1186,17 +1186,24 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // so `_pushObjectSkill`'s state loop runs zero times), and stops at
             // the `ObjectType.TERRAIN` arm: `PosChecker.getTerrainFromPos`
             // forwards to `session.getTerrainFromPos(x, y, true)`
-            // (`singleton\singleton-system.js:455`), a game-session member the
-            // port's session object does not declare. A run that stopped
-            // anywhere else did not reach the scene the newGame branch selects.
+            // (`singleton\singleton-system.js:455`). The member is declared and
+            // keeps the native null arms, so the stop is the cell resolution it
+            // cannot answer: the enemy stands on (10, 9), whose `+0x224` word
+            // `0x3002090A` (`0x43D8E0` -> `0x403990` -> `0x48ED80`) indexes the
+            // class-`0x12C` chip lists at `[0x503270]+0x490`/`+0x4D0` and the
+            // terrain tables at `+0x210`/`+0x214`, neither of which the port
+            // decodes. A run that stopped anywhere else did not reach the scene
+            // the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("game session does not declare \"getTerrainFromPos\""),
+                stop.contains("game session.getTerrainFromPos(10, 9, true)")
+                    && stop.contains("0x3002090A")
+                    && stop.contains("SATD-srpgstudio-map-scene"),
                 "the BATTLESETUP entry answers the unit's turn-state list and stops at the \
-                 session's terrain member: {first}"
+                 session terrain arm's undecoded chip and terrain tables: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1224,8 +1231,10 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// unit answers `getTurnStateList` -> `getCount` (the record's `+0x24C`
 /// `0x271D` turn-state list is created empty and the map walk never fills it),
 /// and the entry stops at the `ObjectType.TERRAIN` arm: `PosChecker` forwards
-/// to `session.getTerrainFromPos(x, y, true)`, a game-session member the port
-/// does not declare yet.
+/// to `session.getTerrainFromPos(x, y, true)`, which the port declares with its
+/// native null arms and refuses for the enemy's (10, 9) cell because the
+/// class-`0x12C` chip lists at `[0x503270]+0x490`/`+0x4D0` and the terrain
+/// tables at `+0x210`/`+0x214` behind `0x48ED80` are undecoded.
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1315,13 +1324,20 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // empty by the initializer `0x474A60` and the map walk never fills it), so
     // the state loop runs zero times, and the `ObjectType.TERRAIN` arm asks
     // `PosChecker.getTerrainFromPos`, which forwards to
-    // `session.getTerrainFromPos(x, y, true)` — a game-session member the port
-    // does not declare — which is the stop. The record the stop belongs to is
-    // pinned by the diagnostics below.
+    // `session.getTerrainFromPos(x, y, true)`. The member is declared; its null
+    // arms are the native helper's own returns, and the enemy's (10, 9) cell is
+    // in bounds, so the stop is the cell resolution: the `+0x224` word
+    // `0x3002090A` indexes the class-`0x12C` chip lists at
+    // `[0x503270]+0x490`/`+0x4D0` and the terrain tables at
+    // `+0x210`/`+0x214` (`0x43D8E0` -> `0x403990` -> `0x48ED80`), which the
+    // port does not decode. The record the stop belongs to is pinned by the
+    // diagnostics below.
     anyhow::ensure!(
-        stop.contains("game session does not declare \"getTerrainFromPos\""),
-        "the BATTLESETUP entry answers the unit's turn-state list and stops at the session's \
-         terrain member: {first}"
+        stop.contains("game session.getTerrainFromPos(10, 9, true)")
+            && stop.contains("0x3002090A")
+            && stop.contains("SATD-srpgstudio-map-scene"),
+        "the BATTLESETUP entry answers the unit's turn-state list and stops at the session \
+         terrain arm's undecoded chip and terrain tables: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

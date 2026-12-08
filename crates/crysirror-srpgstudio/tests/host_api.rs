@@ -1610,6 +1610,114 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
 }
 
 #[test]
+fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lists(
+) -> anyhow::Result<()> {
+    // `session.getTerrainFromPos(x, y, flag)` is `IScriptGameSession` slot 24
+    // (`0x43D8E0`): the body reads the third argument as a `VARIANT_BOOL`
+    // (`cmp word [ebp+0x14], -1`), calls `0x403990(x, y, flag, 0, 0)` and
+    // answers `[record+0x114]` (AddRef through vtable slot 1). The helper's own
+    // early returns are the null answers: no installed record
+    // (`[0x502FB4]+0x264` at `0x4039A8`), a negative coordinate
+    // (`0x4039B5`/`0x4039C0`) and a coordinate past the record's `+0x20`/`+0x24`
+    // size (`0x4039CD`/`0x4039D5`). An in-bounds cell resolves through the
+    // class-`0x12C` chip lists at `[0x503270]+0x490`/`+0x4D0` and the terrain
+    // tables at `+0x210`/`+0x214` (`0x48ED80`), which stay undecoded, so that
+    // state names them instead of inventing a terrain.
+    crysirror_srpgstudio::script_js::reset_session_scalars();
+    let mut ctx = Context::default();
+    let flags = JsValue::from(true);
+    // No installed record: the helper's first guard.
+    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let answer = call_script_method(
+        session,
+        "getTerrainFromPos",
+        &[JsValue::from(0.0), JsValue::from(0.0), flags.clone()],
+        &mut ctx,
+    )?;
+    assert!(answer.is_null(), "no map answers null: {answer:?}");
+    // A record whose two arrays differ, so the flag's array choice is visible.
+    let mut record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 20,
+        height: 15,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        cells: vec![0; 300],
+        cells_second: vec![0; 300],
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "新規マップ".to_string(),
+        description: String::new(),
+        sub_lists: [0, 0, 0, 0, 0, 0],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
+        tail_events: [0, 0, 0, 0, 0, 0],
+        end: 0x136C,
+    };
+    record.cells_second[2 * 20 + 1] = 0x2002_0100;
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    // The native bounds: `x <= width - 1` and `y <= height - 1` after the
+    // negative test, so both edges are the helper's null.
+    for (x, y) in [(-1.0, 0.0), (0.0, -1.0), (20.0, 0.0), (0.0, 15.0)] {
+        let answer = call_script_method(
+            session,
+            "getTerrainFromPos",
+            &[JsValue::from(x), JsValue::from(y), flags.clone()],
+            &mut ctx,
+        )?;
+        assert!(
+            answer.is_null(),
+            "({x}, {y}) is outside the map and answers null: {answer:?}"
+        );
+    }
+    // An in-bounds cell names the undecoded chip and terrain tables, and the
+    // flag selects `+0x224` (`true`) or `+0x220` (`false`).
+    let error = call_script_method(
+        session,
+        "getTerrainFromPos",
+        &[JsValue::from(1.0), JsValue::from(2.0), flags.clone()],
+        &mut ctx,
+    )
+    .expect_err("an in-bounds cell names the undecoded chip lists");
+    let message = error.to_string();
+    assert!(message.contains("getTerrainFromPos(1, 2, true)"), "{message}");
+    assert!(message.contains("0x20020100"), "{message}");
+    assert!(message.contains("0x490"), "{message}");
+    assert!(message.contains("0x4D0"), "{message}");
+    assert!(message.contains("0x210"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
+    let error = call_script_method(
+        session,
+        "getTerrainFromPos",
+        &[JsValue::from(1.0), JsValue::from(2.0), JsValue::from(false)],
+        &mut ctx,
+    )
+    .expect_err("the false flag reads the +0x220 array");
+    let message = error.to_string();
+    assert!(message.contains("getTerrainFromPos(1, 2, false)"), "{message}");
+    assert!(message.contains("0x00000000"), "{message}");
+    // The native argument count is enforced before any cell is read.
+    let error = call_script_method(
+        session,
+        "getTerrainFromPos",
+        &[JsValue::from(1.0), JsValue::from(2.0)],
+        &mut ctx,
+    )
+    .expect_err("the native argument count is enforced");
+    let message = error.to_string();
+    assert!(message.contains("getTerrainFromPos"), "{message}");
+    assert!(message.contains("argument(s)"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn srpg_session_stores_the_two_words_the_battlesetup_entry_sets() -> anyhow::Result<()> {
     // `scene\scene-battlesetup.js:111` stores `session.setStartEndType(
     // StartEndType.NONE)` and `singleton\singleton-currentmap.js:170` stores

@@ -3728,3 +3728,143 @@ python3 ~/.pc2android/analysis/residue/srpg_typelib.py 0x14E044 0x14F400
 
 The typelib walker prints the `IScriptUnit` member order that fixes slot 85
 (`getTurnStateList`) and the `IScriptDataList` order at `0x155040`.
+
+## The session terrain member, and the stop at its undecoded tables (2026-12-09)
+
+Same copy (`game.exe` 1.316), same read-only static rule. Addresses are virtual
+addresses (image base `0x400000`). This section decodes the member the
+battle-setup entry stopped at after the turn-state list, and moves the measured
+stop onto the base-data tables behind it.
+
+### The member is slot 24, and the body is `0x43D8E0`
+
+`PosChecker.getTerrainFromPos` (`singleton\singleton-system.js:455`) forwards
+`session.getTerrainFromPos(x, y, true)`; `getTerrainFromPosEx` (`:465`) forwards
+`(x, y, false)`. In the `IScriptGameSession` name table (`0x14C764`, ending where
+`IScriptRestSession` starts at `0x14CEB0`) the member is the record with the name
+`getTerrainFromPos` (`0x14C9A0`); the records before it hold seventeen methods and
+one property (`mapInfo`), so it is method 17 and its wrapper slot is
+`7 + 17 = 24`: the vtable at `0x4DEB70` holds `0x43D8E0` at `+0x60`. The
+neighbours confirm the index (`getMapBoundaryValue` slot 19 `0x43D670`,
+`setMapBoundaryValue` 20 `0x43D690`, `getPassableDirectionFlag` 25 `0x43D940`,
+`getUnitFromPos` 26 `0x43D840` -> `0x403D10`).
+
+```
+0043D8E0  push ebp
+0043D8E1  mov  ebp, esp
+0043D8E3  mov  ecx, [0x502FB4]        ; the session singleton
+0043D8E9  xor  eax, eax
+0043D8EB  cmp  word [ebp+0x14], -1    ; the third argument as a VARIANT_BOOL
+0043D8F0  push 0
+0043D8F2  push 0
+0043D8F4  sete al                     ; arg3 == -1
+0043D8F7  push eax
+0043D8F8  push [ebp+0x10]             ; y
+0043D8FB  push [ebp+0xC]              ; x
+0043D8FE  call 0x403990
+0043D903  test eax, eax
+0043D905  je   0x43D924               ; null helper answer -> null out
+0043D908  mov  esi, [eax+0x114]       ; the terrain record's script wrapper
+0043D90E  test esi, esi
+0043D910  je   0x43D918
+0043D912  mov  eax, [esi]
+0043D914  push esi
+0043D915  call [eax+4]                ; AddRef
+0043D918  mov  eax, [ebp+0x18]
+0043D91B  mov  [eax], esi             ; the out-parameter
+```
+
+So the script's `true` (IDispatch `VARIANT_TRUE` = -1) is the one value that
+selects the second cell array; every other third argument selects the first.
+
+### `0x403990`: the bounds, then `0x48ED80`
+
+The helper's null returns are its first five guards, which are the port's null
+arms:
+
+| Guard | Address | Condition |
+| --- | --- | --- |
+| no installed record | `0x4039A8` | `[[0x502FB4]+0x264] == 0` |
+| negative x | `0x4039B3`/`0x4039B5` | `x < 0` |
+| negative y | `0x4039BE`/`0x4039C0` | `y < 0` |
+| x past the edge | `0x4039C8..0x4039CD` | `x > [record+0x20] - 1` |
+| y past the edge | `0x4039D2..0x4039D5` | `y > [record+0x24] - 1` |
+
+The array is `[record+0x224]` when the flag is non-zero and `[record+0x220]`
+otherwise (`0x4039E1..0x4039EA`), indexed `word = array[y * width + x]`
+(`0x4039D7`/`0x4039DA`). A cell whose index equals `-1` is the last null
+(`0x4039DC`/`0x4039DF`), which the bounds already exclude.
+
+`0x48ED80(ecx = word, edx = &out_table, [ebp+8] = &out_record, [ebp+0xC] =
+&out_index)` splits the word the way the blitter does (`eax = word >> 16`;
+`chip = eax & 0xFFF`, `selector = (eax >> 12) & 0xF`, `0x48EDA2..0x48EDD3`) and
+routes the selector:
+
+| Selector | List |
+| --- | --- |
+| `0`/`1`/`4`/`5` | `[[0x503270]+0x4D0]` |
+| `2`/`3` | `[[0x503270]+0x490]` |
+| `6`..`15` | `al` reads the uninitialised local byte at `[ebp-0x205]` (`0x48EDFF`); the binary's own route is undefined there |
+
+The list is walked as `[node+8] == chip` (`0x48EE30`..`0x48EE3A`). The chip
+node's `+0x14` picks the terrain table: a **zero** word searches
+`[[0x503270]+0x210]` by name (`[candidate+0x24]` against `[chip+0xC]`,
+`0x48EEC6`), a **non-zero** word searches `[[0x503270]+0x214]` by id
+(`[candidate+8]` against `[chip+8]`, `0x48EEBE`). A chip miss falls back to the
+`+0x214` head (`0x48EE3C`..`0x48EE4C`); a miss on both is the decoder's own
+error arm (`0x48EE52`).
+
+The terrain table record then turns the cell's low `u16` into a terrain id
+(`0x48EEE8..0x48EF25`): `index = (low >> 8) * [table+0xC] + (low & 0xFF)` and
+`id = i16 [[table+0x18] + index*2]`. The answer is the first node of the list
+at `[table+0x20]` whose `[node+8]` equals that id, with the list head as the
+fallback. `0x403990` answers that record, and `0x43D8E0` answers its `+0x114`.
+
+One retry sits between the decode and the return: when the resolved record's
+`[+0x14]` bits 16..31 equal 3 (`0x403A15..0x403A29`; the 64-bit shift of
+`[+0x10]`/`[+0x14]` by 32, then `shr eax, 0x10`, `cmp ax, 3`), the helper
+redoes the whole lookup on the `+0x220` array with the flag cleared
+(`0x403A2B..0x403A3C`). The port resolves no record, so it does not model the
+retry.
+
+### What the port answers
+
+The member is declared with its native three-argument shape. The null arms are
+the helper's own, so they answer null: no installed record, a negative
+coordinate and a coordinate outside the record's `+0x20`/`+0x24` size. An
+in-bounds cell needs the sixteen class-`0x12C` chip lists (`+0x490`; no loader
+fills `+0x4D0`), the two terrain tables (`+0x210`/`+0x214`) and the terrain
+records behind them, none of which this port decodes, so that state names them
+under `SATD-srpgstudio-map-scene` instead of inventing a terrain.
+
+### Measured on this copy
+
+The battle-setup entry reaches the arm with the enemy's map position
+`(10, 9)`; the `+0x224` word there is `0x3002090A` (selector 3, chip `0x090`,
+terrain map cell `0x090A` — x 10 in the low byte and y 9 in the high byte, the
+position the unit stands on). The stop is:
+
+```
+game session.getTerrainFromPos(10, 9, true) resolves the installed map
+1/25x18 cell word 0x3002090A through the class-0x12C chip lists at
+[0x503270]+0x490/+0x4D0 (0x48ED80) and the terrain tables at +0x210/+0x214,
+then answers [terrain record+0x114] (0x43D8E0)
+```
+
+The earlier section's "`session.getTerrainFromPos` ... the port does not
+declare" is superseded: the member is declared, and the stop is now the
+undecoded base-data tables it reads.
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/residue/srpg_typelib.py 14C778 14CEB0
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x43D8E0 40 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x403990 90 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48ED80 70 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48EE90 130 --bytes
+```
+
+The typelib walker's record order fixes the member's slot 24
+(`getPlayerList` is record 0 / slot 7, `getTerrainFromPos` record 18 /
+slot 24, `getMapBoundaryValue` record 13 / slot 19).

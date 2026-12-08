@@ -1975,6 +1975,23 @@ pub fn game_session(
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| anyhow!("srpgstudio: game session .{name}: {error}"))?;
     }
+    // `getTerrainFromPos` (`0x43D8E0`, slot 24) is the session's only
+    // three-argument member on this walk: `PosChecker.getTerrainFromPos`
+    // forwards `(x, y, true)` and `getTerrainFromPosEx` `(x, y, false)`
+    // (`singleton\singleton-system.js:462`/`:472`). Its null arms are the
+    // helper's own early returns; the non-null path reads the base-data chip
+    // and terrain lists, which the port does not decode (see
+    // [`session_get_terrain_from_pos`]).
+    let terrain = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(session_get_terrain_from_pos),
+    )
+    .name(JsString::from("getTerrainFromPos"))
+    .length(3)
+    .build();
+    object
+        .set(JsString::from("getTerrainFromPos"), terrain, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: game session .getTerrainFromPos: {error}"))?;
     for name in SESSION_LISTS {
         let method = FunctionObjectBuilder::new(
             ctx.realm(),
@@ -1996,6 +2013,73 @@ pub fn game_session(
 /// The `get` trap of the game session object.
 fn game_session_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     declared_get("game session", args, ctx)
+}
+
+/// `session.getTerrainFromPos(x, y, flag)`: `IScriptGameSession` slot 24.
+///
+/// `0x43D8E0` reads the third argument as a `VARIANT_BOOL` (`cmp word [ebp+0x14],
+/// -1`; `sete al`, so `true`/`-1` is the one non-zero spelling the native
+/// distinguishes), calls `0x403990(x, y, flag, 0, 0)` and, when that answers a
+/// record, AddRefs the record's `+0x114` (vtable slot 1) and stores it in the
+/// out-parameter; a null helper answer stores null. The null arms are the
+/// helper's own early returns: no installed record (`[0x502FB4]+0x264` at
+/// `0x4039A8`), a negative coordinate (`0x4039B5`/`0x4039C0`), a coordinate past
+/// the record's `+0x20`/`+0x24` size (`0x4039CD`/`0x4039D5`) and the empty index
+/// guard (`0x4039DC`).
+///
+/// The non-null path needs three undecoded tables. `0x48ED80` splits the cell
+/// word (`eax = word >> 16`; `chip = eax & 0xFFF`, `selector = (eax >> 12) &
+/// 0xF`) and routes the selector: `0`/`1`/`4`/`5` to the sixteen class-`0x12C`
+/// lists at `[0x503270]+0x4D0`, `2`/`3` to `+0x490` (`0x48EDD3..0x48EE1D`; no
+/// loader in this image fills `+0x4D0`); it walks the list comparing `[node+8]`
+/// with the chip id. The chip node's `+0x14` then picks the terrain-name table
+/// at `+0x210` (id match, `[esi+8]`) or `+0x214` (name match, `[esi+0x24]` vs
+/// `[chip+0xC]`), and the cell's low `u16` indexes that record's `+0xC` width,
+/// `+0x18` word table and `+0x20` record list (`0x48EEE8..0x48EF25`). The
+/// answer is the terrain record's `+0x114` script wrapper. None of those
+/// base-data lists is decoded, so an in-bounds cell names them instead of
+/// presenting a terrain the port would have to invent.
+fn session_get_terrain_from_pos(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "game session.getTerrainFromPos";
+    if args.len() != 3 {
+        return Err(js_err(format!(
+            "srpgstudio: {METHOD} takes 3 argument(s), got {}",
+            args.len()
+        )));
+    }
+    let x = js_int_arg(args, 0, METHOD, ctx)?;
+    let y = js_int_arg(args, 1, METHOD, ctx)?;
+    let second_array = args[2].to_boolean();
+    let Some(record) = installed_record() else {
+        return Ok(JsValue::null());
+    };
+    let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+        return Ok(JsValue::null());
+    };
+    if x >= record.width || y >= record.height {
+        return Ok(JsValue::null());
+    }
+    let index = usize::try_from(y * record.width + x).unwrap_or(usize::MAX);
+    let cells = if second_array {
+        &record.cells_second
+    } else {
+        &record.cells
+    };
+    let word = cells
+        .get(index)
+        .map_or_else(|| "outside the retained array".to_string(), |word| format!("0x{word:08X}"));
+    Err(js_err(format!(
+        "srpgstudio: game session.getTerrainFromPos({x}, {y}, {second_array}) resolves the \
+         installed map {}/{}x{} cell word {word} through the class-0x12C chip lists at \
+         [0x503270]+0x490/+0x4D0 (0x48ED80) and the terrain tables at +0x210/+0x214, then \
+         answers [terrain record+0x114] (0x43D8E0); those base-data lists are not decoded \
+         (SATD-srpgstudio-map-scene)",
+        record.index, record.width, record.height
+    )))
 }
 
 /// The nine list members of `IScriptGameSession` (slots 8..16), in slot order.
