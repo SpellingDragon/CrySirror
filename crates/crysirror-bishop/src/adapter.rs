@@ -50,7 +50,7 @@ use crate::vm::{BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK};
 use anyhow::{Context, Result, anyhow, ensure};
 use crysirror_core::{
     Error,
-    service::{HostServices, InputFrame, SIMPLE_TEXT_LAYOUT},
+    service::{HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, buttons},
     state::{ClientId, Color, Command, Rect, TextRun, Visual, VisualNode},
     vm::{VmAdapter, VmYield},
 };
@@ -177,6 +177,27 @@ impl BishopVm {
         Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS))
     }
 
+    /// One `Blocked` tick: confirming starts the declared game text
+    /// (`SATD-bishop-game-scene`), anything else is a frame wait and the
+    /// session stays alive.
+    fn tick_blocked(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        instruction_budget: u32,
+    ) -> crysirror_core::Result<VmYield> {
+        if input.buttons_pressed & buttons::ENTER == 0 || self.machine.text_started() {
+            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+        }
+        if let Err(error) = self.scenes.begin_game_text(&mut self.machine) {
+            return Err(self.fail(error));
+        }
+        // The same tick displays the first line: the machine executes the
+        // program's first `0x1d` with an empty frame so the confirm that opened
+        // the text does not immediately dismiss the line it produced.
+        self.tick_machine(host, InputFrame::default(), instruction_budget, true)
+    }
+
     /// Draws the `Blocked` message through the shared text surface.
     fn draw_blocked(&mut self, host: &mut dyn HostServices) -> crysirror_core::Result<()> {
         let Scene::Blocked { message } = self.scenes.scene() else {
@@ -238,7 +259,7 @@ impl VmAdapter for BishopVm {
     ) -> crysirror_core::Result<VmYield> {
         match self.scenes.scene() {
             Scene::Title => self.tick_title(host, input),
-            Scene::Blocked { .. } => Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS)),
+            Scene::Blocked { .. } => self.tick_blocked(host, input, instruction_budget),
             Scene::Boot | Scene::Game => {
                 let game = matches!(self.scenes.scene(), Scene::Game);
                 self.tick_machine(host, input, instruction_budget, game)
@@ -303,6 +324,16 @@ impl VmAdapter for BishopVm {
             },
             "scene_handoffs": scenes.handoffs().len(),
             "scene_diagnostics": scenes.diagnostics(),
+            "text_started": machine.text_started(),
+            "message": machine.message().map(|line| serde_json::json!({
+                "index": line.index,
+                "key": line.translation_key(),
+                "variant": line.variant,
+                "speaker": line.character,
+                "speaker_name": line.character_name,
+                "pc": line.pc,
+                "waiting": machine.message_wait(),
+            })),
             "title_menu_cursor": scenes.menu().cursor(),
             "title_menu_diagnostic": scenes.menu().diagnostic(),
             "title_menu_assets": scenes.menu().asset_diagnostics(),

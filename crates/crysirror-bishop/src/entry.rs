@@ -166,6 +166,35 @@ impl SceneManager {
         Ok(())
     }
 
+    /// Starts the declared game text from the `Blocked` Game state.
+    ///
+    /// **Declared rewrite, not an observed engine behaviour**
+    /// (`SATD-bishop-game-scene`): the retail flow out of `prologue` reaches
+    /// `main`, whose first instruction is the 12-byte unary `0x1B` (effect not in
+    /// the shipped data) and whose `morning`/`map`/`night` selection is the
+    /// undecoded 18-byte operator family, so the machine stops by name instead of
+    /// showing text. Confirming at that stop opens the program's first
+    /// display-message instruction through
+    /// [`Machine::begin_declared_game_text`] — a measured anchor (sample: pc
+    /// 0x37b35, `bishop:bsxx.dat#msg:0`) rather than a guessed flow. The scene
+    /// returns to `Game`, where the machine executes `0x1D` lines and waits for
+    /// input.
+    pub fn begin_game_text(&mut self, machine: &mut Machine) -> Result<u32> {
+        ensure!(
+            matches!(self.scene, Scene::Blocked { .. } | Scene::Game),
+            "Bishop scene manager starts the declared game text only in the Game or Blocked scene, \
+             not {:?} (SATD-bishop-game-scene)",
+            self.scene
+        );
+        let site = machine.begin_declared_game_text()?;
+        self.diagnostics.push(format!(
+            "declared game text starts at the program's first 0x1d site 0x{site:x}; the retail \
+             flow selection out of `main` is undecoded (SATD-bishop-game-scene)"
+        ));
+        self.scene = Scene::Game;
+        Ok(site)
+    }
+
     pub fn scene(&self) -> &Scene {
         &self.scene
     }

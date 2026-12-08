@@ -91,6 +91,12 @@ const OBJECT_NAMES_DESCRIPTOR: usize = 3;
 /// exactly this table.
 const VARIABLE_INDEX_DESCRIPTOR: usize = 6;
 const VARIABLE_NAMES_DESCRIPTOR: usize = 7;
+/// Message table: a `u32` index of UTF-16 code-unit offsets into
+/// [`MESSAGE_BLOCK_DESCRIPTOR`]. The sample carries 37,086 entries (`@0x34` =
+/// 0x90DE records the same count) and the 37,000 `0x1D` sites index it
+/// (design §02.7/§02.10.6, 09.1e).
+const MESSAGE_INDEX_DESCRIPTOR: usize = 12;
+const MESSAGE_BLOCK_DESCRIPTOR: usize = 13;
 /// The last descriptor's recorded size leaves the sample file (❓ design
 /// §02.10.6); it is the only descriptor whose span is not enforced.
 const UNASSIGNED_DESCRIPTOR: usize = 13;
@@ -154,6 +160,32 @@ pub struct BsxInstruction {
     pub length: u32,
 }
 
+/// The operands of one `0x1D` display-message instruction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MessageOperands {
+    /// The variant byte at +1 (`0..=2` in the sample); the message index is
+    /// the same field for every variant.
+    pub variant: u8,
+    /// The message-table index (the localization key's `<index>`).
+    pub message: u32,
+    /// The speaker-name index (descriptor 2/3) a variant `>= 1` site carries.
+    pub character: Option<u32>,
+}
+
+/// The measured operand of the 12-byte unary family (`0x1A`–`0x1C`/`0x3D`),
+/// the `0x12` destination field. The *effect* stays undecoded
+/// (`SATD-bishop-bsx-semantics`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnaryOperand {
+    pub op: u8,
+    /// Destination kind at +6 (3 = script variable at every sample site).
+    pub kind: u8,
+    /// Destination width byte at +7 (1 at every sample site).
+    pub width: u8,
+    /// Destination id at +8 (inside descriptor 6/7 at every sample site).
+    pub id: u32,
+}
+
 /// One label-graph edge planted by `0x03`/`0x07`/`0x08`/`0x09`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BsxEdge {
@@ -187,6 +219,11 @@ pub struct BsxProgram {
     names: Vec<String>,
     /// Descriptor 6/7 names, the operands the `0x12` variable form indexes.
     variables: Vec<String>,
+    /// Descriptor 12 message offsets (UTF-16 code units).
+    message_offsets: Vec<u32>,
+    /// Descriptor 13 message block, sliced from its offset to the container
+    /// end (the recorded size leaves the sample file, design §02.10.6 ❓).
+    message_block: Vec<u8>,
 }
 
 impl BsxProgram {
@@ -283,6 +320,24 @@ impl BsxProgram {
             "variable",
         )?;
 
+        let (message_index_offset, message_index_size) = descriptors[MESSAGE_INDEX_DESCRIPTOR];
+        ensure!(
+            message_index_size as usize % 4 == 0,
+            "BSXScript message index 0x{message_index_size:x} is not a whole number of u32 entries"
+        );
+        let message_count = message_index_size as usize / 4;
+        let (message_block_offset, _recorded) = descriptors[MESSAGE_BLOCK_DESCRIPTOR];
+        ensure!(
+            message_block_offset as usize <= bytes.len(),
+            "BSXScript message block 0x{message_block_offset:x} leaves the {}-byte container",
+            bytes.len()
+        );
+        let mut message_offsets = Vec::with_capacity(message_count);
+        for index in 0..message_count {
+            message_offsets.push(field(bytes, message_index_offset as usize + index * 4));
+        }
+        let message_block = bytes[message_block_offset as usize..].to_vec();
+
         Ok(Self {
             code,
             code_offset,
@@ -293,6 +348,8 @@ impl BsxProgram {
             edges_from,
             names,
             variables,
+            message_offsets,
+            message_block,
         })
     }
 
@@ -351,6 +408,139 @@ impl BsxProgram {
     /// The decoded instruction list, in stream order.
     pub fn instructions(&self) -> &[BsxInstruction] {
         &self.instructions
+    }
+
+    /// The message-table entry count (descriptor 12; 37,086 in the sample).
+    pub fn messages(&self) -> usize {
+        self.message_offsets.len()
+    }
+
+    /// One message-table entry, decoded from the UTF-16LE block.
+    ///
+    /// The index is the `0x1D` operand and the localization key is
+    /// `bishop:bsxx.dat#msg:<index>` (09.1e), so this is the text the retail
+    /// script displays. An index outside the table, an offset that leaves the
+    /// block, a body without its NUL terminator or a body that is not decodable
+    /// UTF-16LE fails by name: the sample's 37,086 entries are the only
+    /// admissible text source, and a guessed empty string would hide a real
+    /// miss.
+    pub fn message(&self, index: u32) -> Result<String> {
+        let offset = *self.message_offsets.get(index as usize).ok_or_else(|| {
+            anyhow::anyhow!(
+                "Bishop BSXScript message {index} is outside the {}-entry message table (bishop:bsxx.dat#msg:{index}, SATD-bishop-game-scene)",
+                self.message_offsets.len()
+            )
+        })? as usize;
+        let start = offset.checked_mul(2).ok_or_else(|| {
+            anyhow::anyhow!("Bishop BSXScript message {index} offset 0x{offset:x} overflows")
+        })?;
+        ensure!(
+            start < self.message_block.len(),
+            "Bishop BSXScript message {index} offset 0x{offset:x} leaves the 0x{:x}-byte message block (SATD-bishop-game-scene)",
+            self.message_block.len()
+        );
+        let mut end = start;
+        loop {
+            ensure!(
+                end + 1 < self.message_block.len(),
+                "Bishop BSXScript message {index} at 0x{start:x} is not NUL-terminated inside the message block (SATD-bishop-game-scene)"
+            );
+            if self.message_block[end] == 0 && self.message_block[end + 1] == 0 {
+                break;
+            }
+            end += 2;
+        }
+        let units: Vec<u16> = self.message_block[start..end]
+            .chunks_exact(2)
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16(&units).map_err(|_| {
+            anyhow::anyhow!(
+                "Bishop BSXScript message {index} at 0x{start:x} is not decodable UTF-16LE (bishop:bsxx.dat#msg:{index}, SATD-bishop-game-scene)"
+            )
+        })
+    }
+
+    /// The operands of one `0x1D` display-message instruction.
+    ///
+    /// The measured layout (design §02.10.6, cross-checked with
+    /// `crskycode/BSXScript_Tool`'s `OpcodeDisplayMessage` ⚠️): variant byte at
+    /// +1 in `0..=2`; message index `u32` at +2; a variant `>= 1` site carries a
+    /// speaker-name index `u32` at +6. The 37,000 sample sites index the
+    /// 37,086-entry message table and the descriptor 2/3 name table respectively.
+    pub fn message_operands(&self, instruction: &BsxInstruction) -> Result<MessageOperands> {
+        ensure!(
+            instruction.op == MESSAGE,
+            "Bishop BSXScript instruction 0x{:02x} at 0x{:x} is not the 0x1d display-message form",
+            instruction.op,
+            instruction.offset
+        );
+        let at = instruction.offset as usize;
+        ensure!(
+            instruction.length >= 6,
+            "Bishop BSXScript message at 0x{at:x} is {} bytes, shorter than its 6-byte head",
+            instruction.length
+        );
+        let variant = self.code[at + 1];
+        ensure!(
+            variant <= 2,
+            "Bishop BSXScript message variant {variant} at 0x{at:x} is outside 0..=2 (design §02.10.6)"
+        );
+        let message = read_u32(&self.code, at + 2);
+        let character = if variant >= 1 {
+            ensure!(
+                instruction.length >= 10,
+                "Bishop BSXScript message variant {variant} at 0x{at:x} is {} bytes, shorter than its speaker field at +6",
+                instruction.length
+            );
+            Some(read_u32(&self.code, at + 6))
+        } else {
+            None
+        };
+        Ok(MessageOperands {
+            variant,
+            message,
+            character,
+        })
+    }
+
+    /// The first `0x1D` display-message instruction of the program, in code
+    /// order.
+    ///
+    /// The retail scene selection is unreadable (`SATD-bishop-bsx-semantics`),
+    /// so the adapter's declared game-text start needs a measured anchor rather
+    /// than a guessed flow: this is the first site in the block, the same site
+    /// the message pool's entry 0 belongs to (measured on the sample: pc
+    /// 0x37b35 in `L00_001_replay_begin`, `bishop:bsxx.dat#msg:0`).
+    pub fn first_message_site(&self) -> Option<u32> {
+        self.instructions
+            .iter()
+            .find(|instruction| instruction.op == MESSAGE)
+            .map(|instruction| instruction.offset)
+    }
+
+    /// The measured operand of the 12-byte unary family (`0x1A`–`0x1C`,
+    /// `0x3D`).
+    ///
+    /// Measured over the sample's 219 sites (218 `0x1B`, 1 `0x1C`, none of
+    /// `0x1A`/`0x3D`): the field layout is the `0x12` destination field — kind
+    /// at +6 (always 3, the script variable kind), width byte at +7 (always 1)
+    /// and the id `u32` at +8, always inside the 168-entry descriptor 6/7
+    /// table. The *effect* is not in the shipped data and the interpreter is not
+    /// in the readable image, so the machine still refuses the form by name with
+    /// this operand (`SATD-bishop-bsx-semantics`).
+    pub fn unary_operand(&self, instruction: &BsxInstruction) -> UnaryOperand {
+        let at = instruction.offset as usize;
+        UnaryOperand {
+            op: instruction.op,
+            kind: self.code.get(at + 6).copied().unwrap_or_default(),
+            width: self.code.get(at + 7).copied().unwrap_or_default(),
+            id: if instruction.length >= 12 {
+                read_u32(&self.code, at + 8)
+            } else {
+                0
+            },
+        }
     }
 
     /// The instruction at a code-block offset, if one starts there.

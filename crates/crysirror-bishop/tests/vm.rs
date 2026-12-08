@@ -27,8 +27,8 @@ use crysirror_bishop::title_scene::{
 use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_script_pack};
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
-    BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, Machine, OPCODE_CATALOG,
-    OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, UNDISPATCHED_GAPS,
+    BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, MESSAGE_VISUAL_ID, Machine,
+    OPCODE_CATALOG, OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::image_processing::ImageResource;
@@ -176,6 +176,67 @@ fn build_program_with_tables(
 }
 
 // ---- bytecode fixtures (design §02.10.6) -----------------------------------
+
+/// The same container plus the descriptor 12/13 message pool: a `u32` index of
+/// UTF-16 code-unit offsets into a NUL-terminated UTF-16LE block (the layout
+/// 09.1e extracts and the `0x1d` operand indexes).
+fn build_program_with_messages(
+    version: &[u8],
+    code: &[u8],
+    labels: &[(&str, u32)],
+    names: &[&str],
+    variables: &[&str],
+    messages: &[&str],
+) -> Vec<u8> {
+    let mut out = build_program_with_tables(version, code, labels, names, variables);
+    let index_at = out.len() as u32;
+    let mut block = Vec::new();
+    let mut offsets = Vec::with_capacity(messages.len());
+    for message in messages {
+        offsets.push((block.len() / 2) as u32);
+        for unit in message.encode_utf16() {
+            block.extend_from_slice(&unit.to_le_bytes());
+        }
+        block.extend_from_slice(&[0, 0]);
+    }
+    for offset in &offsets {
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    put(index_at, &mut out, 0x38 + 12 * 8);
+    put((offsets.len() * 4) as u32, &mut out, 0x38 + 12 * 8 + 4);
+    put(out.len() as u32, &mut out, 0x38 + 13 * 8);
+    put(block.len() as u32, &mut out, 0x38 + 13 * 8 + 4);
+    out.extend_from_slice(&block);
+    out
+}
+
+/// One `0x1d variant 0` display-message instruction (6 bytes: message index at
+/// +2, no speaker field).
+fn message_line(message: u32) -> Vec<u8> {
+    let mut bytes = vec![0x1D, 0];
+    bytes.extend_from_slice(&message.to_le_bytes());
+    bytes
+}
+
+/// One `0x1d variant 1` display-message instruction: message index at +2, the
+/// speaker-name index at +6 (10 bytes).
+fn message_line_with_speaker(message: u32, speaker: u32) -> Vec<u8> {
+    let mut bytes = vec![0x1D, 1];
+    bytes.extend_from_slice(&message.to_le_bytes());
+    bytes.extend_from_slice(&speaker.to_le_bytes());
+    bytes
+}
+
+/// One 12-byte unary form (`0x1A`–`0x1C`/`0x3D`) with the measured operand
+/// layout: destination kind at +6, width at +7, id at +8.
+fn unary12(op: u8, kind: u8, width: u8, id: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; 12];
+    bytes[0] = op;
+    bytes[6] = kind;
+    bytes[7] = width;
+    bytes[8..12].copy_from_slice(&id.to_le_bytes());
+    bytes
+}
 
 /// One `0x38 <id>` label marker.
 fn marker(id: u32) -> Vec<u8> {
@@ -4561,5 +4622,404 @@ fn bishop_title_start_enters_game_scene() {
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("opcode 0x1b")))),
         "the stop is kept in diagnostics"
+    );
+}
+
+// ---- 02.10c: the game text and the 0x1b unary form (SATD-bishop-game-scene) --
+
+/// Anchor: `0x1d` is executed. The message-pool line reaches the shared text
+/// surface as `Visual::Text`, the machine waits for input and a confirm or a
+/// direction advances to the next line; the 12-byte `0x1b` after the lines keeps
+/// its named stop and names its measured operand (`SATD-bishop-game-scene`,
+/// `SATD-bishop-bsx-semantics`).
+#[test]
+fn bishop_message_line_reaches_shared_text() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    let first = code.len();
+    code.extend(message_line(0));
+    code.extend(message_line_with_speaker(1, 1));
+    code.extend(unary12(0x1B, 3, 1, 1));
+    let labels = [("boot", 0x00), ("scene", scene as u32)];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title", "ナナコ"],
+        &["#day", "#time"],
+        &["最初の行です。", "二番目の行です。"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    assert_eq!(machine.pc(), 0, "the boot label");
+
+    let site = machine
+        .begin_declared_game_text()
+        .expect("the declared game text starts");
+    assert_eq!(site as usize, first, "the first 0x1d site in code order");
+    assert!(machine.text_started());
+    assert_eq!(
+        machine.begin_declared_game_text().expect_err("a second start is refused").to_string(),
+        "Bishop declared game text already started; the retail flow selection stays undecoded, \
+         so a restart would need a new decision (SATD-bishop-game-scene)"
+    );
+
+    // The first line: the pool text goes onto the shared surface and the machine
+    // waits for the player.
+    let before = host.commands.len();
+    machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect("the first line displays");
+    assert!(machine.message_wait());
+    let line = machine.message().expect("a displayed line").clone();
+    assert_eq!(line.index, 0);
+    assert_eq!(line.variant, 0);
+    assert_eq!(line.character, None);
+    assert_eq!(line.text, "最初の行です。");
+    assert_eq!(line.translation_key(), "bishop:bsxx.dat#msg:0");
+    assert_eq!(line.pc as usize, first);
+    let drawn: Vec<(u32, String)> = host.commands[before..]
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { id, node } => match &node.visual {
+                Visual::Text(run) => Some((*id, run.text.clone())),
+                Visual::Sprite(_) => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drawn,
+        vec![(MESSAGE_VISUAL_ID, "最初の行です。".to_string())],
+        "the pool line reaches the shared text surface"
+    );
+    assert_eq!(
+        host.commands[before..]
+            .iter()
+            .filter_map(|command| match command {
+                Command::PutVisual { node, .. } => match &node.visual {
+                    Visual::Text(run) => Some(run.layout_profile.as_str()),
+                    Visual::Sprite(_) => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>(),
+        vec![SIMPLE_TEXT_LAYOUT]
+    );
+
+    // No input: the same line holds and the pc does not move.
+    let pc = machine.pc();
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("a held line is a frame wait"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    assert_eq!(machine.pc(), pc);
+    assert!(machine.message_wait());
+
+    // Confirm advances to the speaker-bearing second line.
+    machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+            100,
+        )
+        .expect("the confirm advances the line");
+    let line = machine.message().expect("the second line").clone();
+    assert_eq!(line.index, 1);
+    assert_eq!(line.variant, 1);
+    assert_eq!(line.character, Some(1));
+    assert_eq!(line.character_name.as_deref(), Some("ナナコ"));
+    assert_eq!(line.translation_key(), "bishop:bsxx.dat#msg:1");
+
+    // A direction advances too; the next instruction is the unary 0x1b, which
+    // stays a named stop naming its measured operand.
+    let error = machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::DOWN,
+                ..Default::default()
+            },
+            100,
+        )
+        .expect_err("the 12-byte 0x1b form is not executed");
+    let text = format!("{error:#}");
+    assert!(text.contains("opcode 0x1b"), "{text}");
+    assert!(text.contains("kind 3"), "{text}");
+    assert!(text.contains("width 1"), "{text}");
+    assert!(text.contains("variable[1] `#time`"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+}
+
+/// Anchor: the Game scene's first line reaches the shared text surface.
+///
+/// 开始 enters `prologue` unchanged; the prologue path stops at `main`'s `0x1b`
+/// and becomes `Blocked`; confirming that stop starts the declared game text at
+/// the program's first `0x1d` site and draws the message-pool line through the
+/// shared text surface, with confirm/direction/cancel advancing the line
+/// (`SATD-bishop-game-scene`).
+#[test]
+fn bishop_game_scene_first_line_reaches_shared_text() {
+    let mut code = marker(0);
+    code.extend([0x03, 0, 0, 0, 0]);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let prologue = code.len();
+    code.extend(marker(2));
+    for label in [3u32, 4] {
+        code.push(0x09);
+        code.extend(label.to_le_bytes());
+    }
+    code.push(0x03);
+    code.extend(5u32.to_le_bytes());
+    let init_variable = code.len();
+    code.extend(marker(3));
+    code.extend(mov18(3, 0, 0, 0));
+    code.push(0x0A);
+    let init_position = code.len();
+    code.extend(marker(4));
+    code.extend(mov18(3, 1, 0, 1));
+    code.push(0x0A);
+    let main = code.len();
+    code.extend(marker(5));
+    code.push(0x1B);
+    code.extend([0u8; 11]);
+    let scene = code.len();
+    code.extend(marker(6));
+    let first = code.len();
+    code.extend(message_line(0));
+    code.extend(message_line_with_speaker(1, 1));
+    code.extend(unary12(0x1B, 3, 1, 1));
+    code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
+    let labels = [
+        ("boot", 0x00),
+        ("title", title as u32),
+        ("prologue", prologue as u32),
+        ("init_variable", init_variable as u32),
+        ("init_position", init_position as u32),
+        ("main", main as u32),
+        ("L00_001_replay_begin", scene as u32),
+    ];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title", "ナナコ"],
+        &["#day", "#time"],
+        &["最初の行です。", "二番目の行です。"],
+    );
+
+    let mut host = FixtureHost::new(&[
+        (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+        (SCRIPT_PACK, pack),
+        (GRAPHICS_ARCHIVE, graphics_bsa()),
+    ]);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+
+    // Boot, the title handoff and the menu frame.
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot body reaches the title handoff");
+    vm.step(&mut host, InputFrame::default(), 100)
+        .expect("the title menu draws");
+    assert_eq!(vm.scenes().scene(), &Scene::Title);
+
+    // 开始 → Game; the prologue path stops at main's 0x1b.
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("开始 enters the game");
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert_eq!(vm.machine().current_label(), Some(2));
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("the prologue path runs to its named stop");
+    assert!(
+        matches!(vm.scenes().scene(), Scene::Blocked { message } if message.contains("opcode 0x1b")),
+        "{:?}",
+        vm.scenes().scene()
+    );
+    assert!(!vm.machine().text_started());
+
+    // The confirm that starts the game text; the same tick draws the first line.
+    let before = host.commands.len();
+    assert_eq!(
+        vm.step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+            100_000
+        )
+        .expect("confirming the stop starts the declared game text"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert!(vm.machine().text_started());
+    assert_eq!(vm.machine().message().map(|line| line.index), Some(0));
+    assert_eq!(
+        vm.machine().message().map(|line| line.pc as usize),
+        Some(first),
+        "the declared start is the program's first 0x1d site"
+    );
+    let drawn: Vec<String> = host.commands[before..]
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { id, node } if *id == MESSAGE_VISUAL_ID => match &node.visual {
+                Visual::Text(run) => Some(run.text.clone()),
+                Visual::Sprite(_) => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        drawn,
+        vec!["最初の行です。".to_string()],
+        "the game scene's first line is the message-pool text"
+    );
+
+    // Directions advance the line inside the Game scene.
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::RIGHT,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("a direction advances the line");
+    assert_eq!(
+        vm.machine().message().map(|line| line.translation_key()),
+        Some("bishop:bsxx.dat#msg:1".to_string())
+    );
+
+    // Cancel advances as well; the program's next instruction is a command, so
+    // the scene returns to the visible Blocked state instead of dying.
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ESCAPE,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("a cancel advances the line");
+    assert!(
+        matches!(vm.scenes().scene(), Scene::Blocked { .. }),
+        "{:?}",
+        vm.scenes().scene()
+    );
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
+    assert_eq!(diagnostics["text_started"], true);
+    assert_eq!(diagnostics["message"]["index"], 1);
+    assert_eq!(diagnostics["message"]["key"], "bishop:bsxx.dat#msg:1");
+    assert!(
+        diagnostics["message"]["pc"].as_u64().is_some(),
+        "the line records the 0x1d site"
+    );
+    // The session stays alive after the Blocked return.
+    assert_eq!(
+        vm.step(&mut host, InputFrame::default(), 100)
+            .expect("a blocked tick stays alive"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+}
+
+/// The negative anchor of the message path: a `0x1d` naming an index outside
+/// the container's message pool fails by name with the index and the pool size,
+/// never with a blank line.
+#[test]
+fn bishop_message_outside_pool_fails_by_name() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    code.extend(message_line(5));
+    let labels = [("boot", 0x00), ("scene", scene as u32)];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &[],
+        &["#day"],
+        &["唯一の行です。"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_declared_game_text()
+        .expect("the declared game text starts");
+    let error = machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect_err("message 5 is outside the one-entry pool");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("message 5 is outside the 1-entry message table"),
+        "{text}"
+    );
+    assert!(text.contains("bishop:bsxx.dat#msg:5"), "{text}");
+    assert!(text.contains("SATD-bishop-game-scene"), "{text}");
+}
+
+/// Read-only retail evidence for the declared text start: `BISHOP_CENSUS_GAME`
+/// names the installed copy, the container reports its 37,086-entry message
+/// pool, the program's first `0x1d` site is code offset 0x37b35 inside the
+/// `L00_001_replay_begin` label (entry 0x37a9c), and its operands name
+/// `#msg:0` with a speaker index. The game root is never written.
+#[test]
+fn bishop_retail_first_message_is_message_pool_entry_zero() {
+    let Some(root) = std::env::var_os("BISHOP_CENSUS_GAME") else {
+        eprintln!(
+            "skip bishop_retail_first_message_is_message_pool_entry_zero: BISHOP_CENSUS_GAME is unset (read-only retail census)"
+        );
+        return;
+    };
+    let path = std::path::Path::new(&root).join("data/bsxx.dat");
+    let bytes = std::fs::read(&path).expect("the retail script pack reads");
+    let program = BsxProgram::open(&bytes).expect("the retail container opens");
+    assert_eq!(program.messages(), 37_086, "the message pool census");
+    let site = program
+        .first_message_site()
+        .expect("the program carries display messages");
+    assert_eq!(site, 0x37b35, "the first 0x1d site in code order");
+    assert_eq!(
+        program
+            .label_named("L00_001_replay_begin")
+            .map(|label| label.code_offset),
+        Some(0x37a9c),
+        "the site sits inside that label's body"
+    );
+    let instruction = program
+        .instruction_at(site)
+        .expect("an instruction boundary");
+    let operands = program
+        .message_operands(instruction)
+        .expect("the measured 0x1d operands");
+    assert_eq!(operands.message, 0, "the pool's first entry");
+    assert!(operands.character.is_some(), "the site carries a speaker");
+    let text = program.message(0).expect("message 0 decodes");
+    assert!(!text.is_empty(), "message 0 is not empty");
+    assert!(text.starts_with('「'), "{text:?}");
+    assert_eq!(
+        format!("bishop:bsxx.dat#msg:{}", operands.message),
+        "bishop:bsxx.dat#msg:0"
     );
 }

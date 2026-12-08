@@ -269,8 +269,8 @@ use crate::units::{UNITS, Unit, Units};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crysirror_core::{
     path::{Mount, VfsPath},
-    service::{AssetReader, HostServices, InputFrame, MemoryAssetReader},
-    state::ClientId,
+    service::{AssetReader, HostServices, InputFrame, MemoryAssetReader, SIMPLE_TEXT_LAYOUT},
+    state::{ClientId, Color, Command, Rect, TextRun, Visual, VisualNode},
     vm::VmYield,
 };
 use crysirror_lua::{Dialect, Lua, TableRef, Value};
@@ -503,9 +503,47 @@ const SCRIPT_FALSE_JUMP: u8 = 0x06;
 /// to the adapter scene manager (design §02.10.8, `crate::entry`); every
 /// other site stays the named stop.
 const SCRIPT_ENTRY_COMMAND: u8 = 0x37;
+/// `0x1D`: display message. Its operands are measured (variant, message-table
+/// index and, for a variant `>= 1` site, the speaker-name index), and the text
+/// it names is the container's own 37,086-entry message pool, so the machine
+/// executes it: the line reaches the shared text surface and waits for input
+/// (`SATD-bishop-game-scene`).
+const SCRIPT_MESSAGE: u8 = 0x1D;
+/// The shared visual id of the game message line (the title scene owns its own
+/// ids; the diagnostic line keeps [`crate::title_scene::DIAGNOSTIC_VISUAL_ID`]).
+pub const MESSAGE_VISUAL_ID: u32 = 0x7100;
 /// Safety valve on the return stack, not a claim about the engine: a script
 /// that recurses this deep is treated as a defect instead of exhausting memory.
 const RETURN_STACK_LIMIT: usize = 65_536;
+
+/// One `0x1D` display-message line the script put on screen.
+///
+/// `index` is the message-table operand and [`MessageLine::translation_key`] is
+/// the localization key the 09.1e extractor produces
+/// (`bishop:bsxx.dat#msg:<index>`); `character` is the variant `>= 1` speaker
+/// index into the descriptor 2/3 name table. `text` is the decoded UTF-16LE
+/// body of the message pool — the script's own string, never an adapter
+/// caption.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessageLine {
+    pub index: u32,
+    pub variant: u8,
+    pub character: Option<u32>,
+    pub character_name: Option<String>,
+    pub text: String,
+    /// The code-block offset of the instruction that displayed the line.
+    pub pc: u32,
+}
+
+impl MessageLine {
+    /// The 09.4 translation key of this line.
+    pub fn translation_key(&self) -> String {
+        format!("{TRANSLATION_PREFIX}{}", self.index)
+    }
+}
+
+/// The localization key prefix of one message-pool entry (09.1e/09.4).
+pub const TRANSLATION_PREFIX: &str = "bishop:bsxx.dat#msg:";
 
 /// The Bishop machine over the shared Lua VM: `boot.lua` first, then the
 /// `BSXScript 3.3` bytecode program (production) or the Enigma record program
@@ -571,6 +609,14 @@ pub struct Machine {
     /// or [`Machine::enter`]: the machine executes nothing and each step is a
     /// frame wait (`SATD-bishop-entry-rewrite`).
     suspended: bool,
+    /// The last `0x1D` line the script displayed.
+    message: Option<MessageLine>,
+    /// True while that line waits for the player: the pc already sits on the
+    /// next instruction, and the machine executes nothing until a confirm,
+    /// direction or cancel key arrives (`SATD-bishop-game-scene`).
+    message_wait: bool,
+    /// Whether the declared game text has started (`SATD-bishop-game-scene`).
+    text_started: bool,
 }
 
 impl Machine {
@@ -608,6 +654,9 @@ impl Machine {
             handoff: None,
             handoff_pc: None,
             suspended: false,
+            message: None,
+            message_wait: false,
+            text_started: false,
         })
     }
 
@@ -704,6 +753,61 @@ impl Machine {
     /// The last `0x27`/`0x35` frame wait the script executed.
     pub fn last_wait(&self) -> Option<FrameWait> {
         self.last_wait
+    }
+
+    /// The last `0x1D` line the script displayed, for evidence and diagnostics.
+    pub fn message(&self) -> Option<&MessageLine> {
+        self.message.as_ref()
+    }
+
+    /// Whether the displayed line is waiting for the player.
+    pub fn message_wait(&self) -> bool {
+        self.message_wait
+    }
+
+    /// Whether the declared game text has started (`SATD-bishop-game-scene`).
+    pub fn text_started(&self) -> bool {
+        self.text_started
+    }
+
+    /// Starts the declared game text at the program's first display-message
+    /// instruction and returns its code-block offset.
+    ///
+    /// This is a **declared rewrite**, not an observed engine behaviour
+    /// (`SATD-bishop-entry-rewrite` covers the entry choice,
+    /// `SATD-bishop-game-scene` this text start): the retail flow out of
+    /// `prologue` runs through `init_variable`/`init_position` into `main`,
+    /// whose first instruction is the 12-byte unary `0x1B` whose effect is not
+    /// in the shipped data, and the comparisons that select `morning`/`map`/
+    /// `night` are the undecoded 18-byte operator family. The prologue label's
+    /// own body carries no `0x1D` at all (measured), so the first line cannot
+    /// come from executing `prologue` alone. The measured anchor used instead is
+    /// the program's first display-message instruction — the same site the
+    /// message pool's entry 0 belongs to (sample: pc 0x37b35 in
+    /// `L00_001_replay_begin`, `bishop:bsxx.dat#msg:0`).
+    pub fn begin_declared_game_text(&mut self) -> Result<u32> {
+        ensure!(
+            !self.text_started,
+            "Bishop declared game text already started; the retail flow selection stays undecoded, \
+             so a restart would need a new decision (SATD-bishop-game-scene)"
+        );
+        let program = self.program.clone().context(
+            "Bishop machine has no BSXScript program before boot (SATD-bishop-game-scene)",
+        )?;
+        let site = program.first_message_site().context(
+            "Bishop BSXScript program carries no 0x1d display-message instruction; the declared \
+             game text needs one (SATD-bishop-game-scene)",
+        )?;
+        self.pc = site as usize;
+        self.halted = false;
+        self.suspended = false;
+        self.handoff = None;
+        self.handoff_pc = None;
+        self.message = None;
+        self.message_wait = false;
+        self.return_stack.clear();
+        self.text_started = true;
+        Ok(site)
     }
 
     /// Resolves an engine entry by its exact label name.
@@ -833,6 +937,14 @@ impl Machine {
         if self.suspended {
             return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
+        // A displayed line waits for the player: confirm, a direction or cancel
+        // advances it, anything else keeps the frame (`SATD-bishop-game-scene`).
+        if self.message_wait {
+            if !message_advance(input) {
+                return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+            }
+            self.message_wait = false;
+        }
         // The rewritten units consume the owner tick: timed window expiry
         // first, then pointer input into a scroll-offset event. Before boot no
         // unit is loaded, so the call is a no-op.
@@ -853,7 +965,7 @@ impl Machine {
         let Some(program) = self.program.clone() else {
             bail!("Bishop machine booted without a program stream");
         };
-        self.step_program(&program, now, budget)
+        self.step_program(&program, host, now, budget)
     }
 
     /// Advances the `0x1E` playback to the frame the owner clock has reached.
@@ -934,14 +1046,23 @@ impl Machine {
     /// block it precedes; see [`Machine::exec_guard`]), the transfers
     /// `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump), the compact
     /// commands `0x1E` (start the named object's animation track) and
-    /// `0x27`/`0x35` (frame waits) under the module's declared mapping, and
+    /// `0x27`/`0x35` (frame waits) under the module's declared mapping,
+    /// `0x1D` (display message — its operands and its text source are both
+    /// measured, so the line reaches the shared text surface and waits for
+    /// input), and
     /// `0x37` inside the four engine-entry bodies as a recorded handoff that
     /// suspends the machine (`crate::entry`, `SATD-bishop-entry-rewrite`).
     /// The remaining commands are refused by name with their measured argument
     /// registers. Every other opcode stops here by name with its code offset
     /// and `SATD-bishop-bsx-semantics`; a refused instruction does not advance
     /// the program counter.
-    fn step_program(&mut self, program: &BsxProgram, now: u64, budget: u64) -> Result<VmYield> {
+    fn step_program(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        now: u64,
+        budget: u64,
+    ) -> Result<VmYield> {
         let code = program.code();
         if self.pc >= code.len() {
             self.halted = true;
@@ -982,6 +1103,10 @@ impl Machine {
                 SCRIPT_JUMP => self.exec_jump(program, instruction)?,
                 0x1E => self.exec_eyecatch_start(program, instruction, now)?,
                 0x27 | 0x35 => return self.exec_frame_wait(program, instruction, now),
+                SCRIPT_MESSAGE => {
+                    self.exec_message(program, host, instruction)?;
+                    return Ok(VmYield::WaitUntil(now + FRAME_MS));
+                }
                 SCRIPT_ENTRY_COMMAND => {
                     if self.entry_body_site(program, instruction.offset as usize) {
                         self.exec_entry_handoff(program, instruction)?;
@@ -994,6 +1119,78 @@ impl Machine {
             spent += 1;
         }
         Ok(VmYield::BudgetExhausted)
+    }
+
+    /// `0x1D`: display message — the one command whose operands and text source
+    /// are both measured, so the machine executes it instead of refusing it.
+    ///
+    /// Measured layout (design §02.10.6, cross-checked with
+    /// `crskycode/BSXScript_Tool`'s `OpcodeDisplayMessage` ⚠️): variant at +1,
+    /// message-table index `u32` at +2, and for a variant `>= 1` site a speaker
+    /// index `u32` at +6. The text is the container's own message pool entry
+    /// (`bishop:bsxx.dat#msg:<index>`), decoded from UTF-16LE. The line is
+    /// published through the shared text surface (`Visual::Text` with
+    /// `SIMPLE_TEXT_LAYOUT`) and the machine waits for input; the pc advances
+    /// past the instruction, so the next step starts at the following one.
+    /// An unknown variant, an index outside the message table or an
+    /// undecodable body fails by name — never a blank or fabricated line.
+    fn exec_message(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let operands = program.message_operands(instruction)?;
+        let text = program.message(operands.message)?;
+        let character_name = match operands.character {
+            Some(id) => Some(
+                program
+                    .name(id)
+                    .map(str::to_owned)
+                    .with_context(|| {
+                        format!(
+                            "Bishop BSXScript pc 0x{:x}: 0x1d speaker name {id} is outside the {}-entry descriptor 2/3 table (SATD-bishop-game-scene)",
+                            instruction.offset,
+                            program.names().len()
+                        )
+                    })?,
+            ),
+            None => None,
+        };
+        let line = MessageLine {
+            index: operands.message,
+            variant: operands.variant,
+            character: operands.character,
+            character_name,
+            text,
+            pc: instruction.offset,
+        };
+        let node = VisualNode {
+            z: 0x2000,
+            visual: Visual::Text(TextRun {
+                text: line.text.clone(),
+                font: String::new(),
+                size_px: 28,
+                bounds: Rect {
+                    x: 64,
+                    y: 560,
+                    width: 896,
+                    height: 140,
+                },
+                color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+            }),
+        };
+        let command = Command::PutVisual {
+            id: MESSAGE_VISUAL_ID,
+            node,
+        };
+        host.submit(self.client, &[command])
+            .with_context(|| format!("Bishop message line {}", line.translation_key()))?;
+        self.pc = instruction.offset as usize + instruction.length as usize;
+        self.message = Some(line);
+        self.message_wait = true;
+        Ok(())
     }
 
     /// `0x1E(name, mode)`: starts the named object's animation track.
@@ -1504,6 +1701,22 @@ impl Machine {
     }
 }
 
+/// Whether an input frame advances the displayed line.
+///
+/// The retail key table beyond `boot.lua`'s four key constants is unreadable,
+/// so the mapping is the adapter's own (`SATD-bishop-game-scene`): confirm, a
+/// direction, space or cancel advance; everything else keeps the frame.
+fn message_advance(input: InputFrame) -> bool {
+    const ADVANCE: u64 = crysirror_core::service::buttons::ENTER
+        | crysirror_core::service::buttons::SPACE
+        | crysirror_core::service::buttons::UP
+        | crysirror_core::service::buttons::DOWN
+        | crysirror_core::service::buttons::LEFT
+        | crysirror_core::service::buttons::RIGHT
+        | crysirror_core::service::buttons::ESCAPE;
+    input.buttons_pressed & ADVANCE != 0
+}
+
 /// One transfer form's `u32` operand, named when the encoding lacks it.
 fn instruction_operand(
     program: &BsxProgram,
@@ -1586,7 +1799,18 @@ fn unproven_instruction(
             "the 18-byte operator family (0x12 mov is the one measured form); the other operators' effects are not decoded".to_string()
         }
         0x1A..=0x1C | 0x3D => {
-            "the 12-byte unary/assignment form; its operand layout is not decoded".to_string()
+            let operand = program.unary_operand(instruction);
+            let slot = match program.variable(operand.id) {
+                Some(name) => format!("variable[{}] `{name}`", operand.id),
+                None => format!("id {} (outside the variable table)", operand.id),
+            };
+            format!(
+                "the 12-byte unary form; its operand field is the 0x12 destination field (kind {}, \
+                 width {}, {slot}) at all 219 sample sites, but the operator's own effect is not in \
+                 the shipped data and the interpreter is not in the readable image, so opcode 0x{:02x} \
+                 is not executed",
+                operand.kind, operand.width, op
+            )
         }
         0x1F..=0x26 | 0x28..=0x32 | 0x37 | 0x39 | 0x3F..=0x41 => match command_argument_count(op) {
             Some(count) => {
