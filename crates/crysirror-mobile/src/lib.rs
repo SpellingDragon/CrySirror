@@ -9,6 +9,22 @@ use std::{
         Arc, Mutex, OnceLock,
     },
 };
+/// Android has no stderr; route Rust engine diagnostics to logcat once.
+#[cfg(target_os = "android")]
+fn init_logging() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        android_logger::init_once(
+            android_logger::Config::default()
+                .with_max_level(log::LevelFilter::Info)
+                .with_tag("crysirror"),
+        );
+    });
+}
+#[cfg(not(target_os = "android"))]
+fn init_logging() {}
+
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static SESSIONS: OnceLock<Mutex<BTreeMap<u64, Arc<Session>>>> = OnceLock::new();
 fn sessions() -> &'static Mutex<BTreeMap<u64, Arc<Session>>> {
@@ -89,6 +105,7 @@ pub unsafe extern "C" fn crysirror_start(
     height: u32,
 ) -> *mut c_char {
     guarded(|| {
+        init_logging();
         let options: Options = serde_json::from_str(unsafe { read(request)? })?;
         anyhow::ensure!(!view.is_null(), "native surface is null");
         let address = view as usize;

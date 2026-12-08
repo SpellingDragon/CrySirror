@@ -3,6 +3,8 @@
 //! hosts: engine detection and launch plans, network/local game sources,
 //! integrated-runtime roots, host providers and the runtime/renderer core.
 #[cfg(not(target_arch = "wasm32"))]
+pub mod apk_storage;
+#[cfg(not(target_arch = "wasm32"))]
 mod compressed_archive;
 pub mod core;
 pub mod desktop_provider;

@@ -51,6 +51,16 @@ impl SourcePath {
             remote: None,
         }
     }
+    /// Game assets stored as a zip inside the installing APK. The entry names
+    /// the stored outer asset; the inner tree is the game root.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn apk(apk: impl AsRef<Path>, entry: &str) -> Result<Self> {
+        let storage = crate::apk_storage::ApkStorage::open(apk.as_ref(), entry)?;
+        Ok(Self {
+            path: PathBuf::new(),
+            remote: Some(Arc::new(storage)),
+        })
+    }
     pub fn from_input(path: &Path) -> Result<Self> {
         let text = path.to_string_lossy();
         #[cfg(not(feature = "smb"))]

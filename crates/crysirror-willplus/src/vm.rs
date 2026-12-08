@@ -334,7 +334,10 @@ impl Machine {
         Self {
             client,
             state: State { scene: scene.to_ascii_uppercase(), next_id: 1, ..Default::default() },
-            system: Default::default(),
+            //The scripts are Lua 5.1: `tostring`/concatenation must print
+            //integral floats without a `.0` suffix, or names the scripts
+            //build (`"sys_config_P" .. page .. ".pna"`) miss real files.
+            system: crate::system::System { lua: crysirror_lua::Lua::with_dialect(crysirror_lua::Dialect::Lua51), ..Default::default() },
             res: Resources { client, archives, index: BTreeMap::new(), pna: BTreeMap::new() },
             programs: BTreeMap::new(),
             tunnel: None,
@@ -393,12 +396,21 @@ impl Machine {
         let crate::system::System { lua, registry, loaded } = system;
         let mut bridge = Bridge { state, registry, services: host, client: *client, res, now };
         crate::system::run_chunks(lua, &chunks, &mut bridge)?;
+        //Menu layer clicks run through the scripts' MenuLButtonDown/-Up,
+        //which the mouse-enabled gate can drop; the helper chunk replicates
+        //their job (see MENU_BUTTON_HELPERS).
+        let helper = lua.compile(MENU_BUTTON_HELPERS, "=crysirror-menu-buttons")?;
+        lua.call(&helper, vec![], &mut bridge)?;
         *loaded = true;
         Ok(())
     }
 
     ///Call a global Lua function by name (WS2 0x1A/0x1C).
     pub fn lua_call(&mut self, host: &mut dyn HostServices, name: &str, args: Vec<crysirror_lua::Value>) -> Result<Vec<crysirror_lua::Value>> {
+        if name == "openConfig" {
+            let transition = self.state.game_state.get(&Self::state_id("LUA_STATE_TRANSITION")).copied().unwrap_or(false);
+            log::info!("AdvHD openConfig args={args:?} transition={transition}");
+        }
         if !self.system.loaded {
             self.boot_system(host).context("AdvHD Lua system boot")?;
         }
@@ -1769,6 +1781,7 @@ impl Bridge<'_> {
             "CSaveDataManager__lua_IsResume" => vec![V::Bool(self.save(crate::save::MODE_RESUME, 0).is_some())],
             "CSaveDataManager__lua_IsData" | "CSaveDataManager__lua_GetEnabled" => vec![V::Bool(self.save(int(args, 0)?, int(args, 1)?).is_some())],
             "CSaveDataManager__lua_GetSaveDataDate" => vec![V::str(&self.save(int(args, 0)?, int(args, 1)?).map(|s| s.date.clone()).unwrap_or_default())],
+            "CSaveDataManager__lua_GetSaveDataChapter" => vec![V::str(&self.save(int(args, 0)?, int(args, 1)?).map(|s| s.chapter.clone()).unwrap_or_default())],
             "CSaveDataManager__lua_GetSaveDataText" => vec![V::str(&self.save(int(args, 0)?, int(args, 1)?).map(|s| s.text.clone()).unwrap_or_default())],
             "CSaveDataManager__lua_GetThumbnailPath" => {
                 let (mode, slot) = (int(args, 0)?, int(args, 1)?);
@@ -1950,8 +1963,58 @@ impl Bridge<'_> {
     }
 }
 
+/// Menu click delivery: `MenuLButtonDown`/`MenuLButtonUp` hand
+/// `mouseLdown`/`mouseLup` the event's `(key, record, x, y, flag)` (the set
+/// name is consumed by the dispatcher) and then run the selected button's
+/// command through `MenuButtonJobPos(ret, "LD"/"LU", x, y)`. Both gate on
+/// `GetMenuMouseEnable`, whose `pageEffect` flag stays true while a config
+/// page preview transition is pending; the tap itself starts that preview, so
+/// under this host the gate would drop every press/release. The helpers
+/// replicate the full job with the original argument order and ignore only
+/// `pageEffect`: `enabled`/`effect` still gate, as they do natively.
+const MENU_BUTTON_HELPERS: &[u8] = br#"
+function __crysirrorMenuButtonDown(set, key, record, x, y, flag)
+  for _, menu in pairs(g_Menu) do
+    local p = menu.ptr
+    if p ~= nil and p.MenuInf.SetName == set then
+      local inf = p.MenuInf
+      if inf.enabled == true and inf.effect == false then
+        local ret = 0
+        if p.MenuButton ~= nil then
+          ret = p.MenuButton:mouseLdown(key, record, x, y, flag)
+        end
+        p:MenuButtonJobPos(ret, "LD", x, y)
+        return true, ret
+      end
+      return false
+    end
+  end
+  return false
+end
+function __crysirrorMenuButtonUp(set, key, record, x, y, flag)
+  for _, menu in pairs(g_Menu) do
+    local p = menu.ptr
+    if p ~= nil and p.MenuInf.SetName == set then
+      local inf = p.MenuInf
+      if inf.enabled == true and inf.effect == false then
+        local ret = 0
+        if p.MenuButton ~= nil then
+          ret = p.MenuButton:mouseLup(key, record, x, y, flag)
+        end
+        p:MenuButtonJobPos(ret, "LU", x, y)
+        return true, ret
+      end
+      return false
+    end
+  end
+  return false
+end
+"#;
+
 ///`save\\name` paths address the client's Save mount; others read the
-///game directory (Asset) and never write it.
+///game directory (Asset). Writes go to the save overlay under the same
+///relative name: the scripts keep CWD bookkeeping (`savenmsBookMark.dat`)
+///beside the game, and the packed game directory admits no writes.
 fn lua_path(path: &str) -> Result<(bool, VfsPath)> {
     let path = path.replace('\\', "/");
     let (save, rest) = match path.strip_prefix("save/") {
@@ -1959,6 +2022,12 @@ fn lua_path(path: &str) -> Result<(bool, VfsPath)> {
         None => (false, path.trim_start_matches("./").to_owned()),
     };
     Ok((save, VfsPath::new(if save { Mount::Save } else { Mount::Asset }, &rest)?))
+}
+
+/// The save-side name of a CWD-relative script path.
+fn lua_overlay_path(path: &str) -> Result<VfsPath> {
+    let path = path.replace('\\', "/");
+    Ok(VfsPath::new(Mount::Save, path.trim_start_matches("./"))?)
 }
 
 ///Civil date from Unix seconds (UTC).
@@ -2047,8 +2116,9 @@ impl Bridge<'_> {
                 vec![V::str(&out)]
             }
             ("os", "remove") => {
-                let (save, path) = lua_path(&text(args, 0)?)?;
-                ensure!(save, "AdvHD os.remove outside the save directory");
+                let raw = text(args, 0)?;
+                let (save, path) = lua_path(&raw)?;
+                let (_, path) = if save { (save, path) } else { (true, lua_overlay_path(&raw)?) };
                 match self.services.storage(self.client)?.remove(&path) {
                     Ok(()) => vec![V::Bool(true)],
                     Err(e) => vec![V::Nil, V::str(&e.to_string())],
@@ -2059,11 +2129,20 @@ impl Bridge<'_> {
                 let mode = if args.len() > 1 { text(args, 1)? } else { "r".to_owned() };
                 let (save, path) = lua_path(&raw)?;
                 let write = mode.contains('w') || mode.contains('a');
-                ensure!(save || !write, "AdvHD io.open({raw:?}, {mode:?}) would write the game directory");
+                let (save, path) = if write && !save { (true, lua_overlay_path(&raw)?) } else { (save, path) };
                 let data = if mode.contains('w') {
                     Vec::new()
                 } else {
-                    match self.services.storage(self.client)?.read(&path) {
+                    let storage = self.services.storage(self.client)?;
+                    let read = if save {
+                        storage.read(&path)
+                    } else {
+                        match storage.read(&lua_overlay_path(&raw)?) {
+                            Ok(bytes) => Ok(bytes),
+                            Err(_) => storage.read(&path),
+                        }
+                    };
+                    match read {
                         Ok(bytes) => bytes.to_vec(),
                         Err(_) if write => Vec::new(),
                         Err(e) => return Ok(vec![V::Nil, V::str(&e.to_string())]),
@@ -2093,7 +2172,7 @@ impl crysirror_lua::Host for Bridge<'_> {
             Some(crysirror_lua::Value::UserData(object)) => self.registry.objects.get(object).cloned(),
             _ => None,
         }
-        .with_context(|| format!("AdvHD method {method} called on a non-object"))?;
+        .with_context(|| format!("AdvHD method {method} called on a non-object (arg0 {:?})", args.first().map(|v| match v { crysirror_lua::Value::UserData(u) => format!("userdata {u}"), crysirror_lua::Value::Table(_) => "table".into(), crysirror_lua::Value::Nil => "nil".into(), other => format!("{other:?}") })))?;
         self.method(lua, object, id, &method, &args)
     }
     fn index(&mut self, lua: &mut crysirror_lua::Lua, object: u32, key: &crysirror_lua::Value) -> Result<crysirror_lua::Value> {
@@ -2358,6 +2437,7 @@ mod tests {
 
     #[test]
     fn alias_layer_key_follows_the_source_binding() {
+        use std::collections::BTreeMap;
         let mut keys = BTreeMap::new();
         keys.insert("@STKEYNAME".to_owned(), "bg02".to_owned());
         alias_layer_key(&mut keys, "@STNAME", "@STKEYNAME");
@@ -2400,5 +2480,13 @@ mod tests {
         assert_eq!(file_name(MODE_NORMAL, 1).as_deref(), Some("willplus_001.sav"));
         assert_eq!(file_name(MODE_QUICK, 5).as_deref(), Some("willplus_q5.sav"));
         assert!(file_name(MODE_AUTO, 6).is_none() && file_name(MODE_NORMAL, 0).is_none());
+    }
+    #[test]
+    fn cwd_bookkeeping_paths_overlay_into_the_save_mount() {
+        let p = lua_overlay_path("savenmsBookMark.dat").unwrap();
+        assert_eq!(p.mount(), Mount::Save);
+        assert_eq!(p.relative(), "savenmsBookMark.dat");
+        assert_eq!(lua_overlay_path("./sub\\x.dat").unwrap().relative(), "sub/x.dat");
+        assert!(lua_overlay_path("../escape.dat").is_err());
     }
 }

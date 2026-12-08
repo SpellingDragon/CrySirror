@@ -366,6 +366,50 @@ impl Machine {
             self.lua_call(host, "onMouseMove", args(false))?;
         }
         let left = input.buttons_pressed & buttons::MOUSE_LEFT != 0;
+        if left {
+            log::info!("AdvHD click target={target} paused={paused} hit={hit:?} at=({:.0},{:.0})", pointer[0], pointer[1]);
+            let sets: Vec<(String, usize)> = self.state.ui.sets.iter().rev().filter(|s| s.opacity > 0.).map(|s| (s.name.clone(), s.items.len())).collect();
+            for (name, items) in sets {
+                let mut geometry = crate::vm::GeometryOf { res: &mut self.res, services: host };
+                match self.state.ui.hit(&name, pointer[0], pointer[1], &mut geometry) {
+                    Ok(Some((k, r))) => log::info!("AdvHD click set {name} items={items} -> {k} {r}"),
+                    Ok(None) => log::info!("AdvHD click set {name} items={items} -> none"),
+                    Err(e) => log::info!("AdvHD click set {name} items={items} -> error {e}"),
+                }
+            }
+            let hitmap: Vec<String> = self.state.ui.sets.iter().filter(|s| s.name == target).flat_map(|s| &s.items).filter_map(|i| match &i.kind {
+                crate::layers::Kind::Pna { path } => {
+                    let mut records: Vec<usize> = i.subs.iter().filter(|x| x.1.hit.is_some()).map(|x| *x.0).collect();
+                    records.sort();
+                    Some(format!("{key}({path})={records:?}", key = i.key))
+                }
+                _ => None,
+            }).collect();
+            log::info!("AdvHD hitmap {target}: {hitmap:?}");
+            if let Some(set) = self.state.ui.sets.iter().find(|s| s.name == target) {
+                for item in &set.items {
+                    if item.key == "configBase01" {
+                        let hits: Vec<_> = item.subs.iter().filter(|(_, sub)| sub.hit.is_some()).map(|(r, sub)| (*r, sub.visible, sub.params.pos)).take(24).collect();
+                        log::info!("AdvHD configBase01 visible={} pos={:?} hit-subs={:?}", item.visible, item.params.pos, hits);
+                    }
+                }
+            }
+            if let Some(set) = self.state.ui.sets.iter().find(|s| s.name == "configBase") {
+                for item in &set.items {
+                    if let Some(e) = item.effects.get("ConfigPage") {
+                        log::info!("AdvHD fx {}/ConfigPage start={:?} loops={} tracks={}", item.key, e.start, e.loops, e.tracks.len());
+                        for t in &e.tracks {
+                            log::info!("AdvHD fx {}/ConfigPage track kind={} delta={:?} ease={} dur={} delay={}", item.key, t.kind, t.delta, t.ease, t.duration, t.delay);
+                        }
+                    }
+                    for (n, sub) in &item.subs {
+                        if let Some(e) = sub.effects.get("ConfigPage") {
+                            log::info!("AdvHD fx {}/{}:ConfigPage start={:?} loops={} tracks={}", item.key, n, e.start, e.loops, e.tracks.len());
+                        }
+                    }
+                }
+            }
+        }
         if left && std::env::var_os("WILLPLUS_TEXT_TRACE").is_some() {
             let subs: Vec<String> = self.state.ui.sets.iter().filter(|s| s.name == target).flat_map(|s| &s.items).map(|i| format!("{}:{:?}", i.key, i.subs.iter().filter(|x| x.1.hit.is_some()).map(|x| *x.0).collect::<Vec<_>>())).collect();
             eprintln!("WILLPLUS click {target} {pointer:?} hit={hit:?} hittable={subs:?}");
@@ -387,16 +431,28 @@ impl Machine {
                 consumed = true;
             } else if paused || hit.is_some() {
                 self.lua_call(host, "onLButtonDown", args(false))?;
+                if target != "system" && target != "dialog" {
+                    let out = self.lua_call(host, "__crysirrorMenuButtonDown", args(false))?;
+                    log::info!("AdvHD menu press {target}: {out:?}");
+                }
                 if input.buttons_down & buttons::MOUSE_LEFT != 0 {
                     self.state.mouse_held = true;
                 } else {
                     self.lua_call(host, "onLButtonUp", args(false))?;
+                    if target != "system" && target != "dialog" {
+                        let out = self.lua_call(host, "__crysirrorMenuButtonUp", args(false))?;
+                        log::info!("AdvHD menu release {target}: {out:?}");
+                    }
                 }
                 consumed = true;
             }
         } else if released {
             self.state.mouse_held = false;
             self.lua_call(host, "onLButtonUp", args(false))?;
+            if target != "system" && target != "dialog" {
+                let out = self.lua_call(host, "__crysirrorMenuButtonUp", args(false))?;
+                log::info!("AdvHD menu release {target}: {out:?}");
+            }
             consumed = true;
         }
         if input.buttons_pressed & buttons::MOUSE_RIGHT != 0 && (paused || self.state.msg.open) {

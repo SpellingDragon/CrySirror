@@ -89,6 +89,7 @@ pub extern "system" fn Java_org_crysirror_player_Native_start(
     height: jint,
 ) -> jstring {
     let ptr = guarded(|| {
+        init_logging();
         anyhow::ensure!(
             CONTEXT.lock().unwrap().is_some(),
             "Android host context is not initialized"

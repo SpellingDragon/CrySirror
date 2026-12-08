@@ -39,6 +39,10 @@ pub struct SaveFile {
     pub time: i64,
     pub date: String,
     pub text: String,
+    /// Save-list chapter label. The packed native executable's source for it
+    /// is not recovered, so saves written here keep it empty for now.
+    #[serde(default)]
+    pub chapter: String,
     pub state: State,
 }
 
@@ -153,7 +157,7 @@ impl Machine {
         let time = unix();
         let text = if self.state.save_comment.is_empty() { self.checkpoint_text.clone() } else { std::mem::take(&mut self.state.save_comment) };
         let date = date_text(time + i64::from(self.state.utc_offset));
-        self.write_save(host, mode, slot, SaveFile { version: 1, time, date, text, state })
+        self.write_save(host, mode, slot, SaveFile { version: 1, time, date, text, chapter: String::new(), state })
     }
 
     /// Replace the game state with a save; the Lua layer, settings and
