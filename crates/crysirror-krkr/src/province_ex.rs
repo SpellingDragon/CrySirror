@@ -131,7 +131,7 @@ pub(crate) fn fill_by_province(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Vari
     }
     let h = this_of(rt, t, M)?;
     let index = u32::from(a[0].to_integer()? as u8);
-    let color = a[1].to_integer()? as u32;
+    let color = crate::constants::actual_color(a[1].to_integer()? as u32);
     let (size, rgba) = pixels(rt, h, M)?;
     let Some(rect) = clip(rt, h)? else { return Ok(Variant::Void) };
     let labels = rt.host().layer(h)?.regions.labels(rt.host().client, rect).map_err(err)?;

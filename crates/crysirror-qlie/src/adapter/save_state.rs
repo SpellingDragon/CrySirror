@@ -631,7 +631,10 @@ pub(super) fn shift_wait(wait: &mut Option<Wait>, from: u64, to: u64) {
         Some(Wait::Stop(s)) => s.deadline = s.deadline.map(|t| shift(t, from, to)),
         Some(Wait::Time { deadline, .. }) => *deadline = shift(*deadline, from, to),
         Some(Wait::Button { deadline }) => *deadline = deadline.map(|t| shift(t, from, to)),
-        Some(Wait::Sound { .. } | Wait::Message | Wait::Wave { .. }) | None => {}
+        Some(
+            Wait::Sound { .. } | Wait::Message | Wait::MessageHeld | Wait::Wave { .. },
+        )
+        | None => {}
     }
 }
 /// Rename every logical object identity in a JSON tree, including map keys.
@@ -1151,6 +1154,10 @@ impl QlieVm {
                 saved.offset,
                 game_now,
             );
+            // A click receipt is a live input episode, not reader state: a
+            // click from the session that saved must never select on load.
+            let mut properties = saved.properties;
+            properties.remove("input/pending_click");
             let o = Object {
                 thread: ThreadKind::Game,
                 kind: saved.kind,
@@ -1159,7 +1166,7 @@ impl QlieVm {
                 visible: saved.visible,
                 position: saved.position,
                 locked: saved.locked,
-                properties: saved.properties,
+                properties,
                 lines: saved.lines,
                 table: saved.table,
                 regex_rules: rules.remove(&id).unwrap_or_default(),
@@ -1211,8 +1218,27 @@ impl QlieVm {
             self.selection.clear();
             self.scope_next = 0;
             self.button_callbacks.clear();
+            log::info!(
+                target: "crysirror_qlie::save",
+                "qlie-load-game-thread module={} pc={}",
+                m.frame.path,
+                m.frame.pc
+            );
         } else {
             let paused_at = self.game_pause_ms.unwrap_or(now);
+            if let Some(saved) = &host {
+                log::info!(
+                    target: "crysirror_qlie::save",
+                    "qlie-load-host wait={} stop_poll={} frame_event={}",
+                    serde_json::to_string(&saved.wait).unwrap_or_default(),
+                    saved
+                        .stop_poll
+                        .as_ref()
+                        .map(|(depth, stop)| format!("{depth}:{}", stop.label))
+                        .unwrap_or_default(),
+                    saved.frame_event.is_some()
+                );
+            }
             let context = match host {
                 Some(saved) => thread::HostContext::from_saved(saved, paused_at),
                 None => thread::HostContext::empty(paused_at),

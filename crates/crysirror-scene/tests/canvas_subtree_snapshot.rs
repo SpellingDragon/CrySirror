@@ -38,6 +38,22 @@ fn destination(layers: &mut LayerSystem) -> CanvasSystem {
     .unwrap();
     c
 }
+fn find_snapshot(nodes: &[crysirror_scene::canvas::CanvasNode]) -> Option<&Vec<LayerSpec>> {
+    for node in nodes {
+        match node {
+            crysirror_scene::canvas::CanvasNode::Draw {
+                layer: LayerSpec { paint: Paint::Snapshot { layers, .. }, .. },
+            } => return Some(layers),
+            crysirror_scene::canvas::CanvasNode::Group { nodes, .. } => {
+                if let Some(found) = find_snapshot(nodes) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
 fn copy(source: u32) -> C {
     C::CopySubtree {
         source,
@@ -331,39 +347,64 @@ fn clipped_replace_copies_transparency_instead_of_blending_over_old_pixels() {
 }
 
 #[test]
-fn unsupported_blend_group_opacity_and_active_composite_fail_explicitly() {
-    for mode in [0, 1, 2] {
-        let mut root = solid(100, None, [0., 0., 16., 16.], [255; 4], 0);
-        let mut parent = solid(101, Some(100), [0., 0., 8., 8.], [255; 4], 1);
-        let child = solid(102, Some(101), [0., 0., 4., 4.], [255; 4], 2);
-        if mode == 0 {
-            root.blend = Blend::Add;
-        }
-        if mode == 1 {
-            parent.opacity = 128;
-        }
-        let sibling = solid(200, None, [0., 0., 16., 16.], [255; 4], 0);
-        let mut layers = LayerSystem::default();
-        layers
-            .install(CLIENT, &[root, parent, child, sibling])
-            .unwrap();
-        if mode == 2 {
-            layers
-                .apply_batch(
-                    CLIENT,
-                    &[L::BeginCrossfade {
-                        id: 100,
-                        source: 200,
-                        duration_ms: 500,
-                        rule: None,
-                        external: false,
-                    }],
-                )
-                .unwrap();
-        }
-        let mut c = destination(&mut layers);
-        assert!(c.apply_batch(CLIENT, &[copy(100)], &mut layers).is_err());
-    }
+fn additive_blend_is_captured_and_unbounded_group_alpha_or_root_crossfade_fail() {
+    // Additive blends are frozen into the captured specs unchanged.
+    let mut root = solid(100, None, [0., 0., 16., 16.], [255; 4], 0);
+    root.blend = Blend::Add;
+    let parent = solid(101, Some(100), [0., 0., 8., 8.], [255; 4], 1);
+    let child = solid(102, Some(101), [0., 0., 4., 4.], [255; 4], 2);
+    let sibling = solid(200, None, [0., 0., 16., 16.], [255; 4], 0);
+    let mut layers = LayerSystem::default();
+    layers
+        .install(CLIENT, &[root, parent, child, sibling])
+        .unwrap();
+    let mut c = destination(&mut layers);
+    c.apply_batch(CLIENT, &[copy(100)], &mut layers).unwrap();
+    let surface = c.surface(CLIENT, 1).unwrap();
+    let captured = find_snapshot(&surface.nodes).expect("captured snapshot");
+    assert_eq!(
+        captured.iter().find(|l| l.id == 100).unwrap().blend,
+        Blend::Add
+    );
+
+    // Partial group alpha needs a bounded local clip to be isolated; without
+    // one the captured group is rejected instead of silently flattened.
+    let root = solid(100, None, [0., 0., 16., 16.], [255; 4], 0);
+    let mut parent = solid(101, Some(100), [0., 0., 8., 8.], [255; 4], 1);
+    parent.opacity = 128;
+    let child = solid(102, Some(101), [0., 0., 4., 4.], [255; 4], 2);
+    let sibling = solid(200, None, [0., 0., 16., 16.], [255; 4], 0);
+    let mut layers = LayerSystem::default();
+    layers
+        .install(CLIENT, &[root, parent, child, sibling])
+        .unwrap();
+    let mut c = destination(&mut layers);
+    assert!(c.apply_batch(CLIENT, &[copy(100)], &mut layers).is_err());
+
+    // A crossfade crossing the captured root (root endpoint plus an outside
+    // source) has no frozen endpoint and stays unsupported.
+    let root = solid(100, None, [0., 0., 16., 16.], [255; 4], 0);
+    let parent = solid(101, Some(100), [0., 0., 8., 8.], [255; 4], 1);
+    let child = solid(102, Some(101), [0., 0., 4., 4.], [255; 4], 2);
+    let sibling = solid(200, None, [0., 0., 16., 16.], [255; 4], 0);
+    let mut layers = LayerSystem::default();
+    layers
+        .install(CLIENT, &[root, parent, child, sibling])
+        .unwrap();
+    layers
+        .apply_batch(
+            CLIENT,
+            &[L::BeginCrossfade {
+                id: 100,
+                source: 200,
+                duration_ms: 500,
+                rule: None,
+                external: false,
+            }],
+        )
+        .unwrap();
+    let mut c = destination(&mut layers);
+    assert!(c.apply_batch(CLIENT, &[copy(100)], &mut layers).is_err());
 }
 
 #[test]

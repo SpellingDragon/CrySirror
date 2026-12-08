@@ -251,14 +251,16 @@ fn clipped_native_copy_keeps_shared_image_source_for_following_soft_light() {
 
 #[test]
 fn copy_rect_resolves_native_faces_and_only_opaque_face_holds_alpha() {
+    //0x80xxxxxx is a GetSysColor index, so the literal alpha colour here
+    //uses 0x7f instead of 0x80.
     for (kind, face, hold, expected_alpha) in [
         (2, 0, true, 64), (2, 4, true, 64), (2, 128, true, 64),
-        (13, 128, true, 64), (1, 128, true, 128),
-        (2, 1, true, 128), (2, 1, false, 64),
+        (13, 128, true, 64), (1, 128, true, 127),
+        (2, 1, true, 127), (2, 1, false, 64),
     ] {
         let source = format!(r#"
             var w=new Window();var base=new Layer(w,null);
-            var a=new Layer(w,base);a.setImageSize(1,1);a.fillRect(0,0,1,1,0x80000000);
+            var a=new Layer(w,base);a.setImageSize(1,1);a.fillRect(0,0,1,1,0x7f000000);
             var b=new Layer(w,base);b.setImageSize(1,1);b.fillRect(0,0,1,1,0x40ff00ff);
             a.type={kind};a.face={face};a.holdAlpha={hold};
             a.copyRect(0,0,b,0,0,1,1);
@@ -705,6 +707,53 @@ fn original_dictionary_save_struct_uses_atomic_save_capability_and_original_utf1
             .unwrap()
             .starts_with(b"\n var data")
     );
+}
+
+#[test]
+fn bookmark_offset_modes_append_and_read_the_struct_behind_the_thumbnail() {
+    let (d, mut r) = fixture(
+        r#"
+ var data=%[id:'SAVEID',number:42,text:'保存'];
+ (Dictionary.saveStruct incontextof data)(System.dataPath+'bookmark.ksd','o6');
+ Debug.message('wrote');
+ var read=Scripts.evalStorage(System.dataPath+'bookmark.ksd','o6');
+ Debug.message('read kind='+(typeof read));
+ if(read.id!='SAVEID'||read.number!=42||read.text!='保存')throw new Exception('offset evalStorage');
+ var denied=false;try{Scripts.evalStorage(System.dataPath+'bookmark.ksd','o999999');}catch(e){denied=true;}
+ if(!denied)throw new Exception('offset past end admitted');
+ Debug.message('bookmark-offset-ready');
+ "#,
+        &[],
+    );
+    let save = d.path().join("state/krkr/synthetic/save");
+    std::fs::create_dir_all(&save).unwrap();
+    std::fs::write(save.join("bookmark.ksd"), b"BM0000").unwrap();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if let Err(e) = r.tick(0, InputFrame::default()) {
+            panic!("tick failed: {e:#}\n{}", r.inspect());
+        }
+        if r.inspect()["sessions"][0]["native"]["log_tail"]
+            .to_string()
+            .contains("bookmark-offset-ready")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "{}", r.inspect());
+        std::thread::yield_now();
+    }
+    let storage = r.host.storage(ClientId(1)).unwrap();
+    let b = storage
+        .read(
+            &crysirror_core::path::VfsPath::new(
+                crysirror_core::path::Mount::Save,
+                "bookmark.ksd",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(&b[..6], b"BM0000");
+    assert_eq!(&b[6..8], &[0xff, 0xfe]);
 }
 
 #[test]
@@ -1206,6 +1255,50 @@ fn native_crossfade_uses_engine_clock_and_exchanges_once() {
     assert!(r.host.engine.layers.crossfade(ClientId(1),4).is_none());
     let log=r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert_eq!(log.matches("crossfade complete").count(),1,"{log}");
+}
+
+#[test]
+fn scripts_eval_accepts_expression_values_and_statement_programs() {
+    let (_t, mut r) = fixture(r#"
+        var value = Scripts.eval("1+2");
+        if (value != 3) throw "eval expression value " + value;
+        var flag = 0;
+        Scripts.eval("if(true){ flag = 5; };") if true;
+        if (flag != 5) throw "eval statement flag " + flag;
+        var closure = Scripts.eval("function { var a = 1; a = a + 2; return a; }");
+        if (closure() != 3) throw "eval anonymous function expression";
+        Debug.message("eval forms ok");
+    "#, &[]);
+    r.tick(0,InputFrame::default()).unwrap();
+    let log=r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("eval forms ok"), "{log}");
+}
+
+#[test]
+fn kag_scroll_transition_degrades_to_crossfade_and_completes() {
+    let (_t, mut r) = fixture(r#"
+        var w = new Window(); w.visible = true;
+        var base = new Layer(w, null); base.visible = true;
+        class Front extends Layer {
+            function Front(w,p) { super.Layer(w,p); }
+            function onTransitionCompleted(dest,src) { Debug.message("scroll complete"); }
+        }
+        var a = new Front(w,base); a.visible = true;
+        var b = new Layer(w,base); b.visible = false;
+        a.stopTransition();
+        a.beginTransition("scroll",true,b,%[time:100,from:2,stay:1]);
+        if (!a.inTransition) throw "scroll did not start";
+        Debug.message("scroll accepted");
+    "#, &[]);
+    r.tick(0,InputFrame::default()).unwrap();
+    r.tick(50,InputFrame::default()).unwrap();
+    r.tick(100,InputFrame::default()).unwrap();
+    r.tick(101,InputFrame::default()).unwrap();
+    r.tick(200,InputFrame::default()).unwrap();
+    let log=r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("scroll accepted"), "{log}");
+    assert!(log.contains("scroll complete"), "{log}");
+    assert!(log.contains("KAG scroll transition runs as a crossfade"), "{log}");
 }
 
 #[test]

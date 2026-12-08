@@ -1242,7 +1242,7 @@ mod tests {
         );
     }
     #[test]
-    fn menu_collision_leaves_ui_journal_and_clock_uncommitted() {
+    fn menu_collision_is_ui_owned_and_never_admitted_to_native_routes() {
         use crate::ui::UiCommand;
         use crate::{EngineSystems, ServiceBatch};
         let mut s = EngineSystems::default();
@@ -1258,7 +1258,8 @@ mod tests {
             },
         )
         .unwrap();
-        let before = serde_json::to_value(&s).unwrap();
+        // A menu owns the physical frame before native routing admission; the
+        // click is consumed instead of being rejected at preflight.
         assert!(
             s.tick(
                 16,
@@ -1270,10 +1271,10 @@ mod tests {
                 },
                 [100, 100]
             )
-            .is_err()
+            .unwrap()
         );
-        assert_eq!(serde_json::to_value(&s).unwrap(), before);
         assert_eq!(s.input_routes.stats(C).queued_samples, 0);
+        assert!(s.input_routes.poll(C).unwrap().is_none());
     }
     #[test]
     fn routing_scene_ownership_and_invalid_batches_roll_back_before_input_admission() {

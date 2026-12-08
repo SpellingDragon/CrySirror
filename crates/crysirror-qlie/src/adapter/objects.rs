@@ -1939,6 +1939,10 @@ impl QlieVm {
                             .map(|(id, _)| id.clone())
                     };
                     if let Some(selected) = selected {
+                        log::info!(
+                            target: "crysirror_qlie::select",
+                            "qlie-gbc-click id={selected} op={op}"
+                        );
                         let o = self.objects.get_mut(&selected).unwrap();
                         o.properties.remove(if op == "gbc" {
                             "input/pending_click"
@@ -1988,8 +1992,10 @@ impl QlieVm {
                 }
                 "sc" | "?sc" => {
                     use crysirror_core::service::buttons as B;
-                    let mut clicked =
-                        self.input.buttons_pressed & (B::MOUSE_LEFT | B::ENTER | B::SPACE) != 0;
+                    // Mouse advance is the click release (5C797C); the press
+                    // edge belongs to the UI widget and must not advance text.
+                    let mut clicked = self.click_released()
+                        || self.input.buttons_pressed & (B::ENTER | B::SPACE) != 0;
                     if let Some(keys) = self
                         .objects
                         .get(&Self::builtin("skey", self.objects[&id].thread))
@@ -3277,5 +3283,37 @@ mod cfg_query_tests {
         let mut vm = vm();
         assert_eq!(query(&mut vm, "?zz"), 0);
         assert!(vm.unavailable.contains("cfg/zz"));
+    }
+
+    #[test]
+    fn screen_click_reads_the_release_not_the_press() {
+        use crysirror_core::service::buttons as B;
+        let mut vm = vm();
+        let inp = QlieVm::builtin("inp", ThreadKind::Game);
+        vm.objects.insert(
+            inp.clone(),
+            Object {
+                kind: "inp".into(),
+                thread: ThreadKind::Game,
+                ..Default::default()
+            },
+        );
+        {
+            let machine = vm.machine.as_mut().unwrap();
+            machine.object_types.insert(inp.clone(), "inp".into());
+            machine.scope = inp;
+        }
+        vm.input.buttons_down = B::MOUSE_LEFT;
+        vm.input.buttons_pressed = B::MOUSE_LEFT;
+        vm.advance_keys(0, 0);
+        assert_eq!(query(&mut vm, "sc"), 0, "a press must not advance text");
+        vm.input.buttons_down = 0;
+        vm.input.buttons_pressed = 0;
+        vm.advance_keys(16, 0);
+        assert_eq!(query(&mut vm, "sc"), 1, "the release is the click");
+        vm.input.buttons_down = 0;
+        vm.input.buttons_pressed = B::MOUSE_LEFT;
+        vm.advance_keys(32, 0);
+        assert_eq!(query(&mut vm, "sc"), 1, "a tap inside one frame still clicks");
     }
 }

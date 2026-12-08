@@ -166,10 +166,17 @@ impl QlieVm {
                 let (playing, _) = self.sound_state(h, channel)?;
                 (playing && !pressed).then_some(Wait::Wave { channel })
             }
-            Wait::Message => {
+            Wait::Message | Wait::MessageHeld => {
+                let held = matches!(wait, Wait::MessageHeld);
                 let revealing = self.message_revealing(h)?;
                 if revealing.is_empty() {
-                    None
+                    // Mode 7 turns into the held mode once the reveal ends;
+                    // mode 8 keeps the text until the advance click (6D474C).
+                    if held && pressed {
+                        None
+                    } else {
+                        Some(Wait::MessageHeld)
+                    }
                 } else {
                     if pressed {
                         let commands: Vec<_> = revealing
@@ -178,7 +185,7 @@ impl QlieVm {
                             .collect();
                         self.submit(h, json!({"layers":commands}))?;
                     }
-                    Some(Wait::Message)
+                    Some(if held { Wait::MessageHeld } else { Wait::Message })
                 }
             }
             Wait::Button { deadline } => {
@@ -231,6 +238,7 @@ impl QlieVm {
                 ..Default::default()
             },
             Some(Wait::Message) => Record { mode: 7, ..Default::default() },
+            Some(Wait::MessageHeld) => Record { mode: 8, ..Default::default() },
             Some(Wait::Button { deadline }) => Record {
                 mode: 9,
                 p1: deadline.map_or(-1, |t| remaining(t, now)),
@@ -262,7 +270,8 @@ impl QlieVm {
                 label: record.label.clone(),
             }),
             6 => Some(Wait::Sound { channel: record.channel, until: record.p1, label: record.label.clone() }),
-            7 | 8 => Some(Wait::Message),
+            7 => Some(Wait::Message),
+            8 => Some(Wait::MessageHeld),
             9 => Some(Wait::Button { deadline: (record.p1 > 0).then(|| after(record.p1)) }),
             10 => Some(Wait::Wave { channel: record.channel }),
             mode => bail!("QLIE msd wait mode {mode} is not a native mode"),
@@ -346,5 +355,46 @@ impl QlieVm {
             self.wait = self.wait_of(&record, h.now_ms(), m)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bare() -> (QlieVm, Machine) {
+        let script = "startup.s";
+        let config = Config {
+            script: script.into(),
+            canvas: [640, 480],
+            assets: BTreeMap::new(),
+            parameters: Vec::new(),
+            executable: None,
+        };
+        let vm = QlieVm::new(crysirror_core::state::ClientId(0), config).unwrap();
+        let program = Program::parse_text(script, "").unwrap();
+        let machine = Machine::new(
+            BTreeMap::from([(program.path.clone(), std::sync::Arc::new(program))]),
+            script,
+        )
+        .unwrap();
+        (vm, machine)
+    }
+
+    #[test]
+    fn message_record_keeps_revealing_and_held_apart() {
+        let (vm, mut machine) = bare();
+        let now = 1000;
+        let revealing = vm.record_of(Some(&Wait::Message), now);
+        let held = vm.record_of(Some(&Wait::MessageHeld), now);
+        assert_eq!((revealing.mode, held.mode), (7, 8));
+        assert!(matches!(
+            vm.wait_of(&revealing, now, &mut machine).unwrap(),
+            Some(Wait::Message)
+        ));
+        assert!(matches!(
+            vm.wait_of(&held, now, &mut machine).unwrap(),
+            Some(Wait::MessageHeld)
+        ));
     }
 }

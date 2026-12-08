@@ -352,10 +352,72 @@ pub(crate) fn expression_source(text: &str) -> String {
     format!("return {text}\n;")
 }
 
-// Eval accepts a bare expression at EOF, including one ending in a line comment.
-// With no result register the subsequent statements must still execute.
-fn eval_source(text: &str, need_result: bool) -> String {
-    if need_result { expression_source(text) } else { format!("{text}\n;") }
+// Scripts.eval/evalStorage accept both forms the KAG corpus uses: a bare
+// expression returns its value, while click handlers are programs such as
+// `if(kag.inStable == 1) kag.callExtraConductor(...)` and voice replay runs
+// multi-statement sequences that must execute in full. Expression mode is
+// chosen only for a single expression (no top-level `;`); a failed expression
+// compile falls back to program mode, so a runtime error never re-executes
+// the text. Genuine expression contexts (KAG `exp=`, TextRender) keep using
+// `expression_source` directly.
+fn run_eval_text(
+    rt: &mut Rt,
+    name: &str,
+    text: &str,
+    context: Option<ObjectHandle>,
+) -> Result<Variant> {
+    if !has_statement_separator(text) {
+        if let Ok(file) = rt.compile_source(name, &expression_source(text)) {
+            return rt.execute_file_with_this(&file, context);
+        }
+    }
+    let file = rt.compile_source(name, &format!("{text}\n;"))?;
+    rt.execute_file_with_this(&file, context)
+}
+
+/// True when the text contains a top-level `;` outside strings, comments and
+/// bracketed groups. Semicolons inside a function body or dictionary belong
+/// to one expression (GraphicLayer evaluates `function { ...; }` this way).
+fn has_statement_separator(text: &str) -> bool {
+    let mut chars = text.chars().peekable();
+    let mut quote = None;
+    let mut depth = 0usize;
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                '/' if chars.peek() == Some(&'/') => {
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            break;
+                        }
+                    }
+                }
+                '/' if chars.peek() == Some(&'*') => {
+                    chars.next();
+                    let mut prev = ' ';
+                    for c in chars.by_ref() {
+                        if prev == '*' && c == '/' {
+                            break;
+                        }
+                        prev = c;
+                    }
+                }
+                '{' | '(' | '[' => depth += 1,
+                '}' | ')' | ']' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => return true,
+                _ => {}
+            },
+        }
+    }
+    false
 }
 
 pub fn run_source(
@@ -387,18 +449,20 @@ pub fn exec_storage(rt: &mut Rt, name: &str) -> Result<Variant> { exec_storage_w
 
 // Original Scripts.execStorage/evalStorage take context as argument THREE,
 // unlike the string variants whose name/line arguments put it at FOUR.
+// The mode string carries the `o<N>` offset KAG bookmarks use to skip the
+// thumbnail image in front of the save payload; the host splits offset and
+// codec letters (`split_stream_offset`), it is not read-mode specific.
 fn script_storage_context(args:&[Variant])->Result<(String,Option<ObjectHandle>)> {
     let mode=match args.get(1) {None|Some(Variant::Void)=>String::new(),Some(v)=>v.to_tjs_string()?};
-    if !mode.is_empty() {return Err(unsupported("Scripts storage read mode","offset/encoding-specific stream modes"));}
     let context=match args.get(2) {None|Some(Variant::Void|Variant::Null)=>None,Some(v)=>Some(object_arg(v).ok_or_else(||TjsError::runtime("Scripts storage context must be an object or null"))?)};
     Ok((mode,context))
 }
 fn exec_storage_with_context(rt:&mut Rt,name:&str,mode:&str,context:Option<ObjectHandle>,eval_result:Option<bool>)->Result<Variant> {
     if let Some(value)=storage_non_text(rt,name,mode,context)? {return Ok(value);}
     let source=rt.read_storage_text(name,mode)?;
-    if let Some(need_result) = eval_result {
+    if eval_result.is_some() {
         if source.trim().is_empty() { return Ok(Variant::Void); }
-        return run_source(rt,name,&eval_source(&source,need_result),context);
+        return run_eval_text(rt,name,&source,context);
     }
     run_source(rt,name,&source,context)
 }
@@ -946,13 +1010,24 @@ fn install_scripts(rt: &mut Rt) {
                 run_source(rt, "Scripts.exec", &source, ctx)
             }),
             ("eval", |rt, _, a| {
-                let source = string(&a, 0, "Scripts.eval")?;
-                if source.trim().is_empty() {
+                let raw = string(&a, 0, "Scripts.eval")?;
+                if raw.trim().is_empty() {
                     return Ok(Variant::Void);
                 }
                 let ctx = a.get(3).and_then(object_arg);
-                let source = eval_source(&source, rt.native_result_needed());
-                run_source(rt, "Scripts.eval", &source, ctx)
+                let result = run_eval_text(rt, "Scripts.eval", &raw, ctx);
+                if let Err(error) = &result {
+                    // Keep the failing expression visible once: corpus scans
+                    // cannot see strings assembled at run time.
+                    let mut snippet: String = raw.chars().take(240).collect();
+                    if raw.chars().count() > 240 {
+                        snippet.push('…');
+                    }
+                    rt.host_mut().push_log(format!(
+                        "Scripts.eval failed: {error}; source={snippet:?}"
+                    ));
+                }
+                result
             }),
         ],
     );
@@ -2771,7 +2846,7 @@ fn set_image_size(rt: &mut Rt, h: ObjectHandle, w: i64, ht: i64) -> Result<()> {
 }
 
 fn argb(c: i64, alpha: Option<i64>) -> [u8; 4] {
-    let c = c as u32;
+    let c = crate::constants::actual_color(c as u32);
     let a = alpha.map_or((c >> 24) as u8, |a| a.clamp(0, 255) as u8);
     [(c >> 16) as u8, (c >> 8) as u8, c as u8, a]
 }
@@ -2933,7 +3008,8 @@ fn layer_load_images(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> R
         let mut bytes = rt.host().storage()?.read_limited(&name, 64 * 1024 * 1024)
             .map_err(|e| TjsError::runtime(format!("read save image `{name}`: {e}")))?;
         let end = crate::plugin_ports::packinone::image_end(&bytes)
-            .ok_or_else(|| TjsError::runtime(format!("no JPEG or PNG thumbnail in `{name}`")))?;
+            .or_else(|| crate::plugin_ports::packinone::bmp_end(&bytes))
+            .ok_or_else(|| TjsError::runtime(format!("no JPEG, PNG or BMP thumbnail in `{name}`")))?;
         bytes.truncate(end);
         return crate::psbfile_plugin::load_encoded_image(rt, h, &name, bytes);
     }

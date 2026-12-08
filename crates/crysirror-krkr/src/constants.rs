@@ -510,3 +510,46 @@ fn install_image_tag_layer_type(runtime: &mut Runtime<KrkrHost>) {
     }
     runtime.set_global_member("imageTagLayerType", Variant::Object(table));
 }
+
+/// `TVPToActualColor` (`visual/LayerImpl.cpp:21`): a colour whose high byte is
+/// `0x80` is a `GetSysColor` index in its low byte, not a literal ARGB value.
+/// The reference runs on Windows, so these are the Win32 system colour
+/// defaults (`COLOR_*` order).
+pub(crate) fn actual_color(color: u32) -> u32 {
+    //KAG system colours are exactly 0x80000000|index; a literal ARGB colour
+    //with alpha 0x80 (`0x80RRGGBB`) keeps its channels and stays literal.
+    if color & 0xFFFF_FF00 != 0x8000_0000 {
+        return color;
+    }
+    let [r, g, b] = SYSTEM_COLORS.get((color & 0xFF) as usize).copied().unwrap_or([0, 0, 0]);
+    u32::from_be_bytes([0, r, g, b])
+}
+
+/// `GetSysColor` defaults (Windows 10/11 "Windows" classic metrics).
+const SYSTEM_COLORS: [[u8; 3]; 25] = [
+    [200, 200, 200], // COLOR_SCROLLBAR
+    [0, 0, 0],       // COLOR_BACKGROUND (desktop)
+    [153, 180, 209], // COLOR_ACTIVECAPTION
+    [191, 205, 219], // COLOR_INACTIVECAPTION
+    [240, 240, 240], // COLOR_MENU
+    [255, 255, 255], // COLOR_WINDOW
+    [100, 100, 100], // COLOR_WINDOWFRAME
+    [0, 0, 0],       // COLOR_MENUTEXT
+    [0, 0, 0],       // COLOR_WINDOWTEXT
+    [0, 0, 0],       // COLOR_CAPTIONTEXT
+    [180, 180, 180], // COLOR_ACTIVEBORDER
+    [244, 247, 252], // COLOR_INACTIVEBORDER
+    [171, 171, 171], // COLOR_APPWORKSPACE
+    [0, 120, 215],   // COLOR_HIGHLIGHT
+    [255, 255, 255], // COLOR_HIGHLIGHTTEXT
+    [240, 240, 240], // COLOR_BTNFACE
+    [160, 160, 160], // COLOR_BTNSHADOW
+    [109, 109, 109], // COLOR_GRAYTEXT
+    [0, 0, 0],       // COLOR_BTNTEXT
+    [0, 0, 0],       // COLOR_INACTIVECAPTIONTEXT
+    [255, 255, 255], // COLOR_BTNHIGHLIGHT
+    [105, 105, 105], // COLOR_3DDKSHADOW
+    [227, 227, 227], // COLOR_3DLIGHT
+    [0, 0, 0],       // COLOR_INFOTEXT
+    [255, 255, 225], // COLOR_INFOBK
+];

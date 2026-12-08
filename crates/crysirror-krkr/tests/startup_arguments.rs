@@ -22,9 +22,8 @@ fn player_arguments_override_embedded_defaults_before_startup() {
         System.setArgument("-debugwin", "yes");
         if (System.getArgument("-debugwin") !== "yes") throw "native mutation failed";
         Plugins.link("win32dialog.dll");
-        var rejected = false;
-        try { (new WIN32Dialog()).open(); } catch (e) { rejected = true; }
-        if (!rejected) throw "unmapped dialog silently accepted";
+        var answer = (new WIN32Dialog()).open();
+        if (answer !== 0) throw "unmapped dialog answered " + answer;
         Debug.message("native startup arguments passed");
     "#,
     )
@@ -41,9 +40,14 @@ fn player_arguments_override_embedded_defaults_before_startup() {
         Runtime::with_asset_root(project, &assets, &temp.path().join("state"), registry).unwrap();
     rt.tick(0, InputFrame::default()).unwrap();
     let info = rt.inspect();
-    assert!(info["sessions"][0]["native"]["log_tail"]
-        .to_string()
-        .contains("native startup arguments passed"));
+    let log = info["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("native startup arguments passed"), "{log}");
+    // The template-less open answers 0, but it is not silent: the answer is
+    // reported once so unmapped dialogs stay visible.
+    assert!(
+        log.contains("WIN32Dialog.open: no installed template"),
+        "{log}"
+    );
 }
 
 #[test]

@@ -59,3 +59,36 @@ v.stop();
         at = found;
     }
 }
+
+#[test]
+fn prepare_without_open_reports_the_period_and_continues() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("assets")).unwrap();
+    std::fs::write(
+        d.path().join("assets/startup.tjs"),
+        r#"
+class V extends VideoOverlay {
+    function V(w) { super.VideoOverlay(w); }
+    function onPeriod(t) { Debug.message("period " + t); }
+}
+var w = new Window();
+var v = new V(w);
+v.prepare();
+Debug.message("after prepare");
+"#,
+    )
+    .unwrap();
+    let p = serde_json::from_value(json!({"schema":2,"name":"video","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-video","config":{"canvas":[32,32]}}]})).unwrap();
+    let path = d.path().join("project.json");
+    std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
+    let mut a = AdapterRegistry::default();
+    crysirror_krkr::register(&mut a).unwrap();
+    let mut r = Runtime::with_registry(p, &path, &d.path().join("state"), a).unwrap();
+    for _ in 0..4 {
+        let result = r.tick(16, InputFrame::default());
+        assert!(result.is_ok(), "{result:?}");
+    }
+    let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("period 2"), "missing perPrepare period: {log}");
+    assert!(log.contains("after prepare"), "scenario did not continue: {log}");
+}

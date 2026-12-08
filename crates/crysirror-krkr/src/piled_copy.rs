@@ -75,17 +75,6 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
     }
     checked_layer(rt, destination)?;
     checked_layer(rt, source)?;
-    // An opaque (ltOpaque) source's stored alpha is not displayed by krkrz.
-    // The shared subtree copy composes straight alpha instead; where the
-    // source subtree leaves alpha below 255 the copy shows what lies beneath
-    // rather than the stored RGB. Logged so the deviation stays visible.
-    if !raw_image && rt.host().layer(source)?.kind == 1 {
-        let diag = profile_diagnostic(rt, source);
-        rt.host_mut().push_log(format!(
-            "Layer.piledCopy: opaque source composed with straight alpha (stored-RGB display of ltOpaque not mapped); {}",
-            diag
-        ));
-    }
     let profile = if raw_image {
         if rt.host().motion.has_frame(source.0) {
             Err(unsupported(
@@ -258,23 +247,18 @@ fn validate_visible_profile(
         // loadImages/convertType/AlphaMovie; the shared source-over operation
         // therefore represents both native display types without a second
         // compositor or reinterpreting straight RGB as additive RGB.
-        2 | 12 => {}
-        1 if root => {}
-        1 if layer.full_alpha == Some(255)
-            && layer.image_left <= 0
-            && layer.image_top <= 0
-            && layer
-                .image_left
-                .checked_add(layer.image_width)
-                .is_some_and(|r| r >= layer.width)
-            && layer
-                .image_top
-                .checked_add(layer.image_height)
-                .is_some_and(|b| b >= layer.height) => {}
+        // ltOpaque composites through the stored-byte opaque kernel set on
+        // its presentation root, so its stored RGB reaches the copy like the
+        // rest of the frame.
+        2 | 12 | 1 => {}
         0 if !root && (layer.blank || !layer.has_image) => {}
         _ => {
             return Err(unsupported(
-                &format!("Layer.piledCopy source type={kind}"),
+                &format!(
+                    "Layer.piledCopy source type={kind} slot={} profile={}",
+                    h.0,
+                    profile_diagnostic(rt, h)
+                ),
                 "normal-alpha or proven opaque source content",
             ));
         }

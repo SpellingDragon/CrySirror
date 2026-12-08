@@ -306,6 +306,10 @@ pub(crate) fn capture_bookmark_thumbnail(rt: &mut Rt, layer: ObjectHandle, jpeg:
 fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Result<bool>{
     let Some(mut save)=rt.host_mut().image_save.take() else{return Ok(true)};
     if save.job.is_none(){
+        log::info!("KRKR layer save layer={} via={}",save.layer,if save.input.is_some(){"source"}else{"canvas"});
+        //The save may capture a canvas the same script call just drew into;
+        //flush queued Canvas operations before freezing it.
+        rt.host_mut().sync()?;
         save.job=Some(match save.input.take(){
             Some(input)=>rt.host().images.as_ref().ok_or_else(||anyhow::anyhow!("image service absent"))?.begin_process(input,std::sync::Arc::from(&b"[]"[..]))?,
             None=>{
@@ -319,6 +323,13 @@ fn poll_save(rt:&mut Rt,host:&mut dyn HostServices,client:ClientId)->anyhow::Res
         ImageProcessState::Failed(e)=>anyhow::bail!("Layer.saveLayerImage capture failed: {e}"),
         ImageProcessState::Ready(image)=>{
             let [width,height]=image.size();
+            {
+                let rgba=image.rgba();
+                let total=(width as usize).saturating_mul(height as usize);
+                let nonwhite=rgba.chunks_exact(4).filter(|p| !(p[0]>240&&p[1]>240&&p[2]>240)).count();
+                let first=rgba.get(..4).map(|p| [p[0],p[1],p[2],p[3]]);
+                log::info!("KRKR layer save image {width}x{height} first={first:?} nonwhite={nonwhite}/{total}");
+            }
             let bytes=match save.format{
                 SaveFormat::Bmp(depth)=>crysirror_image::bmp_encode::encode_bmp(width,height,&image.rgba(),depth)?,
                 SaveFormat::Png=>crysirror_image::encode_png(&crysirror_image::ImageSurface{width,height,rgba:image.rgba().to_vec()})?,

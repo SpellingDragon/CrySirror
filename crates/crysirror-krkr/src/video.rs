@@ -7,7 +7,9 @@
 //!
 //! - `open` resolves the storage; `prepare` checks the container is one the
 //!   shared decoders accept and then reports `onPeriod(perPrepare)` (there is
-//!   no separate pre-roll; decoding starts at `play`).
+//!   no separate pre-roll; decoding starts at `play`). An overlay whose open
+//!   failed (the installation lacks the movie) still reports the period so
+//!   the scenario's wait completes and playback continues without it.
 //! - `play`/`stop`/`close` become `MediaRequest::Play/Stop`; status changes
 //!   reach the script as `onStatusChanged(status)` through the deferred
 //!   dispatch queue, and media `Ended`/`Failed` becomes `"stop"`.
@@ -177,10 +179,15 @@ fn open(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Result<Variant
 
 fn prepare(rt: &mut Rt, t: Option<ObjectHandle>, _: Vec<Variant>) -> Result<Variant> {
     let h = this_of(rt, t, "VideoOverlay.prepare")?;
-    let asset = overlay(rt, h, "VideoOverlay.prepare")?
-        .asset
-        .clone()
-        .ok_or_else(|| TjsError::runtime("VideoOverlay.prepare: no video is open"))?;
+    let Some(asset) = overlay(rt, h, "VideoOverlay.prepare")?.asset.clone() else {
+        // KAG's Movie wrapper already logged the failed open (for example a
+        // movie storage the installation does not contain) and its
+        // `preparevideo` tag has no guard. Report the perPrepare period so the
+        // matching [wp] wait completes and the scenario continues without the
+        // video instead of failing the run.
+        post(rt, h, None, Some(2))?;
+        return Ok(Variant::Void);
+    };
     // Accept only containers the shared decoders handle, so a later play
     // cannot have been reported ready for a format that will fail.
     let head = rt

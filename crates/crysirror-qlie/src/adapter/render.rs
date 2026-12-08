@@ -769,7 +769,13 @@ impl Traversal<'_> {
                     &values,
                 )?;
             }
-            let Some(mut sample) = animation::sample(track, local, &values, self.random)? else {
+            // The native player is a retained dirty-strip scene: a kind-zero
+            // key requests no strip update, so the last drawn state persists.
+            // CrySirror rebuilds every frame, so sample the instant before the
+            // zero key instead; the previous drawing key then supplies the
+            // retained visuals and collision. The retained state is derived
+            // from the timeline itself, so a restored save keeps it too.
+            let Some(mut sample) = animation::sample(track, retained_time(track, local), &values, self.random)? else {
                 continue;
             };
             //5A7BA4 consumes the global message-opacity bank only for the
@@ -1778,6 +1784,26 @@ fn publish_bar_part(
     }
     Ok(())
 }
+/// The native player retains strip state across kind-zero keys; sampling the
+/// instant before the first zero key after the last drawing key reproduces
+/// that retained state from the timeline alone. A zero key at the very start
+/// has nothing retained yet.
+fn retained_time(track: &animation::Track, local: u64) -> u64 {
+    let index = track.frames.partition_point(|key| key[0] as u64 <= local);
+    if index == 0 || track.frames[index - 1][1] != 0 {
+        return local;
+    }
+    let Some(drawing) = (0..index).rev().find(|&i| track.frames[i][1] != 0) else {
+        return local;
+    };
+    // Keys between `drawing` and the sampled key are all zero-kind; the last
+    // strip update happened the instant before the first of them.
+    let first_zero = track.frames[drawing + 1][0].max(0) as u64;
+    first_zero
+        .saturating_sub(1)
+        .max(track.frames[drawing][0].max(0) as u64)
+}
+
 /// Frame input fingerprint: rebuilt only when the sampled inputs change.
 /// FNV-1a over the sampled values in order.
 pub(super) fn frame_input_fingerprint(values: &[i64]) -> u64 {
@@ -2968,6 +2994,29 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
         }
         if matches!(o.kind.as_str(), "btn" | "sbtn") {
             let Some(rect) = o.hit_bounds else {
+                // A bundle-backed button that stays visible without collision
+                // geometry has lost its hit target. The native retained scene
+                // never loses one silently, so record the gap once; a pending
+                // hit-mask job, a button with no asset, or one parked outside
+                // the canvas (page-two slots) is not a loss.
+                let canvas = vm.config.canvas;
+                let on_canvas = o.position[0] >= 0
+                    && o.position[1] >= 0
+                    && (o.position[0] as u32) < canvas[0]
+                    && (o.position[1] as u32) < canvas[1];
+                if !collision_pending
+                    && o.bundle.is_some()
+                    && on_canvas
+                    && now.saturating_sub(o.started) >= 1_000
+                {
+                    let owner = o.asset.as_deref().unwrap_or(object_id);
+                    if vm.unavailable.insert(format!("button/{owner}")) {
+                        log::warn!(
+                            target: "crysirror_qlie::render",
+                            "QLIE button '{owner}' is visible without collision geometry; its hit target is inactive"
+                        );
+                    }
+                }
                 if o.ui_registered {
                     ui.push(json!({"op":"set_visible","id":o.layer,"visible":false}));
                 }
@@ -2995,6 +3044,17 @@ pub(super) fn update(vm: &mut QlieVm, h: &mut dyn HostServices) -> Result<()> {
             } else {
                 ui.push(json!({"op":"put","widget":{"id":o.layer,"parent":widget_roots[usize::from(o.thread == ThreadKind::System)],"rect":rect,"hit_mask":o.hit_mask,"z":o.position[2],"kind":"button","visible":o.visible,"enabled":enabled,"interaction_only":true}}));
                 o.ui_registered = true;
+                log::info!(
+                    target: "crysirror_qlie::select",
+                    "qlie-ui-register id={} kind={} layer={} rect={:?} visible={} enabled={} thread={}",
+                    object_id,
+                    o.kind,
+                    o.layer,
+                    rect,
+                    o.visible,
+                    enabled,
+                    if o.thread == ThreadKind::Game { "Game" } else { "System" }
+                );
             }
             if o.properties.remove("prepared_hit_mask_changed").is_some() {
                 o.properties.remove("prepared_hit_geometry_changed");
@@ -3597,6 +3657,87 @@ mod frame_dirty_tests {
             enabled,
             object_frame_inputs(&muted, 500, 1, &channels),
             "an lv override must move the fingerprint"
+        );
+    }
+}
+
+#[cfg(test)]
+mod retained_strip_tests {
+    use super::retained_time;
+    use crate::adapter::animation::Track;
+
+    fn track(keys: &[(i32, i32)]) -> Track {
+        let frames = keys
+            .iter()
+            .map(|(time, kind)| {
+                let mut key = [0; 115];
+                key[0] = *time;
+                key[1] = *kind;
+                key
+            })
+            .collect();
+        Track {
+            name: "t".into(),
+            enabled: true,
+            channel: 0,
+            frames,
+        }
+    }
+
+    /// The native dirty-strip scene keeps what a kind-zero key leaves behind,
+    /// so the sampler reads the instant before that key instead.
+    #[test]
+    fn zero_kind_key_keeps_the_previous_drawn_state() {
+        let t = track(&[(0, 4), (1_000, 4), (3_000, 0)]);
+        assert_eq!(retained_time(&t, 3_000), 2_999);
+        assert_eq!(retained_time(&t, 4_200), 2_999);
+        assert_eq!(retained_time(&t, 1_000), 1_000);
+        assert_eq!(retained_time(&t, 500), 500);
+    }
+
+    /// Consecutive zero-kind keys keep the state drawn before the first one.
+    #[test]
+    fn zero_kind_run_keeps_the_state_before_the_run() {
+        let t = track(&[(0, 4), (1_000, 0), (2_000, 0), (3_000, 0)]);
+        assert_eq!(retained_time(&t, 1_000), 999);
+        assert_eq!(retained_time(&t, 2_500), 999);
+        assert_eq!(retained_time(&t, 4_200), 999);
+    }
+
+    /// A zero key at the very start has no earlier strip to keep.
+    #[test]
+    fn leading_zero_key_retains_nothing() {
+        let t = track(&[(0, 0), (1_000, 4)]);
+        assert_eq!(retained_time(&t, 0), 0);
+        assert_eq!(retained_time(&t, 200), 200);
+        assert_eq!(retained_time(&t, 1_500), 1_500);
+    }
+
+    /// The shipped button shape: the intro draws (kind 4/6) and ends on a
+    /// zero-kind key. Sampling at the clamped end lands on the zero key; the
+    /// retained instant still yields the drawing kind the traversal consumes.
+    #[test]
+    fn retained_sample_keeps_the_button_drawable() {
+        use crate::adapter::animation::{sample, Values};
+        use crate::adapter::animation_clock::RandomTable;
+        let t = track(&[(0, 4), (1_000, 4), (2_000, 6), (3_000, 0)]);
+        let values = Values {
+            external: [0.; 32],
+            elapsed: 4_200,
+            size: [1, 1],
+            canvas: [1, 1],
+        };
+        let mut random = RandomTable::new(1);
+        assert_eq!(
+            sample(&t, 4_200, &values, &mut random).unwrap().unwrap().kind,
+            0
+        );
+        assert_ne!(
+            sample(&t, retained_time(&t, 4_200), &values, &mut random)
+                .unwrap()
+                .unwrap()
+                .kind,
+            0
         );
     }
 }

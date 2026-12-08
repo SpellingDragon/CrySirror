@@ -140,6 +140,11 @@ impl QlieVm {
         }
         self.key_edge(code, edge)
     }
+    /// 5C797C: the screen click `inp\sc` tests. It is the left button's
+    /// release edge, so a tap already released inside one frame still counts.
+    pub(super) fn click_released(&self) -> bool {
+        self.keys.buttons.released() & B::MOUSE_LEFT != 0
+    }
     /// 5C8074 for one native key code at the current frame.
     pub(super) fn native_key_active(&self, code: i32) -> Result<bool> {
         match code & 0xF0000 {

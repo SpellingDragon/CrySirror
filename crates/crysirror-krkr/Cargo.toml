@@ -28,6 +28,7 @@ encoding_rs = "0.8"
 base64 = "0.22"
 crc32fast = "1.5"
 web-time = "1"
+log = "0.4"
 
 [dev-dependencies]
 lz4_flex = { version = "=0.11.6", default-features = false, features = ["safe-encode", "safe-decode", "frame"] }

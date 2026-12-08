@@ -65,11 +65,26 @@ fn begin(rt: &mut Rt, t: Option<ObjectHandle>, args: Vec<Variant>) -> Result<Var
     let name = string(&args, 0, "Layer.beginTransition")?;
     let kaicho=matches!(name.as_str(),"blur"|"dim");
     let glitch = matches!(name.as_str(), "glitch" | "fadeglitch" | "loopglitch");
-    if name != "crossfade" && name != "universal" && !kaicho && !glitch {
+    // KAG3's scroll provider slides source and destination in from one side.
+    // Until the compositor owns a slide effect, run the pair as a crossfade
+    // with the same duration: the exchange, `[wt]` completion and page
+    // bookkeeping stay native, only the visual motion differs. Unsupported
+    // transfer semantics still fail visibly.
+    let scroll = name == "scroll";
+    if name != "crossfade" && name != "universal" && !kaicho && !glitch && !scroll {
         return Err(unsupported(
             &format!("transition {name}"),
             "an engine transition implementation",
         ));
+    }
+    if scroll {
+        static SCROLL_DEGRADE: std::sync::Once = std::sync::Once::new();
+        SCROLL_DEGRADE.call_once(|| {
+            rt.host_mut().push_log(
+                "KAG scroll transition runs as a crossfade with the same duration and page exchange"
+                    .into(),
+            );
+        });
     }
     // krkrz LayerIntf.cpp:7795-7797: `withchildren` defaults to true when
     // omitted or void.

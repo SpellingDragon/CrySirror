@@ -2662,6 +2662,7 @@ dependencies = [
  "crysirror-video",
  "encoding_rs",
  "image 0.24.9",
+ "log",
  "lz4_flex",
  "serde",
  "serde_json",

@@ -100,7 +100,7 @@ Debug.message('piled-static-complete');
     );
 }
 #[test]
-fn piled_copy_rejects_missing_images_and_logs_opaque_sources_but_empty_clip_is_noop() {
+fn piled_copy_rejects_missing_images_and_maps_opaque_sources_but_empty_clip_is_noop() {
     let (_dir, mut runtime) = fixture(
         r#"
 var w=new Window();var base=new Layer(w,null);var source=new Layer(w,base);var dest=new Layer(w,base);
@@ -117,8 +117,9 @@ Debug.message('piled-rejections-complete');
     runtime.tick(0, InputFrame::default()).unwrap();
     let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert!(log.contains("piled-rejections-complete"));
-    // The composed opaque source is copied with straight alpha, and says so.
-    assert!(log.contains("opaque source composed with straight alpha"), "{log}");
+    // ltOpaque content now composites through the stored-byte opaque kernel,
+    // so the copy neither refuses it nor reports the old straight-alpha gap.
+    assert!(!log.contains("opaque source composed with straight alpha"), "{log}");
 }
 
 #[test]
@@ -144,6 +145,14 @@ source.fillRect(0,0,3,1,0xff000000);
         .save(dir.path().join("assets/raw.png"))
         .unwrap();
     runtime.tick(0, InputFrame::default()).unwrap();
+    // loadImages suspends the script until the decode task completes; keep
+    // ticking so the rest of the script runs against the loaded pixels.
+    for _ in 0..100 {
+        if runtime.inspect()["sessions"][0]["native"]["suspended"] == false {
+            break;
+        }
+        runtime.tick(1, InputFrame::default()).unwrap();
+    }
     let dest = runtime
         .host
         .engine
