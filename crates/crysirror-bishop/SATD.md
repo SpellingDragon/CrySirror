@@ -464,7 +464,10 @@ command table, the payload meanings, the conditional jumps and the
 interpreter and its command table are not in the readable image (suspected
 PlayDRM dark zone 0x852000–0xAF2000, ❓), and the Enigma record VM's 102-value
 catalogue is a different VM (design §02.10.6) that supplies none of these
-semantics.
+semantics. The 12-byte family's *operand field* is measured (`0x12`
+destination field: kind 3 / width 1 / ids inside the 168-entry variable table at
+all 219 sites; `SATD-bishop-game-scene`) while its effect is not, and `0x1D`
+alone has both measured operands and a measured text source, so it executes.
 
 **Declared mapping (`0x1E`/`0x27`/`0x35`).** Three commands execute under an
 adapter decision, labelled as such in the VM module and pinned by tests, never
@@ -577,11 +580,67 @@ screenshot comparison is a valid restoration measure (owner ruling
 2026-12-08, option (b)). Save/load (`SATD-bishop-save`), configuration,
 museum, opening movie and quit stay named unreachable in the menu. Cross-scene
 gameplay is not claimed: `main`'s `0x1B`@0x121c is the Game scene's first named
-stop (`SATD-bishop-bsx-semantics`).
+stop (`SATD-bishop-bsx-semantics`), and the first display line is the declared
+game-text start of `SATD-bishop-game-scene`, not a flow the retail engine was
+observed to take.
 
 **Retire when.** A licensed run or a PlayDRM unpack makes the retail title
 scene readable and executable, at which point the rewrite gives way to the
 original bodies (design §02.10.4 priority unchanged).
+
+## SATD-bishop-game-scene — the 0x1b measurement and the declared game text
+
+**Scope.** [`script::BsxProgram::message`/`message_operands`/
+`first_message_site`/`unary_operand`](src/script.rs),
+[`vm::Machine::exec_message`/`begin_declared_game_text`](src/vm.rs),
+[`entry::SceneManager::begin_game_text`](src/entry.rs) and the `Blocked` tick in
+[`adapter::BishopVm`](src/adapter.rs).
+
+**The `0x1B` wall and what it measures.** `prologue` runs `init_variable` and
+`init_position` natively and then `0x03 goto main(18)`; `main`'s first
+instruction is the 12-byte unary `0x1B` at code offset 0x111c (file 0x121c), so
+the Game scene stopped there by name. Read-only census of `data/bsxx.dat`
+(4,573,162 B, SHA-256 `2693ce50…`): the 12-byte family (`0x1A`–`0x1C`, `0x3D`)
+carries the `0x12` destination field — kind at +6 (**3**, the script-variable
+kind, at all 219 sites), width byte at +7 (**1** at all sites) and the id `u32`
+at +8 (always inside the 168-entry descriptor 6/7 table) — and the sample has
+218 × `0x1B`, 1 × `0x1C`, 0 × `0x1A`/`0x3D`; the 22 distinct variables it names
+are `#place*.number`, `#place*.information`, `#*.pts`, `#idea`, `#time`,
+`#day`, `#count_*`. **No RVA exists to cite for the effect**: the BSXScript
+interpreter is not in the readable image (design §02.10.6: `BSXScript`,
+`bsxx`, the length table and the header constants all have 0 hits in the
+dumped image; the only readable dispatcher 0x753B36 belongs to the Enigma
+record VM), so the form keeps the `SATD-bishop-bsx-semantics` named stop and
+the refusal now names the measured operand. A pinned offset is checked on the
+sample: `main` 0x1117 → `0x1B` 0x111c → `0x11 #time = 1` 0x1128 → `0x06`
+0x113a. `0x1D`'s operands and text source *are* measured, so the machine
+executes that one.
+
+**The declared game text.** The prologue label's own body carries no `0x1D`
+(measured), and the `morning`/`map`/`night` selection is the undecoded 18-byte
+operator family, so no retail flow from `prologue` reaches a line. **This is a
+declared rewrite, not an observed engine behaviour** (owner ruling 2026-12-08
+"扩重写" extended to the Game scene): confirming the visible `Blocked` stop
+starts the text at the program's **first display-message instruction in code
+order** — a measured anchor, retail pc 0x37b35 inside `L00_001_replay_begin`
+(label entry 0x37a9c), `bishop:bsxx.dat#msg:0`, speaker index present. The line
+is published as the shared `Visual::Text` (`simple-horizontal-v1`,
+`MESSAGE_VISUAL_ID`) with the container's own UTF-16LE text, the machine waits,
+and confirm/space/direction/cancel advance it (the native key table beyond
+`boot.lua`'s four constants is unreadable, so the mapping is the adapter's own).
+An unknown variant, an index outside the 37,086-entry pool, a body that leaves
+the block or is not NUL-terminated/UTF-16LE, and a second text start all fail by
+name; ⊘ blank line, ⊘ fabricated caption, ⊘ silent flow guess.
+
+**Open.** The `0x1B` effect, the 18-byte operator family and the retail scene
+selection stay undecoded; the first line is a declared start, not the retail
+one, and the following lines are whatever the program's own instruction order
+puts next (`L00_001_replay_begin` carries 938 `0x1D` sites) until an undecoded
+form stops the machine visibly.
+
+**Retire when.** The interpreter (or a licensed run) fixes the `0x1B` and
+operator semantics and the scene selection; the declared start then gives way to
+the executed flow and this key closes.
 
 ## SATD-bishop-native-calls
 

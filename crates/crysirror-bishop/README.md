@@ -131,6 +131,16 @@ it.
   `FrameSequenceClock`; turning a button into a layer needs the decoded `.bsg`
   extent, which arrives only when the graphics volumes are mounted
   (`SATD-bishop-layout`).
+- **The game text starts by declaration.** `0x1D` display messages execute —
+  variant, message-pool index and speaker index are measured, and the line is
+  the container's own UTF-16LE text (`bishop:bsxx.dat#msg:<index>`) published
+  through the shared text surface while the machine waits for input. The retail
+  flow out of `prologue` does not reach a line: it stops at `main`'s 12-byte
+  unary `0x1B`, whose operand field is measured and whose effect is not in the
+  shipped data, and the `morning`/`map`/`night` selection is the undecoded
+  18-byte operator family. The Game scene's first line is therefore a declared
+  start at the program's first `0x1D` site (retail `#msg:0`), not an observed
+  flow (`SATD-bishop-game-scene`).
 - **No behaviour over the retail copy.** No screen, frame or sound from the
   original program was observed. Anything a command has not produced is 未观察
   (not observed) in `docs/validation/bishop.md`; this README makes no behaviour

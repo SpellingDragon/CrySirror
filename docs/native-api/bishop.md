@@ -317,8 +317,9 @@ frame, then a wait-loop record yields per tick and a drag moves the offset.
 The **retail** `boot.lua` only loads the units and never calls an entry, and
 the retail title composition sits in the `data/bsxx.dat` bytecode whose
 operand and flow semantics are undecoded (`SATD-bishop-bsx-semantics`) with
-every CALLHOST row `Open`, so no retail title frame is claimed; the delivery
-steps (`enter`, `first_line`) stay named per 05.12.
+every CALLHOST row `Open`, so no retail title frame is claimed. The game text
+after 开始 is the declared start of the next section (`enter` is reached, the
+first line is `#msg:0`).
 
 **Failure keys.** Unknown/Open entry names →
 `SATD-bishop-unit-entries`; argument shapes, empty text and UTF-16LE decode →
@@ -354,8 +355,8 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Label table | 2,010 × `(code offset, name offset)` at 0x169470; names at 0x16D340 in UTF-16 **code units**; entry = `0x38 <id>` on a boundary | ✅ (2,010/2,010) |
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
-| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand; the compact commands `0x1E` (start the named object's mounted keyframe track), `0x27`/`0x35` (wait their second argument in frames of the active track's clock) under the declared mapping below | 已落地 |
-| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D`, the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
+| Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand; the compact commands `0x1E` (start the named object's mounted keyframe track), `0x27`/`0x35` (wait their second argument in frames of the active track's clock) under the declared mapping below; `0x1D` display message (variant + message-pool index + speaker index, the pool's own UTF-16LE text through the shared text surface; see the game-text section) | 已落地 |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D` (operand field measured — the `0x12` destination field — but the effect is not in the shipped data), the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
 | Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
 | Machine anchor | `bishop_bsx_boot_reaches=title:0xf47:0x37` (the retail `boot` body executes its five commands, falls through `boot_end` into the `title` body, and reaches the `0x37` handoff); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, `0x37` handoff). 02.10g refroze both assertions from "0x37 refused" to "0x37 handoff"; the strings are unchanged | ✅ tests |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`); the four entry-body `0x37` sites hand off by current label name (`entry::SceneManager`, design §02.10.8) | ❓ `SATD-bishop-subset-arrival`, `SATD-bishop-entry-rewrite` |
@@ -508,11 +509,67 @@ unreadable, so the mapping is the adapter's own: directions move the cursor
 cyclically, confirm activates, cancel resets the cursor and clears the
 diagnostic line. `title_hit.bsg` hit semantics are not established ⚠️, so the
 pointer is not consumed and the button bitmaps are item-set evidence only. 开始
-switches to the Game scene: the machine stops at `main`'s `0x1B`@0x121c by
-name, which becomes a visible `Blocked` diagnostic drawn through the shared
-text surface and kept in `diagnostics` — the session stays alive. Missing or
-undecodable title assets are decorative diagnostics and the text menu
-continues (⊘ silent empty panel).
+switches to the Game scene: the machine runs `prologue` and stops at `main`'s
+`0x1B`@0x121c by name, which becomes a visible `Blocked` diagnostic drawn
+through the shared text surface and kept in `diagnostics` — the session stays
+alive, and confirming that stop opens the declared game text (next section).
+Missing or undecodable title assets are decorative diagnostics and the text
+menu continues (⊘ silent empty panel).
+
+### Game text and the 0x1b unary form (02.10c)
+
+**The `0x1B` measurement.** `prologue` executes natively (`0x1e`/`0x27`,
+`init_variable`, `init_position`, `0x03 goto main`) and `main`'s first
+instruction is the 12-byte unary `0x1B` at code offset 0x111c (file 0x121c):
+`main` 0x1117 → `0x1B #time` 0x111c → `0x11 #time = 1` 0x1128 → `0x06` 0x113a.
+Read-only census of the installed `data/bsxx.dat` (4,573,162 B, SHA-256
+`2693ce50…`):
+
+| Fact | Measure |
+| --- | --- |
+| 12-byte family length | `0x1A`–`0x1C` and `0x3D` = 12 (length table ✅) |
+| Operand field | the `0x12` destination field: kind at +6 = **3** (script variable) at all 219 sites, width at +7 = **1** at all sites, id `u32` at +8 always inside the 168-entry descriptor 6/7 table |
+| Sites | 218 × `0x1B`, 1 × `0x1C`, 0 × `0x1A`, 0 × `0x3D` |
+| Variables named | `#place*.number` (50/38/14/13/8/4), `#place*.information`, `#*.pts`, `#idea` (13), `#time` (11), `#day` (2), `#count_virgin`/`#count_dorei` |
+| Effect / handler RVA | **none**: the BSXScript interpreter is not in the readable image (design §02.10.6 ❓); the record VM's `0x1B` = SCAS at 0x754950 is a different opcode space |
+| Independent cross-check ⚠️ | `crskycode/BSXScript_Tool` names `0x1A` `neg` and `0x3D` `not` (both 12-byte) and leaves `0x1B`/`0x1C` `?`; format cross-check only, no code taken |
+
+The effect is therefore not claimed: the machine keeps the
+`SATD-bishop-bsx-semantics` named stop and the refusal now names that measured
+operand (`kind 3`, `width 1`, the variable name) instead of saying the layout is
+undecoded (`SATD-bishop-game-scene`, `bishop_message_line_reaches_shared_text`).
+
+**The executed message carrier (`0x1D`).** This is the one command whose
+operands *and* text source are both measured: variant at +1 (`0..=2` in this
+sample; the tool also handles 3), message-pool index `u32` at +2, speaker-name
+index `u32` at +6 for a variant `>= 1` site, and 37,000 sites indexing the
+37,086-entry message pool (`0x205AC0` offset table → `0x229E40`–EOF UTF-16LE
+block, the 09.1e extraction). The machine executes it: the pool string is
+published as a shared `Visual::Text` (`simple-horizontal-v1`,
+`MESSAGE_VISUAL_ID`), the machine waits, and confirm/space/direction/cancel
+advance the line (the native key table beyond `boot.lua`'s four constants is
+unreadable, so the mapping is the adapter's own). An unknown variant, an index
+outside the pool, an offset that leaves the block, a non-terminated or
+non-UTF-16LE body, and an out-of-table speaker index all fail by name.
+
+**The declared game-text start.** The prologue body carries no `0x1D`
+(measured), and `main`'s `morning`/`map`/`night` selection is the undecoded
+18-byte operator family, so no retail flow from `prologue` reaches a line.
+**This is a declared rewrite, not an observed engine behaviour**: confirming the
+visible `Blocked` stop starts the text at the program's **first display-message
+instruction in code order** — retail pc 0x37b35 inside `L00_001_replay_begin`
+(label entry 0x37a9c), `bishop:bsxx.dat#msg:0`, speaker index present. The
+anchor is the same site the message pool's first entry belongs to; the 09.4
+translation face for the game's opening line is therefore
+`bishop:bsxx.dat#msg:0`. The following lines are whatever the program's own
+instruction order puts next (that label carries 938 `0x1D` sites) until an
+undecoded form stops the machine visibly again. Anchors:
+`bishop_game_scene_first_line_reaches_shared_text` (the Game scene's first line
+reaches the shared text surface after 开始 → `Blocked` → confirm) and
+`bishop_message_line_reaches_shared_text` (the line, its key, the wait and the
+`0x1B` refusal), with the read-only retail evidence
+`bishop_retail_first_message_is_message_pool_entry_zero` gated by
+`BISHOP_CENSUS_GAME`.
 
 ### Script opcodes
 
