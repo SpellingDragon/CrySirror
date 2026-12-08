@@ -952,6 +952,58 @@ struct ClockWait {
     deadline: u64,
 }
 
+/// What kind of screen transition a `trans` request names.
+///
+/// The native handler (RVA 0x172830) reads `type` first and branches on three
+/// literals: `"0"` (0x7d7f1c) takes the instant path, `"1"` (0x7d7f18) builds
+/// the alpha fade from the `time` attribute, `"2"` (0x7de378) builds the rule
+/// transition from `rule` (0x7dec68) and `vague` (0x7ded0c).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TransitionKind {
+    /// `type="0"`: the switch happens at the dispatch frame; the handler writes
+    /// the deadline cell `[engine+0xacc]` from the dispatch clock (0x17295c).
+    Instant,
+    /// `type="1"`: the alpha fade lasting `time` milliseconds.
+    Fade,
+    /// `type="2"`: the rule sheet `GameDataPath\<rule>.png` (0x173380 loads it
+    /// with `width`/`height` from the sheet) with the `vague` mode.
+    Rule { rule: String, vague: String },
+}
+
+/// One native `trans` request, as the handler receives it.
+///
+/// The adapter keeps the request and yields the transition's own window; the
+/// pixel transition itself needs a shared transition surface the workspace
+/// does not have yet (`SATD-artemis-screen-transition`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Transition {
+    kind: TransitionKind,
+    /// `time` attribute as the native `atoi` (0x2cbcef) answered it; 0 when the
+    /// attribute is absent on the forms that never read it.
+    time: i64,
+    /// `input` attribute through `atoi`, for the record: the handler itself
+    /// compares the text (`"0"` at 0x7d7f1c, `"2"` at 0x7de378) and never reads
+    /// it as a number. 0 when absent.
+    input: i64,
+}
+
+impl Transition {
+    /// Which transition form the request names.
+    pub fn kind(&self) -> &TransitionKind {
+        &self.kind
+    }
+
+    /// The `time` attribute in milliseconds.
+    pub fn time(&self) -> i64 {
+        self.time
+    }
+
+    /// The `input` attribute.
+    pub fn input(&self) -> i64 {
+        self.input
+    }
+}
+
 /// The native Artemis machine.
 ///
 /// The Lua side is [`Bindings`], the crate's one `CLua` host: Lua host calls
@@ -1022,6 +1074,8 @@ pub struct Machine {
     /// next step resumes when the deadline has been reached and leaves the
     /// wait status 0 (the native tick 0x1507d4 clears it there).
     clock_wait: Option<ClockWait>,
+    /// The last native `trans` request (`[engine+0x3604]` keeps its id).
+    transition: Option<Transition>,
     halted: bool,
 }
 
@@ -1090,6 +1144,7 @@ impl Machine {
             waiting: false,
             click_wait: false,
             clock_wait: None,
+            transition: None,
             halted: false,
         })
     }
@@ -1141,6 +1196,17 @@ impl Machine {
     /// The native script status cell (`[engine+0xb60]`).
     pub fn script_status(&self) -> i64 {
         self.bindings.script_status()
+    }
+
+    /// The previous status the native keeps at `[engine+0xb64]`, written beside
+    /// every status write (0x1558a0, 0x157720, 0x172924, 0x1732a0).
+    pub fn script_status_previous(&self) -> i64 {
+        self.bindings.script_status_previous()
+    }
+
+    /// The last native `trans` request, for evidence and diagnostics.
+    pub fn last_transition(&self) -> Option<&Transition> {
+        self.transition.as_ref()
     }
 
     /// `scetween` tracks per message-container id, as the native maps at
@@ -1733,6 +1799,7 @@ impl Machine {
                 Ok(None)
             }
             "wait" => self.begin_wait(&tag),
+            "trans" => self.begin_transition(&tag),
             "lyc" => {
                 self.create_layer(host, &tag)?;
                 Ok(None)
@@ -3099,6 +3166,117 @@ impl Machine {
         host.submit(self.client, &[Command::PutVisual { id: handle, node }])
             .with_context(|| format!("{}: tag `{}` text submission", tag.origin(), tag.name))?;
         Ok(())
+    }
+
+    /// The native `trans` handler (RVA 0x172830) on its three forms.
+    ///
+    /// The body opens with the debug-skip cell `[engine+0x33d0]` (0x172867):
+    /// a non-zero cell returns without a transition at all. Otherwise:
+    /// - `type` is the first lookup (0x1728ab). `"0"` takes the instant path:
+    ///   it writes status 4 unless the status cell already holds 13
+    ///   (0x172915), stores the dispatch clock in the deadline cell
+    ///   `[engine+0xacc]` (0x17295c) and jumps to the shared tail (0x172962),
+    ///   whose timed-form byte is still 0, so it returns without reading
+    ///   `input`.
+    /// - `"1"` reads `time` with C `atoi` (0x172a5e), allocates the fade
+    ///   object (0x90 bytes, 0x1729fe) and stores its id at `[engine+0x3604]`
+    ///   (0x172ad0).
+    /// - `"2"` reads `rule` (0x172c49) and `vague` (0x172e05) and builds the
+    ///   rule transition from the rule sheet (0x173380); that branch reads
+    ///   `time` too (0x172eab) for the duration.
+    /// - Both timed forms reach the tail with the timed-form byte set and read
+    ///   `input` last (0x173124). That step is a presence find (0x12bd10,
+    ///   whose null answer is the absent key) followed by text compares, not an
+    ///   integer read: an absent key takes 0x173287 and writes 2 (0x173296),
+    ///   the text `"0"` (0x7d7f1c) writes 4 (0x1731f2..0x173205), the text
+    ///   `"2"` (0x7de378) takes the same engine-byte gate as the `wait` tag
+    ///   (0x1434f0 reads `[engine+0x24]..[engine+0x26]` and the debug-skip
+    ///   cell) and writes 4 when the gate is clear or 2 when it holds, and
+    ///   every other text writes 2. Both status writes store the old value at
+    ///   `[engine+0xb64]` (0x1732a0, 0x172924) and skip a cell already holding
+    ///   13 (0x173287, 0x1731f2).
+    ///
+    /// The adapter keeps the request and writes the same status. The pixel
+    /// transition has no shared surface (`SATD-artemis-screen-transition`).
+    /// The timed forms arm no native clock cell — the only `[engine+0xacc]`
+    /// write in the body is the instant form's 0x17295c — so the yield is the
+    /// adapter's own pacing for the transition's `atoi(time)` window, not a
+    /// native wait; the retail framework queues its own `wait` for the visible
+    /// duration (`system/extend/image_sys.lua:90`). The `input=2` text gate
+    /// reads engine bytes this machine does not keep, so that value fails by
+    /// name like the `wait` tag's (`SATD-artemis-wait-predicates`), and the
+    /// status 13 skip is unreachable because the adapter never writes 13.
+    fn begin_transition(&mut self, tag: &Tag) -> Result<Option<VmYield>> {
+        tag.only(host_map::TRANS_ATTRIBUTES)?;
+        let Some(raw) = tag.attr("type") else {
+            // A missing `type` answers the empty string, which matches none of
+            // the three literals: the tail returns at 0x17311a with neither a
+            // status nor a wait.
+            return Ok(None);
+        };
+        let kind = match raw.as_ref() {
+            "0" => TransitionKind::Instant,
+            "1" => TransitionKind::Fade,
+            "2" => TransitionKind::Rule {
+                rule: tag
+                    .attr("rule")
+                    .map(|rule| rule.into_owned())
+                    .unwrap_or_default(),
+                vague: tag
+                    .attr("vague")
+                    .map(|vague| vague.into_owned())
+                    .unwrap_or_default(),
+            },
+            other => bail!(
+                "{}: tag `trans`: `type=\"{other}\"` is none of the established \
+                 literals `0`/`1`/`2` (handler {:#x})",
+                tag.origin(),
+                host_map::TRANS_HANDLER
+            ),
+        };
+        let instant = matches!(kind, TransitionKind::Instant);
+        // The instant form returns from the tail before the `time`/`input`
+        // reads, so a value on those keys is not read there.
+        let time = if instant {
+            0
+        } else {
+            tag.attr("time")
+                .map(|raw| crate::expr::atoi(&raw))
+                .unwrap_or(0)
+        };
+        let input_text = if instant {
+            None
+        } else {
+            tag.attr("input").map(|raw| raw.into_owned())
+        };
+        // The `"2"` text is the gate branch this machine cannot decide.
+        ensure!(
+            input_text.as_deref() != Some("2"),
+            "{}: tag `trans`: the `input=2` text gates on engine bytes \
+             [engine+0x24..0x26] and the debug-skip cell [engine+0x33d0], neither \
+             of which the adapter keeps (handler {:#x}, 0x17327a, \
+             SATD-artemis-wait-predicates)",
+            tag.origin(),
+            host_map::TRANS_HANDLER
+        );
+        let input = input_text.as_deref().map(crate::expr::atoi).unwrap_or(0);
+        // The tail's status write: `"0"` is the 4 branch (0x1731f2..0x173205),
+        // an absent key or any other text is 2 (0x173287..0x173296), and the
+        // instant form already wrote 4 at 0x17292a.
+        let status = if instant || input_text.as_deref() == Some("0") {
+            4
+        } else {
+            2
+        };
+        self.transition = Some(Transition { kind, time, input });
+        let deadline = if instant {
+            self.now
+        } else {
+            self.now.saturating_add(time.max(0) as u64)
+        };
+        self.set_script_status(status)?;
+        self.clock_wait = Some(ClockWait { deadline });
+        Ok(Some(VmYield::WaitUntil(deadline)))
     }
 
     /// The native `wait` handler (RVA 0x15c480).

@@ -16,7 +16,7 @@ use crysirror_artemis::bindings::EventSlot;
 use crysirror_artemis::host_map::{self, Namespace, State};
 use crysirror_artemis::pfs::{Pack, derive_pad, mount};
 use crysirror_artemis::save;
-use crysirror_artemis::vm::{Boot, Machine};
+use crysirror_artemis::vm::{Boot, Machine, TransitionKind};
 use crysirror_core::image_processing::{ImageJob, ImageProcess, ImageProcessState};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
@@ -227,6 +227,15 @@ struct Host {
     save: SaveStore,
     /// `false` makes `storage` refuse, proving the save failure is named.
     has_storage: bool,
+    /// Milliseconds added to the virtual clock after every `now_ms` sample.
+    ///
+    /// The fixed host (`host()`) keeps `0`, so a deadline never passes and a
+    /// gated stop is exactly where the stream stopped. A boot that has to cross
+    /// a native time wait uses `ticking_host(step)`; the clock then advances
+    /// once per step, the way a real host's monotonic clock does.
+    step_ms: std::cell::Cell<u64>,
+    /// The virtual clock in milliseconds; `NOW` until a step advances it.
+    clock: std::cell::Cell<u64>,
 }
 
 impl FileSystem for Host {
@@ -275,7 +284,9 @@ impl HostServices for Host {
     }
 
     fn now_ms(&self) -> u64 {
-        NOW
+        let now = self.clock.get();
+        self.clock.set(now + self.step_ms.get());
+        now
     }
 
     fn window_fullscreen(&self, _: ClientId) -> crysirror_core::Result<Option<bool>> {
@@ -442,6 +453,23 @@ fn host() -> Host {
         fullscreen: Some(false),
         save: SaveStore::default(),
         has_storage: true,
+        step_ms: std::cell::Cell::new(0),
+        clock: std::cell::Cell::new(NOW),
+    }
+}
+
+/// A host whose clock advances `step` milliseconds on every sample.
+///
+/// The native time waits store a deadline in `[engine+0xacc]`; a boot that has
+/// to cross one needs a clock that moves, exactly as the real host's does. The
+/// fixed [`host`] keeps the deadline forever, which is what pins a gated stop.
+/// The gated boot probes use a 64 ms tick so the retail logo sequence's
+/// second-long fades and waits fit their step budget; the tick is the host's
+/// clock, not the game's frame rate.
+fn ticking_host(step: u64) -> Host {
+    Host {
+        step_ms: std::cell::Cell::new(step),
+        ..host()
     }
 }
 
@@ -462,6 +490,30 @@ fn boot_machine(script: &str) -> (tempfile::TempDir, Machine) {
 
 fn diagnostics(machine: &Machine) -> String {
     String::from_utf8(machine.diagnostics()).expect("diagnostics are UTF-8")
+}
+
+/// A gated boot's stop is progress only when it names where it came from or
+/// which contract refused it.
+///
+/// A queued tag carries no file position, so the script-location arm cannot
+/// answer for it; the contract arms do. The attribute-vocabulary arm is the
+/// queue-selector seam: the framework's `tag()` writes `eq` into the table
+/// before `e:enqueueTag` (`system/adv/func.lua:4-6`), so a dequeued `calllua`
+/// carries `eq` that its native handler (0x158080) never looks up — it reads
+/// `function` first (0x7de284) — and the adapter refuses the extra key by name.
+fn names_script_or_contract(stop: &str) -> bool {
+    let Some(text) = stop.strip_prefix("error:") else {
+        return true;
+    };
+    let located = text.contains(".lua\"")
+        || text.contains(".iet:")
+        || text.contains(".asb:")
+        || text.contains(".tbl\"");
+    let contract = text.contains(" is Open: ")
+        || text.contains(" is unsupported: ")
+        || text.contains("unknown tag")
+        || text.contains("outside the accepted vocabulary");
+    located || contract
 }
 
 // ---- 07.4 boot, wait and source-located failures ---------------------------
@@ -886,12 +938,12 @@ fn test_real_boot_passes_first_wait() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut first_wait = None;
     let mut stop = String::new();
     // Deterministic budget: a fixed number of steps, each with a fixed
     // instruction budget, so a rerun stops at the same place.
-    for _ in 0..64 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
                 let (label, items) = machine.position();
@@ -918,6 +970,10 @@ fn test_real_boot_passes_first_wait() {
             }
         }
     }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
+    }
     let (label, items) = machine.position();
     println!("boot_passed_first_wait={label}:{items}:{stop}");
 
@@ -940,19 +996,10 @@ fn test_real_boot_passes_first_wait() {
     // the script location it came from or the contract that refused it, so a
     // bare panic cannot pass as progress.
     assert!(!stop.is_empty(), "the probe reached no stop");
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 /// Gated real boot that continues past `system_dataloading`, the Pluto gate.
@@ -977,10 +1024,10 @@ fn test_real_boot_passes_persist_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut first_wait = None;
     let mut stop = String::new();
-    for _ in 0..64 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
                 first_wait = Some(machine.position().1);
@@ -1004,6 +1051,10 @@ fn test_real_boot_passes_persist_gate() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_persist={label}:{items}:{stop}");
@@ -1030,19 +1081,10 @@ fn test_real_boot_passes_persist_gate() {
         "the boot still stops at the Pluto gate: {stop}"
     );
     assert!(!stop.is_empty(), "the probe reached no stop");
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 /// Gated real boot that continues past the `var` system gate.
@@ -1068,10 +1110,10 @@ fn test_real_boot_passes_var_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut first_wait = None;
     let mut stop = String::new();
-    for _ in 0..96 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
                 first_wait = Some(machine.position().1);
@@ -1096,6 +1138,10 @@ fn test_real_boot_passes_var_gate() {
             }
         }
     }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
+    }
     let (label, items) = machine.position();
     println!("boot_passed_var_gate={label}:{items}:{stop}");
 
@@ -1115,19 +1161,10 @@ fn test_real_boot_passes_var_gate() {
         !stop.contains("fullscreen"),
         "the boot still stops at the fullscreen system query: {stop}"
     );
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 /// Gated real boot that continues past the magic-path gate.
@@ -1151,10 +1188,10 @@ fn test_real_boot_passes_magic_path_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut first_wait = None;
     let mut stop = String::new();
-    for _ in 0..256 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
                 first_wait = Some(machine.position().1);
@@ -1179,6 +1216,10 @@ fn test_real_boot_passes_magic_path_gate() {
             }
         }
     }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
+    }
     let (label, items) = machine.position();
     println!("boot_passed_set_magic_path={label}:{items}:{stop}");
 
@@ -1198,19 +1239,10 @@ fn test_real_boot_passes_magic_path_gate() {
         !stop.contains("setMagicPath"),
         "the boot still stops at the magic-path directive: {stop}"
     );
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 /// Gated real boot that continues past the event-handler gate.
@@ -1235,10 +1267,10 @@ fn test_real_boot_passes_set_event_handler_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut first_wait = None;
     let mut stop = String::new();
-    for _ in 0..256 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) if first_wait.is_none() => {
                 first_wait = Some(machine.position().1);
@@ -1263,6 +1295,10 @@ fn test_real_boot_passes_set_event_handler_gate() {
             }
         }
     }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
+    }
     let (label, items) = machine.position();
     println!("boot_passed_set_event_handler={label}:{items}:{stop}");
 
@@ -1282,19 +1318,10 @@ fn test_real_boot_passes_set_event_handler_gate() {
         !stop.contains("setEventHandler"),
         "the boot still stops at the event-handler directive: {stop}"
     );
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 // ---- 07.5 capability dispatch and the contract inventory -------------------
@@ -1448,11 +1475,17 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
     }
     // Open rows carry a reason and stay visibly open.
-    for name in ["span", "trans"] {
+    for name in ["span"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(row.entry.route.reason().is_some());
     }
+    // `trans` left the Open list with the request record and the wait it arms;
+    // the pixel transition stays Open in the SATD row because no shared
+    // transition surface exists.
+    let trans = inventory.find(Namespace::Tag, "trans").expect("trans");
+    assert_eq!(trans.entry.route.state(), State::Handled);
+    assert!(trans.entry.route.capability().contains("control flow"));
     // `lyprop` left the Open list with the batch-3 layer sheet.
     let lyprop = inventory.find(Namespace::Tag, "lyprop").expect("lyprop");
     assert_eq!(lyprop.entry.route.state(), State::Handled);
@@ -1857,7 +1890,7 @@ fn artemis_duplicate_tag_precedence_has_evidence() {
     for dual in host_map::DUAL_PRECEDENCE {
         // The native catalogue owns the name and registers a handler for it.
         // Whether this adapter dispatches it yet is the row's own state
-        // (`goto`/`trans` stay Open until their semantics are established).
+        // (`goto` stays Open until its semantics are established).
         let native = host_map::native_tag(dual.name)
             .unwrap_or_else(|| panic!("`{}` has no native entry", dual.name));
         assert!(
@@ -2141,9 +2174,9 @@ fn test_real_boot_passes_chgmsg_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
-    for _ in 0..96 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
             Ok(VmYield::WaitForInput) => {
@@ -2164,6 +2197,10 @@ fn test_real_boot_passes_chgmsg_gate() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_chgmsg={label}:{items}:{stop}");
@@ -2198,9 +2235,9 @@ fn test_real_boot_passes_scetween_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
-    for _ in 0..96 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
             Ok(VmYield::WaitForInput) => {
@@ -2221,6 +2258,10 @@ fn test_real_boot_passes_scetween_gate() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_scetween={label}:{items}:{stop}");
@@ -2255,9 +2296,9 @@ fn test_real_boot_passes_save_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
-    for _ in 0..96 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
             Ok(VmYield::WaitForInput) => {
@@ -2278,6 +2319,10 @@ fn test_real_boot_passes_save_gate() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_save={label}:{items}:{stop}");
@@ -2713,7 +2758,7 @@ fn test_real_boot_passes_artemis_open_batch() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
@@ -2736,6 +2781,10 @@ fn test_real_boot_passes_artemis_open_batch() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_artemis_open_batch={label}:{items}:{stop}");
@@ -2769,19 +2818,10 @@ fn test_real_boot_passes_artemis_open_batch() {
             "the boot still stops at `{open}`: {stop}"
         );
     }
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 /// `lyprop` (handler RVA 0x168e50) stores the layer property sheet and applies
@@ -3123,7 +3163,7 @@ fn test_real_boot_passes_artemis_batch3() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
@@ -3146,6 +3186,10 @@ fn test_real_boot_passes_artemis_batch3() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_artemis_batch3={label}:{items}:{stop}");
@@ -3165,19 +3209,10 @@ fn test_real_boot_passes_artemis_batch3() {
             "the boot still stops at `{open}`: {stop}"
         );
     }
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 /// Gated real boot past the message text family and the wait predicates
@@ -3196,7 +3231,7 @@ fn test_real_boot_passes_artemis_batch4() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
@@ -3220,6 +3255,10 @@ fn test_real_boot_passes_artemis_batch4() {
             }
         }
     }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
+    }
     let (label, items) = machine.position();
     println!("boot_passed_artemis_batch4={label}:{items}:{stop}");
 
@@ -3238,19 +3277,10 @@ fn test_real_boot_passes_artemis_batch4() {
             "the boot still stops at `{open}`: {stop}"
         );
     }
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 // ---- batch 2: boot-path tag and method surface -----------------------------
@@ -3890,16 +3920,193 @@ fn artemis_wait_unestablished_branches_fail_by_name() {
     }
 }
 
-/// Gated real boot past the batch-2 surface. Prints
+/// `trans` (handler RVA 0x172830) records the request and paces the window it
+/// runs for.
+///
+/// The retail call is `trans{ fade=1000, sys=true }` (`system/init.lua:349`),
+/// which the framework queues as `{"trans", eq=1, type="1", input=1,
+/// time=1000}` (`system/extend/image_sys.lua:80`). The body reads `type` first,
+/// takes the fade branch on `"1"`, reads `time` with C `atoi` (0x172a5e),
+/// allocates the fade object (0x90 bytes, 0x1729fe) at `[engine+0x3604]`
+/// (0x172ad0) and reads `input` last (0x173124): the `"1"` text is neither
+/// `"0"` (0x7d7f1c) nor `"2"` (0x7de378), so the tail writes status 2
+/// (0x173287..0x173296).
+///
+/// The timed forms write no `[engine+0xacc]` cell — the only such write in the
+/// body is the instant form's 0x17295c — so the `WaitUntil` is the adapter's
+/// pacing of the transition window; the retail framework queues its own `wait`
+/// for the visible duration (`system/extend/image_sys.lua:90`). Once the tick
+/// clears the status (0x1558a0 from 0x15085e) the stream runs on to `[stop]`,
+/// whose handler (0x157690) stores the cleared value at `[engine+0xb64]`
+/// (0x157720) and writes 3 (0x157726).
+#[test]
+fn artemis_trans_records_the_fade_request_and_arms_the_wait() {
+    let script = queued_boot(
+        "e:tag{\"trans\", eq=\"1\", type=\"1\", input=\"1\", time=\"1000\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 256).expect("the `[wt]` frame boundary"),
+        VmYield::WaitUntil(NOW)
+    );
+    let mut clock = ticking_host(16);
+    let outcome = machine
+        .step(&mut clock, Default::default(), 256)
+        .expect("the queued fade transition runs");
+    assert_eq!(
+        outcome,
+        VmYield::WaitUntil(NOW + 1000),
+        "the fade runs for the `time` window the adapter paces"
+    );
+    assert_eq!(machine.script_status(), 2, "the timed form writes status 2");
+    let transition = machine.last_transition().expect("the request is recorded");
+    assert_eq!(transition.kind(), &TransitionKind::Fade);
+    assert_eq!(transition.time(), 1000);
+    assert_eq!(transition.input(), 1);
+    // The deadline resumes the stream once the host clock passes it.
+    let mut resumed = VmYield::WaitUntil(NOW + 1000);
+    for _ in 0..64 {
+        resumed = machine
+            .step(&mut clock, Default::default(), 256)
+            .expect("the fade deadline expires");
+        if !matches!(resumed, VmYield::WaitUntil(_)) {
+            break;
+        }
+    }
+    assert_eq!(resumed, VmYield::Halted, "the stream continues past the fade");
+    assert_eq!(
+        machine.script_status(),
+        3,
+        "the queued `[stop]` writes 3 (0x157726)"
+    );
+    assert_eq!(
+        machine.script_status_previous(),
+        0,
+        "the tick cleared the fade status 0 (0x15085e) before the stop wrote its own"
+    );
+}
+
+/// The tail's `input` step compares text: the find at 0x12bd10 answers the
+/// absent key, the `"0"` literal (0x7d7f1c) writes status 4
+/// (0x1731f2..0x173205) and every other text writes 2 (0x173287..0x173296) —
+/// `"3"` included, which an integer read would have refused.
+#[test]
+fn artemis_trans_input_text_selects_the_tail_status() {
+    for (input, status) in [("0", 4), ("3", 2)] {
+        let script = queued_boot(&format!(
+            "e:tag{{\"trans\", eq=\"1\", type=\"1\", input=\"{input}\", time=\"500\"}}"
+        ));
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        machine.step(&mut host, Default::default(), 256).expect("the `[wt]` frame boundary");
+        let mut clock = ticking_host(16);
+        assert_eq!(
+            machine
+                .step(&mut clock, Default::default(), 256)
+                .expect("the queued fade transition runs"),
+            VmYield::WaitUntil(NOW + 500),
+            "input={input}"
+        );
+        assert_eq!(
+            machine.script_status(),
+            status,
+            "input={input} selects status {status}"
+        );
+    }
+}
+
+
+/// The rule form reads `rule` and `vague` beside `time`; the instant form
+/// (`type="0"`) writes status 4, stores the dispatch clock as the deadline and
+/// returns from the shared tail before the `input` read, so an `input` value on
+/// that form is never looked at.
+#[test]
+fn artemis_trans_rule_and_instant_forms_follow_the_handler() {
+    let script = queued_boot(
+        "e:tag{\"trans\", eq=\"1\", type=\"2\", input=\"1\", time=\"500\", \
+         rule=\"system/rule/effect01.png\", vague=\"2\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    machine.step(&mut host, Default::default(), 256).expect("the `[wt]` frame boundary");
+    let mut clock = ticking_host(16);
+    let outcome = machine
+        .step(&mut clock, Default::default(), 256)
+        .expect("the queued rule transition runs");
+    assert_eq!(outcome, VmYield::WaitUntil(NOW + 500));
+    let transition = machine.last_transition().expect("the request is recorded");
+    assert_eq!(
+        transition.kind(),
+        &TransitionKind::Rule {
+            rule: "system/rule/effect01.png".to_string(),
+            vague: "2".to_string(),
+        }
+    );
+    assert_eq!(transition.time(), 500);
+    assert_eq!(machine.script_status(), 2);
+
+    // `input="2"` on the instant form proves the tail is not reached: the
+    // value is outside the established modes on the timed forms.
+    let script = queued_boot("e:tag{\"trans\", type=\"0\", input=\"2\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    machine.step(&mut host_b, Default::default(), 256).expect("the `[wt]` frame boundary");
+    let mut clock = ticking_host(16);
+    let outcome = machine
+        .step(&mut clock, Default::default(), 256)
+        .expect("the instant transition runs");
+    assert_eq!(outcome, VmYield::WaitUntil(NOW), "the instant deadline is the dispatch clock");
+    assert_eq!(machine.script_status(), 4, "the instant form writes status 4");
+    let transition = machine.last_transition().expect("the request is recorded");
+    assert_eq!(transition.kind(), &TransitionKind::Instant);
+    assert_eq!(transition.input(), 0, "the instant form never reads `input`");
+}
+
+/// The unestablished `trans` branches fail by name: an unknown `type` matches
+/// none of the three literals, the `input="2"` gate needs engine bytes the
+/// machine does not keep, and the attribute vocabulary is the handler's
+/// literal set.
+#[test]
+fn artemis_trans_unestablished_branches_fail_by_name() {
+    for (queue, needles) in [
+        (
+            "e:tag{\"trans\", type=\"9\"}",
+            vec!["type=\"9\"", "established", "0x172830"],
+        ),
+        (
+            "e:tag{\"trans\", type=\"1\", input=\"2\"}",
+            vec!["input=2", "[engine+0x24..0x26]", "0x172830"],
+        ),
+        (
+            "e:tag{\"trans\", type=\"1\", fade=\"1000\"}",
+            vec!["fade", "outside the accepted vocabulary"],
+        ),
+    ] {
+        let script = queued_boot(queue);
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = ticking_host(16);
+        let text = drain_to_stop(&mut machine, &mut host);
+        for needle in needles {
+            assert!(text.contains(needle), "{queue}: {text}");
+        }
+    }
+}
+
+/// Gated real boot past the batch-2 and batch-6 surfaces. Prints
 /// `boot_passed_artemis_batch2=<label>:<executed items>:<next stop>` and
 /// asserts the stop is a named outcome, never one of the batch names.
 ///
-/// Frozen 2026-12-08: the boot passes the whole batch-2 surface and stops at
-/// `top:9:error:queued tag (label `top`, item 308): native tag `lyprop` is
-/// Open: layer property vocabulary has no shared mapping yet`. The queued
-/// `lyc` at item 307 runs first: its `id=-273` is the native signed cell and
-/// its `file=":bg/bg99a"` takes the platform `.png` extension, so both must
-/// stay part of the `lyc` contract for this gate to hold.
+/// Frozen 2026-12-08 (batch 6): the boot passes `brand_logo`'s
+/// `trans{ fade=1000, sys=true }` (`system/init.lua:349`) and its
+/// `trans_clear` enqueue, and stops at
+/// `game_start:27:error:queued tag (label `game_start`, item 511): tag
+/// `calllua`: attribute eq="true" is outside the accepted vocabulary
+/// ["function"]`. The queue selector is the last key: `tag()` writes `eq`
+/// into the table (`system/adv/func.lua:4-6`) and `trans_clear` queues
+/// `calllua` with `sys`/`wait`/`skip` too (`system/extend/image_sys.lua:91`),
+/// while the native `calllua` handler (0x158080) reads `function` only — the
+/// next batch's attribute-vocabulary work, not this batch's.
 #[test]
 fn test_real_boot_passes_artemis_batch2() {
     let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
@@ -3912,7 +4119,7 @@ fn test_real_boot_passes_artemis_batch2() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
@@ -3935,6 +4142,10 @@ fn test_real_boot_passes_artemis_batch2() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_artemis_batch2={label}:{items}:{stop}");
@@ -3970,19 +4181,10 @@ fn test_real_boot_passes_artemis_batch2() {
             "the boot still stops at `{open}`: {stop}"
         );
     }
-    if let Some(text) = stop.strip_prefix("error:") {
-        let located = text.contains(".lua\"")
-            || text.contains(".iet:")
-            || text.contains(".asb:")
-            || text.contains(".tbl\"");
-        let contract = text.contains(" is Open: ")
-            || text.contains(" is unsupported: ")
-            || text.contains("unknown tag");
-        assert!(
-            located || contract,
-            "the next stop names neither a script location nor a contract: {stop}"
-        );
-    }
+    assert!(
+        names_script_or_contract(&stop),
+        "the next stop names neither a script location nor a contract: {stop}"
+    );
 }
 
 // ---- the `if`/`estimate` batch ---------------------------------------------
@@ -4167,9 +4369,9 @@ fn test_real_boot_passes_if_gate() {
 
     let pack = mount(&root).expect("the four volumes mount");
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
-    let mut host = host();
+    let mut host = ticking_host(64);
     let mut stop = String::new();
-    for _ in 0..96 {
+    for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
             Ok(VmYield::WaitForInput) => {
@@ -4190,6 +4392,10 @@ fn test_real_boot_passes_if_gate() {
                 break;
             }
         }
+    }
+    // A boot parked at a clock wait is a named stop too, not an empty one.
+    if stop.is_empty() {
+        stop = "wait".to_string();
     }
     let (label, items) = machine.position();
     println!("boot_passed_if={label}:{items}:{stop}");

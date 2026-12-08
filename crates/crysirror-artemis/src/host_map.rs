@@ -329,7 +329,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "setonsoundfinish", route: Route::Control },
     Entry { name: "delonsoundfinish", route: Route::Control },
     Entry { name: "flip", route: Route::Present },
-    Entry { name: "trans", route: Route::Open("screen transition API not established") },
+    Entry { name: "trans", route: Route::Control },
     Entry { name: "takess", route: Route::Capture },
     Entry { name: "savess", route: Route::Capture },
     Entry { name: "splay", route: Route::Audio },
@@ -408,6 +408,26 @@ pub const WAIT_HANDLER: u32 = 0x15c480;
 /// `e:enqueueTag`), so it travels inside the queued command table and must
 /// not be refused as an unknown native field.
 pub const WAIT_ATTRIBUTES: &[&str] = &["input", "se", "time", "video", "scenario", "eq"];
+
+/// The native `trans` handler (RVA 0x172830).
+///
+/// The body reads `type` first (0x7de37c) and branches on `"0"` (0x7d7f1c,
+/// instant), `"1"` (0x7d7f18, alpha fade) and `"2"` (0x7de378, rule sheet);
+/// the fade form reads `time` (0x7de434), the rule form reads `rule`
+/// (0x7dec68), `vague` (0x7ded0c) and `time`, and both timed forms read
+/// `input` (0x7de428) last.
+pub const TRANS_HANDLER: u32 = 0x172830;
+
+/// The `trans` attribute vocabulary (handler RVA 0x172830).
+///
+/// The handler looks up `type` (0x7de37c) first, then `time` (0x7de434) on the
+/// fade form, `rule` (0x7dec68) and `vague` (0x7ded0c) on the rule form, and
+/// `input` (0x7de428) last. No other name has a literal in the body. `eq`
+/// still travels inside the queued command because the framework's `tag()`
+/// helper writes `eq=1` before the queue selector consumes it
+/// (`system/adv/func.lua:4-9`, `system/extend/image_sys.lua:85`), exactly as
+/// the `wait` tag's table does.
+pub const TRANS_ATTRIBUTES: &[&str] = &["type", "time", "rule", "vague", "input", "eq"];
 
 /// The native `save` handler (RVA 0x15a800).
 ///

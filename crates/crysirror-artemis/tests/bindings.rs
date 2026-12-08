@@ -219,6 +219,48 @@ fn test_bindings_unimplemented_known_clua_method_fails_visibly() {
     assert!(error.contains("unsupported"), "{error}");
 }
 
+/// `e:tag` keeps a boolean attribute: the retail `trans_clear` enqueue passes
+/// `sys=(p.sys)` and `eq=true` (`system/extend/image_sys.lua:91`).
+///
+/// The native conversion (`0x1c0760` under the `enqueueTag` body `0x1c06c0`)
+/// does not abort the table walk on a non-string value (`0x1c0c7c` leaves the
+/// string branch, the walk resumes at `0x1c115b`), and a successful conversion
+/// is what reaches the queue push `0x17ef40`. The adapter therefore keeps the
+/// tag and writes the value's only script form, the Lua text; every other
+/// non-string kind still fails by name.
+#[test]
+fn test_bindings_tag_keeps_a_boolean_attribute() {
+    let mut bindings = Bindings::new(corpus()).expect("census");
+    let mut lua = lua51();
+    let chunk = lua
+        .compile(
+            b"function queue_probe(engine)\n\
+              \tengine:tag{\"calllua\", [\"function\"]=\"trans_clear\", sys=true, eq=true}\n\
+              end\n",
+            "queue_probe",
+        )
+        .expect("compiles");
+    lua.call(&chunk, Vec::new(), &mut bindings).expect("definition");
+    let probe = lua.global("queue_probe");
+    let event = bindings.object();
+    lua.call(&probe, vec![event], &mut bindings)
+        .expect("a boolean attribute is not a failed conversion");
+    let queued = bindings.queued();
+    assert_eq!(queued.len(), 1, "one tag was queued");
+    assert_eq!(queued[0].name, "calllua");
+    let mut attrs = queued[0].attrs.clone();
+    attrs.sort();
+    assert_eq!(
+        attrs,
+        [
+            ("eq".to_string(), Some(b"true".to_vec())),
+            ("function".to_string(), Some(b"trans_clear".to_vec())),
+            ("sys".to_string(), Some(b"true".to_vec())),
+        ],
+        "booleans keep the Lua text form the native converter stringifies"
+    );
+}
+
 #[test]
 fn test_bindings_unlisted_tag_fails_visibly() {
     let source = corpus();

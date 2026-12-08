@@ -1394,14 +1394,28 @@ fn path_arg(value: &Value, method: &str) -> Result<String> {
 }
 
 /// Attribute values keep their native string form; a number is written the way
-/// the native parser receives it, and anything else is a named failure because
-/// the tag grammar has no such value kind.
+/// the native parser receives it, a boolean keeps its Lua text form, and
+/// anything else is a named failure because the tag grammar has no such value
+/// kind.
+///
+/// The boolean arm is what `e:enqueueTag` needs at the retail seam:
+/// `system/extend/image_sys.lua:91` queues `calllua` with `sys=(p.sys)` and
+/// `eq=true`, and the native conversion (`0x1c0760`, walked from the
+/// `enqueueTag` body `0x1c06c0`) does not abort on such a value — a non-string
+/// value leaves the string branch at `0x1c0c7c` and the table walk continues
+/// at `0x1c115b`. Only a successful full conversion reaches the queue push
+/// (`0x17ef40`); a failed one logs「tagの引数が不正です」(`0x7e1b98`) and drops
+/// the request, so the adapter keeps the tag instead of stopping the boot.
+/// The exact bytes the native queue stores for a boolean are not isolated
+/// (`SATD-artemis-tag-boolean-attribute`); the Lua textual form is the only
+/// script form the value has.
 fn attr_value(value: &Value) -> Result<Option<Vec<u8>>> {
     Ok(match value {
         Value::Nil => None,
         Value::Str(bytes) => Some(bytes.to_vec()),
         Value::Int(number) => Some(number.to_string().into_bytes()),
         Value::Num(number) => Some(number.to_string().into_bytes()),
+        Value::Bool(flag) => Some(if *flag { b"true".to_vec() } else { b"false".to_vec() }),
         other => bail!("tag attribute value {} has no script form", other.type_name()),
     })
 }
