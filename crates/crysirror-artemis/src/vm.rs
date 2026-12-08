@@ -881,6 +881,46 @@ pub struct GlyphRecord {
     pub homing: bool,
 }
 
+/// One frame of a native `anime` timeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnimationFrame {
+    /// `file` of the frame. The linked form of the framework wrapper
+    /// (`system/adv/image.lua:106-127`) sends a different file per frame; the
+    /// message-window form (`system/extend/adv_mw.lua:187-194`) repeats one.
+    pub file: String,
+    /// `time` in milliseconds, `atoi` (0x6cbcef). `init` contributes the
+    /// frame at 0; `add` carries the caller's value.
+    pub time_ms: u64,
+    /// `mask` read by the same file block (`0x3dd65c`, `0x16f7f2`/`0x16f85d`)
+    /// and handed to the texture builder, so it belongs to the frame. No
+    /// shipped caller sends it; the value travels untouched.
+    pub mask: Option<String>,
+}
+
+/// One `anime` timeline (handler RVA 0x16f560), keyed by `id`.
+///
+/// The handler is a texture-and-frame builder: `mode="init"` opens `file` and
+/// creates the record (`loop` counted, `mask` applied), `mode="add"` opens its
+/// own `file` and appends a frame at `time`, and `mode="end"` stores the total
+/// `time`. Both `add` and `end` look the record up by `id` first and log
+/// `0x3dd808` when it is absent; an unknown `mode` logs `0x3dd834`. The body
+/// draws nothing, and the per-frame path that would sample the timeline and
+/// draw the frame is not located, so the timeline is the whole contract here
+/// (`SATD-artemis-animation-timeline`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Animation {
+    /// `file` of the `init` call.
+    pub file: String,
+    /// `loop` from `init` through `atoi`; absent is the empty string, i.e. 0.
+    /// The framework sends `-1` for a looping animation.
+    pub loop_count: i64,
+    /// Frames in arrival order; the `init` frame is the one at 0 ms.
+    pub frames: Vec<AnimationFrame>,
+    /// `mode="end"`'s `time`, i.e. the timeline length; `None` until the end
+    /// call arrives.
+    pub finish_ms: Option<u64>,
+}
+
 /// Worker preparation stage of one audio request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -1296,6 +1336,8 @@ pub struct Machine {
     /// `glyph` records per message-container id (`[engine+0x35dc]` keyed by
     /// the selection `[engine+0x3450]`, handler RVA 0x164000).
     glyphs: BTreeMap<String, GlyphRecord>,
+    /// `anime` timelines keyed by the tag's own `id` (handler RVA 0x16f560).
+    animations: BTreeMap<String, Animation>,
     /// Boot-path flag state written by the native mode tags.
     flags: TagFlags,
     /// One record per `seton*` registration, keyed by event and its selector.
@@ -1401,6 +1443,7 @@ impl Machine {
             backlog_transitions: BacklogTransitions::default(),
             message_layouts: BTreeMap::new(),
             glyphs: BTreeMap::new(),
+            animations: BTreeMap::new(),
             flags: TagFlags::default(),
             callbacks: BTreeMap::new(),
             layer_events: BTreeMap::new(),
@@ -1520,6 +1563,16 @@ impl Machine {
     /// Every `glyph` record, keyed by container selection.
     pub fn glyphs(&self) -> &BTreeMap<String, GlyphRecord> {
         &self.glyphs
+    }
+
+    /// One `anime` timeline by the tag's `id`.
+    pub fn animation(&self, id: &str) -> Option<&Animation> {
+        self.animations.get(id)
+    }
+
+    /// Every `anime` timeline, keyed by the tag's `id`.
+    pub fn animations(&self) -> &BTreeMap<String, Animation> {
+        &self.animations
     }
 
     /// Layer image names the pack does not hold, as `lyc` resolved them.
@@ -2295,7 +2348,7 @@ impl Machine {
                 Ok(None)
             }
             "savess" => {
-                tag.only(&[])?;
+                tag.only(host_map::SAVESS_ATTRIBUTES)?;
                 host.begin_frame_capture(self.client)
                     .with_context(|| format!("{}: tag `savess`", tag.origin()))?;
                 Ok(None)
@@ -2339,6 +2392,15 @@ impl Machine {
             // record, no draw path in the handler (0x164000).
             "glyph" => {
                 self.record_glyph(&tag)?;
+                Ok(None)
+            }
+            // The animation pair (0x16f560 and the shared layer deleter).
+            "anime" => {
+                self.record_animation(&tag)?;
+                Ok(None)
+            }
+            "animedel" => {
+                self.delete_animation(host, &tag)?;
                 Ok(None)
             }
             "caption" => {
@@ -3087,7 +3149,7 @@ impl Machine {
     /// (`system/adv/mainloop.lua:186-190`) and `tags` is a plain Lua table
     /// (`system/extend/script.lua:80` `function tags.ex`), so `tags.ex` can
     /// only resolve by walking `tags` then `ex`. The engine resolves it that
-    /// way: the shared dispatch helper (RVA 0x1bc7a0) builds the
+    /// way: the shared name-to-function helper (RVA 0x1bc7a0) builds the
     /// one-character string `.` (literal 0x3d1f90, `push 1` / `push 0x7d1f90`
     /// at 0x1bc80e/0x1bc810) and hands the name to the split at 0x1bc84d; the
     /// `calllua` handler calls the same helper (0x1580f1) and the event
@@ -3846,6 +3908,114 @@ impl Machine {
             record.homing = homing != "0";
         }
         Ok(())
+    }
+
+    /// The native `anime` handler (RVA 0x16f560).
+    ///
+    /// The mode word decides the branch: `init` (0x3dd118), `add` (0x3d6d98)
+    /// or `end` (0x3dd804). `init` and `add` run the shared file block first,
+    /// whose `file` lookup is the only existence test in the body — a null
+    /// result logs `0x3dd624` and returns without touching a record — and
+    /// which reads `mask`. The `end` branch never opens a file.
+    ///
+    /// The two logged misses are native no-ops, not failures: an `add`/`end`
+    /// naming a timeline the map does not hold logs `0x3dd808`, and an
+    /// unrecognised `mode` logs `0x3dd834`. Both leave the map untouched and
+    /// are mirrored here as `log::warn!`, because the engine's own log is the
+    /// only place the original reports them.
+    fn record_animation(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::ANIME_ATTRIBUTES)?;
+        let mode = tag.attr("mode").unwrap_or_default().into_owned();
+        let id = tag.attr("id").unwrap_or_default().into_owned();
+        match mode.as_str() {
+            "init" | "add" => {
+                let Some(file) = tag.attr("file").map(|file| file.into_owned()) else {
+                    log::warn!(
+                        "{}: tag `anime`: `mode=\"{mode}\"` without `file`; the native body \
+                         logs 0x3dd624 (file not found or unsupported) and creates no timeline",
+                        tag.origin()
+                    );
+                    return Ok(());
+                };
+                let mask = tag.attr("mask").map(|mask| mask.into_owned());
+                if mode == "init" {
+                    // The init frame sits at 0 ms: the body reads `time` only
+                    // after the `add`/`end` lookup (0x17030b), never here.
+                    let loop_count = tag.int("loop")?.unwrap_or(0);
+                    self.animations.insert(
+                        id,
+                        Animation {
+                            file: file.clone(),
+                            loop_count,
+                            frames: vec![AnimationFrame {
+                                file,
+                                time_ms: 0,
+                                mask,
+                            }],
+                            finish_ms: None,
+                        },
+                    );
+                    return Ok(());
+                }
+                let frame = AnimationFrame {
+                    file,
+                    time_ms: self.animation_time(tag)?,
+                    mask,
+                };
+                match self.animations.get_mut(&id) {
+                    Some(record) => record.frames.push(frame),
+                    None => log::warn!(
+                        "{}: tag `anime`: `mode=\"add\"` names no timeline `{id}`; the native \
+                         body logs 0x3dd808 and appends nothing",
+                        tag.origin()
+                    ),
+                }
+            }
+            "end" => {
+                let time_ms = self.animation_time(tag)?;
+                match self.animations.get_mut(&id) {
+                    Some(record) => record.finish_ms = Some(time_ms),
+                    None => log::warn!(
+                        "{}: tag `anime`: `mode=\"end\"` names no timeline `{id}`; the native \
+                         body logs 0x3dd808 and closes nothing",
+                        tag.origin()
+                    ),
+                }
+            }
+            _ => log::warn!(
+                "{}: tag `anime`: `mode=\"{mode}\"` is none of \"init\"/\"add\"/\"end\"; the \
+                 native body logs 0x3dd834 and returns",
+                tag.origin()
+            ),
+        }
+        Ok(())
+    }
+
+    /// One `anime` frame time: `time` through `atoi` (0x6cbcef), absent is the
+    /// empty string. The native stores an unsigned millisecond count.
+    fn animation_time(&self, tag: &Tag) -> Result<u64> {
+        let time = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            time >= 0,
+            "{}: tag `anime`: `time` {time} is negative; the native reader parses an unsigned \
+             millisecond count",
+            tag.origin()
+        );
+        Ok(time as u64)
+    }
+
+    /// The native `animedel` handler.
+    ///
+    /// `animedel` is registered on `0x567e80`, the body `lydel` uses: it hands
+    /// the id string to the layer-tree walker and erases the named node. The
+    /// timeline is reached through the same id, so the erase drops it with the
+    /// node; that the native node owns the record is this adapter's model of
+    /// the shared body, not a separately observed field.
+    fn delete_animation(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        if let Some(id) = tag.attr("id").map(|id| id.into_owned()) {
+            self.animations.remove(&id);
+        }
+        self.remove_layer(host, tag)
     }
 
     /// The native `scetween` handler (RVA 0x15e2c0).

@@ -297,8 +297,13 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "lytweendel", route: Route::Layer },
     Entry { name: "tweenset", route: Route::Open("tween model has no shared mapping yet") },
     Entry { name: "/tweenset", route: Route::Open("tween model has no shared mapping yet") },
-    Entry { name: "anime", route: Route::Open("animation model has no shared mapping yet") },
-    Entry { name: "animedel", route: Route::Open("animation model has no shared mapping yet") },
+    // The animation pair. `anime` (RVA 0x16f560) builds one frame timeline per
+    // id and submits nothing, so its state is adapter-side
+    // ([`ANIME_HANDLER`]). `animedel` is registered on the *same* body as
+    // `lydel` (`mov edx, 0x567e80` at 0x14b0d7; `lydel` registers 0x167e80 at
+    // 0x14ab88), i.e. the layer-tree deleter, so its route is the layer one.
+    Entry { name: "anime", route: Route::Control },
+    Entry { name: "animedel", route: Route::Layer },
     Entry { name: "setonclick", route: Route::Control },
     Entry { name: "delonclick", route: Route::Control },
     Entry { name: "setonrollover", route: Route::Control },
@@ -566,6 +571,19 @@ pub const CALLLUA_ATTRIBUTES: &[&str] =
 /// name itself is a table path, not a global key: see `Machine::lua_function`.
 pub const AST_DISPATCH_PREFIX: &str = "tags.";
 
+/// Attributes the native `savess` handler reads (RVA 0x173370).
+///
+/// The body builds three attribute literals: `width` (file 0x3d6c14),
+/// `height` (0x3d6c1c) and `file` (0x3d7668, the string built at 0x1736b2 and
+/// read from the tag map at 0x1736dc, inside the same body — its single
+/// epilogue is `ret 8` at 0x173b8a). `width`/`height` name the captured frame
+/// rectangle; what the body does with the name is not established beyond the
+/// read. The framework's two writers pass the save-slot name beside the
+/// rectangle (`system/adv/fsave.lua:120-122`, `system/ui/save.lua:613`), so a
+/// closed list that excluded `file` would refuse a tag the retail build
+/// queues.
+pub const SAVESS_ATTRIBUTES: &[&str] = &["width", "height", "file"];
+
 /// The native `save` handler (RVA 0x15a800).
 ///
 /// The constructor registers it beside the name literal at file 0x3d7120
@@ -617,6 +635,38 @@ pub const MESSAGE_LAYER_VARIABLE: &str = "s.current_message_layer";
 
 /// Attributes the native `chgmsg` handler reads.
 pub const CHGMSG_ATTRIBUTES: &[&str] = &["id", "layered", "stack"];
+
+/// The native `anime` handler (RVA 0x16f560, absolute 0x56f560).
+///
+/// The constructor registers it beside the name literal at file 0x3d72dc
+/// (`push 0x7d86dc` at 0x14b050, `mov edx, 0x56f560` at 0x14b071) with the
+/// same pair/insert template as [`SCETWEEN_HANDLER`]. `animedel` (literal
+/// 0x3d72e4) is registered on `0x567e80` (`mov edx, 0x567e80` at 0x14b0d7),
+/// the body `lydel` also uses.
+///
+/// The body reads six attribute literals in this order: `mode` (0x3dceb0,
+/// compared against `init` 0x3dd118, `add` 0x3d6d98 and `end` 0x3dd804),
+/// `file` (0x3d7668), `mask` (0x3dd65c), `loop` (0x3d7660), `id` (0x3dcf8c)
+/// and `time` (0x3dd034). `init`/`add` first pass through the shared file
+/// block (0x16f729..): an absent `file` logs 0x3dd624 ("the specified file was
+/// not found or has an unsupported format") and returns without touching a
+/// record, and `mask` is read on that path. `init` then reads `loop` and `id`
+/// and builds the timeline; `add` and `end` read `id` and are the same tail
+/// (0x1700c6..) — an id the timeline map does not hold logs 0x3dd808 ("the
+/// specified animation was not found") and returns — with `time` read after
+/// the lookup. Any other `mode` logs 0x3dd834 ("the mode parameter is
+/// invalid") and returns. The handler opens the image and builds the texture;
+/// it draws nothing.
+pub const ANIME_HANDLER: u32 = 0x16f560;
+
+/// Attributes the native `anime` handler reads.
+///
+/// `clip` is not one of the six lookups: the framework wrapper computes a
+/// sheet rect from `csv.mw.glyph` and passes it (`system/extend/adv_mw.lua:187-194`)
+/// but the handler never names it, so the value is transport here. The
+/// `clip` reader is the layer-property path (0x1a7873/0x1a7924), not this
+/// body.
+pub const ANIME_ATTRIBUTES: &[&str] = &["mode", "file", "mask", "loop", "id", "time", "clip"];
 
 /// The native `scetween` handler (RVA 0x15e2c0, absolute 0x55e2c0).
 ///

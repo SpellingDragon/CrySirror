@@ -1204,3 +1204,41 @@ in index, and their kinds are only 1, 3, 4 and 5.
 read back by the original program, or a disassembly walk of the reference path
 that pins the wire form; then the corresponding failing branch becomes a
 handled one and this record shrinks.
+
+## SATD-artemis-animation-timeline
+
+**Scope and current location.** `src/vm.rs` `Animation`,
+`AnimationFrame`, `record_animation` and `delete_animation`; the `anime` and
+`animedel` rows of `src/host_map.rs`.
+
+**Detail.** The native `anime` handler (RVA 0x16f560) is a texture-and-frame
+builder. The adapter keeps what the body states as state: one timeline per `id`
+with the `init` file, the `loop` count, the frames (`file`, `mask`, `time` in
+milliseconds) and the `end` length. `init` contributes its frame at 0 ms
+because the body reads `time` only after the `add`/`end` lookup
+(0x17030b); `mask` belongs to the frame because the shared file block reads it
+(0x16f7f2/0x16f85d) and hands it to the texture builder. What stays open:
+
+- the per-frame sampler and draw path that would read a timeline and publish a
+  frame. The body draws nothing, and no call site that samples a timeline by id
+  is located, so no shared visual is submitted for an animation;
+- the texture the handler builds from each frame's `file`. The adapter records
+  the name only; it does not open the entry or publish a sheet, because the
+  consumer above it does not exist yet;
+- the `clip` rect the wrapper computes (`system/extend/adv_mw.lua:188-190`).
+  No `clip` literal is in the body, so the value is accepted as transport and
+  never applied.
+
+`animedel` is registered on `0x567e80`, the body `lydel` uses, so the adapter
+runs the layer deleter; dropping the timeline under the same id is the
+adapter's model of a node that owns its record, not a separately observed
+field.
+
+**Remaining work.** Locate the sampler/draw path and publish the frame through
+the shared visual capabilities (`upload_encoded_image` plus a `PutVisual` per
+frame), with the `clip` rect applied as the layer's sheet. That also decides
+whether the timeline really belongs to the layer node.
+
+**Closure evidence.** A retail frame where a timeline id advances and the drawn
+sheet changes with it — screenshot parity for two `time` values — plus the
+disassembly of the sampling path that reads the map the handler fills.

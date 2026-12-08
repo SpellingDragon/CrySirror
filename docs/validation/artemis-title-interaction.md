@@ -674,3 +674,120 @@ title_click_stop=game_start:101:error:queued tag (label `game_start`, item 976):
 - 遗留：`game_start` 的 `lyc :bg/white` 路径/扩展名契约（新停点）、`glyph` 仍 Open、
   `sfade*`/`sepan` 仍 Open、`seplay`/`sestop` 的 `id` 无共享 SE 注册表、
   §9 ❓1（状态 3 的复位点）仍开放——本批证明 `jump` 能把流搬走，未定位原生写回 0 的手。
+
+## 15. 落地记录（batch 13，2026-12-08）
+
+### 15.1 本批要解决的问题
+
+批次 12 的停点是 `glyph` Open（`game_start:101`，item 976）。把 `glyph` 按 handler
+0x164000 收成容器记录后（batch 12 的另一半），停点移到 `anime`；而 `anime` 是
+`glyph_set`（`system/extend/adv_mw.lua:179-196`）的第二步：
+
+```
+e:tag{"glyph"}                                   -- :187  清除
+e:tag{"anime", id=(id), mode="init", …}          -- :188
+e:tag{"anime", id=(id), mode="add",  …}          -- :190  （循环 max 次）
+e:tag{"anime", id=(id), mode="end",  …}          -- :192
+e:tag{"lyprop", id=(id), left=(g.x), top=(g.y)}  -- :193
+e:tag{"glyph",  layer=(id), homing=(t[3])}       -- :194  置位
+```
+
+所以 `anime` 不落地，标题点击后的流连 `glyph` 记录都到不了置位那一句；本批落地
+`anime` 后停点前移到 `save`。
+
+### 15.2 原生契约：`anime`（RVA 0x16f560）与 `animedel`
+
+构造函数在文件字面量 `anime`（`push 0x7d86dc` @0x14b050）旁以 `mov edx,
+0x56f560`（@0x14b071）注册；`animedel`（字面量 0x3d86e4）注册在 `0x567e80`
+（@0x14b0d7），即 `lydel`（0x167e80）的同一个函数体。
+
+体内依次读取的字面量是 `mode`（0x7de2b0，与 `init` 0x7de518、`add` 0x7d8198、
+`end` 0x7dec04 比较）、`file`（0x7d8a68）、`mask`（0x7dea5c）、`loop`
+（0x7d8a60）、`id`（0x7de38c）、`time`（0x7de434）；`init` 先在共享文件块
+（0x16f729）里查 `file` 并读 `mask`，再读 `loop`/`id` 建时间线；`add` 打开自己的
+`file`，`add`/`end` 都先按 `id` 查表（`time` 在查表之后，0x17030b）。三处 miss 都是
+原生 no-op：
+
+| 条件 | 原文（Shift-JIS 字面量） | 文件偏移 |
+| --- | --- | --- |
+| `init`/`add` 无 `file` | 指定されたファイルは見つからないか、非対応形式です。 | 0x3dd624（0x7dea24 @0x16f7d6/0x16f927） |
+| `add`/`end` 的 `id` 不在表里 | 指定されたアニメーションが見つかりません。 | 0x3dd808（0x7dec08 @0x170279） |
+| 其它 `mode` | modeパラメータが不正です。 | 0x3dd834（0x7dec34 @0x170420） |
+
+`clip` 不在六个字面量里：包装层按 `csv.mw.glyph` 算切片并传（`adv_mw.lua:188-190`），
+handler 从不读它，故它是传输值。handler 会打开图像、建纹理，但**不画**；采样/绘制
+路径未定位，时间线即是本批的契约（`SATD-artemis-animation-timeline`）。
+
+`savess`（0x173370）另有一条：`system/adv/fsave.lua:120` 传
+`file`/`width`/`height`，体内三个字面量（0x7d8014/0x7d801c/0x7d8a68）都在同一函数体
+（唯一尾声 `ret 8` @0x173b8a），闭表不能把 `file` 排除在外。
+
+### 15.3 `tags.<name>` 是表路径，不是全局键
+
+`scriptMainloop`（`system/adv/mainloop.lua:170-191`）把 `tags[v[1]]` 命中的命令改写成
+`p["function"] = "tags."..p[1]`、`p[1] = "calllua"`（`:188-189`）再派发。`tags` 是普通
+Lua 表（`system/extend/script.lua:80` `function tags.ex`），所以 `tags.ex` 只能走表路径。
+原生正是这样：共享派发助手（RVA 0x1bc7a0）先造单字符串 `.`（字面量 0x3d1f90，`push 1`
+/`push 0x7d1f90` @0x1bc80e/0x1bc810），把名字交给 0x1bc84d 的切分；`calllua`
+（0x1580f1）与事件触发器（0x14698f）调用同一个助手。
+
+命令自身参数表随调用一起传下去（`script/dayjump.ast:4` 的 `func`、
+`script/mapmove.ast:17` 的四个键），因此闭表只约束框架自己的派发名；`tags.*` 的名字
+带的是脚本词表，属传输。
+
+### 15.4 代码位置
+
+- `crates/crysirror-artemis/src/vm.rs`：`Machine::lua_function`（表路径 walk）、
+  `calllua` 分支（`host_map::AST_DISPATCH_PREFIX` 豁免闭表）、`fire_event_with`
+  （同一助手）、`Animation`/`AnimationFrame`/`record_animation`/`delete_animation`、
+  `savess` 的 `SAVESS_ATTRIBUTES`。
+- `crates/crysirror-artemis/src/host_map.rs`：`ANIME_HANDLER`、`ANIME_ATTRIBUTES`、
+  `SAVESS_ATTRIBUTES`、`AST_DISPATCH_PREFIX`，`anime` 行改 `Control`、`animedel` 行改
+  `Layer`。
+- `crates/crysirror-artemis/SATD.md`：新增 `SATD-artemis-animation-timeline`。
+
+### 15.5 测试钉住（`tests/vm.rs`）
+
+- `artemis_calllua_resolves_a_dotted_table_path`：`tags = {}` + `tags.ex` 合成脚本，
+  断言 `function` 到体、`func` 随表到 `p.func`。
+- `artemis_event_handler_resolves_a_dotted_table_path`：`onEnterFrame = "tags.tick"`
+  在下一 tick 跑一次。
+- `artemis_anime_builds_the_frame_timeline`：`init`→`add`→`end`，断言 frames/时间/长度
+  （`loop=-1`、0 ms 首帧、40 ms、`finish=80`）。
+- `artemis_anime_misses_are_native_noops_and_animedel_erases`：三种 miss 都不改表、
+  不停流；`animedel` 抹掉同名时间线。
+- `test_real_boot_title_button_answers_a_pointer`（gated）：`glyph` 断言按 `:194` 改成
+  置位记录 + 同名时间线（原断言按 `anime` 停点写的是清除态）。
+
+### 15.6 实测停点（gated，同一命令）
+
+```
+ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> \
+  cargo test -p crysirror-artemis --release --test vm \
+  test_real_boot_title_button_answers_a_pointer -- --nocapture
+```
+
+`1 passed; 0 failed`（93 项中 1 项过滤运行），探针原文：
+
+```
+title_parked=title1_next2:90:halted
+title_press_outside=title1_next2:90:Halted
+title_hovered_layer=Some("500.bt.2.0")
+title_hover=Some("0,66,136,66"):Halted
+title_click=game_start:99:WaitUntil(14217)
+title_click_stop=save:108:error:queued tag (label `save`, item 1166): tag `var`: `system="unixtime"` is Open: only `os`, `screen_width`, `screen_height` and `fullscreen` are established system queries (handler 0x178380)
+title_click_image_misses={"image/bg/white"}
+```
+
+读法：点击把流从 `title1_next2` 的 `[stop]` 搬进 `game_start`（`title_start(1)` 的
+`jump`），`game_start:98` 的白色遮罩 miss 被记为 `image_misses` 而不停流，接着
+`glyph_set` 的 `glyph`/`anime` 全部落地，流一路走到 `save`；`tags.ex` 已能解析
+（`script/dayjump.ast:4` 的 autosave 跑过），停点是 `save:108` 的
+`var system="unixtime"`——`system=` 查询表里的下一条，属
+`SATD-artemis-var-unset-default` 的剩余工作，非本批范围。
+
+### 15.7 遗留
+
+- `anime` 仍不画：采样/绘制路径未定位，纹理也未上传（`SATD-artemis-animation-timeline`）。
+- `var system="unixtime"` 需要宿主时钟（共享 `begin_civil_time`），未落地。
+- 自动化之外的判据不变：真实窗口/渲染/人工点击仍未证（§10.4、§14.5）。

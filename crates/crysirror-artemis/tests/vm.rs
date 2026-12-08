@@ -4515,10 +4515,9 @@ fn artemis_calllua_refuses_an_unknown_attribute_by_name() {
 /// `{"ex",func="autosave"}` arrives as `calllua function="tags.ex"
 /// func="autosave"` and the name only resolves by walking the `tags` table
 /// (`system/extend/script.lua:80` `function tags.ex`). The engine's shared
-/// dispatch helper splits on `.` (RVA 0x1bc7a0, the `.` literal at file
-/// 0x3d1f90), and the command's own keys ride along as transport: the handler
-/// reads only `function`, so `func` is the callee's parameter, not a native
-/// field.
+/// resolver splits on `.` (RVA 0x1bc7a0, the `.` literal at file 0x3d1f90),
+/// and the command's own keys ride along as transport: the handler reads only
+/// `function`, so `func` is the callee's parameter, not a native field.
 #[test]
 fn artemis_calllua_resolves_a_dotted_table_path() {
     let script = "\
@@ -4592,6 +4591,61 @@ end\n\
         counter(&machine, "frame_hits"),
         1,
         "the dotted handler did not run"
+    );
+}
+
+/// `anime` (handler RVA 0x16f560) builds one frame timeline per id from the
+/// six literals it reads — `mode`, `file`, `mask`, `loop`, `id`, `time` — and
+/// draws nothing. `mode="init"` opens the file and contributes the frame at 0
+/// ms, `mode="add"` appends at `time`, `mode="end"` stores the length.
+#[test]
+fn artemis_anime_builds_the_frame_timeline() {
+    let script = queued_boot(
+        "e:tag{\"anime\", id=\"a\", mode=\"init\", file=\"pa/ui/glyph\", \
+         clip=\"0,0,34,30\", loop=\"-1\"}\n\
+         e:tag{\"anime\", id=\"a\", mode=\"add\", file=\"pa/ui/glyph\", \
+         clip=\"34,0,34,30\", time=\"40\"}\n\
+         e:tag{\"anime\", id=\"a\", mode=\"end\", time=\"80\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = ticking_host(16);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let timeline = machine.animation("a").expect("the init call built no timeline");
+    assert_eq!(timeline.file, "pa/ui/glyph");
+    assert_eq!(
+        timeline.loop_count, -1,
+        "`loop` is the timeline length the framework sends as -1"
+    );
+    assert_eq!(timeline.frames.len(), 2, "the init frame and the added one");
+    assert_eq!(timeline.frames[0].time_ms, 0, "init contributes the frame at 0");
+    assert_eq!(timeline.frames[1].time_ms, 40);
+    assert_eq!(timeline.finish_ms, Some(80));
+}
+
+/// The three misses in `anime` are native no-ops, not failures: an `init` or
+/// `add` without `file` reports the file (file 0x3dd624), an `add`/`end` naming
+/// no timeline reports the animation (0x3dd808), and an unknown `mode` reports
+/// the parameter (0x3dd834). `animedel` shares `lydel`'s body and erases the
+/// named node.
+#[test]
+fn artemis_anime_misses_are_native_noops_and_animedel_erases() {
+    let script = queued_boot(
+        "e:tag{\"anime\", id=\"a\", mode=\"init\"}\n\
+         e:tag{\"anime\", id=\"b\", mode=\"add\", file=\"pa/ui/glyph\", time=\"10\"}\n\
+         e:tag{\"anime\", id=\"b\", mode=\"end\", time=\"20\"}\n\
+         e:tag{\"anime\", id=\"c\", mode=\"bogus\", file=\"pa/ui/glyph\"}\n\
+         e:tag{\"anime\", id=\"a\", mode=\"init\", file=\"pa/ui/glyph\"}\n\
+         e:tag{\"animedel\", id=\"a\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = ticking_host(16);
+    let text = drain_to_stop(&mut machine, &mut host);
+    assert_eq!(text, "halted", "an animation miss stopped the stream");
+    assert!(machine.animation("b").is_none(), "an absent timeline was created");
+    assert!(machine.animation("c").is_none(), "an invalid mode built a timeline");
+    assert!(
+        machine.animation("a").is_none(),
+        "`animedel` kept the timeline it shares `lydel`'s id with"
     );
 }
 
@@ -5775,13 +5829,33 @@ fn test_real_boot_title_button_answers_a_pointer() {
         !next.contains("tag `lyc`: the pack holds no"),
         "the white-mask stop is back: {next}"
     );
-    // The click wait's own timer queues `glyph` and then `anime`
-    // (`system/extend/adv_mw.lua:187-194`); `glyph` is a per-container
-    // record now, so the named stop is the animation model.
+    // `init_advmw` (`system/extend/adv_mw.lua:24`) runs `glyph_set`
+    // (`:179-196`): it clears the record with `e:tag{"glyph"}` (`:187`), builds
+    // the `anime` timeline (`:188-192`) and *sets* the record again
+    // (`:194` `e:tag{"glyph", layer=id, homing=init.glyph[3]}`). The click
+    // wait's timer reaches that last call, so the record it leaves is the
+    // enabled one and the timeline under the same id is the animation model
+    // the stop below is named after.
+    let glyph = machine
+        .glyphs()
+        .values()
+        .find(|record| record.enabled)
+        .unwrap_or_else(|| {
+            panic!(
+                "the click wait's `glyph_set` left no enabled record: {:?}",
+                machine.glyphs()
+            )
+        });
+    assert_eq!(
+        glyph.layer, "1.80.glyph",
+        "the enabling `glyph` call names the timeline id"
+    );
+    let timeline = machine
+        .animation("1.80.glyph")
+        .expect("`glyph_set` queued no `anime` timeline for `1.80.glyph`");
     assert!(
-        machine.glyphs().values().any(|record| !record.enabled),
-        "the click wait's `glyph_del` left no record: {:?}",
-        machine.glyphs()
+        !timeline.frames.is_empty(),
+        "the timeline carries no frame: {timeline:?}"
     );
     assert!(
         !next.contains("native tag `glyph` is Open"),
