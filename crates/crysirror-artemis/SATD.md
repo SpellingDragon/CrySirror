@@ -125,6 +125,25 @@ attributes and animation; model the deferred surface decode and its async
 completion; decide whether transitions belong to a shared transition API or
 stay adapter state.
 
+**Update 2026-12-10 (game batch).** `tweenset` (0x16f140) and `/tweenset`
+(0x16f200) moved to `Dispatched`; `lyrename` left this record for
+`SATD-artemis-layer-path`. The pair is one batch around `lytween`: the open
+handler allocates the 0x18-byte record at `[engine+0x3608]` (vtable 0x7d734c,
+self-linked list sentinel at `+4`), `lytween` branches on that cell twice
+(0x16de96 and 0x16e629 skip the node's own start call at vtable `+0x50` and
+join the set instead, recording the id in `[engine+0x360c]` at 0x16e6e5), and
+the close destroys the record (`0x1356c0`), clears the cell (0x16f243) and
+walks the id list. The adapter keeps both cells as `Machine::tween_set` and
+`Machine::deferred_tweens` and starts the batch at the close's clock. What
+stays open: whether the native record's own `time` origin is the registration
+or the flush instant (only the flush is observable in the body), and the id
+list's `0x7e`-prefixed entries (`/tweenset` strips the leading byte before its
+`[engine+0x10]+0x4c` lookup, 0x16f326 onward) whose meaning is not isolated.
+The two retail sites are the reason the batch exists:
+`system/extend/image_fg.lua:296-300` runs `yscale="0,5"` then `yscale="5,100"`
+on one layer between the tags, and `system/adv/image.lua:522-545` runs a
+`複数tween` chain the same way.
+
 **Closure evidence.** A property-by-property mapping table with a rendered
 comparison, and a tween/anime example that matches the native timeline.
 
@@ -183,6 +202,32 @@ while `csvbtn3` registers every button on its own child layer
 **Closure evidence.** A tree-backed layer map driven by the boot's own
 `chgmsg`/`lyc2`/`lydel` id forms, with a screenshot-parity case for a dotted
 delete.
+
+**Update 2026-12-10 (game batch): `lyrename`'s tree half is established, its
+landing is not.** Handler 0x168000 reads `id` (0x7de38c) and `to` (0x7dea64),
+resolves `id` through the walk (vtable `+0xa0`) and logs a miss with
+`「指定されたレイヤーが見つかりません。」` (0x3dea68, two bytes after the `to`
+literal) — a no-op, not a failure. It then calls `0x1dc890` (the `lydel`
+walker) with the id to collect the nodes, and inserts the **same** node under
+`to` through vtable `+0xb4` (0x1681fc, the insert `lyc` uses at 0x1676b7), so
+the tree ends with one node reachable by two keys; the node's own id is never
+rewritten. The immediate-path tail (0x168208 onward, skipped when the
+dispatcher's second argument is non-zero at 0x16820c) rewrites a *second*
+registry `[[engine+0x74]+0x34]` (lookup 0x57e250, erase 0x57e3c0) to the name
+`node_name[id_len..] + to` built at 0x168280..0x168315.
+
+The adapter cannot land the alias yet: `Machine::layers` stores `Layer` by
+value, so a second key would copy the node and the two keys would diverge after
+the first `lyprop` — a second truth, not an alias. Faithful modelling needs
+shared node ownership (the native hash-map entry points at one object), which is
+a storage change for every resolution site (`layer_handle`,
+`apply_layer_properties`, `remove_layer`, `publish_message_text`, `hit_test`).
+The only corpus site is commented out (`system/extend/image_sys.lua:63`), so the
+row stays `Open` with this reason instead of being guessed.
+
+**Closure evidence (unchanged, now scoped to the alias).** One node written
+through both keys with one `PutVisual` per change, driven by a synthetic
+`lyrename` whose old key keeps resolving.
 
 ## SATD-artemis-image-pack-paths (resolved 2026-12-09)
 
@@ -322,6 +367,25 @@ container node's property sheet.
 **Closure evidence.** A message rendered through the shared text service with
 ruby/indent comparing to the native frame, and the backlog read back.
 
+**Update 2026-12-10 (game batch).** `rt` (0x15d3a0, 0x200 bytes) moved to
+`Dispatched`: it is the message-text line break — the framework calls it
+`改行` — with two retail sites, `system/adv/message.lua:166-168` (`rt2()` tags
+`rt` with `omitblankline="1"`) and `system/adv/adv.lua:487-489` (print a line,
+then break it). The body reads one literal, `omitblankline` (0x7de4c4),
+compares its text with `"0"` (0x4aa770 against 0x7d7f1c) and negates the answer
+(0x15d457) before calling `[engine+0x10]+0x5c` through vtable `+0xd4`; on the
+immediate path (the dispatcher's second argument is zero, 0x15d4fb) it also
+copies its own 0x40-byte tag (vtable 0x7d7148) into the current container's
+command vector `[[engine+0x74]+4][[engine+0x3450]]`. The adapter appends the
+break to the container's `MessageText` and republishes the `TextRun`; the
+`omitblankline` boolean is kept on `Machine::omit_blank_line`. What stays Open
+here: the **consumer** of that boolean. The native effect is a method on the
+window view object, and the view's own fitting/draw path (`+0xc8`/`+0xd0`) is
+the same Open item as the rest of this record, so the flag is named state with
+no reader rather than a modelled suppression; the container's queued-command
+vector is likewise not a queue the adapter runs (the break is applied at
+dispatch, which is the same frame the native `e:tag` would drain it in).
+
 ## SATD-artemis-pointer-glyph-tick
 
 **Scope and current location.** `src/vm.rs` `Machine::glyphs`,
@@ -393,6 +457,41 @@ percent range becomes a validated conversion).
 
 **Closure evidence.** A fade whose measured gain matches the native ramp, and a
 `vol` above 100 accepted through the established unit.
+
+## SATD-artemis-reset-scope
+
+**Scope and current location.** The `reset` row of `src/host_map.rs`; no
+adapter destination exists, so the row stays `Route::Open` and the tag fails
+visibly at its call site.
+
+**Detail.** Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute and makes
+three calls, in this order:
+
+1. `[engine+0x74]` through `0x1cd3c0(0, 1, std::string{})` (0x15b00c..0x15b013;
+   the empty string is the narrow literal at 0x32ecea assigned by 0x4a7f70).
+   `[engine+0x74]` is the save manager — the same object the `@` click wait
+   reaches for its `autosave.dat` write (0x15c461) and whose `onSave` hook sits
+   at `[engine+0x88]+0x39c8` (0x1cd42a). With an empty name and `arg2 == 1`
+   the call takes the 0x1cd5df branch: it allocates a 0x38-byte record and
+   rebuilds the save-slot map at `[engine+0xaa0]`, and it never reaches the
+   `onSave` slot. That is a discard of the in-memory save/load state, not a
+   write.
+2. `0x14dcb0(1)` (0x15b01c): builds the key `"ini.Boot"` (0x14dd01/0x14dd03)
+   and reads the record through `0x527a80` — a boot-configuration reload.
+3. `[engine+0x64]` through vtable `+0x1c` with no argument (0x15b021..0x15b026).
+   The class at `[engine+0x64]` is not identified, so the third reset's owner
+   is unknown.
+
+**Remaining work.** Identify `[engine+0x64]`'s class and the `+0x1c` slot's
+body, then decide whether the adapter can express the three together: the
+adapter has no save-slot map to discard, and its boot record is mounted once at
+`Machine::boot`, so a `reset` would have to re-read `system.ini` and the boot
+script mid-stream. Until both halves exist the row stays Open rather than
+becoming a partial reset that leaves the three stores inconsistent.
+
+**Closure evidence.** A `reset` that discards the same state the native three
+calls do, observed from a script that resets after a save and after a boot
+record change, with the `[engine+0x64]` slot cited.
 
 ## SATD-artemis-input-keys
 

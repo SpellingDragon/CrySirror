@@ -254,7 +254,17 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // empty std::string, calls `0x14dcb0` (which loads the engine's `ini.Boot`
     // record through 0x527a80), then `[engine+0x74]` through 0x1cd3c0(0, 1)
     // and `[engine+0x64]` through vtable +0x1c.
-    Entry { name: "reset", route: Route::Open("handler 0x15afe0 reads no attribute and calls three engine resets: 0x14dcb0 reloads the `ini.Boot` record, `[engine+0x74]` runs 0x1cd3c0(0, 1) and `[engine+0x64]` runs vtable +0x1c. What each reset owns is not isolated, so the adapter has no destination") },
+    // Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute. Three calls,
+    // two of them now identified: (1) `[engine+0x74]` is the save manager and
+    // `0x1cd3c0(0, 1, "")` is its empty-name + arg2=1 path (0x1cd5df), which
+    // rebuilds the save-slot map at `[engine+0xaa0]` without reaching the
+    // `onSave` slot at `[engine+0x88]+0x39c8` (0x1cd42a) — a discard, not a
+    // write; (2) `0x14dcb0(1)` builds the key `"ini.Boot"` (0x14dd01/0x14dd03)
+    // and reads it through 0x527a80. (3) `[engine+0x64]` calls vtable `+0x1c`
+    // with no argument and its class is still unidentified, so the adapter has
+    // no destination for the pair's combined effect
+    // (`SATD-artemis-reset-scope`).
+    Entry { name: "reset", route: Route::Open("handler 0x15afe0 reads no attribute; the save-manager discard (0x1cd3c0(0,1,\"\") at 0x15b013) and the `ini.Boot` reload (0x14dcb0) are identified, but the third call `[engine+0x64]` vtable +0x1c (0x15b026) has no established class and the adapter has no transaction that can discard save state and reload boot config together (SATD-artemis-reset-scope)") },
     Entry { name: "slider", route: Route::Open("UI widget model not established") },
     Entry { name: "uidel", route: Route::Open("UI widget model not established") },
     Entry { name: "@", route: Route::Input },
@@ -262,7 +272,14 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // Handler 0x15d3a0 (0x200 bytes) reads `omitblankline` (0x7de4c4) only,
     // compares its value with `"0"` (0x7d7f1c) and calls `[engine+0x10]+0x5c`
     // through vtable +0xd4 with one boolean.
-    Entry { name: "rt", route: Route::Open("handler 0x15d3a0 reads `omitblankline` (0x7de4c4), compares it with `\"0\"` and calls the object at `[engine+0x10]+0x5c` through vtable +0xd4 with one boolean; that method's effect is not isolated") },
+    // Handler 0x15d3a0 (0x200 bytes) reads `omitblankline` (0x7de4c4) only,
+    // compares its value with `"0"` (0x7d7f1c) and calls `[engine+0x10]+0x5c`
+    // through vtable +0xd4 with one boolean; on the immediate path it also
+    // queues itself into the current container's command vector. It is the
+    // message-text line break (`改行`, `system/adv/message.lua:166-168`,
+    // `system/adv/adv.lua:487-489`), so the destination is the container text
+    // the `print` family already publishes. See [`RT_ATTRIBUTES`].
+    Entry { name: "rt", route: Route::MessageText },
     Entry { name: "scein", route: Route::Unsupported("PS Vita SCE platform API") },
     Entry { name: "sceout", route: Route::Unsupported("PS Vita SCE platform API") },
     Entry { name: "fontdefault", route: Route::Open("default-face binding not established") },
@@ -298,7 +315,16 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // Handler 0x168000 reads `id` (0x7de38c) and `to` (0x7de?), resolves the
     // id through the layer-tree walk (vtable +0xa0, the same walk `lyprop`
     // uses) and reports a miss through 0x7dea68.
-    Entry { name: "lyrename", route: Route::Open("handler 0x168000 reads `id` and `to`, resolves `id` through the layer-tree walk (vtable +0xa0) and builds the new name from the old one; whether the tree node or only its id string is rewritten is not isolated, and the only corpus site is commented out (system/extend/image_sys.lua:63)") },
+    // Handler 0x168000 reads `id` (0x7de38c) and `to` (0x7dea64), resolves the
+    // id through the layer-tree walk (vtable +0xa0, the same walk `lyprop`
+    // uses) and logs a miss through 0x3dea68; it then inserts the resolved node
+    // under `to` through vtable +0xb4 (0x1681fc) — the same insert `lyc` uses —
+    // so the tree gains a second key aliasing one node rather than rewriting
+    // it. The adapter's node map stores nodes by value, so a second key would
+    // copy the node and the two keys would diverge; a faithful alias needs
+    // shared node ownership (`SATD-artemis-layer-path`). The only corpus site is
+    // commented out (`system/extend/image_sys.lua:63`).
+    Entry { name: "lyrename", route: Route::Open("handler 0x168000 resolves `id` (0x7de38c) through the layer-tree walk (vtable +0xa0) and inserts the *same* node under `to` (0x7dea64) through vtable +0xb4 at 0x1681fc, so the native tree holds one node under two keys; this adapter's layer map stores nodes by value and a second key would copy it, so the alias needs shared node ownership first (SATD-artemis-layer-path)") },
     Entry { name: "lyprop", route: Route::Layer },
     Entry { name: "lyshader", route: Route::Unsupported("D3DX9 custom shader profile has no shared shader path") },
     // The layer form of the `seton*` family: registers a Lua handler name per
@@ -325,11 +351,19 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // two modelled curves are in `vm::Tween`.
     Entry { name: "lytween", route: Route::Layer },
     Entry { name: "lytweendel", route: Route::Layer },
-    // Handler 0x16f140 (0xc0 bytes) reads no attribute: when
-    // `[engine+0x3608]` is null it allocates a 0x18-byte record with vtable
-    // 0x7d734c and an empty list sentinel, then stores it.
-    Entry { name: "tweenset", route: Route::Open("handler 0x16f140 reads no attribute and lazily builds the engine's tween-set record at `[engine+0x3608]` (0x18 bytes, vtable 0x7d734c, list sentinel); which tags join the set and when it is applied is not isolated") },
-    Entry { name: "/tweenset", route: Route::Open("tween model has no shared mapping yet") },
+    // Handler 0x16f140 (0xc0 bytes) reads no attribute: when `[engine+0x3608]`
+    // is null it allocates a 0x18-byte record with vtable 0x7d734c and an empty
+    // self-linked list sentinel at `+4`, then stores it. The cell is the tween
+    // set: `lytween` branches on it twice (0x16de96 and 0x16e629 both skip the
+    // node's own start call and join the set instead), and `/tweenset`
+    // (0x16f200) destroys it and clears the cell. The pair is how the framework
+    // runs several tweens on one property together
+    // (`system/extend/image_fg.lua:296-300`, `system/adv/image.lua:522-545`).
+    Entry { name: "tweenset", route: Route::Control },
+    // Handler 0x16f200: with `[engine+0x3608]` clear it returns at 0x16f238;
+    // otherwise it destroys the record (0x1356c0), clears the cell (0x16f243)
+    // and walks the id list at `[engine+0x360c]`.
+    Entry { name: "/tweenset", route: Route::Control },
     // The animation pair. `anime` (RVA 0x16f560) builds one frame timeline per
     // id and submits nothing, so its state is adapter-side
     // ([`ANIME_HANDLER`]). `animedel` is registered on the *same* body as
@@ -464,6 +498,22 @@ pub const WAIT_HANDLER: u32 = 0x15c480;
 /// the queue seam exempts it for every queued tag (`Tag::only`) instead of
 /// listing it here.
 pub const WAIT_ATTRIBUTES: &[&str] = &["input", "se", "time", "video", "scenario"];
+
+/// The native `rt` handler (RVA 0x15d3a0, 0x200 bytes).
+///
+/// It is the message-text line break (`改行`): `system/adv/message.lua:166-168`
+/// wraps it as `rt2()` with `omitblankline="1"`, and `system/adv/adv.lua:487-489`
+/// prints a line and then breaks it. The body reads one literal,
+/// `omitblankline` (0x7de4c4), compares its text with `"0"` (0x4aa770 against
+/// 0x7d7f1c) and negates the answer (0x15d457), then calls
+/// `[engine+0x10]+0x5c` through vtable `+0xd4` with that boolean. On the
+/// immediate path (the dispatcher's second argument is zero, 0x15d4fb) it also
+/// appends a 0x40-byte copy of its own tag (vtable 0x7d7148) to the current
+/// container's command vector `[[engine+0x74]+4][[engine+0x3450]]`.
+pub const RT_HANDLER: u32 = 0x15d3a0;
+
+/// The `rt` attribute vocabulary (handler RVA 0x15d3a0).
+pub const RT_ATTRIBUTES: &[&str] = &["omitblankline"];
 
 /// The native `trans` handler (RVA 0x172830).
 ///

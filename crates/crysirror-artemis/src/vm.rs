@@ -1413,6 +1413,24 @@ pub struct Machine {
     detached_sheets: BTreeMap<String, PropertySheet>,
     /// Running layer animations (`lytween`), advanced once per frame.
     tweens: Vec<Tween>,
+    /// The native tween set `[engine+0x3608]` is open (`tweenset`, handler
+    /// 0x16f140 allocates it, `/tweenset` at 0x16f200 destroys it). While it
+    /// is open `lytween` joins the set instead of starting on the node
+    /// (0x16de96 and 0x16e629 both branch on the cell and skip the node's own
+    /// start call), so the records wait here until the set closes.
+    tween_set: bool,
+    /// `lytween` records taken while the set was open; `/tweenset` starts them
+    /// together, which is the shape the two retail sites need
+    /// (`system/extend/image_fg.lua:296-300` runs two `yscale` tweens on one
+    /// layer between the pair, `system/adv/image.lua:522-545` runs a
+    /// `複数tween` chain).
+    deferred_tweens: Vec<Tween>,
+    /// The message view's blank-line suppression, the one argument `rt`
+    /// passes to `[engine+0x10]+0x5c` vtable `+0xd4` (handler 0x15d3a0 reads
+    /// `omitblankline`, compares it with `"0"` and passes the negation).
+    /// Nothing in the shared text surface consumes it yet — the native
+    /// fitting/draw path is Open — so it is named state, not a silent drop.
+    omit_blank_line: bool,
     /// The registered layer the pointer was over on the previous step, for
     /// the `rollout`/`rollover` pair the native pump sends on a hover change.
     hover: Option<String>,
@@ -1506,6 +1524,9 @@ impl Machine {
             layer_events: BTreeMap::new(),
             detached_sheets: BTreeMap::new(),
             tweens: Vec::new(),
+            tween_set: false,
+            deferred_tweens: Vec::new(),
+            omit_blank_line: false,
             hover: None,
             caption: String::new(),
             pending_audio: Vec::new(),
@@ -2360,6 +2381,16 @@ impl Machine {
             // handler 0x15c480 reads its predicates (below), and without
             // attributes it engages a zero-millisecond clock wait with
             // status 4.
+            //
+            // The native body also has one branch this adapter cannot follow:
+            // after the click-wait events and the debug-skip gate (0x5434f0 →
+            // RVA 0x1434f0) it calls `[engine+0x74]` — the save manager —
+            // through 0x1cd3c0(0, 0, name) where `name` is `autosave.dat`
+            // (narrow literal at 0x3d8c9c) when `[engine+0xbb4] == 2` and the
+            // empty string (0x32ecea) otherwise (0x15c443..0x15c461). That is
+            // the `autosave allow="2"` mode; the save family is a deliberate
+            // refusal here (`SATD-artemis-native-save`), so the click wait
+            // leaves it unimplemented rather than writing a save.
             "@" => {
                 tag.only(&[])?;
                 self.set_script_status(1)?;
@@ -2393,6 +2424,21 @@ impl Machine {
             }
             "lytweendel" => {
                 self.end_tweens(&tag)?;
+                Ok(None)
+            }
+            // The tween set: `tweenset` (0x16f140) opens the engine cell
+            // `[engine+0x3608]`, `/tweenset` (0x16f200) closes it. While it is
+            // open a `lytween` joins the set instead of starting on its node.
+            "tweenset" => {
+                self.open_tween_set(&tag)?;
+                Ok(None)
+            }
+            "/tweenset" => {
+                self.close_tween_set(&tag)?;
+                Ok(None)
+            }
+            "rt" => {
+                self.break_text_line(host, &tag)?;
                 Ok(None)
             }
             "lyevent" => {
@@ -3071,7 +3117,7 @@ impl Machine {
                 None
             }
         };
-        self.tweens.push(Tween {
+        let record = Tween {
             id,
             param,
             from,
@@ -3081,10 +3127,19 @@ impl Machine {
             time: time as u64,
             ease,
             completion,
-        });
+        };
+        // The native record is built and validated the same way on both
+        // paths; only the destination differs. With the set open the record
+        // joins `[engine+0x3608]` (0x16de96 links it into the set, 0x16e6b2
+        // records its id in `[engine+0x360c]`) and the node's own start call
+        // at vtable `+0x50` is skipped; otherwise it starts on the node.
+        if self.tween_set {
+            self.deferred_tweens.push(record);
+        } else {
+            self.tweens.push(record);
+        }
         Ok(())
     }
-
     /// One `from`/`to` value of a tween, parsed the way the native body does.
     ///
     /// The handler calls `atof` (0x6c879f) on both literals, so a trailing
@@ -3105,7 +3160,74 @@ impl Machine {
         tag.only(&["id"])?;
         let id = tag.required_attr("id")?.into_owned();
         self.tweens.retain(|tween| tween.id != id);
+        self.deferred_tweens.retain(|tween| tween.id != id);
         Ok(())
+    }
+
+    /// Opens the native tween set (handler 0x16f140, 0xc0 bytes, `ret 8`).
+    ///
+    /// The body reads no attribute: when `[engine+0x3608]` is null it
+    /// allocates a 0x18-byte record (vtable 0x7d734c, an empty list sentinel
+    /// at `+4`, the sentinel self-linked at 0x16f1de/0x16f1e0) and stores it.
+    /// A second `tweenset` while it exists is the same state, so the call is
+    /// idempotent. The framework uses the pair to run several tweens on one
+    /// property at once (`system/extend/image_fg.lua:296-300`,
+    /// `system/adv/image.lua:522-545`).
+    fn open_tween_set(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&[])?;
+        self.tween_set = true;
+        Ok(())
+    }
+
+    /// Closes the native tween set (handler 0x16f200).
+    ///
+    /// The body reads `[engine+0x3608]`; with the cell clear it returns at
+    /// 0x16f238 without doing anything. Otherwise it destroys the record
+    /// (`0x1356c0`), clears the cell (0x16f243) and walks the id list at
+    /// `[engine+0x360c]`. The adapter keeps the same two cells: the close
+    /// starts the records the set accumulated, all at the close's clock, so a
+    /// batch animates together.
+    fn close_tween_set(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&[])?;
+        if !self.tween_set {
+            return Ok(());
+        }
+        self.tween_set = false;
+        let now = self.now;
+        for mut tween in std::mem::take(&mut self.deferred_tweens) {
+            tween.start = now;
+            self.tweens.push(tween);
+        }
+        Ok(())
+    }
+
+    /// The message-text line break (`rt`, handler 0x15d3a0, 0x200 bytes).
+    ///
+    /// It is `改行` in the framework (`system/adv/message.lua:166-168`
+    /// `rt2()` tags `rt` with `omitblankline="1"`; `system/adv/adv.lua:487-489`
+    /// prints a line and then breaks it). The handler reads one literal,
+    /// `omitblankline` (0x7de4c4): when it is present and its text differs from
+    /// `"0"` (0x4aa770 against 0x7d7f1c, negated at 0x15d457) it calls
+    /// `[engine+0x10]+0x5c` through vtable `+0xd4` with `true`, and with
+    /// `false` in every other case. It then appends a copy of its own tag to
+    /// the current container's command vector
+    /// (`[[engine+0x74]+4][[engine+0x3450]]`, 0x40-byte records built with
+    /// vtable 0x7d7148), i.e. the break is a queued command for the container
+    /// the adapter's `MessageText` already models.
+    fn break_text_line(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(host_map::RT_ATTRIBUTES)?;
+        self.omit_blank_line = match tag.attr("omitblankline") {
+            Some(value) => value != "0",
+            None => false,
+        };
+        let container = self.current_container(tag)?;
+        self.ensure_layer(tag, &container)?;
+        self.layers
+            .get_mut(&container)
+            .expect("the container node was ensured above")
+            .text
+            .push_plain("\n");
+        self.publish_message_text(host, tag, &container)
     }
 
     /// Advances every running animation by the current frame.

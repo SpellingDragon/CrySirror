@@ -2357,9 +2357,23 @@ fn artemis_decided_refusals_name_their_handler() {
         assert!(text.contains(handler), "{name}: {text}");
     }
 
-    // The four rows still Open keep a reason that names what is missing; none
-    // of them is a bare "not established" any more.
-    for name in ["lyrename", "reset", "rt", "tweenset"] {
+    // The rows that are now dispatched: `tweenset` (0x16f140) with its closer
+    // `/tweenset` (0x16f200) and the message-text line break `rt` (0x15d3a0).
+    // Their behaviour is pinned by `artemis_tweenset_*` and `artemis_rt_*`.
+    for name in ["tweenset", "/tweenset", "rt"] {
+        let row = inventory.find(Namespace::Tag, name).expect(name);
+        assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
+    }
+    let rt = inventory.find(Namespace::Tag, "rt").expect("rt");
+    assert!(
+        rt.entry.route.capability().contains("TextRun"),
+        "`rt` routes to `{}` without naming the shared text surface",
+        rt.entry.route.capability()
+    );
+
+    // The two rows still Open keep a reason that names what is missing; neither
+    // is a bare "not established" any more.
+    for name in ["lyrename", "reset"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         let reason = row.entry.route.reason().unwrap_or_default();
@@ -5190,6 +5204,186 @@ end\n\
     assert!(text.contains("outside the accepted vocabulary"), "{text}");
 }
 
+// ---- the tween set, the layer rename and the message line break ---------------
+
+/// `tweenset`/`/tweenset` are one batch around `lytween`.
+///
+/// `tweenset` (handler RVA 0x16f140, 0xc0 bytes, `ret 8`) reads no attribute:
+/// when `[engine+0x3608]` is null it allocates a 0x18-byte record (vtable
+/// 0x7d734c, an empty self-linked list sentinel at `+4`) and stores it.
+/// `lytween` (0x16c600) branches on that cell twice — 0x16de96 and 0x16e629
+/// both skip the node's own start call and join the set instead — and
+/// `/tweenset` (0x16f200) destroys it (`0x1356c0`), clears the cell at
+/// 0x16f243 and walks the id list at `[engine+0x360c]`. The framework needs the
+/// pair to put two tweens on one property: `system/extend/image_fg.lua:296-300`
+/// runs `yscale="0,5"` then `yscale="5,100"` between the tags, and
+/// `system/adv/image.lua:522-545` runs a `複数tween` chain the same way.
+#[test]
+fn artemis_tweenset_defers_the_batch_until_it_closes() {
+    const OPEN: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:tag{\"lyc\", id=\"1\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyprop\", id=\"1\", alpha=\"0\"}\n\
+\te:tag{\"tweenset\"}\n\
+\te:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"0\", to=\"10\", time=\"1000\"}\n\
+\te:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"10\", to=\"255\", time=\"1000\"}\n\
+end\n\
+function close() e:tag{\"/tweenset\"} end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", OPEN.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = ticking_host(500);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    // The set is still open: neither record started, so the frame list has
+    // nothing to sample and the property keeps its `lyprop` value.
+    assert_eq!(
+        machine.tween_count(),
+        0,
+        "a `lytween` inside the open set started on its node"
+    );
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).expect("a parked step");
+    }
+    assert_eq!(machine.tween_count(), 0, "the open set started a record");
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("0"),
+        "the open set wrote a property"
+    );
+
+    // The same stream with the close on it: both records start at the close,
+    // so the second over-writes the first on the shared property and the
+    // sampled value is the second half's midpoint (10..255 at 50% -> 132.5,
+    // rounded to 133 by the same publish path the single tween uses).
+    let closed = OPEN.replace(
+        "[calllua function=\"go\"]",
+        "[calllua function=\"go\"]\n[calllua function=\"close\"]",
+    );
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", closed.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = ticking_host(500);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(machine.tween_count(), 2, "the close did not start the batch");
+    machine.step(&mut host, Default::default(), 64).expect("the sample step");
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("133"),
+        "the two batched records did not both run on the one property"
+    );
+}
+
+/// `/tweenset` without an open set is the native no-op (0x16f238 returns when
+/// `[engine+0x3608]` is clear), and the set accepts no attribute.
+#[test]
+fn artemis_tweenset_without_an_open_set_is_a_no_op() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lua]\n\
+e:tag{\"/tweenset\"}\n\
+[/lua]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host_a = ticking_host(16);
+    assert_eq!(drain_to_stop(&mut machine, &mut host_a), "halted");
+    assert_eq!(machine.tween_count(), 0);
+
+    let script = queued_boot("e:tag{\"tweenset\", id=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = host();
+    let text = drain_to_stop(&mut machine, &mut host_b);
+    assert!(text.contains("id"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// `lyrename` stays a named contract: the native body aliases one node under
+/// two tree keys, which this adapter's by-value layer map cannot reproduce.
+///
+/// The handler (RVA 0x168000) reads `id` (0x7de38c) and `to` (0x7dea64),
+/// resolves `id` through the layer-tree walk (vtable `+0xa0`) and inserts the
+/// *same* node under `to` through vtable `+0xb4` (0x1681fc) — the insert `lyc`
+/// uses — so one node answers to two keys. Its miss is the logged no-op
+/// 「指定されたレイヤーが見つかりません。」 (0x3dea68). The only retail site is
+/// commented out (`system/extend/image_sys.lua:63`).
+#[test]
+fn artemis_lyrename_names_the_alias_contract() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lua]\n\
+e:tag{\"lyrename\", id=\"1\", to=\"2\"}\n\
+[/lua]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = ticking_host(16);
+    let text = drain_to_stop(&mut machine, &mut host);
+    for needle in ["lyrename", "0x168000", "0x1681fc", "SATD-artemis-layer-path"] {
+        assert!(text.contains(needle), "`{needle}` missing from: {text}");
+    }
+}
+
+/// `rt` (handler RVA 0x15d3a0, 0x200 bytes) is the message-text line break —
+/// `改行` — and `omitblankline` is its one attribute.
+///
+/// `system/adv/message.lua:166-168` wraps it as `rt2()` with
+/// `omitblankline="1"`; `system/adv/adv.lua:487-489` prints a line and then
+/// breaks it. The body compares `omitblankline` with `"0"` (0x4aa770 against
+/// 0x7d7f1c) and passes the negation to `[engine+0x10]+0x5c` vtable `+0xd4`;
+/// on the immediate path it also queues a copy of its own tag in the current
+/// container's command vector. The adapter keeps the flag and appends the
+/// break to the container text the `print` family already publishes.
+#[test]
+fn artemis_rt_breaks_the_message_line() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"34\", left=\"273\", top=\"581\", \
+         width=\"730\", height=\"500\", color=\"0xffffff\", alpha=\"200\"}\n\
+         e:tag{\"print\", data=\"あ\"}\n\
+         e:tag{\"rt\"}\n\
+         e:tag{\"print\", data=\"い\"}\n\
+         e:tag{\"rt\", omitblankline=\"1\"}\n\
+         e:tag{\"print\", data=\"う\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let text = machine.layer_text("1.80.mw.adv").expect("container text");
+    assert_eq!(text.text(), "あ\nい\nう", "the line breaks are not in the run");
+}
+
+/// `rt` names only `omitblankline`; a foreign key fails by name with the
+/// handler RVA.
+#[test]
+fn artemis_rt_refuses_a_foreign_attribute() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
+         e:tag{\"rt\", data=\"x\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    let text = drain_to_stop(&mut machine, &mut host);
+    assert!(text.contains("data"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
 /// Gated real boot past the batch-2 and batch-6 surfaces. Prints
 /// `boot_passed_artemis_batch2=<label>:<executed items>:<next stop>` and
 /// asserts the stop is a named outcome, never one of the batch names.
@@ -6300,6 +6494,77 @@ fn test_real_boot_title_button_answers_a_pointer() {
     }
     println!("title_click_stop={next_label}:{next_items}:{next}");
     println!("title_click_image_misses={:?}", machine.image_misses());
+
+    // `next == "input"` is `VmYield::WaitForInput`, i.e. the click wait `@`
+    // (handler RVA 0x15c320: it writes status 1 at 0x15c3ba, fires the
+    // `onClickWaitIn` slot at 0x15c3e1..0x15c42d and then leaves the frame).
+    // The script side is `system/script.asb` item 41, label `click2`
+    // (line 58): `[@]` -> `calllua clickEnd` -> `jump main`. It is the game's
+    // own advance-on-click, not a refused contract, so a press drives the
+    // stream past it and each further stop is the batch's evidence. Every
+    // press is at (10, 10), inside no registered layer, so the pump fires
+    // nothing and only the click wait's own predicate changes.
+    let mut past = String::new();
+    let mut presses = 0;
+    if next == "input" {
+        let mut press = hover;
+        press.pointer_x = 10;
+        press.pointer_y = 10;
+        press.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+        press.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+        // Eight advances: `click2` is a per-line loop, so one press runs
+        // `clickEnd` -> `jump main` -> the ten `scriptMainloop` /
+        // `scriptMainAdd` pairs -> the next `click2` and its `@`.
+        loop {
+            presses += 1;
+            past.clear();
+            match machine.step(&mut host, press, 4096) {
+                Ok(_) => {}
+                Err(error) => {
+                    past = format!(
+                        "error:{}",
+                        format!("{error:#}").lines().next().unwrap_or("")
+                    );
+                }
+            }
+            if past.is_empty() {
+                for _ in 0..256 {
+                    match machine.step(&mut host, hover, 4096) {
+                        Ok(VmYield::WaitUntil(_)) => {}
+                        Ok(VmYield::WaitForInput) => {
+                            past = "input".to_string();
+                            break;
+                        }
+                        Ok(VmYield::Halted) => {
+                            past = "halted".to_string();
+                            break;
+                        }
+                        Ok(VmYield::BudgetExhausted) => {
+                            past = "budget".to_string();
+                            break;
+                        }
+                        Err(error) => {
+                            let text = format!("{error:#}");
+                            past = format!("error:{}", text.lines().next().unwrap_or(""));
+                            break;
+                        }
+                    }
+                }
+                if past.is_empty() {
+                    past = "wait".to_string();
+                }
+            }
+            let (past_label, past_items) = machine.position();
+            println!("title_click_past_stop={presses}:{past_label}:{past_items}:{past}");
+            if past != "input" || presses >= 4 {
+                break;
+            }
+        }
+        assert!(
+            names_script_or_contract(&past),
+            "the stop past `click2`'s click wait names neither a script location nor a contract: {past}"
+        );
+    }
 
     // `game_start:98` queues `lyc id="1" file=":bg/white"` and no volume
     // holds that name; the native handler inserts the layer without testing

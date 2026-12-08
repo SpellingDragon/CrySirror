@@ -821,3 +821,114 @@ gated 全量：`cargo test -p crysirror-artemis` 合计 `156 passed / 0 failed`
 （`tests/vm.rs` `101 passed`，其余六个测试文件 `3+3+20+12+2+2+13`）。设与不设
 `ARTEMIS_CENSUS_GAME` 计数相同，差别在于 gated 的那些用例无环境变量时只打印
 跳过说明、有变量时真跑 census 与真实启动。
+
+## 16. 落地记录（game 批，2026-12-10）
+
+本节记 `click2` 的 `input` 停点定性、四条 Open 行的处置与新停点。基线
+`fork-main-integration` `88ec4aa4`。
+
+### 16.1 `click2:141:input` 不是标签
+
+gated 探针里的 `input` 是 `VmYield::WaitForInput` 的类别名（`tests/vm.rs` 的
+`Ok(VmYield::WaitForInput) => next = "input"`），不是标签名：
+
+- 脚本侧是 `system/script.asb` 项 41 的 `label click2`（源行 58）：`[@]` →
+  `calllua clickEnd` → `jump main`。它由 `system/ui.asb` 的 `load_next*` 系列
+  `jump file="system/script.asb" label="click2"` 进入，`main`（项 11）是
+  `scriptMainloop`/`scriptMainAdd` 十对之后 `jump main` 的主循环。
+- 原生侧 `@` 处理器 RVA 0x15c320：先按 `[engine+0x24..0x26]`/`[engine+0x33d0]`
+  选窗口层集合（与 `stop` 同一套），再把 `[engine+0xb64]` 记前值、`[engine+0xb60]`
+  写 1（0x15c3ba），然后触发出 `onClickWaitIn` 槽（0x15c3d8..0x15c42d 取
+  `[ebx+0x3998]` 长度、`0x546940` 判定、`0x556790` 记录并清槽），过调试跳读闸门
+  `0x5434f0`（RVA 0x1434f0）后按 `[engine+0xbb4] == 2` 以 `autosave.dat`
+  （窄串 0x3d8c9c）否则空串（0x32ecea）调 `[engine+0x74]` 的 `0x1cd3c0(0, 0, name)`。
+- **`input` 不是原生标签**：`NATIVE_TAGS` 无此行，`input` 只是 `wait`
+  （`WAIT_ATTRIBUTES`）与 `trans`（`TRANS_ATTRIBUTES`）的属性名。`ime` 是另一件事
+  （`Route::Open("IME session binding not established")`，语料零调用），与
+  `@` 不同物——判否。
+- 适配器的 `@` 臂（`vm.rs` `"@"`）已按上述写状态 1、发 `onClickWaitIn`、
+  `buttons_pressed == 0` 时返回 `WaitForInput`；自动存档那一支不落地（`save` 族
+  是既定 `Unsupported`，`SATD-artemis-native-save`），已在代码注释里具名。
+
+### 16.2 四条 Open 行的处置
+
+| 行 | 处置 | 依据 |
+| --- | --- | --- |
+| `tweenset` / `/tweenset` | **Dispatched**（`Machine::open_tween_set`/`close_tween_set`） | 0x16f140 惰性建 `[engine+0x3608]`（0x18 字节，vtable 0x7d734c，`+4` 自链哨兵）；`lytween` 两处按该格分支（0x16de96/0x16e629 跳过节点自身 vtable `+0x50` 的起播、改为入集，0x16e6e5 把 id 记进 `[engine+0x360c]`）；`/tweenset` 0x16f200 销毁记录（`0x1356c0`）、清格（0x16f243）、走 id 表 |
+| `rt` | **Dispatched**（`Machine::break_text_line`） | 改行；`system/adv/message.lua:166-168` 的 `rt2()` 带 `omitblankline="1"`，`system/adv/adv.lua:487-489` 打印一行后断行。体只读 `omitblankline`（0x7de4c4），与 `"0"`（0x7d7f1c）比较后取反（0x15d457）送 `[engine+0x10]+0x5c` vtable `+0xd4`；立即派发路径（第二实参为零，0x15d4fb）另把自己的 0x40 字节标签（vtable 0x7d7148）复制进当前容器的命令向量 `[[engine+0x74]+4][[engine+0x3450]]` |
+| `lyrename` | 仍 **Open**，理由换成已证事实 | 0x168000 读 `id`/`to`，walk（vtable `+0xa0`）取节点，miss 走 0x3dea68（`「指定されたレイヤーが見つかりません。」`，紧接 `to` 字面量之后）；随后经 vtable `+0xb4`（0x1681fc，与 `lyc` 同一插入）把**同一个节点**插到 `to`，故树里一节点两键，节点自身 id 不被改写。适配器的层表按值存节点，第二键会复制节点、首个 `lyprop` 后两键分叉——落地前置是共享节点所有权，不是原生契约缺口 |
+| `reset` | 仍 **Open**，理由换成已证事实 | 0x15afe0 三调：`[engine+0x74]`（存档管理器）`0x1cd3c0(0, 1, "")` 走 0x1cd5df 分支重建 `[engine+0xaa0]` 的存档槽表且**不**触 `onSave` 槽（`[engine+0x88]+0x39c8`）——是丢弃不是写入；`0x14dcb0(1)` 重建 `ini.Boot` 键（0x14dd01）；`[engine+0x64]` vtable `+0x1c`（0x15b026）的类未定 |
+
+`artemis_decided_refusals_name_their_handler` 随之把断言面改成：`tweenset`/
+`/tweenset`/`rt` 断言 `Handled`（`rt` 另断言能力名含 `TextRun`），`lyrename`/
+`reset` 仍断言 `Open` 且理由带 `handler 0x1`。这是实现面移动后的对齐，不是验收面缩水。
+
+### 16.3 测试钉住（`tests/vm.rs`）
+
+- `artemis_tweenset_defers_the_batch_until_it_closes`：开集时两条 `lytween` 都不起播
+  （`tween_count()==0`，属性停在 `lyprop` 值）；同一条流带 `/tweenset` 时两条一起
+  起播（`tween_count()==2`），同一属性上的采样取后一条的中点 `133`（10..255 的
+  50% = 132.5，按单条同一条发布路径四舍五入）。
+- `artemis_tweenset_without_an_open_set_is_a_no_op`：无开集时 `/tweenset` 是
+  0x16f238 的空转；`tweenset` 带属性按名出词汇表。
+- `artemis_rt_breaks_the_message_line`：`print あ` / `rt` / `print い` /
+  `rt omitblankline="1"` / `print う` 的容器文本是 `あ\nい\nう`。
+- `artemis_rt_refuses_a_foreign_attribute`：`rt data="x"` 按名出词汇表。
+- `artemis_lyrename_names_the_alias_contract`：`lyrename` 的拒绝文案带
+  `0x168000`、`0x1681fc` 与 `SATD-artemis-layer-path`。
+
+### 16.4 实测停点
+
+命令：
+
+```
+ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> \
+  cargo test -p crysirror-artemis --release --test vm \
+  test_real_boot_title_button_answers_a_pointer -- --nocapture
+```
+
+探针原文（节选）：
+
+```
+title_click=game_start:99:WaitUntil(14217)
+title_click_stop=click2:141:input
+title_click_image_misses={"image/bg/white"}
+title_click_past_stop=1:click2:161:input
+title_click_past_stop=2:click2:181:input
+title_click_past_stop=3:click2:201:input
+title_click_past_stop=4:main:205:error:queued tag (label `main`, item 1297): `[calllua function="tags.fg"]` failed: [string "system/adv/image.lua"]:49: CLua include `:fg/t07/m/t07ac.ipt`: the pack holds no such Lua source
+```
+
+读法：`click2` 是每行一次的点击循环，一次按下走
+`clickEnd` → `jump main` → 十对 `scriptMainloop`/`scriptMainAdd` → 下一个
+`click2` 与 `@`，所以前四次都还是 `input`（项号 141→161→181→201）。第五次进入
+正篇：`tags.fg`（`system/adv/image.lua:35-60` `readImage`）按
+`e:isFileExists(px..'.ipt')` 命中后 `e:include(px..'.ipt')`，`px = ":fg/t07/m/t07ac"`。
+
+### 16.5 新停点：`e:include` 不解析魔法路径
+
+停点是**新的一家**，不是本批引入的失败：
+
+- 包内有该条目：`image/fg/t07/m/t07ac.ipt`（四个 `pf8` 卷的目录共 13,003 条，
+  424 个 `.ipt`），且 `.ipt` 是 Lua 5.1 源码（`docs/native-api/artemis.md`
+  「Corrections」节：424/424 解析）。
+- 失败在 `include` 的名字解析：参数是魔法路径 `:fg/...`，`lyc` 侧的
+  `resolve_magic_path` 会把它换成 `image/fg/...`，`include` 侧没有走同一张
+  `e:setMagicPath` 表，于是按原文名查包未命中。语料这一处是**证据**：
+  `readImage` 的 `px` 由 `path..file` 构造，`path` 缺省就是 `":bg/"`，原生
+  `include` 必然解析魔法前缀。
+- 本轮不落地：这是 `.ipt` 立绘/前景的一家（424 个部件脚本，`ipt.base` 等语义），
+  与 `click2` 的输入等待不是同一语义单元。
+
+### 16.6 标题交互的实际状态
+
+- **已证**：点击把流从 `title1_next2` 的 `[stop]` 搬进 `game_start`，一路走过
+  `save`、`glyph`、`anime` 与十次 `click2` 循环，进到正篇的第一张前景
+  （`tags.fg` → `:fg/t07/m/t07ac.ipt`）。即「点开始进正篇」在真实数据上成立到
+  正篇内容的加载调用。
+- **未证**：人工用鼠标/触屏玩通（探针注入 `InputFrame`，不经窗口事件循环、坐标
+  变换与渲染），也没有截图。
+- 遗留：`e:include` 的魔法路径解析（新停点）、`.ipt` 部件模型、
+  `lyrename` 的共享节点所有权、`reset` 的 `[engine+0x64]` 类、
+  `rt` 的 `omitblankline` 消费者（视图 fit/draw 路径仍 Open）、§9 ❓1（状态 3 的
+  复位点）——本批证明 `jump` 与 `@` 都能把流搬走，未定位原生写回 0 的手。
