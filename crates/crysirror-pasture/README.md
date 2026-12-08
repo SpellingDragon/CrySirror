@@ -107,9 +107,11 @@ those bytes into the port's `GameState` is the residual scope.
   the RVA tables, rules or save layout; they need their own archive.
 - The session starts on the native screen mode `0xc4bc2ec`: boot (0) switches
   to the title (1) on its terminal store, the title draws `pic\title.tad`
-  segments 0/1 and the five bar segments 3–7, and the game (2) draws the
-  `DAY   %d` HUD. The title menu maps hits at `x in [902,1152]` and `y`
-  within `+/-30` of `238 + 85i`; item 0 starts or resumes, item 1 opens the
+  segments 0/1, the five label segments 3–7 and, under the selected label, the
+  segment-2 highlight ribbon (`push 2` at `0x4458a`, `882..1172 x 241..267`;
+  the labels keep their own `902..1152 x 208..268` quad), and the game (2)
+  draws the `DAY   %d` HUD. The title menu maps hits at `x in [902,1152]` and
+  `y` within `+/-30` of `238 + 85i`; item 0 starts or resumes, item 1 opens the
   DATA list, item 3 opens the settings screen (menu state 4, `0x444095`) and
   item 4 halts the session. Item 2 (gallery) is a named `Open` failure: the
   screen is not recovered. The menu labels

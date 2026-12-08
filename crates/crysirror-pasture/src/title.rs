@@ -12,14 +12,18 @@
 //! * The title frame `0x44290` draws segment 0 across the NDC quad
 //!   (`-1..1` both axes, `0x44321`), segment 1 at the quad
 //!   `0x76808`/`0x769d8`/`0x76a2c`/`0x76878` = client
-//!   `858..1196 x 84..190` (`0x443ac`), and the five bars (`0x445d5` selected /
-//!   `0x44684` unselected), each segment `3 + i` at x
-//!   `0x76830`/`0x76a14` = client `882..1172`.
-//! * A bar's centre is `238 + 85i` (`0x476d48`, `0x476c00`); the selected item
-//!   gets a second draw of the same segment, a 26-px strip centred at
-//!   `254 + 85i` (`0x76d68`, half-height `0x76b18` = 13), on top of the
-//!   normal bar. The 1-based selection compare is `cmp [0xc4cf5a0], i+1` at
-//!   `0x4451d`; a pointer hit stores `i+1` (`0x443f92`).
+//!   `858..1196 x 84..190` (`0x443ac`), and one bar per item: segment `3 + i`
+//!   (`push edi` at `0x44623`) at the quad `0x3ed1999a`/`0x3f4ccccd` = client
+//!   `902..1152` x `238 + 85i +- 30` (`0x476d48`/`0x476b54`, the label's own
+//!   250x60 extent and the pointer hit rectangle).
+//! * A bar's centre is `238 + 85i` (`0x476d48`, `0x476c00`). The selected item
+//!   draws the highlight ribbon first: segment 2 (`push 2` at `0x4458a`), a
+//!   26-px strip centred at `254 + 85i` (`0x76d68`, half-height `0x76b18` = 13)
+//!   across `0x76830`/`0x76a14` = client `882..1172`, and then its label over
+//!   it: the selected arm `0x445d5` falls through into the label arm at
+//!   `0x445e7`, so the ribbon keeps 20 px of open flank on each side. The
+//!   1-based selection compare is `cmp [0xc4cf5a0], i+1` at `0x4451d`; a
+//!   pointer hit stores `i+1` (`0x443f92`).
 //! * The hit loop `0x43f30`–`0x4440dc` tests `x in [0x76fe8, 0x7707c]` =
 //!   `[902, 1152]` and `y` within `+/-0x76b54` = `+/-30` of the bar centre,
 //!   both bounds inclusive (`comiss`/`jb`).
@@ -75,11 +79,12 @@ pub const CANVAS: Rect = Rect {
 pub const BACKGROUND_SEGMENT: usize = 0;
 /// The logo segment (`0x443ac`), drawn at [`LOGO_BOX`].
 pub const LOGO_SEGMENT: usize = 1;
-/// The five menu bars, one per item (`0x445d5`/`0x44684`, `3 + i`). Segment 2
-/// is the DATA screen's 290x26 highlight strip (`0x4447ab` when the list hover
-/// state `0xc4cf5a8` is 1); the DATA row geometry is not recovered, so the
-/// title frame does not draw it.
+/// The five menu bars, one per item: the label segments `3 + i`, pushed at
+/// `0x44623` and drawn in the label arm `0x44684`.
 pub const MENU_SEGMENTS: [usize; 5] = [3, 4, 5, 6, 7];
+/// The ribbon the selected label sits on: segment 2 (`push 2` at `0x4458a`),
+/// queued at [`strip`] and drawn in the selected arm `0x445d5`.
+pub const MENU_HIGHLIGHT_SEGMENT: usize = 2;
 
 /// Items in the title menu (`cmp edi, 5` at `0x4440d9`).
 pub const MENU_ITEMS: usize = 5;
@@ -89,17 +94,26 @@ pub const MENU_HIT_LEFT: i32 = 902;
 pub const MENU_HIT_RIGHT: i32 = 1152;
 /// Centre of the first unselected bar (`0x476d48` = 238.0).
 pub const MENU_Y: i32 = 238;
-/// Centre of the selected strip (`0x476d68` = 254.0).
+/// Centre of the selection ribbon (`0x476d68` = 254.0).
 pub const MENU_SELECTED_Y: i32 = 254;
 /// Distance between two bar centres (`0x476c00` = 85.0).
 pub const MENU_STEP: i32 = 85;
 /// Half-height of the hit rectangle and of a bar (`0x476b54` = 30.0).
 pub const MENU_HALF_HEIGHT: i32 = 30;
-/// Left edge of a bar's draw quad (`0x76830` = 0.378125 NDC = 882 px).
+/// Left edge of the selection ribbon's draw quad (`0x76830` = 0.378125 NDC =
+/// 882 px). The labels use [`MENU_BAR_LEFT`].
 pub const MENU_QUAD_LEFT: i32 = 882;
-/// Right edge of a bar's draw quad (`0x76a14` = 0.83125 NDC = 1172 px).
+/// Right edge of the selection ribbon's draw quad (`0x76a14` = 0.83125 NDC =
+/// 1172 px).
 pub const MENU_QUAD_RIGHT: i32 = 1172;
-/// Half-height of the selected strip (`0x76b18` = 13.0).
+/// Left edge of a label's draw quad (`0x3ed1999a` = 0.409375 NDC = 902 px) —
+/// the pointer hit rectangle's own left edge (`0x476fe8`), so the label is
+/// 250 px wide like its texture.
+pub const MENU_BAR_LEFT: i32 = 902;
+/// Right edge of a label's draw quad (`0x3f4ccccd` = 0.8 NDC = 1152 px,
+/// `0x47707c`).
+pub const MENU_BAR_RIGHT: i32 = 1152;
+/// Half-height of the selection ribbon (`0x76b18` = 13.0).
 pub const MENU_STRIP_HALF: i32 = 13;
 
 /// Destination of the logo segment: the native quad `0x76808`/`0x769d8` x
@@ -251,16 +265,19 @@ impl TitleScreen {
     }
 
     /// Queue the title frame: segment 0 across the canvas, segment 1 at the
-    /// logo box, then each bar; the selected bar gets its `254 + 85i` strip
-    /// (26 px tall, `0x445d5`) under the normal `238 + 85i` bar (`0x44684`).
+    /// logo box, then each label; the selected item queues the highlight
+    /// ribbon (`0x445d5`, segment [`MENU_HIGHLIGHT_SEGMENT`]) at its `254 + 85i`
+    /// strip before its own `238 + 85i` label (`0x44684`). The native order is
+    /// that fall-through: the label covers the ribbon's middle and leaves its
+    /// 20-px flanks on each side untouched, because the ribbon's quad is wider
+    /// than the label's.
     pub fn draw(&self, scene: &mut Scene, host: &mut dyn HostServices) -> Result<()> {
         self.draw_background(scene, host)?;
         for index in 0..MENU_ITEMS {
-            let segment = MENU_SEGMENTS[index];
             if self.selected == index as u32 + 1 {
-                draw_segment(scene, host, segment, strip(index))?;
+                draw_segment(scene, host, MENU_HIGHLIGHT_SEGMENT, strip(index))?;
             }
-            draw_segment(scene, host, segment, bar(index))?;
+            draw_segment(scene, host, MENU_SEGMENTS[index], bar(index))?;
         }
         Ok(())
     }
@@ -273,20 +290,23 @@ impl TitleScreen {
     }
 }
 
-/// One menu bar's destination: the native draw quad (`882..1172`, 290 px wide)
-/// centred at `238 + 85i` (`0x476d48`, `0x476c00`).
+/// One menu label's destination: the native draw quad
+/// `0x3ed1999a`/`0x3f4ccccd` = client `902..1152` (250 px, the label texture's
+/// own width) centred at `238 + 85i` (`0x476d48`, `0x476c00`), 60 px tall
+/// (`0x476b54`). It is the rectangle the hit loop tests.
 pub fn bar(index: usize) -> Rect {
     let center = MENU_Y + MENU_STEP * index as i32;
     Rect {
-        x: MENU_QUAD_LEFT,
+        x: MENU_BAR_LEFT,
         y: center - MENU_HALF_HEIGHT,
-        width: (MENU_QUAD_RIGHT - MENU_QUAD_LEFT) as u32,
+        width: (MENU_BAR_RIGHT - MENU_BAR_LEFT) as u32,
         height: (MENU_HALF_HEIGHT * 2) as u32,
     }
 }
 
-/// The selected item's strip: the same quad, 26 px tall, centred at
-/// `254 + 85i` (`0x76d68`, half-height `0x76b18`).
+/// The selected item's highlight ribbon: the `0x76830`/`0x76a14` quad (290 px,
+/// 20 px wider than a label on each side), 26 px tall, centred at `254 + 85i`
+/// (`0x76d68`, half-height `0x76b18`).
 pub fn strip(index: usize) -> Rect {
     let center = MENU_SELECTED_Y + MENU_STEP * index as i32;
     Rect {

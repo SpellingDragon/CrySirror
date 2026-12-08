@@ -35,8 +35,9 @@ use crysirror_pasture::{
     text,
     title::{
         self, bar, strip, ListMode, SlotCommand, SlotList, TitleItem, TitleScreen, LOGO_BOX,
-        MENU_HIT_LEFT, MENU_HIT_RIGHT, MENU_HALF_HEIGHT, MENU_ITEMS, MENU_SEGMENTS, MENU_SELECTED_Y,
-        MENU_STEP, MENU_STRIP_HALF, MENU_Y, NO_DATA, SITE,
+        MENU_BAR_LEFT, MENU_BAR_RIGHT, MENU_HIGHLIGHT_SEGMENT, MENU_HIT_LEFT, MENU_HIT_RIGHT,
+        MENU_HALF_HEIGHT, MENU_ITEMS, MENU_QUAD_LEFT, MENU_QUAD_RIGHT, MENU_SEGMENTS,
+        MENU_SELECTED_Y, MENU_STEP, MENU_STRIP_HALF, MENU_Y, NO_DATA, SITE,
     },
     vm::Machine,
 };
@@ -431,10 +432,21 @@ fn pasture_title_menu_hit_maps_five_items() {
         Some(TitleItem::Quit)
     );
 
-    // Bars are the native 290-px quads (0x76830/0x76a14); the selected strip
-    // is the 26-px overlay centred at 254 + 85i (0x76d68, 0x76b18).
-    assert_eq!(bar(0), Rect { x: 882, y: 208, width: 290, height: 60 });
-    assert_eq!(bar(4), Rect { x: 882, y: 548, width: 290, height: 60 });
+    // A label is the native 250-px quad `0x3ed1999a`/`0x3f4ccccd` = `902..1152`
+    // (the hit rectangle's own span), a 60-px band at `238 + 85i`; the selected
+    // item's ribbon is the 290-px quad `0x76830`/`0x76a14` = `882..1172`
+    // (`push 2` at `0x4458a`), a 26-px band at `254 + 85i` (`0x76d68`,
+    // `0x76b18`).
+    assert_eq!((MENU_BAR_LEFT, MENU_BAR_RIGHT), (902, 1152), "0x3ed1999a/0x3f4ccccd");
+    assert_eq!((MENU_QUAD_LEFT, MENU_QUAD_RIGHT), (882, 1172), "0x76830/0x76a14");
+    assert_eq!(
+        (MENU_BAR_LEFT, MENU_BAR_RIGHT),
+        (MENU_HIT_LEFT, MENU_HIT_RIGHT),
+        "the label quad is the hit rectangle"
+    );
+    assert_eq!(MENU_HIGHLIGHT_SEGMENT, 2, "push 2 at 0x4458a");
+    assert_eq!(bar(0), Rect { x: 902, y: 208, width: 250, height: 60 });
+    assert_eq!(bar(4), Rect { x: 902, y: 548, width: 250, height: 60 });
     assert_eq!(strip(0), Rect { x: 882, y: 241, width: 290, height: 26 });
     assert_eq!(strip(4), Rect { x: 882, y: 581, width: 290, height: 26 });
 
@@ -471,14 +483,14 @@ fn pasture_title_frame_draws_native_segments() {
     scene.finish(&mut host).expect("the frame submits");
 
     // One WM_TIMER dispatch is one batch: background, logo, then the selected
-    // bar's strip before its normal bar, then the other four bars.
+    // item's ribbon (segment 2) before its label, then the other four labels.
     assert_eq!(host.batches.len(), 1);
     let batch = &host.batches[0];
     assert_eq!(batch.len(), 8);
     let expected: [(usize, Rect); 8] = [
         (title::BACKGROUND_SEGMENT, title::CANVAS),
         (title::LOGO_SEGMENT, LOGO_BOX),
-        (3, strip(0)),
+        (MENU_HIGHLIGHT_SEGMENT, strip(0)),
         (3, bar(0)),
         (4, bar(1)),
         (5, bar(2)),
@@ -500,31 +512,125 @@ fn pasture_title_frame_draws_native_segments() {
             uploads += 1;
         }
     }
-    assert_eq!(host.uploads.len(), 7, "seven distinct segments are published");
-    // Segment 3 is drawn twice but uploaded once; each upload is the decoded
-    // segment's own RGBA and size.
-    let published: Vec<usize> = vec![0, 1, 3, 4, 5, 6, 7];
+    assert_eq!(host.uploads.len(), 8, "eight distinct segments are published");
+    // Each draw names its own segment: the ribbon is segment 2, never a label.
+    let published: Vec<usize> = vec![0, 1, 2, 3, 4, 5, 6, 7];
     for (upload, segment) in host.uploads.iter().zip(&published) {
         let surface = &atlas.segments[*segment];
         assert_eq!((upload.1, upload.2), (surface.width, surface.height));
         assert_eq!(&upload.3, &surface.rgba, "segment {segment} pixels");
     }
 
-    // Clearing the selection drops the 26-px strip; nothing re-uploads. The
+    // Clearing the selection drops the ribbon; nothing re-uploads. The
     // finished batch removes the retired slot first, then puts the seven draws.
     screen.clear();
     screen.draw(&mut scene, &mut host).unwrap();
     scene.finish(&mut host).unwrap();
     assert_eq!(host.batches[1].len(), 8);
     match &host.batches[1][0] {
-        Command::RemoveVisual { id } => assert_eq!(*id, 7, "the retired strip slot"),
+        Command::RemoveVisual { id } => assert_eq!(*id, 7, "the retired ribbon slot"),
         other => panic!("expected the removal first, got {other:?}"),
     }
     let puts = &host.batches[1][1..];
     assert_eq!(puts.len(), 7);
-    assert_eq!(host.uploads.len(), 7, "a redraw re-addresses the resources");
+    assert_eq!(host.uploads.len(), 8, "a redraw re-addresses the resources");
     let (_, _, bounds, _) = sprite(&puts[2]);
     assert_eq!(bounds, bar(0), "the first bar is the unselected rect");
+}
+
+#[test]
+fn pasture_title_selected_ribbon_draws_the_highlight_layer() {
+    // Why the selection stays visible: the selected arm `0x445d5` pushes
+    // segment 2, the ribbon, and falls through into the label arm `0x445e7`,
+    // so the ribbon is queued first *and* its quad is the wider one
+    // (`0x76830`/`0x76a14` = 882..1172 against the label's
+    // `0x3ed1999a`/`0x3f4ccccd` = 902..1152). No label draw can cover the
+    // ribbon whole: 20 px of flank stay open on each side of every item.
+    assert_eq!(MENU_HIGHLIGHT_SEGMENT, 2, "push 2 at 0x4458a");
+    assert!(
+        !MENU_SEGMENTS.contains(&MENU_HIGHLIGHT_SEGMENT),
+        "the ribbon is not one of the label segments"
+    );
+    for index in 0..MENU_ITEMS {
+        let ribbon = strip(index);
+        let label = bar(index);
+        assert_eq!(label.x - ribbon.x, 20, "item {index} left flank");
+        assert_eq!(
+            (ribbon.x + ribbon.width as i32) - (label.x + label.width as i32),
+            20,
+            "item {index} right flank"
+        );
+        assert!(
+            ribbon.y > label.y
+                && ribbon.y + ribbon.height as i32 <= label.y + label.height as i32,
+            "item {index}: the ribbon sits in the label's band, {} vs {}",
+            ribbon.y,
+            label.y
+        );
+    }
+
+    // The frame itself: with item 2 selected the ribbon is queued immediately
+    // before item 2's own label, and it addresses segment 2's own upload.
+    let mut host = Host::with_title();
+    let mut scene = Scene::new(CLIENT, title_pictures());
+    let mut screen = TitleScreen::new();
+    assert_eq!(
+        screen.hover(1027, MENU_Y + MENU_STEP * 2),
+        Some(2),
+        "item 2 is selected"
+    );
+    screen.draw(&mut scene, &mut host).expect("the title frame queues");
+    scene.finish(&mut host).expect("the frame submits");
+    let batch = &host.batches[0];
+    assert_eq!(batch.len(), 8, "background, logo, ribbon and five labels");
+    // The upload ids count first use, so the ribbon is addressed by the resource
+    // that carries segment 2's own pixels.
+    let atlas = crysirror_pasture::image::decode_tad(&tad(3, 8)).unwrap();
+    let ribbon_upload = host
+        .uploads
+        .iter()
+        .position(|upload| upload.3 == atlas.segments[MENU_HIGHLIGHT_SEGMENT].rgba)
+        .expect("segment 2 is published for the ribbon");
+    let ribbon_asset = VfsPath::new(Mount::Cache, &format!("pasture/{ribbon_upload}.rgba")).unwrap();
+    let mut ribbon_slots = Vec::new();
+    for (slot, command) in batch.iter().enumerate() {
+        let (_, asset, bounds, tint) = sprite(command);
+        if asset == &ribbon_asset {
+            ribbon_slots.push(slot);
+            assert_eq!(bounds, strip(2), "slot {slot} keeps the 26-px ribbon band");
+            assert_eq!(tint, title::TINT);
+        }
+    }
+    assert_eq!(
+        ribbon_slots,
+        vec![4],
+        "one ribbon, queued just before item 2's own label"
+    );
+    assert_eq!(sprite(&batch[5]).2, bar(2), "item 2's label follows its ribbon");
+    for slot in [2usize, 3, 5, 6, 7] {
+        let (_, asset, bounds, _) = sprite(&batch[slot]);
+        assert_ne!(asset, &ribbon_asset, "slot {slot} is a label, not the ribbon");
+        assert_eq!(bounds.height, 60, "slot {slot} is a label");
+        assert!(
+            bounds.x >= MENU_BAR_LEFT && bounds.x + bounds.width as i32 <= MENU_BAR_RIGHT,
+            "slot {slot} keeps the native label quad 902..1152"
+        );
+    }
+
+    // Negative anchor: without a selection the frame carries no ribbon at all.
+    screen.clear();
+    screen.draw(&mut scene, &mut host).unwrap();
+    scene.finish(&mut host).unwrap();
+    let batch = &host.batches[1];
+    assert_eq!(batch.len(), 8, "the retired ribbon slot goes first");
+    assert!(
+        matches!(&batch[0], Command::RemoveVisual { id } if *id == 7),
+        "the ribbon slot is retired"
+    );
+    for command in &batch[1..] {
+        let (_, asset, _, _) = sprite(command);
+        assert_ne!(asset, &ribbon_asset, "no ribbon without a selection");
+    }
 }
 
 #[test]
