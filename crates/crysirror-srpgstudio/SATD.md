@@ -357,30 +357,37 @@ does not carry, so no operation reaches `DrawState::commit`.
    including the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`,
    walked and discarded) and the chip asset set in the pool.
 3. the session's unit/player tables. The two words the entry stores by value
-   (`+0x56F70`, `+0x4F200`) and the meta session's empty `DataList`
-   (`getTotalPlayerList`) are modelled; what stays open is the current map
-   object's three lists behind `getEnemyList`/`getAllyList`/`getGuestList`
-   (`+0x28C`/`+0x290`/`+0x294`, each returned through the `0x423E20` wrapper),
-   the six event-list readers (`getPlaceEventList` … `getMapCommonEventList`,
-   `+0x240`/`+0x244` on the same object, null without a map) and
-   `joinGuestUnit` (`0x43DAB0` takes five arguments and indexes the map by
-   `y*width+x`).
-4. the screen effect's drawing behind `0x426810` (`setEffectAllRange(true)` →
-   alpha 255 / range `ALL`), which ADR 0105 leaves without a `Visual` variant.
+   (`+0x56F70`, `+0x4F200`), the meta session's empty `DataList`
+   (`getTotalPlayerList`) and the nine record-backed list members are modelled —
+   `getEnemyList`/`getAllyList`/`getGuestList` read the record's `+0x228`/
+   `+0x230`/`+0x294` and the six event members its `+0x238`..`+0x24C`, and each
+   answers that cell's count. What stays open is the element itself: a class-0
+   `0x48F120` map object whose encoding is unread, so `getData` fails by name
+   rather than fabricating a unit. `getMapCommonEventList`
+   (`[[session+0x56F88]+0] + 0x1C`) and `joinGuestUnit` (`0x43DAB0` takes five
+   arguments and indexes the map by `y*width+x`) are also open.
+4. the async event object `session+0x56F68` behind `0x426810`. That handler is
+   not the screen effect — it sets draw layer 2 (`0x448710`), draws
+   `session+0x56F68` twice through `0x448FB0` (at `+0x56F30`/`+0x56F34` on
+   layer 1 and at the scroll origin `+0x258`/`+0x25C` on layer 0) and runs an
+   optional blend block behind `[session+0x571FC]`. The fade itself is the JS
+   `MapLayer._drawColor` → `drawScreenColor()` path, which
+   `SceneManager.setEffectAllRange(true)` only arms (alpha 255 / range `ALL`);
+   the port stores both words.
 
-**Closure evidence.** Answer the map-info members from the object's own cells,
-draw the map chips and units through shared capabilities, decode the
-session's unit/player tables, and draw the screen effect through the shared
-fill path (as `fillRange` already is); then the `BEFORESETUP` frame commits and
-the command list (`setupcommand_title`, `CommandLayoutType.BATTLESETUP`)
-follows once `OpeningEventFlowEntry` completes. Delete this entry when the
-stock `NewGame` commits a battle-setup frame.
+**Closure evidence.** Decode the class-0 element and answer `getData`, draw the
+map chips and units through shared capabilities, decode `joinGuestUnit` and the
+async event object; then the `BEFORESETUP` frame commits and the command list
+(`setupcommand_title`, `CommandLayoutType.BATTLESETUP`) follows once
+`OpeningEventFlowEntry` completes. Delete this entry when the stock `NewGame`
+commits a battle-setup frame.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-10 | Registered while the scene-3 leaf pinned the driver chain: `newGame` → install → stack top 3 → `ScriptCall_Enter(3, -1)` after the frame's `Move`, observable through `diagnostics.scene`/`installed_map`; the entry stops at `IScriptMapInfo.getMapWidth` and the first frame's drawing is three declared no-draw members plus the screen effect. | The four tables above; the `CommandLayoutType.BATTLESETUP` list behind the command labels. |
 | 2026-12-10 | The map-info leaf answered the twelve members whose native getters read record cells, so the entry now passes `prepareMap` and its next stop is `IScriptMapInfo.custom` (the `OT_NGSortie` extension's `SortieSetting.isNGForceSortie`), registered as `SATD-srpgstudio-map-info`. The three draw entries now carry the call site and the missing shared-draw input in their own doc table. | The custom object, the chip cell arrays and chip graphics set, the unit/player tables, the screen effect's drawing. |
 | 2026-12-10 | The cell-array batch kept the record's two `width*height*4` arrays as words (`MapRecord::cells`/`cells_second`) and named `+0x290` the custom-data script text, so `IScriptMapInfo.custom` answers the empty object the start record's zero-length text produces and the entry passes the sortie setting. It also decoded the `IScriptGameSession` typelib member table (65 members, 54 functions, wrapper vtable `0x4DEB70` slot `7+index`), implemented the two session words the entry stores (`0x43D7C0`/`0x43D670`/`0x43D690`, constructor values `7`/`0` at `0x402305`/`0x401251`), and replaced `MetaSession.getTotalPlayerList`'s bare array with the empty `DataList`. The entry now stops at `session.getEnemyList` (`EnemyList.getMainList`, `singleton\singleton-unitlist.js:114`). | The current map object's lists (`+0x28C`/`+0x290`/`+0x294`), the six event-list members, `joinGuestUnit`, the chip cell encoding and chip graphics set, the screen effect's drawing. |
+| 2026-12-11 | The list batch resolved `[session+0x264]`: it is the installed record, and `session+0x250` is the map object whose `+0x14` points at it and whose `+0x3C`/`+0x40` are the record's `+0x228`/`+0x230` list pointers (`0x418A50` is called with `ecx = [session+0x250]` at all five sites). The reset `0x418730` clears the same cells, so the two reads never shared a layout with the record's `+0x28C`/`+0x290` texts. All nine record-backed list members now answer their cell's measured count (the six event lists are the record's `+0x238`..`+0x24C` from `0x47FF3C..0x47FF9E`, in the member order), `MapRecord` keeps `tail_events`, and the start map measures `sub_lists [4,4,1,1,0,0]` / `tail_events [0,3,0,1,0,0]`. The stop moved from the undeclared member to `getData(0)` of the enemy list. `0x426810` was re-read: the fade is not there. | The class-0 element behind `getData`, `getMapCommonEventList`, `joinGuestUnit`, the chip blitter `0x4062D0` and chip graphics set, the async event object `session+0x56F68`. |
 
 ## SATD-srpgstudio-map-info
 

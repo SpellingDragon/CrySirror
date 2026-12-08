@@ -2874,16 +2874,15 @@ srpgstudio: game session does not declare "getEnemyList"; the object answers
 only its type-library interface's members
 ```
 
-`getEnemyList` reads `[session+0x264]+0x28C` and wraps it through `0x423E20`
-with the interface id at `0x50330C`; the same object's `+0x290` (ally) and
-`+0x294` (guest) are the other two. Which object that cell holds is **not**
-established: the `0x320`-byte record keeps its tile text at `+0x28C` and its
-custom-data text at `+0x290` (`map_list::MapRecord`), and its six sub-lists live
-at `+0x280`, `+0x284`, `+0x260`, `+0x228`, `+0x230`, `+0x294` (read in that order
-at `0x47FD05..0x47FD74`). Either `[session+0x264]` is a runtime map object built
-from the record whose `+0x28C`.. are lists, or the two reads do not share the
-record's layout; the object's construction is the next thing to read, and until
-then the three members stay named refusals.
+`getEnemyList` reads `[session+0x28C]` and wraps the value through `0x423E20`
+against the cache cell `0x50330C`; the ally getter reads `[session+0x290]` and
+`getGuestList` reads `[[session+0x264]+0x294]`, so the guest list is a record
+cell rather than a map-object cell. **Corrected below** (2026-12-11): the cell
+that guards all of them, `[session+0x264]`, is the installed `0x320`-byte record
+itself, and `session+0x28C`/`+0x290` are the map object's `+0x3C`/`+0x40` — the
+record's `+0x228`/`+0x230` list pointers, which `0x418A50` copies there. The
+`+0x28C`/`+0x290` text cells belong to the record, not to the map object, so the
+two reads never shared a layout.
 
 ### Why no battle-setup frame can be committed yet
 
@@ -2896,11 +2895,18 @@ Unchanged in kind, and now named at its two inputs:
   `MapRecord::cells`/`cells_second`, but nothing yet says which chip a word
   selects, and the chip picture itself is a class-`0x12E` pool record whose
   division `runtime.rts` addressing is open (`SATD-srpgstudio-project-graphics`).
-- `root.drawAsyncEventData` (`0x426810`) draws the screen effect and the async
-  event list; `setEffectAllRange(true)` stores alpha `255` / range `ALL`
-  (`executive\executive-scenemanager.js:135`), and the effect's drawing has no
-  `Visual` variant (ADR 0105), so a shared-draw mapping would change shared
-  crates.
+- `root.drawAsyncEventData` (`0x426810`) is **not** the screen effect: it sets
+  the draw layer to 2 (`0x448710(&session+0x56F74, 2)`), then draws the async
+  event object `session+0x56F68` twice through `0x448FB0`, once at
+  `session+0x56F30`/`+0x56F34` on layer 1 and once at the map scroll origin
+  `session+0x258`/`+0x25C` on layer 0, with an optional blend block
+  (`[session+0x571FC]` non-zero and `[0x503270]+0x410` non-zero →
+  `0x41BD60` + vtable `+0x60`). The full-screen fade is JS-side
+  (`MapLayer._drawColor` → `_effectMotion.drawScreenColor()`, guarded by
+  `_effectMotion === null`), not this handler. `setEffectAllRange(true)`
+  stores alpha `255` / range `ALL` (`executive\executive-scenemanager.js:135`)
+  and the port stores both. What stays unbuilt is the async event object, not
+  a `Visual` variant.
 
 `drawUnitSet` stays the native empty loop: `_checkUnitParameter` runs before any
 unit exists, `session.getGuestList()` is not decoded, and `MapLayer.drawUnitLayer`
@@ -2932,13 +2938,148 @@ carry.
 - Synthetic: `tests/host_api.rs`
   `srpg_session_stores_the_two_words_the_battlesetup_entry_sets` — the
   constructor's `7`/`0`, the setters, the negative clamp, the re-seed, and the
-  named `getEnemyList` refusal; `srpg_meta_session_total_player_list_is_the_empty_data_list`
+  null a list member answers without a map; `srpg_meta_session_total_player_list_is_the_empty_data_list`
   — the answered list has `getCount() == 0`, is not an array, and is rebuilt per
   read.
 
 ### What stays open
 
-The current map object's three lists and its construction (the next stop), the
-six event-list members, `joinGuestUnit`, the chip cell encoding and the chip
-graphics set, and the screen effect's drawing — all under
+**Superseded** (2026-12-11): the map object's construction, the three unit
+lists and the six event-list members are measured in the next section, and the
+stop is now the list's first element. What is left is `joinGuestUnit`, the chip
+blitter and chip graphics set, and the async event object — all under
 `SATD-srpgstudio-battle-setup`.
+
+## The map object's cell layout, and the ten list members (2026-12-11)
+
+Same copy (`game.exe` 1.316), same read-only static rule. Addresses are virtual
+addresses (image base `0x400000`). This section resolves the question the
+previous section left open — which object `[session+0x264]` holds — and answers
+the nine record-backed list members from their measured counts.
+
+### `[session+0x264]` is the installed record, and `session+0x250` is the map object
+
+`0x418A50` is called with `ecx = [session+0x250]` at every one of its five call
+sites (`0x41668B`, `0x416AA1`, `0x417434`, `0x427B9B`, `0x4392DB`; two of them
+written out as `lea ecx, [esi + 0x250]`), so its `this` is the map object that
+sits inline in the session at `+0x250`, and its `[this+0x3C]`/`[this+0x40]`
+writes land on `session+0x28C`/`+0x290`. The reset `0x418730` zeroes the same
+object's `+0x3C`/`+0x40` and clears `[this+0x14]`, which is `session+0x264`.
+
+The install writes, in this order (`0x418A50`):
+
+| Map-object cell | Session cell | Written from | Meaning |
+| --- | --- | --- | --- |
+| `+0x14` | `+0x264` | the record `0x47F270`/`0x47FCxx` builds, `+8` = the list index | the current `0x320`-byte class-`0x190` record |
+| `+0x3C` | `+0x28C` | `[record+0x228]` | the enemy list (`getEnemyList` `0x43D3A0`) |
+| `+0x40` | `+0x290` | `[record+0x230]` | the ally list (`getAllyList` `0x43D3D0`) |
+| `+0x44` | `+0x294` | copied from `[record+0x238]` via `0x418D80` | a map-object copy of the place-event list |
+| `+0x48`…`+0x54` | `+0x298`…`+0x2A4` | `[record+0x23C]`…`[record+0x248]` | the same for the other five event lists |
+
+`0x418D80(ecx = source, edx = destination)` clears the destination list and
+appends a fresh element per source element (`[edi+4]` is walked, `[ebx+4]` is
+cleared and refilled), which is why the map object holds copies rather than
+pointers there.
+
+`getGuestList` (`0x43D400`) does **not** read the map object: it reloads
+`edx = [session+0x264]` and reads `[edx+0x294]`, so the guest list is the
+record's own cell. The six event members likewise read the record, not the map
+object: `getPlaceEventList` `0x43D430` reads `[record+0x238]` and
+`getCommunicationEventList` `0x43D570` reads `[record+0x24C]`. The guard every
+one of them shares is the null check on `[session+0x264]`; a null record answers
+a null out-parameter, which is the null the stock `EnemyList`/`AllyList`
+fallbacks test with `typeof … === 'undefined'`.
+
+### The nine members, one record cell each
+
+The member table is in the `IScriptGameSession` name table (see the section
+above). Ordered, the list members are: `getPlayerList` (7, the meta session's
+total list), `getEnemyList` (8), `getAllyList` (9), `getGuestList` (10),
+`getPlaceEventList` (11), `getAutoEventList` (12), `getTalkEventList` (13),
+`getOpeningEventList` (14), `getEndingEventList` (15),
+`getCommunicationEventList` (16) and `getMapCommonEventList` (17). The previous
+table omitted `getEndingEventList` and so mislabelled `+0x248`/`+0x24C`.
+
+| Member | Slot | Body | Reads |
+| --- | --- | --- | --- |
+| `getEnemyList` | 8 | `0x43D3A0` | `[session+0x28C]` = record `+0x228` |
+| `getAllyList` | 9 | `0x43D3D0` | `[session+0x290]` = record `+0x230` |
+| `getGuestList` | 10 | `0x43D400` | `[record+0x294]` |
+| `getPlaceEventList` | 11 | `0x43D430` | `[record+0x238]` |
+| `getAutoEventList` | 12 | `0x43D470` | `[record+0x23C]` |
+| `getTalkEventList` | 13 | `0x43D4B0` | `[record+0x240]` |
+| `getOpeningEventList` | 14 | `0x43D4F0` | `[record+0x244]` |
+| `getEndingEventList` | 15 | `0x43D530` | `[record+0x248]` |
+| `getCommunicationEventList` | 16 | `0x43D570` | `[record+0x24C]` |
+| `getMapCommonEventList` | 17 | `0x43D5B0` | `[[session+0x56F88]+0] + 0x1C`, not a record cell |
+
+The per-member cache cells (`0x50330C` enemy, `0x503310` ally, `0x503314`
+guest, `0x503318`…`0x50332C` the six event lists) are **not** interface ids:
+`0x423E20(ecx = cache cell, edx = native list)` lazily builds one 16-byte holder
+(vtable `0x4DF424`, refcount `+8`, payload `+0xC`) and registers it with the
+script engine's template `0x4E34EC` and the script manager `[0x50323C]`. The
+answer is therefore the engine's generic list object, which every
+`AllUnitList.*` reader walks with `getCount`/`getData`
+(`singleton\singleton-unitlist.js:65`).
+
+### The six event lists are the record's `+0x238`..`+0x24C`
+
+`0x47FF3C..0x47FF9E` reads six class-`0x1F4` lists into `+0x238`, `+0x23C`,
+`+0x240`, `+0x244`, `+0x248`, `+0x24C` in that order, immediately after the
+three class-0 lists `+0x22C`, `+0x234`, `+0x298` (`0x47FEDE`, `0x47FEED`,
+`0x47FF0B`). That order is the order the six event members above read them in,
+so the walk can keep the six counts and know which member each one serves.
+
+### The cell words, measured
+
+The start map (`+8` index 1, the `OP` map, end `0x4587AC`, `25x18`) carries
+`width * height = 450` words in each of its two arrays. The words are one
+ascending low-half id plus a constant high half: cell 1 is `0x2002_0001` and
+cell 25 is `0x2002_0100`, so the low `u16` is the chip id. The second array is
+the same word with the high half `0x3002`, i.e. the two arrays differ only in
+that bit. This is a measurement of the values, not of the renderer: `0x403FC0`
+→ `0x4060B0` → `0x4062D0` is a scroll-aware blitter that also reads
+`session+0xF08`/`+0xF0C` (chip width/height), `session+0x258`/`+0x25C` (the
+scroll origin) and `[0x503108]`/`[0x503110]`, and the chip picture behind it is
+still the unread set.
+
+### Measured on this copy
+
+The start map's cells, and the two list counts the battle-setup entry walks:
+
+```
+map_list_start_lists=sub_lists[4, 4, 1, 1, 0, 0] tail_events[0, 3, 0, 1, 0, 0]
+```
+
+so the entry meets one enemy, no ally and no guest, and the opening event list
+carries one entry. `tests/project.rs` pins both arrays.
+
+### Behaviour evidence
+
+- Retail: `tests/project.rs` `srpg_map_list_real_copy_walks_all_records` — the
+  start map's `sub_lists` `[4, 4, 1, 1, 0, 0]`, its `tail_events`
+  `[0, 3, 0, 1, 0, 0]`, 450 cell words and the `0x2002_0001`/`0x3002_0001` pair.
+- Retail: `tests/title.rs`
+  `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup` —
+  `battle_setup_stop` is now
+
+  ```
+  srpgstudio: session.getEnemyList answered its element count from the record's
+  +0x228 cell, but element 0 is a class-0 map object whose encoding is not
+  decoded; the port does not fabricate a unit (SATD-srpgstudio-battle-setup)
+  ```
+
+  with `battle_setup_scene=3` and the same installed map.
+- Synthetic: `tests/host_api.rs`
+  `srpg_session_lists_answer_the_record_cells_the_entry_reads` — all nine
+  members answer their own cell's count, `getData` names the member and the
+  offset, and an undeclared list member fails by name;
+  `srpg_session_stores_the_two_words_the_battlesetup_entry_sets` also pins the
+  null answer every list member gives without an installed map.
+
+### What stays open
+
+The class-0 element a list returns (the next stop), `getMapCommonEventList`'s
+`session+0x56F88` object, `joinGuestUnit`, the chip blitter `0x4062D0` and the
+chip graphics set, and the async event object `session+0x56F68` behind
+`0x426810` — all under `SATD-srpgstudio-battle-setup`.
