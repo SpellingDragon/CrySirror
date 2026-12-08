@@ -1196,6 +1196,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 name: "新規マップ".to_string(),
                 description: String::new(),
                 sub_lists: [3, 3, 1, 0, 0, 0],
+                tail_events: [0, 0, 0, 0, 0, 0],
                 end: 0x136C,
             },
             crysirror_srpgstudio::map_list::MapRecord {
@@ -1217,6 +1218,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 name: "異星の守護者".to_string(),
                 description: String::new(),
                 sub_lists: [4, 4, 1, 0, 0, 0],
+                tail_events: [0, 0, 0, 0, 0, 0],
                 end: 0x2000,
             },
         ],
@@ -1378,6 +1380,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         name: "新規マップ".to_string(),
         description: String::new(),
         sub_lists: [3, 3, 1, 0, 0, 2],
+        tail_events: [0, 0, 0, 0, 0, 0],
         end: 0x136C,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
@@ -1490,6 +1493,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         name: "新規マップ".to_string(),
         description: String::new(),
         sub_lists: [0, 0, 0, 0, 0, 0],
+        tail_events: [0, 0, 0, 0, 0, 0],
         end: 0x136C,
     };
     let calls: [(&str, &[f64]); 3] = [
@@ -1556,12 +1560,87 @@ fn srpg_session_stores_the_two_words_the_battlesetup_entry_sets() -> anyhow::Res
     let session = value.as_object().expect("the session object");
     let answer = call_script_method(session, "getStartEndType", &[], &mut ctx)?;
     assert_eq!(answer.as_number(), Some(7.0), "a new host starts at NONE");
-    // The member the entry stops at today still fails by name, so a later
-    // reader cannot mistake the refusal for a value.
-    let error = call_script_method(session, "getEnemyList", &[], &mut ctx)
-        .expect_err("the current map's enemy list is not decoded");
-    let message = error.to_string();
-    assert!(message.contains("does not declare \"getEnemyList\""), "{message}");
+    // A session with no installed map answers null for every list member: the
+    // native bodies compare `[0x502FB4]+0x264` before the list read and write a
+    // null out-parameter (`0x43D3A9`..`0x43D3B0`).
+    for member in [
+        "getEnemyList",
+        "getAllyList",
+        "getGuestList",
+        "getPlaceEventList",
+        "getOpeningEventList",
+    ] {
+        let answer = call_script_method(session, member, &[], &mut ctx)?;
+        assert!(answer.is_null(), "{member} is null without a map: {answer:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Result<()> {
+    // Every list member is one record cell, and the answer is the script
+    // engine's generic list object (`0x423E20`), which `AllUnitList.*` walks
+    // with `getCount`/`getData` (`singleton\singleton-unitlist.js:65`). The
+    // counts below are the cells the loader writes: the three class-0 object
+    // lists at `+0x228`/`+0x230`/`+0x294` (`sub_lists[3..6]`) and the six
+    // class-`0x1F4` event lists at `+0x238`..`+0x24C` (`0x47FF3C..0x47FF9E`).
+    let mut ctx = Context::default();
+    let record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 20,
+        height: 15,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        cells: vec![0; 300],
+        cells_second: vec![0; 300],
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "新規マップ".to_string(),
+        description: String::new(),
+        sub_lists: [0, 0, 0, 1, 2, 3],
+        tail_events: [3, 4, 5, 6, 7, 8],
+        end: 0x136C,
+    };
+    let expected: [(&str, f64, &str); 9] = [
+        ("getEnemyList", 1.0, "+0x228"),
+        ("getAllyList", 2.0, "+0x230"),
+        ("getGuestList", 3.0, "+0x294"),
+        ("getPlaceEventList", 3.0, "+0x238"),
+        ("getAutoEventList", 4.0, "+0x23C"),
+        ("getTalkEventList", 5.0, "+0x240"),
+        ("getOpeningEventList", 6.0, "+0x244"),
+        ("getEndingEventList", 7.0, "+0x248"),
+        ("getCommunicationEventList", 8.0, "+0x24C"),
+    ];
+    for (member, count, offset) in expected {
+        let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+        let session = value.as_object().expect("the session object");
+        let list = call_script_method(session, member, &[], &mut ctx)?;
+        let list = list.as_object().expect("a list object");
+        let answer = call_script_method(list, "getCount", &[], &mut ctx)?;
+        assert_eq!(answer.as_number(), Some(count), "{member} count");
+        // The element encoding is unread, so `getData` names the cell and the
+        // member instead of answering a fabricated unit.
+        let error = call_script_method(list, "getData", &[JsValue::from(0.0)], &mut ctx)
+            .expect_err("a class-0 element is not decoded");
+        let message = error.to_string();
+        assert!(message.contains(member), "{message}");
+        assert!(message.contains(offset), "{message}");
+        assert!(message.contains("SATD-srpgstudio-battle-setup"), "{message}");
+        // A name outside the list's two members fails by name.
+        let error = call_script_method(list, "getDataArray", &[], &mut ctx)
+            .expect_err("the list declares only getCount/getData");
+        assert!(
+            error.to_string().contains("does not declare \"getDataArray\""),
+            "{error}"
+        );
+    }
     Ok(())
 }
 

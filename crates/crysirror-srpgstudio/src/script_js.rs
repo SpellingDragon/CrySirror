@@ -1950,12 +1950,137 @@ pub fn game_session(
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| anyhow!("srpgstudio: game session .{name}: {error}"))?;
     }
+    for name in SESSION_LISTS {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                session_list_member,
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: game session .{name}: {error}"))?;
+    }
     Ok(declared_object(object, game_session_get, ctx))
 }
 
 /// The `get` trap of the game session object.
 fn game_session_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     declared_get("game session", args, ctx)
+}
+
+/// The nine list members of `IScriptGameSession` (slots 8..16), in slot order.
+///
+/// Each body reads `[0x502FB4]+0x264` (the installed record) or, for the two
+/// unit lists the map object copies, `[0x502FB4]+0x28C`/`+0x290`; a null record
+/// answers null. The answer is the script engine's generic list object
+/// (`0x423E20` registers the native list with the engine template `0x4E34EC`
+/// against a per-member cache cell), which every `AllUnitList.*` reader walks
+/// with `getCount`/`getData` (`singleton\singleton-unitlist.js:65`).
+const SESSION_LISTS: [&str; 9] = [
+    "getEnemyList",
+    "getAllyList",
+    "getGuestList",
+    "getPlaceEventList",
+    "getAutoEventList",
+    "getTalkEventList",
+    "getOpeningEventList",
+    "getEndingEventList",
+    "getCommunicationEventList",
+];
+
+/// One script-visible list over a record's native list cell.
+///
+/// `getCount` answers the count the loader wrote into the record (the engine's
+/// own bound), and `getData` fails by name: the elements are class-`0`
+/// `0x48F120` records and a class-`0x1F4` event record whose per-element
+/// encoding is unread, so an element object built from a guess would
+/// misrepresent the map. The id names the unread encoding rather than the
+/// member, because the member itself now answers.
+fn session_list(
+    member: &str,
+    offset: &'static str,
+    count: u32,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let getter = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, count, ctx| Ok(JsValue::from(count.to_number(ctx)?)),
+            JsValue::from(f64::from(count)),
+        ),
+    )
+    .name(JsString::from("getCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCount"), getter, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: session list .getCount: {error}"))?;
+    let payload = format!("{member}|{offset}");
+    let refuse = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, payload, ctx| {
+                let payload = payload.to_string(ctx)?.to_std_string_escaped();
+                let (member, offset) = payload.split_once('|').unwrap_or((payload.as_str(), "?"));
+                let index = args
+                    .first()
+                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                Err(js_err(format!(
+                    "srpgstudio: session.{member} answered its element count from the record's \
+                     {offset} cell, but element {index} is a class-0 map object whose encoding is \
+                     not decoded; the port does not fabricate a unit (SATD-srpgstudio-battle-setup)"
+                )))
+            },
+            JsValue::from(JsString::from(payload)),
+        ),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getData"), refuse, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: session list .getData: {error}"))?;
+    Ok(declared_object(object, game_session_list_get, ctx))
+}
+
+/// The `get` trap of a session list object.
+fn game_session_list_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("game session list", args, ctx)
+}
+
+/// `session.getEnemyList()` … `session.getCommunicationEventList()`.
+///
+/// The body reads the installed record and answers null without one, which is
+/// the native null the same guard returns (`0x43D3A9` compares
+/// `[0x502FB4]+0x264` before the list read).
+fn session_list_member(
+    _this: &JsValue,
+    _args: &[JsValue],
+    member: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let member = member.to_string(ctx)?.to_std_string_escaped();
+    let facts = INSTALLED_MAP.with(|slot| slot.borrow().clone());
+    let Some(record) = facts else {
+        return Ok(JsValue::null());
+    };
+    let Some((offset, count)) = record.script_list_count(&member) else {
+        return Err(js_err(format!(
+            "srpgstudio: game session .{member} has no measured list cell"
+        )));
+    };
+    session_list(&member, offset, count, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: game session .{member}: {error:#}")))
 }
 
 thread_local! {
@@ -2191,7 +2316,7 @@ fn session_create_map_simulator(
 ///
 /// | Entry | Call site | What the native draws | What a shared-draw mapping needs |
 /// | --- | --- | --- | --- |
-/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips | the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`, kept as words by [`crate::map_list`] but not interpreted) and the chip graphics set the pool carries (`getMapChipGraphicsHandle`, slot 56) |
+/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips: `0x43DDC0` forwards to `0x403FC0`, which calls the scroll-aware blitter `0x4060B0` → `0x4062D0` once per cell array (`+0x220` layer 0, `+0x224` layer 1) | the cell words are measured as an ascending low-half chip id with a constant high half (`0x2002_0001`, `0x3002_0001` for the second array), but the blitter's chip picture comes from the unread chip graphics set (`getMapChipGraphicsHandle`, slot 56, a class-`0x12E` pool record) |
 /// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the grid over the chips | the cell boundary is the project record's chip size (`+0x708`/`+0x70C`, `root.getMapChipWidth`/`getMapChipHeight`); the line's colour and inset are the unread session handler's |
 /// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | each unit of the session's unit list at its cell | the session's unit/player tables; with no unit installed the native loop draws nothing, which is the state the port stays in |
 ///

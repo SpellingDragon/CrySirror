@@ -276,12 +276,16 @@ struct Session {
     /// class `0x190`), or the reason its walk stopped; `None` until the data
     /// section is read.
     map_list: Option<std::result::Result<crate::map_list::MapList, String>>,
-    /// `[0x502FB4]+0x250+0x3C`/`+0x40`: the map record `SceneController.newGame`
-    /// found through `0x45A730` and `0x418E00` installed, `None` before that
-    /// install. The native cells receive the record's third and fourth
-    /// sub-list containers; the port keeps the record's identity and counts
-    /// (`MapRecord::sub_lists`), and `session.getCurrentMapInfo` answers a
-    /// map-info object that names every member rather than a guessed field.
+    /// `[0x502FB4]+0x264`: the map record `SceneController.newGame` found
+    /// through `0x45A730` and `0x418E00` installed, `None` before that install.
+    /// The install writes the same record pointer to `[0x502FB4]+0x250+0x14`
+    /// (the map object's `+0x14`) and copies the record's `+0x228`/`+0x230`
+    /// list pointers into the map object's `+0x3C`/`+0x40`, which is
+    /// `[0x502FB4]+0x28C`/`+0x290`; a null record makes every list member
+    /// answer null. The port keeps the record's identity and its list counts
+    /// (`MapRecord::sub_lists`/`tail_events`), and `session.getCurrentMapInfo`
+    /// answers a map-info object that names every member rather than a guessed
+    /// field.
     installed_map: Option<crate::map_list::MapRecord>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,

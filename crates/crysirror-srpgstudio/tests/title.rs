@@ -1171,17 +1171,18 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // installed the start map and the reset stack entered BATTLESETUP;
             // the entry passes the map-info size cells, the map's empty custom
             // object and the two session words (`setStartEndType`,
-            // `setMapBoundaryValue`), and stops at the current map's enemy list
-            // (`EnemyList.getMainList` -> `session.getEnemyList`). A run that
-            // stopped anywhere else did not reach the scene the newGame branch
-            // selects.
+            // `setMapBoundaryValue`), and reaches `EnemyList.getMainList` ->
+            // `session.getEnemyList`, which now answers the record's measured
+            // enemy count and refuses the element. A run that stopped anywhere
+            // else did not reach the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("game session does not declare \"getEnemyList\""),
-                "the BATTLESETUP entry names the session member it misses: {first}"
+                stop.contains("session.getEnemyList answered its element count")
+                    && stop.contains("+0x228"),
+                "the BATTLESETUP entry names the list cell it stops on: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1197,10 +1198,11 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// The two facts the driver leaves behind are observable without a log line:
 /// the scene stack's top is 3 and `Session::installed_map` carries the retail
 /// record (`+8` index 1, `25x18`, name `OP`). The entry then answers the map's
-/// size cells, the map's empty custom object and the two session words
-/// (`setStartEndType`, `setMapBoundaryValue`), and stops at the current map's
-/// enemy list (`EnemyList.getMainList` -> `session.getEnemyList`), which the port
-/// does not answer, so the run names that member instead of drawing a
+/// size cells, the map's empty custom object, the two session words
+/// (`setStartEndType`, `setMapBoundaryValue`) and the enemy list's measured
+/// count (`session.getEnemyList` -> the record's `+0x228`, `sub_lists[3]` = 1 on
+/// this copy). The stop is the list's first element: a class-`0` map object
+/// whose encoding is unread, so the run names that cell instead of drawing a
 /// battle-setup frame from invented fields (`SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
@@ -1271,13 +1273,13 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // (`scene\scene-battlesetup.js:106`) stores the two session words, builds
     // the straight flows and enters `OpeningEventFlowEntry`; its
     // `_checkUnitParameter` asks `EnemyList.getMainList` for
-    // `session.getEnemyList`, one of the current map object's lists, which this
-    // port does not decode (`SATD-srpgstudio-battle-setup`). The record the stop
-    // belongs to is pinned by the diagnostics below, not by the refusal text:
-    // the session member is not the map object.
+    // `session.getEnemyList`, which answers the record's `+0x228` count and
+    // refuses its first element (`SATD-srpgstudio-battle-setup`). The record the
+    // stop belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("game session does not declare \"getEnemyList\""),
-        "the BATTLESETUP entry stops at the session's getEnemyList: {first}"
+        stop.contains("session.getEnemyList answered its element count")
+            && stop.contains("+0x228"),
+        "the BATTLESETUP entry stops at the session's getEnemyList cell: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
