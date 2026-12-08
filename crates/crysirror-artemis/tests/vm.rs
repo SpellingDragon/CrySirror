@@ -1546,8 +1546,8 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         );
     };
     expect(Namespace::Tag, "lysave", "begin_layer_prefix_image");
-    expect(Namespace::Tag, "takess", "begin_canvas_image");
-    expect(Namespace::Tag, "savess", "begin_canvas_image");
+    expect(Namespace::Tag, "takess", "begin_frame_capture");
+    expect(Namespace::Tag, "savess", "begin_frame_capture");
     expect(Namespace::Tag, "lyc", "HostServices::submit");
     expect(Namespace::Tag, "lydel", "HostServices::submit");
     expect(Namespace::Tag, "splay", "begin_encoded_audio_resource");
@@ -1673,7 +1673,7 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
         "begin_encoded_audio_resource",
         "audio_playing",
         "audio_info",
-        "begin_canvas_image",
+        "begin_frame_capture",
         "begin_layer_prefix_image",
         "begin_frame_capture",
         "font_library",

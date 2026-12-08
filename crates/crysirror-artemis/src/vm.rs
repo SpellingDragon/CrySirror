@@ -2604,7 +2604,11 @@ impl Machine {
             }
             "takess" => {
                 tag.only(&[])?;
-                host.begin_canvas_image(self.client, 0)
+                // The native body freezes the composed stage; the shared
+                // frame capture is that composite. Canvas 0 is never
+                // allocated — every layer handle is its own surface id — so
+                // the old literal id was a dangling reference.
+                host.begin_frame_capture(self.client)
                     .with_context(|| format!("{}: tag `takess`", tag.origin()))?;
                 Ok(None)
             }

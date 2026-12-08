@@ -106,7 +106,7 @@ impl Route {
         match self {
             Route::Control => "adapter control flow over shared crysirror-lua",
             Route::Layer => "upload_encoded_image + HostServices::submit scene commands",
-            Route::Capture => "begin_canvas_image / begin_layer_prefix_image family",
+            Route::Capture => "begin_canvas_image / begin_layer_prefix_image / begin_frame_capture family",
             Route::Audio => "begin_audio_resource / begin_encoded_audio_resource + audio_playing / audio_info + SetPan",
             Route::Text => "font_library / text_measurement",
             Route::MessageText => "HostServices::submit (shared TextRun)",
