@@ -26,6 +26,10 @@ pub struct Options {
     pub nls: Option<String>,
     #[serde(default)]
     pub muted: bool,
+    /// Explicit `pc2android-l10n.tsv` override artifact. Absent means no
+    /// translation; no directory scan is performed.
+    #[serde(default)]
+    pub translation: Option<PathBuf>,
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
@@ -34,6 +38,8 @@ pub struct Status {
     pub frames: u64,
     pub attached: bool,
     pub surface_generation: u64,
+    /// Translation override counters; absent while no table is mounted.
+    pub translation: Option<crysirror_runtime::translation::Status>,
 }
 pub type SurfaceFactory =
     Box<dyn Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>> + Send + Sync + 'static>;
@@ -112,6 +118,7 @@ impl Session {
                     frames: 0,
                     attached: false,
                     surface_generation: 0,
+                    translation: None,
                 },
                 surface_request: Some(SurfaceRequest {
                     generation: 1,
@@ -287,6 +294,12 @@ fn prepare(options: &Options, shared: &Shared) -> Result<Core> {
     project = serde_json::from_value(value)?;
     crate::integrated_roots::bind(&mut project, &root, &state, options.font.as_deref())?;
     let mut rt = Runtime::with_asset_root(project, &root, &state, crate::adapter_registry()?)?;
+    // A configured override installs before any VM starts; a malformed table
+    // terminates the session by name instead of silently rendering the source.
+    if let Some(path) = &options.translation {
+        rt.install_translation_override(path)
+            .context("translation override")?;
+    }
     // Interactive OS services need a presenter-specific implementation. Do not
     // invoke desktop subprocess dialogs from a mobile application.
     #[cfg(target_os = "macos")]
@@ -484,6 +497,7 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
                 core.rt().host.window_focused = observation.focused;
                 core.rt().host.window_minimized = observation.minimized;
                 core.rt().host.window_fullscreen = observation.fullscreen;
+                m.status.translation = core.rt().translation_status();
                 let suspend = m.paused || m.size.contains(&0) || attached.is_none();
                 if suspend {
                     if !paused {
@@ -705,6 +719,7 @@ mod lifecycle_tests {
                         frames: 73,
                         attached: false,
                         surface_generation: 0,
+                        translation: None,
                     },
                     surface_request: Some(SurfaceRequest {
                         generation: 1,
@@ -832,6 +847,7 @@ mod window_observation_tests {
                 frames: 0,
                 attached: true,
                 surface_generation: 1,
+                translation: None,
             },
             surface_request: None,
             surface_revision: 1,
