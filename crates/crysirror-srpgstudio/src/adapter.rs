@@ -1254,9 +1254,12 @@ impl RootSurface {
     ///
     /// The title asks for its background image and calls
     /// `initializeMetaSession(difficulty)` when the `NewGame` flow starts
-    /// (`scene-title.js:633`); the latter is answered behind the base-scene
-    /// gate and stores the selection in the meta session. The project scene
-    /// table is not decoded yet, so the background answer is null — the stock
+    /// (`scene-title.js:633`), then `newGame` when the flow ends
+    /// (`scene-title.js:417`). The former is answered behind the base-scene
+    /// gate and stores the selection in the meta session; the latter stops by
+    /// name at the start-map preparation this copy's project `+0x37C` selects
+    /// (the map record table is not decoded). The project scene table is not
+    /// decoded either, so the background answer is null — the stock
     /// `ScrollBackground` null branch draws nothing, and the title's own panel
     /// visuals still commit. The remaining session entry points fail by name
     /// (SATD-srpgstudio-scene-table).
@@ -1268,8 +1271,19 @@ impl RootSurface {
             "srpgstudio: root.getSceneController is {:?}, not Handled",
             row.status
         );
-        let base_scene = self.session.borrow().base_scene();
-        crate::script_js::scene_controller(base_scene, ctx)
+        let session = self.session.borrow();
+        let base_scene = session.base_scene();
+        let tail = session
+            .project_config
+            .as_ref()
+            .and_then(|config| config.as_ref().ok())
+            .map_or([0; 5], |config| config.tail_words);
+        drop(session);
+        let start = crate::script_js::NewGameStart {
+            start_map: tail[2],
+            rest_entry: tail[4],
+        };
+        crate::script_js::scene_controller(base_scene, start, ctx)
     }
 
     /// `root.getConfigInfo()`: the `IScriptConfigInfo` object (`06.11b`).
@@ -1965,6 +1979,7 @@ mod tests {
             max_parameters: [9999, 999, 999, 999, 999, 999, 999, 999, 99, 99, 30],
             battle_values: [5, 1, 40, 20],
             resolution_index: 1,
+            tail_words: [0; 5],
             user_extension: crate::project::UserExtension {
                 voice_category_name: "Voice".to_string(),
                 words,

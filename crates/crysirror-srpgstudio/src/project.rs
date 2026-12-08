@@ -366,6 +366,12 @@ pub struct ProjectConfig {
     pub battle_values: [u32; 4],
     /// `getResolutionIndex` (`0x4292B0`, `+0x368`).
     pub resolution_index: u32,
+    /// The `+0x36C..+0x37C` structure (`0x4834B0`): four words, then the
+    /// gated fifth (`0x37C` present at tag >= `0x43D`, `0` below). No
+    /// `IScriptConfigInfo` getter reads them; `SceneController.newGame`
+    /// (`0x416530`) reads `+0x374` as the map it prepares and branches to the
+    /// rest scene when `+0x37C` is non-zero.
+    pub tail_words: [u32; 5],
     /// `getUserExtension`'s block (`+0x388..+0x42C`).
     pub user_extension: UserExtension,
 }
@@ -590,9 +596,10 @@ fn decode_at(bytes: &[u8], start: usize, tag: u32, scan: bool) -> Result<(Projec
     // `0x494429` → `0x4834B0`: the `+0x36C` structure, four words, one more
     // when the tag reaches `0x43D` (the closed branch writes 0), then the
     // `0x195` list at `+0x380`.
-    cursor.words::<4>("project tail word (+0x36C)")?;
+    let mut tail_words = [0u32; 5];
+    tail_words[..4].copy_from_slice(&cursor.words::<4>("project tail word (+0x36C)")?);
     if tag >= 0x43D {
-        cursor.word("project tail word (+0x37C)")?;
+        tail_words[4] = cursor.word("project tail word (+0x37C)")?;
     }
     let units = cursor.count("unit-command list count (+0x380)", count_limit)?;
     for _ in 0..units {
@@ -655,6 +662,7 @@ fn decode_at(bytes: &[u8], start: usize, tag: u32, scan: bool) -> Result<(Projec
             max_parameters,
             battle_values,
             resolution_index,
+            tail_words,
             user_extension,
         },
         cursor.at,

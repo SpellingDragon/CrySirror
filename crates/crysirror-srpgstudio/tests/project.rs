@@ -185,6 +185,8 @@ fn srpg_project_config_decodes_title_and_extension_blocks() -> anyhow::Result<()
     );
     assert_eq!(config.battle_values, [5, 1, 40, 20]);
     assert_eq!(config.resolution_index, 2);
+    // The `+0x36C` structure: four words and the gated fifth (`+0x37C`).
+    assert_eq!(config.tail_words, [1, 2, 3, 4, 9]);
 
     // The `UserExtension` words in write order: `+0x38C` starts the run.
     let extension = &config.user_extension;
@@ -221,6 +223,8 @@ fn srpg_project_config_decodes_title_and_extension_blocks() -> anyhow::Result<()
     assert_eq!(low.max_parameters[8], 99);
     assert_eq!(low.max_parameters[9], 0x1E);
     assert_eq!(low.max_parameters[10], 0x1E);
+    // The gated fifth word is `0` below `0x43D` and is not consumed.
+    assert_eq!(low.tail_words, [1, 2, 3, 4, 0]);
     assert_eq!(low.user_extension.voice_category_name, "");
     assert_eq!(low.user_extension.word(0x428)?, 0);
     assert_eq!(low.user_extension.word(0x42C)?, 1);

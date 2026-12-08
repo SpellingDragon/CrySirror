@@ -1209,29 +1209,24 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     object
         .set(JsString::from("getDifficultyList"), difficulty, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: BaseData.getDifficultyList: {error}"))?;
-    // `ClearPointFlowEntry._isScreenDisplayable` (`scene-title.js:963`) reads
-    // `root.getBaseData().getPointShop()` right after the difficulty step; the
-    // type library declares the member (`getPointShop([RetVal] shop As
-    // Object*)`, name table beside `getMapColorList`/`getClearPointType`). The
-    // point-shop record table is not decoded (it shares the open dictionary
-    // boundary of this object), so the member fails by name instead of
-    // answering an empty shop — an empty item array would tell the stock flow
-    // there is no clear point.
+    // `ClearPointFlowEntry._isScreenDisplayable` (`scene-title.js:956`) reads
+    // `root.getBaseData().getPointShop()` and then asks the shop for
+    // `getShopItemArray().length`. `getPointShop` is member 40 of
+    // `IScriptBaseData` (implementation `0x428D60`), which wraps the static
+    // point-shop record `0x5105A0` in an `IScriptShopData` object (wrapper
+    // vtable `0x4E07EC`; the record is data class `0xE1`, ctor `0x47C850`,
+    // loader `0x47C8B0`). The record sits in the zero-filled tail of `.data`,
+    // and its only writer is that ctor: it clears `+0x10..+0x38` and copies
+    // project `+0x438`/`+0x430` into `+0x20`/`+0x24`. The item and inventory
+    // blobs `+0x18`/`+0x1C` — the two sources `getShopItemArray` (`0x43E4D0`)
+    // and `getInventoryNumberArray` (`0x43E530`) convert — are never written,
+    // so both arrays are empty on this copy. That is the answer the stock flow
+    // reads as "no clear point": the entry is not displayed, and the two
+    // members that would need the shop layout (`0x42D9E0`) or the shop table
+    // `0x43E590` reads stay named stops (`SATD-srpgstudio-base-data-lists`).
     let point_shop = FunctionObjectBuilder::new(
         ctx.realm(),
-        NativeFunction::from_copy_closure_with_captures(
-            |_this, _args, name, ctx| {
-                let name = name
-                    .to_string(ctx)
-                    .map_err(|error| js_err(format!("BaseData: {error}")))?
-                    .to_std_string_escaped();
-                Err(js_err(format!(
-                    "srpgstudio: BaseData.{name} is Open (SATD-srpgstudio-base-data-lists); the \
-                     point-shop record table is not decoded (docs/native-api/srpgstudio.md)",
-                )))
-            },
-            JsValue::from(JsString::from("getPointShop")),
-        ),
+        NativeFunction::from_copy_closure(base_point_shop),
     )
     .name(JsString::from("getPointShop"))
     .length(0)
@@ -1240,6 +1235,62 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
         .set(JsString::from("getPointShop"), point_shop, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: BaseData.getPointShop: {error}"))?;
     Ok(object.into())
+}
+
+/// `getPointShop()`: the `IScriptShopData` object.
+///
+/// `getShopItemArray`/`getInventoryNumberArray` answer the empty arrays the
+/// record's unwritten `+0x18`/`+0x1C` blobs stand for; `getShopLayout` and
+/// `isShopDisplayable` fail by name because their record sources are unread
+/// (see [`base_data`]).
+fn base_point_shop(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    eprintln!("P2A-SHOP items=0 inventory=0");
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for name in ["getShopItemArray", "getInventoryNumberArray"] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure(empty_array),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("BaseData.getPointShop.{name}: {error}")))?;
+    }
+    for name in ["getShopLayout", "isShopDisplayable"] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, name, ctx| {
+                    let name = name
+                        .to_string(ctx)
+                        .map_err(|error| js_err(format!("BaseData.getPointShop: {error}")))?
+                        .to_std_string_escaped();
+                    Err(js_err(format!(
+                        "srpgstudio: BaseData.getPointShop() .{name} is Open \
+                         (SATD-srpgstudio-base-data-lists); the point-shop record's item and \
+                         inventory blobs are empty on this copy, but this member's record \
+                         source is unread (docs/native-api/srpgstudio.md)"
+                    )))
+                },
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("BaseData.getPointShop.{name}: {error}")))?;
+    }
+    Ok(object.into())
+}
+
+/// An empty JavaScript array: the shape `getShopItemArray().length === 0`
+/// reads.
+fn empty_array(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(boa_engine::object::builtins::JsArray::new(ctx).into())
 }
 
 /// `getDifficultyList()`: the class-201 list object.
@@ -2213,6 +2264,17 @@ fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
     Ok(JsValue::undefined())
 }
 
+/// The project facts `SceneController.newGame` (`0x416530`) branches on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NewGameStart {
+    /// Project `+0x374`, stored in the session cell `+0x56FA4`: the map the
+    /// handler prepares (`0x418A50`).
+    pub start_map: u32,
+    /// Project `+0x37C`: non-zero sets the session mode cell `+0x56FA8` to 2
+    /// and enters the rest scene (6) instead of preparing the start map.
+    pub rest_entry: u32,
+}
+
 /// `root.getSceneController()`: the scene controller object.
 ///
 /// The object is the interface `[0x5032A0]` (wrapper vtable `0x4DFFA8`); its
@@ -2222,12 +2284,19 @@ fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
 /// `completeGame`, `isEndingEventExecuted`, `isCompletedSaveFlag`,
 /// `isActivatedFromSaveFile`, `startNewMap`, `notifyBattleStart`,
 /// `notifyBattleEnd`, `isMapVictoryDisplayable`, `getSceneBackgroundImage`).
-/// `initializeMetaSession` is answered behind the title gate; the other
-/// session entry points fail by name (`SATD-srpgstudio-scene-table`) and
-/// `getSceneBackgroundImage` answers null (the project scene table is not
-/// decoded; `SATD-srpgstudio-scene-table`). `base_scene` is the base scene
-/// record's type, the gate the native handler reads.
-pub fn scene_controller(base_scene: i32, ctx: &mut Context) -> Result<JsValue> {
+/// `initializeMetaSession` is answered behind the title gate; `newGame` stops
+/// by name at the first step it cannot follow — this copy's project `+0x37C`
+/// is 0, so the handler prepares the start map before it pushes scene 3
+/// (BATTLESETUP), and that map table is not decoded
+/// (`SATD-srpgstudio-scene-table`). The other session entry points fail by name
+/// and `getSceneBackgroundImage` answers null (the project scene table is not
+/// decoded). `base_scene` is the base scene record's type, the gate the native
+/// handler reads.
+pub fn scene_controller(
+    base_scene: i32,
+    start: NewGameStart,
+    ctx: &mut Context,
+) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let background = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -2262,8 +2331,37 @@ pub fn scene_controller(base_scene: i32, ctx: &mut Context) -> Result<JsValue> {
     object
         .set(JsString::from("initializeMetaSession"), initialize, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: SceneController.initializeMetaSession: {error}"))?;
+    // Member 1 of `IScriptSceneController`: handler `0x438F80` → `0x416530`.
+    // The handler stores project `+0x374` at `[0x502FB4]+0x56FA4`, then either
+    // sets `+0x56FA8` to 2 and enters the rest scene (6) when project `+0x37C`
+    // is non-zero, or prepares the start map (`0x418A50` → `0x45A730` looks the
+    // map id up in the project map list at `+0xA0`, then `0x418E00` installs
+    // the map) and enters scene 3 (BATTLESETUP). Neither branch can run here:
+    // the map record table and the rest-area tables are not decoded, so the
+    // member answers the branch this copy's data selects, by name
+    // (`SATD-srpgstudio-scene-table`). The store into `+0x56FA4` is not
+    // modelled: every decoded reader of that cell is in the chain below the
+    // stop.
+    let new_game = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, message, ctx| {
+                let message = message
+                    .to_string(ctx)
+                    .map_err(|error| js_err(format!("SceneController.newGame: {error}")))?
+                    .to_std_string_escaped();
+                Err(js_err(message))
+            },
+            JsValue::from(JsString::from(new_game_refusal(start))),
+        ),
+    )
+    .name(JsString::from("newGame"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("newGame"), new_game, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: SceneController.newGame: {error}"))?;
     for name in [
-        "newGame",
         "startNewMap",
         "completeGame",
         "getNextMapId",
@@ -2335,6 +2433,28 @@ fn initialize_meta_session(base: &JsValue, args: &[JsValue], ctx: &mut Context) 
     let difficulty = args.first().cloned().unwrap_or(JsValue::null());
     setter.call(&meta.clone().into(), &[difficulty], ctx)?;
     Ok(JsValue::undefined())
+}
+
+/// The named stop `SceneController.newGame` answers for the branch this copy's
+/// project data selects.
+fn new_game_refusal(start: NewGameStart) -> String {
+    if start.rest_entry != 0 {
+        format!(
+            "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
+             copy's project +0x37C is {:#x}, so 0x416530 sets the session mode cell +0x56FA8 to \
+             2 and enters the rest scene (6); the rest-area tables RestScene reads are not \
+             decoded (docs/native-api/srpgstudio.md)",
+            start.rest_entry
+        )
+    } else {
+        format!(
+            "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
+             copy's project +0x37C is 0, so 0x416530 prepares start map {} (0x418A50 follows \
+             the project map list at +0xA0, 0x418E00 installs it) before it enters scene 3 \
+             (BATTLESETUP); the map record table is not decoded",
+            start.start_map
+        )
+    }
 }
 
 /// `root.getConfigInfo()`: the `IScriptConfigInfo` object.

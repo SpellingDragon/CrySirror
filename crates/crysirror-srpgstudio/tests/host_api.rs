@@ -584,6 +584,7 @@ fn fixture_config() -> ProjectConfig {
         max_parameters: [9999, 999, 999, 999, 999, 999, 999, 999, 99, 99, 30],
         battle_values: [5, 1, 40, 20],
         resolution_index: 1,
+        tail_words: [0; 5],
         user_extension: UserExtension {
             voice_category_name: "Voice\0".to_string(),
             words,
@@ -1024,7 +1025,11 @@ fn srpg_scene_controller_initialize_meta_session_takes_the_title_gate() -> anyho
         crysirror_srpgstudio::script_js::META_SESSION_JS.as_bytes(),
     ))
     .map_err(|error| anyhow::anyhow!("{error}"))?;
-    let controller = crysirror_srpgstudio::script_js::scene_controller(0, &mut ctx)?;
+    let controller = crysirror_srpgstudio::script_js::scene_controller(
+        0,
+        crysirror_srpgstudio::script_js::NewGameStart::default(),
+        &mut ctx,
+    )?;
     ctx.global_object()
         .set(
             boa_engine::JsString::from("__title_controller"),
@@ -1067,7 +1072,11 @@ fn srpg_scene_controller_initialize_meta_session_takes_the_title_gate() -> anyho
         ))
         .map_err(|error| anyhow::anyhow!("{error}"))?;
     assert_eq!(kept.as_boolean(), Some(true));
-    let controller = crysirror_srpgstudio::script_js::scene_controller(6, &mut ctx)?;
+    let controller = crysirror_srpgstudio::script_js::scene_controller(
+        6,
+        crysirror_srpgstudio::script_js::NewGameStart::default(),
+        &mut ctx,
+    )?;
     ctx.global_object()
         .set(
             boa_engine::JsString::from("__other_controller"),
@@ -1091,23 +1100,87 @@ fn srpg_scene_controller_initialize_meta_session_takes_the_title_gate() -> anyho
 }
 
 #[test]
-fn srpg_base_data_point_shop_refuses_by_member() -> anyhow::Result<()> {
-    // `ClearPointFlowEntry._isScreenDisplayable` (`scene-title.js:963`) asks
-    // `root.getBaseData().getPointShop()` after the difficulty step. The type
-    // library declares `getPointShop([RetVal] shop As Object*)`; its record
-    // table is not decoded, so the member fails by name instead of answering
-    // an empty shop (an empty item array would tell the stock flow there is
-    // no clear point).
+fn srpg_base_data_point_shop_answers_the_empty_shop() -> anyhow::Result<()> {
+    // `ClearPointFlowEntry._isScreenDisplayable` (`scene-title.js:956`) reads
+    // `root.getBaseData().getPointShop()` and then `getShopItemArray().length`.
+    // `getPointShop` is member 40 of `IScriptBaseData` (implementation
+    // `0x428D60`): it wraps the static record `0x5105A0` — data class `0xE1`,
+    // ctor `0x47C850`, loader `0x47C8B0` — in an `IScriptShopData` object
+    // (wrapper vtable `0x4E07EC`). The record lives in the zero-filled tail of
+    // `.data` and only that ctor writes it: it clears `+0x10..+0x38` and copies
+    // project `+0x438`/`+0x430` into `+0x20`/`+0x24`. The item and inventory
+    // blobs `+0x18`/`+0x1C` therefore stay zero, so both arrays are empty on
+    // this copy — `SATD-srpgstudio-base-data-lists` records the two members
+    // whose record sources stay unread.
     let mut ctx = Context::default();
     let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
-    let error = call_script_method(base, "getPointShop", &[], &mut ctx)
-        .expect_err("the point-shop table is not decoded");
+    let shop = call_script_method(base, "getPointShop", &[], &mut ctx)?;
+    let shop = shop.as_object().expect("the shop-data object");
+    for name in ["getShopItemArray", "getInventoryNumberArray"] {
+        let array = call_script_method(shop, name, &[], &mut ctx)?;
+        let object = array.as_object().expect("an array object");
+        assert!(object.is_array(), "{name} answers a real array");
+        let length = object
+            .get(boa_engine::JsString::from("length"), &mut ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        assert_eq!(length.as_number(), Some(0.0), "{name} is empty");
+    }
+    for name in ["getShopLayout", "isShopDisplayable"] {
+        let error = call_script_method(shop, name, &[], &mut ctx)
+            .expect_err("an unread member body refuses by name");
+        let message = error.to_string();
+        assert!(message.contains(name), "{message}");
+        assert!(
+            message.contains("SATD-srpgstudio-base-data-lists"),
+            "{message}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyhow::Result<()> {
+    // `newGame` is member 1 of `IScriptSceneController` (handler `0x438F80` →
+    // `0x416530`). The handler stores project `+0x374` and forks on project
+    // `+0x37C`: non-zero enters the rest scene (6) after setting the session
+    // mode cell `+0x56FA8` to 2; zero prepares the start map (`0x418A50` →
+    // `0x45A730`, project map list `+0xA0`) and enters scene 3 (BATTLESETUP).
+    // Neither chain is decoded, so each branch answers its own named stop.
+    let mut ctx = Context::default();
+    let map_branch = crysirror_srpgstudio::script_js::scene_controller(
+        0,
+        crysirror_srpgstudio::script_js::NewGameStart {
+            start_map: 1,
+            rest_entry: 0,
+        },
+        &mut ctx,
+    )?;
+    let object = map_branch.as_object().expect("the scene controller");
+    let error = call_script_method(object, "newGame", &[], &mut ctx)
+        .expect_err("the start-map preparation is not decoded");
     let message = error.to_string();
-    assert!(message.contains("getPointShop"), "{message}");
+    assert!(message.contains("start map 1"), "{message}");
+    assert!(message.contains("scene 3 (BATTLESETUP)"), "{message}");
     assert!(
-        message.contains("SATD-srpgstudio-base-data-lists"),
+        message.contains("SATD-srpgstudio-scene-table"),
         "{message}"
     );
+
+    let rest_branch = crysirror_srpgstudio::script_js::scene_controller(
+        0,
+        crysirror_srpgstudio::script_js::NewGameStart {
+            start_map: 1,
+            rest_entry: 7,
+        },
+        &mut ctx,
+    )?;
+    let object = rest_branch.as_object().expect("the scene controller");
+    let error = call_script_method(object, "newGame", &[], &mut ctx)
+        .expect_err("the rest-area tables are not decoded");
+    let message = error.to_string();
+    assert!(message.contains("+0x37C is 0x7"), "{message}");
+    assert!(message.contains("rest scene (6)"), "{message}");
+    assert!(message.contains("+0x56FA8"), "{message}");
     Ok(())
 }

@@ -195,18 +195,30 @@ open: the list's own section address (the base-data prefix loads and the
 the empty answer's risk on a copy
 whose list carries records, and the three unread member bodies
 (`getCollectionData`, `getCollectionDataFromId`, `exchangeUnit`, which fail by
-name). (2) The five dictionary lists (`getRecollectionEventList`,
-`getCharacterDictionaryList`, `getWordDictionaryList`,
-`getGalleryDictionaryList`, `getMediaDictionaryList`) answer an empty list
-because their tables are not decoded either; `ExtraControl.isLaunchable` then
-skips the title's EXTRA item where the retail data would show it. The class
-loaders that fill these lists (the `0x45CE5A` chain before the project block,
+name). (2) `getPointShop` answers an `IScriptShopData` object whose
+`getShopItemArray`/`getInventoryNumberArray` are empty arrays: the member is
+40 of the interface (vtable entry 48, implementation `0x428D60`), it wraps the
+static class-`0xE1` record `0x5105A0` (ctor `0x47C850`, loader `0x47C8B0`), and
+that record lives in the zero-filled tail of `.data` with only its ctor as a
+writer — the ctor clears `+0x10..+0x38` and copies project `+0x438`/`+0x430`
+into `+0x20`/`+0x24`, so the item and inventory blobs `+0x18`/`+0x1C` stay
+zero on this copy. `getShopLayout` (`0x42D9E0`) and `isShopDisplayable`
+(`0x43E590`) stay named stops. What stays open there: the blobs' element
+conversion (`0x41E940` with class `0x2328`/`0x2329` plus `[0x4C5284]`), the
+layout wrapper, and a copy whose blobs carry data. (3) The five dictionary
+lists (`getRecollectionEventList`, `getCharacterDictionaryList`,
+`getWordDictionaryList`, `getGalleryDictionaryList`,
+`getMediaDictionaryList`) answer an empty list because their tables are not
+decoded either; `ExtraControl.isLaunchable` then skips the title's EXTRA item
+where the retail data would show it. The class loaders that fill these lists
+(the `0x45CE5A` chain before the project block,
 `SATD-srpgstudio-project-config`) are not read.
 
 **Closure evidence.** Anchor the class-201 list's section address (decode the
 byte grammar of the list around it in `0x494160`, or of the `0x494460` chain
 that ends at the project block), read the three unread member bodies, and
-carry a copy whose list has records through one record's fields; then decode
+carry a copy whose list has records through one record's fields; read the
+point-shop blobs' conversion and the layout/displayable bodies; then decode
 the dictionary data classes and delete this entry.
 
 | Date | Change | Remaining scope |
@@ -215,6 +227,7 @@ the dictionary data classes and delete this entry.
 | 2026-12-08 | Located the difficulty data class: dispatch vtable `0x003C`, implementation `0x428530`, loader `0x494160` → `loadDataList(0xC9)` into cell `+0x3C`; class 201's record loader `0x47B960` reads a text and a class-0xCA sub-list, and a test pins the named refusal. | The `IScriptDifficulty` field mapping, the class-201 list's section address, and the dictionary classes. |
 | 2026-12-08 | The scene-table leaf completed the class-0xCA grammar (fixed `0x4747C0` block at tag `0x524`, `0x9C6` id list) and re-ran the record-grammar scan over the whole section: no class-201 record run, so the list answers the empty container (`getCount` 0, `getData`/`getDataFromId` null; test `srpg_base_data_difficulty_list_answers_empty`). The retail title's stop moves to `SceneController.initializeMetaSession`; the section address, the record-carrying-copy risk and the three unread bodies remain. | The class-201 section address, the three unread member bodies, the dictionary classes. |
 | 2026-12-09 | The meta-session leaf answered `initializeMetaSession`, so the title's next stop is this object: `getPointShop` (declared beside `getMapColorList`/`getClearPointType`) now refuses by name (test `srpg_base_data_point_shop_refuses_by_member`) instead of surfacing as a bare script `TypeError`. | The point-shop record table and `getShopItemArray`, plus the list debts above. |
+| 2026-12-09 | The point-shop leaf calibrated the interface's slots (member = vtable entry − 8; `getDifficultyList` 7 → entry 15 confirms it), located `getPointShop` (member 40 → entry 48 → `0x428D60`), decoded its record (class `0xE1`, ctor `0x47C850`, loader `0x47C8B0`) and proved the item/inventory blobs are never written, so the shop answers empty arrays (test `srpg_base_data_point_shop_answers_the_empty_shop`; retail prints `P2A-SHOP items=0 inventory=0`). `getShopLayout`/`isShopDisplayable` remain named stops. | The blobs' element conversion, the layout wrapper, `isShopDisplayable`, plus the list debts above. |
 
 ## SATD-srpgstudio-scene-table
 
@@ -230,9 +243,13 @@ the stock `NewGame` flow calling the controller after the difficulty step.
 now answered behind the title gate (see
 `SATD-srpgstudio-meta-session-tables` for its unread tables). Member 1
 `newGame` (`0x438F80` → `0x416530`) reads `[0x503270]+0x374` into
-`[0x502FB4]+0x56FA4`, sets `+0x56FA8` = 2 when `[0x503270]+0x37C` is non-zero
-and pushes scene 6 (battle setup) or 3 on the scene stack; its scene tables
-are unread, so the member still fails by name. `getSceneBackgroundImage`
+`[0x502FB4]+0x56FA4`, then forks on `[0x503270]+0x37C`: non-zero sets
+`+0x56FA8` = 2 and pushes the rest scene (6); zero prepares the start map
+(`0x418A50` → `0x45A730` over the project map list at `+0xA0` → `0x418E00`)
+and pushes the battle-setup scene (3). Both branches call `0x46EF50(scene,
+-1)`. This copy's project block reads `[0, 0, 1, 0, 0]`, so it takes the map
+branch and the member stops by name at the map record table, before any scene
+push (the native order prepares the map first). `getSceneBackgroundImage`
 answers null (the stock null branch leaves the scroll background empty)
 because the project scene table is not decoded. The tables most likely behind
 it are now recorded: `0x494460`
@@ -246,13 +263,16 @@ scene table is unestablished.
 
 **Closure evidence.** Read `getSceneBackgroundImage`'s implementation, confirm
 or refute the six-`0xD4` mapping, answer the background per scene type, then
-read `newGame`'s scene tables and session start; delete this entry
-when the stock `NewGame` reaches the first scene frame.
+decode the map record table (`getMapList`, project `+0xA0`, records keyed by
+`+8`) and the preparation `0x480260`/`0x480370`/`0x47F270`, and the rest-area
+tables of the `+0x37C` branch; delete this entry when the stock `NewGame`
+reaches the first scene frame.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-08 | Registered while the class-201 leaf left `initializeMetaSession` as the new `NewGame` stop; recorded the `0x494460` table run (six `0xD4` cells at `+0x7C`, their record grammar) as the scene-table candidates. | The `getSceneBackgroundImage` reader, the `initializeMetaSession` session tables. |
 | 2026-12-09 | The meta-session leaf decoded the interface (16 members, type-library order) and answered `initializeMetaSession` behind the title gate; `newGame`'s cells (`+0x374`/`+0x37C` → `+0x56FA4`/`+0x56FA8`, scene 6 or 3) are recorded but unread. | The `getSceneBackgroundImage` reader, `newGame`'s scene tables. |
+| 2026-12-09 | The point-shop leaf decoded `newGame`'s fork and corrected the scene numbers (6 = `SceneType.REST`, 3 = `SceneType.BATTLESETUP`), read the project tail words (this copy `+0x374` = 1, `+0x37C` = 0 → map branch) and named the stop at the map preparation (`0x418A50`, project map list `+0xA0`), so the member no longer refuses for an unnamed reason (test `srpg_scene_controller_new_game_names_the_branch_the_project_selects`). | The map record table and its preparation chain, the rest-scene branch, the `getSceneBackgroundImage` reader. |
 
 ## SATD-srpgstudio-meta-session-tables
 
