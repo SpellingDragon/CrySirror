@@ -1017,6 +1017,10 @@ pub enum SystemValue {
     /// variable against the strings `"1"` and `"0"`
     /// (`system/adv/func.lua:99-108`, `system/adv/adv.lua:377-387`).
     Flag,
+    /// Seconds since the Unix epoch from the host's civil clock, stored in
+    /// decimal. The native branch calls the CRT clock, which the host serves
+    /// on a worker, so the answer is a pending dependency, not a local read.
+    UnixSeconds,
 }
 
 /// One established `system=` subquery, with the handler address that proves it.
@@ -1033,6 +1037,13 @@ pub enum SystemValue {
 ///   `CMainWindow@artemis`) resolves to `0x126b90` (`mov al, [ecx+0x5c]; ret`),
 ///   the flag the same vtable's `+0x50` (0x1f32f0) toggles with `WS_POPUP` and
 ///   `SetWindowPos` in the `exec command="fullscreen"` path.
+/// * `unixtime` — compare 0x17a852 (`edx = 0x3df048`), then the branch calls
+///   the CRT clock `0x21d160` (no argument, through `_time32` at 0x2cbc93)
+///   and stores the decimal seconds under `name` through the variable table's
+///   vtable `+0x10` writer (0x17a88f..0x17a8a3). `system="date"` is the
+///   neighbouring query (compare 0x17a4af against 0x3df040): it fills
+///   `name.year`/`.month`/`.day`/`.hour`/`.minute`/`.second` through the same
+///   CRT conversion (0x61d170) and stays Open.
 ///
 /// Any `system=` value outside this table stays Open: the handler's remaining
 /// comparisons are not part of this contract and must not be answered by guess.
@@ -1041,6 +1052,7 @@ pub const SYSTEM_QUERIES: &[SystemQuery] = &[
     SystemQuery { key: "screen_width", compare: 0x17a94b, value: SystemValue::Integer },
     SystemQuery { key: "screen_height", compare: 0x17a9be, value: SystemValue::Integer },
     SystemQuery { key: "fullscreen", compare: 0x17aa31, value: SystemValue::Flag },
+    SystemQuery { key: "unixtime", compare: 0x17a852, value: SystemValue::UnixSeconds },
 ];
 
 /// One row of [`SYSTEM_QUERIES`].

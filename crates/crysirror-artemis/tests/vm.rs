@@ -21,8 +21,9 @@ use crysirror_core::image_processing::{ImageJob, ImageProcess, ImageProcessState
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
     AudioPreparation, AudioPreparePhase, AudioRequest, AudioResourceHandle,
-    AudioResourcePreparation, ClientStorage, EncodedAudio, FileSystem, FontHandle, FontInfo,
-    FontJob, FontLibrary, FontLoadSource, FontLoadSpec, FontLoadState, HostServices, UploadedImage,
+    AudioResourcePreparation, CivilTime, CivilTimeQuery, CivilTimeState, ClientStorage,
+    EncodedAudio, FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSource,
+    FontLoadSpec, FontLoadState, HostServices, UploadedImage,
 };
 use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
@@ -230,6 +231,10 @@ struct Host {
     save: SaveStore,
     /// `false` makes `storage` refuse, proving the save failure is named.
     has_storage: bool,
+    /// The civil instant the host clock worker answers (`None` = a host that
+    /// does not publish one). The first poll is Pending so the test can see
+    /// the tag hold the stream.
+    civil_ms: Option<i64>,
     /// Milliseconds added to the virtual clock after every `now_ms` sample.
     ///
     /// The fixed host (`host()`) keeps `0`, so a deadline never passes and a
@@ -240,6 +245,37 @@ struct Host {
     /// The virtual clock in milliseconds; `NOW` until a step advances it.
     clock: std::cell::Cell<u64>,
 }
+
+/// The host clock worker the `var system="unixtime"` tag samples.
+///
+/// The first poll answers Pending, so a test can observe the tag holding the
+/// stream; the second answers the configured instant. `None` mirrors a host
+/// that publishes no civil clock (the shared default is Unsupported).
+struct HostClock {
+    client: ClientId,
+    unix_ms: i64,
+    polls: u32,
+}
+
+impl CivilTimeQuery for HostClock {
+    fn client(&self) -> ClientId {
+        self.client
+    }
+    fn poll(&mut self) -> crysirror_core::Result<CivilTimeState> {
+        self.polls += 1;
+        if self.polls == 1 {
+            return Ok(CivilTimeState::Pending);
+        }
+        let time = CivilTime::from_unix_ms(self.client, self.unix_ms, 0)
+            .expect("the test instant is representable");
+        Ok(CivilTimeState::Ready(time))
+    }
+}
+
+/// The instant the test host answers `system="unixtime"` with:
+/// 2026-12-09T00:00:00Z, whose Unix seconds are the one assertion below.
+const CIVIL_MS: i64 = 1_796_774_400_000;
+const CIVIL_SECONDS: &str = "1796774400";
 
 impl FileSystem for Host {
     fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
@@ -294,6 +330,22 @@ impl HostServices for Host {
 
     fn window_fullscreen(&self, _: ClientId) -> crysirror_core::Result<Option<bool>> {
         Ok(self.fullscreen)
+    }
+
+    fn begin_civil_time(
+        &mut self,
+        client: ClientId,
+    ) -> crysirror_core::Result<Box<dyn CivilTimeQuery>> {
+        assert_eq!(client, CLIENT);
+        let Some(unix_ms) = self.civil_ms else {
+            return Err(crysirror_core::Error::Unsupported("test civil clock"));
+        };
+        self.log.record("begin_civil_time");
+        Ok(Box::new(HostClock {
+            client,
+            unix_ms,
+            polls: 0,
+        }))
     }
 
     fn upload_encoded_image(
@@ -472,6 +524,7 @@ fn host() -> Host {
         fullscreen: Some(false),
         save: SaveStore::default(),
         has_storage: true,
+        civil_ms: Some(CIVIL_MS),
         step_ms: std::cell::Cell::new(0),
         clock: std::cell::Cell::new(NOW),
     }
@@ -4646,6 +4699,88 @@ fn artemis_anime_misses_are_native_noops_and_animedel_erases() {
     assert!(
         machine.animation("a").is_none(),
         "`animedel` kept the timeline it shares `lydel`'s id with"
+    );
+}
+
+/// `var system="unixtime"` (handler RVA 0x178380; compare 0x17a852 against the
+/// literal `unixtime`, 0x3df048) answers the host civil clock as decimal
+/// seconds. The native body calls the CRT clock and writes the answer inside
+/// the tag (0x17a88f..0x17a8a3); the shared sample is a worker dependency, so
+/// the tag holds the stream and the following `e:var` reads the sampled
+/// instant, never the `data="0"` seed `get_unixtime` writes first
+/// (`system/adv/func.lua:164-168`).
+#[test]
+fn artemis_var_unixtime_samples_the_host_civil_clock() {
+    const SCRIPT: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function capture() seen = e:var(\"t.unixtime\") end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[var name=\"t.unixtime\" system=\"unixtime\"]\n\
+[calllua function=\"capture\"]\n\
+[wt]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(SCRIPT);
+    let mut host = ticking_host(16);
+    let first = machine
+        .step(&mut host, Default::default(), 4096)
+        .expect("the var tag dispatches");
+    assert!(
+        matches!(first, VmYield::WaitUntil(_)),
+        "the host clock sample did not hold the stream: {first:?}"
+    );
+    assert!(
+        matches!(machine.global("seen"), crysirror_lua::Value::Nil),
+        "the stream ran past the tag before the host answered"
+    );
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    match machine.global("seen") {
+        crysirror_lua::Value::Str(bytes) => assert_eq!(
+            &bytes[..],
+            CIVIL_SECONDS.as_bytes(),
+            "the variable does not carry the sampled instant"
+        ),
+        other => panic!("`capture` read {other:?}, not the unixtime string"),
+    }
+}
+
+/// A host that publishes no civil clock is a named failure, not a zero: the
+/// shared default of `HostServices::begin_civil_time` is Unsupported and the
+/// tag reports its own location, the query and the handler RVA.
+#[test]
+fn artemis_var_unixtime_fails_when_the_host_publishes_no_civil_clock() {
+    const SCRIPT: &str = "*top\n\
+[lua]\nfunction boot(engine) e = engine end\n[/lua]\n\
+[calllua function=\"boot\"]\n\
+[var name=\"t.unixtime\" system=\"unixtime\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(SCRIPT);
+    let mut host = Host {
+        civil_ms: None,
+        ..host()
+    };
+    let mut stop = String::new();
+    for _ in 0..8 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(_) => {}
+            Err(error) => {
+                stop = format!("{error:#}");
+                break;
+            }
+        }
+    }
+    assert!(
+        stop.contains("`system=\"unixtime\"` needs the host civil clock"),
+        "the failure does not name the query: {stop}"
+    );
+    assert!(
+        stop.contains("handler 0x"),
+        "the failure does not name the handler: {stop}"
+    );
+    assert!(
+        stop.contains("test civil clock"),
+        "the host's own refusal is not carried: {stop}"
     );
 }
 

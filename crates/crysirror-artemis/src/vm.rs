@@ -49,8 +49,9 @@ use crate::script::{self, Item, ItemKind, Script};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
-    buttons, AudioParameters, AudioPreparePhase, AudioRequest, ClientStorage, EncodedAudio,
-    FontJob, FontLoadSource, FontLoadSpec, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT,
+    buttons, AudioParameters, AudioPreparePhase, AudioRequest, CivilTimeQuery, CivilTimeState,
+    ClientStorage, EncodedAudio, FontJob, FontLoadSource, FontLoadSpec, HostServices, InputFrame,
+    SIMPLE_TEXT_LAYOUT,
 };
 use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode};
 use crysirror_core::vm::VmYield;
@@ -627,9 +628,21 @@ const TWEEN_PARAMS: [&str; 6] = ["alpha", "left", "top", "xscale", "yscale", "ro
 /// the `lyevent` row accepts the wrapper's sibling keys; `zoom` is the one
 /// caller key with no [`TWEEN_PARAMS`] spelling — the wrapper turns it into two
 /// tags, `xscale` then `yscale` (`system/adv/image.lua:486-488`).
+///
+/// `handler`, `file`, `label` and `function` are the completion callback the
+/// native body captures: 0x16e828..0x16e8a6 checks whether any of `file`
+/// (0x3d8a68), `label` (0x3de200) or `handler` (0x3de208) is present, stores
+/// the answer in the flag byte `[ebp-0xb1]` (0 at 0x16e89b, 1 at 0x16e8a6)
+/// and, when set, builds the deferred command object
+/// (`0x589b10` → `0x589d10` → `0x57fad0` at 0x16e8eb..0x16e920). The
+/// framework's wrapper spells them `handler='calllua'`,
+/// `["function"]='notify_wait'`, `sys=true`
+/// (`system/adv/system.lua:205,217`), and its `call_lua` helper is the same
+/// tag shape (`system/adv/system.lua:221-226`), so the `handler` value is the
+/// tag name the completion dispatches and the rest are that tag's own keys.
 const TWEEN_ATTRIBUTES: &[&str] = &[
     "id", "param", "from", "to", "time", "msec", "delay", "ease", "sys", "event", "x", "y",
-    "alpha", "rotate", "xscale", "yscale", "zoom",
+    "alpha", "rotate", "xscale", "yscale", "zoom", "handler", "file", "label", "function",
 ];
 
 /// The easing curves a tween can select.
@@ -687,6 +700,26 @@ struct Tween {
     time: u64,
     /// Shaping curve (`ease`).
     ease: TweenEase,
+    /// The command the native completion dispatches, if the record carried a
+    /// `handler` (see [`TWEEN_ATTRIBUTES`]).
+    completion: Option<TweenCompletion>,
+}
+
+/// The deferred tag one `lytween` record dispatches when it finishes.
+///
+/// The native body captures a command object when any of `file`/`label`/
+/// `handler` is present (0x16e828..0x16e920); the framework's wrapper fills it
+/// with `handler='calllua'` and `["function"]=<body>`
+/// (`system/adv/system.lua:205,217`). The adapter keeps the handler as the
+/// dispatched tag name and the callback keys as its attributes, so the run
+/// goes through the same dispatcher every other tag uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TweenCompletion {
+    /// The tag name (`handler`).
+    handler: String,
+    /// The keys that belong to the dispatched tag: `file`, `label`,
+    /// `function` and `sys`.
+    attrs: Vec<(String, Option<Vec<u8>>)>,
 }
 
 impl Tween {
@@ -951,6 +984,21 @@ struct PendingAudio {
     /// `SetPan` is a no-op without a playing voice, so it is submitted once the
     /// publication is ready, matching the native play-then-pan order.
     deferred_pan: Option<(f32, f32)>,
+}
+
+/// One `var system="unixtime"` answer still on the host clock worker.
+///
+/// The native body (0x17a88f) reads the CRT clock and writes the decimal
+/// seconds before it returns. The host serves civil time on a worker, so the
+/// tag leaves this record behind and the stream is held until the answer
+/// lands; [`Machine::poll_pending_variable`] writes it, so the value exists
+/// before any later stream item runs.
+struct PendingVariable {
+    /// The `name` attribute the answer is stored under.
+    name: String,
+    /// The tag's source location, for a failed sample.
+    origin: String,
+    query: Box<dyn CivilTimeQuery>,
 }
 
 /// One `scetween` transition track (`mode="add"`).
@@ -1367,6 +1415,9 @@ pub struct Machine {
     caption: String,
     pending_audio: Vec<PendingAudio>,
     pending_fonts: Vec<(FontJob, String)>,
+    /// A `var system="unixtime"` answer the host civil clock has not produced
+    /// yet (`host_map::SystemValue::UnixSeconds`).
+    pending_variable: Option<PendingVariable>,
     fonts: BTreeMap<String, String>,
     /// Label of the executing item, used in failure locations.
     label: String,
@@ -1453,6 +1504,7 @@ impl Machine {
             caption: String::new(),
             pending_audio: Vec::new(),
             pending_fonts: Vec::new(),
+            pending_variable: None,
             fonts: BTreeMap::new(),
             label: "first".to_string(),
             item_index: 0,
@@ -1678,7 +1730,9 @@ impl Machine {
         // or engaged in a clock wait — which is exactly the `title_windows`
         // shape, where `systween` tags are followed by `[wait]` and the
         // animation has to run during the wait (`ui.asb` items 181-197).
-        self.advance_tweens(host)?;
+        if let Some(yielded) = self.advance_tweens(host)? {
+            return Ok(yielded);
+        }
         // The engine's frame tick fires the registered `onEnterFrame`
         // callback once per tick (`0x14f68c`); `step` is that tick here, so
         // the fire sits between sampling the frame and driving the stream.
@@ -1686,6 +1740,7 @@ impl Machine {
         self.drain_host_requests()?;
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
+        self.poll_pending_variable()?;
         // Input is pumped before the `halted` return for the same reason the
         // frame services are: status 3 parks the stream, not the engine, and a
         // registered `lyevent`/`setonpush` handler is what takes the stream off
@@ -1732,6 +1787,13 @@ impl Machine {
             } else {
                 return Ok(VmYield::WaitUntil(wait.deadline));
             }
+        }
+        // A host clock sample a `var system="unixtime"` tag started is still
+        // on the worker: the native body writes the answer before the next
+        // item runs, so the stream waits at this frame boundary instead of
+        // reading a variable that has no value yet.
+        if self.pending_variable.is_some() {
+            return Ok(VmYield::WaitUntil(self.now));
         }
         let mut used = 0u32;
         loop {
@@ -2382,7 +2444,14 @@ impl Machine {
             }
             "var" => {
                 self.set_variable(host, &tag)?;
-                Ok(None)
+                // The native handler answers `system="unixtime"` inside the
+                // call (0x17a88f); a host clock sample is a worker dependency,
+                // so the tag holds the stream at a frame boundary until the
+                // answer lands (poll_pending_variable).
+                Ok(self
+                    .pending_variable
+                    .is_some()
+                    .then_some(VmYield::WaitUntil(self.now)))
             }
             "chgmsg" | "/chgmsg" => {
                 self.select_message_layer(&tag)?;
@@ -2947,6 +3016,46 @@ impl Machine {
                 tag.origin()
             ),
         };
+        // The completion command is captured from the same record: the body
+        // checks `file` (0x3d8a68), `label` (0x3de200) and `handler`
+        // (0x3de208) at 0x16e828..0x16e8a6 and, when one is set, builds the
+        // deferred tag at 0x16e8eb..0x16e920. The tag name is the wrapper's
+        // `handler='calllua'` (`system/adv/system.lua:205,217`), so the
+        // callback cannot dispatch without it.
+        let completion = match tag.attr("handler") {
+            Some(handler) => {
+                ensure!(
+                    !handler.is_empty(),
+                    "{}: tag `lytween`: `handler` is empty; the native body stores the tag name \
+                     the completion dispatches (0x3de208) and an empty one resolves no handler",
+                    tag.origin()
+                );
+                let mut attrs = Vec::new();
+                for key in ["file", "label", "function", "sys"] {
+                    if let Some(value) = tag.attr_bytes(key) {
+                        attrs.push((key.to_string(), Some(value.to_vec())));
+                    }
+                }
+                Some(TweenCompletion {
+                    handler: handler.into_owned(),
+                    attrs,
+                })
+            }
+            None => {
+                for key in ["file", "label", "function"] {
+                    ensure!(
+                        tag.attr(key).is_none(),
+                        "{}: tag `lytween`: `{key}` names a completion callback but the record \
+                         has no `handler` to dispatch it through; the native body captures the \
+                         command when any of `file`/`label`/`handler` is present \
+                         (0x16e828..0x16e8a6), and only the wrapper's `handler='calllua'` \
+                         supplies the tag name (SATD-artemis-tween-completion)",
+                        tag.origin()
+                    );
+                }
+                None
+            }
+        };
         self.tweens.push(Tween {
             id,
             param,
@@ -2956,6 +3065,7 @@ impl Machine {
             delay: delay as u64,
             time: time as u64,
             ease,
+            completion,
         });
         Ok(())
     }
@@ -2988,10 +3098,12 @@ impl Machine {
     /// Each sampled value is published the way the animation's own completion
     /// does it: the native body synthesises a `lyprop` for the layer (the
     /// literal at 0x16e969) and dispatches it, so the sheet write, the sprite
-    /// tint and the shared `PutVisual` all go through one path.
-    fn advance_tweens(&mut self, host: &mut dyn HostServices) -> Result<()> {
+    /// tint and the shared `PutVisual` all go through one path. A record that
+    /// captured a completion command dispatches it once, on the frame the
+    /// interpolation reaches its end (0x16e8eb..0x16e920).
+    fn advance_tweens(&mut self, host: &mut dyn HostServices) -> Result<Option<VmYield>> {
         if self.tweens.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let now = self.now;
         // The list is cloned before the writes: publishing a value is a
@@ -3017,13 +3129,31 @@ impl Machine {
             };
             self.apply_layer_properties(host, &tag)?;
             if done {
-                finished.push(index);
+                finished.push((index, tween));
             }
         }
-        for index in finished.into_iter().rev() {
-            self.tweens.remove(index);
+        // The records retire before their completions dispatch, so a callback
+        // that starts or deletes an animation sees the finished one gone.
+        for (index, _) in finished.iter().rev() {
+            self.tweens.remove(*index);
         }
-        Ok(())
+        for (_, tween) in finished {
+            let Some(completion) = tween.completion else {
+                continue;
+            };
+            let tag = Tag {
+                name: completion.handler,
+                attrs: completion.attrs,
+                source: format!("lytween `{}` completion", tween.param),
+                line: None,
+                index: self.queued_index,
+                label: self.label.clone(),
+            };
+            if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
+                return Ok(Some(yielded));
+            }
+        }
+        Ok(None)
     }
 
     /// Runs the input pump: layer hits, then the `setonpush` records.
@@ -3745,7 +3875,9 @@ impl Machine {
     /// attribute stores its value; a `system` attribute stores the answer of
     /// one query listed in [`host_map::SYSTEM_QUERIES`], whose comparison and
     /// value come from the handler body. Any other query fails visibly with its
-    /// key and the handler RVA instead of inventing a value.
+    /// key and the handler RVA instead of inventing a value. `unixtime` is the
+    /// one query the host answers asynchronously: the sample starts here and
+    /// [`Machine::poll_pending_variable`] writes it before the stream moves.
     fn set_variable(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(&["name", "data", "system", "id"])?;
         let name = tag.required_attr("name")?.to_string();
@@ -3763,13 +3895,40 @@ impl Machine {
         let Some(entry) = host_map::system_query(&query) else {
             bail!(
                 "{}: tag `var`: `system=\"{query}\"` is Open: only `os`, `screen_width`, \
-                 `screen_height` and `fullscreen` are established system queries \
+                 `screen_height`, `fullscreen` and `unixtime` are established system queries \
                  (handler {:#x})",
                 tag.origin(),
                 host_map::VAR_HANDLER
             )
         };
         let value = match entry.value {
+            host_map::SystemValue::UnixSeconds => {
+                // The native branch (0x17a88f) reads the CRT clock and writes
+                // the decimal seconds in the same call. The shared clock is a
+                // host worker dependency, so the answer is pending: the tag
+                // starts the sample and the stream is held until it lands.
+                ensure!(
+                    self.pending_variable.is_none(),
+                    "{}: tag `var`: an earlier `system=\"unixtime\"` sample is still \
+                     pending; the native handler reads the clock synchronously (0x21d160) \
+                     and cannot overlap two answers",
+                    tag.origin()
+                );
+                let clock = host.begin_civil_time(self.client).with_context(|| {
+                    format!(
+                        "{}: tag `var`: `system=\"unixtime\"` needs the host civil clock \
+                         (handler {:#x})",
+                        tag.origin(),
+                        host_map::VAR_HANDLER
+                    )
+                })?;
+                self.pending_variable = Some(PendingVariable {
+                    name,
+                    origin: tag.origin(),
+                    query: clock,
+                });
+                return Ok(());
+            }
             host_map::SystemValue::Text(text) => text.to_string(),
             host_map::SystemValue::Integer => match query.as_ref() {
                 "screen_width" => self.boot.canvas[0].to_string(),
@@ -5227,6 +5386,33 @@ impl Machine {
             }
         }
         Ok(())
+    }
+
+    /// Applies a `var system="unixtime"` answer once the host clock worker
+    /// produced it. The native body reads the clock synchronously
+    /// (0x17a88f → 0x21d160) and writes the decimal seconds under `name`
+    /// (`vtable+0x10` at 0x17a8a3); the shared sample is a worker dependency,
+    /// so the write moves here and the step holds the stream until it lands.
+    fn poll_pending_variable(&mut self) -> Result<()> {
+        let Some(mut pending) = self.pending_variable.take() else {
+            return Ok(());
+        };
+        match pending.query.poll()? {
+            CivilTimeState::Pending => {
+                self.pending_variable = Some(pending);
+                Ok(())
+            }
+            CivilTimeState::Failed(error) => bail!(
+                "{}: tag `var`: `system=\"unixtime\"` is unavailable: the host civil \
+                 clock failed ({error})",
+                pending.origin
+            ),
+            CivilTimeState::Ready(time) => {
+                self.bindings
+                    .set_variable(&pending.name, time.unix_ms.div_euclid(1000).to_string());
+                Ok(())
+            }
+        }
     }
 
     /// The command table a `tags.<name>` handler receives.
