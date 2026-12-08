@@ -24,8 +24,9 @@
 //! to the record's `+8`) and the class's `load` (vtable slot 2). The class-`0x190`
 //! record is the `0x320`-byte object of factory case `0x48D7D7` (ctor `0x47F270`,
 //! vtable `0x4E1350`), and `0x47FA80` reads, in order: `+0x20` width, `+0x24`
-//! height, `+0x28` region count with `count*8` bytes into `+0x30`, `+0x2C`,
-//! `+0x1E0`, `+0x1C0`, `+0x1C4`, `+0x1C8` (tag `>= 0x406`), `+0x1CC`/`+0x1D0`
+//! height, `+0x28` sortie-position count with `count*8` bytes into `+0x30`,
+//! `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`, `+0x1C8` (tag `>= 0x406`),
+//! `+0x1CC`/`+0x1D0`
 //! (tag `>= 0x43D`), `+0x1D8`/`+0x1DC`, `0x38` bytes at `+0x1E8`, then
 //! `width*height*4` bytes twice (the cell arrays at `+0x220`/`+0x224`), two texts
 //! `+0x28C`/`+0x290`, the words `+0x10`/`+0x14`, the name `+0x18`, the
@@ -102,6 +103,11 @@ use crate::event::DataSection;
 /// not retain (the list itself, every record and every class, walks complete).
 pub const SATD_MAP_LIST: &str = "SATD-srpgstudio-map-list";
 
+/// Debt id: the `IScriptMapData` members whose cells or lists this port has
+/// not decoded (the wrapper `0x4DEFF8`; see `script_js::MAP_INFO_ANSWERED` for
+/// the members that answer from the record).
+pub const SATD_MAP_INFO: &str = "SATD-srpgstudio-map-info";
+
 /// The class of the map list (`0x494CF8`).
 pub const MAP_CLASS: u32 = 0x190;
 /// The class of the two one-text sub-lists (`0x47FD05..0x47FD24`).
@@ -127,9 +133,10 @@ pub const CONDITION_COUNT_TAG: u32 = 0x4FD;
 const MAX_RECORDS: u32 = 1 << 16;
 /// Upper bound on one text (`0x48EFD0` reads a byte length and copies it).
 const MAX_TEXT_BYTES: u32 = 1 << 16;
-/// The region block is `count*8` bytes copied into `+0x30` (`0x47FAB8`: the
-/// copy is `0x49F770`, destination `+0x30`, length `count*8`); the next fixed
-/// field the loader reads is `+0x1E0`, so at most `(0x1E0-0x30)/8` fit.
+/// The sortie-position block is `count*8` bytes copied into `+0x30`
+/// (`0x47FAB8`: the copy is `0x49F770`, destination `+0x30`, length
+/// `count*8`); the next fixed field the loader reads is `+0x1E0`, so at most
+/// `(0x1E0-0x30)/8` fit.
 const MAX_REGIONS: u32 = ((0x1E0 - 0x30) / 8) as u32;
 /// Upper bound on one map's cell count, so a corrupt width/height fails first.
 const MAX_CELLS: u32 = 1 << 24;
@@ -163,9 +170,24 @@ pub struct MapRecord {
     pub width: u32,
     /// `+0x24`.
     pub height: u32,
-    /// `+0x28`: the count of the `+0x30` region pairs.
-    pub regions: u32,
-    /// `+0x28C`: the tile text (`南中学校前` on record 2).
+    /// `+0x28`: the count of the `+0x30` sortie positions; the script
+    /// interface answers it as `getSortieMaxCount` (`0x42DB60`).
+    pub sortie_max: u32,
+    /// The `+0x30` pairs, `sortie_max` of them (`x`, `y`); `getSortiePosX`/
+    /// `getSortiePosY` (`0x43EEA0`/`0x43EEF0`) answer `[+0x30 + i*8]` and its
+    /// second word, `-1` for an index outside `0..sortie_max`.
+    pub sortie_positions: Vec<(u32, u32)>,
+    /// `+0x2C`; `getChapterNumber` (`0x42F6F0`).
+    pub chapter: u32,
+    /// `+0x1C0`; `isBattleSetupScreenDisplayable` (`0x43F820`) answers
+    /// `+0x1C0 != 0`.
+    pub battle_setup_displayable: u32,
+    /// `+0x1C4`; `getMapType` (`0x43F800`).
+    pub map_type: u32,
+    /// `+0x1C8`; `isMapScroll` (`0x43F840`) answers `+0x1C8 != 0`.
+    pub map_scroll: u32,
+    /// `+0x28C`: the tile text (`南中学校前` on record 2); the script interface
+    /// answers it as `getMapName` (`0x43ECF0`, the localization-on branch).
     pub tile_text: String,
     /// `+0x290`.
     pub tile_note: String,
@@ -269,17 +291,22 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     let index = cursor.word("record index")?;
     let width = cursor.word("map width")?;
     let height = cursor.word("map height")?;
-    let regions = cursor.word("map region count")?;
+    let sortie_max = cursor.word("map sortie position count +0x28")?;
     if width == 0 || height == 0 {
         bail!("record {index} declares a {width}x{height} map");
     }
-    if regions > MAX_REGIONS {
+    if sortie_max > MAX_REGIONS {
         bail!(
-            "record {index} declares {regions} region pairs; the loader copies count*8 bytes \
-             into +0x30 and the next fixed field is +0x1E0, so at most {MAX_REGIONS} fit"
+            "record {index} declares {sortie_max} sortie positions; the loader copies count*8 \
+             bytes into +0x30 and the next fixed field is +0x1E0, so at most {MAX_REGIONS} fit"
         );
     }
-    cursor.take(regions as usize * 8, "region block")?;
+    let mut sortie_positions = Vec::with_capacity(sortie_max as usize);
+    for slot in 0..sortie_max {
+        let x = cursor.word(&format!("sortie position {slot} x +0x30"))?;
+        let y = cursor.word(&format!("sortie position {slot} y +0x34"))?;
+        sortie_positions.push((x, y));
+    }
     let cells = width
         .checked_mul(height)
         .filter(|cells| *cells <= MAX_CELLS)
@@ -288,7 +315,10 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         })?;
     // `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`; the last one's advance is the
     // `0x47FB21..0x47FB2A` block, so the run is exactly 16 bytes.
-    cursor.take(16, "record words +0x2C..+0x1C4")?;
+    let chapter = cursor.word("record word +0x2C")?;
+    cursor.word("record word +0x1E0")?;
+    let battle_setup_displayable = cursor.word("record word +0x1C0")?;
+    let map_type = cursor.word("record word +0x1C4")?;
     if cursor.tag < MAP_EDITOR_TAG {
         bail!(
             "record {index} is read at container tag {:#x}; below {MAP_EDITOR_TAG:#x} the loader \
@@ -297,8 +327,9 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
             cursor.tag
         );
     }
+    let mut map_scroll = 0u32;
     if cursor.tag >= MAP_FLAG_TAG {
-        cursor.word("record word +0x1C8")?;
+        map_scroll = cursor.word("record word +0x1C8")?;
     }
     if cursor.tag >= MAP_PAIR_TAG {
         cursor.word("record word +0x1CC")?;
@@ -366,7 +397,12 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         index,
         width,
         height,
-        regions,
+        sortie_max,
+        sortie_positions,
+        chapter,
+        battle_setup_displayable,
+        map_type,
+        map_scroll,
         tile_text: tile_text.trim_end_matches('\0').to_string(),
         tile_note: tile_note.trim_end_matches('\0').to_string(),
         kind,
@@ -1807,7 +1843,7 @@ mod tests {
     /// One map record with `2x3` cells and the given sub-list counts. A non-zero
     /// class-`0` count appends one placement record carrying `events`.
     fn one_record(name: &str, sub_lists: [u32; 6], events: &[u8]) -> Vec<u8> {
-        let mut body = words(&[1, 149, 2, 3, 5]); // count, index, width, height, regions
+        let mut body = words(&[1, 149, 2, 3, 5]); // count, index, width, height, sortie positions
         body.extend_from_slice(&[0u8; 5 * 8]); // +0x30
         body.extend_from_slice(&[0u8; 16]); // +0x2C, +0x1E0, +0x1C0, +0x1C4
         body.extend_from_slice(&words(&[0])); // +0x1C8

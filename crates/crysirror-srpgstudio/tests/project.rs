@@ -392,9 +392,10 @@ fn srpg_project_text_surface_real_copy_lists_keys() -> anyhow::Result<()> {
 /// FNV-1a over one record's measured fields, in walk order.
 ///
 /// The digest is the whole-list alignment pin: every record's index, size,
-/// region count, end offset and name enter it, so a port that drifts by one
-/// byte anywhere in the 169-record walk changes it. The expected value comes
-/// from the independent Python walk (`walk28.py` in
+/// the `+0x28` count (the sortie-position count; the earlier walk called it
+/// the region count, the bytes are the same), end offset and name enter it, so
+/// a port that drifts by one byte anywhere in the 169-record walk changes it.
+/// The expected value comes from the independent Python walk (`walk28.py` in
 /// `~/.pc2android/analysis/residue`, which reads the same decrypted section).
 fn map_record_digest(records: &[crysirror_srpgstudio::map_list::MapRecord]) -> u64 {
     let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
@@ -408,7 +409,7 @@ fn map_record_digest(records: &[crysirror_srpgstudio::map_list::MapRecord]) -> u
         eat(&record.index.to_le_bytes());
         eat(&record.width.to_le_bytes());
         eat(&record.height.to_le_bytes());
-        eat(&record.regions.to_le_bytes());
+        eat(&record.sortie_max.to_le_bytes());
         eat(&(record.end as u64).to_le_bytes());
         eat(record.name.as_bytes());
         eat(&[0]);
@@ -442,7 +443,7 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
             record.index,
             record.width,
             record.height,
-            record.regions,
+            record.sortie_max,
             record.name
         );
         start = record.end;
@@ -481,7 +482,7 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         (first.width, first.height) == (20, 15),
         "record 1 is 20x15"
     );
-    anyhow::ensure!(first.regions == 5, "record 1 carries 5 region pairs");
+    anyhow::ensure!(first.sortie_max == 5, "record 1 carries 5 sortie positions");
     anyhow::ensure!(first.name == "新規マップ", "record 1's name is the default");
     anyhow::ensure!(
         first.end == 0x136C,
@@ -518,7 +519,7 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         last.width,
         last.height
     );
-    anyhow::ensure!(last.regions == 5, "record 169 carries 5 region pairs");
+    anyhow::ensure!(last.sortie_max == 5, "record 169 carries 5 sortie positions");
     anyhow::ensure!(
         last.name == "明日に架かる橋",
         "record 169's name is 明日に架かる橋: {}",

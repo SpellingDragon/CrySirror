@@ -1181,7 +1181,12 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 index: 149,
                 width: 20,
                 height: 15,
-                regions: 5,
+                sortie_max: 5,
+                sortie_positions: vec![],
+                chapter: 1,
+                battle_setup_displayable: 1,
+                map_type: 0,
+                map_scroll: 1,
                 tile_text: String::new(),
                 tile_note: String::new(),
                 kind: 0,
@@ -1195,7 +1200,12 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 index: 90,
                 width: 26,
                 height: 22,
-                regions: 0,
+                sortie_max: 0,
+                sortie_positions: vec![],
+                chapter: 2,
+                battle_setup_displayable: 0,
+                map_type: 1,
+                map_scroll: 0,
                 tile_text: "南中学校前".to_string(),
                 tile_note: String::new(),
                 kind: 0,
@@ -1333,15 +1343,14 @@ fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyh
 }
 
 #[test]
-fn srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads() -> anyhow::Result<()> {
+fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() -> anyhow::Result<()> {
     // `session.getCurrentMapInfo()` answers null before `newGame` installs a
     // map (the stock `CurrentMap.prepareMap` null branch), and after the
-    // install it answers the map-info object: every member fails by name,
-    // because the `0x320`-byte map object's script interface is not decoded.
-    // The message names the record and the BATTLESETUP first frame's reads.
+    // install it answers the map-info object built over the `0x320`-byte map
+    // record: each member answers the record cell its native getter reads, and
+    // a member whose cell or list is not decoded still fails by name.
     let mut ctx = Context::default();
-    let value =
-        crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
     assert!(map.is_null(), "no map is installed yet: {map:?}");
@@ -1350,7 +1359,12 @@ fn srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads() -> an
         index: 1,
         width: 20,
         height: 15,
-        regions: 5,
+        sortie_max: 2,
+        sortie_positions: vec![(3, 4), (5, 6)],
+        chapter: 1,
+        battle_setup_displayable: 0,
+        map_type: 0,
+        map_scroll: 0,
         tile_text: String::new(),
         tile_note: String::new(),
         kind: 0,
@@ -1364,42 +1378,80 @@ fn srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads() -> an
     let session = value.as_object().expect("the session object");
     let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
     let map = map.as_object().expect("the installed map answers an object");
-    let error = call_script_method(map, "getMapWidth", &[], &mut ctx)
-        .expect_err("the map object's interface is not decoded");
-    let message = error.to_string();
-    assert!(message.contains("IScriptMapInfo.getMapWidth"), "{message}");
-    assert!(message.contains("record index 1"), "{message}");
-    assert!(message.contains("20x15"), "{message}");
-    assert!(message.contains("SATD-srpgstudio-scene-table"), "{message}");
-    assert!(message.contains("BATTLESETUP"), "{message}");
 
-    // The whole member face the BATTLESETUP entry and its first frames read:
-    // `CurrentMap.prepareMap` asks for the size, `_moveBeforeSetup` /
-    // `AutoScrollFlowEntry._isContinue` / `SortieSetting` ask for the two
-    // flags, and the unit/player tables ask for the id, the name and the force
-    // sortie count. None of them may answer a zero: the interface is one table,
-    // so the refusal is the same for every member and names the record.
-    for member in [
-        "getMapWidth",
-        "getMapHeight",
-        "isBattleSetupScreenDisplayable",
-        "isMapScroll",
-        "getId",
-        "getName",
-        "getForceSortieCount",
-        // A member outside the measured call sites refuses through the same
-        // trap, so no unlisted name can silently answer `undefined`.
-        "getNoSuchMapMember",
+    // `CurrentMap.prepareMap` bounds the division area by the two size cells
+    // (`singleton\singleton-currentmap.js:15/16`), and `0x445B50` bounds a chip
+    // index by `[+0x24]*[+0x20]`: the answered numbers are the record's own
+    // `+0x20`/`+0x24`, not a copy this port keeps beside them.
+    let width = call_script_method(map, "getMapWidth", &[], &mut ctx)?;
+    assert_eq!(width.as_number(), Some(20.0), "{width:?}");
+    let height = call_script_method(map, "getMapHeight", &[], &mut ctx)?;
+    assert_eq!(height.as_number(), Some(15.0), "{height:?}");
+    // The remaining answered cells: `+8`, `+0x18`, `+0x2C`, `+0x28`, the two
+    // `+0x30` words, `+0x1C4`, `+0x1C0 != 0` and `+0x1C8 != 0`.
+    let id = call_script_method(map, "getId", &[], &mut ctx)?;
+    assert_eq!(id.as_number(), Some(1.0), "{id:?}");
+    let name = call_script_method(map, "getName", &[], &mut ctx)?;
+    assert_eq!(
+        name.as_string().map(|text| text.to_std_string_escaped()),
+        Some("新規マップ".to_string())
+    );
+    let map_name = call_script_method(map, "getMapName", &[], &mut ctx)?;
+    assert_eq!(
+        map_name.as_string().map(|text| text.to_std_string_escaped()),
+        Some(String::new()),
+        "the tile text is the record's +0x28C"
+    );
+    let chapter = call_script_method(map, "getChapterNumber", &[], &mut ctx)?;
+    assert_eq!(chapter.as_number(), Some(1.0), "{chapter:?}");
+    let sortie = call_script_method(map, "getSortieMaxCount", &[], &mut ctx)?;
+    assert_eq!(sortie.as_number(), Some(2.0), "{sortie:?}");
+    for (member, expected) in [
+        ("getSortiePosX", (3.0, 5.0)),
+        ("getSortiePosY", (4.0, 6.0)),
     ] {
+        for (slot, answer) in [0, 1].into_iter().zip([expected.0, expected.1]) {
+            let value = call_script_method(
+                map,
+                member,
+                &[JsValue::from(f64::from(slot))],
+                &mut ctx,
+            )?;
+            assert_eq!(value.as_number(), Some(answer), "{member}({slot}): {value:?}");
+        }
+        // `0x43EED8`: an index outside `0..[+0x28]` answers `-1`, so the call
+        // site cannot read past the block the loader copied.
+        for outside in [2, -1] {
+            let value = call_script_method(
+                map,
+                member,
+                &[JsValue::from(f64::from(outside))],
+                &mut ctx,
+            )?;
+            assert_eq!(value.as_number(), Some(-1.0), "{member}({outside}): {value:?}");
+        }
+    }
+    let map_type = call_script_method(map, "getMapType", &[], &mut ctx)?;
+    assert_eq!(map_type.as_number(), Some(0.0), "{map_type:?}");
+    let displayable = call_script_method(map, "isBattleSetupScreenDisplayable", &[], &mut ctx)?;
+    assert_eq!(displayable.as_boolean(), Some(false), "{displayable:?}");
+    let scroll = call_script_method(map, "isMapScroll", &[], &mut ctx)?;
+    assert_eq!(scroll.as_boolean(), Some(false), "{scroll:?}");
+
+    // The members whose cell or list is not decoded refuse through the same
+    // trap, naming the member, the installed record and the map-info debt: no
+    // unlisted name may answer a zero or `undefined`.
+    for member in ["getForceSortieCount", "getNoSuchMapMember"] {
         let error = call_script_method(map, member, &[], &mut ctx)
-            .expect_err("every member of the undecoded interface refuses");
+            .expect_err("an undecoded member refuses by name");
         let message = error.to_string();
         assert!(
             message.contains(&format!("IScriptMapInfo.{member}")),
             "{message}"
         );
         assert!(message.contains("record index 1"), "{message}");
-        assert!(message.contains("SATD-srpgstudio-scene-table"), "{message}");
+        assert!(message.contains("20x15"), "{message}");
+        assert!(message.contains("SATD-srpgstudio-map-info"), "{message}");
     }
     Ok(())
 }

@@ -1926,11 +1926,11 @@ thread_local! {
 /// before `newGame` installed one (the stock `CurrentMap.prepareMap` null
 /// branch).
 ///
-/// The object answers no member: the map object `0x418A50` allocates and
-/// `0x418E00` installs is the `0x320`-byte class-`0x190` record with vtable
-/// `0x4E1350`, and none of its script members is decoded — the stock unit call
-/// sites are the only measured member names. Every read fails by name and
-/// lists the BATTLESETUP first frame's missing tables instead of answering a
+/// The object is the `IScriptMapData` wrapper `0x480260` builds into the
+/// record's `+0x30C` cache: `[wrapper+4]` is the `0x320`-byte class-`0x190`
+/// record, and every answered member reads one of its cells (see
+/// [`map_info_member`]). The members whose backing cells or lists are not
+/// decoded keep a named refusal through the `get` trap instead of answering a
 /// zero or a guessed field.
 fn session_current_map_info(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let installed = INSTALLED_MAP.with(|slot| slot.borrow().is_some());
@@ -1938,10 +1938,103 @@ fn session_current_map_info(_this: &JsValue, _args: &[JsValue], ctx: &mut Contex
         return Ok(JsValue::null());
     }
     let object = JsObject::with_object_proto(ctx.intrinsics());
+    for name in MAP_INFO_ANSWERED {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                map_info_member,
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.{name}: {error}")))?;
+    }
     Ok(declared_object(object, map_info_get, ctx))
 }
 
-/// The `get` trap of the map-info object: every member fails by name.
+/// The `IScriptMapInfo` members answered from the record's own cells.
+///
+/// | Member | Entry | Cell |
+/// | --- | --- | --- |
+/// | `getId` | `0x42BB90` | `+8` |
+/// | `getName` | `0x43EC60` | `+0x18` (the localization-on branch) |
+/// | `getMapName` | `0x43ECF0` | `+0x28C` (the localization-on branch) |
+/// | `getMapWidth` | `0x42FD90` | `+0x20` |
+/// | `getMapHeight` | `0x42DB10` | `+0x24` |
+/// | `getChapterNumber` | `0x42F6F0` | `+0x2C` |
+/// | `getSortieMaxCount` | `0x42DB60` | `+0x28` |
+/// | `getSortiePosX` | `0x43EEA0` | `[+0x30 + i*8]`, `-1` outside `0..+0x28` |
+/// | `getSortiePosY` | `0x43EEF0` | `[+0x34 + i*8]`, `-1` outside `0..+0x28` |
+/// | `getMapType` | `0x43F800` | `+0x1C4` |
+/// | `isBattleSetupScreenDisplayable` | `0x43F820` | `+0x1C0 != 0` |
+/// | `isMapScroll` | `0x43F840` | `+0x1C8 != 0` |
+const MAP_INFO_ANSWERED: [&str; 12] = [
+    "getId",
+    "getName",
+    "getMapName",
+    "getMapWidth",
+    "getMapHeight",
+    "getChapterNumber",
+    "getSortieMaxCount",
+    "getSortiePosX",
+    "getSortiePosY",
+    "getMapType",
+    "isBattleSetupScreenDisplayable",
+    "isMapScroll",
+];
+
+/// One answered `IScriptMapInfo` member: the record cell its native getter
+/// reads, as the table on [`MAP_INFO_ANSWERED`] records it.
+fn map_info_member(
+    _this: &JsValue,
+    args: &[JsValue],
+    member: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let member = member.to_string(ctx)?.to_std_string_escaped();
+    let record = INSTALLED_MAP
+        .with(|slot| slot.borrow().clone())
+        .ok_or_else(|| js_err(format!("srpgstudio: IScriptMapInfo.{member}: no map is installed")))?;
+    let value = match member.as_str() {
+        "getId" => JsValue::from(f64::from(record.index)),
+        "getName" => JsValue::from(JsString::from(record.name.clone())),
+        "getMapName" => JsValue::from(JsString::from(record.tile_text.clone())),
+        "getMapWidth" => JsValue::from(f64::from(record.width)),
+        "getMapHeight" => JsValue::from(f64::from(record.height)),
+        "getChapterNumber" => JsValue::from(f64::from(record.chapter)),
+        "getSortieMaxCount" => JsValue::from(f64::from(record.sortie_max)),
+        "getSortiePosX" | "getSortiePosY" => {
+            let index = js_int_arg(args, 0, &member, ctx)?;
+            let slot = usize::try_from(index)
+                .ok()
+                .filter(|slot| *slot < record.sortie_positions.len())
+                .map(|slot| record.sortie_positions[slot]);
+            match (slot, member.as_str()) {
+                (Some((x, _)), "getSortiePosX") => JsValue::from(f64::from(x as i32)),
+                (Some((_, y)), _) => JsValue::from(f64::from(y as i32)),
+                // `0x43EED8`: an index outside `0..[+0x28]` answers `-1`.
+                (None, _) => JsValue::from(-1.0),
+            }
+        }
+        "getMapType" => JsValue::from(f64::from(record.map_type)),
+        "isBattleSetupScreenDisplayable" => JsValue::from(record.battle_setup_displayable != 0),
+        "isMapScroll" => JsValue::from(record.map_scroll != 0),
+        other => {
+            return Err(js_err(format!(
+                "srpgstudio: IScriptMapInfo.{other} is not in the answered member table"
+            )));
+        }
+    };
+    Ok(value)
+}
+
+/// The `get` trap of the map-info object: the answered members resolve from
+/// the record; every other name fails by name and lists the members whose
+/// backing cells or lists stay unread.
 fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let target = args.first().and_then(JsValue::as_object).ok_or_else(|| {
         JsNativeError::typ().with_message("srpgstudio: IScriptMapInfo target is not an object")
@@ -1950,30 +2043,36 @@ fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
     if let Some(symbol) = key.as_symbol() {
         return target.get(symbol.clone(), ctx);
     }
-    let name = key.to_string(ctx)?.to_std_string_escaped();
+    let string = key.to_string(ctx)?;
+    let name = string.to_std_string_escaped();
+    if target.has_property(string, ctx)? {
+        return target.get(JsString::from(name.clone()), ctx);
+    }
     let facts = INSTALLED_MAP.with(|slot| slot.borrow().clone());
     let record = match facts {
         Some(record) => format!(
-            "record index {} ({}x{}, name {:?}, region count {}, sub-lists {:?}, end {:#x})",
+            "record index {} ({}x{}, name {:?}, sortie positions {}, sub-lists {:?}, end {:#x})",
             record.index,
             record.width,
             record.height,
             record.name,
-            record.regions,
+            record.sortie_max,
             record.sub_lists,
             record.end
         ),
         None => "no record".to_string(),
     };
     Err(js_err(format!(
-        "srpgstudio: IScriptMapInfo.{name} is Open (SATD-srpgstudio-scene-table); the installed \
+        "srpgstudio: IScriptMapInfo.{name} is Open ({}); the installed \
          start map is {record}, and the map object 0x418A50 builds and 0x418E00 installs \
-         (0x320 bytes, class 0x190, vtable 0x4E1350) has no decoded script member. The \
-         SceneType.BATTLESETUP first frame reads getMapWidth/getMapHeight \
-         (singleton\\singleton-currentmap.js:15/16), isBattleSetupScreenDisplayable and \
-         isMapScroll (scene\\scene-battlesetup.js); the session's unit/player tables \
-         (joinGuestUnit, getOpeningEventList), the map chip graphics and the map object's \
-         own tables stay unread (docs/native-api/srpgstudio.md, crate::map_list)"
+         (0x320 bytes, class 0x190, vtable 0x4E1350) answers its record cells through the \
+         wrapper 0x4DEFF8 (the +0x30C cache 0x480260 builds). This member's cell or list is \
+         not decoded: getDescription (+0x1C), getIconResourceHandle, getFixedBackgroundImage, \
+         the seven music handles, getReinforcementPosCount/Pos, getForceSortieCount/\
+         getForceSortie (+0x27C), getSortieAggregation, getLocalSwitchTable, \
+         getVictoryCondition/getDefeatCondition, getShopDataList, getListFromUnitGroup and \
+         custom stay unread (docs/native-api/srpgstudio.md, crate::map_list)",
+        crate::map_list::SATD_MAP_INFO
     )))
 }
 
