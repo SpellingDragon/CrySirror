@@ -1941,6 +1941,14 @@ pub fn game_session(
             "setMapBoundaryValue",
             NativeFunction::from_copy_closure(session_set_map_boundary_value),
         ),
+        (
+            "setMapState",
+            NativeFunction::from_copy_closure(session_set_map_state),
+        ),
+        (
+            "isMapState",
+            NativeFunction::from_copy_closure(session_is_map_state),
+        ),
     ] {
         let method = FunctionObjectBuilder::new(ctx.realm(), function)
             .name(JsString::from(name))
@@ -2533,23 +2541,28 @@ fn session_create_map_simulator(
 }
 
 /// The three map draw entries: the call sites and argument shapes are measured,
-/// the native drawing behind each is not, and this port records no operation.
+/// and the native drawing behind each needs the session's chip graphics sets
+/// (`session+0x490`/`+0x4D0`), which the port does not decode.
 ///
 /// | Entry | Call site | What the native draws | What a shared-draw mapping needs |
 /// | --- | --- | --- | --- |
-/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips: `0x43DDC0` forwards to `0x403FC0`, which calls the scroll-aware blitter `0x4060B0` → `0x4062D0` once per cell array (`+0x220` layer 0, `+0x224` layer 1) | the cell words are measured as an ascending low-half chip id with a constant high half (`0x2002_0001`, `0x3002_0001` for the second array), but the blitter's chip picture comes from the unread chip graphics set (`getMapChipGraphicsHandle`, slot 56, a class-`0x12E` pool record) |
-/// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the grid over the chips | the cell boundary is the project record's chip size (`+0x708`/`+0x70C`, `root.getMapChipWidth`/`getMapChipHeight`); the line's colour and inset are the unread session handler's |
-/// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | each unit of the session's unit list at its cell | the session's unit/player tables; with no unit installed the native loop draws nothing, which is the state the port stays in |
+/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips: `0x43DDC0` forwards to `0x403FC0`, which calls the scroll-aware blitter `0x4060B0` → `0x4062D0` once per cell array (`+0x220` first pass, `+0x224` second) | the cell word is decoded ([`crate::map_list::MapCell`]: chip id `bits 16..28`, selector `bits 28..32`), but the chip picture comes from the two graphics-set lists at `session+0x490`/`+0x4D0`, which no decoded table fills |
+/// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the grid over the chips | the cell boundary is the project record's chip size (`+0x708`/`+0x70C`, `root.getMapChipWidth`/`getMapChipHeight`); the line's colour and inset are the unread session handler's (`0x406220` → `0x494800`'s `session+0xAC` lookup, `[0x50302C]`) |
+/// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | each unit of the session's unit list at its cell | the chip graphics sets plus unit state; with no unit installed the native loop draws nothing, which is the state the port answers |
 ///
-/// The entries therefore answer `undefined` and append no [`crate::draw::DrawState`]
-/// operation; they still consume the native argument shape, so a call site that
-/// drifts is told by name instead of drawing something the engine would not.
-fn session_draw_no_map(
+/// Each entry consumes the native argument shape first, then:
+/// - no installed record (or a record with no cells for `drawMapSet`, or no
+///   units for `drawUnitSet`) answers `undefined`, which is the native empty
+///   state;
+/// - a record that would draw names the missing table instead of silently
+///   presenting an empty map. The frame driver runs `ScriptCall_Move` first, so
+///   a draw refusal never hides a move refusal.
+fn session_draw_shape(
     args: &[JsValue],
     method: &str,
     count: usize,
     ctx: &mut Context,
-) -> JsResult<JsValue> {
+) -> JsResult<()> {
     if args.len() != count {
         return Err(js_err(format!(
             "srpgstudio: {method} takes {count} argument(s), got {}",
@@ -2559,23 +2572,80 @@ fn session_draw_no_map(
     for index in 0..count {
         js_int_arg(args, index, method, ctx)?;
     }
-    Ok(JsValue::undefined())
+    Ok(())
 }
 
-/// `session.drawMapSet(x, y)`: see [`session_draw_no_map`] for the mapping.
+/// The installed record, cloned out of its cell so the borrow ends before the
+/// error is built.
+fn installed_record() -> Option<crate::map_list::MapRecord> {
+    INSTALLED_MAP.with(|slot| slot.borrow().clone())
+}
+
+/// `session.drawMapSet(x, y)`: `0x403FC0` returns before the blitter unless
+/// map state 0 is set (`0x403FCE` tests `session+0x268`, the first of the nine
+/// words `setMapState` writes at `0x43E000`) and a record is installed
+/// (`0x403FD7`). Once both hold it draws the record's `+0x220`/`+0x224` cell
+/// arrays through the two chip lists at `[0x503270]+0x490`/`+0x4D0`
+/// (`0x4067A4`/`0x406793`), which are undecoded, so that state refuses by name.
 fn session_draw_map_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    session_draw_no_map(args, "game session.drawMapSet", 2, ctx)
+    session_draw_shape(args, "game session.drawMapSet", 2, ctx)?;
+    if !map_state(0) {
+        return Ok(JsValue::undefined());
+    }
+    let Some(record) = installed_record() else {
+        return Ok(JsValue::undefined());
+    };
+    if record.cells.is_empty() {
+        return Ok(JsValue::undefined());
+    }
+    let first = record.cell(0, 0);
+    Err(js_err(format!(
+        "srpgstudio: game session.drawMapSet draws the installed map {}/{}x{} through the \
+         chip graphics sets at [session+0x490]/[session+0x4D0] (0x4067A4/0x406793); the cell \
+         words decode (cell 0,0 = {first:?}) but those lists are not decoded \
+         (SATD-srpgstudio-map-scene)",
+        record.index, record.width, record.height
+    )))
 }
 
-/// `session.drawMapGrid(x, y)`: see [`session_draw_no_map`] for the mapping.
+/// `session.drawMapGrid(x, y)`: `0x43DF70` draws the grid through `0x406220`,
+/// whose colour and inset come from `0x494800`'s `session+0xAC` lookup and
+/// `[0x50302C]`; both are undecoded.
 fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    session_draw_no_map(args, "game session.drawMapGrid", 2, ctx)
+    session_draw_shape(args, "game session.drawMapGrid", 2, ctx)?;
+    let Some(record) = installed_record() else {
+        return Ok(JsValue::undefined());
+    };
+    Err(js_err(format!(
+        "srpgstudio: game session.drawMapGrid draws the grid over the installed map {}/{}x{} \
+         through 0x406220, whose colour and inset come from 0x494800's session+0xAC lookup and \
+         [0x50302C]; those inputs are not decoded (SATD-srpgstudio-map-scene)",
+        record.index, record.width, record.height
+    )))
 }
 
-/// `session.drawUnitSet(a, b, c, index, index2)`: see [`session_draw_no_map`]
-/// for the mapping; the empty unit list is the native empty state.
+/// `session.drawUnitSet(a, b, c, index, index2)`: `0x43DDD0` walks the unit
+/// lists; an empty list is the native empty state and answers `undefined`, a
+/// non-empty one would draw units over the undecoded chip sets.
 fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    session_draw_no_map(args, "game session.drawUnitSet", 5, ctx)
+    session_draw_shape(args, "game session.drawUnitSet", 5, ctx)?;
+    let Some(record) = installed_record() else {
+        return Ok(JsValue::undefined());
+    };
+    let units = record
+        .place_units
+        .iter()
+        .map(Vec::len)
+        .sum::<usize>();
+    if units == 0 {
+        return Ok(JsValue::undefined());
+    }
+    Err(js_err(format!(
+        "srpgstudio: game session.drawUnitSet draws the installed map {}/{}x{}'s {units} unit(s) \
+         over the chip graphics sets at [session+0x490]/[session+0x4D0]; those lists and the \
+         unit drawing state are not decoded (SATD-srpgstudio-map-scene)",
+        record.index, record.width, record.height
+    )))
 }
 
 /// `StartEndType.NONE`, the session constructor's `+0x56F70` value
@@ -2598,6 +2668,66 @@ thread_local! {
 /// Re-seed [`SESSION_SCALARS`] to the constructor's values for a new host.
 pub fn reset_session_scalars() {
     SESSION_SCALARS.with(|slot| slot.set((START_END_NONE, 0)));
+    SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
+}
+
+/// Words in the map-state array: `0x43E006` bounds the index by `8`.
+pub const MAP_STATE_WORDS: usize = 9;
+
+thread_local! {
+    /// The nine map-state words at `session+0x268`.
+    ///
+    /// `setMapState` stores into `[session + 4*index + 0x268]` (`0x43E01A`) and
+    /// `isMapState` reads the same words (`0x43E040`). Word 0 is the map
+    /// blitter's own gate — `0x403FCE` returns when it is clear — so this array
+    /// is the map's "draw this frame" state and not a scratch cell. The
+    /// constructor clears it (`0x491E0F` zeroes the whole block), so a fresh
+    /// host starts with every word clear.
+    static SESSION_MAP_STATE: std::cell::Cell<[bool; MAP_STATE_WORDS]> =
+        const { std::cell::Cell::new([false; MAP_STATE_WORDS]) };
+}
+
+/// One map-state word; word 0 gates `drawMapSet` (`0x403FCE`).
+fn map_state(index: usize) -> bool {
+    SESSION_MAP_STATE.with(|slot| slot.get()[index])
+}
+
+/// `session.setMapState(index, value)`: `0x43E000` stores `value == -1` into
+/// `[session + 4*index + 0x268]`; an index above `8` is ignored
+/// (`0x43E006`/`0x43E009`). The compare is on the 16-bit word
+/// (`0x43E012: cmp word ptr [ebp+0x10], -1`), so any argument whose low word is
+/// `0xFFFF` sets the flag.
+fn session_set_map_state(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let index = js_int_arg(args, 0, "game session.setMapState", ctx)?;
+    let value = js_int_arg(args, 1, "game session.setMapState", ctx)?;
+    if (0..MAP_STATE_WORDS as i32).contains(&index) {
+        let flag = (value as i16) == -1;
+        SESSION_MAP_STATE.with(|slot| {
+            let mut words = slot.get();
+            words[index as usize] = flag;
+            slot.set(words);
+        });
+    }
+    Ok(JsValue::undefined())
+}
+
+/// `session.isMapState(index)`: `0x43E030` answers `-1` for a clear word and
+/// `0` for a set one (`0x43E04A`/`0x43E04E` write `0xFFFF`/`0` into the word
+/// out-parameter), and `-1` for an index above `8` (`0x43E05A`).
+fn session_is_map_state(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let index = js_int_arg(args, 0, "game session.isMapState", ctx)?;
+    if !(0..MAP_STATE_WORDS as i32).contains(&index) {
+        return Ok(JsValue::from(-1.0));
+    }
+    Ok(JsValue::from(if map_state(index as usize) { 0.0 } else { -1.0 }))
 }
 
 /// `session.getStartEndType()`: the `+0x56F70` cell (`0x43D7A0` reads it into

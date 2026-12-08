@@ -1472,10 +1472,22 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
 fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result<()> {
     // `MapLayer` calls the three map draw entries as `drawMapSet(0, 0)` (`:192`),
     // `drawMapGrid(0x0, 64)` (`:194`) and `drawUnitSet(true, true, true, i, i2)`
-    // (`:215`). Each records no operation: the chip cell arrays and the chip
-    // graphics set are undecoded, and an empty unit list is the native empty
-    // state. The argument shape is still the native one, so a drifting call
-    // site is told by name instead of silently drawing nothing.
+    // (`:215`). The argument shape is the native one in every state, so a
+    // drifting call site is told by name instead of silently drawing nothing.
+    //
+    // What each entry then does is its own guard, not a blanket zero:
+    // - `drawMapSet` blits nothing until map state 0 is set: `0x403FC0` returns
+    //   when `[0x502FB4]+0x268` is clear (`0x403FCE`, again at `0x4060F4`), and
+    //   `setMapState` is that word's only writer (`0x43E01A`, index 0). Clear is
+    //   the native early return and answers `undefined`; set means the record's
+    //   cells would go through the chip lists at `[0x503270]+0x490`/`+0x4D0`,
+    //   which stay undecoded, so that state names them instead of presenting an
+    //   empty map.
+    // - `drawMapGrid` has no state gate: `0x43DF70` draws whenever a record is
+    //   installed, so an installed record names the undecoded colour/inset.
+    // - `drawUnitSet` over the record's empty unit lists is the native empty
+    //   loop and answers `undefined`.
+    crysirror_srpgstudio::script_js::reset_session_scalars();
     let mut ctx = Context::default();
     let record = crysirror_srpgstudio::map_list::MapRecord {
         index: 1,
@@ -1513,11 +1525,24 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
                 &mut ctx,
             )?;
             let session = value.as_object().expect("the session object");
-            let answer = call_script_method(session, member, &args, &mut ctx)?;
-            assert!(
-                answer.is_undefined(),
-                "{member} records no operation: {answer:?}"
-            );
+            // With no record every entry is the native early return; with one,
+            // only the grid draws without the map-state gate, and only the map
+            // blit draws once `setMapState(0, -1)` has set it.
+            let draws = installed && member == "drawMapGrid";
+            let answer = call_script_method(session, member, &args, &mut ctx);
+            if draws {
+                let message = answer
+                    .expect_err("an installed record's grid names its colour and inset")
+                    .to_string();
+                assert!(message.contains(member), "{message}");
+                assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
+            } else {
+                let answer = answer?;
+                assert!(
+                    answer.is_undefined(),
+                    "{member} with installed={installed}: {answer:?}"
+                );
+            }
             let short = &args[..args.len() - 1];
             let error = call_script_method(session, member, short, &mut ctx)
                 .expect_err("the native argument count is enforced");
@@ -1526,6 +1551,61 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
             assert!(message.contains("argument(s)"), "{message}");
         }
     }
+    // `setMapState(0, -1)` is the one writer of the map blitter's gate
+    // (`0x43E000` stores `value == -1`), and `isMapState` answers the word the
+    // native writes (`0x43E030`: `-1` clear, `0` set).
+    crysirror_srpgstudio::script_js::reset_session_scalars();
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let zero = [JsValue::from(0.0)];
+    let state = |ctx: &mut Context| -> anyhow::Result<Option<f64>> {
+        Ok(call_script_method(session, "isMapState", &zero, ctx)?.as_number())
+    };
+    assert_eq!(state(&mut ctx)?, Some(-1.0), "a fresh host starts clear");
+    call_script_method(
+        session,
+        "setMapState",
+        &[JsValue::from(0.0), JsValue::from(-1.0)],
+        &mut ctx,
+    )?;
+    assert_eq!(state(&mut ctx)?, Some(0.0), "setMapState(0, -1) sets word 0");
+    // An index above `8` is outside the array: the setter ignores it
+    // (`0x43E009`) and the getter answers `-1` (`0x43E05A`).
+    call_script_method(
+        session,
+        "setMapState",
+        &[JsValue::from(9.0), JsValue::from(-1.0)],
+        &mut ctx,
+    )?;
+    let answer = call_script_method(session, "isMapState", &[JsValue::from(9.0)], &mut ctx)?;
+    assert_eq!(answer.as_number(), Some(-1.0), "index 9 is outside the array");
+    // The compare is on the 16-bit word (`0x43E012`), so `0` clears it again.
+    call_script_method(
+        session,
+        "setMapState",
+        &[JsValue::from(0.0), JsValue::from(0.0)],
+        &mut ctx,
+    )?;
+    assert_eq!(state(&mut ctx)?, Some(-1.0), "a zero argument clears word 0");
+    // With word 0 set, the record's cell arrays reach the chip lists, which the
+    // port names instead of presenting an empty map.
+    call_script_method(
+        session,
+        "setMapState",
+        &[JsValue::from(0.0), JsValue::from(-1.0)],
+        &mut ctx,
+    )?;
+    let error = call_script_method(
+        session,
+        "drawMapSet",
+        &[JsValue::from(0.0), JsValue::from(0.0)],
+        &mut ctx,
+    )
+    .expect_err("a set map state over an installed record names the chip lists");
+    let message = error.to_string();
+    assert!(message.contains("0x490"), "{message}");
+    assert!(message.contains("0x4D0"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
     Ok(())
 }
 

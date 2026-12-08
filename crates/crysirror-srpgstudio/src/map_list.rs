@@ -396,6 +396,76 @@ impl MapRecord {
         };
         Some(&self.place_units[slot])
     }
+
+    /// One cell of the `+0x220` array as the layer blitter reads it
+    /// (`0x406680`), or `None` outside the map.
+    pub fn cell(&self, x: u32, y: u32) -> Option<MapCell> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let index = usize::try_from(y * self.width + x).ok()?;
+        let word = *self.cells.get(index)?;
+        // `0x40672A..0x406740`: `ecx = word >> 16`, `chip = ecx & 0xFFF`,
+        // `selector = (ecx >> 12) & 0xF`. The low 16 bits are not read on this
+        // path; the start map's ascending low half is a terrain-like id, not the
+        // chip picture (erratum 2026-12-11 to the earlier "low half is the chip
+        // id" note, which the blitter's own reads contradict).
+        Some(MapCell {
+            terrain: (word & 0xFFFF) as u16,
+            chip: ((word >> 16) & 0x0FFF) as u16,
+            selector: ((word >> 28) & 0x000F) as u8,
+        })
+    }
+}
+
+/// One map cell word, decoded the way the layer blitter reads it.
+///
+/// `0x406700..0x4067D0`: the cell word's bits 16..27 are the chip graphics
+/// id and its bits 28..31 select one of the two session graphics-set lists and
+/// a flag the blitter's second pass tests. The six measured selectors map to
+/// (`session` list, flag) pairs — `0`/`1` the `+0x4D0` list, `2`/`3` the
+/// `+0x490` list, `4`/`5` no list at all (the blitter skips the cell). The
+/// odd selectors set the flag that makes the `+0x224` pass skip the cell. A
+/// selector above `5` leaves the blitter's own defaults, which are not
+/// modelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MapCell {
+    /// Bits 0..16. Not read by the blitter; kept as the word's own value.
+    pub terrain: u16,
+    /// Bits 16..28: the chip graphics id the node list is searched by.
+    pub chip: u16,
+    /// Bits 28..32: the graphics-set and flag selector.
+    pub selector: u8,
+}
+
+impl MapCell {
+    /// The session graphics-set list the selector routes this cell to:
+    /// `session+0x4D0` for `0`/`1`, `session+0x490` for `2`/`3`, and `None`
+    /// for `4`/`5`, which the blitter draws nothing for.
+    pub fn graphics_set(&self) -> Option<ChipGraphicsSet> {
+        match self.selector {
+            0 | 1 => Some(ChipGraphicsSet::At4D0),
+            2 | 3 => Some(ChipGraphicsSet::At490),
+            _ => None,
+        }
+    }
+
+    /// The flag the blitter's `+0x224` pass tests: a set cell is skipped there
+    /// (`0x40677E..0x406781`) and only drawn in the `+0x220` pass.
+    pub fn second_array_skip(&self) -> bool {
+        self.selector % 2 == 1
+    }
+}
+
+/// The two session graphics-set lists the map blitter searches (`0x4067A4`,
+/// `0x406793`). Both are filled from the project's map-chip data, which the
+/// port does not decode yet (`SATD-srpgstudio-map-scene`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipGraphicsSet {
+    /// `[session+0x490]`: selectors `2`/`3`.
+    At490,
+    /// `[session+0x4D0]`: selectors `0`/`1`.
+    At4D0,
 }
 
 /// One decoded map list.
