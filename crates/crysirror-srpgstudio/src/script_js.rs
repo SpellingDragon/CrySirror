@@ -2085,7 +2085,9 @@ const UNIT_LIST_MEMBERS: [&str; 3] = ["getEnemyList", "getAllyList", "getGuestLi
 /// element's retained cells do not back keep a named refusal through the `get`
 /// trap: `FusionControl`'s `getFusionParent` and the sortie panel reach members
 /// over the `0xB0`/`0x134`/`0x144` blocks this port prices and discards, and a
-/// zero answer there would claim a unit state the record never carried.
+/// zero answer there would claim a unit state the record never carried. The
+/// class object behind `getClass` is its own refusal because the class record's
+/// parameter table is not decoded.
 fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResult<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let words: [(&str, u32); 11] = [
@@ -2127,6 +2129,75 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
             ctx,
         )?;
     }
+    // `getParamValue` (`0x42CAF0`, slot 43): `element + 0xC + i*4` for
+    // `i <= 0xA`, the eleven words the `0x483A10` loader reads. A larger index
+    // leaves the native out parameter untouched and the script wrapper hands
+    // over its zero-initialised slot, so the answer is `0`.
+    let parameters = unit
+        .parameters
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let get_param = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, parameters, ctx| {
+                let parameters = parameters.to_string(ctx)?.to_std_string_escaped();
+                let index = args
+                    .first()
+                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                let value = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| parameters.split(',').nth(index))
+                    .and_then(|word| word.parse::<u32>().ok())
+                    .unwrap_or(0);
+                Ok(JsValue::from(f64::from(value)))
+            },
+            JsValue::from(JsString::from(parameters)),
+        ),
+    )
+    .name(JsString::from("getParamValue"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getParamValue"), get_param, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.getParamValue: {error}")))?;
+    // `saveMhp` (`0x42BE50`, slot 41): the native stores the computed maximum
+    // in the element's `+0x2B8` cache. No member reads that cache back (the
+    // next `getMhp` recomputes), and a unit object here is an immutable capture
+    // of the record's cells, so the setter has no cell to write.
+    set_unit_member(&object, "saveMhp", JsValue::undefined(), ctx)?;
+    // `getItem(i)` (`0x42C3B0`, slot 45): `i > 0x13` answers null; otherwise
+    // `0x4239F0` reads the runtime pointer at `element+0x1FC+4*i`, and the
+    // player-mode loader zeroes all twenty slots (`0x475FDF..0x476005`). The
+    // record's own id block is kept on `PlaceUnit::item_ids`, but the loader
+    // never resolves it into item objects, so every slot answers null rather
+    // than an invented weapon (`SATD-srpgstudio-battle-setup`).
+    set_unit_member(&object, "getItem", JsValue::null(), ctx)?;
+    // `getClass` (`0x42C4C0`, slot 14) resolves the element's `+0x54` class id
+    // through the session class list at `[0x503270]+0x1FC` (`[node+8]` id,
+    // `[node+0x144]` object). The id is a retained cell; the class object's
+    // parameter table is not decoded, so the member refuses instead of
+    // answering a class whose bonuses would be invented.
+    let get_class = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx| {
+            Err(js_err(
+                "srpgstudio: IScriptUnit.getClass resolves the element's +0x54 class id in the \
+                 session class list at [0x503270]+0x1FC and answers the class object at \
+                 [node+0x144]; the class record's parameter table is not decoded \
+                 (SATD-srpgstudio-battle-setup)"
+                    .to_string(),
+            ))
+        }),
+    )
+    .name(JsString::from("getClass"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getClass"), get_class, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.getClass: {error}")))?;
     // `getUnitStyle` (`0x42D5B0`): the `IScriptUnitStyle` wrapper (typelib
     // `0x153E24`, 15 methods, vtable `0x4DE2A0`) over the same element.
     let style = FunctionObjectBuilder::new(

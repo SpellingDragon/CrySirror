@@ -1173,16 +1173,17 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // object and the two session words (`setStartEndType`,
             // `setMapBoundaryValue`), answers the enemy list's measured count
             // *and* its class-0 element (a unit object over the record's own
-            // cells), and stops at the unit's equipment member `getItem`. A run
-            // that stopped anywhere else did not reach the scene the newGame
-            // branch selects.
+            // cells), reads the unit's parameters (`getParamValue`) and empty
+            // item slots (`getItem`), and stops at `getClass`: the class
+            // record's parameter table is not decoded. A run that stopped
+            // anywhere else did not reach the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("unit does not declare \"getItem\""),
-                "the BATTLESETUP entry names the unit member it stops on: {first}"
+                stop.contains("IScriptUnit.getClass"),
+                "the BATTLESETUP entry names the class table it stops on: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1202,9 +1203,9 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// (`setStartEndType`, `setMapBoundaryValue`), the enemy list's measured count
 /// (`session.getEnemyList` -> the record's `+0x228`, `sub_lists[3]` = 1 on this
 /// copy) and that list's one class-0 element as a unit object over the record's
-/// cells. The stop is the unit's equipment member `getItem`, whose backing cells
-/// (`+0x1FC` and the class object's `+0x118`) this port discards
-/// (`SATD-srpgstudio-battle-setup`).
+/// cells. The stop is `unit.getClass()`: the element's `+0x54` class id
+/// resolves in the session class list, whose record's parameter table this port
+/// does not decode (`SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1277,13 +1278,16 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // the enemy list's one element as a unit object (`getAliveState` and
     // `getUnitStyle().getFusionParent()` answer from the record's own cells),
     // then `_resetUnit` -> `UnitProvider.setupFirstUnit` ->
-    // `MapHpControl.updateHp` -> `ParamBonus.getMhp(unit)` asks the unit's
-    // `getItem`, whose cells (`+0x1FC` and the class object's `+0x118`) this port
-    // prices and discards (`SATD-srpgstudio-battle-setup`). The record the stop
-    // belongs to is pinned by the diagnostics below.
+    // `MapHpControl.updateHp` -> `ParamBonus.getMhp(unit)` walks the unit's
+    // items (all twenty runtime slots are null, `0x475FDF..0x476005`) and its
+    // eleven parameter words (`+0xC..+0x34`), then asks `unit.getClass()`: the
+    // element's `+0x54` class id resolves in the session class list, whose
+    // record's parameter table this port does not decode
+    // (`SATD-srpgstudio-battle-setup`). The record the stop belongs to is
+    // pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("unit does not declare \"getItem\""),
-        "the BATTLESETUP entry walks the enemy unit and stops at its equipment member: {first}"
+        stop.contains("IScriptUnit.getClass"),
+        "the BATTLESETUP entry walks the enemy unit and stops at the class table: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

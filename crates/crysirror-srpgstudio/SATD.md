@@ -331,10 +331,12 @@ record's zero-length `+0x290` text produces, so
 `SortieSetting.isNGForceSortie` (`OT_NGSortie\MapNGSortie.js:130`) passes.
 `_completeSceneMemberData` (`scene\scene-battlesetup.js:106`) then stores the
 two session words (`setStartEndType` `+0x56F70`, `setMapBoundaryValue`
-`+0x4F200`), and `OpeningEventFlowEntry._checkUnitParameter` asks
-`EnemyList.getMainList` for `session.getEnemyList` — that is where the run now
-stops, because the current map object's lists (`+0x28C`/`+0x290`/`+0x294`) are
-not decoded. The frame's
+`+0x4F200`), and `OpeningEventFlowEntry._checkUnitParameter` walks
+`EnemyList.getMainList` → `session.getEnemyList`: the list answers its element
+count and the element as an `IScriptUnit` over the class-0 record's own cells,
+`ParamBonus.getMhp` reads the unit's eleven parameter words and its twenty
+(empty) runtime item slots, and the run now stops at `unit.getClass()` — the
+class record's parameter table is not decoded. The frame's
 whole drawing is `session.drawMapSet(0, 0)` / `drawMapGrid` (layer 0),
 `session.drawUnitSet` (layer 1) and `root.drawAsyncEventData` (layer 1); the
 port answers the first three as declared no-draw members
@@ -361,11 +363,16 @@ does not carry, so no operation reaches `DrawState::commit`.
    (`getTotalPlayerList`) and the nine record-backed list members are modelled —
    `getEnemyList`/`getAllyList`/`getGuestList` read the record's `+0x228`/
    `+0x230`/`+0x294` and the six event members its `+0x238`..`+0x24C`, and each
-   answers that cell's count. What stays open is the element itself: a class-0
-   `0x48F120` map object whose encoding is unread, so `getData` fails by name
-   rather than fabricating a unit. `getMapCommonEventList`
-   (`[[session+0x56F88]+0] + 0x1C`) and `joinGuestUnit` (`0x43DAB0` takes five
-   arguments and indexes the map by `y*width+x`) are also open.
+   answers that cell's count. The class-0 elements answer their cells
+   (`getParamValue` over `+0xC..+0x34`, `getItem` over the zeroed `+0x1FC`
+   slots, `saveMhp` as a no-op cache); what stays open is `getClass` — the
+   `+0x54` class id resolves through the session class list
+   (`[0x503270]+0x1FC`) and the class record's parameter table is undecoded, so
+   the member refuses by name. The player-mode loader never resolves the
+   record's twenty item ids (`+0x58`), which stays open as well.
+   `getMapCommonEventList` (`[[session+0x56F88]+0] + 0x1C`) and `joinGuestUnit`
+   (`0x43DAB0` takes five arguments and indexes the map by `y*width+x`) are
+   also open.
 4. the async event object `session+0x56F68` behind `0x426810`. That handler is
    not the screen effect — it sets draw layer 2 (`0x448710`), draws
    `session+0x56F68` twice through `0x448FB0` (at `+0x56F30`/`+0x56F34` on
@@ -378,13 +385,14 @@ does not carry, so no operation reaches `DrawState::commit`.
 **Why this is three gates, not one.** The frame driver runs `ScriptCall_Move`
 before the two `ScriptCall_Draw` layers and errors out of the whole boundary
 when the move fails (`adapter::scene_frame`). So no battle-setup frame can
-commit until the entry chain itself completes, and that chain is the unit list's
-class-0 element, then the opening event list's one entry through the event
-machine, and only then the chip drawing. The chip blitter `0x4062D0` and the
-chip graphics set are the last gate, not the first.
+commit until the entry chain itself completes, and that chain is the unit's
+class table, then the opening event list's one entry through the event machine,
+and only then the chip drawing. The chip blitter `0x4062D0` and the chip
+graphics set are the last gate, not the first.
 
-**Closure evidence.** Decode the class-0 element and answer `getData`, draw the
-map chips and units through shared capabilities, decode `joinGuestUnit` and the
+**Closure evidence.** Decode the class record's parameter table behind
+`getClass` and resolve the item ids the loader leaves unresolved, draw the map
+chips and units through shared capabilities, decode `joinGuestUnit` and the
 async event object; then the `BEFORESETUP` frame commits and the command list
 (`setupcommand_title`, `CommandLayoutType.BATTLESETUP`) follows once
 `OpeningEventFlowEntry` completes. Delete this entry when the stock `NewGame`
@@ -396,6 +404,7 @@ commits a battle-setup frame.
 | 2026-12-10 | The map-info leaf answered the twelve members whose native getters read record cells, so the entry now passes `prepareMap` and its next stop is `IScriptMapInfo.custom` (the `OT_NGSortie` extension's `SortieSetting.isNGForceSortie`), registered as `SATD-srpgstudio-map-info`. The three draw entries now carry the call site and the missing shared-draw input in their own doc table. | The custom object, the chip cell arrays and chip graphics set, the unit/player tables, the screen effect's drawing. |
 | 2026-12-10 | The cell-array batch kept the record's two `width*height*4` arrays as words (`MapRecord::cells`/`cells_second`) and named `+0x290` the custom-data script text, so `IScriptMapInfo.custom` answers the empty object the start record's zero-length text produces and the entry passes the sortie setting. It also decoded the `IScriptGameSession` typelib member table (65 members, 54 functions, wrapper vtable `0x4DEB70` slot `7+index`), implemented the two session words the entry stores (`0x43D7C0`/`0x43D670`/`0x43D690`, constructor values `7`/`0` at `0x402305`/`0x401251`), and replaced `MetaSession.getTotalPlayerList`'s bare array with the empty `DataList`. The entry now stops at `session.getEnemyList` (`EnemyList.getMainList`, `singleton\singleton-unitlist.js:114`). | The current map object's lists (`+0x28C`/`+0x290`/`+0x294`), the six event-list members, `joinGuestUnit`, the chip cell encoding and chip graphics set, the screen effect's drawing. |
 | 2026-12-11 | The list batch resolved `[session+0x264]`: it is the installed record, and `session+0x250` is the map object whose `+0x14` points at it and whose `+0x3C`/`+0x40` are the record's `+0x228`/`+0x230` list pointers (`0x418A50` is called with `ecx = [session+0x250]` at all five sites). The reset `0x418730` clears the same cells, so the two reads never shared a layout with the record's `+0x28C`/`+0x290` texts. All nine record-backed list members now answer their cell's measured count (the six event lists are the record's `+0x238`..`+0x24C` from `0x47FF3C..0x47FF9E`, in the member order), `MapRecord` keeps `tail_events`, and the start map measures `sub_lists [4,4,1,1,0,0]` / `tail_events [0,3,0,1,0,0]`. The stop moved from the undeclared member to `getData(0)` of the enemy list. `0x426810` was re-read: the fade is not there. | The class-0 element behind `getData`, `getMapCommonEventList`, `joinGuestUnit`, the chip blitter `0x4062D0` and chip graphics set, the async event object `session+0x56F68`. |
+| 2026-12-11 | The unit-cell batch retained the class-0 record's `0x50`-byte `+0x58` block (twenty item ids; the save writer `0x475390` writes the runtime pointers back as ids) and the `0x483A10` block's eleven parameter words (`+0xC..+0x34`, `0x2C` bytes at tag `>= 0x418`). It implemented `getParamValue` (`0x42CAF0`), `saveMhp` (`0x42BE50`, a no-op cache) and `getItem` (`0x42C3B0`: the player-mode loader zeroes all twenty runtime slots, `0x475FDF..0x476005`, so every slot is null), and named `getClass` (`0x42C4C0`, the `+0x54` class id through the session class list) as the next refusal. Measured on this copy: the start map's enemy `謎の化け物` carries item ids `[16, -1 x19]` and parameters `[23, 18, 18, 14, 10, 7, 5, 4, 7, 1, 6]`. The BATTLESETUP stop moved from `getItem` to `getClass`. | The class record's parameter table, the item-id resolution the player loader does not perform, `getMapCommonEventList`, `joinGuestUnit`, the chip blitter and chip set, the async event object. |
 
 ## SATD-srpgstudio-map-info
 

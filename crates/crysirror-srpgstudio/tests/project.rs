@@ -563,6 +563,24 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         enemy.sortie_state == 0 && enemy.alive_state == 0,
         "the enemy unit starts SORTIE/ALIVE: {enemy:?}"
     );
+    // The record's `+0x58` block is the 20-word item-id array the save writer
+    // stores back (`0x475390`); this enemy carries id `16` in the first slot
+    // and `-1` in the other nineteen. The player-mode loader zeroes the runtime
+    // item pointers (`0x475FDF..0x476005`) and never resolves these ids, so the
+    // port keeps the ids as words and answers the null slots.
+    anyhow::ensure!(
+        enemy.item_ids[0] == 16
+            && enemy.item_ids[1..].iter().all(|id| *id == 0xFFFF_FFFF),
+        "the enemy unit's item-id block is [16, -1 ..]: {:?}",
+        enemy.item_ids
+    );
+    // The `0x483A10` block's eleven parameter words are the cells
+    // `getParamValue` (`0x42CAF0`) answers: MHP 23 matches the hp cell.
+    anyhow::ensure!(
+        enemy.parameters == [23, 18, 18, 14, 10, 7, 5, 4, 7, 1, 6],
+        "the enemy unit's eleven parameter words: {:?}",
+        enemy.parameters
+    );
     // The two cell arrays are the record's `width * height` words; the start map
     // keeps an ascending low-half id (`0x2002_0001`, `0x2002_0002`, ...) and the
     // second array the same word with the high half `0x3002`, so the two arrays

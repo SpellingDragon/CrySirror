@@ -3054,32 +3054,58 @@ map_list_start_lists=sub_lists[4, 4, 1, 1, 0, 0] tail_events[0, 3, 0, 1, 0, 0]
 so the entry meets one enemy, no ally and no guest, and the opening event list
 carries one entry. `tests/project.rs` pins both arrays.
 
+### The unit element's own cells, measured
+
+The three class-0 lists answer their elements through the `IScriptUnit` wrapper
+(table `0x14E044`, 102 methods, vtable `0x4DFB04`; `[wrapper+4]` is the element),
+and each member reads one cell: `getParamValue` (`0x42CAF0`, slot 43) answers
+`element + 0xC + i*4` for `i <= 0xA` — the eleven words the `0x483A10` loader
+reads into the record at tag `>= 0x418` (`0x28` bytes below it, where the
+eleventh word is never written) — and `getItem(i)` (`0x42C3B0`, slot 45) reads
+the runtime pointer at `element + 0x1FC + 4*i` for `i <= 0x13`. The save writer
+(`0x475390`) stores each pointer's id into the record's `+0x58` block
+(`0x50` bytes, twenty words, `-1` for a null slot), so that block is the
+item-id array; the player-mode loader zeroes the runtime pointers
+(`0x475FDF..0x476005`) and never resolves the ids. `saveMhp` (`0x42BE50`,
+slot 41) writes the `+0x2B8` cache and `getClass` (`0x42C4C0`, slot 14)
+resolves the `+0x54` class id through the session class list at
+`[0x503270]+0x1FC` (`[node+8]` id, `[node+0x144]` object).
+
+On this copy the start map's one enemy (`謎の化け物`, `10,9`, class id `0`)
+carries item ids `[16, -1 x19]` and parameter words
+`[23, 18, 18, 14, 10, 7, 5, 4, 7, 1, 6]` (MHP matches the `+0x168` hp cell).
+`tests/project.rs` pins both arrays; `tests/host_api.rs` pins the members over a
+synthetic element.
+
 ### Behaviour evidence
 
 - Retail: `tests/project.rs` `srpg_map_list_real_copy_walks_all_records` — the
   start map's `sub_lists` `[4, 4, 1, 1, 0, 0]`, its `tail_events`
-  `[0, 3, 0, 1, 0, 0]`, 450 cell words and the `0x2002_0001`/`0x3002_0001` pair.
+  `[0, 3, 0, 1, 0, 0]`, 450 cell words and the `0x2002_0001`/`0x3002_0001` pair,
+  the enemy's item-id block and eleven parameter words.
 - Retail: `tests/title.rs`
   `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup` —
   `battle_setup_stop` is now
 
   ```
-  srpgstudio: session.getEnemyList answered its element count from the record's
-  +0x228 cell, but element 0 is a class-0 map object whose encoding is not
-  decoded; the port does not fabricate a unit (SATD-srpgstudio-battle-setup)
+  srpgstudio: IScriptUnit.getClass resolves the element's +0x54 class id in the
+  session class list at [0x503270]+0x1FC and answers the class object at
+  [node+0x144]; the class record's parameter table is not decoded
+  (SATD-srpgstudio-battle-setup)
   ```
 
   with `battle_setup_scene=3` and the same installed map.
 - Synthetic: `tests/host_api.rs`
-  `srpg_session_lists_answer_the_record_cells_the_entry_reads` — all nine
-  members answer their own cell's count, `getData` names the member and the
-  offset, and an undeclared list member fails by name;
-  `srpg_session_stores_the_two_words_the_battlesetup_entry_sets` also pins the
-  null answer every list member gives without an installed map.
+  `srpg_session_lists_answer_the_class_0_units_the_unit_getters_read` — the
+  eleven `getParamValue` answers, the null `getItem` slots, the `saveMhp`
+  no-op and the named `getClass` refusal; `srpg_session_stores_the_two_words_the_battlesetup_entry_sets`
+  also pins the null answer every list member gives without an installed map.
 
 ### What stays open
 
-The class-0 element a list returns (the next stop), `getMapCommonEventList`'s
-`session+0x56F88` object, `joinGuestUnit`, the chip blitter `0x4062D0` and the
-chip graphics set, and the async event object `session+0x56F68` behind
-`0x426810` — all under `SATD-srpgstudio-battle-setup`.
+The class record's parameter table behind `unit.getClass()` (the next stop),
+the item-id resolution the player-mode loader does not perform,
+`getMapCommonEventList`'s `session+0x56F88` object, `joinGuestUnit`, the chip
+blitter `0x4062D0` and the chip graphics set, and the async event object
+`session+0x56F68` behind `0x426810` — all under
+`SATD-srpgstudio-battle-setup`.

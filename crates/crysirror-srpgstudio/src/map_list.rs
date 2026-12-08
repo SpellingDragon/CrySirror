@@ -189,11 +189,19 @@ const SUB_LIST_CLASSES: [u32; 6] = [
 /// | `isImmortal` | 95 | `0x42CD20` | `+0x180` |
 /// | `isInjury` | 97 | `0x42CDA0` | `+0x184` |
 /// | `isActionStop` | 101 | `0x42CE20` | `+0x18C` |
+/// | `saveMhp` (setter) | 41 | `0x42BE50` | `+0x2B8` |
+/// | `getParamValue` | 43 | `0x42CAF0` | `+0xC + i*4` (`i <= 0xA`) |
+/// | `setParamValue` (setter) | 44 | `0x42CB60` | `+0xC + i*4` (`i <= 0xA`) |
+/// | `getItem` | 45 | `0x42C3B0` | `+0x1FC + i*4` (`i <= 0x13`), a pointer |
+/// | `getClass` | 14 | `0x42C4C0` | id `+0x54`, class object `[node+0x144]` |
 ///
-/// `+0x54` is a loader-written word no `IScriptUnit` member reads, so it keeps
-/// its offset as a name. `StartEndType` is not a unit member at all: the word is
-/// the session's (`setStartEndType`, slot 45, `0x43D7C0`), while a unit carries
-/// `SortieType` at `+0x170` and `AliveType` at `+0x174`.
+/// `+0x54` is the class id `0x401090` falls back to when the unit is not
+/// fused, so `getClass` (`0x42C4C0`) resolves it through the session's class
+/// list at `[0x503270]+0x1FC` (`[node+8]` id, `[node+0x144]` object); the port
+/// keeps the id as a word and does not answer `getClass`. `StartEndType` is not
+/// a unit member at all: the word is the session's (`setStartEndType`, slot 45,
+/// `0x43D7C0`), while a unit carries `SortieType` at `+0x170` and `AliveType`
+/// at `+0x174`.
 ///
 /// On this copy's start map (record 63, `+8` index 1, `OP`, `25x18`) the enemy
 /// list's single element is `謎の化け物` at `10, 9`, level `1`, hp `23`, and
@@ -246,6 +254,24 @@ pub struct PlaceUnit {
     pub action_stop: u32,
     /// `+0x190`: `getClassUpCount` (`0x42D070`).
     pub class_up_count: u32,
+    /// `+0x58`: the 20-word block the loader copies (`0x47599F`, `0x50` bytes
+    /// from `C+0x10`). The save writer (`0x475390`) stores each runtime item's
+    /// id (`[element+0x1FC+4*i]` → `[element+0x58+4*i]`, `-1` for a null slot),
+    /// so in the save grammar this block is the item-id array. The player-mode
+    /// loader zeroes the *runtime* pointers (`0x475FDF..0x476005`, twenty
+    /// words) and never resolves these ids, so the port keeps the ids as words
+    /// and `getItem` answers the null pointers that load produced
+    /// (`SATD-srpgstudio-battle-setup`).
+    pub item_ids: [u32; 20],
+    /// `+0xC..+0x34`: the eleven parameter words the `0x483A10` loader reads
+    /// into the record (`0x2C` bytes at tag `>= 0x418`, `0x28` below it). The
+    /// class-0 constructor copies them to the element's `+0xC..+0x34`
+    /// (`0x474E3C..0x474E7A`), and `getParamValue` (`0x42CAF0`) answers
+    /// `+0xC + i*4` for `i <= 0xA`, in `ParamGroup`'s order (MHP, POW, MAG,
+    /// SKI, SPD, DEF, LUK, MDF, MOV, WLV, BLD). Below tag `0x418` the record
+    /// only carries ten words; the eleventh keeps `0` here because the native
+    /// getter would read a word the loader never wrote.
+    pub parameters: [u32; 11],
 }
 
 /// One decoded map record.
@@ -1005,7 +1031,12 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
     let map_y = cursor.word("place word +0x4C")?;
     let level = cursor.word("place word +0x50")?;
     let word_54 = cursor.word("place word +0x54")?;
-    cursor.take(PLACE_BLOCK, "place block +0x58")?;
+    // `C+0x10`: the `0x50`-byte `+0x58` block, the save grammar's 20 item ids
+    // (`0x47599F`; the save writer `0x475390` writes them back).
+    let mut item_ids = [0u32; PLACE_BLOCK / 4];
+    for word in &mut item_ids {
+        *word = cursor.word("place item id +0x58")?;
+    }
     cursor.take(0x28, "place block +0x10C")?;
     cursor.word("place word +0x104")?;
     cursor.word("place word +0x108")?;
@@ -1043,8 +1074,14 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
     let sortie_state = cursor.word("place word +0x170")?;
     let alive_state = cursor.word("place word +0x174")?;
     let class_up_count = cursor.word("place word +0x190")?;
-    // `0x483A10` is `0x2C` bytes at tag >= 0x418 and `0x28` below it.
-    cursor.take(if cursor.tag >= 0x418 { 0x2C } else { 0x28 }, "place 0x483A10 block")?;
+    // `0x483A10` at `+0xC`: eleven parameter words at tag `>= 0x418`, ten
+    // below it (`0x2C` bytes against `0x28`; the constructor copies all eleven
+    // cells, so an older copy leaves the eleventh word unwritten).
+    let mut parameters = [0u32; 11];
+    let parameter_words = if cursor.tag >= 0x418 { 11 } else { 10 };
+    for word in parameters.iter_mut().take(parameter_words) {
+        *word = cursor.word("place parameter word +0xC")?;
+    }
     // `0x483B50`: the flag word, then eleven words only when it is zero.
     let flag = cursor.word("place 0x483B50 flag")?;
     if flag == 0 {
@@ -1105,6 +1142,8 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
         injury,
         action_stop,
         class_up_count,
+        item_ids,
+        parameters,
     })
 }
 

@@ -1675,6 +1675,8 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         injury: 1,
         action_stop: 0,
         class_up_count: 3,
+        item_ids: [0xFFFF_FFFF; 20],
+        parameters: [21, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
     };
     let mut ctx = Context::default();
     let record = crysirror_srpgstudio::map_list::MapRecord {
@@ -1737,15 +1739,41 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
             .to_std_string_escaped();
         assert_eq!(text, expected, "{member}");
     }
+    // The two parameter/item members the opening-event chain reads. `getParamValue`
+    // (`0x42CAF0`) answers `+0xC + i*4` for `i <= 0xA`; `getItem` (`0x42C3B0`)
+    // answers the runtime pointer the player loader zeroed, i.e. null for every
+    // slot up to `0x13`.
+    let parameters = [21u32, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+    for (index, expected) in parameters.iter().enumerate() {
+        let answer = call_script_method(element, "getParamValue", &[JsValue::from(index)], &mut ctx)?;
+        assert_eq!(
+            answer.as_number(),
+            Some(f64::from(*expected)),
+            "getParamValue({index}) reads +0xC + i*4"
+        );
+    }
+    let beyond = call_script_method(element, "getParamValue", &[JsValue::from(11)], &mut ctx)?;
+    assert_eq!(beyond.as_number(), Some(0.0), "an index past 0xA reads 0");
+    for index in [0.0, 19.0, 20.0] {
+        let answer = call_script_method(element, "getItem", &[JsValue::from(index)], &mut ctx)?;
+        assert!(answer.is_null(), "getItem({index}) is the null slot: {answer:?}");
+    }
+    let saved = call_script_method(element, "saveMhp", &[JsValue::from(23.0)], &mut ctx)?;
+    assert!(saved.is_undefined(), "saveMhp has no backing cell: {saved:?}");
     // An index past the retained elements is null, not an invented unit.
     let missing = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
     assert!(missing.is_null(), "getData(1) is null: {missing:?}");
-    // The members the retained cells do not back fail by name. `getClass` reads
-    // `+0x1FC`/`+0x144` through the `0xB0`/`0x134` blocks the walk discards.
+    // The class object reads the element's `+0x54` id through the session's
+    // class list; the class record's parameter table is not decoded, so the
+    // member names that table instead of answering a fabricated class.
     let error = call_script_method(element, "getClass", &[], &mut ctx)
         .expect_err("an unbacked member is not answered");
     let message = error.to_string();
-    assert!(message.contains("does not declare \"getClass\""), "{message}");
+    assert!(message.contains("getClass"), "{message}");
+    assert!(
+        message.contains("SATD-srpgstudio-battle-setup"),
+        "{message}"
+    );
     Ok(())
 }
 
