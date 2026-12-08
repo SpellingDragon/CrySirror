@@ -1807,9 +1807,8 @@ fn unproven_instruction(
             format!(
                 "the 12-byte unary form; its operand field is the 0x12 destination field (kind {}, \
                  width {}, {slot}) at all 219 sample sites, but the operator's own effect is not in \
-                 the shipped data and the interpreter is not in the readable image, so opcode 0x{:02x} \
-                 is not executed",
-                operand.kind, operand.width, op
+                 the shipped data and the interpreter is not in the readable image",
+                operand.kind, operand.width
             )
         }
         0x1F..=0x26 | 0x28..=0x32 | 0x37 | 0x39 | 0x3F..=0x41 => match command_argument_count(op) {
