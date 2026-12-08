@@ -980,7 +980,7 @@ fn srpg_base_data_difficulty_list_answers_empty() -> anyhow::Result<()> {
     // unread member bodies still refuse by name
     // (`SATD-srpgstudio-base-data-lists`, docs/native-api/srpgstudio.md).
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], None, None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
 
     let layouts = call_script_method(base, "getCommandLayoutList", &[JsValue::from(0)], &mut ctx)?;
@@ -1113,7 +1113,7 @@ fn srpg_base_data_point_shop_answers_the_empty_shop() -> anyhow::Result<()> {
     // this copy — `SATD-srpgstudio-base-data-lists` records the two members
     // whose record sources stay unread.
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], None, None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
     let shop = call_script_method(base, "getPointShop", &[], &mut ctx)?;
     let shop = shop.as_object().expect("the shop-data object");
@@ -1150,7 +1150,7 @@ fn srpg_base_data_map_list_refuses_without_a_section() -> anyhow::Result<()> {
     // member refuses by name; `srpg_map_list_answers_walked_records` covers the
     // decoded path.
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], None, None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
     let error = call_script_method(base, "getMapList", &[], &mut ctx)
         .expect_err("the project map list is not decoded without a section");
@@ -1231,7 +1231,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
     };
     let decoded = Ok(list);
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], Some(&decoded), &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], Some(&decoded), None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
     let returned = call_script_method(base, "getMapList", &[], &mut ctx)
         .expect("the walked list answers");

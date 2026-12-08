@@ -42,6 +42,7 @@ pub(crate) use boa_engine::Context as ScriptContext;
 use crysirror_core::service::HostServices;
 
 use crate::archive::sdts::{Store, read_record};
+use crate::class_list::SATD_CLASS_LIST;
 use crate::event::{AccessorAnswer, CommandObject};
 use crate::project::{ProjectConfig, UserExtension};
 
@@ -1140,16 +1141,31 @@ thread_local! {
     /// non-`Copy` state.
     static LAYOUTS: std::cell::RefCell<Vec<crate::event::LayoutList>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// The base-data class list `IScriptUnit.getClass` resolves through,
+    /// published by [`base_data`] and shared by `Rc` so every unit object
+    /// answers without cloning the 191 records.
+    static CLASS_LIST: std::cell::RefCell<Option<std::result::Result<
+        std::rc::Rc<crate::class_list::ClassList>,
+        String,
+    >>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `root.getBaseData()`: the base-data object.
 pub fn base_data(
     layouts: &[crate::event::LayoutList],
     map_list: Option<&std::result::Result<crate::map_list::MapList, String>>,
+    class_list: Option<&std::result::Result<crate::class_list::ClassList, String>>,
     ctx: &mut Context,
 ) -> Result<JsValue> {
     log::debug!("P2A-BASE lists={}", layouts.len());
     LAYOUTS.with(|slot| *slot.borrow_mut() = layouts.to_vec());
+    CLASS_LIST.with(|slot| {
+        *slot.borrow_mut() = class_list.map(|list| {
+            list.as_ref()
+                .map(|list| std::rc::Rc::new(list.clone()))
+                .map_err(|reason| reason.clone())
+        });
+    });
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let method = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -2183,22 +2199,18 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
     // never resolves it into item objects, so every slot answers null rather
     // than an invented weapon (`SATD-srpgstudio-battle-setup`).
     set_unit_member(&object, "getItem", JsValue::null(), ctx)?;
-    // `getClass` (`0x42C4C0`, slot 14) resolves the element's `+0x54` class id
-    // through the session class list at `[0x503270]+0x1FC` (`[node+8]` id,
-    // `[node+0x144]` object). The id is a retained cell; the class object's
-    // parameter table is not decoded, so the member refuses instead of
-    // answering a class whose bonuses would be invented.
+    // `getClass` (`0x42C4C0`, slot 18) resolves the element's `+0x54` class id
+    // in the base-data class list at `[0x503270]+0x1FC` (`[node+8]` id) and
+    // answers the node (`+0x144` is the unlocated wrapper; the port answers the
+    // record, see [`class_object`]). The fused id rewrite (`0x401090` reads
+    // `+0x288`/`+0x280` and the `project+0x2A4` list) needs cells the class-0
+    // walk does not retain; it stays `SATD-srpgstudio-class-list`.
     let get_class = FunctionObjectBuilder::new(
         ctx.realm(),
-        NativeFunction::from_copy_closure(|_this, _args, _ctx| {
-            Err(js_err(
-                "srpgstudio: IScriptUnit.getClass resolves the element's +0x54 class id in the \
-                 session class list at [0x503270]+0x1FC and answers the class object at \
-                 [node+0x144]; the class record's parameter table is not decoded \
-                 (SATD-srpgstudio-battle-setup)"
-                    .to_string(),
-            ))
-        }),
+        NativeFunction::from_copy_closure_with_captures(
+            class_object,
+            JsValue::from(f64::from(unit.word_54)),
+        ),
     )
     .name(JsString::from("getClass"))
     .length(0)
@@ -2219,6 +2231,172 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
         .set(JsString::from("getUnitStyle"), style, false, ctx)
         .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.getUnitStyle: {error}")))?;
     Ok(declared_object(object, session_unit_get, ctx))
+}
+
+/// The `IScriptClass` object `unit.getClass()` answers.
+///
+/// `0x42C4C0` resolves the element's `+0x54` id in the base-data class list
+/// (`[0x503270]+0x1FC`, id `[node+8]`, head node when no node matches) and
+/// answers `[node+0x144]`. That wrapper slot is zeroed by the record
+/// constructor and no located store fills it, so the port answers the class
+/// **record** the load built (see [`crate::class_list`]). The members the probe
+/// proved answer the record's cells; the members whose cell is only a candidate
+/// keep a named `Open` failure instead of an invented value.
+fn class_object(
+    _this: &JsValue,
+    _args: &[JsValue],
+    class_id: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let id = class_id.to_number(ctx).unwrap_or(0.0);
+    let id = u32::try_from(id as i64)
+        .map_err(|_| js_err(format!("srpgstudio: unit.getClass carries class id {id}, not a u32")))?;
+    CLASS_LIST.with(|slot| {
+        let slot = slot.borrow();
+        let list = match slot.as_ref() {
+            None => {
+                return Err(js_err(
+                    "srpgstudio: IScriptUnit.getClass needs the base-data class list at \
+                     [0x503270]+0x1FC, which root.getBaseData() publishes; no script asked for \
+                     the base data before the unit member (SATD-srpgstudio-class-list)"
+                        .to_string(),
+                ));
+            }
+            Some(Err(reason)) => {
+                return Err(js_err(format!(
+                    "srpgstudio: IScriptUnit.getClass needs the base-data class list at \
+                     [0x503270]+0x1FC; its decode failed: {reason} \
+                     (SATD-srpgstudio-class-list)"
+                )));
+            }
+            Some(Ok(list)) => list,
+        };
+        let Some(record) = list.resolve(id) else {
+            return Err(js_err(format!(
+                "srpgstudio: IScriptUnit.getClass resolved class id {id} in the base-data list at \
+                 {:#x}, which holds no record ({SATD_CLASS_LIST})",
+                list.at
+            )));
+        };
+        let object = JsObject::with_object_proto(ctx.intrinsics());
+        // The two tables the stat clamp reads (`0x45D860` ceiling, `0x45DAB0`
+        // base) and the growth table (`+0x98`, the same encoding; by position
+        // and by the interface list this is the growth array, consumer not
+        // located).
+        for (name, values) in [
+            ("getParameterBonus", &record.base.values),
+            ("getMaxParameter", &record.maximum),
+            ("getPrototypeGrowthArray", &record.growth.values),
+        ] {
+            set_class_indexed(&object, name, values, ctx).map_err(js_anyhow)?;
+        }
+        // `+0x20` is the class type (`0x414F88` accepts only 0/1/2); `+0x50` is
+        // the only version-gated scalar left unclaimed (`getBonusExp`); `+0x48`
+        // and `+0x4C` are the two `getMaxLv` candidates, both `1` on every
+        // measured record, and the answer takes the first with that choice
+        // recorded as debt.
+        set_unit_member(&object, "getClassType", JsValue::from(f64::from(record.class_type)), ctx)?;
+        set_unit_member(&object, "getBonusExp", JsValue::from(f64::from(record.word_50)), ctx)?;
+        set_unit_member(&object, "getMaxLv", JsValue::from(f64::from(record.max_lv.0)), ctx)?;
+        // `isClassTypeMatched` compares the same `+0x20` word (`0x414F88`'s
+        // comparison family accepts exactly 0, 1 and 2).
+        let class_type = JsValue::from(f64::from(record.class_type));
+        let matched = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, args, class_type, ctx| {
+                    let class_type = class_type.to_number(ctx).unwrap_or(0.0) as i64;
+                    let value = args
+                        .first()
+                        .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                    Ok(JsValue::from(value == class_type))
+                },
+                class_type,
+            ),
+        )
+        .name(JsString::from("isClassTypeMatched"))
+        .length(1)
+        .build();
+        object
+            .set(JsString::from("isClassTypeMatched"), matched, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptClass.isClassTypeMatched: {error}")))?;
+        // The members whose cell is a candidate only, plus the `+0xD0` object
+        // whose binding is not proven and the member with no candidate cell.
+        // The record keeps the data; the call fails by name until the binding
+        // is proven (`SATD-srpgstudio-class-list`).
+        for (name, reason) in [
+            ("getClassOption", "the +0x64 word is a candidate and the member binding is not proven"),
+            ("getClassMotionFlag", "the +0x28 word is a candidate and the member binding is not proven"),
+            ("getClassRank", "the +0x24 tag word is a candidate and the member binding is not proven"),
+            ("getClassAnime", "the +0x58/+0x5C/+0x60 lists exist; which one is the anime is not proven"),
+            ("getMotionIdCollection", "the +0x58/+0x5C/+0x60 lists exist; which one is the collection is not proven"),
+            ("getEquipmentWeaponTypeReferenceList", "the +0xC4/+0xC8/+0xCC lists exist; which one is the weapon-type list is not proven"),
+            ("getRaceReferenceList", "the +0xC4/+0xC8/+0xCC lists exist; which one is the race list is not proven"),
+            ("getPrototypeInfo", "the +0xD0 object is loaded and kept, but its member binding is not proven"),
+            ("getCharChipLoopType", "no candidate cell is located for this member"),
+        ] {
+            open_member_method(
+                &object,
+                "IScriptClass",
+                name,
+                &format!("{reason} ({SATD_CLASS_LIST})"),
+                ctx,
+            )
+            .map_err(js_anyhow)?;
+        }
+        Ok(declared_object(object, class_object_get, ctx))
+    })
+}
+
+/// The `get` trap of the `IScriptClass` object.
+fn class_object_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptClass", args, ctx)
+}
+
+/// One indexed member over an eleven-word table (`+0x6C + 4*i` shape): an index
+/// past the eleventh answers `0`, like [`crate::class_list::ParameterTable::value`]
+/// and the native readers.
+fn set_class_indexed(
+    object: &JsObject,
+    name: &'static str,
+    values: &[i32; crate::class_list::PARAMETERS],
+    ctx: &mut Context,
+) -> Result<()> {
+    let joined = values
+        .iter()
+        .map(i32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, values, ctx| {
+                let values = values.to_string(ctx)?.to_std_string_escaped();
+                let index = args
+                    .first()
+                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                let value = usize::try_from(index)
+                    .ok()
+                    .and_then(|index| values.split(',').nth(index))
+                    .and_then(|word| word.parse::<i32>().ok())
+                    .unwrap_or(0);
+                Ok(JsValue::from(f64::from(value)))
+            },
+            JsValue::from(JsString::from(joined)),
+        ),
+    )
+    .name(JsString::from(name))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: IScriptClass.{name}: {error}"))
+        .map(|_| ())
+}
+
+/// `anyhow` → Boa conversion for the helpers that keep the crate's error type.
+fn js_anyhow(error: anyhow::Error) -> boa_engine::JsError {
+    js_err(format!("{error:#}"))
 }
 
 /// The `IScriptUnitStyle` object `unit.getUnitStyle()` answers.

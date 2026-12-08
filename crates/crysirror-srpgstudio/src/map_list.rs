@@ -498,6 +498,19 @@ impl MapList {
     }
 }
 
+/// Walk one class-`0` list at `at` and answer the offset it ends at.
+///
+/// The base-data block's class-`0` unit list is the left anchor of the class
+/// list `getClass` resolves through (`0x494160` reads class `0` then class `1`),
+/// so [`crate::class_list`] scans for that pair. The elements are walked with
+/// the same `0x475940` record the map sub-lists use; their cells are dropped
+/// because only the end of the list is consumed here.
+pub(crate) fn walk_place_list(bytes: &[u8], at: usize, tag: u32) -> Result<usize> {
+    let mut cursor = Reader { bytes, at, tag };
+    cursor.place_list(0, "base-data unit list")?;
+    Ok(cursor.at)
+}
+
 /// Decode the map list at the section's hand-off cursor.
 ///
 /// The count is always reported; the walk keeps only the records it finished

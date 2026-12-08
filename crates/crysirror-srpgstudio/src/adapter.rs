@@ -276,6 +276,10 @@ struct Session {
     /// class `0x190`), or the reason its walk stopped; `None` until the data
     /// section is read.
     map_list: Option<std::result::Result<crate::map_list::MapList, String>>,
+    /// The base-data class list `IScriptUnit.getClass` resolves through
+    /// (project `+0x1FC`, data class 1), or the reason it was not found;
+    /// `None` until the data section is read.
+    class_list: Option<std::result::Result<crate::class_list::ClassList, String>>,
     /// `[0x502FB4]+0x264`: the map record `SceneController.newGame` found
     /// through `0x45A730` and `0x418E00` installed, `None` before that install.
     /// The install writes the same record pointer to `[0x502FB4]+0x250+0x14`
@@ -332,6 +336,7 @@ impl Session {
             project_ui: None,
             project_graphics: None,
             map_list: None,
+            class_list: None,
             installed_map: None,
             exit_code: 0,
             background: 0,
@@ -678,6 +683,39 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().map_list = Some(map_list);
+        // The base-data class list (`project+0x1FC`, data class 1) the unit
+        // members resolve through `0x42C4C0`. It follows the base-data unit
+        // list; the classes between the map list and that pair are not
+        // decoded, so the pair is found by structure (see
+        // [`crate::class_list`]).
+        let class_list = match crate::class_list::decode(&section, header.tag) {
+            Ok(list) => {
+                match list.records.first() {
+                    Some(first) => log::info!(
+                        "srpgstudio: base-data class list at {:#x}: {} record(s) after the \
+                         {}-record unit list at {:#x}, ends {:#x}; first index {} {:?}",
+                        list.at,
+                        list.count,
+                        list.unit_count,
+                        list.unit_list_at,
+                        list.end,
+                        first.index,
+                        first.name.trim_end_matches('\0')
+                    ),
+                    None => log::warn!(
+                        "srpgstudio: base-data class list at {:#x} declares {} record(s)",
+                        list.at,
+                        list.count
+                    ),
+                }
+                Ok(list)
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the base-data class list is not decoded: {error:#}");
+                Err(format!("{error:#}"))
+            }
+        };
+        self.session.borrow_mut().class_list = Some(class_list);
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",
@@ -1566,7 +1604,8 @@ impl RootSurface {
             "srpgstudio: the data section carries no command layout the scan accepts",
         )?;
         let map_list = session.map_list.as_ref();
-        crate::script_js::base_data(&layouts.lists, map_list, ctx)
+        let class_list = session.class_list.as_ref();
+        crate::script_js::base_data(&layouts.lists, map_list, class_list, ctx)
     }
 }
 

@@ -3,6 +3,7 @@
 pub mod adapter;
 pub mod archive;
 pub mod census;
+pub mod class_list;
 pub mod crypto;
 pub mod draw;
 pub mod event;
