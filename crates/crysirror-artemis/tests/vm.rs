@@ -1775,11 +1775,9 @@ fn artemis_used_surface_contract_complete() {
     // this table, so a silent widening or a silent drop fails here.
     let handled_tags = [
         "@", "call", "calllua", "exit", "flip", "if", "jump", "lyc", "lydel", "lyprop",
-        "return", "seplay", "sestop", "stop", "wait",
+        "lytweendel", "return", "seplay", "sestop", "stop", "wait",
     ];
-    let open_tags = [
-        "dialog", "lytweendel", "reset", "tag",
-    ];
+    let open_tags = ["dialog", "reset", "tag"];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
         "setEventHandler", "setFlickSensitivity", "setMagicPath", "setTagFilter",
@@ -1851,7 +1849,7 @@ fn artemis_used_surface_contract_complete() {
     }
 
     // Every Open used tag names what is missing, so a caller sees the gap.
-    for name in ["dialog", "lytweendel", "reset", "tag"] {
+    for name in ["dialog", "reset", "tag"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
@@ -4761,4 +4759,281 @@ fn artemis_lyevent_refuses_an_unestablished_shape() {
         }
         assert!(error.contains(want), "`{probe}` did not fail as {want}: {error}");
     }
+}
+
+// ---- the tween model ---------------------------------------------------------
+
+/// `lytween` (handler RVA 0x16c600) animates one of the six layer properties
+/// `lyprop` writes, over `time` milliseconds, after `delay`.
+///
+/// The body reads `param` (0x7de290) and compares it against `alpha`
+/// (0x7d8060), `left` (0x7d8008), `top` (0x7d8010), `xscale` (0x7d8110),
+/// `yscale` (0x7d8118) and `rotate` (0x7d8068); `from` (0x7debd0) and `to`
+/// (0x7dea64) go through `atof` (0x6c879f), `time`/`msec` and `delay` through
+/// `atoi` (0x6cbcef). An animation advances with the frame list the tick walks
+/// at 0x14f644, which is why it keeps moving while the stream is parked at the
+/// `[stop]` that follows it here.
+#[test]
+fn artemis_lytween_advances_the_layer_property_over_time() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:tag{\"lyc\", id=\"1\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyprop\", id=\"1\", alpha=\"0\"}\n\
+\te:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"0\", to=\"255\", time=\"1000\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", PROBE.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    // 500 ms per step: the tween starts on the step that queues it (now 5000)
+    // and is sampled at 5000, 5500, 6000 — the halfway point and then the end.
+    let mut host = ticking_host(500);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(machine.tween_count(), 1, "the tween did not start");
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("0"),
+        "the tween wrote before its first frame"
+    );
+
+    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("128"),
+        "the halfway sample is not the linear midpoint of 0..255"
+    );
+    assert!(
+        host.log
+            .contains("submit.PutVisual.tint:Color([255, 255, 255, 128])"),
+        "the animated alpha never reached the sprite tint: {:?}",
+        host.log.calls()
+    );
+    assert_eq!(machine.tween_count(), 1, "the tween ended early");
+
+    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("255"),
+        "the animation did not land on `to`"
+    );
+    assert_eq!(machine.tween_count(), 0, "the finished tween was not retired");
+}
+
+/// `lytweendel` (handler 0x16eb50) removes the records of one layer id: the
+/// property stays at the value it last held instead of reaching `to`.
+#[test]
+fn artemis_lytweendel_stops_the_animation() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:tag{\"lyc\", id=\"1\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"0\", to=\"255\", time=\"1000\"}\n\
+end\n\
+function stop_it() e:tag{\"lytweendel\", id=\"1\"} end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wait time=\"400\"]\n\
+[calllua function=\"stop_it\"]\n\
+[stop]\n";
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", PROBE.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = ticking_host(500);
+    // The `wait` ends the first step; the second samples the tween at 500 ms
+    // and then deletes it before the `[stop]` parks the stream.
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 64).expect("the step"),
+        VmYield::WaitUntil(5_400)
+    );
+    assert_eq!(machine.tween_count(), 1, "the tween did not start");
+    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(machine.tween_count(), 0, "`lytweendel` left the tween running");
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("128"),
+        "the deleted animation did not keep its last sampled value"
+    );
+    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
+        Some("128"),
+        "a deleted animation kept writing"
+    );
+}
+
+/// The tween shapes this build does not state fail by name: an animated
+/// property outside the six, a curve outside the two modelled ones, a value
+/// that is not a number, and a field the handler has no literal for.
+#[test]
+fn artemis_lytween_refuses_an_unestablished_shape() {
+    for (probe, want) in [
+        (
+            "e:tag{\"lytween\", id=\"1\", param=\"width\", from=\"0\", to=\"10\", time=\"10\"}",
+            "param=\"width\"",
+        ),
+        (
+            "e:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"0\", to=\"10\", \
+             time=\"10\", ease=\"easein_quad\"}",
+            "ease",
+        ),
+        (
+            "e:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"abc\", to=\"10\", time=\"10\"}",
+            "is not a number",
+        ),
+        (
+            "e:tag{\"lytween\", id=\"1\", param=\"alpha\", from=\"0\", to=\"10\", \
+             time=\"10\", loop=\"1\"}",
+            "outside the accepted vocabulary",
+        ),
+    ] {
+        let script = format!(
+            "*top\n[lua]\nfunction boot(engine) e = engine end\nfunction go() {probe} end\n[/lua]\n\
+[calllua function=\"boot\"]\n[calllua function=\"go\"]\n[stop]\n"
+        );
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        let mut error = String::new();
+        for _ in 0..16 {
+            match machine.step(&mut host, Default::default(), 64) {
+                Ok(VmYield::Halted) => break,
+                Ok(_) => {}
+                Err(cause) => {
+                    error = format!("{cause:#}");
+                    break;
+                }
+            }
+        }
+        assert!(error.contains(want), "`{probe}` did not fail as {want}: {error}");
+    }
+}
+
+// ---- the input pump ----------------------------------------------------------
+
+/// The layer pump: a press inside a registered layer's rectangle runs that
+/// layer's `lyevent{type="click"}` handler, and a press outside every
+/// rectangle runs nothing.
+///
+/// The rectangle is what the retail `csvbtn3` shape states: the image child
+/// (`500.bt.2.0`) carries `clip="0,0,136,66"` (the crop extent,
+/// `csv_android.tbl:586`) and the parent it hangs under carries
+/// `left="339" top="628"` (`system/ui/button.lua:63`), so the hit area is
+/// `339,628..475,694`.
+#[test]
+fn artemis_layer_click_fires_the_registered_handler() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+clicks = 0\n\
+function on_click(e, param) clicks = clicks + 1 end\n\
+function go()\n\
+\te:tag{\"lyc\", id=\"500.bt.2.0\", file=\"title/start\"}\n\
+\te:tag{\"lyprop\", id=\"500.bt.2\", left=\"339\", top=\"628\"}\n\
+\te:tag{\"lyprop\", id=\"500.bt.2.0\", clip=\"0,0,136,66\"}\n\
+\te:tag{\"lyevent\", id=\"500.bt.2.0\", type=\"click\", handler=\"calllua\",\n\
+\t       [\"function\"]=\"on_click\", name=\"ttl1\", key=\"bt_start\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let boot = || {
+        let (dir, pack) = mount_entries(&[
+            ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+            ("system/first.iet", PROBE.as_bytes().to_vec()),
+            ("title/start.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+        ]);
+        let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+        (dir, machine)
+    };
+
+    let (_dir, mut machine) = boot();
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(
+        machine.detached_sheet("500.bt.2").is_some(),
+        "the parent sheet the button is placed with was dropped"
+    );
+    let mut input = crysirror_core::service::InputFrame::default();
+    input.pointer_x = 400;
+    input.pointer_y = 650;
+    input.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    input.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    assert_eq!(machine.step(&mut host, input, 64).expect("the step"), VmYield::Halted);
+    assert!(truth(&machine, "clicks"), "the click inside the button did not land");
+
+    // The same press outside the rectangle reaches no handler.
+    let (_dir, mut machine) = boot();
+    let mut host2 = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host2), "halted");
+    let mut outside = crysirror_core::service::InputFrame::default();
+    outside.pointer_x = 100;
+    outside.pointer_y = 100;
+    outside.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    outside.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    assert_eq!(machine.step(&mut host2, outside, 64).expect("the step"), VmYield::Halted);
+    assert!(!truth(&machine, "clicks"), "a press outside the button fired a handler");
+}
+
+/// The key pump: a press of the shared button a `setonpush` record was
+/// registered for runs that record's `function` with the registered table;
+/// a key with no record runs nothing.
+///
+/// `setonpush` (0x1708b0) stores the whole tag the framework's writer builds
+/// (`handler="calllua"`, `function="setonpush_calllua"`, `key`/`adv`/`ui`/
+/// `btn`, `system/adv/keyconfig.lua:382-391`), and the pump hands it back to
+/// the dispatcher. Key code 13 is `VK_RETURN` in `KEY_BINDINGS`.
+#[test]
+fn artemis_key_push_fires_the_setonpush_record() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+pushes = 0\n\
+pushed_key = 0\n\
+function on_push(e, param)\n\
+\tpushes = pushes + 1\n\
+\tpushed_key_is_13 = (tonumber(param.key) == 13)\n\
+end\n\
+function go()\n\
+\te:tag{\"setonpush\", key=\"13\", handler=\"calllua\", [\"function\"]=\"on_push\",\n\
+\t       adv=\"CLICK\", ui=\"CLICK\", btn=\"CLICK\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let mut enter = crysirror_core::service::InputFrame::default();
+    enter.buttons_down = crysirror_core::service::buttons::ENTER;
+    enter.buttons_pressed = crysirror_core::service::buttons::ENTER;
+    assert_eq!(machine.step(&mut host, enter, 64).expect("the step"), VmYield::Halted);
+    assert!(truth(&machine, "pushes"), "the registered key did not fire");
+    assert!(
+        truth(&machine, "pushed_key_is_13"),
+        "the handler did not receive the registered key"
+    );
+
+    // A key with no record posts nothing.
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host2 = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host2), "halted");
+    let mut space = crysirror_core::service::InputFrame::default();
+    space.buttons_down = crysirror_core::service::buttons::SPACE;
+    space.buttons_pressed = crysirror_core::service::buttons::SPACE;
+    assert_eq!(machine.step(&mut host2, space, 64).expect("the step"), VmYield::Halted);
+    assert!(!truth(&machine, "pushes"), "an unregistered key fired a handler");
 }

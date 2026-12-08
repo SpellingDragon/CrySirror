@@ -284,8 +284,14 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "lydrag", route: Route::Open("native editor model not established") },
     Entry { name: "lyedit", route: Route::Open("native editor model not established") },
     Entry { name: "lysave", route: Route::Capture },
-    Entry { name: "lytween", route: Route::Open("tween model has no shared mapping yet") },
-    Entry { name: "lytweendel", route: Route::Open("tween model has no shared mapping yet") },
+    // The tween pair: `lytween` starts one record on the layer and
+    // `lytweendel` removes the records of one id (handlers 0x16c600 and
+    // 0x16eb50). An animation writes the same property sheet `lyprop` writes
+    // (the completion synthesises a `lyprop`, literal at 0x16e969), so the
+    // route is the retained-layer one; the six animated property names and the
+    // two modelled curves are in `vm::Tween`.
+    Entry { name: "lytween", route: Route::Layer },
+    Entry { name: "lytweendel", route: Route::Layer },
     Entry { name: "tweenset", route: Route::Open("tween model has no shared mapping yet") },
     Entry { name: "/tweenset", route: Route::Open("tween model has no shared mapping yet") },
     Entry { name: "anime", route: Route::Open("animation model has no shared mapping yet") },

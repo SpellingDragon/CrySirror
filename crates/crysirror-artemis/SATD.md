@@ -93,9 +93,11 @@ load path.
 ## SATD-artemis-layer-and-tween
 
 **Scope and current location.** `src/vm.rs` `create_layer`/`remove_layer`;
-rows `lyrename`, `lyprop`, `lytween`, `lytweendel`, `tweenset`, `/tweenset`,
-`anime`, `animedel`, `lydrag`, `lyedit`, `flip`, `trans`, plus
-`e:loadPngComments` (`lyevent` moved to `SATD-artemis-event-callbacks`).
+rows `lyrename`, `lyprop`, `tweenset`, `/tweenset`, `anime`, `animedel`,
+`lydrag`, `lyedit`, `flip`, `trans`, plus
+`e:loadPngComments` (`lyevent` moved to `SATD-artemis-event-callbacks`);
+`lytween`/`lytweendel` closed their first shape in batch 9 and their remaining
+fields are `SATD-artemis-tween-easing`.
 
 **Detail.** `lyc` reads exactly the six native literals of its handler (RVA
 0x166f90) — `file` 0x7d8a68, `width` 0x7d8014, `height` 0x7d801c, `color`
@@ -145,8 +147,9 @@ removes no shared visual and an absent node is tolerated
 
 ## SATD-artemis-layer-path
 
-**Scope and current location.** `src/vm.rs` `layer_handle`/`remove_layer`;
-rows `lydel`, `lyrename`, `lysave`, and the `lyprop` path ids.
+**Scope and current location.** `src/vm.rs` `layer_handle`/`remove_layer`/
+`detached_sheets`; rows `lydel`, `lyrename`, `lysave`, and the `lyprop` path
+ids.
 
 **Detail.** The native layer store is a tree keyed by the `id` string: `lyc`
 (0x166f90) copies the `id` bytes into the tree call at vtable `+0xb4`, and
@@ -165,7 +168,11 @@ walker collects a sibling chain before the caller erases each name).
 **Remaining work.** Replace the `u32` layer map with a string-keyed tree (or
 a name registry) so paths, `lyrename` and non-integer ids address their native
 nodes; then apply the walk's erase range and decide whether `lysave` should
-capture only the named node.
+capture only the named node. `detached_sheets` is the stop-gap the pump reads:
+a `lyprop` whose id has no `lyc` node keeps its sheet so an ancestor's
+`left`/`top` is still available as a hit origin (batch 9). It carries no
+subtree semantics — `lydel id="500"` still erases only the exact key and
+`visible`/`clip` inheritance is not modelled.
 
 **Closure evidence.** A tree-backed layer map driven by the boot's own
 `chgmsg`/`lyc2`/`lydel` id forms, with a screenshot-parity case for a dotted
@@ -512,9 +519,28 @@ are accepted, unread.
 **Remaining work.** Wire `onLoad` when the native `load` path lands; either
 find an `onInputEvent` trigger or keep the key documented as stored but dead;
 establish the per-event firing seams and dispatch order for the 40
-`seton*`/`delon*` records; establish the `lyevent` pump (the hit test that walks
-the layer tree and hands the stored tag to `0x154e70`) and the `reset`/`enable`/
-`disable` state switches.
+`seton*`/`delon*` records — the `setonpush` face is modelled (pump below), the
+other twenty are stored only; establish the `lyevent` pump's native walk (the
+hit test that walks the layer tree and hands the stored tag to `0x154e70`) and
+the `reset`/`enable`/`disable` state switches.
+
+**Pump model (batch 9).** `Machine::pump_input` fires two faces: layer events
+and key pushes. The pointer has one hit test (`Machine::hit_test`): a
+registered layer contributes its sheet's `clip` extent at the origin its own or
+nearest ancestor's `left`/`top` states, because `csvbtn3` places a button by
+tagging the parent (`500.bt.2 left=339 top=628`, `system/ui/button.lua:63`)
+while the image child carries only `clip` (`csv_android.tbl:586`); the topmost
+candidate wins by `z` and then by id, since the native sibling order is open
+below. A hover change fires `rollout` then `rollover`, a press fires `click`,
+and the same step's key press fires the `setonpush` record through
+`host_map::KEY_BINDINGS`. The layer event precedes the key push because the
+framework encodes that order: `btn_clickex` stores `flg.btnclick`
+(`system/ui/button.lua:159-172`) and `setonpush_calllua` refuses a click key
+without it (`system/adv/keyconfig.lua:147-151`). The dispatched call is the
+`calllua` body (`0x158080`): one field, `function`, and the tag table as the
+argument. Not modelled: the native tree walk (clip/`dragarea` shapes,
+penetration, sibling order), pointer coordinates on the tag, the drag family,
+`keyrepeat`, and the twenty non-push `seton*` faces.
 
 **Closure evidence.** Each registered event fired from its real seam and
 observed by the registering script (the click-wait, save and debug-skip cases
@@ -522,6 +548,63 @@ are exercised by `artemis_click_wait_fires_the_registered_events`,
 `artemis_save_fires_the_registered_on_save` and
 `artemis_debug_skip_fast_forwards_and_fires_out`); for `onInputEvent`, a cited
 trigger site or a recorded negative.
+
+## SATD-artemis-tween-easing
+
+**Scope and current location.** `src/vm.rs` `Tween`/`TweenEase`/`begin_tween`;
+rows `lytween`, `lytweendel`.
+
+**Detail.** The handler (RVA 0x16c600, registered at 0x14aed9 with
+`mov edx, 0x56c600`) reads one attribute name per field: `id` 0x7de38c,
+`param` 0x7de290, `from` 0x7debd0, `to` 0x7dea64, `time` 0x7de434, `msec`
+0x7de780, `delay` 0x7de778 and `ease` 0x7de594, plus the completion and
+looping fields `handler` 0x3de208, `file` 0x3d8a68, `label` 0x7de200,
+`delete` 0x3debd8, `loop` 0x3d8a60, `loopdelay` 0x3debf0, `repeat` 0x3debe0,
+`yoyo` 0x3debe8 and `sync` 0x3debfc. `param` selects one of six properties —
+`alpha` 0x7d8060, `left` 0x7d8008, `top` 0x7d8010, `xscale` 0x7d8110,
+`yscale` 0x7d8118, `rotate` 0x7d8068 — and the completion synthesises a
+`lyprop` with the end value (literal at 0x16e969), which is why an animation
+publishes through `apply_layer_properties` instead of a private write.
+Batch 9 models `id`/`param`/`from`/`to`/`time`/`msec`/`delay`/`ease` plus the
+framework's `sys`/`event` transport and publishes through the `lyprop` sheet;
+the ten loop/callback fields fail by name.
+
+**Remaining work.** The thirty curve names sit at 0x3de59c..0x3de76c
+(`easein_quad` … `easeinout_bounce`) behind an index the body compares one by
+one; only the unshaped curve and `easeout_quad` are modelled, and
+`easeout_quad` is written as the standard `1-(1-t)^2` because its formula was
+not byte-compared — no reference frame exists to settle it. Also open: the
+loop family (`loop`/`repeat`/`yoyo`/`loopdelay`), `sync`, and the completion
+callback (`handler` with `file`/`label`) and `delete`.
+
+**Closure evidence.** A tick-by-tick value table for each of the thirty curves
+read out of the handler's own arithmetic, plus a loop/repeat example whose
+frames match the native timeline.
+
+## SATD-artemis-script-stop-resume
+
+**Scope and current location.** `src/vm.rs` the `jump` arm of `run_native`;
+rows `jump`, `stop`.
+
+**Detail.** `stop` (0x157690) writes status 3 at 0x157726 and never clears it,
+and the status-3 tick path (`0x14fc16` → `0x14fc2c`/`0x14fc4b`) only updates
+the window list, so the stream stays parked while the frame services and input
+keep running. The writer that returns `[engine+0xb60]` to 0 after a click was
+not located: the status writer 0x1558a0 has seven call sites (0x14fc3e for a
+clock wait, 0x1506bd/0x15085e/0x1509dc for the transitions, 0x150ef6 for
+`exit`, 0x15cc46 inside the `@` click wait, 0x16e7d9 in the tween body) and
+none of them is an input pump, while the framework's own `game_run()`
+(`system/adv/func.lua:87`) has no caller in the shipped scripts. Batch 9
+therefore resumes on the cursor move a jump performs
+(`docs/validation/artemis-title-interaction.md` §9 ❓1, §10.5): a `jump` that
+arrives while the stream is halted clears the halt and writes status 0.
+
+**Remaining work.** Locate the native resume writer — the input pump that
+delivers a registered handler is the remaining candidate — and replace this
+model with its cell write and its ordering against the handler call.
+
+**Closure evidence.** A call-site or cell-write trace showing status leaving 3,
+plus a boot whose click continues the stream without the jump-driven resume.
 
 ## SATD-artemis-explicit-unsupported
 

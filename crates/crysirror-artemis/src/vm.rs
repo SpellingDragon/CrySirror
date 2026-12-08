@@ -49,8 +49,8 @@ use crate::script::{self, Item, ItemKind, Script};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
-    AudioParameters, AudioPreparePhase, AudioRequest, ClientStorage, EncodedAudio, FontJob,
-    FontLoadSource, FontLoadSpec, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT,
+    buttons, AudioParameters, AudioPreparePhase, AudioRequest, ClientStorage, EncodedAudio,
+    FontJob, FontLoadSource, FontLoadSpec, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT,
 };
 use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode};
 use crysirror_core::vm::VmYield;
@@ -518,9 +518,13 @@ impl PropertySheet {
 /// The native body dispatches on the tag name string, stores the callback's
 /// `file`/`label` (at `[engine+0xab0]` and the script-call queue built by
 /// `0x1510c0`) and per-event selectors (`key` for `push`, `id` for the
-/// layer/tween events, `button` for the window buttons). The event pump that
-/// would fire these records is not modelled; the registry is the established
-/// part ([`SATD.md`] SATD-artemis-event-callbacks).
+/// layer/tween events, `button` for the window buttons). The pump that fires a
+/// record hands the *tag it was registered with* back to the script: the
+/// framework's `setonpush` writer folds `handler="calllua"`,
+/// `function="setonpush_calllua"`, `key`/`adv`/`ui`/`btn` into one table
+/// (`system/adv/keyconfig.lua:382-391`), and `setonpush_calllua` reads those
+/// fields off the parameter it receives (`keyconfig.lua:85-95`), so the record
+/// keeps the whole attribute sheet.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CallbackRecord {
     /// `file` attribute: the script the native callback would queue.
@@ -537,6 +541,8 @@ pub struct CallbackRecord {
     pub penetration: bool,
     /// `keyrepeat` flag (`setonpush`).
     pub key_repeat: bool,
+    /// The registered tag's attribute sheet, in script order.
+    pub attrs: Vec<(String, Option<Vec<u8>>)>,
 }
 
 /// One `lyevent` registration: which Lua function one layer event names.
@@ -548,9 +554,9 @@ pub struct CallbackRecord {
 /// — `click`, `rollover`, `rollout`, `dragin`, `drag`, `dragout` — exactly the
 /// six [`host_map::NativeEvent`] layer variants. The handler publishes the
 /// event on the layer object's vtable `+0x80` (0x16a9b7) with the tag copy as
-/// its payload; the pump that turns a hit into a `calllua` is not modelled
-/// ([`SATD.md`] SATD-artemis-event-callbacks), so this record is the
-/// established part.
+/// its payload; the hit pump reads that copy back and redispatches it as the
+/// `calllua` its `handler` field names (see [`Machine::pump_input`]), so the
+/// record keeps the whole sheet.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayerEvent {
     /// Value: the Lua function the event names.
@@ -558,6 +564,8 @@ pub struct LayerEvent {
     /// `penetration` attribute: whether the layer also reports the event when
     /// a layer above it is hit.
     pub penetration: bool,
+    /// The registered tag's attribute sheet, in script order.
+    pub attrs: Vec<(String, Option<Vec<u8>>)>,
 }
 
 /// The six `lyevent` attribute names and the event each selects.
@@ -569,6 +577,114 @@ const LAYER_EVENT_ATTRIBUTES: [(&str, host_map::NativeEvent); 6] = [
     ("drag", host_map::NativeEvent::Drag),
     ("dragout", host_map::NativeEvent::DragOut),
 ];
+
+/// The six layer properties a `lytween` animates (handler RVA 0x16c600).
+///
+/// The body compares `param`'s value against these six literals — `alpha`
+/// 0x7d8060, `left` 0x7d8008, `top` 0x7d8010, `xscale` 0x7d8110, `yscale`
+/// 0x7d8118 and `rotate` 0x7d8068 — and folds each into the same property
+/// names `lyprop` writes, which is why the animation result is published
+/// through the `lyprop` sheet (the completion synthesises one, literal
+/// `lyprop` at 0x16e969).
+const TWEEN_PARAMS: [&str; 6] = ["alpha", "left", "top", "xscale", "yscale", "rotate"];
+
+/// The easing curves a tween can select.
+///
+/// The handler reads `ease` (0x7de594) and compares its value against thirty
+/// literals at 0x3de59c..0x3de76c (`easein_quad` … `easeinout_bounce`); an
+/// absent `ease` takes the zero index, i.e. no shaping. Only the two curves
+/// this build can state are modelled: no `ease`/`ease="none"` (linear) and
+/// `easeout_quad`, which is what the framework's own wrapper substitutes when
+/// the caller omits `ease` (`system/adv/image.lua:493-495`) and what
+/// `title_windows`' `ease="out"` becomes there. The other twenty-eight names
+/// fail by name (`SATD-artemis-tween-easing`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TweenEase {
+    /// No shaping: the value moves linearly between `from` and `to`.
+    Linear,
+    /// `1 - (1 - t)^2`: the quadratic ease-out the framework names.
+    OutQuad,
+}
+
+impl TweenEase {
+    fn apply(self, progress: f64) -> f64 {
+        match self {
+            TweenEase::Linear => progress,
+            TweenEase::OutQuad => 1. - (1. - progress) * (1. - progress),
+        }
+    }
+}
+
+/// One running `lytween` animation (handler RVA 0x16c600).
+///
+/// The native record sits on the layer node and is advanced by the frame
+/// registration list the tick walks at `0x14f644`; `lytweendel` (0x16eb50)
+/// removes the records of one layer id. `time`/`msec` are the duration in
+/// milliseconds (`time` 0x7de434 is read first, `msec` 0x7de780 is the
+/// alternative key of the same value), `delay` 0x7de778 postpones the start,
+/// and `from` 0x7debd0 / `to` 0x7dea64 are read with `atof` (0x6c879f) while
+/// `time` and `delay` go through `atoi` (0x6cbcef).
+#[derive(Clone, Debug, PartialEq)]
+struct Tween {
+    /// Layer id the animation writes (`id`, 0x7de38c, resolved through the
+    /// same tree walk `lyprop` uses).
+    id: String,
+    /// One of [`TWEEN_PARAMS`].
+    param: String,
+    /// Start value (`from`).
+    from: f64,
+    /// End value (`to`).
+    to: f64,
+    /// Engine clock when the tag ran.
+    start: u64,
+    /// Milliseconds to wait before the first step (`delay`).
+    delay: u64,
+    /// Milliseconds the interpolation spans (`time`/`msec`).
+    time: u64,
+    /// Shaping curve (`ease`).
+    ease: TweenEase,
+}
+
+impl Tween {
+    /// The value the animation holds at `now`, and whether it finished.
+    fn sample(&self, now: u64) -> (f64, bool) {
+        let elapsed = now.saturating_sub(self.start);
+        if elapsed < self.delay {
+            return (self.from, false);
+        }
+        if self.time == 0 {
+            return (self.to, true);
+        }
+        let progress = ((elapsed - self.delay) as f64 / self.time as f64).min(1.);
+        let value = self.from + (self.to - self.from) * self.ease.apply(progress);
+        (value, progress >= 1.)
+    }
+
+    /// The property text the tween publishes for one sampled value.
+    ///
+    /// `alpha` stays an integer inside 0..=255 because that is the range the
+    /// retained `Sprite` tint consumes (`lyprop` divides by 255.0 at
+    /// 0x85be00); the geometry fields keep three decimals, the sheet stores
+    /// them verbatim until a shared transform exists.
+    fn publish(&self, value: f64) -> String {
+        match self.param.as_str() {
+            "alpha" => format!("{}", value.round().clamp(0., 255.) as i64),
+            "left" | "top" => format!("{}", value.round() as i64),
+            _ => {
+                let text = format!("{value:.3}");
+                text.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+        }
+    }
+}
+
+/// The shared input bits the pump reads directly.
+///
+/// A key press is looked up through [`host_map::KEY_BINDINGS`], the key
+/// code ↔ shared button table established from `csv_windows.tbl`'s
+/// `advkey.def`; the pointer press is the one bit with no `setonpush` record
+/// behind it, because the layer family is dispatched by `lyevent` instead.
+const POINTER_BUTTON: u64 = buttons::MOUSE_LEFT;
 
 /// Boot-path flag state written by the native mode tags.
 ///
@@ -1096,6 +1212,22 @@ pub struct Machine {
     /// the event names. The id is the layer tree key, not its leading integer:
     /// `csvbtn3` registers `500.bt.2`, `500.bt.3`, … which share a prefix.
     layer_events: BTreeMap<(host_map::NativeEvent, String), LayerEvent>,
+    /// Property sheets `lyprop` received for an id the flat layer map holds no
+    /// node for. The native tree keys a path, and a parent named by a child's
+    /// path exists there — `lydel id="500"` erases the whole `500` subtree
+    /// (`ui.asb` item 237), and `lyprop id="500" visible="0"` toggles it
+    /// (item 281) — while this adapter keys nodes by the exact `lyc` string.
+    /// `csvbtn3` places a button by tagging `lyprop` on the parent
+    /// (`500.bt.2 left=339 top=628`, `system/ui/button.lua:63`) whose only
+    /// child is the image (`500.bt.2.0`), so the sheet is kept here and read
+    /// back as the ancestor origin of a hit rectangle
+    /// (`SATD-artemis-layer-path`).
+    detached_sheets: BTreeMap<String, PropertySheet>,
+    /// Running layer animations (`lytween`), advanced once per frame.
+    tweens: Vec<Tween>,
+    /// The registered layer the pointer was over on the previous step, for
+    /// the `rollout`/`rollover` pair the native pump sends on a hover change.
+    hover: Option<String>,
     /// Last `caption data=` title published through the engine log; the host
     /// has no window-title surface (SATD-artemis-window-caption).
     caption: String,
@@ -1178,6 +1310,9 @@ impl Machine {
             flags: TagFlags::default(),
             callbacks: BTreeMap::new(),
             layer_events: BTreeMap::new(),
+            detached_sheets: BTreeMap::new(),
+            tweens: Vec::new(),
+            hover: None,
             caption: String::new(),
             pending_audio: Vec::new(),
             pending_fonts: Vec::new(),
@@ -1316,6 +1451,16 @@ impl Machine {
         self.layers.get(id).map(|layer| &layer.properties)
     }
 
+    /// The sheet an id without a node was tagged with (`detached_sheets`).
+    pub fn detached_sheet(&self, id: &str) -> Option<&PropertySheet> {
+        self.detached_sheets.get(id)
+    }
+
+    /// How many `lytween` animations are still running.
+    pub fn tween_count(&self) -> usize {
+        self.tweens.len()
+    }
+
     /// The message text a container accumulated through `print` and
     /// `ruby`…`/ruby`.
     pub fn layer_text(&self, id: &str) -> Option<&MessageText> {
@@ -1352,6 +1497,13 @@ impl Machine {
         self.now = host.now_ms();
         self.frame = self.frame.wrapping_add(1);
         self.bindings.advance(input, self.now, self.frame);
+        // The frame-update list the tick walks at 0x14f644 runs before
+        // `onEnterFrame` (0x14f68c): the tween records live there, so an
+        // animation keeps stepping while the stream is parked at a `[stop]`
+        // or engaged in a clock wait — which is exactly the `title_windows`
+        // shape, where `systween` tags are followed by `[wait]` and the
+        // animation has to run during the wait (`ui.asb` items 181-197).
+        self.advance_tweens(host)?;
         // The engine's frame tick fires the registered `onEnterFrame`
         // callback once per tick (`0x14f68c`); `step` is that tick here, so
         // the fire sits between sampling the frame and driving the stream.
@@ -1359,6 +1511,11 @@ impl Machine {
         self.drain_host_requests()?;
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
+        // Input is pumped before the `halted` return for the same reason the
+        // frame services are: status 3 parks the stream, not the engine, and a
+        // registered `lyevent`/`setonpush` handler is what takes the stream off
+        // a `[stop]` (`docs/validation/artemis-title-interaction.md` §4, §10.4).
+        self.pump_input()?;
         // A script parked at `[stop]` (status 3) is not a stopped engine: the
         // native tick keeps sampling input, firing `onEnterFrame` and polling
         // the media services, which is how the title screen reacts to a button
@@ -1759,6 +1916,19 @@ impl Machine {
                     }
                     None => self.seek(&label, &tag)?,
                 }
+                // A jump is a cursor move, and a cursor move is what takes a
+                // script off `[stop]`: `stop` (0x157690) writes status 3 and
+                // never clears it (§4 of `docs/validation/artemis-title-interaction.md`),
+                // while `jump` (0x1577a0) moves the cursor to another label.
+                // The writer that returns the status cell to 0 was not located
+                // (§9 ❓1), so this resume is the adapter's model and is
+                // registered as `SATD-artemis-script-stop-resume`: without it
+                // the title could never leave its stop, which is the whole
+                // point of `title_start`'s `jump` (`system/ui/title.lua:303-308`).
+                if self.halted {
+                    self.halted = false;
+                    self.set_script_status(0)?;
+                }
                 Ok(None)
             }
             "call" => {
@@ -1899,6 +2069,17 @@ impl Machine {
             }
             "lyprop" => {
                 self.apply_layer_properties(host, &tag)?;
+                Ok(None)
+            }
+            // The tween pair: `lytween` (0x16c600) starts one record and
+            // `lytweendel` (0x16eb50) removes the records of one layer. The
+            // frame list at 0x14f644 advances them (see `advance_tweens`).
+            "lytween" => {
+                self.begin_tween(&tag)?;
+                Ok(None)
+            }
+            "lytweendel" => {
+                self.end_tweens(&tag)?;
                 Ok(None)
             }
             "lyevent" => {
@@ -2303,7 +2484,20 @@ impl Machine {
         let Some(layer) = self.layers.get_mut(&id) else {
             // The native walk over an absent node applies nothing (the node
             // vector is tested at 0x569067) and never fails; keep the same
-            // tolerance as `lydel`.
+            // tolerance as `lydel`. The sheet is still recorded because the
+            // native tree *does* hold the parent a dotted id names (see
+            // `detached_sheets`): the button placement `csvbtn3` tags on
+            // `500.bt.2` is the only origin its image child has.
+            let sheet = self.detached_sheets.entry(id).or_default();
+            for (name, value) in &tag.attrs {
+                sheet.values.insert(
+                    name.clone(),
+                    value
+                        .as_deref()
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .unwrap_or_default(),
+                );
+            }
             return Ok(());
         };
         for (name, value) in &tag.attrs {
@@ -2334,6 +2528,391 @@ impl Machine {
             }
         }
         Ok(())
+    }
+
+    /// Starts one `lytween` animation (handler RVA 0x16c600).
+    ///
+    /// The body reads exactly the literals listed in [`Tween`] plus the
+    /// framework's own transport fields: `sys` (set by `systween`,
+    /// `system/adv/image.lua:449-453`) and `event` (read by
+    /// `get_tweentime`, `image.lua:502-506`) ride the tag because `tween`
+    /// hands `tcopy(param)` on unchanged, and the native body has no literal
+    /// for either. A field outside that set fails by name: the adapter does
+    /// not drop an animation instruction it has not established, and the
+    /// title path needs none of the loop/repeat/callback fields.
+    fn begin_tween(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&[
+            "id", "param", "from", "to", "time", "msec", "delay", "ease", "sys", "event",
+        ])?;
+        let id = tag.required_attr("id")?.into_owned();
+        let param = tag.required_attr("param")?.into_owned();
+        ensure!(
+            TWEEN_PARAMS.contains(&param.as_str()),
+            "{}: tag `lytween`: `param=\"{param}\"` is none of {TWEEN_PARAMS:?}; the handler \
+             folds exactly those six names into the `lyprop` sheet (0x7d8060/0x7d8008/0x7d8010/\
+             0x7d8110/0x7d8118/0x7d8068)",
+            tag.origin()
+        );
+        let from = self.tween_number(tag, "from")?;
+        let to = self.tween_number(tag, "to")?;
+        // `time` and `msec` are two keys of one duration: the body reads
+        // `time` (0x7de434) and falls back to `msec` (0x7de780) when it is
+        // absent, then parses the chosen key with `atoi` (0x6cbcef).
+        let time = match (tag.int("time")?, tag.int("msec")?) {
+            (Some(value), _) => value,
+            (None, Some(value)) => value,
+            (None, None) => 0,
+        };
+        ensure!(
+            time >= 0,
+            "{}: tag `lytween`: `time`/`msec` {time} is negative; the native reader parses an \
+             unsigned millisecond count",
+            tag.origin()
+        );
+        let delay = tag.int("delay")?.unwrap_or(0);
+        ensure!(
+            delay >= 0,
+            "{}: tag `lytween`: `delay` {delay} is negative",
+            tag.origin()
+        );
+        let ease = match tag.attr("ease").as_deref() {
+            None | Some("none") => TweenEase::Linear,
+            Some("easeout_quad") => TweenEase::OutQuad,
+            Some(other) => bail!(
+                "{}: tag `lytween`: `ease=\"{other}\"` is not modelled; the handler compares \
+                 thirty curve names at 0x3de59c..0x3de76c and this build states only the \
+                 linear shape and `easeout_quad` (SATD-artemis-tween-easing)",
+                tag.origin()
+            ),
+        };
+        self.tweens.push(Tween {
+            id,
+            param,
+            from,
+            to,
+            start: self.now,
+            delay: delay as u64,
+            time: time as u64,
+            ease,
+        });
+        Ok(())
+    }
+
+    /// One `from`/`to` value of a tween, parsed the way the native body does.
+    ///
+    /// The handler calls `atof` (0x6c879f) on both literals, so a trailing
+    /// fraction is accepted.
+    fn tween_number(&self, tag: &Tag, key: &str) -> Result<f64> {
+        let raw = tag.required_attr(key)?;
+        raw.trim().parse::<f64>().with_context(|| {
+            format!(
+                "{}: tag `lytween`: `{key}=\"{raw}\"` is not a number (the handler reads it with \
+                 atof at 0x6c879f)",
+                tag.origin()
+            )
+        })
+    }
+
+    /// Removes the animations of one layer (`lytweendel`, handler 0x16eb50).
+    fn end_tweens(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["id"])?;
+        let id = tag.required_attr("id")?.into_owned();
+        self.tweens.retain(|tween| tween.id != id);
+        Ok(())
+    }
+
+    /// Advances every running animation by the current frame.
+    ///
+    /// Each sampled value is published the way the animation's own completion
+    /// does it: the native body synthesises a `lyprop` for the layer (the
+    /// literal at 0x16e969) and dispatches it, so the sheet write, the sprite
+    /// tint and the shared `PutVisual` all go through one path.
+    fn advance_tweens(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.tweens.is_empty() {
+            return Ok(());
+        }
+        let now = self.now;
+        // The list is cloned before the writes: publishing a value is a
+        // `&mut self` operation (it re-`PutVisual`s the node), so the running
+        // records cannot be borrowed across it.
+        let running: Vec<(usize, Tween)> = self.tweens.iter().cloned().enumerate().collect();
+        let mut finished = Vec::new();
+        for (index, tween) in running {
+            let (value, done) = tween.sample(now);
+            let tag = Tag {
+                name: "lyprop".to_string(),
+                attrs: vec![
+                    ("id".to_string(), Some(tween.id.clone().into_bytes())),
+                    (
+                        tween.param.clone(),
+                        Some(tween.publish(value).into_bytes()),
+                    ),
+                ],
+                source: "lytween".to_string(),
+                line: None,
+                index: self.queued_index,
+                label: self.label.clone(),
+            };
+            self.apply_layer_properties(host, &tag)?;
+            if done {
+                finished.push(index);
+            }
+        }
+        for index in finished.into_iter().rev() {
+            self.tweens.remove(index);
+        }
+        Ok(())
+    }
+
+    /// Runs the input pump: layer hits, then the `setonpush` records.
+    ///
+    /// Native shape: the tick samples input every frame and dispatches the
+    /// registrations the script stored. A pointer move sends `rollout` to the
+    /// layer it left and `rollover` to the layer it entered; a press sends
+    /// `click` to the layer under it; a key press sends the `setonpush` record
+    /// of that key code. The order matters and is what the framework's own
+    /// guards encode: `btn_clickex` records the pressed button in
+    /// `flg.btnclick` (`system/ui/button.lua:159-172`) and
+    /// `setonpush_calllua` refuses a click key with no `flg.btnclick`
+    /// (`system/adv/keyconfig.lua:147-151`), so the layer event has to run
+    /// before the key push. The hit test itself is the pump's model
+    /// (`SATD-artemis-event-callbacks`): the native walk is not located, so a
+    /// candidate layer contributes the rectangle its sheet states — `clip`'s
+    /// width and height at the origin of its nearest ancestor with `left`/`top`.
+    fn pump_input(&mut self) -> Result<()> {
+        if self.layer_events.is_empty() && self.callbacks.is_empty() {
+            return Ok(());
+        }
+        let hit = self.hit_test(self.input.pointer_x, self.input.pointer_y)?;
+        if hit != self.hover {
+            if let Some(left) = self.hover.clone() {
+                self.fire_layer_event(host_map::NativeEvent::Rollout, &left)?;
+            }
+            if let Some(entered) = hit.clone() {
+                self.fire_layer_event(host_map::NativeEvent::Rollover, &entered)?;
+            }
+            self.hover = hit.clone();
+        }
+        if self.input.buttons_pressed & POINTER_BUTTON != 0 {
+            if let Some(pressed) = hit {
+                self.fire_layer_event(host_map::NativeEvent::Click, &pressed)?;
+            }
+        }
+        // The key family fires the records of the keys pressed this step; a
+        // record whose code has no shared button (`124`/`125`, the touch and
+        // pad blocks) cannot be pressed through `InputFrame` and is skipped.
+        let pressed = self.input.buttons_pressed;
+        let codes: Vec<i64> = self
+            .callbacks
+            .keys()
+            .filter(|(event, _)| *event == host_map::NativeEvent::Push)
+            .map(|(_, code)| *code)
+            .collect();
+        for code in codes {
+            if host_map::key_button(code).is_some_and(|bit| pressed & bit != 0) {
+                self.fire_key_push(code)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Dispatches one registered `lyevent` handler with the tag it stored.
+    ///
+    /// The native registration publishes the tag copy on the layer object
+    /// (0x16a9b7); the pump hands that copy back to the dispatcher, whose
+    /// `handler="calllua"` names the route. Calling the function directly is
+    /// the same body: `calllua` reads one field, `function`, and passes the
+    /// whole table (0x158080).
+    fn fire_layer_event(
+        &mut self,
+        event: host_map::NativeEvent,
+        id: &str,
+    ) -> Result<()> {
+        let Some(record) = self.layer_events.get(&(event, id.to_string())).cloned() else {
+            return Ok(());
+        };
+        let tag = Tag {
+            name: "calllua".to_string(),
+            attrs: record.attrs,
+            source: format!("lyevent `{}`", event.stem()),
+            line: None,
+            index: self.queued_index,
+            label: self.label.clone(),
+        };
+        self.invoke_lua_handler(&record.handler, &tag)
+    }
+
+    /// Dispatches the `setonpush` record of one Artemis key code.
+    fn fire_key_push(&mut self, code: i64) -> Result<()> {
+        let Some(record) = self
+            .callbacks
+            .get(&(host_map::NativeEvent::Push, code))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let Some(function) = record
+            .attrs
+            .iter()
+            .find(|(name, _)| name.as_str() == "function")
+            .and_then(|(_, value)| value.as_deref())
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+        else {
+            bail!(
+                "setonpush key {code}: the record names no `function`; the native pump hands the \
+                 stored tag to the dispatcher, whose `handler` field needs one"
+            );
+        };
+        let tag = Tag {
+            name: "calllua".to_string(),
+            attrs: record.attrs,
+            source: format!("setonpush key {code}"),
+            line: None,
+            index: self.queued_index,
+            label: self.label.clone(),
+        };
+        self.invoke_lua_handler(&function, &tag)
+    }
+
+    /// Calls one Lua function with the tag table, as the `calllua` handler
+    /// does (RVA 0x158080): one attribute is read — `function` — and the tag's
+    /// own map becomes the call's table argument.
+    fn invoke_lua_handler(&mut self, name: &str, tag: &Tag) -> Result<()> {
+        let function = self.lua.global(name);
+        ensure!(
+            matches!(function, Value::Function(_)),
+            "{}: `handler` names `{name}`, which is not a Lua function",
+            tag.origin()
+        );
+        let command = self.command_table(tag)?;
+        self.sync_host_state();
+        self.lua
+            .call(
+                &function,
+                vec![self.bindings.object(), command],
+                &mut self.bindings,
+            )
+            .with_context(|| format!("{}: handler `{name}` failed", tag.origin()))?;
+        self.drain_host_requests()?;
+        Ok(())
+    }
+
+    /// The registered layer under one stage point, if any.
+    ///
+    /// Candidates are the layers with a `lyevent` registration; the topmost is
+    /// the one with the greatest draw order and, on a tie, the greatest id.
+    /// The native sibling order of a path tree is not established
+    /// (`SATD-artemis-layer-path`), so a tie is broken by the key instead of
+    /// guessed at; the retail title buttons do not overlap.
+    fn hit_test(&self, x: i32, y: i32) -> Result<Option<String>> {
+        let mut ids: BTreeSet<&String> = BTreeSet::new();
+        for (_, id) in self.layer_events.keys() {
+            ids.insert(id);
+        }
+        let mut best: Option<(&String, i32)> = None;
+        for id in ids {
+            let Some((left, top, width, height)) = self.layer_rect(id)? else {
+                continue;
+            };
+            if i64::from(x) < left
+                || i64::from(y) < top
+                || i64::from(x) >= left + width
+                || i64::from(y) >= top + height
+            {
+                continue;
+            }
+            let z = self.layers.get(id).map(|layer| layer.z).unwrap_or(0);
+            let better = match best {
+                None => true,
+                Some((chosen, chosen_z)) => (z, id.as_str()) > (chosen_z, chosen.as_str()),
+            };
+            if better {
+                best = Some((id, z));
+            }
+        }
+        Ok(best.map(|(id, _)| id.clone()))
+    }
+
+    /// The stage rectangle of one layer.
+    ///
+    /// The origin is the layer's own `left`/`top` or, when it has none, the
+    /// nearest ancestor path that states one: `csvbtn3` places a button by
+    /// tagging the parent (`system/ui/button.lua:63`) while the image child
+    /// (`500.bt.2.0`) carries only `clip`. The extent is the `clip` rectangle's
+    /// width and height — the source-image crop the button image is drawn
+    /// through (`clip="0,0,136,66"`, `csv_android.tbl:586`) — or the uploaded
+    /// image size when no clip is stated.
+    ///
+    /// A layer with neither an origin nor an extent has no established hit
+    /// area and is skipped, not silently treated as a point at the origin.
+    fn layer_rect(&self, id: &str) -> Result<Option<(i64, i64, i64, i64)>> {
+        let sheet = |key: &str| -> Option<&PropertySheet> {
+            self.layers
+                .get(key)
+                .map(|layer| &layer.properties)
+                .or_else(|| self.detached_sheets.get(key))
+        };
+        let value = |key: &str, name: &str| -> Option<i64> {
+            sheet(key)?
+                .get(name)
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+        };
+        let Some(left) = value(id, "left").or_else(|| self.ancestor_value(id, "left")) else {
+            return Ok(None);
+        };
+        let Some(top) = value(id, "top").or_else(|| self.ancestor_value(id, "top")) else {
+            return Ok(None);
+        };
+        let clip = sheet(id)
+            .and_then(|sheet| sheet.get("clip"))
+            .map(str::trim)
+            .filter(|clip| !clip.is_empty());
+        let (width, height) = match clip {
+            Some(clip) => {
+                let parts: Vec<i64> = clip
+                    .split(',')
+                    .filter_map(|part| part.trim().parse::<i64>().ok())
+                    .collect();
+                ensure!(
+                    parts.len() == 4,
+                    "layer `{id}`: `clip=\"{clip}\"` is not `x,y,width,height`; the hit area needs \
+                     the crop's extent"
+                );
+                (parts[2], parts[3])
+            }
+            None => {
+                let Some(node) = self.layers.get(id).and_then(|layer| layer.node.as_ref()) else {
+                    return Ok(None);
+                };
+                match &node.visual {
+                    Visual::Sprite(sprite) => {
+                        (i64::from(sprite.bounds.width), i64::from(sprite.bounds.height))
+                    }
+                    _ => return Ok(None),
+                }
+            }
+        };
+        Ok((width > 0 && height > 0).then_some((left, top, width, height)))
+    }
+
+    /// The first `left`/`top` a dotted id's ancestors state.
+    fn ancestor_value(&self, id: &str, name: &str) -> Option<i64> {
+        let mut current = id;
+        while let Some((parent, _)) = current.rsplit_once('.') {
+            let sheet = self
+                .layers
+                .get(parent)
+                .map(|layer| &layer.properties)
+                .or_else(|| self.detached_sheets.get(parent));
+            if let Some(value) = sheet
+                .and_then(|sheet| sheet.get(name))
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+            {
+                return Some(value);
+            }
+            current = parent;
+        }
+        None
     }
 
     fn remove_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
@@ -2437,6 +3016,7 @@ impl Machine {
             LayerEvent {
                 handler,
                 penetration,
+                attrs: tag.attrs.clone(),
             },
         );
         Ok(())
@@ -3602,6 +4182,7 @@ impl Machine {
                     button: tag.int("button")?,
                     penetration: flag("penetration"),
                     key_repeat: flag("keyrepeat"),
+                    attrs: tag.attrs.clone(),
                 };
                 self.callbacks.insert((event, selector), record);
             }
