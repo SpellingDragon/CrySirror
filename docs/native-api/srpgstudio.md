@@ -2417,3 +2417,78 @@ the event at `0x4206` carries a twenty-four command page). The `0x1FA` record at
 `0x4312` and the `0x1F9`/`0x1FC` list classes remain unread, and the port refuses
 at them by number (`SATD-srpgstudio-map-list`) instead of answering a record it
 did not finish.
+
+## The `0x1F7` list element, and record 2 walked clear of the command page (2026-12-10)
+
+Appended by the map-list continuation leaf. Same copy (`game.exe` 1.316,
+`data.dts` tag `0x524`), read-only. Addresses are virtual addresses, read from a
+PE RVA → file-offset map of `game.exe` with the Capstone disassembler.
+
+### `0x1F7` is one id in two factories
+
+The port read every `0x1F7` list element as the *command* object, so each element
+consumed three more lists and the walk could not pass a single one. The two
+objects are distinct, and the general factory is the one `0x48F120` builds its
+elements through:
+
+| Where | Factory case | Vtable | Slot 2 (`load`) | Reads |
+| --- | ---: | ---: | ---: | --- |
+| list element `0x1F7` | general factory `0x48D7D7` case `0x48DE77` (`0x14` bytes) | `0x4E1560` | `0x47D3C0` | two words — the `0x197` grammar |
+| command type `0x1F7` | per-record factory `0x4857E0` case `0x487590` (`0x24` bytes) | `0x4E2140` | `0x487660` | three `0x1F7` lists |
+
+The `0x4E1560` element has no lists at all, so the three lists `0x487660` reads
+hold `index` + two words (twelve bytes) each.
+
+Measured on this copy: the command at `0x3296` is type `0x1F7`; its first list
+counts `1` at `0x32A6`, the element's index is `0` at `0x32AA`, and its two words
+are `30` at `0x32AE` and `0` at `0x32B2`; the second and third lists count `0` at
+`0x32B6`/`0x32BA`, so the command ends at `0x32BE`. From there the stream is the
+event's tail: an empty `+0x58` text, `0` at `+0x10`, `0x20000` at `+0x14`
+(`0x32C6` — the same word the event at `0xAFE..0xB06` carries), the name `死亡時`
+(`8` bytes at `0x32CA`) and an empty description, ending `0x32DA`. Reading
+`0x32AE` as a list count reports a `131072`-record `0x1F7` list at `0x32C6`,
+which is that `+0x14` word.
+
+### The command bodies the continuation needed
+
+| Type | Class (factory case) | `load` | Reads |
+| ---: | --- | ---: | --- |
+| `0x515` | vtable `0x4E1A40`, `0x38` bytes (`0x48646B`) | `0x488F40` | `+0xC`, `+0x10`, `+0x14`, `+0x18`, `+0x20` (five words), a `0x1FB` list `+0x24`, a `0x1FB` list `+0x28`, tag `>= 0x418` one word `+0x2C` |
+| `2` | vtable `0x4E11E8`, `0x30` bytes (`0x4858C0`) | `0x486BC0` | two words, tag `>= 0x40F` **three** words (`+0x1C`, `+0x20`, `+0x18`), one text `+0xC` |
+| `0x57A` | vtable `0x4E12A8`, `0x20` bytes (`0x4864FF`) | `0x4890D0` | five words `+0xC`..`+0x1C`, no text |
+| `0x66` | vtable `0x4E1530`, `0x30` bytes (`0x4859EA`) | `0x486D20` | one word `+0xC`, one text `+0x10`, three words `+0x14`..`+0x1C`, `0x10` bytes `+0x20` |
+
+The list element `0x1FB` is the general factory's `0x10`-byte object
+(`0x48DDF4`, vtable `0x4E2050`) and its `load` is `0x47DDF0` — one word, the
+load class `0x9C6` already carries. `0x48F120` takes the element class on the
+stack and the destination on `edx`, which is what makes the two `push 0x1FB` at
+`0x488F4A`/`0x488FA4` the element class of those two lists.
+
+The type-`2` arm of `map_list.rs` read two gated words, contradicting §06.7's
+"Corrections to 06.7" and `src/event.rs`'s `COMMAND_CLASSES` row, which both
+record three. It is three: with two, the next record's index falls on the
+`0x4588` length word of the message text `警察官の身体は瞬く間に…`, and the walk
+reads a flags word out of the text body (`0x77AC306F` at `0x4598`).
+
+### Measured on this copy now
+
+| Offset | Fact |
+| --- | --- |
+| `0x136C` | record 1 ends — unchanged, because record 1 carries no `0x1F7` construct |
+| `0x32A6`..`0x32BE` | the `0x1F7` command: one-element first list, two empty lists |
+| `0x32BE`..`0x32DA` | the event tail that ends with the name `死亡時` |
+| `0x44D4`..`0x4504` | a `0x515` command body; its two `0x1FB` lists count `1` each, then the `0x418` word is `-1` |
+| `0x4588` | the type-`2` message text: `42` bytes at `0x458C`, ending `0x45B6` |
+| `0x4880` | the first event page's last command (24 of 24, index `21`), type `0x66` |
+| `0x4EE0` | the fourth map-tail event's page: a `0x1F6` list of `116` commands |
+| `0x4FF6` | the walk's stop: that list's record 5 (index `135`) carries type `0x44C` |
+
+### What stays open
+
+Record 2's first map-tail event runs its twenty-four-command page to the last
+command, and the fourth event's `116`-command page reads four commands before
+type `0x44C` (span `0x44C`..`0x44F`). The unread list classes `0x1F9`/`0x1FC`
+and the remaining command spans (`0x44C`..`0x44F`, `0x4B0`..`0x4B3`,
+`0x5DC`..`0x5E0`, `0x640`..`0x648`, `0x6A5`, `0x708`) are what the rest of the
+169 records still need, and behind them the map preparation chain
+`0x480260`/`0x480370`/`0x47F270`/`0x418E00` (`SATD-srpgstudio-map-list`).

@@ -116,8 +116,10 @@ pub const CONDITION_COUNT_TAG: u32 = 0x4FD;
 const MAX_RECORDS: u32 = 1 << 16;
 /// Upper bound on one text (`0x48EFD0` reads a byte length and copies it).
 const MAX_TEXT_BYTES: u32 = 1 << 16;
-/// The region block is `count*8` bytes copied into a `0x38`-byte field.
-const MAX_REGIONS: u32 = (0x38 / 8) as u32;
+/// The region block is `count*8` bytes copied into `+0x30` (`0x47FAB8`: the
+/// copy is `0x49F770`, destination `+0x30`, length `count*8`); the next fixed
+/// field the loader reads is `+0x1E0`, so at most `(0x1E0-0x30)/8` fit.
+const MAX_REGIONS: u32 = ((0x1E0 - 0x30) / 8) as u32;
 /// Upper bound on one map's cell count, so a corrupt width/height fails first.
 const MAX_CELLS: u32 = 1 << 24;
 /// Upper bound on the counted blobs the record classes carry.
@@ -262,8 +264,8 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     }
     if regions > MAX_REGIONS {
         bail!(
-            "record {index} declares {regions} region pairs; the loader copies count*8 bytes into \
-             a {TRANSFORM_BYTES:#x}-byte field, so at most {MAX_REGIONS} fit"
+            "record {index} declares {regions} region pairs; the loader copies count*8 bytes \
+             into +0x30 and the next fixed field is +0x1E0, so at most {MAX_REGIONS} fit"
         );
     }
     cursor.take(regions as usize * 8, "region block")?;
@@ -389,6 +391,10 @@ const R_1FB: u32 = 0x1FB;
 const R_1FE: u32 = 0x1FE;
 const R_1F9: u32 = 0x1F9;
 const R_1FC: u32 = 0x1FC;
+const R_1F8: u32 = 0x1F8;
+const R_1FD: u32 = 0x1FD;
+const R_1FF: u32 = 0x1FF;
+const R_D5: u32 = 0xD5;
 /// The map event class, used by the tail's six event lists.
 const EVENT_CLASS: u32 = 0x1F4;
 
@@ -475,15 +481,18 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
             cursor.list(R_193, depth + 1, "0x192 0x193 list")?;
         }
         R_193 => {
+            // `0x4827A0`: five words, tag `>= 0x446` one word, one word, the
+            // gate word, then the `0x48A800` object when the gate is set. Each
+            // block's `add 4` is its predecessor's advance, so there is no
+            // skipped word between them.
             for _ in 0..5 {
                 cursor.word("0x193 word")?;
             }
-            cursor.word("0x193 skipped word")?;
             if cursor.tag >= 0x446 {
-                cursor.word("0x193 word +0x28")?;
+                cursor.word("0x193 word +0x20")?;
             }
-            cursor.word("0x193 word +0x2C")?;
-            let gate = cursor.word("0x193 gate word")?;
+            cursor.word("0x193 word +0x24")?;
+            let gate = cursor.word("0x193 gate word +0x28")?;
             if gate != 0 {
                 condition(cursor, depth)?;
             }
@@ -579,11 +588,41 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
             }
         }
         MAP_OBJECT_CLASS => place(cursor, depth)?,
-        R_1F9 | R_1FC => bail!(
-            "the list record at {:#x} carries class {class:#x}; 0x48A800's bit arms reach it and \
-             its own load is unread in this copy ({SATD_MAP_LIST})",
-            cursor.at
-        ),
+        R_1F8 => {
+            // General factory case `0x48DEA7`, vtable `0x4E1CC4`, load
+            // `0x47D3C0` — the same two words `0x197` reads.
+            cursor.word("0x1F8 word +0x10")?;
+            cursor.word("0x1F8 word +0x14")?;
+        }
+        R_1F9 => {
+            // General factory case `0x48DD6E`, vtable `0x4E16C8`, load
+            // `0x482990` — four words.
+            for _ in 0..4 {
+                cursor.word("0x1F9 word")?;
+            }
+        }
+        R_1FC | R_1FD | R_1FF => {
+            // General factory cases `0x48DDC4` (`0x4DB7CC`), `0x48DE24`
+            // (`0x4E2080`) and `0x4860C5`'s list element (`0x4E1ED0`); every
+            // load is `0x47D3C0`, the two words `0x197` reads.
+            cursor.word("0x1F7-family word +0x10")?;
+            cursor.word("0x1F7-family word +0x14")?;
+        }
+        R_D5 => {
+            // General factory case `0x48D230`, vtable `0x4E1698`, load
+            // `0x47D850`: one text, one word, two words, then tag `>= 0x432`
+            // the `+0x20` word and, when it is set, the `0x48A800` object.
+            cursor.text("0xD5 text +0xC")?;
+            cursor.word("0xD5 word +0x10")?;
+            cursor.word("0xD5 word +0x18")?;
+            cursor.word("0xD5 word +0x1C")?;
+            if cursor.tag >= 0x432 {
+                let gate = cursor.word("0xD5 word +0x20")?;
+                if gate != 0 {
+                    condition(cursor, depth)?;
+                }
+            }
+        }
         other => bail!(
             "the list record at {:#x} carries class {other:#x}, which this port has no measured \
              end for ({SATD_MAP_LIST})",
@@ -626,11 +665,13 @@ fn event(cursor: &mut Reader, depth: usize) -> Result<()> {
     cursor.word("event word +0x5C")?;
     match kind {
         0 => {
+            // `0x489B61..0x489BA3`: three words, then the `0x14`-byte block
+            // read by `0x489B90`; the embedded `0xD6` at `+0x38` then loads
+            // its own word and `0x195` list. There is no skipped word: each
+            // block's `add 4` is its predecessor's advance.
             for _ in 0..3 {
                 cursor.word("event type-0 word")?;
             }
-            // Skip one word, then the `0x14`-byte block read by `0x489B9B`.
-            cursor.word("event type-0 skipped word")?;
             cursor.take(0x14, "event type-0 block +0x0C")?;
             // The embedded `0xD6` at `+0x38` loading its `0x195` list.
             cursor.word("event type-0 0xD6 word")?;
@@ -806,8 +847,8 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             }
             cursor.text("command text +0xC")?;
         }
-        1 | 0x579 => {
-            // `0x486B80`: three words.
+        1 | 0x579 | 0x57C | 0x191 | 0x44C | 0x640 => {
+            // `0x486B80`: three words. Five factory cases share it.
             for _ in 0..3 {
                 cursor.word("command word")?;
             }
@@ -991,12 +1032,440 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             cursor.word("command 0x644 word")?;
             cursor.word("command 0x644 word")?;
         }
+        0x44D => {
+            // `0x488CE0`: six words.
+            for _ in 0..6 {
+                cursor.word("command 0x44D word")?;
+            }
+        }
+        0x44E => {
+            // `0x488D60`: one word, the `0x483B50` block, one word.
+            cursor.word("command 0x44E word +0xC")?;
+            block_483b50(cursor)?;
+            cursor.word("command 0x44E word +0x3C")?;
+        }
+        0x44F | 0xCC => {
+            // `0x482990`: four words.
+            for _ in 0..4 {
+                cursor.word("command word")?;
+            }
+        }
+        0x4B0 => {
+            // `0x488DA0`: one word, `0xC` bytes, one word, two words.
+            cursor.word("command 0x4B0 word +0xC")?;
+            cursor.take(0xC, "command 0x4B0 block +0x10")?;
+            cursor.word("command 0x4B0 word +0x1C")?;
+            cursor.word("command 0x4B0 word +0x20")?;
+            cursor.word("command 0x4B0 word +0x24")?;
+        }
+        0x4B1 => {
+            // `0x489020`: one word, two words, one word, two words, then tag
+            // `>= 0x488` one word.
+            cursor.word("command 0x4B1 word +0xC")?;
+            cursor.word("command 0x4B1 word +0x10")?;
+            cursor.word("command 0x4B1 word +0x14")?;
+            cursor.word("command 0x4B1 word +0x18")?;
+            cursor.word("command 0x4B1 word +0x20")?;
+            cursor.word("command 0x4B1 word +0x24")?;
+            if cursor.tag >= 0x488 {
+                cursor.word("command 0x4B1 word +0x28")?;
+            }
+        }
+        0x4B2 => {
+            // `0x488E10`: three words, tag `>= 0x3F1` two words.
+            for _ in 0..3 {
+                cursor.word("command 0x4B2 word")?;
+            }
+            if cursor.tag >= 0x3F1 {
+                cursor.word("command 0x4B2 word +0x18")?;
+                cursor.word("command 0x4B2 word +0x1C")?;
+            }
+        }
+        0x4B3 | 0x708 => {
+            // `0x4882D0`: three words; the factory builds both cases from it.
+            for _ in 0..3 {
+                cursor.word("command word")?;
+            }
+        }
+        0x514 => {
+            // `0x4897B0`: five words, one word, tag `>= 0x3F7` one word.
+            for _ in 0..6 {
+                cursor.word("command 0x514 word")?;
+            }
+            if cursor.tag >= 0x3F7 {
+                cursor.word("command 0x514 word +0x24")?;
+            }
+        }
+        0x578 => {
+            // `0x489860`: one word, two texts.
+            cursor.word("command 0x578 word +0xC")?;
+            cursor.text("command 0x578 text +0x10")?;
+            cursor.text("command 0x578 text +0x14")?;
+        }
+        0x57B => {
+            // `0x488ED0`: one count word, then `count*0x10` bytes.
+            let count = cursor.word("command 0x57B count")?;
+            if count > MAX_BLOB {
+                bail!(
+                    "the 0x57B command at {:#x} declares {count} records (limit {MAX_BLOB})",
+                    cursor.at
+                );
+            }
+            cursor.take(count as usize * 0x10, "command 0x57B block")?;
+        }
+        0x5DC => {
+            // `0x487990`: three `0x1F8` (element) lists, then tag `>= 0x3F9` a
+            // fourth.
+            for _ in 0..3 {
+                cursor.list(R_1F8, 0, "command 0x5DC 0x1F8 list")?;
+            }
+            if cursor.tag >= 0x3F9 {
+                cursor.list(R_1F8, 0, "command 0x5DC 0x1F8 list +0x18")?;
+            }
+        }
+        0x5DD => {
+            // `0x489180`: ten words (`+0xC`..`+0x2C`), then the `0x9C6` list
+            // (tag `>= 0x446`), a `0x9CC` list (tag `>= 0x436`), three more
+            // (tag `>= 0x43F`) and two texts.
+            if cursor.tag < 0x446 {
+                bail!(
+                    "the 0x5DD command at {:#x} is read at container tag {:#x}; below 0x446 its \
+                     disabled element path is a different read this port does not model \
+                     ({SATD_MAP_LIST})",
+                    cursor.at,
+                    cursor.tag
+                );
+            }
+            for _ in 0..10 {
+                cursor.word("command 0x5DD word")?;
+            }
+            cursor.list(R_9C6, 0, "command 0x5DD 0x9C6 list")?;
+            if cursor.tag >= 0x436 {
+                cursor.list(R_9CC, 0, "command 0x5DD 0x9CC list +0x40")?;
+            }
+            if cursor.tag >= 0x43F {
+                for _ in 0..3 {
+                    cursor.list(R_9CC, 0, "command 0x5DD 0x9CC list +0x48")?;
+                }
+            }
+            cursor.text("command 0x5DD text +0x38")?;
+            cursor.text("command 0x5DD text +0x3C")?;
+        }
+        0x5DE => {
+            // `0x489430`: nine words (`+0xC`..`+0x2C`), then tag `>= 0x400`
+            // one word and tag `>= 0x432` one word.
+            for _ in 0..9 {
+                cursor.word("command 0x5DE word")?;
+            }
+            if cursor.tag >= 0x400 {
+                cursor.word("command 0x5DE word +0x30")?;
+            }
+            if cursor.tag >= 0x432 {
+                cursor.word("command 0x5DE word +0x34")?;
+            }
+        }
+        0x5DF => {
+            // `0x489550`: one word, `0x38` bytes, two words, two words, one
+            // text, then the `0x197`, `0x196` and `0x196` lists.
+            cursor.word("command 0x5DF word +0xC")?;
+            cursor.take(0x38, "command 0x5DF block +0x10")?;
+            cursor.word("command 0x5DF word +0x48")?;
+            cursor.word("command 0x5DF word +0x4C")?;
+            cursor.word("command 0x5DF word +0x50")?;
+            cursor.word("command 0x5DF word +0x54")?;
+            cursor.text("command 0x5DF text +0x58")?;
+            cursor.list(R_197, 0, "command 0x5DF 0x197 list")?;
+            cursor.list(MAP_EVENT_CLASS, 0, "command 0x5DF 0x196 list +0x60")?;
+            cursor.list(MAP_EVENT_CLASS, 0, "command 0x5DF 0x196 list +0x64")?;
+        }
+        0x5E0 => {
+            // `0x489780`: one word, then `0x489680`'s block (at tag `>= 0x48D`
+            // a `0x24`-byte run).
+            cursor.word("command 0x5E0 word +0xC")?;
+            if cursor.tag < 0x48D {
+                bail!(
+                    "the 0x5E0 command at {:#x} is read at container tag {:#x}; below 0x48D \
+                     0x489680 reads a different framing ({SATD_MAP_LIST})",
+                    cursor.at,
+                    cursor.tag
+                );
+            }
+            cursor.take(0x24, "command 0x5E0 block +0x10")?;
+        }
+        0x641 => {
+            // `0x487A70`: three words, then `0x14` bytes.
+            for _ in 0..3 {
+                cursor.word("command 0x641 word")?;
+            }
+            cursor.take(0x14, "command 0x641 block +0x14")?;
+        }
+        0x642 | 0x1F4 | 0x1F9 | 0x1FA | 0xCA => {
+            // `0x47DDF0`: one word.
+            cursor.word("command word")?;
+        }
+        0x643 => {
+            // `0x487AE0`: tag `>= 0x436` one word, four words, tag `>= 0x42F`
+            // one word.
+            if cursor.tag >= 0x436 {
+                cursor.word("command 0x643 word +0xC")?;
+            }
+            for _ in 0..4 {
+                cursor.word("command 0x643 word")?;
+            }
+            if cursor.tag >= 0x42F {
+                cursor.word("command 0x643 word +0x20")?;
+            }
+        }
+        0x645 => {
+            // `0x487E00`: three words, then tag `>= 0x418` two `0x58` blocks,
+            // then two words.
+            for _ in 0..3 {
+                cursor.word("command 0x645 word")?;
+            }
+            if cursor.tag < 0x418 {
+                bail!(
+                    "the 0x645 command at {:#x} is read at container tag {:#x}; below 0x418 \
+                     the body is read as two `0x28` blocks and a different tail \
+                     (`0x487E8A`), which this port does not model ({SATD_MAP_LIST})",
+                    cursor.at,
+                    cursor.tag
+                );
+            }
+            cursor.take(0x58, "command 0x645 block +0x18")?;
+            cursor.take(0x58, "command 0x645 block +0x70")?;
+            cursor.word("command 0x645 word +0xC8")?;
+            cursor.word("command 0x645 word +0xCC")?;
+        }
+        0x646 => {
+            // `0x488180`: five words.
+            for _ in 0..5 {
+                cursor.word("command 0x646 word")?;
+            }
+        }
+        0x647 => {
+            // `0x4881F0`: six words.
+            for _ in 0..6 {
+                cursor.word("command 0x647 word")?;
+            }
+        }
+        0x648 => {
+            // `0x488270`: four words.
+            for _ in 0..4 {
+                cursor.word("command 0x648 word")?;
+            }
+        }
+        0x649 => {
+            // `0x488370`: four words, one nested type word, a gate word, the
+            // `0x9C6` list (its high half gates `0x483F60`), and tag `>=
+            // 0x4E8` `0x1C` bytes.
+            for _ in 0..4 {
+                cursor.word("command 0x649 word")?;
+            }
+            let nested = cursor.word("command 0x649 nested type +0x1C")?;
+            if nested != u32::MAX {
+                command(cursor, nested)?;
+            }
+            let gate = cursor.word("command 0x649 gate word")?;
+            cursor.list(R_9C6, 0, "command 0x649 0x9C6 list")?;
+            if cursor.tag >= CONDITION_COUNT_TAG && (gate >> 16) != 0 {
+                condition_block(cursor)?;
+            }
+            if cursor.tag < 0x4E8 {
+                bail!(
+                    "the 0x649 command at {:#x} is read at container tag {:#x}; below 0x4E8 its \
+                     tail is `0x18`/`0` bytes instead of `0x1C` ({SATD_MAP_LIST})",
+                    cursor.at,
+                    cursor.tag
+                );
+            }
+            cursor.take(0x1C, "command 0x649 block +0x90")?;
+        }
+        0x6A4 => {
+            // `0x4885E0`: tag `>= 0x4E8` `0x1C` bytes, nine words, a gate
+            // word, the `0x9C6` list (its high half gates `0x483F60`), two
+            // words and a second `0x9C6` list.
+            if cursor.tag < 0x4E8 {
+                bail!(
+                    "the 0x6A4 command at {:#x} is read at container tag {:#x}; below 0x4E8 it \
+                     reads an `0x18`-byte split instead ({SATD_MAP_LIST})",
+                    cursor.at,
+                    cursor.tag
+                );
+            }
+            cursor.take(0x1C, "command 0x6A4 block +0xC")?;
+            for _ in 0..9 {
+                cursor.word("command 0x6A4 word")?;
+            }
+            let gate = cursor.word("command 0x6A4 gate word")?;
+            cursor.list(R_9C6, 0, "command 0x6A4 0x9C6 list +0x50")?;
+            if cursor.tag >= CONDITION_COUNT_TAG && (gate >> 16) != 0 {
+                condition_block(cursor)?;
+            }
+            cursor.word("command 0x6A4 word +0xB8")?;
+            cursor.word("command 0x6A4 word +0xBC")?;
+            cursor.list(R_9C6, 0, "command 0x6A4 0x9C6 list +0xC0")?;
+        }
+        0x6A5 => {
+            // `0x4887C0`: five words, two words, two words.
+            for _ in 0..9 {
+                cursor.word("command 0x6A5 word")?;
+            }
+        }
+        0x67 => {
+            // `0x486DC0`: tag `>= 0x401` a `0xD5` list, then one word. Below
+            // that tag the load reads nothing.
+            if cursor.tag >= 0x401 {
+                cursor.list(R_D5, 0, "command 0x67 0xD5 list")?;
+                cursor.word("command 0x67 word +0x10")?;
+            }
+        }
+        0x190 => {
+            // `0x487030`: six words, `0x10` bytes, two words, two words, then
+            // tag `>= 0x434` one word.
+            for _ in 0..6 {
+                cursor.word("command 0x190 word")?;
+            }
+            cursor.take(0x10, "command 0x190 block +0x20")?;
+            for _ in 0..2 {
+                cursor.word("command 0x190 word")?;
+            }
+            cursor.word("command 0x190 word +0x40")?;
+            cursor.word("command 0x190 word +0x44")?;
+            if cursor.tag >= 0x434 {
+                cursor.word("command 0x190 word +0x48")?;
+            }
+        }
+        0x192 => {
+            // `0x487140`: eight words, then `0x10` bytes.
+            for _ in 0..8 {
+                cursor.word("command 0x192 word")?;
+            }
+            cursor.take(0x10, "command 0x192 block +0x30")?;
+        }
+        0x193 | 0x195 | 0x1FF => {
+            // `0x47D3C0`: two words.
+            cursor.word("command word +0x10")?;
+            cursor.word("command word +0x14")?;
+        }
+        0x194 => {
+            // `0x487280`: seven words, `0x10` bytes, then a `0x1FD` list.
+            for _ in 0..7 {
+                cursor.word("command 0x194 word")?;
+            }
+            cursor.take(0x10, "command 0x194 block +0x28")?;
+            cursor.list(R_1FD, 0, "command 0x194 0x1FD list")?;
+        }
+        0x1F5 => {
+            // `0x488870`: one word, two texts, then at tag `>= 0x49F` the
+            // `0x47C2F0` block, and one more word when the `+0xC` word's high
+            // half is `1`.
+            let first = cursor.word("command 0x1F5 word +0xC")?;
+            cursor.text("command 0x1F5 text +0x10")?;
+            cursor.text("command 0x1F5 text +0x14")?;
+            if cursor.tag >= 0x49F {
+                block_47c2f0(cursor)?;
+            }
+            if (first >> 16) == 1 {
+                cursor.word("command 0x1F5 word +0xD0")?;
+            }
+        }
+        0x1FB => {
+            // `0x487780`: one word (its cursor advance follows it), then tag
+            // `>= 0x463` `0x1C` bytes.
+            cursor.word("command 0x1FB word +0xC")?;
+            if cursor.tag >= 0x463 {
+                cursor.take(0x1C, "command 0x1FB block +0x10")?;
+            }
+        }
+        0x1FC => {
+            // `0x487800`: three `0x9C6` lists, one word.
+            for _ in 0..3 {
+                cursor.list(R_9C6, 0, "command 0x1FC 0x9C6 list")?;
+            }
+            cursor.word("command 0x1FC word +0x18")?;
+        }
+        0x1FD => {
+            // `0x4878A0`: two words, one text, one word.
+            cursor.word("command 0x1FD word +0xC")?;
+            cursor.word("command 0x1FD word +0x10")?;
+            cursor.text("command 0x1FD text +0x14")?;
+            cursor.word("command 0x1FD word +0x18")?;
+        }
+        0x1FE => {
+            // `0x487920`: six words.
+            for _ in 0..6 {
+                cursor.word("command 0x1FE word")?;
+            }
+        }
+        0x3EB => {
+            // `0x488E90`: two words.
+            cursor.word("command 0x3EB word +0xC")?;
+            cursor.word("command 0x3EB word +0x10")?;
+        }
+        0xC9 => {
+            // `0x4873C0`: `0x14` bytes, one word; tag `>= 0x418` reads nothing
+            // more.
+            for _ in 0..6 {
+                cursor.word("command 0xC9 word")?;
+            }
+        }
+        0xCB => {
+            // `0x4874C0`: seven words, then tag `>= 0x4E1` the selector word,
+            // `0x10` bytes for selector `2`/`3`, and tag `>= 0x4ED` one more
+            // word when the selector is set.
+            for _ in 0..7 {
+                cursor.word("command 0xCB word")?;
+            }
+            let mut selector = 0;
+            if cursor.tag >= 0x4E1 {
+                selector = cursor.word("command 0xCB selector +0x2C")?;
+                if selector == 2 || selector == 3 {
+                    cursor.take(0x10, "command 0xCB selector block +0x30")?;
+                }
+            }
+            if cursor.tag >= 0x4ED && selector != 0 {
+                cursor.word("command 0xCB word +0x40")?;
+            }
+        }
         other => bail!(
             "the 0x1F6 command at {:#x} carries type {other:#x}, whose body this port has no \
              measured end for ({SATD_MAP_LIST})",
             cursor.at
         ),
     }
+    Ok(())
+}
+
+/// The `0x483B50` block: one flag word, then eleven words when it is zero
+/// (`0x483B8C`..`0x483BDD`).
+fn block_483b50(cursor: &mut Reader) -> Result<()> {
+    let flag = cursor.word("0x483B50 flag")?;
+    if flag == 0 {
+        cursor.take(0x2C, "0x483B50 block")?;
+    }
+    Ok(())
+}
+
+/// The `0x47C2F0` block: fourteen words (the fourteenth is a gate word), a
+/// `0x9C6` list, the gate's `0x483F60` block at tag `>= 0x4FD`, and a
+/// length-prefixed blob (`0x47C3DB`..`0x47C423`).
+fn block_47c2f0(cursor: &mut Reader) -> Result<()> {
+    for _ in 0..13 {
+        cursor.word("0x47C2F0 word")?;
+    }
+    let gate = cursor.word("0x47C2F0 gate word")?;
+    cursor.list(R_9C6, 0, "0x47C2F0 0x9C6 list")?;
+    if cursor.tag >= CONDITION_COUNT_TAG && (gate >> 16) != 0 {
+        condition_block(cursor)?;
+    }
+    let length = cursor.word("0x47C2F0 blob length")?;
+    if length > MAX_BLOB {
+        bail!(
+            "the 0x47C2F0 blob at {:#x} declares {length} bytes (limit {MAX_BLOB})",
+            cursor.at
+        );
+    }
+    cursor.take(length as usize, "0x47C2F0 blob")?;
     Ok(())
 }
 
