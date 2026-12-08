@@ -257,7 +257,7 @@ fn test_bindings_tag_keeps_a_boolean_attribute() {
             ("function".to_string(), Some(b"trans_clear".to_vec())),
             ("sys".to_string(), Some(b"true".to_vec())),
         ],
-        "booleans keep the Lua text form the native converter stringifies"
+        "booleans keep the Lua text form, the only form their one reader (a Lua handler) sees"
     );
 }
 

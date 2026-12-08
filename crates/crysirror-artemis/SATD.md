@@ -895,6 +895,17 @@ tag map as its `p` argument, `0x5bc7a0`/`0x5bba50`): the text keeps the
 truthiness `sys=true` needs. Reopens if a native body or a retail `tags.*`
 handler is found reading the field.
 
+**Update 2026-12-08 (batch 9).** The remaining-work paragraph above is
+withdrawn: "isolate the stored value and match it here" was written before the
+reader-side negative and is no longer work. Two texts still carried the
+pre-negative claim and now carry this one — `src/bindings.rs`'s `attr_value`
+doc said the bytes "are not isolated", and `tests/bindings.rs`'s
+`test_bindings_tag_keeps_a_boolean_attribute` called the Lua text form what
+"the native converter stringifies". Neither asserted anything a native body
+shows, so both now state the established reason: no native reader exists, the
+text form keeps the truthiness the only reader (a Lua handler) sees. Behaviour
+unchanged; the fixture still queues `sys`/`eq` as `true`.
+
 ## SATD-artemis-queued-tag-attribute-vocabulary
 
 **Scope and current location.** `src/vm.rs` `Machine::run_tag`'s `calllua` arm

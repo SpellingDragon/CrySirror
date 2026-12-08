@@ -1406,9 +1406,11 @@ fn path_arg(value: &Value, method: &str) -> Result<String> {
 /// at `0x1c115b`. Only a successful full conversion reaches the queue push
 /// (`0x17ef40`); a failed one logs「tagの引数が不正です」(`0x7e1b98`) and drops
 /// the request, so the adapter keeps the tag instead of stopping the boot.
-/// The exact bytes the native queue stores for a boolean are not isolated
-/// (`SATD-artemis-tag-boolean-attribute`); the Lua textual form is the only
-/// script form the value has.
+/// The exact bytes the native queue stores for a boolean are not isolated, and
+/// the batch-8 negative in `SATD-artemis-tag-boolean-attribute` says they need
+/// not be: no native body reads the attribute, so its only reader is a Lua
+/// handler receiving the tag map as its `p` argument, and the Lua textual form
+/// is the one form that keeps the truthiness `sys=true` carries.
 fn attr_value(value: &Value) -> Result<Option<Vec<u8>>> {
     Ok(match value {
         Value::Nil => None,
