@@ -245,8 +245,25 @@ impl HostServices for Host {
                 Command::PutVisual { .. } => {
                     self.log.record("submit.PutVisual");
                     if let Command::PutVisual { node, .. } = command {
-                        if let crysirror_core::state::Visual::Sprite(sprite) = &node.visual {
-                            self.log.record(&format!("submit.PutVisual.tint:{:?}", sprite.tint));
+                        match &node.visual {
+                            crysirror_core::state::Visual::Sprite(sprite) => {
+                                self.log
+                                    .record(&format!("submit.PutVisual.tint:{:?}", sprite.tint));
+                            }
+                            crysirror_core::state::Visual::Text(text) => {
+                                self.log.record(&format!(
+                                    "submit.PutVisual.text:{}|{}|{}|{},{},{},{}|{:?}|{}",
+                                    text.text,
+                                    text.font,
+                                    text.size_px,
+                                    text.bounds.x,
+                                    text.bounds.y,
+                                    text.bounds.width,
+                                    text.bounds.height,
+                                    text.color,
+                                    text.layout_profile,
+                                ));
+                            }
                         }
                     }
                 }
@@ -620,10 +637,10 @@ end\n\
 [/lua]\n\
 [calllua function=\"event_boot\"]\n\
 [calllua function=\"register_tick\"]\n\
-[wait]\n\
+[@]\n\
 [calllua function=\"register_tick\"]\n\
 [wt]\n\
-[wait]\n\
+[@]\n\
 [stop]\n",
     );
     let mut step_host = host();
@@ -668,7 +685,7 @@ end\n\
 [/lua]\n\
 [calllua function=\"event_boot\"]\n\
 [calllua function=\"register_missing\"]\n\
-[wait]\n\
+[@]\n\
 [stop]\n",
     );
     let mut missing_host = host();
@@ -1199,7 +1216,7 @@ fn test_real_boot_passes_set_event_handler_gate() {
 // ---- 07.5 capability dispatch and the contract inventory -------------------
 /// Boot stream mirroring `system/first.iet`: `[lua]` definitions, the
 /// `system_initlua`/`system_loadinglua` chain, one capability tag of every
-/// handled family, the first `[wt]` and an input `[wait]`.
+/// handled family, the first `[wt]` and an input `[@]`.
 const FIRST_IET_HOST: &str = "\
 *first
 [lua]
@@ -1219,7 +1236,7 @@ end
 [savess]
 [fontinit file=\"font/main.ttf\" name=\"main\"]
 [wt]
-[wait]
+[@]
 [stop]
 ";
 
@@ -1419,12 +1436,12 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
     );
 
     let report = diagnostics(&machine);
-    assert!(report.contains("\"layers\":[3]"), "{report}");
+    assert!(report.contains("\"layers\":[\"3\"]"), "{report}");
     assert!(report.contains("\"boot\":\"system/first.iet\""), "{report}");
     assert!(report.contains("\"queued\":1"), "{report}");
 
     // The queued `seplay` is dispatched on the next step, after which the
-    // stream reaches the input `[wait]`.
+    // stream reaches the input `[@]`.
     let second = machine.step(&mut host, Default::default(), 256).unwrap();
     assert_eq!(second, VmYield::WaitForInput);
     assert!(
@@ -2252,7 +2269,7 @@ end\n\
 [/lua]\n\
 [calllua function=\"boot\"]\n\
 [calllua function=\"probe\"]\n\
-[wait]\n\
+[@]\n\
 [calllua function=\"probe\"]\n\
 [stop]\n";
 
@@ -2314,7 +2331,7 @@ end\n\
 [/lua]\n\
 [calllua function=\"boot\"]\n\
 [calllua function=\"probe\"]\n\
-[wait]\n\
+[@]\n\
 [stop]\n",
     );
     let mut host = host();
@@ -2333,7 +2350,7 @@ end\n\
     );
 }
 
-/// The click-wait seam: `[wait]` writes status 1 and fires `onClickWaitIn`
+/// The click-wait seam: `[@]` writes status 1 and fires `onClickWaitIn`
 /// (0x1558a0); resuming fires `onClickWaitOut`. The handler also observes
 /// `e:getScriptWaitReason` as a table (the five native flags are never set by
 /// the adapter's waits, so it is empty).
@@ -2357,7 +2374,7 @@ function click_out() click_out_seen = 1 end\n\
 [/lua]\n\
 [calllua function=\"boot\"]\n\
 [calllua function=\"start\"]\n\
-[wait]\n\
+[@]\n\
 [stop]\n",
     );
     let mut host = host();
@@ -2715,8 +2732,7 @@ end\n\
     let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
-    let id = -273i32 as u32;
-    let props = machine.layer_properties(id).expect("the layer sheet");
+    let props = machine.layer_properties("-273").expect("the layer sheet");
     assert_eq!(props.get("left"), Some("-640"));
     assert_eq!(props.get("top"), Some("-360"));
     assert_eq!(props.get("x"), Some("-640"));
@@ -2759,13 +2775,13 @@ end\n\
     assert!(text.contains("bogus"), "{text}");
     assert!(text.contains("outside the accepted vocabulary"), "{text}");
 
-    // A missing target layer and an out-of-range alpha fail by name too.
+    // An absent node is the native no-op: the tree walk collects nothing
+    // (0x569067) and the property sheet is dropped.
     let script = queued_boot("e:tag{\"lyprop\", id=\"99\", left=\"0\"}");
     let (_dir, mut machine) = boot_machine(&script);
     let mut host_c = fresh_host();
-    let text = drain_to_stop(&mut machine, &mut host_c);
-    assert!(text.contains("lyprop"), "{text}");
-    assert!(text.contains("no layer 99"), "{text}");
+    assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
+    assert!(machine.layer_properties("99").is_none());
 
     let script = "\
 *top\n\
@@ -2827,7 +2843,7 @@ end\n\
         host_a.log.calls()
     );
     assert!(
-        machine.layer_properties(500).is_some(),
+        machine.layer_properties("500").is_some(),
         "the dotted path removed layer 500"
     );
 
@@ -2858,7 +2874,7 @@ end\n\
         host_b.log.calls()
     );
     assert_eq!(
-        machine.layer_properties(500),
+        machine.layer_properties("500"),
         None,
         "layer 500 survived `lydel`"
     );
@@ -2869,14 +2885,39 @@ end\n\
     let mut host_c = fresh_host();
     assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
 
-    // `lyc` still needs an integer id: a non-integer names a tree node the
-    // flat handle cannot address, and the parse refuses by name.
-    let script = queued_boot("e:tag{\"lyc\", id=\"500.100\", file=\"bg/bg99a\"}");
-    let (_dir, mut machine) = boot_machine(&script);
-    let mut host_d = fresh_host();
-    let text = drain_to_stop(&mut machine, &mut host_d);
-    assert!(text.contains("is not an integer"), "{text}");
-    assert!(text.contains("500.100"), "{text}");
+    // A path id is a tree key of its own: `lyc` creates the node under the
+    // exact string and `lydel` erases exactly that node, leaving its leading
+    // integer sibling alone. The walk's sibling-range erase is not
+    // established (`SATD-artemis-layer-path`), so no wider erase is claimed.
+    let script = "\
+*top\n\
+[lua]\nfunction boot(engine) e = engine end\nfunction go()\n\
+\te:tag{\"lyc\", id=\"500\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyc\", id=\"500.100\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lydel\", id=\"500.100\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[wt]\n\
+[stop]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host_d = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_d), "halted");
+    assert!(
+        host_d.log.count("submit.PutVisual") == 2,
+        "the path `lyc` never published: {:?}",
+        host_d.log.calls()
+    );
+    assert!(host_d.log.contains("submit.RemoveVisual"));
+    assert!(machine.layer_properties("500.100").is_none());
+    assert!(machine.layer_properties("500").is_some());
 }
 
 /// `call` (handler RVA 0x157ad0) reads `file` and `label`: a cross-file call
@@ -2963,7 +3004,7 @@ fn artemis_font_records_the_container_sheet() {
     let (_dir, mut machine) = boot_machine(&script);
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
-    let sheet = machine.message_fonts().get("m").expect("font record for m");
+    let sheet = machine.layer_properties("m").expect("font record for m");
     assert_eq!(sheet.get("face"), Some("gaiji"));
     assert_eq!(sheet.get("size"), Some("20"));
     assert_eq!(sheet.get("color"), Some("255,0,0"));
@@ -3035,6 +3076,79 @@ fn test_real_boot_passes_artemis_batch3() {
     }
     assert!(!stop.is_empty(), "the probe reached no stop");
     for open in ["lyprop", "`font`"] {
+        assert!(
+            !stop.contains(open),
+            "the boot still stops at `{open}`: {stop}"
+        );
+    }
+    if let Some(text) = stop.strip_prefix("error:") {
+        let located = text.contains(".lua\"")
+            || text.contains(".iet:")
+            || text.contains(".asb:")
+            || text.contains(".tbl\"");
+        let contract = text.contains(" is Open: ")
+            || text.contains(" is unsupported: ")
+            || text.contains("unknown tag");
+        assert!(
+            located || contract,
+            "the next stop names neither a script location nor a contract: {stop}"
+        );
+    }
+}
+
+/// Gated real boot past the message text family and the wait predicates
+/// (batch 4). Prints
+/// `boot_passed_artemis_batch4=<label>:<executed items>:<next stop>` and
+/// asserts the stop is a named outcome, never `print`/`ruby`/`wait` again.
+#[test]
+fn test_real_boot_passes_artemis_batch4() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_artemis_batch4: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_artemis_batch4={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+    assert!(!stop.is_empty(), "the probe reached no stop");
+    for open in ["`print`", "`ruby`", "`/ruby`", "tag `wait`"] {
         assert!(
             !stop.contains(open),
             "the boot still stops at `{open}`: {stop}"
@@ -3426,12 +3540,12 @@ fn artemis_rp_follows_the_writebacklog_flag() {
     assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
 }
 
-/// `dialog` and the message-text tag `print` stay named Open rows:
-/// their handlers touch the native text-field dialog and message container,
-/// which have no shared mapping yet. The failure carries the handler RVA.
+/// `dialog` stays a named Open row; the batch-4 text family `print`/`ruby`/
+/// `/ruby` is dispatched through the message container records and publishes
+/// through the shared `TextRun` surface.
 #[test]
-fn artemis_message_text_rows_stay_named_open() {
-    for (tag, handler) in [("dialog", "0x1590d0"), ("print", "0x15ccb0")] {
+fn artemis_message_text_rows_follow_the_batch4_contract() {
+    for (tag, handler) in [("dialog", "0x1590d0")] {
         let script = queued_boot(&format!("e:tag{{\"{tag}\", data=\"x\"}}"));
         let (_dir, mut machine) = boot_machine(&script);
         let mut host = host();
@@ -3439,6 +3553,256 @@ fn artemis_message_text_rows_stay_named_open() {
         assert!(text.contains(tag), "{tag}: {text}");
         assert!(text.contains("is Open"), "{tag}: {text}");
         assert!(text.contains(handler), "{tag}: {text}");
+    }
+    let inventory = host_map::Inventory::build();
+    for name in ["print", "ruby", "/ruby"] {
+        let row = inventory.find(Namespace::Tag, name).expect(name);
+        assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
+        assert!(
+            row.entry.route.capability().contains("TextRun"),
+            "`{name}` routes to `{}` without naming the shared text surface",
+            row.entry.route.capability()
+        );
+    }
+}
+
+/// `print` (0x15ccb0) appends `data` to the current container; `ruby text=`
+/// (0x1618d0) opens a block and `/ruby` (0x161a60) pairs the base and ruby
+/// text. The container text publishes through the shared `TextRun` surface
+/// with the record's face/size/area/colour.
+#[test]
+fn artemis_print_builds_the_container_text_and_publishes_it() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"34\", left=\"273\", top=\"581\", \
+         width=\"730\", height=\"500\", color=\"0xffffff\", alpha=\"200\"}\n\
+         e:tag{\"print\", data=\"こん\"}\n\
+         e:tag{\"print\", data=\"にちは\"}\n\
+         e:tag{\"ruby\", text=\"かんじ\"}\n\
+         e:tag{\"print\", data=\"漢字\"}\n\
+         e:tag{\"/ruby\"}\n\
+         e:tag{\"print\", data=\"。\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let text = machine.layer_text("1.80.mw.adv").expect("container text");
+    let parts: Vec<(String, Option<String>)> = text
+        .parts()
+        .iter()
+        .map(|part| (part.base.clone(), part.ruby.clone()))
+        .collect();
+    assert_eq!(
+        parts,
+        vec![
+            ("こんにちは".to_string(), None),
+            ("漢字".to_string(), Some("かんじ".to_string())),
+            ("。".to_string(), None),
+        ]
+    );
+    assert_eq!(text.text(), "こんにちは漢字。");
+    assert!(machine.pending_ruby().is_none());
+    let last = host
+        .log
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("submit.PutVisual.text:"))
+        .next_back()
+        .expect("the text was never published");
+    assert!(
+        last.contains("こんにちは漢字。|font01|34|273,581,730,500"),
+        "{last}"
+    );
+    assert!(last.contains("Color([255, 255, 255, 200])"), "{last}");
+    assert!(
+        last.contains(crysirror_core::service::SIMPLE_TEXT_LAYOUT),
+        "{last}"
+    );
+}
+
+/// The native ruby buffers are global: a nested `ruby` is the logged error
+/// 「rubyタグは二重にできません。」 (0x7de7d4) and keeps the open block, an
+/// unmatched `/ruby` is the logged error at 0x7de7fc, and `print` inside the
+/// block joins the base buffer `[engine+0x3574]` instead of drawing.
+#[test]
+fn artemis_ruby_follows_the_native_buffer_rules() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\"}\n\
+         e:tag{\"ruby\", text=\"a\"}\n\
+         e:tag{\"ruby\", text=\"b\"}\n\
+         e:tag{\"print\", data=\"x\"}\n\
+         e:tag{\"/ruby\"}\n\
+         e:tag{\"/ruby\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let text = machine.layer_text("m").expect("container text");
+    assert_eq!(text.parts().len(), 1, "{:?}", text.parts());
+    assert_eq!(text.parts()[0].base, "x");
+    assert_eq!(text.parts()[0].ruby.as_deref(), Some("a"));
+    assert!(machine.pending_ruby().is_none());
+    assert_eq!(
+        host.log
+            .calls()
+            .iter()
+            .filter(|call| call.as_str() == "submit.PutVisual")
+            .count(),
+        1,
+        "an open ruby block must not draw before /ruby: {:?}",
+        host.log.calls()
+    );
+
+    // A text tag without a selected container names the missing `chgmsg`.
+    let script = queued_boot("e:tag{\"print\", data=\"x\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let error = drain_to_stop(&mut machine, &mut host_b);
+    assert!(error.contains("no message container is selected"), "{error}");
+
+    // A container without a face cannot publish: the default record is a
+    // named boundary, not a guessed style.
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"print\", data=\"x\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    let error = drain_to_stop(&mut machine, &mut host_c);
+    assert!(error.contains("has no `face`"), "{error}");
+    assert!(error.contains("[engine+0x347c]"), "{error}");
+
+    // An attribute outside the native vocabulary fails by name.
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"f\", size=\"20\", left=\"0\", top=\"0\", width=\"40\", height=\"20\"}\n\
+         e:tag{\"print\", data=\"x\", bogus=\"1\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_d = fresh_host();
+    let error = drain_to_stop(&mut machine, &mut host_d);
+    assert!(error.contains("outside the accepted vocabulary"), "{error}");
+    assert!(error.contains("bogus"), "{error}");
+}
+
+/// `lyprop` on a text container writes the same record the `font` tag wrote
+/// and republishes the text with the moved area and tint alpha.
+#[test]
+fn artemis_lyprop_moves_the_text_container() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"10\", \
+         width=\"400\", height=\"80\", color=\"0x102030\"}\n\
+         e:tag{\"print\", data=\"text\"}\n\
+         e:tag{\"lyprop\", id=\"m\", left=\"30\", top=\"-200\", alpha=\"128\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let last = host
+        .log
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("submit.PutVisual.text:"))
+        .next_back()
+        .expect("the moved text was never published");
+    assert!(last.contains("text|font01|20|30,-200,400,80"), "{last}");
+    assert!(last.contains("Color([16, 32, 48, 128])"), "{last}");
+}
+
+/// The native `wait` handler (0x15c480): the clock cell `[engine+0xacc]` takes
+/// `time + clock()`, `input=1` selects the click status 1 (the writer
+/// 0x1558a0 fires `onClickWaitIn`/`onClickWaitOut` on the transitions), the
+/// tick 0x1507d4 clears the status once the deadline is reached, and `eq` is
+/// the framework's queue selector (`system/adv/func.lua:4-9`), not a native
+/// field.
+#[test]
+fn artemis_wait_clock_predicate_follows_the_handler() {
+    let script = queued_boot(
+        "function w_in(e, p) wait_reason = type(e:getScriptWaitReason()) end\n\
+         function w_out() wait_out = 1 end\n\
+         e:setEventHandler{ onClickWaitIn = \"w_in\", onClickWaitOut = \"w_out\" }\n\
+         e:tag{\"wait\", time=\"0\", input=\"1\", eq=\"true\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    machine.step(&mut host, Default::default(), 256).expect("first wait");
+    let second = machine
+        .step(&mut host, Default::default(), 256)
+        .expect("the queued wait");
+    assert_eq!(
+        second,
+        VmYield::WaitUntil(NOW),
+        "the clock wait yields its deadline [engine+0xacc]"
+    );
+    assert!(flag(&machine, "wait_out") == false, "the wait is still engaged");
+    assert_eq!(
+        machine.global("wait_reason").as_bytes().map(|b| b.to_vec()),
+        Some(b"table".to_vec()),
+        "getScriptWaitReason answers a table during the wait"
+    );
+    assert!(machine.event_handler(EventSlot::ClickWaitIn).is_none(), "one-shot");
+    assert_eq!(machine.script_status(), 1, "input=1 selects the click status");
+    machine.step(&mut host, Default::default(), 256).expect("resume");
+    assert!(flag(&machine, "wait_out"), "the tick leaves status 0");
+}
+
+/// `input=0` selects status 4 (the auto wait); `video` and `scenario=1/2`
+/// engage their cells and complete at the first tick because the video
+/// pipeline is Unsupported and the text tween path is Open here
+/// (`SATD-artemis-wait-predicates`).
+#[test]
+fn artemis_wait_input_and_tween_predicates_follow_the_handler() {
+    for queue in [
+        "e:tag{\"wait\", time=\"0\", input=\"0\"}",
+        "e:tag{\"wait\", video=\"2\", eq=\"true\"}",
+        "e:tag{\"wait\", scenario=\"1\", eq=\"true\"}",
+        "e:tag{\"wait\", scenario=\"2\", eq=\"true\"}",
+    ] {
+        let script = queued_boot(queue);
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        assert_eq!(drain_to_stop(&mut machine, &mut host), "halted", "{queue}");
+    }
+
+    // A bare stream `wait` reads no attribute: the handler engages the clock
+    // cell with a zero deadline and status 4, not a click wait (`[@]` is the
+    // click wait handler 0x15c320).
+    let (_dir, mut machine) = boot_machine("*top\n[wait]\n[stop]\n");
+    let mut host = host();
+    machine.step(&mut host, Default::default(), 64).expect("bare wait");
+    assert_eq!(machine.script_status(), 4, "the native default input is 0");
+}
+
+/// The unestablished `wait` branches fail by name: `input=2` needs the engine
+/// mode bytes and the debug-skip cell, and `se` needs the id-keyed SE table
+/// `[engine+0x3968]` the play path does not record.
+#[test]
+fn artemis_wait_unestablished_branches_fail_by_name() {
+    for (queue, needles) in [
+        (
+            "e:tag{\"wait\", input=\"2\"}",
+            vec!["input=2", "[engine+0x24..0x26]", "0x15c480"],
+        ),
+        (
+            "e:tag{\"wait\", se=\"v01\"}",
+            vec!["`se` wait", "[engine+0x3968]", "0x15c480"],
+        ),
+        (
+            "e:tag{\"wait\", time=\"0\", bogus=\"1\"}",
+            vec!["bogus", "outside the accepted vocabulary"],
+        ),
+    ] {
+        let script = queued_boot(queue);
+        let (_dir, mut machine) = boot_machine(&script);
+        let mut host = host();
+        let text = drain_to_stop(&mut machine, &mut host);
+        for needle in needles {
+            assert!(text.contains(needle), "{queue}: {text}");
+        }
     }
 }
 

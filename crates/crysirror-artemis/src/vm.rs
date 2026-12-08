@@ -50,9 +50,9 @@ use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
     AudioParameters, AudioPreparePhase, AudioRequest, ClientStorage, EncodedAudio, FontJob,
-    FontLoadSource, FontLoadSpec, HostServices, InputFrame,
+    FontLoadSource, FontLoadSpec, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT,
 };
-use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, Visual, VisualNode};
+use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode};
 use crysirror_core::vm::VmYield;
 use crysirror_lua::value::Key;
 use crysirror_lua::{Dialect, Lua, Value};
@@ -219,11 +219,6 @@ impl Tag {
         Ok(Some(value))
     }
 
-    fn required_int(&self, key: &str) -> Result<i64> {
-        self.int(key)?
-            .with_context(|| format!("{}: tag `{}` requires `{key}`", self.origin(), self.name))
-    }
-
     fn required_attr(&self, key: &str) -> Result<std::borrow::Cow<'_, str>> {
         self.attr(key)
             .with_context(|| format!("{}: tag `{}` requires `{key}`", self.origin(), self.name))
@@ -251,14 +246,90 @@ impl Tag {
     }
 }
 
-/// One retained layer and the last property sheet `lyprop` stored.
+/// One retained layer node and the last property sheet it stored.
+///
+/// The native tree is keyed by the `id` string (`lyc` 0x166f90 copies the id
+/// bytes into the tree call at vtable `+0xb4`; `lyprop` resolves the same key
+/// through the walker behind vtable `+0xa0`), so the adapter keys nodes by
+/// the exact string. `handle` is the shared scene handle the node publishes
+/// under: an integer id keeps its two's-complement bits, a path id gets an
+/// adapter-allocated handle (`Machine::layer_handle`).
 #[derive(Clone, Debug)]
 struct Layer {
+    /// Shared scene handle (`PutVisual`/`RemoveVisual`).
+    handle: u32,
+    /// Native draw order: the leading integer of the id path when there is
+    /// one (`1.80` → 1, `500.100` → 500), else an adapter order. The native
+    /// tree's sibling order is not established (`SATD-artemis-layer-path`).
     z: i32,
     /// The submitted node, kept so a property update can be re-published with
-    /// `PutVisual` (only the shared tint has a property mapping).
+    /// `PutVisual`.
     node: Option<VisualNode>,
     properties: PropertySheet,
+    /// Message text of a text container (`print`, `ruby`…`/ruby`).
+    text: MessageText,
+}
+
+/// One accumulated run of message text.
+///
+/// `print data=` appends to the open run; `ruby text=`…`/ruby` wraps the base
+/// text printed between them with its ruby annotation (the native buffers
+/// `[engine+0x3574]` and `[engine+0x358c]`, flag `[engine+0x3570]`). The
+/// native fitting call (window vtable `+0xc8`/`+0xd0`) and its overflow
+/// branches stay Open (`SATD-artemis-message-text`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MessagePart {
+    /// Base text drawn on the line.
+    pub base: String,
+    /// Ruby annotation; `None` for a plain run.
+    pub ruby: Option<String>,
+}
+
+/// The text of one message container, in `print` order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageText {
+    parts: Vec<MessagePart>,
+}
+
+impl MessageText {
+    /// One part per plain run or ruby block, in print order.
+    pub fn parts(&self) -> &[MessagePart] {
+        &self.parts
+    }
+
+    /// The base text as the native text layer would draw it.
+    pub fn text(&self) -> String {
+        self.parts.iter().map(|part| part.base.as_str()).collect()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    fn push_plain(&mut self, data: &str) {
+        match self.parts.last_mut() {
+            Some(last) if last.ruby.is_none() => last.base.push_str(data),
+            _ => self.parts.push(MessagePart {
+                base: data.to_string(),
+                ruby: None,
+            }),
+        }
+    }
+
+    fn push_ruby(&mut self, base: String, ruby: String) {
+        self.parts.push(MessagePart {
+            base,
+            ruby: Some(ruby),
+        });
+    }
+}
+
+/// An open `ruby text=` block: the native buffers `[engine+0x3574]` (base
+/// text of the current print run) and `[engine+0x358c]` (ruby text).
+#[derive(Clone, Debug)]
+struct OpenRuby {
+    base: String,
+    ruby: String,
 }
 
 /// One raw property sheet: the `lyprop` layer sheet or the current message
@@ -671,29 +742,34 @@ const LYPROP_ATTRIBUTES: &[&str] = &[
     "eq",
 ];
 
-/// The native `lyc`/`lyprop` layer id, mapped onto the shared layer handle.
-///
-/// The native layer tree is keyed by the id string (handler 0x166f90 looks
-/// `id` up and copies its bytes into the tree call at vtable `+0xb4`), so the
-/// shared scene handle is the `atoi` value (0x6cbcef): the corpus passes
-/// negative integers (`{"lyc", file=":bg/bg99a", id=-273}` on the real boot)
-/// and the shared scene handle is `u32`; keeping the native two's-complement
-/// bits makes the mapping injective over the whole native integer range, and
-/// `id as i32` restores the value the native layer draw order uses. A
-/// non-integer id names a tree node the flat handle cannot address; the
-/// strict parse refuses instead of silently aliasing it onto an integer
+/// The leading integer of a native layer id path (`1.80.mw.adv` → 1,
+/// `500.100` → 500, `-273` → -273), via the engine `atoi` (0x6cbcef) on the
+/// first component. `None` when the first component is not integer-led
+/// (`basefont.font01`, `znotify`), whose native draw order is not established
 /// (`SATD-artemis-layer-path`).
-fn layer_handle(tag: &Tag) -> Result<u32> {
-    let raw = tag.required_int("id")?;
-    let id = i32::try_from(raw).with_context(|| {
-        format!(
-            "{}: tag `{}`: `id`={raw} is outside the native 32-bit int range \
-             (`atoi` 0x6cbcef)",
-            tag.origin(),
-            tag.name
-        )
-    })?;
-    Ok(id as u32)
+fn leading_index(id: &str) -> Option<i32> {
+    let head = id.split('.').next().unwrap_or_default();
+    let first = head.as_bytes().first()?;
+    if !(first.is_ascii_digit() || *first == b'-' || *first == b'+') {
+        return None;
+    }
+    Some(atoi(head))
+}
+
+/// One record colour: the framework writes `color="0xRRGGBB"` in the
+/// `system/csv_windows.tbl` font records (`system/init.lua` copies the record
+/// into the `font` tag unchanged).
+fn text_color(raw: &str) -> Option<[u8; 3]> {
+    let raw = raw.trim();
+    let hex = raw
+        .strip_prefix("0x")
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if hex.len() != 6 {
+        return None;
+    }
+    let value = u32::from_str_radix(hex, 16).ok()?;
+    Some([(value >> 16) as u8, (value >> 8) as u8, value as u8])
 }
 
 /// `atof` (0x6c879f): the longest leading decimal prefix, else 0.
@@ -711,6 +787,19 @@ fn atof(raw: &str) -> f32 {
     0.0
 }
 
+/// One engaged `wait` predicate (handler 0x15c480) whose completion the step
+/// boundary models. The native tick (0x1507d4) clears the wait status once
+/// the predicate holds; the adapter keeps the clock deadline the tick
+/// compares (`[engine+0xacc]`). The `video` and `scenario` predicates engage
+/// the same cell with a deadline of the dispatch moment: their substrates are
+/// Unsupported/Open here, so the native completion test ("not playing", "no
+/// tween") holds at the first tick (`SATD-artemis-wait-predicates`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClockWait {
+    /// Absolute host clock the wait resumes at (`[engine+0xacc]`).
+    deadline: u64,
+}
+
 /// The native Artemis machine.
 ///
 /// The Lua side is [`Bindings`], the crate's one `CLua` host: Lua host calls
@@ -724,7 +813,17 @@ pub struct Machine {
     lua: Lua,
     bindings: Bindings,
     frames: Vec<Frame>,
-    layers: BTreeMap<u32, Layer>,
+    /// Native layer nodes keyed by the exact `id` string (the native tree
+    /// key). `handle` on the node is the shared scene handle.
+    layers: BTreeMap<String, Layer>,
+    /// Next adapter-allocated scene handle for a path-keyed node. Integer ids
+    /// keep their `atoi` bits; the allocator starts in the negative half so
+    /// the sample's small positive ids cannot collide.
+    next_layer_handle: u32,
+    /// Next adapter draw order for a path id without a leading integer.
+    next_layer_z: i32,
+    /// The open `ruby text=` block, if any (native `[engine+0x3570]`).
+    ruby: Option<OpenRuby>,
     /// The current native message-container id (`[engine+0x3450]`) and the
     /// stack `chgmsg`/`/chgmsg` keep at `[engine+0x3468]`..`[engine+0x3478]`.
     /// The id is also published as the native variable
@@ -741,8 +840,6 @@ pub struct Machine {
     backlog_transitions: BacklogTransitions,
     /// Layout specs per message-container id (`prohibit`/`indent`/`wordparts`).
     message_layouts: BTreeMap<String, MessageLayoutSpec>,
-    /// Font records per message-container id (`font`, handler 0x15dca0).
-    message_fonts: BTreeMap<String, PropertySheet>,
     /// Boot-path flag state written by the native mode tags.
     flags: TagFlags,
     /// One record per `seton*` registration, keyed by event and its selector.
@@ -769,6 +866,10 @@ pub struct Machine {
     /// A click wait (`[wait]`/`[@]`) yielded `WaitForInput`; the next step
     /// leaves status 1 before the stream resumes.
     click_wait: bool,
+    /// A `wait` predicate is engaged (`wait{time=…}` and its siblings); the
+    /// next step resumes when the deadline has been reached and leaves the
+    /// wait status 0 (the native tick 0x1507d4 clears it there).
+    clock_wait: Option<ClockWait>,
     halted: bool,
 }
 
@@ -813,13 +914,15 @@ impl Machine {
             bindings,
             frames: vec![frame],
             layers: BTreeMap::new(),
+            next_layer_handle: 0x8000_0000,
+            next_layer_z: 2_000,
+            ruby: None,
             message_layer: None,
             message_layers: Vec::new(),
             message_layer_modes: BTreeMap::new(),
             message_transitions: BTreeMap::new(),
             backlog_transitions: BacklogTransitions::default(),
             message_layouts: BTreeMap::new(),
-            message_fonts: BTreeMap::new(),
             flags: TagFlags::default(),
             callbacks: BTreeMap::new(),
             caption: String::new(),
@@ -834,6 +937,7 @@ impl Machine {
             input: InputFrame::default(),
             waiting: false,
             click_wait: false,
+            clock_wait: None,
             halted: false,
         })
     }
@@ -910,11 +1014,6 @@ impl Machine {
         &self.message_layouts
     }
 
-    /// Font records per message-container id, written by `font`.
-    pub fn message_fonts(&self) -> &BTreeMap<String, PropertySheet> {
-        &self.message_fonts
-    }
-
     /// One `seton*` registration record by event and selector.
     ///
     /// The selector is the event's own key: `key` for `push`, `id` for the
@@ -939,9 +1038,24 @@ impl Machine {
         self.bindings.surfaces()
     }
 
-    /// The last `lyprop` property sheet of one layer handle.
-    pub fn layer_properties(&self, id: u32) -> Option<&PropertySheet> {
-        self.layers.get(&id).map(|layer| &layer.properties)
+    /// The last property sheet a node stored (`lyprop`, and the message
+    /// container's `font` record, which writes the same native record).
+    pub fn layer_properties(&self, id: &str) -> Option<&PropertySheet> {
+        self.layers.get(id).map(|layer| &layer.properties)
+    }
+
+    /// The message text a container accumulated through `print` and
+    /// `ruby`…`/ruby`.
+    pub fn layer_text(&self, id: &str) -> Option<&MessageText> {
+        self.layers.get(id).map(|layer| &layer.text)
+    }
+
+    /// The open `ruby text=` block: `(base, ruby)`, as the native buffers
+    /// `[engine+0x3574]`/`[engine+0x358c]` hold them.
+    pub fn pending_ruby(&self) -> Option<(&str, &str)> {
+        self.ruby
+            .as_ref()
+            .map(|ruby| (ruby.base.as_str(), ruby.ruby.as_str()))
     }
 
     /// True once a `[stop]`/`[exit]` or script end was reached.
@@ -980,6 +1094,18 @@ impl Machine {
         if self.click_wait {
             self.click_wait = false;
             self.set_script_status(0)?;
+        }
+        // An engaged `wait` predicate resumes once its deadline cell has been
+        // reached (tick 0x1507d4 expires it when the clock passes
+        // [engine+0xacc]); the native tick then leaves the wait status 0
+        // through 0x1558a0, which fires `onClickWaitOut` for a click status.
+        if let Some(wait) = self.clock_wait {
+            if self.now >= wait.deadline {
+                self.clock_wait = None;
+                self.set_script_status(0)?;
+            } else {
+                return Ok(VmYield::WaitUntil(wait.deadline));
+            }
         }
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
@@ -1394,12 +1520,13 @@ impl Machine {
                 self.drain_host_requests()?;
                 Ok(None)
             }
-            // The native click wait: `[@]` handler 0x15c320 and the `wait`
-            // branch of 0x15c480 both enter status 1 through the status
-            // writer 0x1558a0, which fires `onClickWaitIn`; leaving 1 fires
-            // `onClickWaitOut`. Neither handler reads an attribute for an
-            // immediate click (the script queue supplies `time` separately).
-            "wait" | "@" => {
+            // The click wait `@` (handler 0x15c320): the status writer
+            // 0x1558a0 enters status 1 and fires `onClickWaitIn`; leaving 1
+            // fires `onClickWaitOut`. A bare `wait` is *not* a click wait:
+            // handler 0x15c480 reads its predicates (below), and without
+            // attributes it engages a zero-millisecond clock wait with
+            // status 4.
+            "@" => {
                 tag.only(&[])?;
                 self.set_script_status(1)?;
                 if self.input.buttons_pressed == 0 {
@@ -1409,6 +1536,7 @@ impl Machine {
                 self.set_script_status(0)?;
                 Ok(None)
             }
+            "wait" => self.begin_wait(&tag),
             "lyc" => {
                 self.create_layer(host, &tag)?;
                 Ok(None)
@@ -1423,13 +1551,12 @@ impl Machine {
             }
             "lysave" => {
                 tag.only(&["id"])?;
-                let id = u32::try_from(tag.required_int("id")?)
-                    .with_context(|| format!("{}: tag `lysave`: `id` out of range", tag.origin()))?;
+                let id = tag.required_attr("id")?.into_owned();
                 let layer = self.layers.get(&id).with_context(|| {
-                    format!("{}: tag `lysave`: no layer {id} exists", tag.origin())
+                    format!("{}: tag `lysave`: no layer `{id}` exists", tag.origin())
                 })?;
                 host.begin_layer_prefix_image(self.client, self.boot.canvas, [layer.z, layer.z + 1])
-                    .with_context(|| format!("{}: tag `lysave` layer {id}", tag.origin()))?;
+                    .with_context(|| format!("{}: tag `lysave` layer `{id}`", tag.origin()))?;
                 Ok(None)
             }
             "takess" => {
@@ -1503,6 +1630,21 @@ impl Machine {
             }
             "font" => {
                 self.set_message_font(&tag)?;
+                Ok(None)
+            }
+            // The message text family: `print` (0x15ccb0), `ruby` (0x1618d0)
+            // and `/ruby` (0x161a60) append to the current container's text
+            // and publish it through the shared `TextRun` surface.
+            "print" => {
+                self.print_text(host, &tag)?;
+                Ok(None)
+            }
+            "ruby" => {
+                self.open_ruby(&tag)?;
+                Ok(None)
+            }
+            "/ruby" => {
+                self.close_ruby(host, &tag)?;
                 Ok(None)
             }
             "rp" => {
@@ -1620,13 +1762,14 @@ impl Machine {
                 );
             }
         }
-        let id = layer_handle(tag)?;
+        let id = tag.required_attr("id")?.into_owned();
+        let handle = self.layer_handle(tag, &id)?;
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
         let (file, bytes) = self.open_layer_image(tag, &file)?;
         let uploaded = host
-            .upload_encoded_image(self.client, id, &file, &bytes)
+            .upload_encoded_image(self.client, handle, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
-        let z = id as i32;
+        let z = self.layer_z(&id);
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -1644,33 +1787,111 @@ impl Machine {
         self.layers.insert(
             id,
             Layer {
+                handle,
                 z,
                 node: Some(node.clone()),
                 properties: PropertySheet::default(),
+                text: MessageText::default(),
             },
         );
-        host.submit(self.client, &[Command::PutVisual { id, node }])
+        host.submit(self.client, &[Command::PutVisual { id: handle, node }])
             .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
+        Ok(())
+    }
+
+    /// The shared scene handle of one native layer id.
+    ///
+    /// An integer id keeps its two's-complement `i32` bits (batch 3's
+    /// mapping: the corpus passes `-273` and the shared handle is `u32`); a
+    /// path id gets an adapter-allocated handle
+    /// (`SATD-artemis-layer-path`). Two distinct tree keys whose handles
+    /// would coincide fail by name — the native tree keys them apart, and the
+    /// flat scene handle cannot.
+    fn layer_handle(&mut self, tag: &Tag, id: &str) -> Result<u32> {
+        if let Ok(raw) = id.parse::<i64>() {
+            if let Ok(value) = i32::try_from(raw) {
+                let handle = value as u32;
+                if let Some((other, _)) = self
+                    .layers
+                    .iter()
+                    .find(|(key, layer)| layer.handle == handle && key.as_str() != id)
+                {
+                    bail!(
+                        "{}: tag `{}`: `id=\"{id}\"` and the live node `{other}` both map to \
+                         scene handle {handle}; the native tree keys them apart but the flat \
+                         scene handle cannot",
+                        tag.origin(),
+                        tag.name
+                    );
+                }
+                return Ok(handle);
+            }
+        }
+        Ok(self.allocate_layer_handle())
+    }
+
+    fn allocate_layer_handle(&mut self) -> u32 {
+        loop {
+            let handle = self.next_layer_handle;
+            self.next_layer_handle = handle.wrapping_add(1);
+            if !self.layers.values().any(|layer| layer.handle == handle) {
+                return handle;
+            }
+        }
+    }
+
+    /// Draw order of one node: the leading integer of the id path when there
+    /// is one (`1.80.mw.adv` → 1, `500.100` → 500, `-273` → -273), otherwise
+    /// the next adapter order. The native tree's sibling order is not
+    /// established (`SATD-artemis-layer-path`).
+    fn layer_z(&mut self, id: &str) -> i32 {
+        if let Some(z) = leading_index(id) {
+            return z;
+        }
+        let z = self.next_layer_z;
+        self.next_layer_z += 1;
+        z
+    }
+
+    /// Creates the node for one id on first use, like the native tree lookup
+    /// that copies the default container record. Only what the tags write is
+    /// stored; the default record itself is not established
+    /// (`SATD-artemis-message-text`).
+    fn ensure_layer(&mut self, tag: &Tag, id: &str) -> Result<()> {
+        if !self.layers.contains_key(id) {
+            let handle = self.layer_handle(tag, id)?;
+            let z = self.layer_z(id);
+            self.layers.insert(
+                id.to_string(),
+                Layer {
+                    handle,
+                    z,
+                    node: None,
+                    properties: PropertySheet::default(),
+                    text: MessageText::default(),
+                },
+            );
+        }
         Ok(())
     }
 
     /// Applies one `lyprop` sheet (handler RVA 0x168e50).
     ///
-    /// The native handler looks the layer up by the signed `id` and walks the
-    /// property names in place. Only `alpha` has a shared destination today:
-    /// the retained `Sprite` tint (the tween parser divides `alpha` by 255.0
-    /// at 0x85be00, so the sheet value is 0–255). The geometry and text
-    /// properties are stored verbatim on the layer record; the shared scene
-    /// node has no transform or text-style surface, so they cannot reach the
-    /// render yet and stay Open in SATD-artemis-layer-and-tween.
+    /// The handler resolves the `id` string through the layer-tree walk
+    /// (window vtable `+0xa0`, walker 0x1dc890) and applies the property
+    /// sheet to the nodes the walk collects; an unresolved id collects
+    /// nothing and the handler returns when the node vector is empty (tested
+    /// at 0x569067). Only `alpha` and the text-container fields have shared
+    /// destinations today: the retained `Sprite` tint (the tween parser
+    /// divides `alpha` by 255.0 at 0x85be00, so the sheet value is 0–255)
+    /// and the `TextRun` fields the same sheet names (`left`/`top`/`size`/
+    /// `color`/`alpha`/`face`). Everything else is stored verbatim on the
+    /// node (`SATD-artemis-layer-and-tween`).
     fn apply_layer_properties(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(LYPROP_ATTRIBUTES)?;
-        let id = layer_handle(tag)?;
-        ensure!(
-            self.layers.contains_key(&id),
-            "{}: tag `lyprop`: no layer {id} exists",
-            tag.origin()
-        );
+        let Some(id) = tag.attr("id").map(|id| id.into_owned()) else {
+            return Ok(());
+        };
         let mut alpha = None;
         if let Some(raw) = tag.attr("alpha") {
             let value = raw.parse::<i64>().with_context(|| {
@@ -1687,7 +1908,12 @@ impl Machine {
             );
             alpha = Some(value as u8);
         }
-        let layer = self.layers.get_mut(&id).expect("layer checked above");
+        let Some(layer) = self.layers.get_mut(&id) else {
+            // The native walk over an absent node applies nothing (the node
+            // vector is tested at 0x569067) and never fails; keep the same
+            // tolerance as `lydel`.
+            return Ok(());
+        };
         for (name, value) in &tag.attrs {
             layer.properties.values.insert(
                 name.clone(),
@@ -1697,14 +1923,22 @@ impl Machine {
                     .unwrap_or_default(),
             );
         }
-        if let Some(alpha) = alpha {
-            if let Some(node) = layer.node.as_mut() {
+        let is_text = !layer.text.is_empty()
+            || layer
+                .node
+                .as_ref()
+                .is_some_and(|node| matches!(node.visual, Visual::Text(_)));
+        if is_text {
+            self.publish_message_text(host, tag, &id)?;
+        } else if let Some(alpha) = alpha {
+            if let Some(node) = layer.node.as_ref() {
+                let mut node = node.clone();
                 if let Visual::Sprite(sprite) = &mut node.visual {
                     sprite.tint.0[3] = alpha;
-                    let node = node.clone();
-                    host.submit(self.client, &[Command::PutVisual { id, node }])
-                        .with_context(|| format!("{}: tag `lyprop` scene submission", tag.origin()))?;
                 }
+                let handle = layer.handle;
+                host.submit(self.client, &[Command::PutVisual { id: handle, node }])
+                    .with_context(|| format!("{}: tag `lyprop` scene submission", tag.origin()))?;
             }
         }
         Ok(())
@@ -1712,30 +1946,22 @@ impl Machine {
 
     fn remove_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(&["id"])?;
-        let raw = tag.required_attr("id")?;
+        let Some(id) = tag.attr("id").map(|id| id.into_owned()) else {
+            return Ok(());
+        };
         // The native `lydel` handler (RVA 0x167e80) does not parse `id` with
         // `atoi`: it hands the string to the layer-tree walker (0x1dc890),
         // which resolves the id path against the native layer tree and erases
         // the nodes the walk collects. A path that names no node erases
-        // nothing, and a dotted path addresses a tree child (`{"lydel",
-        // id="500.100"}` at `top:9` item 465, `system/ui/backlog.lua:256`),
-        // not the integer-addressed scene node the flat adapter map holds.
-        // Such a path therefore removes no shared visual; the walk's sibling
-        // range and the string-keyed tree stay Open
-        // (`SATD-artemis-layer-path`).
-        let Ok(raw) = raw.parse::<i64>() else {
-            return Ok(());
-        };
-        let Ok(id) = i32::try_from(raw) else {
-            return Ok(());
-        };
-        let id = id as u32;
-        if self.layers.remove(&id).is_none() {
+        // nothing. Whether the erase spans the named node's sibling range is
+        // not established (`SATD-artemis-layer-path`), so the adapter erases
+        // exactly the named key.
+        let Some(layer) = self.layers.remove(&id) else {
             // The native walk over an absent node removes nothing and never
             // fails; keep the same tolerance.
             return Ok(());
-        }
-        host.submit(self.client, &[Command::RemoveVisual { id }])
+        };
+        host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
             .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
         Ok(())
     }
@@ -2377,16 +2603,20 @@ impl Machine {
     /// The `font` handler (RVA 0x15dca0): stores the parsed font property
     /// sheet on the message container selected by `[engine+0x3450]`.
     ///
-    /// The handler parses [`host_map::FONT_ATTRIBUTES`] into the container's
-    /// font record; the shared text mapping (face stack, glyph style) does not
-    /// exist yet, so the record is the established part
-    /// (SATD-artemis-message-text).
+    /// The handler parses [`host_map::FONT_ATTRIBUTES`] into the container
+    /// record, which is the same native record `lyprop` modifies; the adapter
+    /// keeps that one sheet on the container's layer node. The face stack,
+    /// glyph style and draw path stay Open (`SATD-artemis-message-text`).
     fn set_message_font(&mut self, tag: &Tag) -> Result<()> {
         tag.only(host_map::FONT_ATTRIBUTES)?;
         let container = self.message_layer.clone().unwrap_or_default();
-        let sheet = self.message_fonts.entry(container).or_default();
+        self.ensure_layer(tag, &container)?;
+        let layer = self
+            .layers
+            .get_mut(&container)
+            .expect("the container node was ensured above");
         for (name, value) in &tag.attrs {
-            sheet.values.insert(
+            layer.properties.values.insert(
                 name.clone(),
                 value
                     .as_deref()
@@ -2395,6 +2625,329 @@ impl Machine {
             );
         }
         Ok(())
+    }
+
+    /// The message text family: `print` (handler RVA 0x15ccb0), `ruby`
+    /// (0x1618d0) and `/ruby` (0x161a60).
+    ///
+    /// `print` reads exactly one attribute literal, `data` (file 0x3d7d6c).
+    /// With an open `ruby` block (`[engine+0x3570]` set) the data joins the
+    /// block's base buffer `[engine+0x3574]` and nothing draws yet; otherwise
+    /// it belongs to the current message container's text and the native
+    /// handler hands it to the window's fitting entry (vtable `+0xc8`). That
+    /// fitting call has two branches — a block that does not fit one line
+    /// (message 0x7de448) or a layer overflow (message 0x7de48c, which also
+    /// writes `s.overflowed` and queues `@`/`rp`). Both depend on the native
+    /// layout engine and are not modelled (`SATD-artemis-message-text`); the
+    /// adapter appends the text and draws it through the shared `TextRun`
+    /// surface instead of a private renderer.
+    fn print_text(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(&["data"])?;
+        let data = tag
+            .attr("data")
+            .map(|value| value.into_owned())
+            .unwrap_or_default();
+        if let Some(ruby) = self.ruby.as_mut() {
+            ruby.base.push_str(&data);
+            return Ok(());
+        }
+        let container = self.current_container(tag)?;
+        self.ensure_layer(tag, &container)?;
+        self.layers
+            .get_mut(&container)
+            .expect("the container node was ensured above")
+            .text
+            .push_plain(&data);
+        self.publish_message_text(host, tag, &container)
+    }
+
+    /// The native `ruby` handler (RVA 0x1618d0).
+    ///
+    /// It reads one attribute literal, `text` (0x7de7f4). A second `ruby`
+    /// while one is open is the native logged error 「rubyタグは二重にできません。」
+    /// (0x7de7d4) and the handler returns without touching the buffers; this
+    /// adapter logs the ignored block and keeps the open one. Starting a block
+    /// clears the base buffer `[engine+0x3574]` and stores the ruby text at
+    /// `[engine+0x358c]`; the base+ruby draw happens at `/ruby`.
+    fn open_ruby(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["text"])?;
+        if self.ruby.is_some() {
+            log::warn!(
+                target: "crysirror_artemis",
+                "{}: tag `ruby`: the native handler refuses a nested ruby block \
+                 (message 0x7de7d4); the open block is kept",
+                tag.origin()
+            );
+            return Ok(());
+        }
+        let ruby = tag
+            .attr("text")
+            .map(|value| value.into_owned())
+            .unwrap_or_default();
+        self.ruby = Some(OpenRuby {
+            base: String::new(),
+            ruby,
+        });
+        Ok(())
+    }
+
+    /// The native `/ruby` handler (RVA 0x161a60).
+    ///
+    /// It reads no attribute. Without an open block it is the native logged
+    /// error 「対になるrubyタグが見つかりません。」(0x7de7fc) and a no-op.
+    /// Otherwise it draws base+ruby through the window entry (vtable `+0xd0`)
+    /// and clears `[engine+0x3570]`; the block joins the current container's
+    /// text. The `-1`/`-2` fitting outcomes and the `@`/`rp` commands they
+    /// queue on the script queue (`[engine+0xb0c]`) are unmodelled with the
+    /// native layout.
+    fn close_ruby(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(&[])?;
+        let Some(open) = self.ruby.take() else {
+            log::warn!(
+                target: "crysirror_artemis",
+                "{}: tag `/ruby`: the native handler reports a missing opener \
+                 (message 0x7de7fc); nothing is drawn",
+                tag.origin()
+            );
+            return Ok(());
+        };
+        let container = self.current_container(tag)?;
+        self.ensure_layer(tag, &container)?;
+        self.layers
+            .get_mut(&container)
+            .expect("the container node was ensured above")
+            .text
+            .push_ruby(open.base, open.ruby);
+        self.publish_message_text(host, tag, &container)
+    }
+
+    /// The selected message container (`[engine+0x3450]`).
+    ///
+    /// A text tag without a selection would write into the engine default
+    /// record `[this+0x347c]`, whose text target is not established, so the
+    /// adapter refuses by name instead of guessing a container.
+    fn current_container(&self, tag: &Tag) -> Result<String> {
+        self.message_layer.clone().with_context(|| {
+            format!(
+                "{}: tag `{}`: no message container is selected; run `chgmsg` first \
+                 (the default record at [engine+0x347c] is not established)",
+                tag.origin(),
+                tag.name
+            )
+        })
+    }
+
+    /// Publishes one text container through the shared `TextRun` surface.
+    ///
+    /// The native draw path lays the text out itself (window vtable
+    /// `+0xc8`/`+0xd0`); the shared `simple-horizontal-v1` profile is the
+    /// closest shared policy, bounded by the record's `width`/`height`. The
+    /// record fields are the same sheet `font`/`lyprop` write: `face`, `size`,
+    /// `left`, `top`, `width` and `height` must be present (they arrive with
+    /// the framework's `set_textfont` record). An absent `color` falls back to
+    /// opaque white and an absent `alpha` to 255 — the engine's default
+    /// container record `[this+0x347c]` is not established, so a record
+    /// without those keys is a named boundary, not a silent style.
+    fn publish_message_text(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: &Tag,
+        id: &str,
+    ) -> Result<()> {
+        let Some(layer) = self.layers.get(id) else {
+            return Ok(());
+        };
+        if layer.text.is_empty() {
+            return Ok(());
+        }
+        if let Some(node) = &layer.node {
+            ensure!(
+                matches!(node.visual, Visual::Text(_)),
+                "{}: tag `{}`: container `{id}` already publishes an image visual; \
+                 text into an image layer is not established (SATD-artemis-message-text)",
+                tag.origin(),
+                tag.name
+            );
+        }
+        let text = layer.text.text();
+        let sheet = layer.properties.clone();
+        let handle = layer.handle;
+        let z = layer.z;
+        let field = |name: &str| -> String {
+            sheet
+                .get(name)
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let face = field("face");
+        ensure!(
+            !face.is_empty(),
+            "{}: tag `{}`: container `{id}` has no `face` in its record; the font \
+             record must set it before the text draws (the default container record \
+             at [engine+0x347c] is not established)",
+            tag.origin(),
+            tag.name
+        );
+        let size = field("size");
+        ensure!(
+            !size.is_empty(),
+            "{}: tag `{}`: container `{id}` has no `size` in its record",
+            tag.origin(),
+            tag.name
+        );
+        let size_px = u16::try_from(atoi(&size)).with_context(|| {
+            format!(
+                "{}: tag `{}`: container `{id}` `size=\"{size}\"` is outside the \
+                 shared 16-bit text size",
+                tag.origin(),
+                tag.name
+            )
+        })?;
+        let left = atoi(&field("left"));
+        let top = atoi(&field("top"));
+        let width = u32::try_from(atoi(&field("width"))).with_context(|| {
+            format!(
+                "{}: tag `{}`: container `{id}` has no positive `width` in its record",
+                tag.origin(),
+                tag.name
+            )
+        })?;
+        let height = u32::try_from(atoi(&field("height"))).with_context(|| {
+            format!(
+                "{}: tag `{}`: container `{id}` has no positive `height` in its record",
+                tag.origin(),
+                tag.name
+            )
+        })?;
+        ensure!(
+            width > 0 && height > 0,
+            "{}: tag `{}`: container `{id}` text area is {width}x{height}",
+            tag.origin(),
+            tag.name
+        );
+        let color = match sheet.get("color").filter(|value| !value.is_empty()) {
+            Some(raw) => {
+                let [red, green, blue] = text_color(raw).with_context(|| {
+                    format!(
+                        "{}: tag `{}`: container `{id}` `color=\"{raw}\"` is not a \
+                         `0xRRGGBB` record color",
+                        tag.origin(),
+                        tag.name
+                    )
+                })?;
+                Color([red, green, blue, 255])
+            }
+            None => Color([255, 255, 255, 255]),
+        };
+        let alpha = sheet
+            .get("alpha")
+            .filter(|value| !value.is_empty())
+            .map_or(255, |raw| atoi(raw).clamp(0, 255) as u8);
+        let run = TextRun {
+            text,
+            font: face,
+            size_px,
+            bounds: Rect {
+                x: left,
+                y: top,
+                width,
+                height,
+            },
+            color: Color([color.0[0], color.0[1], color.0[2], alpha]),
+            layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+        };
+        let node = VisualNode {
+            z,
+            visual: Visual::Text(run),
+        };
+        if let Some(layer) = self.layers.get_mut(id) {
+            layer.node = Some(node.clone());
+        }
+        host.submit(self.client, &[Command::PutVisual { id: handle, node }])
+            .with_context(|| format!("{}: tag `{}` text submission", tag.origin(), tag.name))?;
+        Ok(())
+    }
+
+    /// The native `wait` handler (RVA 0x15c480).
+    ///
+    /// The handler reads exactly five attribute literals — `input`
+    /// (0x7de428), `se` (0x7de430), `time` (0x7de434), `video` (0x7d8a44) and
+    /// `scenario` (0x7de43c) — and engages one predicate cell, then writes
+    /// the script status through 0x1558a0: `1` for `input=1` (the click-wait
+    /// status), else `4`. The per-frame tick (0x1507d4) clears the status
+    /// once the predicate holds, and `e:getScriptWaitReason` (body 0x1c1830)
+    /// reports the cell as one of `time`/`textTween`/`textClearTween`/
+    /// `sound`/`video`.
+    ///
+    /// Precedence and the branches this adapter establishes:
+    /// - `input` 0 or 1 selects the status value only; `input=2` gates on
+    ///   engine bytes `[engine+0x24..0x26]` and the debug-skip cell
+    ///   `[engine+0x33d0]`, which the adapter does not keep, so it fails by
+    ///   name.
+    /// - `se` needs the engine SE table `[engine+0x3968]` keyed by the
+    ///   `seplay` `id`; the adapter's play path does not record that key, so
+    ///   the `se` wait fails by name (`SATD-artemis-wait-predicates`).
+    /// - `video` engages the video wait; the `video` tag itself is
+    ///   Unsupported here, so the native completion ("not playing") holds at
+    ///   the first tick.
+    /// - `scenario` 1 is the `textTween` wait and 2 the `textClearTween`
+    ///   wait; the adapter draws message text statically (no tween path), so
+    ///   their completion test ("no active tween", window vtable
+    ///   `+0xf0`/`+0xf4`) also holds at the first tick. Any other value falls
+    ///   through to the clock wait, exactly as the handler's `scenario`
+    ///   comparison does.
+    /// - the clock wait stores `time + clock()` in `[engine+0xacc]`; the
+    ///   tick expires it strictly after the deadline. The adapter keeps the
+    ///   deadline and resumes at the host clock (`WaitUntil`). The tick's
+    ///   pending-voice prolongation is gated on `[engine+0x1b]`, which is not
+    ///   established, so it is not claimed here.
+    /// - `eq` is not read natively: the framework's `tag()` routes `p.eq` to
+    ///   `e:enqueueTag` (`system/adv/func.lua:4-9`), so the key is accepted
+    ///   and changes nothing at the handler.
+    fn begin_wait(&mut self, tag: &Tag) -> Result<Option<VmYield>> {
+        tag.only(host_map::WAIT_ATTRIBUTES)?;
+        let input = tag.int("input")?.unwrap_or(0);
+        ensure!(
+            (0..=1).contains(&input),
+            "{}: tag `wait`: `input={input}` is outside the established 0..=1 modes; \
+             the `input=2` branch gates on engine bytes [engine+0x24..0x26] and the \
+             debug-skip cell [engine+0x33d0], neither of which the adapter keeps \
+             (handler {:#x}, SATD-artemis-wait-predicates)",
+            tag.origin(),
+            host_map::WAIT_HANDLER
+        );
+        if tag.attr("se").is_some() {
+            bail!(
+                "{}: tag `wait`: the `se` wait keys the engine SE table [engine+0x3968] \
+                 by the `seplay` id and waits for its play state to reach 0 \
+                 ([engine+0xad3]/[engine+0xad4]); this adapter's play path does not \
+                 record the id, so the registered-SE branch is not established \
+                 (handler {:#x}, SATD-artemis-wait-predicates)",
+                tag.origin(),
+                host_map::WAIT_HANDLER
+            );
+        }
+        let scenario = tag.int("scenario")?.unwrap_or(0);
+        let time = tag.int("time")?.unwrap_or(0);
+        // `video` and the two tween scenarios engage their cells with a
+        // deadline of the dispatch moment: their completion test holds at the
+        // first tick because no video pipeline or text tween exists here.
+        let deadline = if tag.attr("video").is_some() || matches!(scenario, 1 | 2) {
+            self.now
+        } else if time <= 0 {
+            // A zero (or negative) `time` still engages the clock cell: the
+            // deadline is the dispatch clock, and the tick expires it at the
+            // next frame (handler 0x15c480 sets [engine+0xacc] unconditionally
+            // on this branch).
+            self.now
+        } else {
+            self.now.saturating_add(time as u64)
+        };
+        let status = if input == 1 { 1 } else { 4 };
+        self.set_script_status(status)?;
+        self.clock_wait = Some(ClockWait { deadline });
+        Ok(Some(VmYield::WaitUntil(deadline)))
     }
 
     /// The native `rp` handler (RVA 0x15d5a0) on its queue path.
@@ -2798,7 +3351,7 @@ impl Machine {
             "labels": self.frames.last().map(|frame| frame.labels.keys().cloned().collect::<Vec<_>>()).unwrap_or_default(),
             "frame": self.frame,
             "queued": self.bindings.queued().len(),
-            "layers": self.layers.keys().copied().collect::<Vec<_>>(),
+            "layers": self.layers.keys().cloned().collect::<Vec<_>>(),
             "pending_audio": self.pending_audio.len(),
             "fonts": self.fonts.keys().cloned().collect::<Vec<_>>(),
             "unlisted_methods": unlisted,

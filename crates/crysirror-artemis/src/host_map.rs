@@ -43,6 +43,10 @@ pub enum Route {
     /// Shared text: `font_library` for faces and `text_measurement` for
     /// metrics; the adapter never shapes glyphs itself.
     Text,
+    /// Message text: the container's accumulated text (`print`, `ruby`…
+    /// `/ruby`) published as a shared `TextRun` through `HostServices::submit`;
+    /// the face alias resolves through the shared `font_library` at the shaper.
+    MessageText,
     /// `InputFrame` only; the host owns the event loop.
     Input,
     /// One presented frame: the native `flip` swaps buffers, and the host
@@ -86,6 +90,7 @@ impl Route {
             | Route::Capture
             | Route::Audio
             | Route::Text
+            | Route::MessageText
             | Route::Input
             | Route::Present
             | Route::LuaSide
@@ -105,6 +110,7 @@ impl Route {
                 "begin_audio_resource / begin_encoded_audio_resource + audio_playing / audio_info"
             }
             Route::Text => "font_library / text_measurement",
+            Route::MessageText => "HostServices::submit (shared TextRun)",
             Route::Input => "InputFrame",
             Route::Present => "host presents one frame at the VmAdapter::step boundary",
             Route::LuaSide => "game framework tags.<name> on shared crysirror-lua",
@@ -248,8 +254,8 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "prohibit", route: Route::Control },
     Entry { name: "indent", route: Route::Control },
     Entry { name: "wordparts", route: Route::Control },
-    Entry { name: "ruby", route: Route::Open("ruby layout model not established") },
-    Entry { name: "/ruby", route: Route::Open("ruby layout model not established") },
+    Entry { name: "ruby", route: Route::MessageText },
+    Entry { name: "/ruby", route: Route::MessageText },
     Entry { name: "link", route: Route::Open("link/hotspot model not established") },
     Entry { name: "/link", route: Route::Open("link/hotspot model not established") },
     Entry { name: "linkreset", route: Route::Open("link/hotspot model not established") },
@@ -371,13 +377,37 @@ pub const EXTRA_TAGS: &[Entry] = &[
     Entry { name: "var", route: Route::Control },
     Entry { name: "skip", route: Route::Control },
     Entry { name: "rp", route: Route::Control },
-    Entry { name: "print", route: Route::Open("the `print` handler (RVA 0x15ccb0) writes text into the current message container through the native text layer, which has no shared mapping yet (SATD-artemis-message-text)") },
+    Entry { name: "print", route: Route::MessageText },
     Entry { name: "font", route: Route::Control },
 ];
 
 /// The native `var` handler (RVA 0x178380); every unresolved `system=` query
 /// names it so the contract gap is locatable in the executable.
 pub const VAR_HANDLER: u32 = 0x178380;
+
+/// The native `wait` handler (RVA 0x15c480).
+///
+/// The handler reads exactly five attribute literals: `input` (0x7de428),
+/// `se` (0x7de430), `time` (0x7de434), `video` (0x7d8a44) and `scenario`
+/// (0x7de43c); the `@` click wait is the sibling handler 0x15c320. Each
+/// predicate engages one engine cell and the tail writes the script status
+/// through the writer 0x1558a0: `1` when `input=1` (the click-wait status),
+/// else `4`. The per-frame tick (0x1507d4) clears the status once the
+/// predicate holds, and `e:getScriptWaitReason` (body 0x1c1830) reports the
+/// engaged cells as `time` (the deadline [engine+0xacc]), `textTween`
+/// ([engine+0xad1]), `textClearTween` ([engine+0xad2]), `sound` (the `se`
+/// name at [engine+0xad4]) and `video` (the name at [engine+0xaf4]).
+pub const WAIT_HANDLER: u32 = 0x15c480;
+
+/// Attributes the native `wait` handler reads.
+///
+/// The five literals above; `input=2` gates on engine bytes
+/// [engine+0x24..0x26] and the debug-skip cell [engine+0x33d0] and is not
+/// established. `eq` is not read natively: it is the Lua `tag()` helper's
+/// queue selector (`system/adv/func.lua:4-9` routes `p.eq` to
+/// `e:enqueueTag`), so it travels inside the queued command table and must
+/// not be refused as an unknown native field.
+pub const WAIT_ATTRIBUTES: &[&str] = &["input", "se", "time", "video", "scenario", "eq"];
 
 /// The native `save` handler (RVA 0x15a800).
 ///

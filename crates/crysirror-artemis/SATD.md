@@ -207,6 +207,24 @@ would feed: the face stack, glyph style, ruby/link layout and the draw path
 itself; `print` remains the family's Open row and is now the real boot's next
 stop (`game_start:20` item 491).
 
+**Update 2026-12-10 (batch 4).** `print` (0x15ccb0), `ruby` (0x1618d0) and
+`/ruby` (0x161a60) moved to `Dispatched`: the container accumulates
+`MessageText` (plain runs and ruby blocks; nested `ruby` and an unmatched
+`/ruby` are the native logged no-ops at 0x7de7d4/0x7de7fc), and every change
+republishes a shared `TextRun` (`simple-horizontal-v1`, bounded by the same
+`face`/`size`/`left`/`top`/`width`/`height`/`color`/`alpha` sheet `font` and
+`lyprop` write). The layer tree is now keyed by the exact native `id` string
+(`lyc`/`lyprop`/`lydel`/`lysave` resolve the same key; path ids get adapter
+handles, integer ids keep their `atoi` bits), which the container ids
+(`1.80.mw.adv`) require. What stays Open: the native fitting call (window
+vtable `+0xc8`/`+0xd0`) and its one-line/overflow branches (messages
+0x7de448/0x7de48c, including the `s.overflowed` write and the queued `@`/
+`rp`), the ruby draw, the link/hotspot model, the backlog reader, the
+default container record `[this+0x347c]` (a text tag without a face fails by
+name), and `dialog`/`ime`/`glyph`/`fontdefault`//`font` stay Open. Erratum:
+the batch-3 row's `Machine::message_fonts` is the same record now kept on the
+container node's property sheet.
+
 **Closure evidence.** A message rendered through the shared text service with
 ruby/indent comparing to the native frame, and the backlog read back.
 
@@ -310,7 +328,9 @@ machine seam in `src/vm.rs`; rows `e:getScriptStatus`, `e:setScriptStatus`,
 events through the status writer 0x1558a0, and the `stop`/`exit` handlers
 write 3/14. `e:getScriptWaitReason` (0x1c1830) builds the five-field table
 (`time`, `textTween`, `textClearTween`, `sound`, `video`); the adapter's waits
-drive none of the five sources, so the honest answer is an empty table.
+engage the clock deadline (see `SATD-artemis-wait-predicates`), but the
+machine does not publish its wait state into `Bindings` yet, so the honest
+answer stays an empty table.
 `e:getScriptStack` (0x1c1b20) reports one `{index, file, reservedCommands}`
 table per machine frame bottom-up; `reservedCommands` is empty because the
 adapter keeps no per-frame reserved-command queue. `e:setScriptStack`
@@ -333,6 +353,60 @@ wait-reason fields need the tween/sound/video waits before they can be driven.
 **Closure evidence.** A block read back byte-comparable for a file+index pair,
 a conversion round trip from the shipped tables, a cited filter dispatch site
 (or an observed invocation), and each wait reason observed from its wait path.
+
+## SATD-artemis-wait-predicates
+
+**Scope and current location.** `src/vm.rs` `Machine::begin_wait`, the
+`ClockWait` state and the `step` resume seam; the `wait` row in
+`src/host_map.rs` (`WAIT_HANDLER`, `WAIT_ATTRIBUTES`); the `[@]` click wait
+remains the sibling handler 0x15c320's contract.
+
+**Detail.** The `wait` handler (RVA 0x15c480) reads exactly five attribute
+literals — `input` (0x7de428), `se` (0x7de430), `time` (0x7de434), `video`
+(0x7d8a44) and `scenario` (0x7de43c) — and engages one engine cell: the
+deadline pair `[engine+0xacc]`/`[engine+0xad0]` (`time` branch, deadline =
+`atoi(time) + clock()` at 0x61d140), the SE pair `[engine+0xad3]`/`[engine+0xad4]`
+plus baseline `[engine+0xaec]`, the video pair `[engine+0xaf0]`/`[engine+0xaf4]`,
+or the tween cells `[engine+0xad1]` (`scenario=1`, `textTween`) and
+`[engine+0xad2]` (`scenario=2`, `textClearTween`). The tail writes the script
+status through 0x1558a0: `1` when `input=1` (the click-wait status), else
+`4`. The per-frame tick (0x1507d4) clears the status once the predicate holds
+(deadline strictly past, SE play state 0, tween check false, video check
+false), and `e:getScriptWaitReason` reports the cells under
+`time`/`textTween`/`textClearTween`/`sound`/`video`. `eq` is not a native
+field: the framework's `tag()` routes `p.eq` to `e:enqueueTag`
+(`system/adv/func.lua:4-9`), so the adapter accepts the key and it changes
+nothing at the handler. The adapter keeps the deadline and resumes at the
+host clock (`VmYield::WaitUntil`); the `@` click wait is unchanged.
+
+**Update 2026-12-10 (batch 4).** Moved the `wait` tag family to Dispatched:
+the clock wait (deadline + status 1/4), `video` and `scenario=1/2` engage
+their cells with a dispatch-moment deadline and complete at the first tick
+because their substrates are Open here (the `video` tag is Unsupported, the
+message text draws statically with no tween path). The real boot passes the
+framework's `eqwait()` queue (`game_start:20`) and advances to the `if` tag
+(`game_start:25`, `estimate=`).
+
+**Remaining work.** (1) The `se` wait needs the engine SE table
+`[engine+0x3968]` keyed by the `seplay` id; the adapter's play path records
+neither `id` nor a playing set, so `wait se=` fails by name and the
+registered-SE branch (flag + name + baseline count, completion when the play
+state reaches 0) is not implemented. (2) The `input=2` branch gates on engine
+bytes `[engine+0x24..0x26]` and the debug-skip cell `[engine+0x33d0]`; the
+adapter keeps neither cell. (3) The deadline branch of the tick prolongs the
+wait while a pending voice (`[engine+0x3424]`..`[engine+0x3428]`) still
+plays, but only when `[engine+0x1b]` is set; that gate is not established, so
+the prolongation is not claimed. (4) `scenario=1` also calls the window
+vtable `+0xe4` (the message-window side of the branch), which has no shared
+mapping; the cell engage is modelled, the call is not. (5) The tick expires
+strictly after the deadline; the adapter's `WaitUntil` resumes at it, so a
+same-millisecond frame difference is a recorded boundary, not modelled.
+
+**Closure evidence.** A wait run whose `getScriptWaitReason` table carries the
+engaged field and whose status transitions match 0x1558a0, plus the SE wait
+observed against a recorded `seplay` id.
+
+
 
 ## SATD-artemis-tag-handler-source
 

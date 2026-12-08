@@ -190,7 +190,7 @@ Static boot chain (no execution observed):
 | Canvas | `system.ini` 1280×720; `csv_android.tbl` `game_scale = {1280,720}` | ✅ |
 | Boot entry | `BOOT = system/first.iet`; `[calllua]` chain above | ✅ |
 | Mount order | `.002` overrides 292/292 existing names; ascending order inferred | ⚠️ |
-| Waits | `[wt]` in `first.iet`; `wait`/`alreadyread`/`automode` native tags; `e:getScriptWaitReason` | ❓ |
+| Waits | `[wt]` in `first.iet`; the `wait` handler (0x15c480) reads `input`/`se`/`time`/`video`/`scenario` and engages one engine cell plus the script status (`1` for `input=1`, else `4`); the per-frame tick 0x1507d4 clears the status when the predicate holds; `e:getScriptWaitReason` (0x1c1830) reports the cells as `time`/`textTween`/`textClearTween`/`sound`/`video`; `@` is the sibling click wait (0x15c320) | ✅ handler / ❓ SE registry, tween and video sources |
 | Message text | Inline UTF-8 strings inside `.ast` (`{"……お兄、さま……"}`), not a separate text archive | ✅ |
 | Message container | `chgmsg` handler RVA 0x162590 compares only `stack` (file 0x3de4ec), `id` (0x3de38c) and `layered` (0x3de820), then publishes `s.current_message_layer`; geometry, face and text area are written by the layer and text tags, not by this handler (`/chgmsg` RVA 0x162ba0 pops the container stack) | ✅ selection / ❓ layout |
 | Message transitions | `scetween` handler RVA 0x15e2c0 parses `mode` (`init`/`add`), `type` (`in`/`out`/`show`/`hide`/`backlog_*`), `param` (`left`/`top`/`alpha`/`xscale`/`yscale`/`rotate`, each with an `entire` prefix), `ease` (31 names), `diff`, `time` (falling back to `msec`), `delay` and `randomdelay`; tracks land in the per-container maps `[engine+0x3550]`..`+0x3568` (keyed by the container id `[engine+0x3450]`) and the renderer backlog vectors `[[engine+0x6c]+0x2bc]`..`+0x2e0` | ✅ parse / ❓ draw |
@@ -313,7 +313,7 @@ The capability mapping is per route:
 | `slider` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7140 | — | Fails visibly (Open) | UI widget model not established |
 | `uidel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7148 | — | Fails visibly (Open) | UI widget model not established |
 | `@` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7150; handler 0x15c320; status writer 0x1558a0 | adapter VM state: click wait enters script status 1, fires `onClickWaitIn` and yields `WaitForInput`; the resume leaves 1 and fires `onClickWaitOut` | Dispatched | the handler reads no attribute for an immediate click (the script queue supplies `time` separately) |
-| `wait` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7154 | `InputFrame` | Dispatched | — |
+| `wait` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7154; handler 0x15c480 | adapter VM state: the clock wait (`time` → deadline `[engine+0xacc]`, resumed at the host clock) with status 1/4 by `input`; `video` and `scenario=1/2` engage their cells and complete at the first tick (their substrates are Unsupported/Open) | Dispatched | the `se` wait (id-keyed SE table `[engine+0x3968]`), the `input=2` engine-byte gate and the tick's pending-voice prolongation gate `[engine+0x1b]` (`SATD-artemis-wait-predicates`) |
 | `rt` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d715c | — | Fails visibly (Open) | real-time wait grammar not established |
 | `scein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7160 | — | Refused visibly | PS Vita SCE platform API |
 | `sceout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7168 | — | Refused visibly | PS Vita SCE platform API |
@@ -324,8 +324,8 @@ The capability mapping is per route:
 | `prohibit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d719c | — | Dispatched | `head`/`foot` are stored on the current message container `[engine+0x3450]`; the text-layer consumer stays Open with the layout (SATD-artemis-message-text) |
 | `indent` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71a8 | — | Dispatched | `pair`/`nest`/`logicalrange`/`range` are stored per container; the text-layer consumer stays Open |
 | `wordparts` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71b0 | — | Dispatched | `parts` is stored per container; the text-layer consumer stays Open |
-| `ruby` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71bc | — | Fails visibly (Open) | ruby layout model not established |
-| `/ruby` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71c4 | — | Fails visibly (Open) | ruby layout model not established |
+| `ruby` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71bc; handler 0x1618d0 | adapter VM state: opens the global ruby block (`[engine+0x3574]`/`[engine+0x358c]`); a nested `ruby` is the logged no-op at 0x7de7d4 | Dispatched | the ruby layout/draw path (vtable `+0xd0` fitting) stays Open (`SATD-artemis-message-text`) |
+| `/ruby` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71c4; handler 0x161a60 | adapter VM state: pairs base+ruby text into the container's `MessageText` and republishes the `TextRun`; an unmatched `/ruby` is the logged no-op at 0x7de7fc | Dispatched | the ruby layout/draw path stays Open (`SATD-artemis-message-text`) |
 | `link` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71cc | — | Fails visibly (Open) | link/hotspot model not established |
 | `/link` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71d4 | — | Fails visibly (Open) | link/hotspot model not established |
 | `linkreset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d71dc | — | Fails visibly (Open) | link/hotspot model not established |
@@ -528,9 +528,9 @@ though the contiguous table does not hold them.
 | `var` | native tag | constructor `push` at 0x14ca36; handler RVA 0x178380; reads `name`/`data`/`system` | adapter VM state: the engine's own variable table, read back by `e:var` | Dispatched | `system=` queries other than `os`, `screen_width`, `screen_height`, `fullscreen`; `writelocal` and `var_exist` branches unread |
 | `skip` | native tag | constructor 0x14c9xx family; handler RVA 0x165a20; reads `allow`/`unread` | adapter VM state: `TagFlags::skip` | Dispatched | the skip pump that consumes `allow`/`unread` is not modelled |
 | `lua` | native tag | handler RVA 0xb7ee0 (the shared platform stub also used by `vibrate`/`purchase`/`trophy`) | — | Not registered | no script issues it as a tag; the `.iet` `[lua]` block is parser-level |
-| `print` | native tag | handler RVA 0x15ccb0; issued by `tag{"print"…}` in `system/adv`/`system/init.lua` | — | Fails visibly (Open) | writes into the current message container through the native text layer, which has no shared mapping yet (SATD-artemis-message-text) |
+| `print` | native tag | handler RVA 0x15ccb0; reads only `data` (file 0x3d7d6c); issued by `tag{"print"…}` in `system/adv`/`system/init.lua` | shared `TextRun` through `HostServices::submit`: the container's `font`/`lyprop` record supplies face/size/area/colour, `simple-horizontal-v1` is the layout profile | Dispatched | the native fitting call (window vtable `+0xc8`/`+0xd0`) and its overflow branches (`0x7de448`, `0x7de48c`) are not modelled; ruby layout stays Open (`SATD-artemis-message-text`) |
 | `rp` | native tag | handler RVA 0x15d5a0; issued by `tag{"rp"…}` in `system/adv`/`system/extra` | adapter VM state: follows the `writebacklog` cell `[engine+0x35c8]` | Dispatched | the active backlog-annotation path renders `s.backlog.annotation` through 0x1b1e40, which is not modelled |
-| `font` | native tag | handler RVA 0x15dca0; issued by `tag{"font"…}` in `system/adv/message.lua`, `system/ui` and by `set_textfont` with the whole `csv.font` record (`system/init.lua:429-465`) | adapter VM state (`Machine::message_fonts`, `FONT_ATTRIBUTES`) | Dispatched | the parsed property sheet is stored per message-container id; the vocabulary is the layer/text name table at `exe` file 0x3d6c08-0x3d6df2 plus the record keys the framework passes through (`show`/`stack`/`ruby`/`prohibit`/`indent`, evidenced by `system/csv_windows.tbl`); the face stack, glyph style and draw path stay Open (`SATD-artemis-message-text`) |
+| `font` | native tag | handler RVA 0x15dca0; issued by `tag{"font"…}` in `system/adv/message.lua`, `system/ui` and by `set_textfont` with the whole `csv.font` record (`system/init.lua:429-465`) | adapter VM state (the container node's property sheet, `FONT_ATTRIBUTES`) | Dispatched | the parsed property sheet is stored on the container node's layer record; the vocabulary is the layer/text name table at `exe` file 0x3d6c08-0x3d6df2 plus the record keys the framework passes through (`show`/`stack`/`ruby`/`prohibit`/`indent`, evidenced by `system/csv_windows.tbl`); the face stack, glyph style and draw path stay Open (`SATD-artemis-message-text`) |
 
 `var` is the framework's variable channel: `e:tag{"var", name="game.os",
 system="os"}` stores a system answer, `e:tag{"var", name="t.exit", data=(file)}`
@@ -585,7 +585,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `sestop` | 0x175fb0 | Handled |
 | `stop` | 0x157690 | Handled |
 | `tag` | 0x157300 | Open: native `tag` splits a textual command (separators at 0x3d5ff8 `\`, 0x3d7d60 `,`) and resolves it in the engine registry at `+0xa70` |
-| `wait` | 0x15c480 | Handled |
+| `wait` | 0x15c480 | Handled: the five literals `input`/`se`/`time`/`video`/`scenario`; `time` engages the deadline cell and the status (1 for `input=1`, else 4); `se` fails by name (no id-keyed SE registry); `video`/`scenario=1/2` complete at the first tick |
 
 | Used `e:` method | Evidence (name-table offset) | State |
 | --- | --- | --- |
@@ -604,7 +604,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `convertEncoding` | 0x3e0358 | Open: body 0x1bf1e0 converts through the engine charset tables; no shared codec profile |
 | `setMagicPath` | 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | Dispatched: `":name/rest"` resolves through the name→prefix table |
 | `getScriptStatus` | 0x3e03a4 | Handled: the `[engine+0xb60]` cell |
-| `getScriptWaitReason` | 0x3e03c4 | Handled: the five-field reason table; the adapter's waits drive none of the sources, so it is empty |
+| `getScriptWaitReason` | 0x3e03c4 | Handled: the five-field reason table; the adapter's wait state is not surfaced in it yet, so it answers an empty table |
 | `setScriptStatus` | 0x3e03d8 | Handled: writes `[engine+0xb64]`/`[engine+0xb60]`; the status transitions fire the click-wait events |
 | `getScriptStack` | 0x3e03f8 | Handled: one `{index, file, reservedCommands}` table per frame, bottom-up; `reservedCommands` is empty |
 | `restoreFontCache` | 0x3e0408 | Open: native font-cache container |
