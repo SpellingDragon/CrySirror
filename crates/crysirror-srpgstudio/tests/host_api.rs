@@ -1843,15 +1843,20 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
     // An index past the retained elements is null, not an invented unit.
     let missing = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
     assert!(missing.is_null(), "getData(1) is null: {missing:?}");
-    // The class object reads the element's `+0x54` id through the session's
-    // class list; the class record's parameter table is not decoded, so the
-    // member names that table instead of answering a fabricated class.
+    // The class object reads the element's `+0x54` id through the class list
+    // at `[0x503270]+0x1FC`, which `root.getBaseData()` publishes. This
+    // fixture builds a session over a map record only, so no base data was
+    // published: the member refuses by name instead of answering from a class
+    // list it does not hold (`SATD-srpgstudio-class-list`). The class record's
+    // three parameter tables are decoded (`crysirror_srpgstudio::class_list`);
+    // the answer needs the publish, not more decode.
     let error = call_script_method(element, "getClass", &[], &mut ctx)
-        .expect_err("an unbacked member is not answered");
+        .expect_err("a unit member with no published class list is not answered");
     let message = error.to_string();
     assert!(message.contains("getClass"), "{message}");
     assert!(
-        message.contains("SATD-srpgstudio-battle-setup"),
+        message.contains("base-data class list")
+            && message.contains("SATD-srpgstudio-class-list"),
         "{message}"
     );
     Ok(())

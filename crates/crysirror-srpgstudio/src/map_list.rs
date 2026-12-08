@@ -484,6 +484,13 @@ pub struct MapList {
 }
 
 impl MapList {
+    /// Offset after the last record the walk finished (or where it stopped),
+    /// i.e. where the loader's cursor next reads.
+    pub fn end(&self) -> usize {
+        self.records
+            .last()
+            .map_or(self.stop_at, |record| record.end)
+    }
     /// Whether the walk reached every declared record.
     pub fn complete(&self) -> bool {
         self.stop.is_none() && self.records.len() == self.count as usize

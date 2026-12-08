@@ -293,9 +293,13 @@ impl ClassList {
 /// The list is the class-1 `loadDataList` that follows the class-0 unit list of
 /// `0x494160`. The classes in between are not decoded, so the pair is found by
 /// structure: one fully walked class-0 list immediately followed by one fully
-/// decoded class-1 list. Exactly one pair must exist; zero and two or more both
-/// fail by name, like [`crate::project`]'s block scan.
-pub fn decode(section: &DataSection, tag: u32) -> Result<ClassList> {
+/// decoded class-1 list. The scan starts at `from`, the end of the map list:
+/// the loader runs the section in cursor order, so every byte before that
+/// offset belongs to a map record and cannot be a top-level list (a class-0
+/// walk over a map record's payload is a false positive, not a list). Exactly
+/// one pair must exist after `from`; zero and two or more both fail by name,
+/// like [`crate::project`]'s block scan.
+pub fn decode(section: &DataSection, tag: u32, from: usize) -> Result<ClassList> {
     if tag < MIN_TAG {
         bail!(
             "srpgstudio class list: the container tag {tag:#x} is below {MIN_TAG:#x}; the \
@@ -305,7 +309,7 @@ pub fn decode(section: &DataSection, tag: u32) -> Result<ClassList> {
     }
     let bytes = section.bytes();
     let mut found: Vec<ClassList> = Vec::new();
-    let mut at = section.cursor();
+    let mut at = from.max(section.cursor());
     // Lists are not four-byte aligned (the class-0 record carries a `u16`), so
     // the scan steps two bytes; the count word itself is a full word.
     while at + 4 <= bytes.len() {
@@ -594,14 +598,20 @@ impl Cursor<'_> {
     }
 
     /// The `+0x134` `0xDE` list: the count is kept and every record is walked
-    /// with `0x47D450`'s grammar (word, pair, text, count word, `0x9C6` list,
-    /// and the `0x483F60` block when the count word's high half is set).
+    /// with `0x47D450`'s grammar. The generic list loader (`0x48F120`) reads
+    /// each record's index into `+0x8` before the record's own load, then the
+    /// load reads word (`+0xC`), pair (`+0x10`/`+0x14`), text (`+0x18`), the
+    /// count word (`+0x1C`, low half the `0x9C6` list count, high half the
+    /// `0x483F60` gate), the `0x9C6` list (`+0x20`) and, when the high half is
+    /// set, the `0x30`-byte block and `0x4747C0`'s `0x30` bytes (tag
+    /// `>= 0x4F9`) plus the `+0x60` word (tag `>= 0x41B`).
     fn event_list(&mut self) -> Result<u32> {
         let count = self.word("class 0xDE list +0x134")?;
         if count > MAX_EVENTS {
             bail!("srpgstudio class: the 0xDE list declares {count} records (limit {MAX_EVENTS})");
         }
         for _ in 0..count {
+            self.word("0xDE record index +0x8")?;
             self.word("0xDE record word +0xC")?;
             self.pair("0xDE record pair +0x10/+0x14")?;
             self.text("0xDE record text +0x18")?;

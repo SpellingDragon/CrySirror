@@ -344,3 +344,4 @@ fn srpg_js_loads_retail_store_when_gated() -> Result<()> {
     assert_eq!(report.root_members, Vec::<String>::new());
     Ok(())
 }
+

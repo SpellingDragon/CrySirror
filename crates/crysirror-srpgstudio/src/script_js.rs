@@ -2240,8 +2240,10 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
 /// answers `[node+0x144]`. That wrapper slot is zeroed by the record
 /// constructor and no located store fills it, so the port answers the class
 /// **record** the load built (see [`crate::class_list`]). The members the probe
-/// proved answer the record's cells; the members whose cell is only a candidate
-/// keep a named `Open` failure instead of an invented value.
+/// proved answer the record's cells; `getParameterBonus()` answers the
+/// `IScriptParameter` over the base table ([`parameter_object`]); the members
+/// whose cell is only a candidate keep a named `Open` failure instead of an
+/// invented value.
 fn class_object(
     _this: &JsValue,
     _args: &[JsValue],
@@ -2279,16 +2281,40 @@ fn class_object(
             )));
         };
         let object = JsObject::with_object_proto(ctx.intrinsics());
-        // The two tables the stat clamp reads (`0x45D860` ceiling, `0x45DAB0`
-        // base) and the growth table (`+0x98`, the same encoding; by position
+        // `getParameterBonus()` takes no index and **returns** the
+        // `IScriptParameter`: the typelib declares the interface (`game.exe`
+        // `0x153AB7`) with `getAssistValue`/`setAssistValue`, and the retail
+        // `BaseUnitParameter` calls `obj.getParameterBonus()` before passing the
+        // answer to `_getAssistValue`, which calls `getAssistValue(type)` on it
+        // (`singleton\singleton-paramgroup.js:158, 239`). The table behind it is
+        // the `+0x6C` base table `0x45DAB0` adds. Answering the table's word
+        // made that call a method on a number, and publishing the parameter
+        // object itself made `getParameterBonus()` a call on a non-callable;
+        // both are the bare script TypeError the retail `ParamBonus` chain
+        // surfaced, so the member is a method that answers the object.
+        let bonus = parameter_object(&record.base.values, ctx).map_err(js_anyhow)?;
+        let get_bonus = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, bonus, _ctx| Ok(bonus.clone()),
+                bonus,
+            ),
+        )
+        .name(JsString::from("getParameterBonus"))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from("getParameterBonus"), get_bonus, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptClass.getParameterBonus: {error}")))?;
+        // `getMaxParameter(i)` (`+0xD4`, the ceiling `0x45D860` clamps to) and
+        // `getPrototypeGrowthArray(i)` (`+0x98`, the same encoding; by position
         // and by the interface list this is the growth array, consumer not
-        // located).
+        // located) stay indexed readers.
         for (name, values) in [
-            ("getParameterBonus", &record.base.values),
             ("getMaxParameter", &record.maximum),
             ("getPrototypeGrowthArray", &record.growth.values),
         ] {
-            set_class_indexed(&object, name, values, ctx).map_err(js_anyhow)?;
+            set_class_indexed(&object, "IScriptClass", name, values, ctx).map_err(js_anyhow)?;
         }
         // `+0x20` is the class type (`0x414F88` accepts only 0/1/2); `+0x50` is
         // the only version-gated scalar left unclaimed (`getBonusExp`); `+0x48`
@@ -2358,6 +2384,7 @@ fn class_object_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
 /// and the native readers.
 fn set_class_indexed(
     object: &JsObject,
+    interface: &str,
     name: &'static str,
     values: &[i32; crate::class_list::PARAMETERS],
     ctx: &mut Context,
@@ -2390,8 +2417,47 @@ fn set_class_indexed(
     .build();
     object
         .set(JsString::from(name), method, false, ctx)
-        .map_err(|error| anyhow!("srpgstudio: IScriptClass.{name}: {error}"))
+        .map_err(|error| anyhow!("srpgstudio: {interface}.{name}: {error}"))
         .map(|_| ())
+}
+
+/// The `IScriptParameter` object `IScriptClass.getParameterBonus()` answers.
+///
+/// The typelib declares the interface (`game.exe` `0x153AB7`) with exactly
+/// `getAssistValue`/`setAssistValue`; the retail `BaseUnitParameter` calls the
+/// getter with the parameter index and adds the answer
+/// (`singleton\singleton-paramgroup.js:158, 239`). The backing table is the
+/// class record's `+0x6C` eleven words, the base table `0x45DAB0` applies.
+///
+/// `setAssistValue` would write `+0x6C + 4*i`; the decoded class list is shared
+/// read-only by every unit object, so the setter fails by name instead of
+/// discarding the write (`SATD-srpgstudio-class-list`).
+fn parameter_object(
+    values: &[i32; crate::class_list::PARAMETERS],
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    set_class_indexed(&object, "IScriptParameter", "getAssistValue", values, ctx)?;
+    open_member_method(
+        &object,
+        "IScriptParameter",
+        "setAssistValue",
+        &format!(
+            "the setter writes the class record's +0x6C+4*i table and the decoded class list is \
+             shared read-only ({SATD_CLASS_LIST})"
+        ),
+        ctx,
+    )?;
+    Ok(declared_object(object, script_parameter_get, ctx))
+}
+
+/// The `get` trap of an `IScriptParameter` object.
+fn script_parameter_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptParameter", args, ctx)
 }
 
 /// `anyhow` → Boa conversion for the helpers that keep the crate's error type.

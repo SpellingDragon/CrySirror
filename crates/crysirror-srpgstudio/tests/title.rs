@@ -1039,10 +1039,9 @@ function ScriptCall_Draw(sceneType, layerNumber, commandType) {
 ///
 /// The default entry's action calls `SceneController.newGame`, which installs
 /// start map `1` and enters `SceneType.BATTLESETUP`; the entry stores the two
-/// session words the port models and then asks for the current map's enemy list
-/// (`EnemyList.getMainList`), which is one of the current map object's lists and
-/// is not decoded, so the run names that member instead of drawing a
-/// battle-setup frame from invented fields
+/// session words the port models, answers the map, unit and class members the
+/// battle-setup entry reads, and names the unit member it cannot back instead
+/// of drawing a battle-setup frame from invented fields
 /// (`crates/crysirror-srpgstudio/SATD.md` `SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> {
@@ -1174,16 +1173,20 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // `setMapBoundaryValue`), answers the enemy list's measured count
             // *and* its class-0 element (a unit object over the record's own
             // cells), reads the unit's parameters (`getParamValue`) and empty
-            // item slots (`getItem`), and stops at `getClass`: the class
-            // record's parameter table is not decoded. A run that stopped
-            // anywhere else did not reach the scene the newGame branch selects.
+            // item slots (`getItem`), answers the class's parameter bonus
+            // through the decoded class list (`getClass` -> `getParameterBonus`
+            // -> `getAssistValue`), and stops at the unit's
+            // `getSkillReferenceList`: the class-0 walk prices and discards the
+            // `0x144` skill-reference block, so the member keeps the named
+            // refusal instead of an invented list. A run that stopped anywhere
+            // else did not reach the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("IScriptUnit.getClass"),
-                "the BATTLESETUP entry names the class table it stops on: {first}"
+                stop.contains("unit does not declare \"getSkillReferenceList\""),
+                "the BATTLESETUP entry names the unit member it stops on: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1203,9 +1206,11 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// (`setStartEndType`, `setMapBoundaryValue`), the enemy list's measured count
 /// (`session.getEnemyList` -> the record's `+0x228`, `sub_lists[3]` = 1 on this
 /// copy) and that list's one class-0 element as a unit object over the record's
-/// cells. The stop is `unit.getClass()`: the element's `+0x54` class id
-/// resolves in the session class list, whose record's parameter table this port
-/// does not decode (`SATD-srpgstudio-battle-setup`).
+/// cells. The class object answers its base parameter bonus from the class list
+/// (`getClass` -> `getParameterBonus` -> `getAssistValue`), and the stop is the
+/// unit's `getSkillReferenceList`: the class-0 walk prices and discards the
+/// `0x144` skill-reference block, so the member keeps the named refusal
+/// (`SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1280,14 +1285,17 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // then `_resetUnit` -> `UnitProvider.setupFirstUnit` ->
     // `MapHpControl.updateHp` -> `ParamBonus.getMhp(unit)` walks the unit's
     // items (all twenty runtime slots are null, `0x475FDF..0x476005`) and its
-    // eleven parameter words (`+0xC..+0x34`), then asks `unit.getClass()`: the
-    // element's `+0x54` class id resolves in the session class list, whose
-    // record's parameter table this port does not decode
+    // eleven parameter words (`+0xC..+0x34`), adds the class's base parameter
+    // bonus (`unit.getClass().getParameterBonus().getAssistValue(type)` over the
+    // decoded class list), and then asks the unit's `getSkillReferenceList`
+    // (`singleton\singleton-skillcontrol.js` `_pushObjectSkill` ->
+    // `_pushSkillValue`): the class-0 walk prices and discards the `0x144`
+    // skill-reference block, so the member keeps the named refusal
     // (`SATD-srpgstudio-battle-setup`). The record the stop belongs to is
     // pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("IScriptUnit.getClass"),
-        "the BATTLESETUP entry walks the enemy unit and stops at the class table: {first}"
+        stop.contains("unit does not declare \"getSkillReferenceList\""),
+        "the BATTLESETUP entry walks the enemy unit and stops at its skill reference list: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

@@ -682,13 +682,18 @@ impl SrpgVm {
                 Err(format!("{error:#}"))
             }
         };
-        self.session.borrow_mut().map_list = Some(map_list);
         // The base-data class list (`project+0x1FC`, data class 1) the unit
         // members resolve through `0x42C4C0`. It follows the base-data unit
         // list; the classes between the map list and that pair are not
         // decoded, so the pair is found by structure (see
-        // [`crate::class_list`]).
-        let class_list = match crate::class_list::decode(&section, header.tag) {
+        // [`crate::class_list`]). The scan starts where the map list ended:
+        // every earlier byte belongs to a map record.
+        let class_scan_from = match &map_list {
+            Ok(list) => list.end(),
+            Err(_) => section.cursor(),
+        };
+        self.session.borrow_mut().map_list = Some(map_list);
+        let class_list = match crate::class_list::decode(&section, header.tag, class_scan_from) {
             Ok(list) => {
                 match list.records.first() {
                     Some(first) => log::info!(
