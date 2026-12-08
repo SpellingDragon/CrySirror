@@ -932,3 +932,114 @@ title_click_past_stop=4:main:205:error:queued tag (label `main`, item 1297): `[c
   `lyrename` 的共享节点所有权、`reset` 的 `[engine+0x64]` 类、
   `rt` 的 `omitblankline` 消费者（视图 fit/draw 路径仍 Open）、§9 ❓1（状态 3 的
   复位点）——本批证明 `jump` 与 `@` 都能把流搬走，未定位原生写回 0 的手。
+
+## 17. 落地记录（tail 批，2026-12-10）
+
+本节收掉 §16 留下的最后两行 Open（`reset`、`lyrename`）、对 `click2:141` 的
+`input` 停点给出定论，并把 `main:205` 的 `e:include` 停点推到可绘内容。基线
+`fork-main-integration` `4a02d473`（vm 106 绿）。
+
+### 17.1 `click2:141` 的 `input` 停点：不是输入框，判否
+
+§16.1 已证 `input` 是 `VmYield::WaitForInput` 的类别名（`tests/vm.rs` 的探针
+字符串），不是标签名；本轮补两点：
+
+- 原生 `input` 只作为属性存在：`wait` 的五个字面量之首个（0x7de428）与
+  `trans` 的尾段（0x173124 读取），没有名为 `input` 的标签行。
+- `ime` 是另一件事，且**语料零调用**：`system/` 全量脚本里只有 `ime` 作为
+  `tags["タイトル"]` 之外的普通词出现，没有 `e:tag{"ime"}`、也没有
+  `tag{"ime"}`；`host_map` 的 `ime` 行（`IME session binding not established`）
+  因此保持 Open，理由写在 `SATD-artemis-message-text`/`SATD-artemis-input-keys`。
+
+**定论**：`@`（0x15c320）写状态 1、发 `onClickWaitIn`、`buttons_pressed == 0`
+时返回 `WaitForInput`，这就是 `click2:141` 的停点语义；没有零售输入框需要
+接到 `TextRun`，故不实现“输入框/键事件→TextRun”，在
+`SATD-artemis-input-keys` 具名。
+
+### 17.2 `reset`（4 处调用，已 dispatch）
+
+0x15afe0 三调全部定案，第三调的对象是**变量存储**：
+
+| 调用 | 对象 | 证据 |
+| --- | --- | --- |
+| `0x1cd3c0(0,1,"")` @0x15b013 | 存档管理器 `[engine+0x74]` | 0x1cd5df 分支重建 `[engine+0xaa0]` 槽表、不经 `onSave` 槽（0x1cd42a）：丢弃而非写入 |
+| `0x14dcb0(1)` @0x15b01c | 引擎 | 键 `"ini.Boot"`（0x14dd01/0x14dd03）经 0x527a80 重读 |
+| `[engine+0x64]` vtable `+0x1c` @0x15b026 | 变量存储 | ctor 0x148c72 建 0x50 字节对象、0x13eca0 装 vtable 0x7d6b74；`var` 处理器同格（0x17845e/0x17846a）；槽 0x13f880 只留 `g.`(0x7d8304)/`s.`(0x7d8308) 前缀，其余（`t.` 与无前缀）erase |
+
+两个前缀与 `write_save` 的三前缀表（`g.`/`s.`/`t.`，文件 0x3d6f04）一致，故第三调
+就是**清临时变量类**。适配器实现这一调（`Bindings::clear_transient_variables`）；
+前两调无 substrate（存档族是既定拒绝、`Boot` 只在 `Machine::boot` 读一次），在
+arm 注释与 `SATD-artemis-reset-scope` 里具名，不造空转。
+
+四处调用：`system/adv/func.lua:95`（`reset()` 包装，经 `system/adv/system.lua:156`
+的 quick 回标题）、`system/extend/script.lua:111`（在 `--[[ ]]` 注释块内，不执行）、
+`system/first.iet:66`（Android 恢复例程）。
+
+### 17.3 `lyrename`（1 处，已 dispatch）
+
+0x168000 读 `id`(0x7de38c)/`to`(0x7dea64)：walk（vtable `+0xa0`）取节点，miss 走
+0x3dea68 日志后**不插入**；否则经 vtable `+0xb4`（0x1681fc，与 `lyc` 同一插入）把
+**同一个节点**插到 `to`，节点自身 id 不改写。适配器用 `Machine::layer_aliases`
+记第二键、`node_key` 在所有查找处解析，故两键共用一张 sheet、一个 handle；
+按值复制会在首个 `lyprop` 后分叉。immediate path 另改写
+`[[engine+0x74]+0x34]` 注册表（0x168226 起），其消费者未定位，未建模。
+唯一调用点在注释里（`system/extend/image_sys.lua:63`）。
+
+### 17.4 `e:include` 的魔法路径：`main:205` 停点消失
+
+`system/adv/image.lua:41` 把 `px` 拼成 `path..file`（`path` 缺省 `":bg/"`），`:48`
+用 `e:isFileExists(px..'.ipt')` 命中，`:49` 用同一字符串 `e:include`。适配器的
+`isFileExists` 已走 `resolve_magic_path`（0x1aac10），`include` 没有，于是按字面名
+`:fg/...` 查包——这是 §16.5 的停点。本轮让 `include` 先解析魔法表：`Plain` 走原
+候选表，`Resolved` 直接读该条目，`Unknown` 是原生 resolver 的失败并按名报出
+（`artemis_include_resolves_the_magic_table`）。真实数据上停点消失，链条走进
+正篇内容。
+
+### 17.5 实测停点（tail 批）
+
+命令：
+
+```
+ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> \
+  cargo test -p crysirror-artemis --release --test vm \
+  test_real_boot_title_button_answers_a_pointer -- --nocapture
+```
+
+探针原文（节选）：
+
+```
+title_click=game_start:99:WaitUntil(14217)
+title_click_stop=click2:141:input
+title_click_past_stop=1:click2:161:input
+title_click_past_stop=4:click2:223:input
+title_click_past_stop=12:click2:391:input
+title_click_uploads=[..., "image/bg/bg18a.png", "image/fg/t07/m/t07ac.png",
+  "image/fg/t07/m/ca.png", "image/fg/t07/m/cb.png", ...]
+title_click_text_runs=63
+title_click_sprites=86
+```
+
+读法：`click2` 是逐行一次的点击循环；第 4 次按下时本批先撞到
+`poptag03:211` 的 `setonsoundfinish head="yos"`（`system/media/voice.lua:86`，
+`head` 是 dispatcher 的字段、注册的 `voice_end` 在 `:95` 读回，原生 body 无此
+字面），补进 `seton*` 的随行集合后继续。继续按下 12 次仍是 `input`——说明停点已经
+不是契约缺口，而是游戏自己的逐行推进循环。
+
+`main:205` 之后的内容链现在真的画东西：`tags.fg` → `e:include`(`.ipt`) →
+`lyc2` 上传 `image/fg/t07/m/t07ac.png` 与 `ca.png`/`cb.png`，背景
+`image/bg/bg18a.png`，消息行发布 63 条 `TextRun`（含「已自动保存。」这类 framework
+行）。**可绘内容达成**：精灵上传 86 次、文本 63 条，停点是点击循环本身。
+
+### 17.6 测试与剩余
+
+- 新测：`artemis_reset_drops_temporary_variables_and_keeps_the_persistent_classes`、
+  `artemis_lyrename_aliases_one_node_under_both_keys`、
+  `artemis_include_resolves_the_magic_table`（含未绑定魔法名的具名失败）；三条各跑
+  10 次全绿。vm 106→108，整 crate 163。
+- 冻结面调整：`reset` 由 `open_tags` 移入 `handled_tags`；
+  `artemis_decided_refusals_name_their_handler` 末尾改为断言 `reset`/`lyrename`
+  均 `Handled` 且有共享能力名。
+- 遗留：`click2` 循环之后的剧情分支未走到（探针 12 次按下仍 `input`，需要按键/
+  选项驱动）；`seton*` 的随行字段可能还有别家（本轮只补 `head`）；
+  `[[engine+0x74]+0x34]` 注册表改写未建模；`ime` 零调用不实现；
+  `reset` 的存档丢弃与 `ini.Boot` 重读仍无 substrate。
