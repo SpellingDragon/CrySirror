@@ -501,6 +501,24 @@ impl Screens {
         }
     }
 
+    /// The title menu's D-pad move (port binding; the native menu is
+    /// pointer-only, `input::DELIVERY_KEYS`).
+    ///
+    /// The key writes the same selection word the hover arm stores
+    /// (`0xc4cf5a0`), so no second cursor exists. It is applied after the hover
+    /// of the same tick: a pointer resting on a bar re-stores its own bar on the
+    /// next frame, which is the native hover arm's precedence. The DATA and
+    /// settings screens keep the menu unupdated (`0x43f05`), so both report
+    /// nothing here as well.
+    pub fn title_navigate(&mut self, pressed: u64) {
+        if self.screen != Screen::Title || self.data.is_some() || self.settings.is_some() {
+            return;
+        }
+        let forward = pressed & (buttons::DOWN | buttons::RIGHT) != 0;
+        let backward = pressed & (buttons::UP | buttons::LEFT) != 0;
+        self.title.navigate(i32::from(forward) - i32::from(backward));
+    }
+
     /// Item 1 (`0x444004`–`0x444076`): open the DATA screen in load mode
     /// (`0xc4bde84 = 1`) with every screen state cleared. The title object's
     /// selection is left as it is; the return button clears it
@@ -730,40 +748,46 @@ impl PastureVm {
                     // The DATA and settings screens' input ran before the tick;
                     // a present screen owns the frame and the title menu is not
                     // updated (`0x43f05` branches to the screen input).
-                } else if let Some(item) = screens.title_pointer(sampled.pointer, pressed)? {
-                    match item {
-                        // Item 0 goes through the controller `0x408100`
-                        // (state 2 / target 1 / destination 0): an empty
-                        // autosave record starts a campaign, an occupied one
-                        // resumes it.
-                        TitleItem::Start => {
-                            start_or_continue(host, self.client, machine, screens, &*image)?;
+                } else {
+                    let clicked = screens.title_pointer(sampled.pointer, pressed)?;
+                    // The D-pad moves the selection after the hover arm, so the
+                    // press is a move on the frame it arrives.
+                    screens.title_navigate(sampled.pressed);
+                    if let Some(item) = clicked {
+                        match item {
+                            // Item 0 goes through the controller `0x408100`
+                            // (state 2 / target 1 / destination 0): an empty
+                            // autosave record starts a campaign, an occupied one
+                            // resumes it.
+                            TitleItem::Start => {
+                                start_or_continue(host, self.client, machine, screens, &*image)?;
+                            }
+                            // Item 1: the DATA screen in load mode (`0xc4bde84 = 1`).
+                            TitleItem::Data => {
+                                let list = SlotList::scan(host, self.client)?;
+                                screens.open_data(DataScreen::new(list, DataDirection::Load));
+                            }
+                            // Item 2: controller destination 2 (`0x4082d6`); the
+                            // gallery screen itself is unrecovered.
+                            TitleItem::Gallery => bail!(
+                                "Open: the gallery screen behind title item 2 is not recovered \
+                                 (controller destination 2 @ 0x444078, screen 0x4082d6, block \
+                                 0xc4ceec8)"
+                            ),
+                            // Item 3: menu state 4 (`0x444095`) opens the settings
+                            // screen on the live `system.dat` words (design 08.19).
+                            // The entry applies no gain: the native stores the
+                            // words and every voice creation reads them
+                            // (`0x406fd0`), so there is no audio channel to touch
+                            // here.
+                            TitleItem::Settings => {
+                                let settings =
+                                    Settings::from_table(machine.hooks().game.system())?;
+                                screens.open_settings(settings);
+                            }
+                            // Item 4: `exit(0)` (`0x4440fe`).
+                            TitleItem::Quit => screens.halt(),
                         }
-                        // Item 1: the DATA screen in load mode (`0xc4bde84 = 1`).
-                        TitleItem::Data => {
-                            let list = SlotList::scan(host, self.client)?;
-                            screens.open_data(DataScreen::new(list, DataDirection::Load));
-                        }
-                        // Item 2: controller destination 2 (`0x4082d6`); the
-                        // gallery screen itself is unrecovered.
-                        TitleItem::Gallery => bail!(
-                            "Open: the gallery screen behind title item 2 is not recovered \
-                             (controller destination 2 @ 0x444078, screen 0x4082d6, block \
-                             0xc4ceec8)"
-                        ),
-                        // Item 3: menu state 4 (`0x444095`) opens the settings
-                        // screen on the live `system.dat` words (design 08.19).
-                        // The entry applies no gain: the native stores the
-                        // words and every voice creation reads them
-                        // (`0x406fd0`), so there is no audio channel to touch
-                        // here.
-                        TitleItem::Settings => {
-                            let settings =
-                                Settings::from_table(machine.hooks().game.system())?;
-                            screens.open_settings(settings);
-                        }
-                        // Item 4: `exit(0)` (`0x4440fe`).
-                        TitleItem::Quit => screens.halt(),
                     }
                 }
             }
@@ -1039,13 +1063,18 @@ fn draw_hud(
 }
 
 /// One host frame reduced to what the DATA screen's update reads.
+///
+/// `right_pressed` carries the port's ESC key as well (`input::back_pressed`):
+/// ESC has no native poll site, and the screens' cancel path is the right press
+/// byte, so the port feeds that byte from the delivery frame's ESCAPE bit
+/// rather than adding a second cancel state.
 fn data_pointer(input: &InputFrame) -> DataPointer {
     DataPointer {
         x: input.pointer_x,
         y: input.pointer_y,
         left_down: input.buttons_down & buttons::MOUSE_LEFT != 0,
         left_pressed: input.buttons_pressed & buttons::MOUSE_LEFT != 0,
-        right_pressed: input.buttons_pressed & buttons::MOUSE_RIGHT != 0,
+        right_pressed: input::back_pressed(input),
         wheel_up: input.buttons_pressed & buttons::WHEEL_UP != 0,
         wheel_down: input.buttons_pressed & buttons::WHEEL_DOWN != 0,
     }
@@ -1084,13 +1113,13 @@ fn route_game_ui(
     }
     if screens.item().is_some() {
         let pointer = data_pointer(input);
-        // `InputFrame` carries no key bits (the shared contract), so the port's
-        // back binding arrives as `false` here; the native close box and the
-        // right-press fallback (`0x4154db`) are the paths this frame reaches.
+        // The item box takes the delivery frame's back binding as a flag
+        // (`game::ItemScreen::update`): the ESC key alone, because the right
+        // button keeps its measured hover guard (`0x4154db`) inside the body.
         let update = screens
             .item_mut()
             .expect("the item box is open")
-            .update(&pointer, false);
+            .update(&pointer, input::escape_pressed(input));
         if update.close {
             screens.close_item();
         }

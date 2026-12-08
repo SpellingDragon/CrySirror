@@ -219,6 +219,28 @@ impl TitleScreen {
         Some(index)
     }
 
+    /// Move the selected bar by `step` items, wrapping at both ends.
+    ///
+    /// The cursor is the selection word the hover arm stores (`0xc4cf5a0`,
+    /// cleared by `0x407190`), 0 meaning nothing is selected; a cold title
+    /// enters the list in the step's direction, so forward selects the first
+    /// bar and backward the last one. The native menu has no keyboard arm — the
+    /// D-pad is the port's delivery binding (`input::DELIVERY_KEYS`) — and the
+    /// wrap is that binding's rule: every press is a move on the visible
+    /// selection instead of a silent clamp at either end.
+    pub fn navigate(&mut self, step: i32) {
+        if step == 0 {
+            return;
+        }
+        let count = MENU_ITEMS as i32;
+        let cursor = match self.selected {
+            0 if step > 0 => -1,
+            0 => 0,
+            selected => selected as i32 - 1,
+        };
+        self.selected = (cursor + step).rem_euclid(count) as u32 + 1;
+    }
+
     /// The click arm (`0x443f97`–`0x4440d0`): a hit dispatches its item, an
     /// outside click does nothing.
     pub fn click(&self, x: i32, y: i32) -> Result<Option<TitleItem>> {
@@ -554,6 +576,10 @@ pub struct DataPointer {
     /// The left button's press edge (`0x4a3ff1` read sites).
     pub left_pressed: bool,
     /// The right button's press edge (`0x4a3ff2`; close or clear selection).
+    ///
+    /// The port's ESC key feeds the same edge (`input::back_pressed`): the
+    /// native program has no ESC poll site, and these bodies have no second
+    /// cancel state to reach.
     pub right_pressed: bool,
     /// `WM_MOUSEWHEEL` up (`0x4a3ff7`).
     pub wheel_up: bool,

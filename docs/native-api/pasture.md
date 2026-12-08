@@ -279,6 +279,13 @@ functions: thousands of inlined call sites collapse into one row.
 | HLSL compile of the two shipped shaders | `0x5b40`, `0x5bf0` | `crysirror-shaders` WGSL equivalents | S |
 | D2D1/DWrite factory and `SimHei` font creation | `0x44e89`, `0x44e9b`, `0x45f4` | `crysirror-text` | S |
 
+The port's own key sources sit beside that inventory rather than in it: the
+delivery frame's D-pad and ESC (`input::DELIVERY_KEYS`, bits the measured 15-row
+poll never reads) move the title menu's selection word `0xc4cf5a0` and feed the
+screens' right-press cancel path, and a press the frame carries without its held
+bit is held for that one frame so the next frame's falling edge is the key-up the
+confirm mask `0x438f47`–`0x438f69` reads (`input::InputMap::sample`).
+
 ### 4.2 Asset and audio
 
 | Behaviour | Anchor | Size |

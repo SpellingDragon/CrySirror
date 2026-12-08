@@ -33,7 +33,20 @@
 //!   `VK_SHIFT`/`VK_CONTROL`/`VK_MENU` (`0x10`/`0x11`/`0x12`, at `0x44a15`,
 //!   `0x44a62`, `0x44ab5` and `0x44bc8`, `0x44bff`, `0x44c36`). No letter,
 //!   digit, arrow or function key has a poll site or a handler branch, and the
-//!   image imports no other key-state source.
+//!   image imports no other key-state source. The port's own delivery keys
+//!   ([`DELIVERY_KEYS`]) are declared as such below, not as rows of this
+//!   inventory.
+//!
+//! One port rule sits on top of the poll: a press the host frame carries
+//! without the matching held bit is kept in the sampled mask for that one
+//! frame, so the frame after it produces the falling edge. The Android player
+//! sends `onKeyDown`/`onKeyUp` back to back, so a zero-duration `input keyevent
+//! 113` can land both inside one frame interval; the embedded session keeps the
+//! press edge in a sticky mask (`crysirror-desktop`'s
+//! `app::embedded::Session::input`, `m.pressed |= down & !m.down`) and leaves
+//! `down` clear. Without the latch the key-up byte pair the confirm mask reads
+//! (`0x438f47`–`0x438f69`) never appears and the injection is invisible to the
+//! game.
 //!
 //! The window, event loop and device stay in `crysirror-host`; this module only
 //! turns the host's held bits and client-space pointer into the poll results the
@@ -110,6 +123,45 @@ pub fn map_key(vk: u32) -> Result<u64> {
     })
 }
 
+/// Host bits the port reads on top of [`POLL_SITES`], with no native source.
+///
+/// The measured inventory is the program's whole key surface: no arrow, ESC,
+/// letter or function key has a poll site or a handler branch (module doc). The
+/// delivery frame still carries them — `platform/android`'s `MainActivity.keyMask`
+/// maps the D-pad and ESC onto `buttons::LEFT`…`buttons::ESCAPE` — so the port
+/// binds them itself instead of refusing the phone's only directional keys.
+/// Each bit has a named consumer: the D-pad moves the title menu's selection
+/// word (`title::TitleScreen::navigate`, the same `0xc4cf5a0` the hover arm
+/// stores) and ESC is the cancel edge [`back_pressed`] feeds to the screens
+/// whose measured cancel path is the right press.
+pub const DELIVERY_KEYS: [u64; 5] = [
+    buttons::LEFT,
+    buttons::RIGHT,
+    buttons::UP,
+    buttons::DOWN,
+    buttons::ESCAPE,
+];
+
+/// Whether the delivery frame carries the ESC press edge.
+///
+/// The item box takes its back binding as a flag (`game::ItemScreen::update`)
+/// and closes unconditionally on it, so it must not receive the right button's
+/// edge: that path keeps its measured hover guard (`0x4154db`) inside the body.
+pub fn escape_pressed(input: &InputFrame) -> bool {
+    input.buttons_pressed & buttons::ESCAPE != 0
+}
+
+/// The cancel press edge: the port's ESC key, or the right button.
+///
+/// The measured cancel is the right press byte (`0x4a3ff2`): it closes the DATA
+/// and settings screens and clears a DATA selection (`0x423db2`, `0x42f6ec`,
+/// `0x42417e`, `0x2f6ec`). ESC has no native poll site, so the port feeds that
+/// same byte from the host's ESCAPE bit ([`escape_pressed`]) instead of growing
+/// a second cancel state.
+pub fn back_pressed(input: &InputFrame) -> bool {
+    escape_pressed(input) || input.buttons_pressed & buttons::MOUSE_RIGHT != 0
+}
+
 /// What one tick's poll returns, in host-bit terms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SampledInput {
@@ -117,14 +169,16 @@ pub struct SampledInput {
     pub pointer: [i32; 2],
     /// `PtInRect` result; keys are only polled while this is true.
     pub inside: bool,
-    /// Latched held mask: the last accepted poll, unchanged while outside.
+    /// Latched held mask: the last accepted poll, plus any press this frame
+    /// carried without its held bit (the one-frame latch in [`InputMap::sample`]).
     pub down: u64,
     /// Keys held now that were not held at the previous accepted poll.
     pub pressed: u64,
-    /// Keys not held now that were held at the previous accepted poll.
+    /// Keys the previous accepted poll held that this one does not.
     ///
     /// The button body only latches presses; the falling edge comes from the
-    /// host frame, so consumers must not read it as a native latch.
+    /// host frame, so consumers must not read it as a native latch. A key the
+    /// host reported as a press alone appears here on the frame after it.
     pub released: u64,
 }
 
@@ -172,6 +226,19 @@ impl InputMap {
                 host_pressed |= bit;
             }
         }
+        for bit in DELIVERY_KEYS {
+            if input.buttons_down & bit != 0 {
+                down |= bit;
+            }
+            if input.buttons_pressed & bit != 0 {
+                host_pressed |= bit;
+            }
+        }
+        // The latch: a press the frame carries without its held bit is that
+        // frame's held state. It gives the injection one frame of `down`, so
+        // the next frame's comparison is the falling edge the game consumes
+        // (the Ctrl key-up pair `0x4a3d8a`/`0x4a3d8b` of the confirm mask).
+        down |= host_pressed;
         let sampled = SampledInput {
             pointer,
             inside,

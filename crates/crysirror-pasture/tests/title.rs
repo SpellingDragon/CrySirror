@@ -28,6 +28,7 @@ use crysirror_image::{ImageSurface, encode_png};
 use crysirror_pasture::{
     adapter::{Config, PastureVm, Screen, Screens},
     data::{self, SystemTable},
+    input,
     render::{PicTable, Scene, NATIVE_FACE},
     rules::{self, CountingHook, GameState},
     save::{self, SaveBlob, Slot},
@@ -35,12 +36,21 @@ use crysirror_pasture::{
     title::{
         self, bar, strip, ListMode, SlotCommand, SlotList, TitleItem, TitleScreen, LOGO_BOX,
         MENU_HIT_LEFT, MENU_HIT_RIGHT, MENU_HALF_HEIGHT, MENU_ITEMS, MENU_SEGMENTS, MENU_SELECTED_Y,
-        MENU_STEP, MENU_Y, NO_DATA, SITE,
+        MENU_STEP, MENU_STRIP_HALF, MENU_Y, NO_DATA, SITE,
     },
     vm::Machine,
 };
 
 const CLIENT: ClientId = ClientId(7);
+
+fn at(x: i32, y: i32) -> InputFrame {
+    InputFrame {
+        buttons_down: 0,
+        buttons_pressed: 0,
+        pointer_x: x,
+        pointer_y: y,
+    }
+}
 
 // -- synthetic PE and container fixtures -------------------------------------
 
@@ -690,6 +700,96 @@ fn pasture_save_slot_list_roundtrips() {
     for (x, y) in [(79, 620), (201, 670), (140, 619), (140, 671)] {
         assert!(!SlotList::return_hit(x, y), "({x},{y})");
     }
+}
+
+#[test]
+fn pasture_dpad_moves_the_title_selection_on_every_press() {
+    // The delivery frame's D-pad has no native poll site (`input::POLL_SITES`
+    // is the program's whole key surface), so the port binds it to the menu's
+    // own selection word (`0xc4cf5a0`) — the same word the hover arm stores
+    // (`0x443f92`). Anchor: each key press of the four-plane control sequence
+    // is one move of the `254 + 85i` strip, and every press submits a different
+    // frame. `adb shell input keyevent` delivers the pair back to back, so the
+    // frames are the press-only ones `InputMap` latches.
+    /// The submitted title frame and the highlight-strip rects it draws.
+    fn draws(screens: &Screens, host: &mut Host, scene: &mut Scene) -> (Vec<Command>, Vec<Rect>) {
+        screens.title().draw(scene, host).unwrap();
+        scene.finish(host).unwrap();
+        let batch = host.batches.pop().unwrap();
+        let strips = batch
+            .iter()
+            .filter_map(|command| match command {
+                Command::PutVisual { node, .. } => match &node.visual {
+                    Visual::Sprite(sprite)
+                        if sprite.bounds.height == (MENU_STRIP_HALF * 2) as u32 =>
+                    {
+                        Some(sprite.bounds)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        (batch, strips)
+    }
+
+    let mut host = Host::with_title();
+    let mut scene = Scene::new(CLIENT, title_pictures());
+    let mut screens = Screens::new();
+    screens.enter_title();
+    assert_eq!(
+        screens.title().selected(),
+        0,
+        "the title starts with no bar selected (`0x407190`)"
+    );
+
+    let mut map = input::InputMap::new();
+    let (cold, cold_strips) = draws(&screens, &mut host, &mut scene);
+    assert!(cold_strips.is_empty(), "no bar is highlighted before any input");
+
+    // The four-plane control order: up, down, left, right. Each is one
+    // zero-duration injection, so `buttons_pressed` carries the bit alone.
+    for (bit, expected) in [
+        (buttons::UP, MENU_ITEMS as u32),
+        (buttons::DOWN, 1),
+        (buttons::LEFT, MENU_ITEMS as u32),
+        (buttons::RIGHT, 1),
+    ] {
+        let tapped = InputFrame { buttons_pressed: bit, ..at(640, 360) };
+        let sampled = map.sample(&tapped).unwrap();
+        assert_eq!(sampled.pressed, bit, "the injection reaches the sample");
+        screens.title_navigate(sampled.pressed);
+        assert_eq!(
+            screens.title().selected(),
+            expected,
+            "{bit:#x} selects bar {expected}"
+        );
+        let (frame, strips) = draws(&screens, &mut host, &mut scene);
+        assert_eq!(
+            strips,
+            vec![title::strip(expected as usize - 1)],
+            "{bit:#x} highlights the selected bar's strip"
+        );
+        assert_ne!(frame, cold, "{bit:#x} changes the submitted frame");
+    }
+
+    // The latch is what made that possible: each injection was held on its own
+    // frame and released on the next one.
+    assert_eq!(map.sample(&at(640, 360)).unwrap().released, buttons::RIGHT);
+
+    // Negative anchor: a mode that owns the frame keeps the menu unmoved, and
+    // a bit outside `input::DELIVERY_KEYS` moves nothing.
+    let mut game = Screens::new();
+    game.enter_game();
+    game.title_navigate(buttons::RIGHT);
+    assert_eq!(game.title().selected(), 0, "the game mode runs no title menu");
+    let mut booted = Screens::new();
+    booted.title_navigate(buttons::RIGHT);
+    assert_eq!(booted.title().selected(), 0, "the boot mode runs no title menu");
+    let mut unmapped = Screens::new();
+    unmapped.enter_title();
+    unmapped.title_navigate(buttons::ENTER);
+    assert_eq!(unmapped.title().selected(), 0, "ENTER is not a D-pad bit");
 }
 
 #[test]

@@ -115,8 +115,10 @@ those bytes into the port's `GameState` is the residual scope.
   screen is not recovered. The menu labels
   are bar textures (no text is stored), the `V1.01` version text is not drawn
   (its literal+colour text family is not one of the ported `wsprintfW` sites),
-  and arrow-key navigation is not driven because the program polls no arrow
-  key. The new-game start is day = 1 (`0x4084c6`) and week = 1 (`0x4084e4`);
+  and arrow keys have no native poll site, so the port binds the delivery
+  frame's D-pad to the same selection word (`input::DELIVERY_KEYS`,
+  `title::TitleScreen::navigate`). The new-game start is day = 1 (`0x4084c6`)
+  and week = 1 (`0x4084e4`);
   "continue" resumes the autosave record when its day word is non-zero, the
   branch declaration the design's §08.14 item 6 requires.
 - The DATA screen is one screen object shared by both entries
