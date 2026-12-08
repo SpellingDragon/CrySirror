@@ -5022,4 +5022,41 @@ fn bishop_retail_first_message_is_message_pool_entry_zero() {
         format!("bishop:bsxx.dat#msg:{}", operands.message),
         "bishop:bsxx.dat#msg:0"
     );
+
+    // The 0x1b census: the 12-byte unary family's operand field is the 0x12
+    // destination field at every site, `main`'s head is the Game scene's wall,
+    // and no handler exists to cite (the interpreter is not in the readable
+    // image), so the form stays a named stop (`SATD-bishop-game-scene`).
+    let mut family = std::collections::BTreeMap::new();
+    for instruction in program.instructions() {
+        if matches!(instruction.op, 0x1A..=0x1C | 0x3D) {
+            let operand = program.unary_operand(instruction);
+            assert_eq!(instruction.length, 12, "the 12-byte form");
+            assert_eq!(operand.kind, 3, "the script-variable kind");
+            assert_eq!(operand.width, 1, "the sampled width byte");
+            assert!(
+                (operand.id as usize) < program.variables().len(),
+                "variable id {} inside the {}-entry table",
+                operand.id,
+                program.variables().len()
+            );
+            assert!(program.variable(operand.id).is_some());
+            *family.entry(instruction.op).or_insert(0usize) += 1;
+        }
+    }
+    assert_eq!(
+        family,
+        std::collections::BTreeMap::from([(0x1B, 218usize), (0x1C, 1)]),
+        "218 x 0x1b and 1 x 0x1c, no 0x1a/0x3d site"
+    );
+    assert_eq!(
+        program.label_named("main").map(|label| label.code_offset),
+        Some(0x1117),
+        "main's entry"
+    );
+    let head = program.instruction_at(0x111c).expect("main's first body instruction");
+    assert_eq!(head.op, 0x1B, "main's head is the 12-byte unary 0x1b");
+    let head_operand = program.unary_operand(head);
+    assert_eq!(program.variable(head_operand.id), Some("#time"));
+    assert_eq!(program.label_named("prologue").map(|label| label.code_offset), Some(0x1095));
 }

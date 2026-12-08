@@ -533,6 +533,7 @@ Read-only census of the installed `data/bsxx.dat` (4,573,162 B, SHA-256
 | Variables named | `#place*.number` (50/38/14/13/8/4), `#place*.information`, `#*.pts`, `#idea` (13), `#time` (11), `#day` (2), `#count_virgin`/`#count_dorei` |
 | Effect / handler RVA | **none**: the BSXScript interpreter is not in the readable image (design §02.10.6 ❓); the record VM's `0x1B` = SCAS at 0x754950 is a different opcode space |
 | Independent cross-check ⚠️ | `crskycode/BSXScript_Tool` names `0x1A` `neg` and `0x3D` `not` (both 12-byte) and leaves `0x1B`/`0x1C` `?`; format cross-check only, no code taken |
+| Re-run | `BISHOP_CENSUS_GAME=<installed copy> cargo test -p crysirror-bishop --release --test vm bishop_retail_first_message` re-derives every row above from the copy (read-only) |
 
 The effect is therefore not claimed: the machine keeps the
 `SATD-bishop-bsx-semantics` named stop and the refusal now names that measured
