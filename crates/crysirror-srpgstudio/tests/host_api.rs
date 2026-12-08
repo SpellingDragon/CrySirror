@@ -980,7 +980,7 @@ fn srpg_base_data_difficulty_list_answers_empty() -> anyhow::Result<()> {
     // unread member bodies still refuse by name
     // (`SATD-srpgstudio-base-data-lists`, docs/native-api/srpgstudio.md).
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
 
     let layouts = call_script_method(base, "getCommandLayoutList", &[JsValue::from(0)], &mut ctx)?;
@@ -1113,7 +1113,7 @@ fn srpg_base_data_point_shop_answers_the_empty_shop() -> anyhow::Result<()> {
     // this copy — `SATD-srpgstudio-base-data-lists` records the two members
     // whose record sources stay unread.
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
     let shop = call_script_method(base, "getPointShop", &[], &mut ctx)?;
     let shop = shop.as_object().expect("the shop-data object");
@@ -1146,22 +1146,26 @@ fn srpg_base_data_map_list_refuses_by_name() -> anyhow::Result<()> {
     // `mapInfo.getName()`. The list is project `+0xA0`, a class-`0x190`
     // `loadDataList` (`0x494CE0` -> `0x48F120`), the record is the `0x320`-byte
     // object of factory case `0x48D7D7` (ctor `0x47F270`) and its loader is
-    // `0x47FA80`. The project block is the `0x45CE5A` framing walk's record, so
-    // the port cannot address the list: the member refuses by name instead of
-    // answering a count it has not measured (`SATD-srpgstudio-scene-table`).
+    // `0x47FA80`. The list starts at the data section's hand-off cursor and its
+    // count is measured (`crate::map_list`); the record walk stops at the
+    // class-0 placement records, so the member refuses by name for the table
+    // (`SATD-srpgstudio-scene-table`).
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::base_data(&[], None, &mut ctx)?;
     let base = value.as_object().expect("the base-data object");
     let error = call_script_method(base, "getMapList", &[], &mut ctx)
-        .expect_err("the project map list is not addressed");
+        .expect_err("the project map list's records are not walked");
     let message = error.to_string();
     assert!(message.contains("getMapList"), "{message}");
     assert!(
         message.contains("SATD-srpgstudio-scene-table"),
         "{message}"
     );
-    assert!(message.contains("class-0x190"), "{message}");
-    assert!(message.contains("count is unread"), "{message}");
+    assert!(message.contains("project +0xA0"), "{message}");
+    assert!(
+        message.contains("read only after the data section is decrypted"),
+        "{message}"
+    );
     Ok(())
 }
 

@@ -301,9 +301,51 @@ fn srpg_project_config_real_copy_reports_fields() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The retail map list is addressed at the section's hand-off cursor: its count
+/// is measured, and the walk names the class-0 placement list that stops it.
+#[test]
+fn srpg_map_list_real_copy_measures_the_count() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        println!("skipped: SRPG_CENSUS_GAME is not set (retail map list)");
+        return Ok(());
+    };
+    let section = retail_section(&PathBuf::from(dir))?;
+    let list = crysirror_srpgstudio::map_list::decode(&section, 0x524)?;
+    println!("map_list_at={:#x}", list.at);
+    println!("map_list_count={}", list.count);
+    println!("map_list_walked={}", list.records.len());
+    if let Some(first) = list.records.first() {
+        println!("map_list_first={} {}x{}", first.index, first.width, first.height);
+    }
+    println!(
+        "map_list_stop={}",
+        list.stop.clone().unwrap_or_else(|| "-".to_string())
+    );
+    anyhow::ensure!(
+        list.at == section.cursor(),
+        "the list starts at the hand-off cursor {:#x}: {:#x}",
+        section.cursor(),
+        list.at
+    );
+    anyhow::ensure!(list.count >= 1, "the retail list is not empty");
+    if !list.complete() {
+        let stop = list.stop.unwrap_or_default();
+        // The stop names the unread record grammar: the class-0 placement
+        // loader 0x475940, or the list tail after the sixth sub-list.
+        anyhow::ensure!(
+            stop.contains("0x475940") || stop.contains("0x47FEDC"),
+            "the stop names the unread record grammar: {stop}"
+        );
+        anyhow::ensure!(
+            stop.contains("SATD-srpgstudio-map-list"),
+            "the stop carries its debt id: {stop}"
+        );
+    }
+    Ok(())
+}
+
 /// Decrypt the retail data section (`data.dts` + `system.dat`), read only.
-fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {
-    let system_path = dir.join("system.dat");
+fn retail_section(dir: &Path) -> anyhow::Result<DataSection> {    let system_path = dir.join("system.dat");
     let system = std::fs::read(&system_path)
         .map_err(|error| anyhow::anyhow!("cannot read {}: {error}", system_path.display()))?;
     let material = record_material(&system)?;

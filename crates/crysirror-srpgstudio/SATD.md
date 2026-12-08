@@ -265,14 +265,13 @@ record (`0x482530`) is two words, two texts, three words. The reader that picks 
 scene table is unestablished.
 
 **Closure evidence.** Read `getSceneBackgroundImage`'s implementation, confirm
-or refute the six-`0xD4` mapping, answer the background per scene type, then
-address the project block (the `0x45CCC0`/`0x45CE5A` framing walk) so the
-class-`0x190` map list at project `+0xA0` can be read (record grammar `0x47FA80`
-is decoded: index `+8`, width `+0x20`, height `+0x24`, name `+0x18`, the six
-sub-lists; the class-`0` loader `0x475940` and the `0xCE` record `0x482690` are
-still unread), then the preparation `0x480260`/`0x480370`/`0x47F270`/`0x418E00`,
-and the rest-area tables of the `+0x37C` branch; delete this entry when the
-stock `NewGame` reaches the first scene frame.
+or refute the six-`0xD4` mapping, answer the background per scene type, decode
+the class-`0` placement record `0x475940` so the map list walks past its first
+record (the walk itself, the count `169` and the six sub-list classes are
+recorded in `SATD-srpgstudio-map-list`), then the preparation
+`0x480260`/`0x480370`/`0x47F270`/`0x418E00`, and the rest-area tables of the
+`+0x37C` branch; delete this entry when the stock `NewGame` reaches the first
+scene frame.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
@@ -280,6 +279,31 @@ stock `NewGame` reaches the first scene frame.
 | 2026-12-09 | The meta-session leaf decoded the interface (16 members, type-library order) and answered `initializeMetaSession` behind the title gate; `newGame`'s cells (`+0x374`/`+0x37C` → `+0x56FA4`/`+0x56FA8`, scene 6 or 3) are recorded but unread. | The `getSceneBackgroundImage` reader, `newGame`'s scene tables. |
 | 2026-12-09 | The point-shop leaf decoded `newGame`'s fork and corrected the scene numbers (6 = `SceneType.REST`, 3 = `SceneType.BATTLESETUP`), read the project tail words (this copy `+0x374` = 1, `+0x37C` = 0 → map branch) and named the stop at the map preparation (`0x418A50`, project map list `+0xA0`), so the member no longer refuses for an unnamed reason (test `srpg_scene_controller_new_game_names_the_branch_the_project_selects`). | The map record table and its preparation chain, the rest-scene branch, the `getSceneBackgroundImage` reader. |
 | 2026-12-09 | The map-list leaf decoded the list's carrier and record grammar: project `+0xA0` is a class-`0x190` `loadDataList` (`0x494CE0` → `0x48F120`, container `0x45D7C0`, record factory case `0x48D7D7` = `0x320` bytes / ctor `0x47F270` / vtable `0x4E1350`, record loader `0x47FA80`: index `+8`, width `+0x20`, height `+0x24`, name `+0x18`, the two `w*h*4` arrays and the six sub-lists), and corrected the `0x494460` cell table to sub-block offsets (its `+0xA0` is project `+0x298`, not the map list). Two scans of this copy's 21,919,990-byte section find no class-`0x190` run (639 count-shaped starts, longest 6 records; 464 prefix-shaped sites, longest id chain 3, all event data), so the count is unread, not zero, and `BaseData.getMapList` fails by name (`P2A-MAP count=unread`, test `srpg_base_data_map_list_refuses_by_name`). | The `0x45CCC0`/`0x45CE5A` framing walk that addresses the project block, the class-`0` loader `0x475940`, the `0xCE` record `0x482690`, the lazy tables `0x480260`/`0x480370`. |
+| 2026-12-10 | The framing-walk leaf decoded the block's address: `reader+0x60` is container header `+0x14` (`0x45C84C..0x45C856`), so the project block starts at the section's hand-off cursor and the map list is the first list there — `0x14`, count **169**, record 1 index `149`, `20x15`, name `新規マップ`, sub-lists `3/0/0/1/0/2` (`src/map_list.rs`, `P2A-MAP count=169 walked=0`; retail test `srpg_map_list_real_copy_measures_the_count`). The walk stops at the class-`0` placement records. | The class-`0` loader `0x475940` and its `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/`0x9CC` lists, the lazy tables `0x480260`/`0x480370`, the rest-scene branch. |
+
+## SATD-srpgstudio-map-list
+
+**Scope and current location.** [`map_list`](src/map_list.rs) and the
+`getMapList` member of [`base_data`](src/script_js.rs). The affected behaviour is
+`SceneController.newGame`'s map branch (`0x418A50` → `0x45A730` over project
+`+0xA0`) and `singleton-rendercontrol.js`'s `list.getDataFromId(mapId)`.
+
+**What is measured.** The project block starts at the data section's hand-off
+cursor, and the map list is the first list there: count **169**, record 1 index
+`149`, `20x15`, region count `5`, name `新規マップ`, empty description,
+sub-lists `3/0/0/1/0/2`. The class-`0x196` (`0x47DD70`: index + one text) and
+class-`0xCE` (`0x482690`: two words, two texts, one word) sub-lists walk.
+
+**Remaining work.** The class-`0` placement record `0x475940` (vtable `0x4E1800`
+slot 2) reads a `0x50`-byte block, `0x28`/`8`-byte skips, the `0x429`/`0x46B`
+gated words and two texts, then its own `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/
+`0x9CC` lists; record 1's first class-`0` list carries one record, so the walk
+cannot pass it. `MapList::records` therefore reports `0` and `MapList::stop`
+names the loader.
+
+**Closure evidence.** Decode `0x475940` and its six lists, confirm the 169-record
+walk reaches the declared count (`map_list_walked=169`), answer `getMapList` with
+real records and let `newGame` read start map `1`; delete this entry then.
 
 ## SATD-srpgstudio-meta-session-tables
 

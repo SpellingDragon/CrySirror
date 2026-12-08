@@ -272,6 +272,10 @@ struct Session {
     /// `root.queryUI` searches, or the reason they could not be decoded;
     /// `None` until the data section is read.
     project_graphics: Option<std::result::Result<ProjectGraphics, String>>,
+    /// The project map list `BaseData.getMapList` answers from (project `+0xA0`,
+    /// class `0x190`), or the reason its walk stopped; `None` until the data
+    /// section is read.
+    map_list: Option<std::result::Result<crate::map_list::MapList, String>>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,
     /// `[0x502FB4]+0x56F8C -> +0xA4`: the event background state.
@@ -316,6 +320,7 @@ impl Session {
             project_config: None,
             project_ui: None,
             project_graphics: None,
+            map_list: None,
             exit_code: 0,
             background: 0,
             chain_slots: 0,
@@ -743,6 +748,43 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().project_graphics = Some(project_graphics);
+        // The project map list (`project+0xA0`, class 0x190) the start-map
+        // install reads through `0x45A730`. The list starts at the section's own
+        // hand-off cursor; the record walk stops at the class-0 placement
+        // records, so the count is measured and the table is not yet.
+        let map_list = match crate::map_list::decode(&section, header.tag) {
+            Ok(list) => {
+                match (&list.records.first(), &list.stop) {
+                    (Some(first), _) => log::info!(
+                        "srpgstudio: project map list at {:#x}: {} record(s), {} walked; first \
+                         index {} {}x{} {:?}",
+                        list.at,
+                        list.count,
+                        list.records.len(),
+                        first.index,
+                        first.width,
+                        first.height,
+                        first.name
+                    ),
+                    (None, Some(stop)) => log::warn!(
+                        "srpgstudio: project map list at {:#x} declares {} record(s), none \
+                         walked: {stop}",
+                        list.at,
+                        list.count
+                    ),
+                    (None, None) => log::warn!(
+                        "srpgstudio: project map list at {:#x} declares 0 record(s)",
+                        list.at
+                    ),
+                }
+                Ok(list)
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the project map list is not decoded: {error:#}");
+                Err(format!("{error:#}"))
+            }
+        };
+        self.session.borrow_mut().map_list = Some(map_list);
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",
@@ -1527,7 +1569,8 @@ impl RootSurface {
         let layouts = session.layouts.as_ref().context(
             "srpgstudio: the data section carries no command layout the scan accepts",
         )?;
-        crate::script_js::base_data(&layouts.lists, ctx)
+        let map_list = session.map_list.as_ref();
+        crate::script_js::base_data(&layouts.lists, map_list, ctx)
     }
 }
 
