@@ -280,6 +280,7 @@ scene frame.
 | 2026-12-09 | The point-shop leaf decoded `newGame`'s fork and corrected the scene numbers (6 = `SceneType.REST`, 3 = `SceneType.BATTLESETUP`), read the project tail words (this copy `+0x374` = 1, `+0x37C` = 0 → map branch) and named the stop at the map preparation (`0x418A50`, project map list `+0xA0`), so the member no longer refuses for an unnamed reason (test `srpg_scene_controller_new_game_names_the_branch_the_project_selects`). | The map record table and its preparation chain, the rest-scene branch, the `getSceneBackgroundImage` reader. |
 | 2026-12-09 | The map-list leaf decoded the list's carrier and record grammar: project `+0xA0` is a class-`0x190` `loadDataList` (`0x494CE0` → `0x48F120`, container `0x45D7C0`, record factory case `0x48D7D7` = `0x320` bytes / ctor `0x47F270` / vtable `0x4E1350`, record loader `0x47FA80`: index `+8`, width `+0x20`, height `+0x24`, name `+0x18`, the two `w*h*4` arrays and the six sub-lists), and corrected the `0x494460` cell table to sub-block offsets (its `+0xA0` is project `+0x298`, not the map list). Two scans of this copy's 21,919,990-byte section find no class-`0x190` run (639 count-shaped starts, longest 6 records; 464 prefix-shaped sites, longest id chain 3, all event data), so the count is unread, not zero, and `BaseData.getMapList` fails by name (`P2A-MAP count=unread`, test `srpg_base_data_map_list_refuses_by_name`). | The `0x45CCC0`/`0x45CE5A` framing walk that addresses the project block, the class-`0` loader `0x475940`, the `0xCE` record `0x482690`, the lazy tables `0x480260`/`0x480370`. |
 | 2026-12-10 | The framing-walk leaf decoded the block's address: `reader+0x60` is container header `+0x14` (`0x45C84C..0x45C856`), so the project block starts at the section's hand-off cursor and the map list is the first list there — `0x14`, count **169**, record 1 index `149`, `20x15`, name `新規マップ`, sub-lists `3/0/0/1/0/2` (`src/map_list.rs`, `P2A-MAP count=169 walked=0`; retail test `srpg_map_list_real_copy_measures_the_count`). The walk stops at the class-`0` placement records. | The class-`0` loader `0x475940` and its `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/`0x9CC` lists, the lazy tables `0x480260`/`0x480370`, the rest-scene branch. |
+| 2026-12-10 | The scene-3 leaf closed this entry's controller scope: `newGame`'s map branch runs end to end (lookup → install → stack top 3 → `0x46EF50(3, -1)`), so the controller no longer stops and the `NewGame` path now stops inside the scene it enters (`SATD-srpgstudio-battle-setup`). The remaining controller work is the rest-scene branch and `getSceneBackgroundImage`. | The `getSceneBackgroundImage` reader, the rest-scene branch; the battle setup moved to `SATD-srpgstudio-battle-setup`. |
 
 ## SATD-srpgstudio-map-list
 
@@ -312,6 +313,55 @@ delete this entry then.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-10 | The continuation leaf read the `0x1F7` element (two words, not the command's three lists), the `0x515`/`2`/`0x57A`/`0x66`/`0x1F8` command bodies and the `0x1FB` element class, so the walk passes record 1's measured end `0x136C`, reads record 2's placement records and its map tail, and stops at `0x4FF6` on command type `0x44C` (`src/map_list.rs`; test `srpg_map_list_real_copy_walks_record_one`). | The `0x1F9`/`0x1FC` list classes, the command spans `0x44C`..`0x44F`, `0x4B0`..`0x4B3`, `0x5DC`..`0x5E0`, `0x640`..`0x648`, `0x6A5`, `0x708`, the records after the second, the map preparation chain `0x480260`/`0x480370`/`0x47F270`/`0x418E00`. |
+| 2026-12-10 | The 169-record leaf finished the walk in Rust (all 169 to `0xB91FEE`, one FNV-1a digest over index/size/regions/end/name) and the scene-3 leaf ran the member end to end: `newGame` answers `undefined`, `0x45A730` looks up record `+8` index `1` (`25x18`, `OP`, end `0x4587AC`), `0x418E00` installs it into `Session::installed_map`, the stack resets to top 3 and `0x46EF50(3, -1)` runs `ScriptCall_Enter(3, -1)` after the frame's `Move`; `diagnostics` reports `scene=3`/`installed_map` (retail test `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup`). `MapList::records` is now the whole list and `getMapList`/`getDataFromId` answer from it. | This entry's walk scope is closed; the remaining `newGame` work is the scene the map enters, registered as `SATD-srpgstudio-battle-setup`. The rest-scene branch (`+0x37C` non-zero) and the `getSceneBackgroundImage` reader stay open. |
+
+## SATD-srpgstudio-battle-setup
+
+**Scope and current location.** [`script_js::game_session`](src/script_js.rs)
+(`session.getCurrentMapInfo` and the map-info object) and
+[`adapter::drain_new_game`](src/adapter.rs) after the scene push. The affected
+behaviour is everything `SceneType.BATTLESETUP` reads and draws between
+`ScriptCall_Enter(3, -1)` and its first committed frame.
+
+**What is measured.** The entry runs and the stop is its first member:
+`IScriptMapInfo.getMapWidth` (`singleton\singleton-currentmap.js:12`), with the
+record's own facts in the refusal (`+8` index `1`, `25x18`, `OP`, end
+`0x4587AC`). The frame's whole drawing is `session.drawMapSet(0, 0)` /
+`drawMapGrid` (layer 0), `session.drawUnitSet` (layer 1) and
+`root.drawAsyncEventData` (layer 1); the port answers the first three as
+declared no-draw members and the last with no output, so a completed entry
+still commits an empty visual set.
+
+**Remaining work.** Four tables, in the order the entry meets them:
+
+1. the map object's script interface (`IScriptMapInfo`) — the object is the
+   class-`0x190` record (ctor `0x47F270`, vtable `0x4E1350`) whose `+0x20`/
+   `+0x24` are its dimensions (`0x445B50` bounds an index by
+   `[+0x24]*[+0x20]` and indexes a `0x24`-byte element array), and both member
+   names are in the `MyScriptLib` typelib resource (`getMapWidth` `0x560A60`,
+   `isBattleSetupScreenDisplayable` `0x560E20`). The wrapper that dispatches
+   them is unidentified; the typed-property accessors at `0x445C43`/`0x445C93`/
+   `0x445F93` are not it.
+2. the map chip draw path behind `drawMapSet`/`drawMapGrid`/`drawUnitSet`,
+   including the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`,
+   walked and discarded) and the chip asset set in the pool.
+3. the session's unit/player tables (`setStartEndType`, `setMapBoundaryValue`,
+   `getOpeningEventList`, `joinGuestUnit`, and `PlayerList`/`SortieSetting`
+   behind `FilterControl.getAliveListArray`).
+4. the screen effect's drawing behind `0x426810` (`setEffectAllRange(true)` →
+   alpha 255 / range `ALL`), which ADR 0105 leaves without a `Visual` variant.
+
+**Closure evidence.** Answer the map-info members from the object's own cells,
+draw the map chips and units through shared capabilities, decode the
+session's unit/player tables, and draw the screen effect through the shared
+fill path (as `fillRange` already is); then the `BEFORESETUP` frame commits and
+the command list (`setupcommand_title`, `CommandLayoutType.BATTLESETUP`)
+follows once `OpeningEventFlowEntry` completes. Delete this entry when the
+stock `NewGame` commits a battle-setup frame.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-10 | Registered while the scene-3 leaf pinned the driver chain: `newGame` → install → stack top 3 → `ScriptCall_Enter(3, -1)` after the frame's `Move`, observable through `diagnostics.scene`/`installed_map`; the entry stops at `IScriptMapInfo.getMapWidth` and the first frame's drawing is three declared no-draw members plus the screen effect. | The four tables above; the `CommandLayoutType.BATTLESETUP` list behind the command labels. |
 
 ## SATD-srpgstudio-meta-session-tables
 

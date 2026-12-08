@@ -2598,3 +2598,147 @@ lazy `+0x30C`/`+0x308` caches `0x45A730` builds) stays unread.
 The map object's script interface, the session's unit/player tables, the map
 chip graphics, the map-preparation caches and the rest-scene branch
 (`SATD-srpgstudio-scene-table`).
+
+## The battle-setup entry: the driver chain, the first frame, and the text surface
+
+Appended by the scene-3 leaf. Same copy (`game.exe` 1.316), same read-only
+static rule. Addresses are virtual addresses (image base `0x400000`). This
+section closes the driver-chain question the previous leaf left open, records
+where the battle setup stops, and lists the tables the first drawn frame needs
+before anything can be committed.
+
+### The driver chain is pinned, not inferred
+
+`SceneController.newGame`'s map branch runs entirely inside the title's
+`ScriptCall_Move`, which a JS native cannot re-enter, so the driver drains the
+request after that move (`src/adapter.rs` `drain_new_game`). The order it
+performs is the native order: the `0x45A730` lookup, the `0x418E00` install
+into `session+0x250+0x3C`/`+0x40`, the stack reset to top 3 (`0x449B60`, count
+1) and `0x46EF50(3, -1)` → `ScriptCall_Enter(3, -1)`.
+
+Both facts the driver leaves behind are readable without a log line, so a
+driver that pushed the scene without the install (or the reverse) cannot pass:
+`VmAdapter::diagnostics` reports `scene` (the stack's top type, `-1` as no
+command), `scene_command` and `installed_map` (`index`, `width`, `height`,
+`name`, `end`).
+
+### The stop is the map object's script interface
+
+`ScriptCall_Enter(3, -1)` → `SceneManager.enterSceneManagerCycle(3)` →
+`BattleSetupScene.setSceneData` → `SceneManager.resetCurrentMap` →
+`session.getCurrentMapInfo()` → `CurrentMap.prepareMap`
+(`singleton\singleton-currentmap.js:8`) → `mapInfo.getMapWidth()`
+(`:12/13`). The port answers a map-info object whose every member fails by
+name; the retail run therefore stops with
+
+```
+srpgstudio: ScriptCall_Enter failed: ... srpgstudio: IScriptMapInfo.getMapWidth
+is Open (SATD-srpgstudio-scene-table); the installed start map is record index 1
+(25x18, name "OP", region count 0, sub-lists [4, 4, 1, 1, 0, 0], end 0x4587ac) ...
+```
+
+Past that member the entry reads `getMapHeight` (same site), then finishes
+`prepareMap`: `prepareDivisionAreaArray` (pure JS, `getCol`/`getRow` from
+`root.getGameAreaWidth`/`Height`), `MapLayer.prepareMapLayer`
+(`UnitCounter`/`UnitRangePanel`/`MapChipLight`/`MarkingPanel`), then
+`MouseControl.prepareMouseControl` and `_checkMapBoundaryValue(true)` →
+`session.setMapBoundaryValue(1)` when `DataConfig.isMapEdgePassable()` is
+false. `_completeSceneMemberData` (`scene\scene-battlesetup.js:124`) then reads
+`SceneController.isActivatedFromSaveFile`, calls
+`session.setStartEndType`, builds `SetupEdit`/`MapEdit` and the two
+`StraightFlow`s, and `enterStraightFlow` enters `OpeningEventFlowEntry`, which
+asks `root.isOpeningEventSkip`, `SceneManager.getActiveScene()
+.getSortieSetting().startSortieSetting(true)` (→ `FilterControl
+.getAliveListArray` → the player lists), `RetryControl.register` and
+`session.getOpeningEventList()`.
+
+### Why no battle-setup frame can be committed yet
+
+`ScriptCall_Draw` (`executive\executive-scriptcall.js:114`) runs layer 0 and
+layer 1 per frame. For scene 3 the first frame's whole drawing is:
+
+| Layer | Call | What it draws natively | Port state |
+| --- | --- | --- | --- |
+| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid` when the system setting is on) | the visible map chips through the layer's scroll/cursor state | `drawMapSet`/`drawMapGrid` are declared no-draw members (`session_draw_no_map`): the native drawing is not decoded |
+| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light | `drawUnitSet` is a declared no-draw member; the marking/range panels need the unit tables |
+| 1 | `root.drawAsyncEventData` (`0x426810`) | the screen effect and the async event list | `Handled` with no output (ADR 0105: the fade has no `Visual` variant) |
+
+`BattleSetupScene.setSceneData` calls `SceneManager.setEffectAllRange(true)`
+before any of this, which is `root.getScreenEffect().setAlpha(255)` +
+`.setRange(EffectRangeType.ALL)` (`executive\executive-scenemanager.js:135`).
+The port stores both and draws nothing, so even a completed entry would commit
+an empty visual set (`DrawState::commit` → no command → `WaitForInput`).
+
+The tables in front of a drawn frame, named:
+
+| Table | Evidence | Members the entry/frame reads |
+| --- | --- | --- |
+| The map object's script interface (`IScriptMapInfo`) | record class `0x190`, ctor `0x47F270`, vtable `0x4E1350`; the interface wrapper is unidentified | `getMapWidth`, `getMapHeight`, `isBattleSetupScreenDisplayable`, `isMapScroll`, `getId`, `getName`, `getForceSortieCount` (+ the unit sites' `getShopDataList`, `getLocalSwitchTable`, `getSortieMaxCount`) |
+| The map chip draw path | `session.drawMapSet`/`drawMapGrid`/`drawUnitSet` (`0x428...` handlers unread); the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`) are walked and discarded, and the chip asset set lives in the pool | the layer's scroll origin, the chip index per cell, the chip graphics |
+| The session's unit/player tables | the session interface built at `0x409F3F` | `setStartEndType`, `setMapBoundaryValue`, `getOpeningEventList`, `joinGuestUnit`, `PlayerList`/`SortieSetting` behind `FilterControl` |
+| The screen effect's drawing | `setEffectAllRange(true)` → alpha 255 / range `ALL`; the drawing sits in `0x426810` | the effect colour, its range, the per-frame fill |
+
+Two measurements for the next leaf:
+
+- The map object's own `+0x20`/`+0x24` are its dimensions, not only the record
+  stream's fields: `0x445B50` reads `[0x502FB4]+0x264` (the current map), bounds
+  an index by `[+0x24] * [+0x20]` (`imul ecx, dword ptr [eax+0x20]`) and then
+  indexes a `0x24`-byte element array at `[+4]` → `[+4]` by `index*0x24`. So a
+  `getMapWidth` that answers anything but that cell would disagree with the
+  engine's own bound check.
+- The three "field getter" sites near it (`0x445C43`, `0x445C93`, `0x445F93`)
+  are **not** map getters: each sits inside a function that switches on
+  `[ecx+0x10]` (a type word) and then reads `[ecx+4]`, `[ecx+8]` or `[ecx+0xC]`
+  (a variant's three payloads) into an out-pointer. They are the shared
+  typed-property accessor family.
+- Both member names are in the resource type library `MyScriptLib`: the ANSI
+  strings `getMapWidth` (`0x560A60`) and `isBattleSetupScreenDisplayable`
+  (`0x560E20`) sit in `.rsrc`, so the interface's member order can be read from
+  the typelib resource instead of by chasing code.
+
+### The text surface a translation layer can bind to
+
+`tests/project.rs` `srpg_project_text_surface_real_copy_lists_keys` reads the
+same section the port's decode reads, so these keys name stored fields:
+
+| Key family | Source | This copy |
+| --- | --- | --- |
+| `srpgstudio:data.dts#project:window_title` | `+0x2D8` (`getWindowTitle`, `0x428EA0`) | 1 of the 6 project texts |
+| `srpgstudio:data.dts#project:game_title` | `+0x2DC` (`getGameTitle`, `0x428F50`) | `+0x2E0` `staff_roll_string` (`getStaffRollString`, `0x4290B0`) |
+| `srpgstudio:data.dts#project:staff_roll_string` | `+0x2E0` | |
+| `srpgstudio:data.dts#project:other_text_0..2` | `+0x2E4..+0x2EC` | no getter was read, so nothing draws them yet |
+| `srpgstudio:data.dts#textui:<key>` | text-UI record `+0x0C` (display) / `+0x10` (key), loader `0x4816C0` | 42 records, 356 characters of display text |
+| `srpgstudio:data.dts#ui:<key>` | UI record display/key | 30 records |
+
+Reachability: `root.queryTextUI(key)`/`root.queryUI(key)` resolve by name from
+the same decoded tables, and the title path already answers its own keys. The
+battle setup's command list asks for `setupcommand_title`
+(`scene\scene-battlesetup.js`), which resolves on this copy, but the list is
+only drawn once the entry above completes. `SetupCommand` mixes
+`CommandLayoutType.BATTLESETUP` through `CommandMixer.mixCommand`, so that
+layout list is the next text source behind the command labels.
+
+### Behaviour evidence
+
+- Retail: `tests/title.rs`
+  `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup` —
+  two Enter presses, stop at `ScriptCall_Enter` /
+  `IScriptMapInfo.getMapWidth`, `battle_setup_scene=3`,
+  `battle_setup_installed_map={"index":1,"width":25,"height":18,"name":"OP"}`.
+- Retail: `srpg_title_real_copy_enter_draws_the_transition_fill` keeps
+  `title_enter_frames=91` and the 26-step fill ramp.
+- Retail: `srpg_project_text_surface_real_copy_lists_keys` —
+  `textui_records=42`, `ui_records=30`, `project_text_chars=41`,
+  `textui_chars=356`, `setupcommand_title` and `sortie_panel` resolve.
+- Synthetic: `tests/host_api.rs`
+  `srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads` — the
+  eight member names the entry and its frames read (plus one unlisted name)
+  each refuse through the same trap and name the record.
+
+### What stays open
+
+The map object's script interface, the map chip draw path, the session's
+unit/player tables and the screen effect's drawing
+(`SATD-srpgstudio-battle-setup`). The rest-scene branch, the map-preparation
+caches `0x480260`/`0x480370` and the `getSceneBackgroundImage` reader stay as
+recorded.
