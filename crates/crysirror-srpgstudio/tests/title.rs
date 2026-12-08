@@ -1183,3 +1183,113 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
     }
     Ok(())
 }
+
+/// The Enter continuation ends in `SceneController.newGame`'s start-map branch:
+/// `0x418A50` looks project `+0x374` up in the project map list, `0x418E00`
+/// installs the record, the stack resets to `SceneType.BATTLESETUP` (3) and
+/// `0x46EF50(3, -1)` runs `ScriptCall_Enter(3, -1)`.
+///
+/// The two facts the driver leaves behind are observable without a log line:
+/// the scene stack's top is 3 and `Session::installed_map` carries the retail
+/// record (`+8` index 1, `25x18`, name `OP`). The entry then stops at the map
+/// object's script interface, which is not decoded, so the run names that
+/// member instead of drawing a battle-setup frame from invented fields.
+#[test]
+fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        anyhow::bail!(
+            "SRPG_CENSUS_GAME is not set; the newGame continuation needs the retail copy and \
+             this run must not report green without it"
+        );
+    };
+    let dir = PathBuf::from(dir);
+    let mut vm = Factory
+        .create(ClientId(1), &spec(&dir))
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    let mut host = TitleHost::default().with_image_upload();
+    let mut last = Ok(VmYield::WaitForInput);
+    for _ in 0..512 {
+        last = vm
+            .step(&mut host, empty_input(), 64)
+            .map_err(|error| anyhow::anyhow!("{error:?}"));
+        match &last {
+            Ok(VmYield::WaitForInput) => break,
+            Ok(_) => host.clock += 16,
+            Err(_) => break,
+        }
+    }
+    if let Err(error) = &last {
+        anyhow::bail!("the retail title path stops before the Enter press: {error}");
+    }
+    // The same two Enter presses the transition-fill test drives: the first
+    // ends the demo straight flow, the second opens the default entry.
+    let mut press = empty_input();
+    press.buttons_down = buttons::ENTER;
+    press.buttons_pressed = buttons::ENTER;
+    let mut stop: Option<String> = None;
+    for index in 0..64 {
+        let input = if index == 0 { press } else { empty_input() };
+        match vm.step(&mut host, input, 64) {
+            Ok(_) => host.clock += 16,
+            Err(error) => {
+                stop = Some(format!("{error:#}"));
+                break;
+            }
+        }
+    }
+    let mut held = empty_input();
+    held.buttons_down = buttons::ENTER;
+    for _ in 0..600 {
+        if stop.is_some() {
+            break;
+        }
+        match vm.step(&mut host, held, 64) {
+            Ok(_) => host.clock += 16,
+            Err(error) => {
+                stop = Some(format!("{error:#}"));
+                break;
+            }
+        }
+    }
+    let stop = stop.expect("the retail entry stops at the undecoded map interface");
+    let first = stop.lines().next().unwrap_or("");
+    println!("battle_setup_stop={first}");
+    anyhow::ensure!(
+        stop.contains("ScriptCall_Enter"),
+        "the stop is the BATTLESETUP entry: {first}"
+    );
+    anyhow::ensure!(
+        stop.contains("IScriptMapInfo.getMapWidth"),
+        "the BATTLESETUP first frame names the map interface it misses: {first}"
+    );
+
+    let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
+    println!("battle_setup_scene={}", diagnostics["scene"]);
+    println!("battle_setup_installed_map={}", diagnostics["installed_map"]);
+    anyhow::ensure!(
+        diagnostics["scene"].as_i64() == Some(i64::from(
+            crysirror_srpgstudio::scene::BATTLE_SETUP_SCENE
+        )),
+        "the driver left the scene stack on BATTLESETUP: {}",
+        diagnostics["scene"]
+    );
+    anyhow::ensure!(
+        diagnostics["scene_command"].as_i64() == Some(-1),
+        "the pushed record runs no command (`ScriptCall_Enter`'s -1): {}",
+        diagnostics["scene_command"]
+    );
+    let map = &diagnostics["installed_map"];
+    anyhow::ensure!(
+        map["index"].as_u64() == Some(1),
+        "the installed start map is record +8 index 1: {map}"
+    );
+    anyhow::ensure!(
+        (map["width"].as_u64(), map["height"].as_u64()) == (Some(25), Some(18)),
+        "the installed start map is the retail 25x18 record: {map}"
+    );
+    anyhow::ensure!(
+        map["name"].as_str() == Some("OP"),
+        "the installed start map is the retail OP record: {map}"
+    );
+    Ok(())
+}

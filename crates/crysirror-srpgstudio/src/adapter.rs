@@ -1138,6 +1138,28 @@ impl VmAdapter for SrpgVm {
             .events
             .as_ref()
             .and_then(|machine| machine.commands().first());
+        // The scene stack's top and the installed start map are the two facts
+        // `SceneController.newGame` leaves behind (`0x418E00` installs the map,
+        // then the stack resets to type 3). A driver that pushed the scene
+        // without the install, or the reverse, is visible here without reading
+        // a log line.
+        let (scene, scene_command, installed_map) = {
+            let session = self.session.borrow();
+            let target = scene::frame_target(&session.scenes);
+            (
+                target.map(|(scene_type, _)| scene_type),
+                target.map(|(_, command_type)| command_type),
+                session.installed_map.as_ref().map(|record| {
+                    serde_json::json!({
+                        "index": record.index,
+                        "width": record.width,
+                        "height": record.height,
+                        "name": record.name,
+                        "end": record.end,
+                    })
+                }),
+            )
+        };
         let value = serde_json::json!({
             "engine": ENGINE_ID,
             "client": self.client.0,
@@ -1162,7 +1184,9 @@ impl VmAdapter for SrpgVm {
             "event_commands": self.events.as_ref().map_or(0, |machine| machine.commands().len()),
             "event_frames": self.events.as_ref().map_or(0, Machine::frames),
             "event_done": self.events.as_ref().map_or(true, Machine::finished),
-            "scene": self.session.borrow().current_scene(),
+            "scene": scene.unwrap_or(0),
+            "scene_command": scene_command,
+            "installed_map": installed_map,
             "scene_entered": self.scene_entered,
             "draw_commits": self.draw.borrow().commits(),
             "draw_visuals": self.draw.borrow().visuals().len(),
@@ -1243,7 +1267,6 @@ impl RootDispatch for RootSurface {
         _args: &[JsValue],
         ctx: &mut ScriptContext,
     ) -> Option<Result<JsValue>> {
-        eprintln!("P2A-TRACE root object {member}");
         match member {
             "getEventCommandObject" => Some(self.event_command(ctx)),
             "getGraphicsManager" => Some(self.graphics_manager(ctx)),

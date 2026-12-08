@@ -595,28 +595,24 @@ pub fn screen_effect(ctx: &mut Context) -> Result<JsValue> {
 
 fn screen_set_alpha(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let alpha = number_arg(args, 0, "ScreenEffect.setAlpha", ctx)?;
-    eprintln!("P2A-TRACE setAlpha({alpha})");
     SCREEN_EFFECT.with(|slot| slot.borrow_mut().0 = alpha);
     Ok(JsValue::undefined())
 }
 
 fn screen_set_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let range = number_arg(args, 0, "ScreenEffect.setRange", ctx)?;
-    eprintln!("P2A-TRACE setRange({range})");
     SCREEN_EFFECT.with(|slot| slot.borrow_mut().1 = range);
     Ok(JsValue::undefined())
 }
 
 /// `SceneManager.isScreenFilled` compares the answer with 255.
 fn screen_get_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    eprintln!("P2A-TRACE getAlpha");
     Ok(JsValue::from(SCREEN_EFFECT.with(|slot| slot.borrow().0)))
 }
 
 /// `SystemTransition.initialize` requests the fade colour (`0x4265xx`).
 fn screen_set_color(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let color = number_arg(args, 0, "ScreenEffect.setColor", ctx)?;
-    eprintln!("P2A-TRACE setColor({color})");
     SCREEN_EFFECT.with(|slot| slot.borrow_mut().2 = color);
     Ok(JsValue::undefined())
 }
