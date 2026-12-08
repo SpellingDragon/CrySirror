@@ -56,6 +56,7 @@ use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, TextRun, Vis
 use crysirror_core::vm::VmYield;
 use crysirror_lua::value::Key;
 use crysirror_lua::{Dialect, Lua, Value};
+use crysirror_resource::Archive;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -847,6 +848,39 @@ pub struct MessageLayoutSpec {
     pub word_parts: Option<String>,
 }
 
+/// `glyph` tag fields (handler RVA 0x164000), one record per message
+/// container.
+///
+/// The native handler stores the record in the map at `[engine+0x35dc]`, keyed
+/// by the current container selection `[engine+0x3450]` (the same string
+/// `chgmsg` keeps), and reads exactly seven literals: `layer` (0x7de98c),
+/// `left` (0x7d8008), `top` (0x7d8010), `rplayer` (0x7de994), `rpleft`
+/// (0x7de99c), `rptop` (0x7de9a4) and `homing` (0x7de9ac). It draws nothing
+/// itself: the record is the state a per-frame path reads to place the
+/// pointer glyph and its rollover target. That tick is not established, so
+/// the record is the whole contract here.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GlyphRecord {
+    /// `layer` was present on the last call (`[record+5]`); `glyph` without
+    /// `layer` is the framework's `glyph_del` and clears it
+    /// (`system/extend/adv_mw.lua:187,200`).
+    pub enabled: bool,
+    /// `layer` attribute copied into the record (`[record+8]`).
+    pub layer: String,
+    /// `left`/`top`: `atoi` (0x6cbcef) target of the pointer glyph.
+    pub left: Option<i32>,
+    pub top: Option<i32>,
+    /// `rplayer`: the rollover layer the glyph homes to.
+    pub rplayer: Option<String>,
+    /// `rpleft`/`rptop`: that layer's `atoi` target.
+    pub rpleft: Option<i32>,
+    pub rptop: Option<i32>,
+    /// `homing`: the native compares the string against the literal `"0"`
+    /// (0x164952) and stores `value != "0"` (`[record+4]`); `init.glyph`'s
+    /// third slot is `0` (`system/csv_windows.tbl:72`).
+    pub homing: bool,
+}
+
 /// Worker preparation stage of one audio request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
@@ -1229,6 +1263,12 @@ pub struct Machine {
     /// Native layer nodes keyed by the exact `id` string (the native tree
     /// key). `handle` on the node is the shared scene handle.
     layers: BTreeMap<String, Layer>,
+    /// Layer image names the pack does not hold, as `lyc` resolved them
+    /// (`image/bg/white` for the retail `game_start` mask). The native
+    /// handler builds the layer without testing the entry, so the node stays
+    /// image-less; the names are kept for diagnostics instead of failing the
+    /// script (`SATD-artemis-image-pack-paths`).
+    image_misses: BTreeSet<String>,
     /// Next adapter-allocated scene handle for a path-keyed node. Integer ids
     /// keep their `atoi` bits; the allocator starts in the negative half so
     /// the sample's small positive ids cannot collide.
@@ -1253,6 +1293,9 @@ pub struct Machine {
     backlog_transitions: BacklogTransitions,
     /// Layout specs per message-container id (`prohibit`/`indent`/`wordparts`).
     message_layouts: BTreeMap<String, MessageLayoutSpec>,
+    /// `glyph` records per message-container id (`[engine+0x35dc]` keyed by
+    /// the selection `[engine+0x3450]`, handler RVA 0x164000).
+    glyphs: BTreeMap<String, GlyphRecord>,
     /// Boot-path flag state written by the native mode tags.
     flags: TagFlags,
     /// One record per `seton*` registration, keyed by event and its selector.
@@ -1347,6 +1390,7 @@ impl Machine {
             bindings,
             frames: vec![frame],
             layers: BTreeMap::new(),
+            image_misses: BTreeSet::new(),
             next_layer_handle: 0x8000_0000,
             next_layer_z: 2_000,
             ruby: None,
@@ -1356,6 +1400,7 @@ impl Machine {
             message_transitions: BTreeMap::new(),
             backlog_transitions: BacklogTransitions::default(),
             message_layouts: BTreeMap::new(),
+            glyphs: BTreeMap::new(),
             flags: TagFlags::default(),
             callbacks: BTreeMap::new(),
             layer_events: BTreeMap::new(),
@@ -1461,6 +1506,28 @@ impl Machine {
     /// `prohibit`/`indent`/`wordparts`.
     pub fn message_layouts(&self) -> &BTreeMap<String, MessageLayoutSpec> {
         &self.message_layouts
+    }
+
+    /// The `glyph` record of one message container, if a call wrote one.
+    ///
+    /// The key is the container selection `[engine+0x3450]` the `glyph` call
+    /// ran under; an empty string is the no-container state
+    /// (`SATD-artemis-message-text`).
+    pub fn glyph(&self, container: &str) -> Option<&GlyphRecord> {
+        self.glyphs.get(container)
+    }
+
+    /// Every `glyph` record, keyed by container selection.
+    pub fn glyphs(&self) -> &BTreeMap<String, GlyphRecord> {
+        &self.glyphs
+    }
+
+    /// Layer image names the pack does not hold, as `lyc` resolved them.
+    ///
+    /// The native layer node exists with an empty sheet for these names; the
+    /// list is what keeps the miss visible without stopping the stream.
+    pub fn image_misses(&self) -> &BTreeSet<String> {
+        &self.image_misses
     }
 
     /// One `seton*` registration record by event and selector.
@@ -2263,6 +2330,12 @@ impl Machine {
                 self.select_message_layer(&tag)?;
                 Ok(None)
             }
+            // The pointer-glyph record: seven literals, one per-container
+            // record, no draw path in the handler (0x164000).
+            "glyph" => {
+                self.record_glyph(&tag)?;
+                Ok(None)
+            }
             "caption" => {
                 self.set_caption(host, &tag)?;
                 Ok(None)
@@ -2470,34 +2543,44 @@ impl Machine {
         }
     }
 
-    /// Opens one layer image entry with the native extension rule.
+    /// The names one layer image may carry under the native extension rule.
     ///
     /// The framework passes the image stem without an extension (`lyc
     /// file=":bg/bg99a"` resolves to `image/bg/bg99a`), and the native image
     /// manager appends the platform extension from `system/csv_windows.tbl`
     /// (`rule_ext` `.png`) — the same rule `e:bindSurface` applies. The pack
     /// stores the full name (`image/bg/bg99a.png`).
-    fn open_layer_image(&self, tag: &Tag, file: &str) -> Result<(String, Vec<u8>)> {
+    fn layer_image_candidates(file: &str) -> Vec<String> {
         let mut candidates = vec![file.to_string()];
         if !file.contains('.') {
             candidates.push(format!("{file}.png"));
         }
-        for candidate in &candidates {
-            if let Ok(bytes) = self.pack.open(candidate) {
-                return Ok((candidate.clone(), bytes));
+        candidates
+    }
+
+    /// Opens one layer image entry, if the pack publishes it.
+    ///
+    /// A miss is not a script error. The native handler (RVA 0x166f90) hands
+    /// the name to the image manager and inserts the layer tree node
+    /// (vtable `+0xb4`) without testing whether the entry exists; its only
+    /// "file not found" report (`0x3dea24` pushed at 0x16759f) belongs to the
+    /// arm with no `file` attribute (the solid-`color` layer). The retail
+    /// `game_start` itself queues `lyc id="1" file=":bg/white"`
+    /// (`system/ui.asb:357`) and no volume carries such an entry, so the
+    /// retail build runs this miss and the stream continues. The caller keeps
+    /// the node image-less and names the miss.
+    fn open_layer_image(&self, file: &str) -> Result<Option<(String, Vec<u8>)>> {
+        for candidate in Self::layer_image_candidates(file) {
+            if self.pack.resolve(&candidate).is_none() {
+                continue;
             }
+            let bytes = self
+                .pack
+                .open(&candidate)
+                .with_context(|| format!("tag `lyc` image `{candidate}`"))?;
+            return Ok(Some((candidate, bytes)));
         }
-        bail!(
-            "{}: tag `{}`: the pack holds no {}; the native image manager appends \
-             the platform extension (`rule_ext` `.png`, `system/csv_windows.tbl`)",
-            tag.origin(),
-            tag.name,
-            candidates
-                .iter()
-                .map(|candidate| format!("`{candidate}`"))
-                .collect::<Vec<_>>()
-                .join(" or ")
-        )
+        Ok(None)
     }
 
     fn create_layer(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
@@ -2522,11 +2605,41 @@ impl Machine {
         let id = tag.required_attr("id")?.into_owned();
         let handle = self.layer_handle(tag, &id)?;
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
-        let (file, bytes) = self.open_layer_image(tag, &file)?;
+        let z = self.layer_z(&id);
+        let Some((file, bytes)) = self.open_layer_image(&file)? else {
+            // The native node exists with an empty sheet: nothing is drawn,
+            // and later `lyprop`/`lydel` still address the id. The miss keeps
+            // its name in `image_misses` and in the engine log.
+            self.image_misses.insert(file.clone());
+            log::warn!(
+                target: "crysirror_artemis",
+                "{}: tag `lyc`: the pack holds no {}; the native handler (0x166f90) \
+                 inserts the layer without testing the entry, so the node stays \
+                 image-less. The framework's own white sheet is `system/csv_windows.tbl` \
+                 [\"white\"] = \":bg/bg99b\" (`image/bg/bg99b.png` is in the pack); the \
+                 retail ASB literal `:bg/white` is not rewritten by the scripts",
+                tag.origin(),
+                Self::layer_image_candidates(&file)
+                    .iter()
+                    .map(|candidate| format!("`{candidate}`"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            );
+            self.layers.insert(
+                id,
+                Layer {
+                    handle,
+                    z,
+                    node: None,
+                    properties: PropertySheet::default(),
+                    text: MessageText::default(),
+                },
+            );
+            return Ok(());
+        };
         let uploaded = host
             .upload_encoded_image(self.client, handle, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
-        let z = self.layer_z(&id);
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -3654,6 +3767,48 @@ impl Machine {
         }
         self.bindings
             .set_variable(host_map::MESSAGE_LAYER_VARIABLE, id.as_bytes());
+        Ok(())
+    }
+
+    /// Records one `glyph` call on the current message container (handler RVA
+    /// 0x164000).
+    ///
+    /// The native body reads seven literals and writes one record in the map
+    /// at `[engine+0x35dc]` keyed by the container selection
+    /// `[engine+0x3450]`: `layer` copies the name into the record and sets
+    /// its enabled byte, while `left`/`top`/`rplayer`/`rpleft`/`rptop`/
+    /// `homing` write the record's fields. A call without `layer` is the
+    /// framework's `glyph_del` and only clears that byte
+    /// (`system/extend/adv_mw.lua:199-201`). No draw path lives in the
+    /// handler; the per-frame pointer placement that reads the record stays
+    /// Open (`SATD-artemis-message-text`).
+    fn record_glyph(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["layer", "left", "top", "rplayer", "rpleft", "rptop", "homing"])?;
+        let key = self.message_layer.clone().unwrap_or_default();
+        let record = self.glyphs.entry(key).or_default();
+        record.enabled = tag.attr("layer").is_some();
+        if let Some(layer) = tag.attr("layer") {
+            record.layer = layer.to_string();
+        }
+        if let Some(left) = tag.attr("left") {
+            record.left = Some(atoi(&left));
+        }
+        if let Some(top) = tag.attr("top") {
+            record.top = Some(atoi(&top));
+        }
+        if let Some(rplayer) = tag.attr("rplayer") {
+            record.rplayer = Some(rplayer.to_string());
+        }
+        if let Some(rpleft) = tag.attr("rpleft") {
+            record.rpleft = Some(atoi(&rpleft));
+        }
+        if let Some(rptop) = tag.attr("rptop") {
+            record.rptop = Some(atoi(&rptop));
+        }
+        if let Some(homing) = tag.attr("homing") {
+            // 0x164952 compares the string against the literal `"0"`.
+            record.homing = homing != "0";
+        }
         Ok(())
     }
 
@@ -4964,6 +5119,7 @@ impl Machine {
             "frame": self.frame,
             "queued": self.bindings.queued().len(),
             "layers": self.layers.keys().cloned().collect::<Vec<_>>(),
+            "image_misses": self.image_misses.iter().cloned().collect::<Vec<_>>(),
             "pending_audio": self.pending_audio.len(),
             "fonts": self.fonts.keys().cloned().collect::<Vec<_>>(),
             "unlisted_methods": unlisted,

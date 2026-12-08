@@ -3118,6 +3118,68 @@ end\n\
     assert!(text.contains("outside 0..=255"), "{text}");
 }
 
+/// A `lyc` whose image the pack does not hold keeps the native empty node.
+///
+/// The native handler (RVA 0x166f90) hands the name to the image manager and
+/// inserts the tree node (vtable `+0xb4`) without testing whether the entry
+/// exists; its only "file not found" report (0x3dea24 pushed at 0x16759f)
+/// belongs to the arm with no `file` attribute. The retail `game_start`
+/// queues `lyc id="1" file=":bg/white"` (`system/ui.asb:357`) and no volume
+/// carries that name (`image/bg/` holds `bg00a`..`bg99b`), so the retail
+/// build runs the miss and the stream continues. The adapter keeps the node
+/// (later `lyprop`/`lydel` address it), draws nothing, and names the miss in
+/// `image_misses` and the diagnostics.
+#[test]
+fn artemis_lyc_missing_image_keeps_the_native_empty_node() {
+    let script = queued_boot(
+        "e:tag{\"lyc\", id=\"1\", file=\"image/bg/white\"}\n\
+         e:tag{\"lyc\", id=\"2\", file=\"image/bg/bg99b\"}",
+    );
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("image/bg/bg99b.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+
+    let missing = machine.image_misses();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(
+        missing.iter().any(|name| name == "image/bg/white"),
+        "the miss kept no name: {missing:?}"
+    );
+    assert!(
+        machine.layer_properties("1").is_some(),
+        "the miss dropped the native node"
+    );
+    let diag = diagnostics(&machine);
+    assert!(
+        diag.contains("\"image_misses\":[\"image/bg/white\"]"),
+        "diagnostics lost the named miss: {diag}"
+    );
+
+    // The platform extension still resolves (`rule_ext` `.png`), and the hit
+    // adds no miss.
+    assert!(
+        host.log.contains("upload_encoded_image.name:image/bg/bg99b.png"),
+        "{:?}",
+        host.log.calls()
+    );
+    assert_eq!(
+        host.log
+            .calls()
+            .iter()
+            .filter(|call| *call == "submit.PutVisual")
+            .count(),
+        1,
+        "the empty node was submitted: {:?}",
+        host.log.calls()
+    );
+}
+
 /// The native layer tree is keyed by the id string (`lyc` 0x166f90 hands the
 /// `id` bytes to the tree call at vtable `+0xb4`; `lydel` 0x167e80 walks the
 /// id path with 0x1dc890 and erases the nodes the walk collects). The flat
@@ -3537,6 +3599,66 @@ fn artemis_statusbar_is_the_native_noop_stub() {
     let mut host_b = fresh_host();
     let text = drain_to_stop(&mut machine, &mut host_b);
     assert!(text.contains("statusbar"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// `glyph` is the pointer-glyph record, not a text facility: the handler
+/// (RVA 0x164000) reads seven literals into one per-container record and
+/// draws nothing. The retail boot queues `e:tag{"glyph"}` from the framework's
+/// `glyph_del` (`system/extend/adv_mw.lua:200`), so the record starts as a
+/// cleared flag on the current selection `[engine+0x3450]`.
+#[test]
+fn artemis_glyph_records_the_container_glyph() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"glyph\", layer=\"1.80.glyph\", left=\"1043\", top=\"674\", \
+         rplayer=\"500.bt.1\", rpleft=\"10\", rptop=\"20\", homing=\"0\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let record = machine.glyph("m").expect("a glyph record for m");
+    assert!(record.enabled, "`layer` did not enable the record");
+    assert_eq!(record.layer, "1.80.glyph");
+    assert_eq!((record.left, record.top), (Some(1043), Some(674)));
+    assert_eq!(record.rplayer.as_deref(), Some("500.bt.1"));
+    assert_eq!((record.rpleft, record.rptop), (Some(10), Some(20)));
+    assert!(
+        !record.homing,
+        "`homing=\"0\"` is the literal the native compares (0x164952)"
+    );
+
+    // `e:tag{"glyph"}` is `glyph_del`: it clears the enabled byte and keeps
+    // the rest of the record. Any `homing` other than the literal `0` is true.
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"glyph\", layer=\"1.80.glyph\", homing=\"1\"}\n\
+         e:tag{\"glyph\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_b), "halted");
+    let record = machine.glyph("m").expect("a glyph record for m");
+    assert!(!record.enabled, "`glyph` without `layer` kept the flag");
+    assert_eq!(record.layer, "1.80.glyph", "the clear dropped the layer name");
+    assert!(record.homing, "`homing=\"1\"` is not the literal `0`");
+
+    // Before any `chgmsg` the native key `[engine+0x3450]` is empty.
+    let script = queued_boot("e:tag{\"glyph\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_c = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host_c), "halted");
+    assert!(
+        !machine.glyph("").expect("the empty-container record").enabled,
+        "the no-container `glyph_del` recorded nothing"
+    );
+
+    // The vocabulary is the handler's seven literals.
+    let script = queued_boot("e:tag{\"glyph\", file=\"x\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_d = fresh_host();
+    let text = drain_to_stop(&mut machine, &mut host_d);
+    assert!(text.contains("file=\"x\""), "{text}");
     assert!(text.contains("outside the accepted vocabulary"), "{text}");
 }
 
@@ -5549,6 +5671,39 @@ fn test_real_boot_title_button_answers_a_pointer() {
         next = "wait".to_string();
     }
     println!("title_click_stop={next_label}:{next_items}:{next}");
+    println!("title_click_image_misses={:?}", machine.image_misses());
+
+    // `game_start:98` queues `lyc id="1" file=":bg/white"` and no volume
+    // holds that name; the native handler inserts the layer without testing
+    // the entry, so the miss keeps its name and the stream moves on.
+    assert!(
+        machine
+            .image_misses()
+            .iter()
+            .any(|name| name == "image/bg/white"),
+        "`game_start` never reached the white mask: {:?}",
+        machine.image_misses()
+    );
+    assert!(
+        !next.contains("tag `lyc`: the pack holds no"),
+        "the white-mask stop is back: {next}"
+    );
+    // The click wait's own timer queues `glyph` and then `anime`
+    // (`system/extend/adv_mw.lua:187-194`); `glyph` is a per-container
+    // record now, so the named stop is the animation model.
+    assert!(
+        machine.glyphs().values().any(|record| !record.enabled),
+        "the click wait's `glyph_del` left no record: {:?}",
+        machine.glyphs()
+    );
+    assert!(
+        !next.contains("native tag `glyph` is Open"),
+        "the glyph stop is back: {next}"
+    );
+    assert!(
+        names_script_or_contract(&next),
+        "the next stop names neither a script location nor a contract: {next}"
+    );
 
     let after = snapshot(&root);
     assert_eq!(before, after, "the probe changed the game directory");

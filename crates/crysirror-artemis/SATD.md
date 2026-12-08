@@ -184,40 +184,59 @@ while `csvbtn3` registers every button on its own child layer
 `chgmsg`/`lyc2`/`lydel` id forms, with a screenshot-parity case for a dotted
 delete.
 
-## SATD-artemis-image-pack-paths
+## SATD-artemis-image-pack-paths (resolved 2026-12-09)
 
 **Scope and current location.** `src/vm.rs` `open_layer_image` (the image open
-behind `lyc`), `src/bindings.rs` `resolve_magic_path`, and the `lyc` row of
-`src/host_map.rs`.
+behind `lyc`), `src/bindings.rs` `resolve_magic_path`, the `lyc` row of
+`src/host_map.rs`, and `Machine::image_misses`.
 
-**Detail.** The magic-path prefix resolves (`:bg/white` → `image/bg/white`,
-which is how the error names it) and the platform extension rule is applied
-(`rule_ext` `.png`, `system/csv_windows.tbl`), but the retail `game_start`
-transition mask — `system/ui.asb` item 241, line 357,
-`lyc id="1" file=":bg/white"` — opens under neither candidate name:
+**Detail (was Open).** The magic-path prefix resolves (`:bg/white` →
+`image/bg/white`) and the platform extension rule is applied (`rule_ext`
+`.png`, `system/csv_windows.tbl`), but neither name is in the mounted pack. A
+read-only dump of the four directory indexes settles it:
 
 ```
-tag `lyc`: the pack holds no `image/bg/white` or `image/bg/white.png`
+root.pfs     658 records, 0 match 'white'
+root.pfs.000 2234 records, 0 match 'white'
+root.pfs.001 10111 records, 0 match 'white'
+root.pfs.002 292 records, 0 match 'white'
+root.pfs.000 65 'image\bg\bg99a.png' 70170635 5480
+root.pfs.000 66 'image\bg\bg99b.png' 70176115 6478
 ```
 
-So either the installed pack stores the mask under another extension/name or
-the retail `game_start` white sheet is not the shipped asset; the mount's
-name→entry table has not been dumped, so the answer is not established.
+`image/bg/` holds 67 entries named `bg00a`..`bg99b` and no `white` at any case;
+the pack stores the separator `\` and the `.png` extension, which the shared
+VFS publishes as `/`. The name the retail build actually means for the
+framework's white sheet is `system/csv_windows.tbl:19 ["white"] = ":bg/bg99b"`
+(`system/adv/image.lua:40-44` substitutes `init.white` when `file == 'white'`),
+so the intended sheet is `image/bg/bg99b.png` — but the ASB literal
+`lyc id="1" file=":bg/white"` (`system/ui.asb:357`) bypasses the Lua wrapper
+and reaches the native handler unchanged.
 
-**Remaining work.** Dump the four volumes' entry names once (read-only) and
-match `image/bg/white*`; if the entry exists under another extension, the
-extension rule needs that mapping; if it does not, record which name the
-retail build actually ships and how the native image manager would fail.
+**Native behaviour (handler RVA 0x166f90).** The handler never tests the
+entry: it builds the sheet, calls the layer constructor 0x142480 and inserts
+the tree node at vtable `+0xb4` unconditionally (0x1676b7..0x167975). The only
+"file not found" report in the body (the Shift-JIS message at file 0x3dea24,
+pushed at 0x16759f) belongs to the arm **without** a `file` attribute (the
+solid-`color` layer). The retail build queues this very tag from `game_start`,
+so the retail image manager runs the same miss and the stream continues.
 
-**Closure evidence.** A name list of the mounted pack restricted to
-`image/bg/white*`, plus the `lyc` dispatch reaching a real image or a named,
-evidence-backed refusal.
+**Resolution.** `open_layer_image` answers `Ok(None)` for a miss; `create_layer`
+keeps the node with no `VisualNode`, records the resolved name in
+`Machine::image_misses` (published in `diagnostics` as `image_misses`) and logs
+the candidate names plus the `bg99b` alias. `width`/`height`/`color`/`mask`
+still fail by name.
+
+**Closure evidence.** `artemis_lyc_missing_image_keeps_the_native_empty_node`
+(synthetic: the empty node, one `PutVisual` for the hit, diagnostics name the
+miss) and the gated title probe reaching `image_misses={"image/bg/white"}` and
+past the tag.
 
 ## SATD-artemis-message-text
 
 **Scope and current location.** Rows `ruby`, `/ruby`,
 `link`, `/link`, `linkreset`, `linkenable`,
-`linkdisable`, `glyph`, `fontdefault`, `/font`, `backloglayer`, `dialog`,
+`linkdisable`, `fontdefault`, `/font`, `backloglayer`, `dialog`,
 `print`, `font`, `ime`, `e:restoreFontCache` (`src/host_map.rs`), plus the
 text-layer consumers of the flag and layout state batch 2 stores
 (`src/vm.rs` `TagFlags`, `MessageLayoutSpec`).
@@ -294,12 +313,41 @@ vtable `+0xc8`/`+0xd0`) and its one-line/overflow branches (messages
 0x7de448/0x7de48c, including the `s.overflowed` write and the queued `@`/
 `rp`), the ruby draw, the link/hotspot model, the backlog reader, the
 default container record `[this+0x347c]` (a text tag without a face fails by
-name), and `dialog`/`ime`/`glyph`/`fontdefault`//`font` stay Open. Erratum:
+name), and `dialog`/`ime`/`fontdefault`//`font` stay Open; `glyph` left this
+record (it is the pointer-glyph state, not a font cache — see
+`SATD-artemis-pointer-glyph-tick`). Erratum:
 the batch-3 row's `Machine::message_fonts` is the same record now kept on the
 container node's property sheet.
 
 **Closure evidence.** A message rendered through the shared text service with
 ruby/indent comparing to the native frame, and the backlog read back.
+
+## SATD-artemis-pointer-glyph-tick
+
+**Scope and current location.** `src/vm.rs` `Machine::glyphs`,
+`GlyphRecord` and `record_glyph`; the `glyph` row of `src/host_map.rs`.
+
+**Detail.** The handler (RVA 0x164000) reads seven literals — `layer`
+(0x7de98c), `left` (0x7d8008), `top` (0x7d8010), `rplayer` (0x7de994),
+`rpleft` (0x7de99c), `rptop` (0x7de9a4), `homing` (0x7de9ac) — and writes one
+record in the map at `[engine+0x35dc]`, keyed by the current container
+selection `[engine+0x3450]`: `layer` copies the name into the record and sets
+its enabled byte, `homing` stores `value != "0"` (`[record+4]`, compared
+against the literal `"0"` at 0x164952), and the position fields go through
+`atoi` (0x6cbcef). A call without `layer` is the framework's `glyph_del` and
+clears only that byte (`system/extend/adv_mw.lua:199-201`). The handler draws
+nothing: the per-frame path that reads the record to place the pointer glyph
+and its rollover target is not located (the record's `+0x38` sub-objects are
+property curves). The adapter stores the record; no layer is moved and no
+sprite is drawn.
+
+**Remaining work.** Locate the frame tick that consumes `[engine+0x35dc]`,
+establish the pointer-to-layer transform and the rollover (`rplayer`) homing
+rule, and decide whether the shared retained layers can carry the glyph
+without a cursor surface.
+
+**Closure evidence.** A synthetic frame where the pointer moves and the glyph
+layer follows, with the record's `left`/`top` matching the native path.
 
 ## SATD-artemis-window-caption
 

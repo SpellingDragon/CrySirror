@@ -264,7 +264,11 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "/chgmsg", route: Route::Control },
     Entry { name: "backloglayer", route: Route::Open("backlog storage model not established") },
     Entry { name: "writebacklog", route: Route::Control },
-    Entry { name: "glyph", route: Route::Open("glyph cache model not established") },
+    // The pointer-glyph record (handler RVA 0x164000): seven literals
+    // (`layer`/`left`/`top`/`rplayer`/`rpleft`/`rptop`/`homing`) written to
+    // one per-container record; the handler draws nothing itself, so the
+    // route is adapter state (`vm::GlyphRecord`).
+    Entry { name: "glyph", route: Route::Control },
     Entry { name: "ime", route: Route::Open("IME session binding not established") },
     Entry { name: "automode", route: Route::Control },
     Entry { name: "alreadyread", route: Route::Control },
