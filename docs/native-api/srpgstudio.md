@@ -3744,10 +3744,12 @@ stop onto the base-data tables behind it.
 `IScriptRestSession` starts at `0x14CEB0`) the member is the record with the name
 `getTerrainFromPos` (`0x14C9A0`); the records before it hold seventeen methods and
 one property (`mapInfo`), so it is method 17 and its wrapper slot is
-`7 + 17 = 24`: the vtable at `0x4DEB70` holds `0x43D8E0` at `+0x60`. The
-neighbours confirm the index (`getMapBoundaryValue` slot 19 `0x43D670`,
-`setMapBoundaryValue` 20 `0x43D690`, `getPassableDirectionFlag` 25 `0x43D940`,
-`getUnitFromPos` 26 `0x43D840` -> `0x403D10`).
+`7 + 17 = 24`: the vtable at `0x4DEB70` holds `0x43D8E0` at `+0x60`, and the
+body is the terrain lookup above. The record order also places the neighbouring
+members where the vtable holds them: `getMapBoundaryValue` 19 (`0x43D670`
+reads `+0x4F200`) and `setMapBoundaryValue` 20 (`0x43D690`, the `cmovg`
+clamp), `getPassableDirectionFlag` 25 (`0x43D940`), `getUnitFromPos` 26
+(`0x43D840` -> `0x403D10`).
 
 ```
 0043D8E0  push ebp
@@ -3854,6 +3856,18 @@ then answers [terrain record+0x114] (0x43D8E0)
 The earlier section's "`session.getTerrainFromPos` ... the port does not
 declare" is superseded: the member is declared, and the stop is now the
 undecoded base-data tables it reads.
+
+### Erratum to the earlier member table
+
+The earlier section lists `getStartEndType`/`setStartEndType` at slots 44/45.
+The vtable holds them at slots **45/46** (`0x43D7A0` reads `+0x56F70`, `0x43D7C0`
+writes it); slots 43/44 are `getTurnType`/`setTurnType` (`0x43D760` reads
+`+0x57130`, `0x43D780` writes it) and slots 41/42 are
+`getTurnCount`/`setTurnCount` (`0x43D720` reads `[session+8]`, `0x43D740` writes
+it). So one of the property records after `name` (records 29..33) owns a vtable
+slot, and `7 + method index` runs one low from that record on. It stays exact
+through slot 31 (`drawMapSet` 29, `drawMapGrid` 30, `drawUnitSet` 31), which is
+why the members in this port's walk (slots 7..24) are unaffected.
 
 ### Reproducing the excerpts
 
