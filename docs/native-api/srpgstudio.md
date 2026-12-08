@@ -1406,6 +1406,9 @@ instead of answering an empty list — an empty list would tell the stock flow
 there is no difficulty, a value the undecoded table does not establish. The
 next layer is that field mapping and `SceneController.initializeMetaSession`
 (`SATD-srpgstudio-scene-table`).
+Erratum (2026-12-08): the record grammar and the wrapper contract are now
+decoded and the member answers the empty container; see "The class-201 list
+answers empty and the next new-game stop" at the end of this file.
 
 ### The difficulty data class (evidence, 2026-12-08)
 
@@ -1504,7 +1507,9 @@ length is not established by this evidence, so the port does not answer 0.
 
 - Synthetic: `tests/host_api.rs` `srpg_base_data_difficulty_list_refuses_by_member`
   — `getDifficultyList()` answers an object whose `getCount` and `getData` fail
-  by name through `SATD-srpgstudio-base-data-lists`.
+  by name through `SATD-srpgstudio-base-data-lists`. (Erratum 2026-12-08: the
+  test is now `srpg_base_data_difficulty_list_answers_empty`; see the
+  end-of-file section.)
 - Retail: the title run now stops one member deeper inside the list:
   `title_stop=... TypeError: srpgstudio: BaseData.getDifficultyList().getCount
   is Open (SATD-srpgstudio-base-data-lists); the class-201 list's section
@@ -1520,3 +1525,107 @@ length is not established by this evidence, so the port does not answer 0.
 - The localization dictionary `[0x503364]` that supplies names when the
   inline pointer branch is off, and the `initializeMetaSession` tables behind
   the next stop (`SATD-srpgstudio-scene-table`).
+
+## The class-201 list answers empty and the next new-game stop (2026-12-08)
+
+Appended by the scene-table leaf (the batch after the difficulty-wrapper leaf).
+Same copy (`game.exe` 1.316), same read-only static rule. Addresses are virtual
+addresses (image base `0x400000`). This section turns the located-but-unplaced
+class-201 list into an answer and records the next stop of the retail
+`NewGame` chain.
+
+### The class-201 grammar, completed
+
+| Step | Evidence | Reading |
+| --- | --- | --- |
+| Record | `0x47B960` (`0xC9` load) | one text through `0x48EFD0` (a `u32` byte length; `0` stores null, otherwise that many UTF-16LE bytes), then `loadDataList(0xCA)` |
+| Sub-record | `0x47B9E0` (`0xCA` load) at tag `0x524` | one word at `+0xC`; a `0x30`-byte block at `+0x10..+0x3C`; the fixed `0x30`-byte `0x4747C0` block at `+0x40..+0x6F` (tag `>= 0x4F9` is a plain copy; the closed `0x418` branch normalises a stored `3` to `4` in its twelve words); one class-`0x9C6` list at `+0x70` |
+| Id list | `0x47DDF0` (`0x9C6` load, same body as `0x9C4`) | one `u32` per record after the framing index |
+
+With this the whole record is a byte grammar; nothing in the class-201 chain
+needs a runtime object.
+
+### The list is empty in this copy
+
+The grammar above was run over every byte offset of the 21,919,990-byte
+retail section by the wrapper leaf (empty and non-empty names; the strict
+form additionally requires the nested `0xCA` records to parse). No class-201
+record run matches; the permissive form (empty names, empty sub-lists) only
+matches chance shapes, and this batch's re-check found nothing stronger. The
+only consistent shape is an empty container. The list's byte address
+remains unidentified because the stream around it is not decoded end to end:
+the base-data prefix — classes `0..5`, `0x64` twice, `0xCF`, ten `0xD0`,
+`0x196`, the cells before `+0x3C` in `0x494160` — has record loads that are
+unread, and the suffix between the list and the project texts still has unread
+pieces (the `0xE2` tail through `0x483F60` is unread). So no boundary anchors
+the cell.
+
+### Behaviour: `getDifficultyList` answers the empty container
+
+- `getCount` answers 0; `getData(i)` and `getDataFromId(i)` answer null (the
+  generic list wrapper `0x438920` bounds by the node count, and an empty
+  container has none).
+- `getCollectionData`, `getCollectionDataFromId` and `exchangeUnit` still fail
+  by name: their bodies are unread and the stock flow does not reach them.
+- Stock flow (`scene\scene-title.js:663`): count 0 skips the loop, then
+  `list.getData(0)` answers null, so `_difficultyArray` is `[null]`;
+  `_isDifficultyEnabled` is false and `_startSession(0)` passes null on.
+
+### The new stop sequence (retail title, `NewGame`)
+
+1. `getDifficultyList().getCount()` — **answered** this batch (empty container).
+2. `list.getData(0)` — answered null this batch; the array holds the null.
+3. `root.getSceneController().initializeMetaSession(null)` — **new stop**: the
+   row fails by name, `SATD-srpgstudio-scene-table` (the session tables behind
+   it are unread).
+
+Evidence classes: 1 and 2 are 已证实现 (loader decode plus the synthetic test
+below); 3 is 未证具名+SATD.
+
+### The tables `0x494460` loads before the project block
+
+The call before the project texts (`0x49436F` → `0x494460`) reads, at this
+copy's tag `0x524`:
+
+| Project cell | Class | Grammar (record) |
+| --- | --- | --- |
+| `+0x7C..+0x90`, six cells | `0xD4` (`0x482530`) | two words at `+0x10`/`+0x14`, texts at `+0x18`/`+0x1C`, three words at `+0x20`/`+0x24`/`+0x28` |
+| `+0x94` | `0x196` (`0x47DD70`) | one text at `+0xC` |
+| `+0x98`, two cells | `0xE3` (`0x4822E0`) | one text at `+0xC`; tag `>= 0x505`: one word at `+0x10` |
+| `+0xA0` | `0x9C6` (`0x47DDF0`) | one word per record |
+| `+0xA4` | `0xDD` (`0x47C0B0`) | text at `+0x20`, two words at `+0x10`/`+0x14`, texts at `+0x18`/`+0x1C` |
+
+Gate shapes: six `0xD4` cells at tag `>= 0x3F5`, five at `0x3F4`, none below
+`0x3F4`; the `0xDD` list at tag `>= 0x41D` (`0xD7` at `+0x23C` from `0x404`
+instead); then a `0xDA` list at `+0xA8` and a `0xDB` list at `+0xAC` at tag
+`>= 0x418`; a `0x67` list at `+0xB0` at tag `>= 0x441` (two texts); two words
+at `+0x240`/`+0x244` at tag `>= 0x446` (closed branch: 2 and 0); ten `0xE2`
+lists at `+0xB4..` at tag `>= 0x49F`; a final `0x196` list at `+0xDC`; then the
+loader returns to `0x494374`. The `0xE2` record (`0x47C180`) reads a text, two
+words, two texts, then `0x47C2F0`: five words, two words, six words, one word
+plus a `0x9C6` list, and — when that word's high half is nonzero and the tag
+reaches `0x4FD` — a gated sub-structure through `0x483F60`; its tail is not
+read. Whether `getSceneBackgroundImage` reads the six `0xD4` lists is not
+established (the controller member's own implementation address is unread), so
+they are recorded as candidates, not as the scene table; the port keeps the
+stock null answer there (`SATD-srpgstudio-scene-table`).
+
+### Behaviour evidence
+
+- Synthetic: `tests/host_api.rs` `srpg_base_data_difficulty_list_answers_empty`
+  — `getCount` 0, `getData(0)`/`getDataFromId(0)` null, the three unread
+  members fail by name through `SATD-srpgstudio-base-data-lists`.
+- Retail: the title transition test's stop moves from
+  `BaseData.getDifficultyList().getCount is Open` to
+  `SceneController.initializeMetaSession is Open (SATD-srpgstudio-scene-table)`;
+  the run prints `P2A-DIFF count=0` and keeps `title_enter_frames=91` and the
+  same 26-step fill alpha ramp.
+
+### What stays open
+
+- The class-201 list's byte address and a copy whose list carries records (the
+  empty answer above would read them as empty); the `0xCA` runtime object's
+  boot pass and the wrapper source linkage.
+- The localization dictionary `[0x503364]` and the `0x494460` remainder.
+- The scene table: the reader of the six `0xD4` lists, and the
+  `initializeMetaSession` session tables (`SATD-srpgstudio-scene-table`).

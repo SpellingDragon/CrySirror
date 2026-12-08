@@ -177,20 +177,25 @@ script reading one data-class list the port has not decoded.
 
 **Remaining work.** The base-data object answers `getCommandLayoutList` from
 the structurally addressed layout run. Two families it also answers are
-placeholders. (1) `getDifficultyList` fails by name: the title's new-game flow
-reaches it through `DifficultyFlowEntry._createDifficultyArray`
-(`scene\scene-title.js:665`, `getCount`/`getData(i)`/`isGlobalSwitchOn`).
-The data class behind the list is now located: `IScriptBaseData::getDifficultyList`
+placeholders. (1) `getDifficultyList` answers the empty class-201 container:
+the title's new-game flow reaches it through
+`DifficultyFlowEntry._createDifficultyArray`
+(`scene\scene-title.js:663`, `getCount`/`getData(i)`/`isGlobalSwitchOn`).
+The data class behind the list is located: `IScriptBaseData::getDifficultyList`
 reads base-data cell `+0x3C` (`0x428530`, dispatch vtable `0x003C`), and the
 section walker's loader (`0x494160`, called at `0x45CE85` with
 `[0x503270]+0x1F8`) fills that cell with `loadDataList(0xC9)` — data class
-**201**. The class-201 record (`0x18` bytes, vtable `0x4E1548`) is loaded by
-`0x47B960` as `{index, one text at +0x10, class-0xCA sub-list at +0xC}`;
-class 0xCA's own load is `0x47B9E0`. The mapping from these fields onto
-`IScriptDifficulty`'s name/description/icon/base-experience/option/switch
-members is not decoded, and the class-201 list has not been addressed in the
-section, so the member keeps refusing instead of answering an empty list or a
-guessed value. (2) The five dictionary lists (`getRecollectionEventList`,
+**201**. The record grammar is decoded (loader `0x47B960`: index, one text,
+class-`0xCA` sub-list; `0x47B9E0` at tag `0x524`: one word, a `0x30`-byte
+block, the fixed `0x4747C0` `0x30`-byte block, one class-`0x9C6` list), and the
+exhaustive record-grammar scan of the retail section finds no record run, so
+`getCount` answers 0 and `getData`/`getDataFromId` answer null. What stays
+open: the list's own section address (the base-data prefix loads and the
+`0xE2` tail through `0x483F60` are unread, so no boundary anchors the cell),
+the empty answer's risk on a copy
+whose list carries records, and the three unread member bodies
+(`getCollectionData`, `getCollectionDataFromId`, `exchangeUnit`, which fail by
+name). (2) The five dictionary lists (`getRecollectionEventList`,
 `getCharacterDictionaryList`, `getWordDictionaryList`,
 `getGalleryDictionaryList`, `getMediaDictionaryList`) answer an empty list
 because their tables are not decoded either; `ExtraControl.isLaunchable` then
@@ -198,17 +203,49 @@ skips the title's EXTRA item where the retail data would show it. The class
 loaders that fill these lists (the `0x45CE5A` chain before the project block,
 `SATD-srpgstudio-project-config`) are not read.
 
-**Closure evidence.** Finish the class-201 decode (the `IScriptDifficulty`
-field order and the list's section address), answer each list's
-`getCount`/`getData` from the decoded records, have a test read one record's
-fields, and the retail title reach
-`SceneController.initializeMetaSession` without the refusal; then decode the
-dictionary data classes and delete this entry.
+**Closure evidence.** Anchor the class-201 list's section address (decode the
+byte grammar of the list around it in `0x494160`, or of the `0x494460` chain
+that ends at the project block), read the three unread member bodies, and
+carry a copy whose list has records through one record's fields; then decode
+the dictionary data classes and delete this entry.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-08 | The fill/draw-chain leaf recorded it while taking the interactive title through `NewGame`: `getDifficultyList` was an absent member (the call surfaced as a bare script `TypeError`), so it now refuses by name. | The difficulty and dictionary data classes. |
 | 2026-12-08 | Located the difficulty data class: dispatch vtable `0x003C`, implementation `0x428530`, loader `0x494160` → `loadDataList(0xC9)` into cell `+0x3C`; class 201's record loader `0x47B960` reads a text and a class-0xCA sub-list, and a test pins the named refusal. | The `IScriptDifficulty` field mapping, the class-201 list's section address, and the dictionary classes. |
+| 2026-12-08 | The scene-table leaf completed the class-0xCA grammar (fixed `0x4747C0` block at tag `0x524`, `0x9C6` id list) and re-ran the record-grammar scan over the whole section: no class-201 record run, so the list answers the empty container (`getCount` 0, `getData`/`getDataFromId` null; test `srpg_base_data_difficulty_list_answers_empty`). The retail title's stop moves to `SceneController.initializeMetaSession`; the section address, the record-carrying-copy risk and the three unread bodies remain. | The class-201 section address, the three unread member bodies, the dictionary classes. |
+
+## SATD-srpgstudio-scene-table
+
+**Scope and current location.** [`scene_controller`](src/script_js.rs)
+(`root.getSceneController()`), the `getSceneBackgroundImage` answer and the
+session entry points (`initializeMetaSession`, `newGame`, `startNewMap`, ...),
+which fail by name. The affected behaviour is the stock `NewGame` flow calling
+the controller after the difficulty step.
+
+**Remaining work.** The controller interface is `[0x5032A0]` (handler
+`0x426540`, AddRef'd). `getSceneBackgroundImage` answers null (the stock null
+branch leaves the scroll background empty) because the project scene table is
+not decoded. The tables most likely behind it are now recorded: `0x494460`
+(called at `0x49436F`, before the project texts) loads six class-`0xD4` lists
+into project `+0x7C..+0x90` at tag `>= 0x3F5` (five at `0x3F4`, none below), a
+class-`0x196` list at `+0x94`, two class-`0xE3` lists at `+0x98`, a class-`0x9C6`
+list at `+0xA0` and a class-`0xDD` list at `+0xA4`; the class-`0xD4` record
+(`0x482530`) is two words, two texts, three words. The reader that picks a
+`0xD4` cell per scene type is not read, so whether these six lists are the
+scene table is unestablished. `initializeMetaSession` (the current retail
+stop) and the other session entry points are native session machinery whose
+tables are unread; the script flow passes the difficulty object (null on this
+copy) and expects a started session.
+
+**Closure evidence.** Read `getSceneBackgroundImage`'s implementation, confirm
+or refute the six-`0xD4` mapping, answer the background per scene type, then
+read `initializeMetaSession`'s tables and session start; delete this entry
+when the stock `NewGame` reaches the first scene frame.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-08 | Registered while the class-201 leaf left `initializeMetaSession` as the new `NewGame` stop; recorded the `0x494460` table run (six `0xD4` cells at `+0x7C`, their record grammar) as the scene-table candidates. | The `getSceneBackgroundImage` reader, the `initializeMetaSession` session tables. |
 
 ## SATD-srpgstudio-project-fields
 

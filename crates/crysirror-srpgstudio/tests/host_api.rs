@@ -968,14 +968,15 @@ fn call_script_method(
 }
 
 #[test]
-fn srpg_base_data_difficulty_list_refuses_by_member() -> anyhow::Result<()> {
+fn srpg_base_data_difficulty_list_answers_empty() -> anyhow::Result<()> {
     // `IScriptBaseData::getDifficultyList` (dispatch vtable 0x003C) reads the
     // base-data cell +0x3C, which the section walker fills with data class 201
-    // (`loadDataList(0xC9)` at 0x494287). The class-201 record loader
-    // (0x47B960) reads a text and a class-0xCA sub-list, and the
-    // `CScriptDifficulty` wrapper contract is decoded (vtable 0x4E0064), but
-    // the list's section address is not, so the list answers as an object whose
-    // members fail by name instead of answering a guessed list
+    // (`loadDataList(0xC9)` at 0x494287). The class-201 record grammar is
+    // decoded (0x47B960: index, one text, one 0xCA sub-list; 0x47B9E0 and the
+    // fixed 0x4747C0 block at tag 0x524), and the exhaustive record-grammar
+    // scan of this copy's section finds no record run, so the list answers as
+    // an empty container: getCount 0, getData/getDataFromId null. The three
+    // unread member bodies still refuse by name
     // (`SATD-srpgstudio-base-data-lists`, docs/native-api/srpgstudio.md).
     let mut ctx = Context::default();
     let value = crysirror_srpgstudio::script_js::base_data(&[], &mut ctx)?;
@@ -986,13 +987,19 @@ fn srpg_base_data_difficulty_list_refuses_by_member() -> anyhow::Result<()> {
     let count = call_script_method(layouts, "getCount", &[], &mut ctx)?;
     assert_eq!(count.as_number(), Some(0.0), "no layout lists: count 0");
 
-    // The getter answers the list object; `getCount` (the stock flow's first
-    // member) and `getData` fail by name through the same debt entry.
+    // The stock `DifficultyFlowEntry._createDifficultyArray` reads `getCount`
+    // and `getData(i)`; both answer the decoded empty container.
     let difficulty = call_script_method(base, "getDifficultyList", &[], &mut ctx)?;
     let difficulty = difficulty.as_object().expect("the difficulty list is an object");
-    for member in ["getCount", "getData"] {
+    let count = call_script_method(difficulty, "getCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(0.0), "the class-201 list is empty");
+    for member in ["getData", "getDataFromId"] {
+        let answer = call_script_method(difficulty, member, &[JsValue::from(0)], &mut ctx)?;
+        assert!(answer.is_null(), "{member}(0) answers null on the empty list");
+    }
+    for member in ["getCollectionData", "getCollectionDataFromId", "exchangeUnit"] {
         let error = call_script_method(difficulty, member, &[JsValue::from(0)], &mut ctx)
-            .expect_err("the difficulty list refuses by member until its list is located");
+            .expect_err("an unread member body refuses by name");
         let message = error.to_string();
         assert!(message.contains(member), "{message}");
         assert!(

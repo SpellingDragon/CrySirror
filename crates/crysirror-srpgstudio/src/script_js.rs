@@ -1183,15 +1183,22 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
     // `DifficultyFlowEntry._createDifficultyArray` (`scene-title.js`) reads
     // `getDifficultyList().getCount()/getData(i)` before the new-game session
     // starts. The difficulty data class is located (201: the section walker's
-    // loader fills base-data cell +0x3C through `loadDataList(0xC9)`, and the
-    // class-201 record loader reads a text and a class-0xCA sub-list), and the
-    // `IScriptDifficulty` wrapper contract is decoded (`CScriptDifficulty`,
-    // vtable 0x4E0064: id at +0x8, name at +0x18, description at +0x1C, base
-    // experience at +0x20, option at +0x24, switch at +0x2C), but the list's
-    // section address and the record the wrapper reads are not, so the list
-    // answers as an object whose members fail by name — an empty list would
-    // tell the stock flow there is no difficulty at all, a value the undecoded
-    // table does not establish (`SATD-srpgstudio-base-data-lists`).
+    // loader fills base-data cell +0x3C through `loadDataList(0xC9)` at
+    // `0x494287`), the class-201 record grammar is decoded (loader `0x47B960`:
+    // index, one text, one class-0xCA sub-list; `0x47B9E0` at tag `0x524`:
+    // index, one word, a `0x30`-byte block, the fixed `0x30`-byte `0x4747C0`
+    // block, one class-`0x9C6` list), and the `IScriptDifficulty` wrapper
+    // contract is decoded (`CScriptDifficulty`, vtable `0x4E0064`: id at +0x8,
+    // name at +0x18, description at +0x1C, base experience at +0x20, option at
+    // +0x24, switch at +0x2C). The exhaustive record-grammar scan of this
+    // copy's 21,919,990-byte section finds no class-201 record run, so the
+    // list answers as an empty container — the generic list wrapper's
+    // `getData` (`0x438920`) bounds by the node count and answers null, and
+    // the stock flow tolerates that (`_isDifficultyEnabled` is false,
+    // `_startSession(0)` passes null to `initializeMetaSession`). The list's
+    // own section address stays unidentified, so a copy whose list carries
+    // records will read as empty too; that residual, and the three member
+    // bodies below that remain unread, are `SATD-srpgstudio-base-data-lists`.
     let difficulty = FunctionObjectBuilder::new(
         ctx.realm(),
         NativeFunction::from_copy_closure(base_difficulty_list),
@@ -1209,20 +1216,50 @@ pub fn base_data(layouts: &[crate::event::LayoutList], ctx: &mut Context) -> Res
 ///
 /// The native getter (0x428530) answers the base-data cell +0x3C, filled by
 /// `loadDataList(0xC9)`; the generic list wrapper's `getData` (0x438920) walks
-/// the container's linked nodes and answers null out of range. The list's
-/// section address and the record behind the `CScriptDifficulty` wrapper are
-/// not decoded, so every declared `IScriptDataList` member fails by name — the
-/// object itself answers so the stock `DifficultyFlowEntry._createDifficultyArray`
-/// reaches `getCount`, the first member that is actually open
+/// the container's linked nodes, bounds the index by the node count and
+/// answers null out of range. This copy's section carries no class-201 record
+/// run (exhaustive scan, docs/native-api/srpgstudio.md), so `getCount` answers
+/// 0 and the record accessors answer null — the empty-container path the stock
+/// `DifficultyFlowEntry` tolerates. `getDataFromId` follows the same decoded
+/// bounds walk. Three member bodies are unread (`getCollectionData`,
+/// `getCollectionDataFromId`, `exchangeUnit`) and fail by name instead of
+/// answering a guessed shape; none of them is reached by the stock flow
 /// (`SATD-srpgstudio-base-data-lists`).
-fn base_difficulty_list(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+fn base_difficulty_list(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    eprintln!("P2A-DIFF count=0");
     let object = JsObject::with_object_proto(ctx.intrinsics());
+    let count_method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(count_clone(value)),
+            JsValue::from(0.0),
+        ),
+    )
+    .name(JsString::from("getCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCount"), count_method, false, ctx)
+        .map_err(|error| js_err(format!("BaseData.getDifficultyList.getCount: {error}")))?;
+    for name in ["getData", "getDataFromId"] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure(empty_list_data),
+        )
+        .name(JsString::from(name))
+        .length(1)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("BaseData.getDifficultyList.{name}: {error}")))?;
+    }
     for name in [
-        "getData",
-        "getDataFromId",
         "getCollectionData",
         "getCollectionDataFromId",
-        "getCount",
         "exchangeUnit",
     ] {
         let method = FunctionObjectBuilder::new(
@@ -1235,21 +1272,23 @@ fn base_difficulty_list(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -
                         .to_std_string_escaped();
                     Err(js_err(format!(
                         "srpgstudio: BaseData.getDifficultyList().{name} is Open \
-                         (SATD-srpgstudio-base-data-lists); the class-201 list's section \
-                         address is not decoded (the CScriptDifficulty wrapper contract is; \
-                         docs/native-api/srpgstudio.md)"
+                         (SATD-srpgstudio-base-data-lists); the class-201 list answers as an \
+                         empty container (getCount 0, getData null), but this member body is \
+                         unread (docs/native-api/srpgstudio.md)"
                     )))
                 },
                 JsValue::from(JsString::from(name)),
             ),
         )
         .name(JsString::from(name))
-        .length(0)
+        .length(1)
         .build();
         object
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| {
-                js_err(format!("srpgstudio: BaseData.getDifficultyList.{name}: {error}"))
+                js_err(format!(
+                    "srpgstudio: BaseData.getDifficultyList.{name}: {error}"
+                ))
             })?;
     }
     Ok(object.into())
