@@ -179,26 +179,52 @@ impl ImageProcess for TestImage {
     }
 }
 
-struct TestFonts(Log);
+/// The synthetic font worker's published faces.
+///
+/// `begin` allocates one job id and remembers its binding name; `status`
+/// answers the canonical alias (`__font/<client>/<name>`, the shape the shared
+/// library publishes) that the message record's `face` never carries.
+/// `pending` keeps every job Pending: the state a draw that outruns the worker
+/// sees.
+#[derive(Default)]
+struct TestFontState {
+    next: u64,
+    jobs: std::collections::BTreeMap<u64, (String, String)>,
+    pending: bool,
+}
+
+struct TestFonts {
+    log: Log,
+    state: Arc<Mutex<TestFontState>>,
+}
 
 impl FontLibrary for TestFonts {
     fn begin(&self, spec: FontLoadSpec) -> crysirror_core::Result<FontJob> {
-        self.0.record("font_library.begin");
+        self.log.record("font_library.begin");
         assert!(matches!(spec.source, FontLoadSource::Bytes(_)));
-        Ok(FontJob {
-            owner: CLIENT,
-            id: 1,
-        })
+        let mut state = self.state.lock().unwrap();
+        state.next += 1;
+        let id = state.next;
+        let alias = format!("__font/{}/{}", CLIENT.0, spec.name);
+        state.jobs.insert(id, (spec.name, alias));
+        Ok(FontJob { owner: CLIENT, id })
     }
     fn status(&self, job: FontJob) -> crysirror_core::Result<FontLoadState> {
-        self.0.record("font_library.status");
+        self.log.record("font_library.status");
+        let state = self.state.lock().unwrap();
+        let Some((logical_alias, alias)) = state.jobs.get(&job.id) else {
+            return Ok(FontLoadState::Failed("unknown font job".to_string()));
+        };
+        if state.pending {
+            return Ok(FontLoadState::Pending);
+        }
         Ok(FontLoadState::Ready(FontInfo {
             handle: FontHandle {
                 owner: job.owner,
                 id: job.id,
             },
-            logical_alias: "main".to_string(),
-            alias: "artemis/main".to_string(),
+            logical_alias: logical_alias.clone(),
+            alias: alias.clone(),
             digest: "synthetic".to_string(),
             revision: 1,
             families: vec!["synthetic".to_string()],
@@ -244,6 +270,8 @@ struct Host {
     step_ms: std::cell::Cell<u64>,
     /// The virtual clock in milliseconds; `NOW` until a step advances it.
     clock: std::cell::Cell<u64>,
+    /// The synthetic font worker the `fontinit` records load through.
+    fonts: Arc<Mutex<TestFontState>>,
 }
 
 /// The host clock worker the `var system="unixtime"` tag samples.
@@ -499,7 +527,10 @@ impl HostServices for Host {
 
     fn font_library(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn FontLibrary>> {
         self.log.record("font_library");
-        Ok(Arc::new(TestFonts(self.log.clone())))
+        Ok(Arc::new(TestFonts {
+            log: self.log.clone(),
+            state: self.fonts.clone(),
+        }))
     }
 
     fn storage(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
@@ -537,6 +568,7 @@ fn host() -> Host {
         civil_ms: Some(CIVIL_MS),
         step_ms: std::cell::Cell::new(0),
         clock: std::cell::Cell::new(NOW),
+        fonts: Arc::default(),
     }
 }
 
@@ -561,6 +593,14 @@ fn fresh_host() -> Host {
     host()
 }
 
+/// A host whose font worker never publishes: every `status` stays Pending, the
+/// state a draw that outruns a `fontinit` sees.
+fn pending_font_host() -> Host {
+    let host = host();
+    host.fonts.lock().unwrap().pending = true;
+    host
+}
+
 fn boot_machine(script: &str) -> (tempfile::TempDir, Machine) {
     let (dir, pack) = mount_entries(&[
         ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
@@ -576,6 +616,17 @@ fn boot_sound_machine(script: &str) -> (tempfile::TempDir, Machine) {
         ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
         ("system/first.iet", script.as_bytes().to_vec()),
         ("se/bgm01.ogg", b"OggS".to_vec()),
+    ]);
+    let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    (dir, machine)
+}
+
+/// Same boot shape with one pack face the `fontinit` records can open.
+fn boot_font_machine(script: &str) -> (tempfile::TempDir, Machine) {
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("font/main.ttf", b"\x00\x01\x00\x00".to_vec()),
     ]);
     let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
     (dir, machine)
@@ -4367,7 +4418,8 @@ fn artemis_message_text_rows_follow_the_batch4_contract() {
 #[test]
 fn artemis_print_builds_the_container_text_and_publishes_it() {
     let script = queued_boot(
-        "e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
          e:tag{\"font\", face=\"font01\", size=\"34\", left=\"273\", top=\"581\", \
          width=\"730\", height=\"500\", color=\"0xffffff\", alpha=\"200\"}\n\
          e:tag{\"print\", data=\"こん\"}\n\
@@ -4378,7 +4430,7 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
          e:tag{\"print\", data=\"。\"}\n\
          e:tag{\"/chgmsg\"}",
     );
-    let (_dir, mut machine) = boot_machine(&script);
+    let (_dir, mut machine) = boot_font_machine(&script);
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
     let text = machine.layer_text("1.80.mw.adv").expect("container text");
@@ -4405,7 +4457,7 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
         .next_back()
         .expect("the text was never published");
     assert!(
-        last.contains("こんにちは漢字。|font01|34|273,581,730,500"),
+        last.contains("こんにちは漢字。|__font/7/font01|34|273,581,730,500"),
         "{last}"
     );
     assert!(last.contains("Color([255, 255, 255, 200])"), "{last}");
@@ -4429,7 +4481,8 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
 #[test]
 fn artemis_lydel_keeps_the_text_container_record() {
     let script = queued_boot(
-        "e:tag{\"chgmsg\", id=\"znotify\"}\n\
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"znotify\"}\n\
          e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
          width=\"400\", height=\"80\", color=\"0xffffff\"}\n\
          e:tag{\"print\", data=\"first\"}\n\
@@ -4439,7 +4492,7 @@ fn artemis_lydel_keeps_the_text_container_record() {
          e:tag{\"print\", data=\"second\"}\n\
          e:tag{\"/chgmsg\"}",
     );
-    let (_dir, mut machine) = boot_machine(&script);
+    let (_dir, mut machine) = boot_font_machine(&script);
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
     let text = machine.layer_text("znotify").expect("the reused container");
@@ -4456,7 +4509,7 @@ fn artemis_lydel_keeps_the_text_container_record() {
         .next_back()
         .expect("the reused container never published its text");
     assert!(
-        last.contains("second|font01|20|0,0,400,80"),
+        last.contains("second|__font/7/font01|20|0,0,400,80"),
         "the container record did not survive `lydel`: {last}"
     );
 }
@@ -4468,7 +4521,8 @@ fn artemis_lydel_keeps_the_text_container_record() {
 #[test]
 fn artemis_ruby_follows_the_native_buffer_rules() {
     let script = queued_boot(
-        "e:tag{\"chgmsg\", id=\"m\"}\n\
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"m\"}\n\
          e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
          width=\"400\", height=\"80\"}\n\
          e:tag{\"ruby\", text=\"a\"}\n\
@@ -4477,7 +4531,7 @@ fn artemis_ruby_follows_the_native_buffer_rules() {
          e:tag{\"/ruby\"}\n\
          e:tag{\"/ruby\"}",
     );
-    let (_dir, mut machine) = boot_machine(&script);
+    let (_dir, mut machine) = boot_font_machine(&script);
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
     let text = machine.layer_text("m").expect("container text");
@@ -4533,13 +4587,14 @@ fn artemis_ruby_follows_the_native_buffer_rules() {
 #[test]
 fn artemis_lyprop_moves_the_text_container() {
     let script = queued_boot(
-        "e:tag{\"chgmsg\", id=\"m\"}\n\
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"m\"}\n\
          e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"10\", \
          width=\"400\", height=\"80\", color=\"0x102030\"}\n\
          e:tag{\"print\", data=\"text\"}\n\
          e:tag{\"lyprop\", id=\"m\", left=\"30\", top=\"-200\", alpha=\"128\"}",
     );
-    let (_dir, mut machine) = boot_machine(&script);
+    let (_dir, mut machine) = boot_font_machine(&script);
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
     let last = host
@@ -4549,8 +4604,104 @@ fn artemis_lyprop_moves_the_text_container() {
         .filter(|call| call.starts_with("submit.PutVisual.text:"))
         .next_back()
         .expect("the moved text was never published");
-    assert!(last.contains("text|font01|20|30,-200,400,80"), "{last}");
+    assert!(last.contains("text|__font/7/font01|20|30,-200,400,80"), "{last}");
     assert!(last.contains("Color([16, 32, 48, 128])"), "{last}");
+}
+
+/// The container record's `face` is a `fontinit` binding name, not a shared
+/// font alias: the run carries the canonical alias the worker published for
+/// that binding. The raw record string would reach the shared layer as an
+/// alias that was never loaded.
+#[test]
+fn artemis_container_face_publishes_the_loaded_canonical_alias() {
+    let script = queued_boot(
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font02\"}\n\
+         e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
+         e:tag{\"font\", face=\"font02\", size=\"34\", left=\"273\", top=\"581\", \
+         width=\"730\", height=\"500\", color=\"0xffffff\"}\n\
+         e:tag{\"print\", data=\"はじめ\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let last = host
+        .log
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("submit.PutVisual.text:"))
+        .next_back()
+        .expect("the text was never published");
+    assert!(
+        last.contains("はじめ|__font/7/font02|34|273,581,730,500"),
+        "the run does not carry the alias the `font02` binding published: {last}"
+    );
+    assert!(
+        !last.contains("|font02|"),
+        "the raw record face reached the shared layer: {last}"
+    );
+}
+
+/// A face outside the `fontinit` table fails at the adapter by name: the
+/// container, the face and the bindings that do exist, instead of the shared
+/// layer's bare alias miss.
+#[test]
+fn artemis_container_face_outside_fontinit_fails_by_name() {
+    let script = queued_boot(
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font02\"}\n\
+         e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"font03\", size=\"20\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\"}\n\
+         e:tag{\"print\", data=\"x\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = host();
+    let error = drain_to_stop(&mut machine, &mut host);
+    assert!(
+        error.contains("container `m` face `font03` was never loaded through `fontinit`"),
+        "{error}"
+    );
+    assert!(error.contains("(loaded: font01, font02)"), "{error}");
+    assert!(
+        !error.contains("is not loaded or retained"),
+        "the shared alias check leaked: {error}"
+    );
+
+    // No binding at all reads as `none`, not as an empty list.
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\"}\n\
+         e:tag{\"print\", data=\"x\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host_b = fresh_host();
+    let error = drain_to_stop(&mut machine, &mut host_b);
+    assert!(
+        error.contains("face `font01` was never loaded through `fontinit` (loaded: none)"),
+        "{error}"
+    );
+}
+
+/// A face whose worker has not published yet is named as loading, not as one
+/// never bound: the adapter neither waits on the worker inside a draw nor
+/// guesses an alias.
+#[test]
+fn artemis_container_face_still_loading_fails_by_name() {
+    let script = queued_boot(
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\"}\n\
+         e:tag{\"print\", data=\"x\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = pending_font_host();
+    let error = drain_to_stop(&mut machine, &mut host);
+    assert!(error.contains("face `font01` is still loading"), "{error}");
+    assert!(error.contains("container `m`"), "{error}");
 }
 
 /// The native `wait` handler (0x15c480): the clock cell `[engine+0xacc]` takes
@@ -5592,7 +5743,8 @@ e:include(\":unbound/one.ipt\")\n\
 #[test]
 fn artemis_rt_breaks_the_message_line() {
     let script = queued_boot(
-        "e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"1.80.mw.adv\", layered=\"1\"}\n\
          e:tag{\"font\", face=\"font01\", size=\"34\", left=\"273\", top=\"581\", \
          width=\"730\", height=\"500\", color=\"0xffffff\", alpha=\"200\"}\n\
          e:tag{\"print\", data=\"あ\"}\n\
@@ -5602,7 +5754,7 @@ fn artemis_rt_breaks_the_message_line() {
          e:tag{\"print\", data=\"う\"}\n\
          e:tag{\"/chgmsg\"}",
     );
-    let (_dir, mut machine) = boot_machine(&script);
+    let (_dir, mut machine) = boot_font_machine(&script);
     let mut host = host();
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
     let text = machine.layer_text("1.80.mw.adv").expect("container text");

@@ -1461,6 +1461,10 @@ pub struct Machine {
     /// A `var system="unixtime"` answer the host civil clock has not produced
     /// yet (`host_map::SystemValue::UnixSeconds`).
     pending_variable: Option<PendingVariable>,
+    /// `fontinit` binding name (the tag's `name`, else its `file`) → the
+    /// canonical library alias the worker published for it. The message
+    /// record's `face` is the binding name; the shared `TextRun` only knows
+    /// the canonical alias.
     fonts: BTreeMap<String, String>,
     /// Label of the executing item, used in failure locations.
     label: String,
@@ -5140,6 +5144,11 @@ impl Machine {
     /// opaque white and an absent `alpha` to 255 — the engine's default
     /// container record `[this+0x347c]` is not established, so a record
     /// without those keys is a named boundary, not a silent style.
+    ///
+    /// The record's `face` names a `fontinit` binding (the tag's `name`, else
+    /// its `file`), not a shared font alias: the run carries the canonical
+    /// alias the worker published for that binding, and a face outside the
+    /// table fails here by name instead of reaching the shared alias check.
     fn publish_message_text(
         &mut self,
         host: &mut dyn HostServices,
@@ -5182,6 +5191,42 @@ impl Machine {
             tag.origin(),
             tag.name
         );
+        // The record's `face` is a `fontinit` binding name, not a shared font
+        // alias: the shared text layer resolves the canonical alias the worker
+        // published (`__font/<client>/…`) and reports an unbound one as a bare
+        // alias miss. A `fontinit` earlier in this queue drain has only queued
+        // the worker job (the native handler loads the face synchronously), so
+        // flush the receipt before the lookup and keep every unbound face
+        // here, by name.
+        self.poll_fonts(host)?;
+        let font = match self.fonts.get(&face) {
+            Some(alias) => alias.clone(),
+            None => {
+                let loaded = if self.fonts.is_empty() {
+                    "none".to_string()
+                } else {
+                    self.fonts.keys().cloned().collect::<Vec<_>>().join(", ")
+                };
+                if self
+                    .pending_fonts
+                    .iter()
+                    .any(|(_, alias)| alias == &face)
+                {
+                    bail!(
+                        "{}: tag `{}`: container `{id}` face `{face}` is still loading: \
+                         the font worker has not published it (loaded: {loaded})",
+                        tag.origin(),
+                        tag.name
+                    );
+                }
+                bail!(
+                    "{}: tag `{}`: container `{id}` face `{face}` was never loaded \
+                     through `fontinit` (loaded: {loaded})",
+                    tag.origin(),
+                    tag.name
+                );
+            }
+        };
         let size = field("size");
         ensure!(
             !size.is_empty(),
@@ -5239,7 +5284,7 @@ impl Machine {
             .map_or(255, |raw| atoi(raw).clamp(0, 255) as u8);
         let run = TextRun {
             text,
-            font: face,
+            font,
             size_px,
             bounds: Rect {
                 x: left,
