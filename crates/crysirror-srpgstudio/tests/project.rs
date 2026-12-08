@@ -13,7 +13,7 @@ use crysirror_srpgstudio::archive::sdts::{read_data_section, read_header};
 use crysirror_srpgstudio::crypto::{derive_data_schedule, record_material};
 use crysirror_srpgstudio::event::DataSection;
 use crysirror_srpgstudio::project::{
-    EXTENSION_WORD_COUNT, USER_OPTION_SLOTS, decode_project_config,
+    EXTENSION_WORD_COUNT, USER_OPTION_SLOTS, decode_project_config, decode_project_ui,
 };
 
 /// The 16-byte key copy a fixture section starts with; the real section
@@ -301,6 +301,94 @@ fn srpg_project_config_real_copy_reports_fields() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The text surface a translation layer binds to: the six project texts
+/// (`srpgstudio:data.dts#project:<field>`) and the project UI/text-UI keys
+/// (`root.queryUI` / `root.queryTextUI` resolve them by name).
+///
+/// The keys are the port's own: `data.dts` carries one block, so the key has to
+/// name both the container and the stored field, and the text-UI key is the
+/// record's own `+0x10`. A key that resolves is a key the acceptance path can
+/// address; the battle setup's command list asks for `setupcommand_title`
+/// (`scene\scene-battlesetup.js`), so that key has to be one of them.
+#[test]
+fn srpg_project_text_surface_real_copy_lists_keys() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        println!("skipped: SRPG_CENSUS_GAME is not set (retail text surface)");
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let section = retail_section(&dir)?;
+    let config = decode_project_config(&section, 0x524)?;
+    // `getWindowTitle`/`getGameTitle`/`getStaffRollString` (`0x428EA0` /
+    // `0x428F50` / `0x4290B0`) are the three read getters; the three
+    // `other_texts` have no getter yet, so their keys are declared but a
+    // translation layer can only bind them once a reader exists.
+    let fields = [
+        ("window_title", &config.window_title, true),
+        ("game_title", &config.game_title, true),
+        ("staff_roll_string", &config.staff_roll_string, true),
+        ("other_text_0", &config.other_texts[0], false),
+        ("other_text_1", &config.other_texts[1], false),
+        ("other_text_2", &config.other_texts[2], false),
+    ];
+    let mut project_chars = 0usize;
+    for (field, text, has_getter) in fields {
+        let text = text.trim_end_matches('\0');
+        project_chars += text.chars().count();
+        println!(
+            "project_text_key=srpgstudio:data.dts#project:{field} chars={} getter={has_getter}",
+            text.chars().count()
+        );
+    }
+
+    let ui = decode_project_ui(&section)?;
+    let mut text_ui_chars = 0usize;
+    for record in &ui.text_ui {
+        let display = record.display.trim_end_matches('\0');
+        text_ui_chars += display.chars().count();
+        println!(
+            "textui_key=srpgstudio:data.dts#textui:{} chars={}",
+            record.key.trim_end_matches('\0'),
+            display.chars().count()
+        );
+    }
+    println!("textui_records={}", ui.text_ui.len());
+    println!("ui_records={}", ui.ui.len());
+    println!("project_text_chars={project_chars}");
+    println!("textui_chars={text_ui_chars}");
+
+    anyhow::ensure!(
+        project_chars > 0,
+        "the retail project block carries no text to bind"
+    );
+    anyhow::ensure!(
+        !ui.text_ui.is_empty(),
+        "the retail project carries a text-UI table"
+    );
+    anyhow::ensure!(
+        ui.text_ui
+            .iter()
+            .all(|record| !record.key.trim_end_matches('\0').is_empty()),
+        "every text-UI record carries the key `queryTextUI` resolves"
+    );
+    // The scene-3 command list's own key: a text surface that cannot address it
+    // would leave the battle setup's labels out of every translation pass.
+    let key = ui
+        .text_ui_record("setupcommand_title")
+        .expect("the battle setup command title resolves");
+    anyhow::ensure!(
+        !key.display.trim_end_matches('\0').is_empty(),
+        "the battle setup command title carries a display text"
+    );
+    // And the UI side, which the map layer's panels resolve: `sortie_panel` is
+    // the picture `BattleSetupScene._drawSortieMark` asks for.
+    anyhow::ensure!(
+        ui.ui_record("sortie_panel").is_some(),
+        "the sortie panel picture record resolves"
+    );
+    Ok(())
+}
+
 /// FNV-1a over one record's measured fields, in walk order.
 ///
 /// The digest is the whole-list alignment pin: every record's index, size,
@@ -489,8 +577,6 @@ fn text_ui_record(display: &str, key: &str) -> Vec<u8> {
 
 #[test]
 fn srpg_project_ui_tables_decode_records() -> anyhow::Result<()> {
-    use crysirror_srpgstudio::project::decode_project_ui;
-
     let mut body = (2u32).to_le_bytes().to_vec();
     body.extend_from_slice(&ui_record(0, 0x0001_0000, 8, "カーソル", "cursor"));
     body.extend_from_slice(&ui_record(1, 0x0002_0005, 14, "ロゴ", "gamelogo_frame"));
