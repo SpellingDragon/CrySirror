@@ -2191,7 +2191,7 @@ fn session_create_map_simulator(
 ///
 /// | Entry | Call site | What the native draws | What a shared-draw mapping needs |
 /// | --- | --- | --- | --- |
-/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips | the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`, walked and discarded by [`crate::map_list`]) and the chip graphics set the pool carries |
+/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips | the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`, kept as words by [`crate::map_list`] but not interpreted) and the chip graphics set the pool carries (`getMapChipGraphicsHandle`, slot 56) |
 /// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the grid over the chips | the cell boundary is the project record's chip size (`+0x708`/`+0x70C`, `root.getMapChipWidth`/`getMapChipHeight`); the line's colour and inset are the unread session handler's |
 /// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | each unit of the session's unit list at its cell | the session's unit/player tables; with no unit installed the native loop draws nothing, which is the state the port stays in |
 ///

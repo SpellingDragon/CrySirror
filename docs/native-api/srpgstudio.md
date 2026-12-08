@@ -2784,3 +2784,161 @@ tables and the screen effect's drawing
 (`SATD-srpgstudio-battle-setup`). The rest-scene branch, the map-preparation
 caches `0x480260`/`0x480370` and the `getSceneBackgroundImage` reader stay as
 recorded.
+
+## The session interface's members, and the stop at the enemy list (2026-12-10)
+
+Appended by the cell-array batch. Same copy (`game.exe` 1.316), same read-only
+static rule. Addresses are virtual addresses (image base `0x400000`). This
+section decodes the game-session interface's member table, records the two
+session words the battle-setup entry stores, and moves the measured stop from
+the map's custom object to the current map object's enemy list.
+
+### The member table, read from the type library
+
+`IScriptGameSession` is one name table in the `MyScriptLib` typelib resource
+(`game.exe` file offset `0x14C764`, 65 records, ending where `IScriptRestSession`
+starts at `0x14CEB0`). Each record is `<tag u32><offset u32><length u8><kind
+u8><hash u16><name><descriptor>`: `kind 0x38` marks an interface, `kind 0` a
+member, `tag 0xFFFFFFFF` a property and `tag 0xC8` a method. Eleven of the 65
+are properties (`mapInfo`, `isLayer`, `terrain`, `name`, `isPlayer`, `isEnemy`,
+`isAlly`, `indexAnime`, `indexAnime2`, `state`, `simulator`), so 54 methods
+share the wrapper vtable at `0x4DEB70`: slots `0..5` are the interface
+plumbing (`0x46AC10`, `0x457690`, `0x46ACD0`, `0x45F1A0`, `0x45F390`,
+`0x45F3B0`, `0x45F3D0`) and slot `7 + index` is the `index`-th method in table
+order. The mapping is checkable by the pairs it produces: `getMapBoundaryValue`
+(slot 19, `0x43D670`) reads `+0x4F200` and `setMapBoundaryValue` (slot 20,
+`0x43D690`) writes it; `getStartEndType` (slot 44, `0x43D7A0`) reads `+0x56F70`
+and `setStartEndType` (slot 45, `0x43D7C0`) writes it.
+
+The members the entry and the first frame reach:
+
+| Member | Slot | Body | Reads / writes |
+| --- | --- | --- | --- |
+| `getPlayerList` | 7 | `0x43D370` | session `+0x1FC` |
+| `getEnemyList` | 8 | `0x43D3A0` | current map `+0x28C`, null without a map |
+| `getAllyList` | 9 | `0x43D3D0` | current map `+0x290`, null without a map |
+| `getGuestList` | 10 | `0x43D400` | current map `+0x294`, null without a map |
+| `getPlaceEventList` … `getCommunicationEventList` | 11..16 | `0x43D430`…`0x43D570` | the same object, null without a map; the talk list is `+0x240` and the opening list `+0x244` (`0x43D4B0`/`0x43D4F0` reach `0x43D4CD`/`0x43D50D`) |
+| `getMapCommonEventList` | 17 | `0x43D5B0` | session `+0x56F88` → `[+0]` → `+0x1C` |
+| `getCurrentMapInfo` | 18 | `0x43D630` | session `+0x264` |
+| `getMapBoundaryValue` | 19 | `0x43D670` | `+0x4F200` |
+| `setMapBoundaryValue` | 20 | `0x43D690` | `+0x4F200 = max(value, 0)` (`xor ecx, ecx; test eax, eax; cmovg ecx, eax`) |
+| `drawMapSet` | 29 | `0x43DDC0` | forwards `(x, y)` to `0x403FC0` and returns 0 |
+| `drawMapGrid` | 30 | `0x43DF70` | current map `+0x1E0`, `0x406220` |
+| `drawUnitSet` | 31 | `0x43DDD0` | the unit lists and the layer's scroll origin |
+| `getStartEndType` | 44 | `0x43D7A0` | `+0x56F70` |
+| `setStartEndType` | 45 | `0x43D7C0` | `+0x56F70 = value` (no range check) |
+| `createMapSimulator` | 55 | `0x43D610` | the `[0x5032F8]` singleton, or null |
+| `getMapChipGraphicsHandle` | 56 | `0x43DC20` | declared by the typelib; the body allocates, no cell read yet |
+| `setMapChipGraphicsHandle` | 57 | `0x43D990` | declared by the typelib; the body is unread |
+| `joinGuestUnit` | 58 | `0x43DAB0` | five arguments, bounds them by the map's `+0x20`/`+0x24` and indexes `y*width+x` |
+
+The constructor's two values are measured: `0x402305` writes `7`
+(`StartEndType.NONE`) into `[session+0x56F70]` and `0x401251` writes `0` into
+`[session+0x4F200]`. `StartEndType` is `MAP_START 0, PLAYER_START 1, PLAYER_END
+2, ENEMY_START 3, ENEMY_END 4, ALLY_START 5, ALLY_END 6, NONE 7`
+(`constants\constants-enumeratedtype.js:337`).
+
+### The two session words, and the empty unit list
+
+`scene\scene-battlesetup.js:111` stores `session.setStartEndType(
+StartEndType.NONE)` and `singleton\singleton-currentmap.js:170` stores
+`session.setMapBoundaryValue(1)` when `DataConfig.isMapEdgePassable()` is false.
+The port models both words next to the screen effect's state and re-seeds them
+to `7`/`0` when a script host loads (`script_js::reset_session_scalars`).
+
+`PlayerList.getMainList()` is `root.getMetaSession().getTotalPlayerList()`
+(`singleton\singleton-unitlist.js:98`), and every `AllUnitList.*` reader walks
+the answer with `getCount`/`getData`. A bare array therefore breaks the chain
+inside `_checkUnitParameter` with an unattributed `not a callable function`
+(`list.getCount` is `undefined`). The empty state the game itself builds for a
+session without a list is `StructureBuilder.buildDataList()` plus
+`setDataArray([])` — the stock `EnemyList`/`AllyList` fallbacks do exactly that
+at `singleton\singleton-unitlist.js:120`/`:144` — so the port answers that
+object. A session that never loaded an original save holds no unit, and this
+port never loads one (`export_original_save`/`import_original_save` answer
+`Unsupported`).
+
+### The stop is the current map object's enemy list
+
+With the empty player list answered, `FilterControl.getAliveListArray`
+(`singleton\singleton-unitlist.js:272`) bundles `PlayerList.getAliveList`,
+`EnemyList.getAliveList` and `AllyList.getAliveList`. `EnemyList.getMainList`
+guards with `typeof session.getEnemyList === 'undefined'` — a proxy `get` trap
+fires on that `typeof`, so a declared-and-refusing member is correct behaviour —
+and the retail run stops there:
+
+```
+srpgstudio: ScriptCall_Enter failed: srpg: ScriptCall_Enter: TypeError:
+srpgstudio: game session does not declare "getEnemyList"; the object answers
+only its type-library interface's members
+```
+
+`getEnemyList` reads `[session+0x264]+0x28C` and wraps it through `0x423E20`
+with the interface id at `0x50330C`; the same object's `+0x290` (ally) and
+`+0x294` (guest) are the other two. Which object that cell holds is **not**
+established: the `0x320`-byte record keeps its tile text at `+0x28C` and its
+custom-data text at `+0x290` (`map_list::MapRecord`), and its six sub-lists live
+at `+0x280`, `+0x284`, `+0x260`, `+0x228`, `+0x230`, `+0x294` (read in that order
+at `0x47FD05..0x47FD74`). Either `[session+0x264]` is a runtime map object built
+from the record whose `+0x28C`.. are lists, or the two reads do not share the
+record's layout; the object's construction is the next thing to read, and until
+then the three members stay named refusals.
+
+### Why no battle-setup frame can be committed yet
+
+Unchanged in kind, and now named at its two inputs:
+
+- `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` draws the visible map
+  chips. `0x43DDC0` forwards to `0x403FC0`; behind it sit the record's cell
+  words (kept as words, per-cell encoding unread) and the chip graphics set
+  (`getMapChipGraphicsHandle`, slot 56). The record's two arrays are in
+  `MapRecord::cells`/`cells_second`, but nothing yet says which chip a word
+  selects, and the chip picture itself is a class-`0x12E` pool record whose
+  division `runtime.rts` addressing is open (`SATD-srpgstudio-project-graphics`).
+- `root.drawAsyncEventData` (`0x426810`) draws the screen effect and the async
+  event list; `setEffectAllRange(true)` stores alpha `255` / range `ALL`
+  (`executive\executive-scenemanager.js:135`), and the effect's drawing has no
+  `Visual` variant (ADR 0105), so a shared-draw mapping would change shared
+  crates.
+
+`drawUnitSet` stays the native empty loop: `_checkUnitParameter` runs before any
+unit exists, `session.getGuestList()` is not decoded, and `MapLayer.drawUnitLayer`
+draws the marking/range/light panels from unit and cursor state the port does not
+carry.
+
+### Corrections to the earlier sections
+
+- The stop recorded as `IScriptMapInfo.custom` (2026-12-10, first section) is
+  passed: the start record's `+0x290` text is zero length, so `custom` answers
+  the empty extension object and `SortieSetting.isNGForceSortie` sees
+  `undefined`. A record whose text is not empty still fails by name.
+- The stop after that, `session.setStartEndType`, is now answered; the run
+  reaches `session.getEnemyList` instead.
+- The `P2A-*` wrapper patch is gone and the ten traces are `log::debug!`
+  (`RUST_LOG=debug`), so the stop lines quoted above lose their `P2A-enter:`
+  prefix and the `P2A-MAP`/`P2A-SHOP`/`P2A-DIFF` prints of the earlier runs no
+  longer appear on stderr.
+
+### Behaviour evidence
+
+- Retail: `tests/title.rs`
+  `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup` —
+  two Enter presses, `battle_setup_stop` names `getEnemyList`,
+  `battle_setup_scene=3`,
+  `battle_setup_installed_map={"end":4556716,"height":18,"index":1,"name":"OP","width":25}`.
+- Retail: `tests/title.rs` `srpg_title_real_copy_enter_draws_the_transition_fill`
+  keeps `title_enter_frames=91` and the 26-step fill ramp.
+- Synthetic: `tests/host_api.rs`
+  `srpg_session_stores_the_two_words_the_battlesetup_entry_sets` — the
+  constructor's `7`/`0`, the setters, the negative clamp, the re-seed, and the
+  named `getEnemyList` refusal; `srpg_meta_session_total_player_list_is_the_empty_data_list`
+  — the answered list has `getCount() == 0`, is not an array, and is rebuilt per
+  read.
+
+### What stays open
+
+The current map object's three lists and its construction (the next stop), the
+six event-list members, `joinGuestUnit`, the chip cell encoding and the chip
+graphics set, and the screen effect's drawing — all under
+`SATD-srpgstudio-battle-setup`.

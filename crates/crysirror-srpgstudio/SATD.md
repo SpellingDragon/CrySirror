@@ -326,9 +326,15 @@ behaviour is everything `SceneType.BATTLESETUP` reads and draws between
 **What is measured.** The entry runs past the map's size cells: `getMapWidth`/
 `getMapHeight` answer the record's `+0x20`/`+0x24` (the cells `0x445B50` bounds
 an index with: `[+0x24]*[+0x20]`, stride `0x24`), so `CurrentMap.prepareMap`
-finishes and the stop is the map's custom object — `SortieSetting.isNGForceSortie`
-(`OT_NGSortie\MapNGSortie.js:130`) reads `mapInfo.custom.OT_NGSortie`, and the
-record's custom block is not decoded (`SATD-srpgstudio-map-info`). The frame's
+finishes. `IScriptMapInfo.custom` answers the empty extension object the start
+record's zero-length `+0x290` text produces, so
+`SortieSetting.isNGForceSortie` (`OT_NGSortie\MapNGSortie.js:130`) passes.
+`_completeSceneMemberData` (`scene\scene-battlesetup.js:106`) then stores the
+two session words (`setStartEndType` `+0x56F70`, `setMapBoundaryValue`
+`+0x4F200`), and `OpeningEventFlowEntry._checkUnitParameter` asks
+`EnemyList.getMainList` for `session.getEnemyList` — that is where the run now
+stops, because the current map object's lists (`+0x28C`/`+0x290`/`+0x294`) are
+not decoded. The frame's
 whole drawing is `session.drawMapSet(0, 0)` / `drawMapGrid` (layer 0),
 `session.drawUnitSet` (layer 1) and `root.drawAsyncEventData` (layer 1); the
 port answers the first three as declared no-draw members
@@ -350,9 +356,15 @@ does not carry, so no operation reaches `DrawState::commit`.
 2. the map chip draw path behind `drawMapSet`/`drawMapGrid`/`drawUnitSet`,
    including the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`,
    walked and discarded) and the chip asset set in the pool.
-3. the session's unit/player tables (`setStartEndType`, `setMapBoundaryValue`,
-   `getOpeningEventList`, `joinGuestUnit`, and `PlayerList`/`SortieSetting`
-   behind `FilterControl.getAliveListArray`).
+3. the session's unit/player tables. The two words the entry stores by value
+   (`+0x56F70`, `+0x4F200`) and the meta session's empty `DataList`
+   (`getTotalPlayerList`) are modelled; what stays open is the current map
+   object's three lists behind `getEnemyList`/`getAllyList`/`getGuestList`
+   (`+0x28C`/`+0x290`/`+0x294`, each returned through the `0x423E20` wrapper),
+   the six event-list readers (`getPlaceEventList` … `getMapCommonEventList`,
+   `+0x240`/`+0x244` on the same object, null without a map) and
+   `joinGuestUnit` (`0x43DAB0` takes five arguments and indexes the map by
+   `y*width+x`).
 4. the screen effect's drawing behind `0x426810` (`setEffectAllRange(true)` →
    alpha 255 / range `ALL`), which ADR 0105 leaves without a `Visual` variant.
 
@@ -368,6 +380,7 @@ stock `NewGame` commits a battle-setup frame.
 | --- | --- | --- |
 | 2026-12-10 | Registered while the scene-3 leaf pinned the driver chain: `newGame` → install → stack top 3 → `ScriptCall_Enter(3, -1)` after the frame's `Move`, observable through `diagnostics.scene`/`installed_map`; the entry stops at `IScriptMapInfo.getMapWidth` and the first frame's drawing is three declared no-draw members plus the screen effect. | The four tables above; the `CommandLayoutType.BATTLESETUP` list behind the command labels. |
 | 2026-12-10 | The map-info leaf answered the twelve members whose native getters read record cells, so the entry now passes `prepareMap` and its next stop is `IScriptMapInfo.custom` (the `OT_NGSortie` extension's `SortieSetting.isNGForceSortie`), registered as `SATD-srpgstudio-map-info`. The three draw entries now carry the call site and the missing shared-draw input in their own doc table. | The custom object, the chip cell arrays and chip graphics set, the unit/player tables, the screen effect's drawing. |
+| 2026-12-10 | The cell-array batch kept the record's two `width*height*4` arrays as words (`MapRecord::cells`/`cells_second`) and named `+0x290` the custom-data script text, so `IScriptMapInfo.custom` answers the empty object the start record's zero-length text produces and the entry passes the sortie setting. It also decoded the `IScriptGameSession` typelib member table (65 members, 54 functions, wrapper vtable `0x4DEB70` slot `7+index`), implemented the two session words the entry stores (`0x43D7C0`/`0x43D670`/`0x43D690`, constructor values `7`/`0` at `0x402305`/`0x401251`), and replaced `MetaSession.getTotalPlayerList`'s bare array with the empty `DataList`. The entry now stops at `session.getEnemyList` (`EnemyList.getMainList`, `singleton\singleton-unitlist.js:114`). | The current map object's lists (`+0x28C`/`+0x290`/`+0x294`), the six event-list members, `joinGuestUnit`, the chip cell encoding and chip graphics set, the screen effect's drawing. |
 
 ## SATD-srpgstudio-map-info
 
