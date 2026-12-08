@@ -38,7 +38,8 @@ pub enum Route {
     /// `begin_layer_target_image` / `begin_frame_capture`.
     Capture,
     /// Shared audio: `begin_audio_resource` / `begin_encoded_audio_resource`
-    /// to prepare, `audio_playing` / `audio_info` for channel transport.
+    /// to prepare, `audio_playing` / `audio_info` for channel transport, and
+    /// `AudioRequest::SetPan` for a live channel's stereo position.
     Audio,
     /// Shared text: `font_library` for faces and `text_measurement` for
     /// metrics; the adapter never shapes glyphs itself.
@@ -106,9 +107,7 @@ impl Route {
             Route::Control => "adapter control flow over shared crysirror-lua",
             Route::Layer => "upload_encoded_image + HostServices::submit scene commands",
             Route::Capture => "begin_canvas_image / begin_layer_prefix_image family",
-            Route::Audio => {
-                "begin_audio_resource / begin_encoded_audio_resource + audio_playing / audio_info"
-            }
+            Route::Audio => "begin_audio_resource / begin_encoded_audio_resource + audio_playing / audio_info + SetPan",
             Route::Text => "font_library / text_measurement",
             Route::MessageText => "HostServices::submit (shared TextRun)",
             Route::Input => "InputFrame",
@@ -343,17 +342,17 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "takess", route: Route::Capture },
     Entry { name: "savess", route: Route::Capture },
     Entry { name: "splay", route: Route::Audio },
-    Entry { name: "sfadein", route: Route::Open("volume unit and fade curve not established") },
-    Entry { name: "sfadeout", route: Route::Open("volume unit and fade curve not established") },
+    Entry { name: "sfadein", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "sfadeout", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sstop", route: Route::Audio },
-    Entry { name: "sxfade", route: Route::Open("volume unit and fade curve not established") },
-    Entry { name: "sfade", route: Route::Open("volume unit and fade curve not established") },
-    Entry { name: "span", route: Route::Open("pan has no shared channel property") },
+    Entry { name: "sxfade", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "sfade", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "span", route: Route::Audio },
     Entry { name: "seplay", route: Route::Audio },
-    Entry { name: "sefadein", route: Route::Open("volume unit and fade curve not established") },
-    Entry { name: "sefadeout", route: Route::Open("volume unit and fade curve not established") },
+    Entry { name: "sefadein", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "sefadeout", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sestop", route: Route::Audio },
-    Entry { name: "sefade", route: Route::Open("volume unit and fade curve not established") },
+    Entry { name: "sefade", route: Route::Open("fade curve and fade-record semantics not established") },
     Entry { name: "sepan", route: Route::Open("pan has no shared channel property") },
     Entry { name: "voice", route: Route::Audio },
     Entry { name: "/voice", route: Route::Audio },
@@ -436,6 +435,46 @@ pub const TRANS_HANDLER: u32 = 0x172830;
 /// queued command's `eq` is exempted at the queue seam for every tag
 /// (`Tag::only`), the same shape `system/extend/image_sys.lua:85` enqueues.
 pub const TRANS_ATTRIBUTES: &[&str] = &["type", "time", "rule", "vague", "input"];
+
+/// The native `splay` handler (RVA 0x173bd0).
+///
+/// The constructor pair is `push 0x7d89c0` (`"splay"`, 0x14c370) and
+/// `mov edx, 0x573bd0` (0x14c39a). The body reads `loop` (0x7d8a60) and
+/// compares its text with `"0"` (0x7d7f1c), `buffer` (0x7d5470), `file`
+/// (0x7d8a68), `gain` (0x7ded60), `pan` (0x7ded68) and `time` (0x7de434);
+/// the Shift-JIS "file not found or unsupported" literal sits at 0x7dea24.
+pub const SPLAY_HANDLER: u32 = 0x173bd0;
+
+/// The `splay` attribute vocabulary (handler RVA 0x173bd0).
+pub const SPLAY_ATTRIBUTES: &[&str] = &["file", "loop", "gain", "pan", "buffer", "time"];
+
+/// The native `seplay` handler (RVA 0x175280).
+///
+/// `voice` (RVA 0x176de0) delegates to it (0x576e17) with the same tag map, so
+/// both names carry this vocabulary. The body reads `loop` (0x7d8a60) against
+/// `"0"` (0x7d7f1c), `buffer` (0x7d5470), `file` (0x7d8a68), `gain`
+/// (0x7ded60), `id` (0x7de38c) and `skippable` (0x7ded6c). No `pan` and no
+/// `time` literal exists in the body, so `time` is wrapper transport.
+pub const SEPLAY_HANDLER: u32 = 0x175280;
+
+/// The `seplay`/`voice` attribute vocabulary (handler RVA 0x175280).
+///
+/// `id` and `skippable` are read by the handler but have no shared
+/// counterpart (the shared mixer has no id-keyed SE registry and no
+/// skip-time gate), so they stay outside the accepted set and fail by name
+/// instead of being dropped (`SATD-artemis-audio-record`).
+pub const SEPLAY_ATTRIBUTES: &[&str] = &["file", "loop", "gain", "buffer", "time"];
+
+/// The native `span` handler (RVA 0x174f30).
+///
+/// The constructor pair is `push 0x7d89f4` (`"span"`, 0x14c5d4) and
+/// `mov edx, 0x574f30` (0x14c5f5). The body reads `time` (0x7de434) and
+/// `pan` (0x7ded68) and applies both to the handle the last `splay` stored at
+/// `[engine+0x3958]` through 0x53d210.
+pub const SPAN_HANDLER: u32 = 0x174f30;
+
+/// The `span` attribute vocabulary (handler RVA 0x174f30).
+pub const SPAN_ATTRIBUTES: &[&str] = &["pan", "time"];
 
 /// The native `calllua` handler (RVA 0x158080).
 ///

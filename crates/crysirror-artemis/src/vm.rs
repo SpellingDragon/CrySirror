@@ -66,6 +66,25 @@ pub const SFX_CHANNEL: u32 = 1;
 /// Voice channel.
 pub const VOICE_CHANNEL: u32 = 2;
 
+/// Native per-mille amplitude → shared mixer voice gain.
+///
+/// `sound_gain` (`system/media/sound.lua:125-133`) answers 0..1000 for its
+/// 0..100 percent input, 1000 = unity, and the shared mixer multiplies samples
+/// by `AudioParameters.gain` directly, so the quotient is the linear amplitude.
+fn sound_gain(gain: i64) -> f32 {
+    gain as f32 / 1000.
+}
+
+/// Native -1000..1000 stereo position → shared `AudioParameters.pan` 0..1.
+///
+/// `sound_pan` (`system/media/sound.lua:99-122`) answers -1000 (left) .. 1000
+/// (right) with 0 centred; the shared pan is 0..1 with 0.5 centred. The
+/// native law beyond the endpoints is not established, so the mapping is the
+/// linear one both documents describe.
+fn sound_pan(pan: i64) -> f32 {
+    (pan as f32 + 1000.) / 2000.
+}
+
 /// Boot configuration read from the pack's `system.ini`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Boot {
@@ -833,6 +852,8 @@ pub struct MessageLayoutSpec {
 enum Stage {
     Resource,
     Voice,
+    /// A `span` pan waiting on the control submission its ticket belongs to.
+    Pan,
 }
 
 /// Where a dispatched tag came from.
@@ -852,6 +873,10 @@ struct PendingAudio {
     ticket: u64,
     stage: Stage,
     parameters: AudioParameters,
+    /// A `span` that arrived before this entry's voice was live: the shared
+    /// `SetPan` is a no-op without a playing voice, so it is submitted once the
+    /// publication is ready, matching the native play-then-pan order.
+    deferred_pan: Option<(f32, f32)>,
 }
 
 /// One `scetween` transition track (`mode="add"`).
@@ -2139,6 +2164,10 @@ impl Machine {
                 self.play_audio(host, &tag)?;
                 Ok(None)
             }
+            "span" => {
+                self.pan_audio(host, &tag)?;
+                Ok(None)
+            }
             "sstop" | "sestop" | "/voice" => {
                 tag.only(&[])?;
                 self.stop_audio(host, &tag)?;
@@ -3097,13 +3126,31 @@ impl Machine {
         Ok(())
     }
 
+    /// The native sound records.
+    ///
+    /// `splay` (handler RVA 0x173bd0) reads `loop`, `buffer`, `file`, `gain`,
+    /// `pan` and `time`. `loop` is compared as text with `"0"` (0x4aa770
+    /// against the 0x7d7f1c literal), so an absent key and every text other
+    /// than `"0"` loop; `gain` is the per-mille amplitude
+    /// `system/media/sound.lua:125-133` produces (0..1000, 1000 = unity) and
+    /// `pan` the -1000..1000 position `sound_pan` (`...:99-122`, 0 = centre).
+    /// Both are installed on the sound object through 0x53d080 / 0x53d210 only
+    /// when the key is present, so an absent key keeps the loader default
+    /// (unity / centre). `time` is `atoi` (0x6cbcef) and reaches the play call
+    /// 0x6146c0 as its fade; `buffer` is `atoi` and reaches the loader
+    /// 0x614230 as its third argument, defaulting to 0.
+    ///
+    /// `seplay` (0x175280, shared by `voice` through the 0x176e17 call) reads
+    /// the same `loop`/`buffer`/`file`/`gain` and adds `id`/`skippable`; it
+    /// has no `pan` and no `time` literal, so `time` is wrapper transport
+    /// there (`system/media/sound.lua:91`).
     fn play_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
-        tag.only(&["file", "loop", "vol"])?;
-        let channel = match tag.name.as_str() {
-            "splay" => BGM_CHANNEL,
-            "seplay" => SFX_CHANNEL,
-            _ => VOICE_CHANNEL,
+        let (channel, vocabulary) = match tag.name.as_str() {
+            "splay" => (BGM_CHANNEL, host_map::SPLAY_ATTRIBUTES),
+            "seplay" => (SFX_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
+            _ => (VOICE_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
         };
+        tag.only(vocabulary)?;
         let file = tag.required_attr("file")?.into_owned();
         let file = self.resolve_pack_path(tag, &file)?;
         let bytes = self.pack.open(&file).with_context(|| {
@@ -3113,20 +3160,48 @@ impl Machine {
                 tag.name
             )
         })?;
-        let looping = tag.int("loop")?.unwrap_or(0) != 0;
-        let volume = tag.int("vol")?.unwrap_or(100);
-        // The native volume unit is not established, so the adapter accepts a
-        // percentage and refuses anything else rather than rescaling silently.
+        let looping = tag.attr("loop").map(|value| value != "0").unwrap_or(true);
+        let gain = tag.int("gain")?.unwrap_or(1000);
         ensure!(
-            (0..=100).contains(&volume),
-            "{}: tag `{}`: `vol` {volume} is outside the percent range 0..=100; the native \
-             volume unit is not established, so it is not rescaled",
+            (0..=1000).contains(&gain),
+            "{}: tag `{}`: `gain` {gain} is outside the native per-mille range 0..=1000 \
+             (`system/media/sound.lua:125-133` answers 0..1000 with 1000 = unity)",
             tag.origin(),
             tag.name
         );
+        let pan = tag.int("pan")?.unwrap_or(0);
+        ensure!(
+            (-1000..=1000).contains(&pan),
+            "{}: tag `{}`: `pan` {pan} is outside the native range -1000..=1000 \
+             (`system/media/sound.lua:99-122` answers -1000..1000 with 0 centred)",
+            tag.origin(),
+            tag.name
+        );
+        let time = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            time >= 0,
+            "{}: tag `{}`: `time` {time} is negative; the handler feeds it to the \
+             play call as a millisecond fade",
+            tag.origin(),
+            tag.name
+        );
+        if let Some(buffer) = tag.int("buffer")? {
+            // The handler hands `buffer` to the loader (0x614230); the shared
+            // decoder has no streaming-buffer parameter, so the field is
+            // accepted and recorded rather than silently dropped.
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `{}`: `buffer` {buffer} has no shared decoder counterpart; \
+                 the resource decodes whole",
+                tag.origin(),
+                tag.name
+            );
+        }
         let mut parameters = AudioParameters {
-            gain: volume as f32 / 100.,
+            gain: sound_gain(gain),
+            pan: sound_pan(pan),
             looping,
+            fade_ms: time as f32,
             ..AudioParameters::default()
         };
         if channel == VOICE_CHANNEL {
@@ -3163,6 +3238,82 @@ impl Machine {
             ticket,
             stage: Stage::Resource,
             parameters,
+            deferred_pan: None,
+        });
+        Ok(())
+    }
+
+    /// The native `span` handler (RVA 0x174f30): a stereo position on the BGM
+    /// handle the last `splay` stored at `[engine+0x3958]`.
+    ///
+    /// The body reads `time` (0x7de434) first and then `pan` (0x7ded68) into
+    /// 0x53d210, the same setter `splay` uses, with `time` as the fade. It
+    /// fetches `pan` without a presence test, so an absent key would parse as
+    /// `atoi("") = 0` and hard-pan left; the adapter requires the key instead
+    /// of reproducing that default. The shared `SetPan` is a no-op on a
+    /// channel with no playing voice, so a pan that arrives while the `splay`
+    /// is still preparing waits on that entry and is submitted once the voice
+    /// is live (the native order is play-then-pan as well).
+    fn pan_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(host_map::SPAN_ATTRIBUTES)?;
+        let pan = tag.int("pan")?.with_context(|| {
+            format!(
+                "{}: tag `span` requires `pan`: the handler reads it without a presence \
+                 test, so an absent key would parse as 0 and hard-pan left",
+                tag.origin()
+            )
+        })?;
+        ensure!(
+            (-1000..=1000).contains(&pan),
+            "{}: tag `span`: `pan` {pan} is outside the native range -1000..=1000 \
+             (`system/media/sound.lua:99-122` answers -1000..1000 with 0 centred)",
+            tag.origin()
+        );
+        let time = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            time >= 0,
+            "{}: tag `span`: `time` {time} is negative; the handler feeds it to the pan \
+             setter as a millisecond fade",
+            tag.origin()
+        );
+        let pan = sound_pan(pan);
+        let fade_ms = time as f32;
+        if let Some(pending) = self
+            .pending_audio
+            .iter_mut()
+            .find(|pending| pending.channel == BGM_CHANNEL)
+        {
+            pending.deferred_pan = Some((pan, fade_ms));
+            return Ok(());
+        }
+        let playing = host
+            .audio_playing(self.client, BGM_CHANNEL)
+            .with_context(|| format!("{}: tag `span` channel {BGM_CHANNEL}", tag.origin()))?;
+        if !playing {
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `span`: the BGM channel has no live voice, so there is no shared \
+                 pan target; the native handle exists but is silent",
+                tag.origin()
+            );
+            return Ok(());
+        }
+        let ticket = host
+            .begin_audio(
+                self.client,
+                AudioRequest::SetPan {
+                    channel: BGM_CHANNEL,
+                    pan,
+                    fade_ms,
+                },
+            )
+            .with_context(|| format!("{}: tag `span` channel {BGM_CHANNEL}", tag.origin()))?;
+        self.pending_audio.push(PendingAudio {
+            channel: BGM_CHANNEL,
+            ticket,
+            stage: Stage::Pan,
+            parameters: AudioParameters::default(),
+            deferred_pan: None,
         });
         Ok(())
     }
@@ -3193,6 +3344,7 @@ impl Machine {
             ticket,
             stage: Stage::Voice,
             parameters: AudioParameters::default(),
+            deferred_pan: None,
         });
         Ok(())
     }
@@ -4447,6 +4599,7 @@ impl Machine {
                                 ticket,
                                 stage: Stage::Voice,
                                 parameters: pending.parameters,
+                                deferred_pan: pending.deferred_pan,
                             };
                             index += 1;
                             continue;
@@ -4464,6 +4617,43 @@ impl Machine {
                             self.pending_audio.remove(index);
                             bail!(
                                 "audio publication failed on channel {}: {}",
+                                pending.channel,
+                                receipt.error.unwrap_or_else(|| "no error recorded".into())
+                            );
+                        }
+                        AudioPreparePhase::Ready => {
+                            if let Some((pan, fade_ms)) = pending.deferred_pan {
+                                let ticket = host.begin_audio(
+                                    client,
+                                    AudioRequest::SetPan {
+                                        channel: pending.channel,
+                                        pan,
+                                        fade_ms,
+                                    },
+                                )?;
+                                self.pending_audio.push(PendingAudio {
+                                    channel: pending.channel,
+                                    ticket,
+                                    stage: Stage::Pan,
+                                    parameters: AudioParameters::default(),
+                                    deferred_pan: None,
+                                });
+                            }
+                            self.pending_audio.remove(index);
+                        }
+                    }
+                }
+                Stage::Pan => {
+                    let receipt = host.audio_preparation(client, pending.ticket)?;
+                    match receipt.phase {
+                        AudioPreparePhase::Pending => {
+                            index += 1;
+                            continue;
+                        }
+                        AudioPreparePhase::Failed => {
+                            self.pending_audio.remove(index);
+                            bail!(
+                                "audio pan control failed on channel {}: {}",
                                 pending.channel,
                                 receipt.error.unwrap_or_else(|| "no error recorded".into())
                             );

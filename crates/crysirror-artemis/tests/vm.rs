@@ -163,6 +163,9 @@ impl Log {
     fn contains(&self, call: &str) -> bool {
         self.calls().iter().any(|entry| entry == call)
     }
+    fn contains_prefix(&self, prefix: &str) -> bool {
+        self.calls().iter().any(|entry| entry.starts_with(prefix))
+    }
     fn count(&self, call: &str) -> usize {
         self.calls().iter().filter(|entry| *entry == call).count()
     }
@@ -377,11 +380,27 @@ impl HostServices for Host {
 
     fn begin_audio(&mut self, _: ClientId, request: AudioRequest) -> crysirror_core::Result<u64> {
         match request {
-            AudioRequest::PlayResource { channel, .. } => {
-                self.log.record(&format!("begin_audio.PlayResource.{channel}"));
+            AudioRequest::PlayResource {
+                channel,
+                parameters,
+                ..
+            } => {
+                self.log.record(&format!(
+                    "begin_audio.PlayResource.{channel}.gain={:.3}.pan={:.3}.loop={}.fade={:.0}",
+                    parameters.gain, parameters.pan, parameters.looping, parameters.fade_ms
+                ));
             }
             AudioRequest::Stop { channel, .. } => {
                 self.log.record(&format!("begin_audio.Stop.{channel}"));
+            }
+            AudioRequest::SetPan {
+                channel,
+                pan,
+                fade_ms,
+            } => {
+                self.log.record(&format!(
+                    "begin_audio.SetPan.{channel}.pan={pan:.3}.fade={fade_ms:.0}"
+                ));
             }
             other => self.log.record(&format!("begin_audio.{other:?}")),
         }
@@ -483,6 +502,17 @@ fn boot_machine(script: &str) -> (tempfile::TempDir, Machine) {
     let (dir, pack) = mount_entries(&[
         ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
         ("system/first.iet", script.as_bytes().to_vec()),
+    ]);
+    let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    (dir, machine)
+}
+
+/// Same boot shape with one `.ogg` the sound records can open.
+fn boot_sound_machine(script: &str) -> (tempfile::TempDir, Machine) {
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("se/bgm01.ogg", b"OggS".to_vec()),
     ]);
     let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
     (dir, machine)
@@ -1340,7 +1370,7 @@ end
 [calllua function=\"system_initlua\"]
 [calllua function=\"system_loadinglua\"]
 [lyc id=3 file=\"bg/sky.png\"]
-[splay file=\"se/bgm01.ogg\" vol=80 loop=1]
+[splay file=\"se/bgm01.ogg\" gain=800 loop=1 time=250]
 [takess]
 [lysave id=3]
 [savess]
@@ -1354,7 +1384,7 @@ end
 /// game's `readScript` uses for `{"jump", …}`.
 const INIT_LUA_HOST: &str = "\
 function system_datadummy()
-  e:tag{\"seplay\", file=\"se/click.ogg\", vol=50}
+  e:tag{\"seplay\", file=\"se/click.ogg\", gain=500}
 end
 system_datadummy()
 ";
@@ -1473,8 +1503,12 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
     }
+    // `span` left the Open list with the shared pan control.
+    let span = inventory.find(Namespace::Tag, "span").expect("span");
+    assert_eq!(span.entry.route.state(), State::Handled);
+    assert!(span.entry.route.capability().contains("SetPan"));
     // Open rows carry a reason and stay visibly open.
-    for name in ["span"] {
+    for name in ["sfadein", "sxfade"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(row.entry.route.reason().is_some());
@@ -1578,7 +1612,7 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
         host.log.calls()
     );
     assert!(
-        host.log.contains("begin_audio.PlayResource.0"),
+        host.log.contains_prefix("begin_audio.PlayResource.0"),
         "the prepared resource was never published to the channel: {:?}",
         host.log.calls()
     );
@@ -1591,19 +1625,152 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
 }
 
 #[test]
+fn test_vm_splay_record_maps_gain_pan_loop_and_fade() {
+    // `gain` is `sound_gain`'s per-mille answer (`system/media/sound.lua:125-133`,
+    // 1000 = unity) installed through 0x53d080, `pan` is `sound_pan`'s
+    // -1000..1000 position (`...:99-122`, 0 centred) installed through
+    // 0x53d210, `loop` is the text compared with `"0"` (0x4aa770) and `time`
+    // reaches the play call 0x6146c0 as its millisecond fade.
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n[splay file=\"se/bgm01.ogg\" gain=1000 pan=-1000 loop=0 time=250]\n[stop]\n",
+    );
+    let mut host = host();
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    assert!(
+        calls.iter().any(|call| call
+            == "begin_audio.PlayResource.0.gain=1.000.pan=0.000.loop=false.fade=250"),
+        "{calls:?}"
+    );
+}
+
+#[test]
+fn test_vm_splay_record_defaults_to_unity_centre_loop_and_no_fade() {
+    // The handler installs `gain` and `pan` only when the key is present, so an
+    // absent key keeps the loader default: unity and centre. `loop` is absent
+    // (never `"0"`), so it loops, and an absent `time` is `atoi`'s 0.
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\"]\n[stop]\n");
+    let mut default_host = host();
+    for _ in 0..3 {
+        machine.step(&mut default_host, Default::default(), 64).unwrap();
+    }
+    let calls = default_host.log.calls();
+    assert!(
+        calls.iter().any(|call| call
+            == "begin_audio.PlayResource.0.gain=1.000.pan=0.500.loop=true.fade=0"),
+        "{calls:?}"
+    );
+
+    // Only the exact text `"0"` stops the loop; every other text keeps it.
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n[splay file=\"se/bgm01.ogg\" loop=\"00\" gain=500 pan=1000]\n[stop]\n",
+    );
+    let mut looped_host = host();
+    for _ in 0..3 {
+        machine.step(&mut looped_host, Default::default(), 64).unwrap();
+    }
+    let calls = looped_host.log.calls();
+    assert!(
+        calls.iter().any(|call| call
+            == "begin_audio.PlayResource.0.gain=0.500.pan=1.000.loop=true.fade=0"),
+        "`loop=\"00\"` is not the `\"0\"` the handler compares against: {calls:?}"
+    );
+}
+
+#[test]
+fn test_vm_span_defers_pan_until_the_splay_voice_is_live() {
+    // `span` (handler RVA 0x174f30) pans the handle the last `splay` stored at
+    // `[engine+0x3958]`, through the same 0x53d210 setter, with `time` as the
+    // fade. The shared `SetPan` is a no-op without a playing voice, so the pan
+    // waits for the publication and is then submitted, play before pan.
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n[splay file=\"se/bgm01.ogg\" gain=500]\n[span pan=500 time=100]\n[stop]\n",
+    );
+    let mut host = host();
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    let play = calls
+        .iter()
+        .position(|call| call == "begin_audio.PlayResource.0.gain=0.500.pan=0.500.loop=true.fade=0")
+        .unwrap_or_else(|| panic!("the splay was not published: {calls:?}"));
+    let pan = calls
+        .iter()
+        .position(|call| call == "begin_audio.SetPan.0.pan=0.750.fade=100")
+        .unwrap_or_else(|| panic!("the span pan never reached SetPan: {calls:?}"));
+    assert!(play < pan, "the pan must follow the publication: {calls:?}");
+}
+
+#[test]
+fn test_vm_sound_records_refuse_foreign_and_out_of_range_fields() {
+    // `vol` is the adapter's old percent word; the handler has no such literal,
+    // so it stays outside the vocabulary and fails by name.
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\" vol=80]\n");
+    let mut host = host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`vol` is not a native `splay` field");
+    let text = format!("{error:#}");
+    assert!(text.contains("attribute vol=\"80\""), "{text}");
+    assert!(text.contains(r#"["file", "loop", "gain", "pan", "buffer", "time"]"#), "{text}");
+
+    // The gain unit is per-mille; 1001 is outside it.
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\" gain=1001]\n");
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`gain` 1001 is outside 0..=1000");
+    let text = format!("{error:#}");
+    assert!(text.contains("`gain` 1001 is outside the native per-mille range"), "{text}");
+
+    // The pan unit is -1000..=1000; -1001 is outside it.
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[span pan=-1001 time=10]\n");
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`pan` -1001 is outside -1000..=1000");
+    let text = format!("{error:#}");
+    assert!(text.contains("`pan` -1001 is outside the native range"), "{text}");
+
+    // The handler reads `pan` without a presence test; the adapter requires it
+    // instead of letting `atoi("")` hard-pan left.
+    let (_dir, mut machine) = boot_sound_machine("*first\n[span time=10]\n");
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`span` without `pan` would pan hard left natively");
+    let text = format!("{error:#}");
+    assert!(text.contains("tag `span` requires `pan`"), "{text}");
+
+    // `seplay` reads `id`/`skippable`, which have no shared counterpart; they
+    // stay outside its vocabulary and fail by name rather than being dropped.
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[seplay id=3 file=\"se/bgm01.ogg\"]\n");
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`id` has no shared SE registry");
+    let text = format!("{error:#}");
+    assert!(text.contains("attribute id=\"3\""), "{text}");
+}
+
+#[test]
 fn test_vm_open_contract_fails_visibly() {
     // A native tag whose contract is Open.
-    let (_dir, mut machine) = boot_machine("*first\n[span id=1 lv=50]\n");
+    let (_dir, mut machine) = boot_machine("*first\n[sfadein time=100]\n");
     let mut host = host();
     let error = machine
         .step(&mut host, Default::default(), 64)
         .expect_err("an Open contract must fail");
     let text = format!("{error:#}");
-    assert!(text.contains("`span`"), "{text}");
+    assert!(text.contains("`sfadein`"), "{text}");
     assert!(text.contains("Open"), "{text}");
     assert!(text.contains("system/first.iet:2"), "{text}");
     assert!(text.contains("label `first`"), "{text}");
-    assert!(text.contains("pan has no shared channel property"), "{text}");
+    assert!(text.contains("fade curve and fade-record semantics"), "{text}");
 
     // A deliberate refusal.
     let (_dir, mut machine) =

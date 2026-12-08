@@ -853,43 +853,68 @@ named sheet, both observed through the host's composed frames.
 
 ## SATD-artemis-audio-record
 
-**Scope and current location.** `src/vm.rs` `play_audio` and the audio rows of
-`src/host_map.rs`: `splay`/`seplay`/`voice` (`Route::Audio`) with the vocabulary
-`["file", "loop", "vol"]`, and `sfadein`/`sfadeout`/`sxfade`/`sfade`
-(`Route::Open("volume unit and fade curve not established")`), `span`
-(`Route::Open("pan has no shared channel property")`).
+**Scope and current location (batch 11).** `src/vm.rs` `play_audio` and
+`pan_audio`, and the audio rows of `src/host_map.rs`. Resolved in this batch:
+`splay` (`Route::Audio`, native vocabulary `["file", "loop", "gain", "pan",
+"buffer", "time"]`) and `span` (`Route::Audio`, `AudioRequest::SetPan`).
+Still open here: `sfadein`/`sfadeout`/`sxfade`/`sfade`/`sefadein`/`sefadeout`/
+`sefade`/`sepan` (`Route::Open("fade curve and fade-record semantics not
+established")`), `splay`'s `buffer`, and `seplay`/`voice`'s `id`/`skippable`.
 
-**Detail.** The native `splay` handler is RVA 0x173bd0 (registered by
-`push 0x7d89c0` at 0x14c370 and `mov edx, 0x573bd0` at 0x14c39a). It reads
-exactly `loop` (0x7d8a60, `push 4`), the positional `"0"` (0x7d7f1c,
-`push 1`), `buffer` (0x7d5470), `file` (0x7d8a68, `push 4`), `gain`
-(0x7ded60, `push 4`) and `pan` (0x7ded68, `push 3`), plus a Shift-JIS
-"file not found or unsupported" message at 0x3dd624. It reads no `vol`, and no
-`time`. The adapter's vocabulary therefore names a field the handler does not
-have and omits three it does.
+**Detail (corrected).** The native `splay` handler is RVA 0x173bd0 (registered
+by `push 0x7d89c0` at 0x14c370 and `mov edx, 0x573bd0` at 0x14c39a). It reads
+`loop` (0x7d8a60), `buffer` (0x7d5470), `file` (0x7d8a68), `gain` (0x7ded60),
+`pan` (0x7ded68) and `time` (0x7de434), plus the Shift-JIS "file not found or
+unsupported" message at VA 0x7dea24. It reads no `vol`. An earlier revision of
+this record said `time` was unread; the body reads it at 0x17416f
+(`atoi` 0x6cbcef) and passes it to the play call 0x6146c0 as the fade, so that
+claim is withdrawn.
+
+`loop` is a text compare with `"0"` (0x4aa770 against 0x7d7f1c): absent loops,
+only the exact text `"0"` clears it. `gain` and `pan` are installed through
+0x53d080 / 0x53d210 only when present, so an absent key keeps the loader
+default (unity / centre). `time` is milliseconds. `buffer` is an integer handed
+to the loader 0x614230 as its third argument; the loader's use of it is not
+isolated — the earlier "load without playing" reading was a guess and is
+withdrawn.
 
 The retail record is `e:tag{"splay", file=(':bgm/'..file..game.soundext),
 time=(time), loop=(loop), gain=(gain)}` followed by
 `e:tag{"span", pan=(pan), time=(ptime)}` (`system/media/bgm.lua:38-39`).
 `gain` is `sound_gain(p.vol or 100)` (`system/media/sound.lua:125-133`): the
-input is a 0..100 step count and the answer is 0..1000, so the handler's unit is
-per-mille with 1000 = unity. `pan` is `sound_pan` (`...:99-112`): -1000..1000
-with 0 centered, and the string forms `c`/`l`/`r`/`l<n>`/`r<n>`. `time` on
-`splay` is written by the wrapper but unread by the handler, i.e. transport.
+input is a 0..100 step count and the answer is 0..1000 per-mille with
+1000 = unity. `pan` is `sound_pan` (`...:99-122`): -1000..1000 with 0 centered;
+the string forms `c`/`l`/`r`/`l<n>`/`r<n>` are folded to numbers by that Lua
+function before the tag is issued. `span`'s handler (RVA 0x174f30) reads `pan`
+with no presence test, so an absent key would be `atoi("") = 0`, hard left.
 
-**Remaining work.** Establish the native gain unit against the shared mixer
-(`AudioParameters.gain` today comes from the adapter's `vol` percent), then read
-`gain` (0..1000) with `time` as transport. `span`'s recorded reason is stale:
-the shared surface does carry a stereo position (`AudioParameters.pan`, 0..1
-with 0.5 centred, and `AudioRequest::Balance`), so what is missing is the native
-pan-to-shared mapping and the per-request fade, not a channel property.
-`buffer` (load without playing) has no established shared counterpart yet.
+**Remaining work.**
 
-**Closure evidence.** The retail `splay`/`span` pair from `bgm_play` accepted
-with the per-mille conversion, and a behaviour check that a `gain="1000"`
-source plays at unity while `gain="500"` is half, plus a `span pan="l100"`
-moving the voice left. Until then the tags fail by name rather than dropping the
-fields.
+- `sfade`/`sfadein`/`sfadeout`/`sxfade`/`sefade*`: the record (`gain` per-mille,
+  `time` ms, `id` for the SE forms) is shared with `splay`, but the handlers'
+  fade curves and their transport form are not isolated; the rows stay Open
+  with the corrected reason. `sfadein` (0x174490) carries the same six fields
+  as `splay`.
+- `sepan` (0x174fd0 family is `span`; the SE pan row is its own handler) needs
+  an id-keyed SE registry before it can target a voice; the shared pan targets
+  a channel.
+- `splay`'s `buffer` needs a shared loader counterpart (streaming/preload
+  budget) before it can be mapped; today it is accepted and logged.
+- `seplay`/`voice`'s `id` and `skippable` need an id-keyed SE registry and a
+  skip-time gate; both stay outside the vocabulary and fail by name.
+
+**Closure evidence (partial, batch 11).** The retail `splay`/`span` pair from
+`bgm_play` is accepted with the per-mille conversion
+(`gain/1000` → `AudioParameters.gain`, `(pan+1000)/2000` →
+`AudioParameters.pan`, `time` → `fade_ms`, deferred pan → `SetPan`), pinned by
+`tests/vm.rs` `test_vm_splay_record_maps_gain_pan_loop_and_fade`,
+`test_vm_splay_record_defaults_to_unity_centre_loop_and_no_fade`,
+`test_vm_span_defers_pan_until_the_splay_voice_is_live` and
+`test_vm_sound_records_refuse_foreign_and_out_of_range_fields`. The gated boot
+moved from `title_windows:36` (splay vocabulary refusal) to
+`title1_next2:90:halted`. The audible half (a `gain="500"` source at half
+amplitude, a `span pan="l100"` moving the voice left) still needs a listening
+check against the shared output.
 
 ## SATD-artemis-tag-boolean-attribute
 
