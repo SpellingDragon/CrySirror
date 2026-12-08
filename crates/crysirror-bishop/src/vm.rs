@@ -882,7 +882,8 @@ impl Machine {
         self.text_started = true;
         // The declared text start is a Game-scene path: the unread operators
         // the following flow meets run the declared table (design §02.10.9).
-        self.game_execution = true;
+        // The switch is the one entry point, not a second write of its flag.
+        self.begin_game_execution()?;
         self.condition = None;
         Ok(site)
     }
