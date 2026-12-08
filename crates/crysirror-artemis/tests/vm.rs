@@ -4415,6 +4415,52 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
     );
 }
 
+/// `lydel` removes the layer node but not the message-container record.
+///
+/// The native container records live in engine-level maps keyed by
+/// `[engine+0x3450]` (`[engine+0x3550]..+0x3568`, `docs/native-api/artemis.md`
+/// "Message transitions"), and `lydel` (0x167e80) only walks the layer tree
+/// (0x1dc890). The framework relies on that split: `set_textfont`
+/// (`system/init.lua:429-436`) writes the `csv.font` record once per name/id,
+/// and `notify` (`system/adv/system.lua:189-216`) deletes `znotify` at the end
+/// of every notification, so the second notification prints with no `font`
+/// tag and still needs the `face` the first one stored. The text buffer
+/// belongs to the drawable node, so the reused container starts empty.
+#[test]
+fn artemis_lydel_keeps_the_text_container_record() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"znotify\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\", color=\"0xffffff\"}\n\
+         e:tag{\"print\", data=\"first\"}\n\
+         e:tag{\"/chgmsg\"}\n\
+         e:tag{\"lydel\", id=\"znotify\"}\n\
+         e:tag{\"chgmsg\", id=\"znotify\"}\n\
+         e:tag{\"print\", data=\"second\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let text = machine.layer_text("znotify").expect("the reused container");
+    assert_eq!(
+        text.text(),
+        "second",
+        "the reused container kept the deleted layer's text"
+    );
+    let last = host
+        .log
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("submit.PutVisual.text:"))
+        .next_back()
+        .expect("the reused container never published its text");
+    assert!(
+        last.contains("second|font01|20|0,0,400,80"),
+        "the container record did not survive `lydel`: {last}"
+    );
+}
+
 /// The native ruby buffers are global: a nested `ruby` is the logged error
 /// 「rubyタグは二重にできません。」 (0x7de7d4) and keeps the open block, an
 /// unmatched `/ruby` is the logged error at 0x7de7fc, and `print` inside the
@@ -4598,6 +4644,70 @@ fn artemis_wait_unestablished_branches_fail_by_name() {
             assert!(text.contains(needle), "{queue}: {text}");
         }
     }
+}
+
+/// The `ex` wait reaches the native handler with the dispatcher's fields still
+/// on the table.
+///
+/// The retail prologue queues `{"ex", func="wait", time=500}`
+/// (`script/00_pro.ast`). `scriptMainloop` (`system/adv/mainloop.lua:170-191`)
+/// copies the command, writes `function="tags.ex"` and `[1]="calllua"`, so
+/// `tags.ex` (`system/extend/script.lua:80-102`) receives the command table
+/// with `func` and `function` on it; its `wait` branch calls `eqwait(p)` and
+/// `wait()` (`system/adv/func.lua:448-456`) rewrites `[1]="wait"`, defaults
+/// `input` to 1 and sets `eq`, leaving both keys. The enqueued tag therefore
+/// carries `func`/`function` beside the wait's own fields; the native handler
+/// (0x15c480) looks up its five literals only, so the pair is transport and
+/// the shape must not be refused.
+#[test]
+fn artemis_ex_wait_carries_the_dispatcher_fields() {
+    let script = queued_boot(
+        "tags = tags or {}\n\
+         function tcopy(old) local t = {} for k, v in pairs(old) do t[k] = v end return t end\n\
+         function tag(p) if p.eq then e:enqueueTag(p) else e:tag(p) end end\n\
+         function wait(p, eq)\n\
+         \tif type(p) ~= 'table' then p = { time=p } end\n\
+         \tif not p.se then p.time = p.time or p['0'] or 0 end\n\
+         \tp.input = p.input or 1\n\
+         \tp.eq = p.eq or eq\n\
+         \tp[1] = 'wait'\n\
+         \ttag(p)\n\
+         end\n\
+         function eqwait(p) wait(p, true) end\n\
+         function tags.ex(e, p)\n\
+         \tif p.func == 'wait' then eqwait(p) end\n\
+         \treturn 1\n\
+         end\n\
+         local v = { 'ex', func='wait', time=250 }\n\
+         local p = tcopy(v)\n\
+         p['function'] = 'tags.' .. p[1]\n\
+         p[1] = 'calllua'\n\
+         e:tag(p)",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    let mut waited = None;
+    for step in 0..8 {
+        let yielded = machine
+            .step(&mut host, Default::default(), 256)
+            .unwrap_or_else(|error| panic!("step {step}: {error:#}"));
+        if let VmYield::WaitUntil(at) = yielded {
+            if at == NOW + 250 {
+                waited = Some(at);
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        waited,
+        Some(NOW + 250),
+        "the `ex` wait did not reach the native clock predicate"
+    );
+    assert_eq!(
+        machine.script_status(),
+        1,
+        "`input` defaults to the click status"
+    );
 }
 
 /// `trans` (handler RVA 0x172830) records the request and arms no VM wait on
@@ -6778,5 +6888,95 @@ fn test_real_boot_title_button_answers_a_pointer() {
             *modified <= stamp,
             "{path} was written during the probe ({modified:?} > {stamp:?})"
         );
+    }
+}
+
+/// Gated probe (scratch): drive the `click2` loop with ENTER and print the
+/// stop, the text-run delta and the upload delta of every press.
+#[test]
+fn scratch_real_boot_click2_enter() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("scratch_real_boot_click2_enter: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = ticking_host(64);
+    // Boot to the title's own `[stop]`.
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::Halted) => break,
+            Ok(_) => {}
+            Err(error) => panic!("boot failed: {error:#}"),
+        }
+    }
+    let (parked, _) = machine.position();
+    println!("scratch_parked={parked}");
+    // The title start button (`339,628 136x66`): hover seeds `btn.cursor`.
+    let mut hover = crysirror_core::service::InputFrame::default();
+    hover.pointer_x = 407;
+    hover.pointer_y = 661;
+    machine.step(&mut host, hover, 4096).expect("the hover step");
+    let mut click = hover;
+    click.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    click.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    machine.step(&mut host, click, 4096).expect("the start press");
+    let mut out = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, hover, 4096) {
+            Ok(VmYield::WaitForInput) => { out = "input".into(); break }
+            Ok(VmYield::Halted) => { out = "halted".into(); break }
+            Ok(_) => {}
+            Err(error) => { out = format!("error:{}", format!("{error:#}").lines().next().unwrap_or("")); break }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("scratch_start={label}:{items}:{out}");
+
+    let mut keyboard = crysirror_core::service::InputFrame::default();
+    keyboard.pointer_x = 10;
+    keyboard.pointer_y = 10;
+    keyboard.buttons_down = crysirror_core::service::buttons::ENTER;
+    keyboard.buttons_pressed = crysirror_core::service::buttons::ENTER;
+    let mut idle = keyboard;
+    idle.buttons_down = 0;
+    idle.buttons_pressed = 0;
+    let text_count = |log: &Log| log.calls().iter().filter(|c| c.starts_with("submit.PutVisual.text:")).count();
+    let mut prev_texts = text_count(&host.log);
+    let mut presses = 0;
+    loop {
+        presses += 1;
+        let before_uploads = host.log.calls().len();
+        let mut stop = String::new();
+        match machine.step(&mut host, keyboard, 4096) {
+            Ok(_) => {}
+            Err(error) => { stop = format!("error:{}", format!("{error:#}").lines().next().unwrap_or("")); }
+        }
+        if stop.is_empty() {
+            for _ in 0..1024 {
+                match machine.step(&mut host, idle, 4096) {
+                    Ok(VmYield::WaitForInput) => { stop = "input".into(); break }
+                    Ok(VmYield::Halted) => { stop = "halted".into(); break }
+                    Ok(VmYield::BudgetExhausted) => { stop = "budget".into(); break }
+                    Ok(_) => {}
+                    Err(error) => { stop = format!("error:{}", format!("{error:#}").lines().next().unwrap_or("")); break }
+                }
+            }
+            if stop.is_empty() { stop = "wait".into(); }
+        }
+        let (label, items) = machine.position();
+        let calls = host.log.calls();
+        let texts: Vec<&String> = calls[before_uploads..].iter()
+            .filter(|c| c.starts_with("submit.PutVisual.text:")).collect();
+        let now_texts = text_count(&host.log);
+        let uploads: Vec<&str> = calls[before_uploads..].iter()
+            .filter_map(|c| c.strip_prefix("upload_encoded_image.name:")).collect();
+        let last_text = texts.last().map(|c| c.trim_start_matches("submit.PutVisual.text:").split('|').next().unwrap_or("")).unwrap_or("");
+        let last_text: String = last_text.chars().take(24).collect();
+        println!("scratch_enter={presses}:{label}:{items}:{stop}:texts={now_texts}(+{}):new_text={last_text:?}:uploads={uploads:?}",
+            now_texts.saturating_sub(prev_texts));
+        prev_texts = now_texts;
+        if stop != "input" || presses >= 320 { break; }
     }
 }

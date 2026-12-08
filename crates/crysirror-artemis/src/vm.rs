@@ -1416,6 +1416,20 @@ pub struct Machine {
     /// back as the ancestor origin of a hit rectangle
     /// (`SATD-artemis-layer-path`).
     detached_sheets: BTreeMap<String, PropertySheet>,
+    /// Message-container records that outlived their layer node.
+    ///
+    /// The native container records live in engine-level maps keyed by the
+    /// current container id (`[engine+0x3550]..+0x3568`, key `[engine+0x3450]`)
+    /// beside the layer tree; `lydel` (0x167e80) only walks the tree
+    /// (0x1dc890). The framework depends on that split: `notify`
+    /// (`system/adv/system.lua:189-216`) sets `znotify`'s font through
+    /// `set_textfont`, which runs once per name/id (`system/init.lua:429-436`),
+    /// and deletes the layer at the end of every notification — the next
+    /// notification prints again with no `font` tag, so the record carrying
+    /// `face`/`size`/… must still be there. The adapter stores the record on
+    /// the layer, so `lydel` parks the sheet here and `ensure_layer` restores
+    /// it; the text buffer belongs to the drawable node and starts empty.
+    text_container_records: BTreeMap<String, PropertySheet>,
     /// Running layer animations (`lytween`), advanced once per frame.
     tweens: Vec<Tween>,
     /// The native tween set `[engine+0x3608]` is open (`tweenset`, handler
@@ -1529,6 +1543,7 @@ impl Machine {
             callbacks: BTreeMap::new(),
             layer_events: BTreeMap::new(),
             detached_sheets: BTreeMap::new(),
+            text_container_records: BTreeMap::new(),
             tweens: Vec::new(),
             tween_set: false,
             deferred_tweens: Vec::new(),
@@ -3025,13 +3040,16 @@ impl Machine {
             let handle = self.layer_handle(tag, id)?;
             let z = self.layer_z(id);
             self.layer_aliases.remove(id);
+            // A text container the framework reuses after `lydel` keeps its
+            // record (face/size/area); see `text_container_records`.
+            let properties = self.text_container_records.remove(id).unwrap_or_default();
             self.layers.insert(
                 id.to_string(),
                 Layer {
                     handle,
                     z,
                     node: None,
-                    properties: PropertySheet::default(),
+                    properties,
                     text: MessageText::default(),
                 },
             );
@@ -3749,6 +3767,14 @@ impl Machine {
             // fails; keep the same tolerance.
             return Ok(());
         };
+        // The message-container record is not part of the layer tree. Its
+        // face marks a text container (`font` writes it,
+        // `system/init.lua:443`); park the sheet so a later `font`/`print` on
+        // the same id reads the record the framework's one-time `set_textfont`
+        // guard assumes is still there (`system/adv/system.lua:189-216`).
+        if layer.properties.values.contains_key("face") {
+            self.text_container_records.insert(id.clone(), layer.properties.clone());
+        }
         // The node is gone, so every second key `lyrename` gave it names
         // nothing any more. How the native erase treats an aliased entry is
         // not established (`SATD-artemis-layer-path`); the adapter keeps the

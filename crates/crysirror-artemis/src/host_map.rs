@@ -499,7 +499,26 @@ pub const WAIT_HANDLER: u32 = 0x15c480;
 /// selector (`system/adv/func.lua:4-9` routes `p.eq` to `e:enqueueTag`), so
 /// the queue seam exempts it for every queued tag (`Tag::only`) instead of
 /// listing it here.
-pub const WAIT_ATTRIBUTES: &[&str] = &["input", "se", "time", "video", "scenario"];
+///
+/// `func` and `function` are transport from the `ex` command path, not
+/// fields of the handler. The retail prologue queues
+/// `{"ex", func="wait", time=500}` (`script/00_pro.ast`); `scriptMainloop`
+/// rewrites that table to `calllua function="tags.ex"` keeping `func`
+/// (`system/adv/mainloop.lua:186-190`), `calllua` hands the attribute map
+/// over as the function's table (0x158080), and `tags.ex`'s `wait` branch
+/// passes the same table to `eqwait` (`system/extend/script.lua:80-102`);
+/// `wait()` rewrites element 1 in place and leaves `func`/`function` on it
+/// (`system/adv/func.lua:448-456`). The handler looks up the five literals
+/// only, so the two keys ride through like the `seton*` dispatcher fields.
+pub const WAIT_ATTRIBUTES: &[&str] = &[
+    "func",
+    "function",
+    "input",
+    "se",
+    "time",
+    "video",
+    "scenario",
+];
 
 /// The native `rt` handler (RVA 0x15d3a0, 0x200 bytes).
 ///
