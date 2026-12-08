@@ -26,6 +26,16 @@ pub struct Options {
     pub nls: Option<String>,
     #[serde(default)]
     pub muted: bool,
+    /// Installing APK holding the stored game zip; Android reads it in place
+    /// instead of copying the asset tree into app storage.
+    #[serde(default)]
+    pub asset_apk: Option<PathBuf>,
+    /// Asset entry name inside `asset_apk` (default `assets/game.zip`).
+    #[serde(default)]
+    pub asset_entry: Option<String>,
+    /// Host cache directory for empty capability roots (Android app cache).
+    #[serde(default)]
+    pub cache_dir: Option<PathBuf>,
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
@@ -256,26 +266,81 @@ fn prepare(options: &Options, shared: &Shared) -> Result<Core> {
     let game = options.game.canonicalize().context("game source")?;
     std::fs::create_dir_all(&options.state_dir)?;
     let state = options.state_dir.canonicalize()?;
-    let (mut project, root, plan) =
-        if game.is_file() && game.extension().is_some_and(|s| s == "json") {
-            let p = crate::load_project(&game)?;
-            let root = crysirror_runtime::runtime::asset_root(&game, &p)?;
-            (p, root, None)
-        } else {
-            anyhow::ensure!(game.is_dir(), "select a game folder or project JSON");
-            let plan = crate::detect::detect(&game)?;
-            (
-                serde_json::from_value::<Project>(plan.project.clone())?,
-                game,
-                Some(plan),
+    let apk_source = options
+        .asset_apk
+        .as_ref()
+        .map(|apk| {
+            crate::source_path::SourcePath::apk(
+                apk,
+                options.asset_entry.as_deref().unwrap_or("assets/game.zip"),
             )
-        };
+        })
+        .transpose()?;
+    let (mut project, root, plan) = if let Some(source) = &apk_source {
+        let plan = crate::detect::detect_source(source)?;
+        (
+            serde_json::from_value::<Project>(plan.project.clone())?,
+            PathBuf::new(),
+            Some(plan),
+        )
+    } else if game.is_file() && game.extension().is_some_and(|s| s == "json") {
+        let p = crate::load_project(&game)?;
+        let root = crysirror_runtime::runtime::asset_root(&game, &p)?;
+        (p, root, None)
+    } else {
+        anyhow::ensure!(game.is_dir(), "select a game folder or project JSON");
+        let plan = crate::detect::detect(&game)?;
+        (
+            serde_json::from_value::<Project>(plan.project.clone())?,
+            game,
+            Some(plan),
+        )
+    };
     anyhow::ensure!(!cancelled(), "native launch cancelled");
     let mut value = serde_json::to_value(&project)?;
     crate::nls::apply(&mut value, options.nls.as_deref())?;
     project = serde_json::from_value(value)?;
-    crate::integrated_roots::bind(&mut project, &root, &state, options.font.as_deref())?;
-    let mut rt = Runtime::with_asset_root(project, &root, &state, crate::adapter_registry()?)?;
+    let mut rt = if let Some(source) = &apk_source {
+        crate::integrated_roots::bind_network(
+            &mut project,
+            &state,
+            options.font.as_deref(),
+            &source.to_string(),
+        )?;
+        // Game bytes stay in the APK. Only empty capability roots and the
+        // writable save/cache mounts exist on local storage.
+        let asset_root = options
+            .cache_dir
+            .clone()
+            .unwrap_or_else(|| state.join("network-assets"));
+        std::fs::create_dir_all(&asset_root)?;
+        for client in &project.clients {
+            if !client.asset_prefix.is_empty() {
+                crysirror_core::path::VfsPath::new(
+                    crysirror_core::path::Mount::Asset,
+                    &client.asset_prefix,
+                )?;
+                std::fs::create_dir_all(asset_root.join(&client.asset_prefix))?;
+            }
+        }
+        let mut fs = crysirror_runtime::vfs::DiskVfs::new(&asset_root, &state)?;
+        for (index, client) in project.clients.iter().enumerate() {
+            let id = crysirror_core::state::ClientId((index + 1) as u32);
+            fs.register_with_assets(id, &client.adapter, &client.game, &client.asset_prefix)?;
+            fs.mount_provider(
+                id,
+                "",
+                source
+                    .join(&client.asset_prefix)
+                    .provider()?
+                    .context("APK asset provider missing")?,
+            )?;
+        }
+        Runtime::with_disk_storage(project, source.storage()?, fs, crate::adapter_registry()?)?
+    } else {
+        crate::integrated_roots::bind(&mut project, &root, &state, options.font.as_deref())?;
+        Runtime::with_asset_root(project, &root, &state, crate::adapter_registry()?)?
+    };
     // Interactive OS services need a presenter-specific implementation. Do not
     // invoke desktop subprocess dialogs from a mobile application.
     #[cfg(target_os = "macos")]
