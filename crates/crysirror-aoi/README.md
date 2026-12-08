@@ -99,14 +99,15 @@ matched case-insensitively after `\` → `/` normalisation.
 
 ## Limits and remaining gaps
 
-* 30 of the 47 opcodes the retail scripts use dispatch with an established
+* 31 of the 47 opcodes the retail scripts use dispatch with an established
   effect; 16 are `Open` in their captured form — the operand layout is fixed and
   the request lands in `Machine::unmapped()`, the instruction advances and the
-  machine warns once per opcode, with nothing invented; 1 (`0xe1`,
-  `_CTaskMoviePlay`) is `Open` and refuses by name because the frames are Indeo
-  5 and no shared decoder exists (ADR 0105). `0x70`/`0x71`/`0x77` act on the
-  title menu's record table and fail by name before that table exists. See
-  `docs/native-api/aoi.md` and `SATD.md`.
+  machine warns once per opcode, with nothing invented. `0xe1`
+  (`_CTaskMoviePlay`) degrades: the movie task ends instantly, its name lands in
+  `Machine::degraded()` and the VM diagnostics, and the script continues,
+  because the frames are Indeo 5 and no shared decoder exists (SATD #1).
+  `0x70`/`0x71`/`0x77` act on the title menu's record table and fail by name
+  before that table exists. See `docs/native-api/aoi.md` and `SATD.md`.
 * `0x52 <file> <slot> <unread> <effect>` creates the sprite and publishes it
   (the scene node uses the decoded extent and the third operand as `z`); all
   2,717 retail occurrences are that shape. `0x53 <slot> <effect>` is the same

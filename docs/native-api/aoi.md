@@ -306,11 +306,13 @@ entries; `census` histogram) is decoded with the census operand layout, which
 reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 
 * **handled** — the native effect is established from the handler body and is
-  dispatched (interpreter state, shared decoder or `HostServices`);
-* **open** — a capability gap with no host mapping; the instruction either fails
-  by name, or, where its operand layout is established, advances with the
-  request captured in `Machine::unmapped()` and warned once per opcode —
-  nothing is invented.
+  dispatched (interpreter state, shared decoder or `HostServices`); a
+  decorative resource the host cannot decode degrades to its completed form
+  instead of refusing (the `0xe1` movie ends instantly);
+* **open** — a capability gap with no host mapping; where its operand layout is
+  established the instruction advances with the request captured in
+  `Machine::unmapped()` and warned once per opcode — nothing is invented. No
+  opcode the scripts use keeps the fail-by-name form today.
 
 | opcode | handler | status | native effect / record |
 | --- | --- | --- | --- |
@@ -363,15 +365,15 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x80` | `0x405090` | open | `0x423809` clears the `ctx+0x46e2c` table |
 | `0x81` | `0x40509a` | handled | `0x405d08` append, then `0x423a1c` copies the 100-byte status message to `ground+0x3f588` |
 | `0xe0` | `0x40513b` | handled | `_AgsTaskFreeChildAll@4(0)` → drop the nested script frames |
-| `0xe1` | `0x40514f` | open | `_CTaskMoviePlay@16(name,0x1002,0,0)`: Indeo 5, no shared decoder (ADR 0105) |
+| `0xe1` | `0x40514f` | handled | `_CTaskMoviePlay@16(name,0x1002,0,0)`: the movie task ends instantly — the name lands in `Machine::degraded()` once and the script continues; the Indeo 5 frames stay a decoder gap (SATD #1) |
 | `0xe2` | `0x405198` | open | `0x413440(value, name)` |
 | `0xe3` | `0x4051f5` | open | value form of `0x4051f5` |
 
-Status tally over the 52 listed defined opcodes: 32 handled, 20 open (19
-captured in `Machine::unmapped()`, the movie call `0xe1` refused by name);
-`0x63`/`0x64`/`0x65`/`0x71`/`0x78` are defined but unused by this game. The
-remaining 12 defined opcodes are unused as well, so they decode only if they
-pass the same layout table and otherwise fail by name.
+Status tally over the 52 listed defined opcodes: 33 handled, 19 open (all
+captured in `Machine::unmapped()`); `0x63`/`0x64`/`0x65`/`0x71`/`0x78` are
+defined but unused by this game. The remaining 12 defined opcodes are unused as
+well, so they decode only if they pass the same layout table and otherwise fail
+by name.
 
 ### `0x0a` resolved (static)
 
@@ -670,7 +672,7 @@ observable (debug-only output).
 | `_AgsTerritoryCreatBasic` | `_AgsTerritoryCreatBasic@0` | `0x402c9f` | Create the basic territory | Open | operand meaning open | 0x50 0x51 |
 | `_AgsTerritoryDelete` | `_AgsTerritoryDelete@4` | `0x402c9f` | Delete a territory | Open | territory state not modelled | 0x50 0x51 |
 | `_AgsTerritoryPaint` | `_AgsTerritoryPaint@16` | `0x405fec` | Paint into a territory | Open | territory state not modelled | 0x50 0x51 |
-| `_CTaskMoviePlay` | `_CTaskMoviePlay@16` | `0x40514f` | Play a movie | Open | frames are Indeo 5; no shared decoder (ADR 0105) | 0xe1 |
+| `_CTaskMoviePlay` | `_CTaskMoviePlay@16` | `0x40514f` | Play a movie | Handled | movie-ended degradation: `vm::Machine` records the name once in `degraded()` and the script continues; Indeo 5 frames remain a decoder gap (SATD #1) | 0xe1 |
 | `_CTaskWait` | `_CTaskWait@16` | `0x422def` | Wait on the task clock | Handled | `vm::Machine` tick predicate: `WaitForInput` until the frame budget or a key mask | 0x07 |
 | `_DTaskSpriteDirectionA` | `_DTaskSpriteDirectionA@20` | `0x41ed84` | Directional sprite step A | Open | animation state not modelled | 0x75 |
 | `_DTaskSpriteDirectionB` | `_DTaskSpriteDirectionB@20` | `0x41ed84` | Directional sprite step B | Open | animation state not modelled | 0x75 |
@@ -682,8 +684,7 @@ observable (debug-only output).
 | `_MTaskAgsexButtonWaitOff` | `_MTaskAgsexButtonWaitOff@8` | `0x407af0` | Close the button wait | Open | `entry+0x30` wait flag stays open | 0x31 |
 | `_MTaskAgsexButtonWaitOn` | `_MTaskAgsexButtonWaitOn@8` | `0x407af0` | Open the button wait | Open | `entry+0x30` wait flag stays open | 0x31 |
 
-Status tally: 14 handled, 44 open (43 captured, `_CTaskMoviePlay` refused by
-name), 5 original-noop = 63.
+Status tally: 15 handled, 43 open (all captured), 5 original-noop = 63.
 
 ## Title menu and input consumption (03.11)
 
