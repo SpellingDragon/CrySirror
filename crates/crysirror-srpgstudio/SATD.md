@@ -375,6 +375,14 @@ does not carry, so no operation reaches `DrawState::commit`.
    `SceneManager.setEffectAllRange(true)` only arms (alpha 255 / range `ALL`);
    the port stores both words.
 
+**Why this is three gates, not one.** The frame driver runs `ScriptCall_Move`
+before the two `ScriptCall_Draw` layers and errors out of the whole boundary
+when the move fails (`adapter::scene_frame`). So no battle-setup frame can
+commit until the entry chain itself completes, and that chain is the unit list's
+class-0 element, then the opening event list's one entry through the event
+machine, and only then the chip drawing. The chip blitter `0x4062D0` and the
+chip graphics set are the last gate, not the first.
+
 **Closure evidence.** Decode the class-0 element and answer `getData`, draw the
 map chips and units through shared capabilities, decode `joinGuestUnit` and the
 async event object; then the `BEFORESETUP` frame commits and the command list
