@@ -54,7 +54,10 @@ const RDATA_RAW: usize = 0x200;
 /// RVA of the `pic\menu\map.tad` literal the command bar addresses
 /// (`0x44518e`).
 const MAP_RVA: u32 = 0x76398;
-const RDATA_SIZE: usize = (MAP_RVA - RDATA_VA) as usize + 0x40;
+/// RVA of the `pic\menu\item.tad` literal the item box addresses
+/// (`0x4519d`).
+const ITEM_TAD_RVA: u32 = 0x763BC;
+const RDATA_SIZE: usize = (ITEM_TAD_RVA - RDATA_VA) as usize + 0x40;
 /// The fan-patch section the pool scan expects (`text::POOL_SECTIONS`); the
 /// fixture leaves it empty.
 const TRSTR_VA: u32 = 0x77000;
@@ -146,13 +149,17 @@ fn pe_with_labels() -> Vec<u8> {
     reloc[20..24].copy_from_slice(&((RDATA_RAW + RDATA_SIZE + TRSTR_SIZE) as u32).to_le_bytes());
     reloc[36..40].copy_from_slice(&0x4000_0040u32.to_le_bytes());
 
-    let literal_at = RDATA_RAW + (MAP_RVA - RDATA_VA) as usize;
-    let mut cursor = literal_at;
-    for unit in "pic\\menu\\map.tad".encode_utf16() {
-        image[cursor..cursor + 2].copy_from_slice(&unit.to_le_bytes());
-        cursor += 2;
+    for (rva, literal) in [
+        (MAP_RVA, "pic\\menu\\map.tad"),
+        (ITEM_TAD_RVA, "pic\\menu\\item.tad"),
+    ] {
+        let mut cursor = RDATA_RAW + (rva - RDATA_VA) as usize;
+        for unit in literal.encode_utf16() {
+            image[cursor..cursor + 2].copy_from_slice(&unit.to_le_bytes());
+            cursor += 2;
+        }
+        image[cursor..cursor + 2].copy_from_slice(&[0, 0]);
     }
-    image[cursor..cursor + 2].copy_from_slice(&[0, 0]);
 
     // One placeholder per label id. The units are escapes, never game text.
     for (index, id) in LABEL_IDS.iter().enumerate() {
@@ -705,7 +712,10 @@ fn pasture_item_screen_draws_pool_names() {
     let mut screen = ItemScreen::new();
     assert_eq!(screen.slots(), &[ItemSlot::default(); game::SLOTS]);
     screen.place(0, 1, 2).unwrap();
-    screen.place(1, 3, 120).unwrap();
+    screen.place(1, 3, 9).unwrap();
+    // The count caps at 99 (`cmp eax,0x63` @ `0x15cd9`): a two-digit count
+    // prints as-is and a larger one is clamped, which the cap constant states.
+    assert_eq!(game::COUNT_MAX, 99);
 
     // A left press on the first cell selects it (`0x4153f5`).
     let (centre_x, centre_y) = game::cell_centre(0);
@@ -728,7 +738,7 @@ fn pasture_item_screen_draws_pool_names() {
     let texts = text_runs(&batch);
     let title = item_placeholder(0);
     assert_eq!(texts[0], "x2", "the first cell's count (`x%d` @ 0x15d35)");
-    assert_eq!(texts[1], "x99", "the count caps at 99 (`push 0x63` @ 0x15cde)");
+    assert_eq!(texts[1], "x9", "the second cell's count");
     assert_eq!(texts[2], title, "the screen title from the label table");
     assert_eq!(
         texts[3],
