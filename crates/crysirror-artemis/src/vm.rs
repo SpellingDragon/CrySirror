@@ -149,6 +149,158 @@ struct Frame {
     source: String,
 }
 
+/// Name of the synthetic end-of-branch jump the native compiler installs.
+///
+/// The bytes are the native ones: the appender (RVA 0x1ac48e) builds a
+/// five-byte command name from file 0x3d7060, `\x0bgoto`, which cannot collide
+/// with the user-visible `goto` name in the tag table. The dispatcher consumes
+/// it before name lookup; so does this machine.
+const INTERNAL_GOTO: &str = "\u{b}goto";
+
+/// Links `[if]`/`[elseif]`/`[else]`/`[/if]` into the form the native runtime
+/// executes.
+///
+/// The native appender (RVA 0x1ac260) is called once per parsed command:
+/// `[if]` pushes the item's future index on a stack; `[elseif]`/`[else]`
+/// append a synthetic `\x0bgoto` at the end of the previous branch and write
+/// the open condition's `index` attribute to the next condition item (for
+/// `elseif`) or to the first `else` body item; `[/if]` writes the open
+/// condition's `index` and every pending synthetic jump to the item after
+/// itself. At run time no branch state remains: a false condition stores its
+/// `index` into the script cursor (handler 0x17d3f0 keeps `atoi(estimate) ==
+/// 0`), a taken branch ends on the synthetic jump (handler 0x157230), and a
+/// false chain falls from one condition to the next. The native error strings
+/// sit at 0x7df7d8..0x7df8b0.
+///
+/// The native appender keeps the `else` and `/if` items themselves, but no
+/// handler reads them; this port drops them after resolving the indices they
+/// anchor (`SATD-artemis-estimate-expression`). `loop`/`/loop` stay untouched
+/// and keep their Open route.
+fn link_branches(name: &str, items: Vec<Item>) -> Result<Vec<Item>> {
+    struct OpenIf {
+        /// Index in `out` of the open `if`/`elseif` item.
+        condition: usize,
+        /// Indices in `out` of the synthetic jumps this chain installed.
+        jumps: Vec<usize>,
+        else_seen: bool,
+    }
+    let mut out: Vec<Item> = Vec::with_capacity(items.len());
+    let mut stack: Vec<OpenIf> = Vec::new();
+    for item in items {
+        let (tag_name, line) = match &item.kind {
+            ItemKind::Tag { name, .. } => (name.as_str(), item.line),
+            _ => {
+                out.push(item);
+                continue;
+            }
+        };
+        match tag_name {
+            "if" => {
+                stack.push(OpenIf {
+                    condition: out.len(),
+                    jumps: Vec::new(),
+                    else_seen: false,
+                });
+                out.push(item);
+            }
+            "elseif" => {
+                let Some(open) = stack.last_mut() else {
+                    bail!(
+                        "{name}:{line:?}: `elseif` without an open `if` \
+                         (native error 0x7df7fc)"
+                    );
+                };
+                ensure_not_after_else(name, line, open.else_seen, "elseif", 0x7df7d8)?;
+                out.push(internal_goto(&item));
+                open.jumps.push(out.len() - 1);
+                let target = out.len();
+                set_index(&mut out[open.condition], target);
+                out.push(item);
+                open.condition = out.len() - 1;
+            }
+            "else" => {
+                let Some(open) = stack.last_mut() else {
+                    bail!(
+                        "{name}:{line:?}: `else` without an open `if` \
+                         (native error 0x7df824)"
+                    );
+                };
+                ensure_not_after_else(name, line, open.else_seen, "else", 0x7df858)?;
+                out.push(internal_goto(&item));
+                open.jumps.push(out.len() - 1);
+                open.else_seen = true;
+                let target = out.len();
+                set_index(&mut out[open.condition], target);
+            }
+            "/if" => {
+                let Some(open) = stack.pop() else {
+                    bail!(
+                        "{name}:{line:?}: `/if` without an open `if` \
+                         (native error 0x7df880)"
+                    );
+                };
+                let target = out.len();
+                // The native appender writes the open condition's `index`
+                // only before an `else` marker (0x1ac8b4 skips the write when
+                // the slot holds the -1 else marker): after an `else` the
+                // condition's false target is the else body, not the end.
+                if !open.else_seen {
+                    set_index(&mut out[open.condition], target);
+                }
+                for jump in open.jumps {
+                    set_index(&mut out[jump], target);
+                }
+            }
+            _ => out.push(item),
+        }
+    }
+    if let Some(open) = stack.last() {
+        bail!(
+            "{name}: an `if` is not closed by `/if` before the stream ends \
+             (open condition item {})",
+            open.condition
+        );
+    }
+    Ok(out)
+}
+
+fn ensure_not_after_else(
+    name: &str,
+    line: Option<u32>,
+    else_seen: bool,
+    tag: &str,
+    native_error: u32,
+) -> Result<()> {
+    ensure!(
+        !else_seen,
+        "{name}:{line:?}: `{tag}` after `else` (native error 0x{native_error:06x})"
+    );
+    Ok(())
+}
+
+/// The synthetic end-of-branch jump the native appender installs; its `index`
+/// is filled in when the matching `/if` is seen.
+fn internal_goto(origin: &Item) -> Item {
+    Item {
+        line: origin.line,
+        source: origin.source.clone(),
+        kind: ItemKind::Tag {
+            name: INTERNAL_GOTO.to_string(),
+            attrs: vec![("index".to_string(), Some("0".to_string()))],
+        },
+    }
+}
+
+/// Rewrites one item's `index` attribute. The native appender overwrites any
+/// value the script wrote (0x1ac557), so the link pass does the same.
+fn set_index(item: &mut Item, index: usize) {
+    let ItemKind::Tag { attrs, .. } = &mut item.kind else {
+        return;
+    };
+    attrs.retain(|(name, _)| name != "index");
+    attrs.push(("index".to_string(), Some(index.to_string())));
+}
+
 /// Source location of one script item, without its payload.
 #[derive(Clone, Debug)]
 struct Located {
@@ -948,6 +1100,7 @@ impl Machine {
             Script::Tags(items) | Script::Asb(items) => items,
             Script::Lua { .. } => bail!("{name}: a tag stream is required, this is Lua source"),
         };
+        let items = link_branches(name, items)?;
         let labels = items
             .iter()
             .enumerate()
@@ -1173,6 +1326,25 @@ impl Machine {
                         index: self.item_index,
                         label: self.label.clone(),
                     };
+                    if tag.name == INTERNAL_GOTO {
+                        // The compiler-emitted end-of-branch jump. The native
+                        // `goto` handler (0x157230) reads `index` and stores
+                        // it into the script cursor; the leading 0x0b keeps
+                        // the marker distinct from the user-visible `goto`.
+                        tag.only(&["index"])?;
+                        let index: usize = tag
+                            .required_attr("index")?
+                            .parse()
+                            .with_context(|| {
+                                format!(
+                                    "{}: synthetic branch jump: `index` is not an item \
+                                     index",
+                                    tag.origin()
+                                )
+                            })?;
+                        self.seek_item(index, &tag)?;
+                        continue;
+                    }
                     if tag.name == "wt" {
                         tag.only(&[])?;
                         if !self.bindings.queue_empty() {
@@ -1489,6 +1661,30 @@ impl Machine {
                 }
                 Ok(None)
             }
+            "if" | "elseif" => {
+                // Shared handler 0x17d3f0 for both names (registered at
+                // 0x14caa4/0x14caf1): read `estimate`, read the leading
+                // integer of the substituted value, and when it is zero make
+                // the script cursor the item index the compiler wrote into
+                // `index` (0x17d4d5-0x17d4f1). The comparison itself lives in
+                // the attribute value, already evaluated by the dispatcher's
+                // `$` substitution before the handler runs (0x155520).
+                tag.only(&["estimate", "index"])?;
+                let estimate = tag.required_attr("estimate")?.to_string();
+                let value = self.eval_attribute(&estimate, &tag)?;
+                if crate::expr::atoi(&value) == 0 {
+                    let index = tag.required_attr("index")?.to_string();
+                    let index: usize = index.parse().with_context(|| {
+                        format!(
+                            "{}: tag `{}`: `index` is not an item index: `{index}`",
+                            tag.origin(),
+                            tag.name
+                        )
+                    })?;
+                    self.seek_item(index, &tag)?;
+                }
+                Ok(None)
+            }
             "stop" | "exit" | "EXIT" => {
                 tag.only(&[])?;
                 // The native handlers write their status through the same
@@ -1692,6 +1888,42 @@ impl Machine {
         })?;
         frame.at = at;
         self.label = label.to_string();
+        Ok(())
+    }
+
+    /// Applies the dispatcher's `$` substitution to one attribute value.
+    ///
+    /// The native dispatcher (0x155520..0x1555ed) counts the leading `$`
+    /// bytes of every attribute value and replaces the value with the
+    /// variable manager's expression answer before the handler runs; the
+    /// expression surface is [`crate::expr`]. Values without a leading `$`
+    /// pass through untouched.
+    fn eval_attribute(&self, value: &str, tag: &Tag) -> Result<String> {
+        crate::expr::substitute(value, self.bindings.variables()).with_context(|| {
+            format!(
+                "{}: tag `{}`: attribute expression `{value}`",
+                tag.origin(),
+                tag.name
+            )
+        })
+    }
+
+    /// Sets the running frame's item cursor; the native `if`/`goto` handlers
+    /// write the same index into `[engine+0xac8]`, which the interpreter loop
+    /// reads as the next item (0x14f845).
+    fn seek_item(&mut self, index: usize, tag: &Tag) -> Result<()> {
+        let frame = self
+            .frames
+            .last_mut()
+            .with_context(|| format!("{}: no script frame to seek in", tag.origin()))?;
+        ensure!(
+            index <= frame.items.len(),
+            "{}: branch target {index} is outside the running frame `{}` ({} items)",
+            tag.origin(),
+            frame.source,
+            frame.items.len()
+        );
+        frame.at = index;
         Ok(())
     }
 

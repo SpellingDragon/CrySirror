@@ -42,22 +42,53 @@ names only: that is the denominator error this record exists to prevent.
 ## SATD-artemis-control-labels
 
 **Scope and current location.** `src/vm.rs` `run_native`; rows `goto`, `tag`,
-`if`, `elseif`, `loop`, `file`, `callnative`, `macroadd`, `macrodel`, `debug`,
-`debugprint`, `debugreload`.
+`loop`, `file`, `callnative`, `macroadd`, `macrodel`, `debug`, `debugprint`,
+`debugreload`.
 
 **Detail.** `jump`/`call`/`return`/`stop`/`exit`/`EXIT`/`calllua` are
-implemented as label-addressed control flow. The rest are not: the `goto` vs
-`jump` distinction, the `estimate=` expression language of `[if]`/`[elseif]`,
-the `loop` grammar, the macro registration form, the native `tag` vs `e:tag`
-relationship and the native function registry `callnative` resolves against all
-lack static evidence. `file` (script switching by a native tag) and the debug
-channel are unestablished.
+implemented as label-addressed control flow, and `if`/`elseif` are linked and
+dispatched since batch 5 (`SATD-artemis-estimate-expression` records the one
+open piece of that language). The rest are not: the `goto` vs `jump`
+distinction, the `loop` grammar, the macro registration form, the native `tag`
+vs `e:tag` relationship and the native function registry `callnative` resolves
+against all lack static evidence. `file` (script switching by a native tag) and
+the debug channel are unestablished.
 
 **Remaining work.** Read the native dispatcher for each name. Until then, a
 script that reaches one fails visibly; the boot chain of the sample does not.
 
 **Closure evidence.** A per-tag attribute grammar with a source offset, plus a
 synthetic and a retail execution that reach the tag.
+
+## SATD-artemis-estimate-expression
+
+**Scope and current location.** `src/expr.rs`; `src/vm.rs` `link_branches`
+and the `if`/`elseif` arm of `run_native`; rows `if`, `elseif`.
+
+**Detail.** The established surface is one attribute form and one operator.
+The dispatcher (0x155520..0x1555ed) substitutes a leading-`$` value through
+the variable manager's expression reader (0x1e47e0) once per `$`; the shared
+handler 0x17d3f0 reads the leading integer of the answer with `atoi` and seeks
+the appender-written `index` when it is zero; the appender 0x1ac260 links
+`if`/`elseif`/`else`/`/if` with synthetic `\x0bgoto` items. The only retail
+use is `system/first.iet:40`, `estimate="$t.load != 0"`, so `!=` is the only
+operator implemented. The reader's tokenizer also reads number, string,
+identifier and operator tokens beyond that line; their identities, precedence
+and result types are not established and every other operator fails visibly by
+token. Two smaller unknowns: the native appender keeps the `[else]` and
+`[/if]` items themselves and no handler reads them, so this port drops them
+after resolving their indices; and the value of `t.load` is never written by
+the shipped scripts (the save/load machinery is the likely writer), so the
+branch takes the unset-variable default `0` in this adapter.
+
+**Remaining work.** Read the full operator/token table of 0x1e47e0 (and the
+result formatting, e.g. the `%.*g` printer at 0x195370) and a retail script
+that compares strings or combines operators; decide whether the native runtime
+executes `[else]`/`[/if]` as no-ops or refuses them.
+
+**Closure evidence.** An operator table with a source offset plus one retail
+expression per operator class, and a `t.load` producer observed in the save or
+load path.
 
 ## SATD-artemis-layer-and-tween
 

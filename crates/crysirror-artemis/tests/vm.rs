@@ -1651,11 +1651,11 @@ fn artemis_used_surface_contract_complete() {
     // The frozen state of every used name. A route change has to pass through
     // this table, so a silent widening or a silent drop fails here.
     let handled_tags = [
-        "@", "call", "calllua", "exit", "flip", "jump", "lyc", "lydel", "lyprop", "return",
-        "seplay", "sestop", "stop", "wait",
+        "@", "call", "calllua", "exit", "flip", "if", "jump", "lyc", "lydel", "lyprop",
+        "return", "seplay", "sestop", "stop", "wait",
     ];
     let open_tags = [
-        "dialog", "if", "lytweendel", "reset", "tag",
+        "dialog", "lytweendel", "reset", "tag",
     ];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
@@ -1728,7 +1728,7 @@ fn artemis_used_surface_contract_complete() {
     }
 
     // Every Open used tag names what is missing, so a caller sees the gap.
-    for name in ["dialog", "if", "lytweendel", "reset", "tag"] {
+    for name in ["dialog", "lytweendel", "reset", "tag"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
         assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
         assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
@@ -3899,4 +3899,224 @@ fn test_real_boot_passes_artemis_batch2() {
             "the next stop names neither a script location nor a contract: {stop}"
         );
     }
+}
+
+// ---- the `if`/`estimate` batch ---------------------------------------------
+
+/// Drives the stream to `Halted`, stepping through `[wt]` frame yields.
+fn run_to_halt(machine: &mut Machine) {
+    let mut host = host();
+    for _ in 0..16 {
+        match machine.step(&mut host, Default::default(), 64).expect("the stream passes") {
+            VmYield::Halted => return,
+            _ => {}
+        }
+    }
+    panic!("the stream did not halt");
+}
+
+/// `[if estimate="$t.load != 0"]` is `system/first.iet:40`'s own line: the
+/// dispatcher substitutes the `$` variable (0x155520), the shared handler
+/// 0x17d3f0 reads the leading integer, zero skips the branch. An unset
+/// variable answers the native default `0`, so the guarded `[calllua]` must
+/// not run.
+#[test]
+fn artemis_if_estimate_skips_a_zero_variable() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function hit() ran = 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[if estimate=\"$t.load != 0\"][calllua function=\"hit\"][/if]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    run_to_halt(&mut machine);
+    assert!(!flag(&machine, "ran"), "the false branch ran its body");
+}
+
+/// The same line with `t.load` stored as `7`: the substituted text is `7 !=
+/// 0`, the handler's `atoi` sees 7 and the guarded call runs.
+#[test]
+fn artemis_if_estimate_enters_a_nonzero_variable() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function setload() e:tag{\"var\", name=\"t.load\", data=\"7\"} end\n\
+function hit() ran = 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"setload\"][wt]\n\
+[if estimate=\"$t.load != 0\"][calllua function=\"hit\"][/if]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    run_to_halt(&mut machine);
+    assert!(flag(&machine, "ran"), "the true branch did not run its body");
+}
+
+/// One chain: `if` / `elseif` / `else`, each branch storing a different
+/// marker. The first true condition wins, later branches must be jumped over
+/// by the compiler-emitted synthetic jump, and the `else` body runs only when
+/// both conditions are false.
+fn branch_machine(set_a: bool, set_b: bool) -> (tempfile::TempDir, Machine) {
+    let mut body = String::from("*top\n[lua]\nfunction boot(engine) e = engine end\n");
+    body.push_str("function sa() e:tag{\"var\", name=\"a\", data=\"3\"} end\n");
+    body.push_str("function sb() e:tag{\"var\", name=\"b\", data=\"5\"} end\n");
+    body.push_str("function h1() branch = 1 end\n");
+    body.push_str("function h2() branch = 2 end\n");
+    body.push_str("function h3() branch = 3 end\n[/lua]\n");
+    body.push_str("[calllua function=\"boot\"]\n");
+    if set_a {
+        body.push_str("[calllua function=\"sa\"][wt]\n");
+    }
+    if set_b {
+        body.push_str("[calllua function=\"sb\"][wt]\n");
+    }
+    body.push_str("[if estimate=\"$a != 0\"][calllua function=\"h1\"]\n");
+    body.push_str("[elseif estimate=\"$b != 0\"][calllua function=\"h2\"]\n");
+    body.push_str("[else][calllua function=\"h3\"][/if]\n[stop]\n");
+    boot_machine(&body)
+}
+
+#[test]
+fn artemis_if_elseif_else_chain_selects_one_branch() {
+    for (set_a, set_b, expected) in [(false, false, 3), (false, true, 2), (true, false, 1), (true, true, 1)] {
+        let (_dir, mut machine) = branch_machine(set_a, set_b);
+        run_to_halt(&mut machine);
+        match machine.global("branch") {
+            crysirror_lua::Value::Int(value) if value == expected => {}
+            crysirror_lua::Value::Num(value) if value == expected as f64 => {}
+            other => panic!("a={set_a} b={set_b}: selected the wrong branch ({other:?})"),
+        }
+    }
+}
+
+/// A nested `if` inside a taken branch is skipped whole by the outer branch's
+/// jump; inside the else body it evaluates normally.
+#[test]
+fn artemis_if_links_nested_chains() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function sa() e:tag{\"var\", name=\"a\", data=\"1\"} end\n\
+function inner() ran = 1 end\n\
+function outer() ran2 = 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"sa\"][wt]\n\
+[if estimate=\"$a != 0\"]\n\
+[if estimate=\"$b != 0\"][calllua function=\"inner\"][/if]\n\
+[calllua function=\"outer\"]\n\
+[else]\n\
+[if estimate=\"$b != 0\"][calllua function=\"inner\"][/if]\n\
+[/if]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    run_to_halt(&mut machine);
+    assert!(flag(&machine, "ran2"), "the outer true branch did not run");
+    assert!(!flag(&machine, "ran"), "the inner false branch ran");
+}
+
+/// The native appender validates the branch structure while loading
+/// (0x1ac2c0..0x1ac8b0). An `elseif` without an `if` and an `/if` without an
+/// `if` must fail at load with the native error row.
+#[test]
+fn artemis_branch_structure_errors_fail_at_load() {
+    for (script, needle) in [
+        ("*top\n[elseif estimate=\"$a != 0\"]\n[stop]\n", "0x7df7fc"),
+        ("*top\n[/if]\n[stop]\n", "0x7df880"),
+        ("*top\n[else]\n[stop]\n", "0x7df824"),
+        ("*top\n[if estimate=\"$a != 0\"][stop]\n", "not closed"),
+    ] {
+        let (dir, pack) = mount_entries(&[
+            ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+            ("system/first.iet", script.as_bytes().to_vec()),
+        ]);
+        let error = match Machine::boot(CLIENT, pack) {
+            Ok(_) => panic!("`{script}` loaded without an error"),
+            Err(error) => format!("{error:#}"),
+        };
+        drop(dir);
+        assert!(
+            error.contains(needle),
+            "`{script}` failed without naming `{needle}`: {error}"
+        );
+    }
+}
+
+/// Only `!=` is established for `estimate`. Another operator token must fail
+/// by name, with the SATD row, instead of being guessed.
+#[test]
+fn artemis_estimate_rejects_unestablished_operators() {
+    const PROBE: &str = "*top\n\
+[if estimate=\"$a == 0\"][stop][/if]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`==` is not established");
+    let text = format!("{error:#}");
+    assert!(text.contains("operator `==` is Open"), "wrong error: {text}");
+    assert!(
+        text.contains("SATD-artemis-estimate-expression"),
+        "the refusal does not cite its SATD row: {text}"
+    );
+}
+
+/// Gated real boot that continues past the `if` gate.
+///
+/// Batch 5 recorded the stop: `system/first.iet:40`, native tag `if` Open with
+/// the `estimate=` language unestablished. With the `$` substitution and the
+/// branch compiler wired the boot has to advance past that tag; the next stop
+/// is printed verbatim as `boot_passed_if=<label>:<executed items>:<next stop>`
+/// and the test asserts only that `if` no longer stops the boot.
+#[test]
+fn test_real_boot_passes_if_gate() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_passes_if_gate: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = host();
+    let mut stop = String::new();
+    for _ in 0..96 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("boot_passed_if={label}:{items}:{stop}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
+    assert!(!stop.contains("native tag `if` is Open"), "the boot still stops at if: {stop}");
 }

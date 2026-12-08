@@ -419,8 +419,8 @@ The capability mapping is per route:
 | `/voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d763c | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | — |
 | `video` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7644 | — | Refused visibly | video frame presentation has no shared decoder frame path |
 | `vibrate` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d764c | — | Refused visibly | device vibration outside the host contract |
-| `if` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7654 | — | Fails visibly (Open) | `estimate=` expression language not established |
-| `elseif` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7658 | — | Fails visibly (Open) | `estimate=` expression language not established |
+| `if` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7654; handler 0x17d3f0; appender 0x1ac260 | adapter control flow: the dispatcher `$` substitution (0x155520..0x1555ed) and the branch indices the appender writes | Dispatched | operators other than `!=` stay Open (`SATD-artemis-estimate-expression`) |
+| `elseif` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7658; handler 0x17d3f0 | as `if`; the appender rewrites the open condition `index` (0x1ac557) | Dispatched | as `if` |
 | `loop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7660 | — | Fails visibly (Open) | `loop` grammar not established |
 | `file` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7668 | — | Fails visibly (Open) | script-file switching by a native tag not established |
 | `httpget` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7670 | — | Refused visibly | network request |
@@ -572,7 +572,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `dialog` | 0x1590d0 | Open: the handler builds a native text-field dialog (`varname`/`textfield`/`textfieldsize`/`message`/`title`) through the window object; the host publishes no modal dialog surface |
 | `exit` | 0x157f40 | Handled |
 | `flip` | 0x172810 | Handled (host frame boundary) |
-| `if` | 0x17d3f0 | Open: `estimate=` expression language |
+| `if` | 0x17d3f0 | Handled: `estimate` is substituted through the dispatcher `$` language (leading `$` runs the variable manager expression reader 0x1e47e0; `estimate="$t.load != 0"` becomes `1`/`0`) and read with C `atoi`; zero seeks the appender-written `index`. `elseif` shares the handler; `[else]`/`[/if]` are linked at load and not dispatched |
 | `jump` | 0x1577a0 | Handled |
 | `load` | 0x15aa80 | Unsupported: native `BOWG`/`BOWX` container |
 | `lyc` | 0x166f90 | Handled: six native literals; `width`/`height`/`color`/`mask` refused by name |
@@ -617,6 +617,44 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `file` | `exe` 0x3d7668 + script usage | Handled: pack entry bytes after `e:setMagicPath` resolution; a miss answers nil |
 | `random` | script usage only; the table omits it | Open: native random stream |
 | `debug` | `exe` 0x3d70a8 + script usage | Open: debug channel |
+
+### `if` / `elseif` and the `estimate` language (batch 5)
+
+`[if estimate="$t.load != 0"][load file="$t.load"][/if]`
+(`system/first.iet:40`) is the whole retail surface of the conditional tags.
+
+* **Binding.** A substituted attribute value is evaluated before the handler:
+  the dispatcher (RVA 0x155520..0x1555ed) counts the leading `$` bytes of
+  every value, strips them and hands the remainder to the variable manager's
+  expression reader (accessor 0x13eaa0, reader 0x1e47e0); the answer replaces
+  the value, once per leading `$` (`$$name` re-evaluates the first answer).
+  Values without a leading `$` are not touched.
+* **Handler.** `if` and `elseif` share handler 0x17d3f0. It reads `estimate`,
+  reads its leading integer with C `atoi` (0x2cbcef), and when that integer is
+  zero writes the `index` attribute's integer into the script cursor
+  `[engine+0xac8]` (0x17d4f1); the interpreter loop reads that cell as the next
+  item (0x14f845). Non-zero leaves the cursor advancing normally. The `!= 0`
+  suffix of the retail line is therefore inert under `atoi`: the substituted
+  leading integer is the branch predicate.
+* **Branch linking.** The per-command appender (RVA 0x1ac260) resolves the
+  structure while loading: `[if]` pushes the item's future index; `[elseif]`
+  and `[else]` append a synthetic five-byte command `\x0bgoto` (name bytes at
+  file 0x3d7060) at the end of the previous branch and rewrite the open
+  condition's `index` to the next condition item; `[/if]` writes the open
+  condition's `index` (unless an `else` intervened, 0x1ac8b4) and every pending
+  synthetic jump to the item after itself. The synthetic jump runs the `goto`
+  handler (0x157230), which also stores `index` into the cursor. Mismatched
+  structure is a load error (messages at 0x7df7d8..0x7df8b0).
+* **Expression surface.** Only `operand != operand` is established, with
+  operands being dotted variable names, numbers and quoted strings; numeric
+  comparison when both sides are numbers, textual otherwise. Any other
+  operator fails by token (`SATD-artemis-estimate-expression`).
+* **Behaviour evidence (2026-12-12, gated real boot).** With the gate wired the
+  boot leaves `first.iet:40` (label `game_start`, item 26 total) and the next
+  stop is the framework itself: `system/first.iet:43`, `[calllua
+  function="brand_logo"]`, failing at `system/extend/image_bg.lua:57`
+  (`checkDashTime`: `r > 0` with `r` nil, a framework-side argument gap, not a
+  native-tag contract).
 
 ### Duplicate names (07.8)
 
