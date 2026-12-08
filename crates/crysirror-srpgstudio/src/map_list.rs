@@ -385,6 +385,7 @@ const R_1F5: u32 = 0x1F5;
 const R_1F6: u32 = 0x1F6;
 const R_1F7: u32 = 0x1F7;
 const R_1FA: u32 = 0x1FA;
+const R_1FB: u32 = 0x1FB;
 const R_1FE: u32 = 0x1FE;
 const R_1F9: u32 = 0x1F9;
 const R_1FC: u32 = 0x1FC;
@@ -407,8 +408,11 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
             cursor.text("place text +0x1C")?;
             cursor.word("place word +0x20")?;
         }
-        R_9C6 => {
-            cursor.word("0x9C6 word")?;
+        R_9C6 | R_1FB => {
+            // One load (`0x47DDF0`) for both list elements: `0x9C6` (vtable
+            // `0x4E18FC`) and the `0x1FB` element the `0x515` command reads
+            // (vtable `0x4E2050`, `0x48DDF4..0x48DE1F`).
+            cursor.word("0x9C6/0x1FB word")?;
         }
         R_9CC | R_9CE => {
             cursor.word("0x9CC word +0x10")?;
@@ -453,9 +457,14 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
                 cursor.list(R_1FE, depth + 1, "0x195 0x1FE list")?;
             }
         }
-        R_197 => {
-            cursor.word("0x197 word +0x10")?;
-            cursor.word("0x197 word +0x14")?;
+        R_197 | R_1F7 => {
+            // Two classes, one load: `0x1F7` is a list-element class in the
+            // general factory (`vtable 0x4E1560`, `load 0x47D3C0`), the same
+            // two words `0x197` reads. Only the *command* type `0x1F7`
+            // (`0x487660`, vtable `0x4E2140`, the `command` arm) reads three
+            // `0x1F7` lists, and those lists hold these two-word elements.
+            cursor.word("0x197/0x1F7 word +0x10")?;
+            cursor.word("0x197/0x1F7 word +0x14")?;
         }
         R_191 => {
             cursor.list(MAP_OBJECT_CLASS, depth + 1, "0x191 class-0 list")?;
@@ -539,12 +548,6 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
             }
             cursor.word("command object word +8")?;
             command(cursor, kind)?;
-        }
-        R_1F7 => {
-            // The 0x24-byte command object of vtable 0x4E2140: three 0x1F7 lists.
-            for _ in 0..3 {
-                cursor.list(R_1F7, depth + 1, "0x1F7 list")?;
-            }
         }
         R_1FA => {
             for _ in 0..5 {
@@ -810,11 +813,16 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             }
         }
         2 => {
+            // `0x486BC0` (vtable `0x4E11E8`): `+0x10`, `+0x14`, then at tag
+            // `>= 0x40F` three words (`+0x1C`, `+0x20`, `+0x18`), then the text
+            // `+0xC`. Reading two gated words puts the next record's index on
+            // this text's length word.
             cursor.word("command word +0x10")?;
             cursor.word("command word +0x14")?;
             if cursor.tag >= 0x40F {
-                cursor.word("command word +0x18")?;
                 cursor.word("command word +0x1C")?;
+                cursor.word("command word +0x20")?;
+                cursor.word("command word +0x18")?;
             }
             cursor.text("command text +0xC")?;
         }
@@ -825,6 +833,24 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
                 cursor.word("command word +0x18")?;
             }
             cursor.text("command text +0xC")?;
+        }
+        0x66 => {
+            // `0x486D20`, the class of vtable `0x4E1530` the factory builds at
+            // `0x4859EA`: one word `+0xC`, a text `+0x10`, three words
+            // `+0x14`..`+0x1C`, then a `0x10`-byte block at `+0x20`.
+            cursor.word("command 0x66 word +0xC")?;
+            cursor.text("command 0x66 text +0x10")?;
+            for _ in 0..3 {
+                cursor.word("command 0x66 word")?;
+            }
+            cursor.take(0x10, "command 0x66 block +0x20")?;
+        }
+        0x57A => {
+            // `0x4890D0`, the class of vtable `0x4E12A8` the factory builds at
+            // `0x4864FF`: `+0xC`..`+0x1C`, five words, no text.
+            for _ in 0..5 {
+                cursor.word("command 0x57A word")?;
+            }
         }
         0x65 => {
             cursor.word("command word +0x10")?;
@@ -851,6 +877,17 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             cursor.word("command word")?;
             if cursor.tag >= 0x45E {
                 cursor.word("command 0x130 word +0x18")?;
+            }
+        }
+        0x1F8 => {
+            // `0x4876F0`, the class of vtable `0x4E1B74` the factory builds at
+            // `0x485EC1`: `+0xC`, `+0x10`, `0xC` bytes at `+0x14`, then tag
+            // `>= 0x4D5` the word `+0x20`.
+            cursor.word("command 0x1F8 word +0xC")?;
+            cursor.word("command 0x1F8 word +0x10")?;
+            cursor.take(0xC, "command 0x1F8 block +0x14")?;
+            if cursor.tag >= 0x4D5 {
+                cursor.word("command 0x1F8 word +0x20")?;
             }
         }
         0x1F7 => {
@@ -918,6 +955,20 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             }
             if cursor.tag >= 0x503 {
                 cursor.word("command 0x3EA word +0x60")?;
+            }
+        }
+        0x515 => {
+            // `0x488F40`, the class of vtable `0x4E1A40` the factory builds at
+            // `0x48646B`: `+0xC`, `+0x10`, `+0x14`, `+0x18`, `+0x20` (five
+            // words), a `0x1FB` list at `+0x24`, a second at `+0x28`, then tag
+            // `>= 0x418` the word `+0x2C`.
+            for _ in 0..5 {
+                cursor.word("command 0x515 word")?;
+            }
+            cursor.list(R_1FB, 0, "command 0x515 0x1FB list +0x24")?;
+            cursor.list(R_1FB, 0, "command 0x515 0x1FB list +0x28")?;
+            if cursor.tag >= 0x418 {
+                cursor.word("command 0x515 word +0x2C")?;
             }
         }
         0xC8 => {
@@ -1249,6 +1300,30 @@ mod tests {
         body
     }
 
+    /// One `0x1F4` event whose page carries one command of type `0x1F7`.
+    ///
+    /// The command object (`0x487660`, vtable `0x4E2140`) reads three `0x1F7`
+    /// lists; their elements are the two-word `0x197` grammar (`0x47D3C0`,
+    /// vtable `0x4E1560`), not three more command objects.
+    fn event_1f7() -> Vec<u8> {
+        let mut body = words(&[0, 4, 1]); // index, type, +0x5C
+        body.extend_from_slice(&words(&[0, 0])); // +0x50, +0x54
+        body.extend_from_slice(&words(&[1])); // the 0x1F5 page list count
+        body.extend_from_slice(&words(&[0, 0])); // page index, condition word
+        body.extend_from_slice(&words(&[1])); // the 0x1F6 command list count
+        body.extend_from_slice(&words(&[0, 0x1F7, 0])); // index, type, +0x10
+        body.extend_from_slice(&words(&[0, 0])); // +0x14, the object's +8
+        // The three lists: one element (index `0`, the two words the retail copy
+        // carries at `0x32AE`/`0x32B2`), then two empty lists.
+        body.extend_from_slice(&words(&[1, 0, 30, 0]));
+        body.extend_from_slice(&words(&[0, 0]));
+        push_text(&mut body, ""); // +0x58
+        body.extend_from_slice(&words(&[0, 0x20000])); // +0x10, +0x14
+        push_text(&mut body, "新規イベント");
+        push_text(&mut body, "");
+        body
+    }
+
     /// One map record with `2x3` cells and the given sub-list counts. A non-zero
     /// class-`0` count appends one placement record carrying `events`.
     fn one_record(name: &str, sub_lists: [u32; 6], events: &[u8]) -> Vec<u8> {
@@ -1359,6 +1434,17 @@ mod tests {
         assert!(text.contains("0xc8"), "{text}");
         assert!(text.contains(SATD_MAP_LIST), "{text}");
         assert!(list.records.is_empty(), "the record did not finish");
+    }
+
+    /// The `0x1F7` command walks: its three lists hold the two-word `0x1F7`
+    /// *element*, so the record finishes. Reading the element as the command
+    /// object recurses into three more lists per element and cannot finish.
+    #[test]
+    fn a_0x1f7_command_reads_two_word_elements() {
+        let section = section(&one_record("マップ", [0, 0, 0, 1, 0, 0], &event_1f7()));
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        assert!(list.complete(), "{:?}", list.stop);
+        assert_eq!(list.records.len(), 1);
     }
 
     /// An unpriced command type stops the walk by name.

@@ -290,20 +290,28 @@ scene frame.
 
 **What is measured.** The project block starts at the data section's hand-off
 cursor, and the map list is the first list there: count **169**, record 1 index
-`149`, `20x15`, region count `5`, name `新規マップ`, empty description,
-sub-lists `3/0/0/1/0/2`. The class-`0x196` (`0x47DD70`: index + one text) and
-class-`0xCE` (`0x482690`: two words, two texts, one word) sub-lists walk.
+`149`, `20x15`, region count `5`, name `新規マップ`, empty description, end
+`0x136C`, sub-lists `3/0/0/1/0/2`. The walk continues into record 2 (index
+`90`): its six sub-lists, its six placement records, its map tail at `0x4202`
+and the six events there are read, and the `0x1F7` list element is the two-word
+`0x197` grammar (`vtable 0x4E1560`, `load 0x47D3C0`), not the `0x24`-byte
+command object of `vtable 0x4E2140` that read three `0x1F7` lists.
 
-**Remaining work.** The class-`0` placement record `0x475940` (vtable `0x4E1800`
-slot 2) reads a `0x50`-byte block, `0x28`/`8`-byte skips, the `0x429`/`0x46B`
-gated words and two texts, then its own `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/
-`0x9CC` lists; record 1's first class-`0` list carries one record, so the walk
-cannot pass it. `MapList::records` therefore reports `0` and `MapList::stop`
-names the loader.
+**Remaining work.** `MapList::records` reports the records whose header, six
+sub-lists and tail the walk finished — record 1 only, so far — and
+`MapList::stop` names the class, the offset and the command type that stopped it
+(`... carries type 0x66, whose body this port has no measured end for`). The
+unread list classes are `0x1F9`/`0x1FC` (`0x48A800`'s bit arms), and every record
+after the first needs the command types its events carry.
 
-**Closure evidence.** Decode `0x475940` and its six lists, confirm the 169-record
-walk reaches the declared count (`map_list_walked=169`), answer `getMapList` with
-real records and let `newGame` read start map `1`; delete this entry then.
+**Closure evidence.** Decode the remaining command bodies and list classes,
+confirm the 169-record walk reaches the declared count (`map_list_walked=169`),
+answer `getMapList` with real records and let `newGame` read start map `1`;
+delete this entry then.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-10 | The continuation leaf read the `0x1F7` element (two words, not the command's three lists), the `0x515`/`2`/`0x57A`/`0x66`/`0x1F8` command bodies and the `0x1FB` element class, so the walk passes record 1's measured end `0x136C`, reads record 2's placement records and its map tail, and stops at `0x4FF6` on command type `0x44C` (`src/map_list.rs`; test `srpg_map_list_real_copy_walks_record_one`). | The `0x1F9`/`0x1FC` list classes, the command spans `0x44C`..`0x44F`, `0x4B0`..`0x4B3`, `0x5DC`..`0x5E0`, `0x640`..`0x648`, `0x6A5`, `0x708`, the records after the second, the map preparation chain `0x480260`/`0x480370`/`0x47F270`/`0x418E00`. |
 
 ## SATD-srpgstudio-meta-session-tables
 

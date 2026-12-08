@@ -302,8 +302,9 @@ fn srpg_project_config_real_copy_reports_fields() -> anyhow::Result<()> {
 }
 
 /// The retail map list is addressed at the section's hand-off cursor: the count
-/// is measured, record 1 walks to its measured end `0x136C`, and the walk names
-/// the construct that stops it.
+/// is measured, record 1 walks to its measured end `0x136C`, and the walk
+/// continues into record 2. Record 1 is the gate; a later stop may not pass
+/// silently, so it must name the construct it stopped at and carry its debt id.
 #[test]
 fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -317,8 +318,14 @@ fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
     println!("map_list_walked={}", list.records.len());
     for record in list.records.iter().take(4) {
         println!(
-            "map_list_record=index {} {}x{} regions {} name {} end {:#x}",
-            record.index, record.width, record.height, record.regions, record.name, record.end
+            "map_list_record=index {} {}x{} regions {} tile {} name {} end {:#x}",
+            record.index,
+            record.width,
+            record.height,
+            record.regions,
+            record.tile_text,
+            record.name,
+            record.end
         );
     }
     println!("map_list_stop_at={:#x}", list.stop_at);
@@ -333,27 +340,68 @@ fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
         list.at
     );
     anyhow::ensure!(list.count == 169, "the retail list declares 169 records");
-    let first = list.records.first().expect("record 1 walks");
+    // The core judgement: record 1 finishes, and every field is one the copy
+    // measures.
+    anyhow::ensure!(
+        !list.records.is_empty(),
+        "record 1 walks: walked {} of {} records",
+        list.records.len(),
+        list.count
+    );
+    let first = &list.records[0];
     anyhow::ensure!(first.index == 149, "record 1's index is 149");
     anyhow::ensure!(
         (first.width, first.height) == (20, 15),
         "record 1 is 20x15"
     );
+    anyhow::ensure!(first.regions == 5, "record 1 carries 5 region pairs");
     anyhow::ensure!(first.name == "新規マップ", "record 1's name is the default");
     anyhow::ensure!(
         first.end == 0x136C,
         "record 1 ends where the copy measures it: {:#x}",
         first.end
     );
-    if !list.complete() {
-        let stop = list.stop.unwrap_or_default();
+    // The walk continues past record 1. Record 2 is the boundary check the copy
+    // measures (`26x22`, tile text `南中学校前`, name `異星の守護者`); when the
+    // walk does not finish it, the stop has to say so instead of the test
+    // reading it as a pass.
+    match list.record_with_index(90) {
+        Some(second) => {
+            anyhow::ensure!(
+                (second.width, second.height) == (26, 22),
+                "record 2 is 26x22: {}x{}",
+                second.width,
+                second.height
+            );
+            anyhow::ensure!(
+                second.tile_text == "南中学校前",
+                "record 2's tile text is 南中学校前: {}",
+                second.tile_text
+            );
+            anyhow::ensure!(
+                second.name == "異星の守護者",
+                "record 2's name is 異星の守護者: {}",
+                second.name
+            );
+        }
+        None => {
+            let stop = list.stop.as_deref().unwrap_or("-");
+            anyhow::ensure!(
+                stop.contains("map record 2 of"),
+                "record 2 (index 90) is not walked, so the stop must name it: {stop}"
+            );
+        }
+    }
+    // A stop is allowed only when it names the record and carries its debt id:
+    // a walk that stops without either would answer records it did not measure.
+    if let Some(stop) = &list.stop {
         anyhow::ensure!(
-            stop.contains("SATD-srpgstudio-map-list"),
+            stop.contains(crysirror_srpgstudio::map_list::SATD_MAP_LIST),
             "the stop carries its debt id: {stop}"
         );
         anyhow::ensure!(
-            stop.contains("map record 2"),
-            "the walk stops inside record 2, the first record it cannot finish: {stop}"
+            stop.contains("map record "),
+            "the stop names the record it stopped in: {stop}"
         );
     }
     Ok(())
