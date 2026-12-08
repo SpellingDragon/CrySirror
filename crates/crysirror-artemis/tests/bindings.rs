@@ -688,8 +688,8 @@ fn artemis_var_system_queries_follow_the_native_handler() {
     let mut host = QueryHost {
         fullscreen: Some(false),
     };
-    let halt = machine.step(&mut host, Default::default(), 64).expect("the stream halts");
-    assert_eq!(halt, VmYield::Halted);
+    let halt = machine.step(&mut host, Default::default(), 64).expect("the stream parks");
+    assert_eq!(halt, VmYield::WaitForInput, "`[stop]` parks the stream");
     assert_eq!(global(&machine, "seen_values"), "windows|1280|720|0");
     assert_eq!(global(&machine, "seen_types"), "string|string|string|string");
 
@@ -746,8 +746,8 @@ fn artemis_chgmsg_layout_policy_follows_the_native_handler() {
 [calllua function=\"read_layer\"]\r\n[stop]\r\n",
     );
     let mut host = QueryHost { fullscreen: Some(false) };
-    let halt = machine.step(&mut host, Default::default(), 64).expect("the stream halts");
-    assert_eq!(halt, VmYield::Halted);
+    let halt = machine.step(&mut host, Default::default(), 64).expect("the stream parks");
+    assert_eq!(halt, VmYield::WaitForInput, "`[stop]` parks the stream");
     assert_eq!(global(&machine, "layer"), "n1");
 
     // stack="0" skips the push, so /chgmsg leaves the selection unchanged
@@ -767,8 +767,8 @@ fn artemis_chgmsg_layout_policy_follows_the_native_handler() {
         "*top\r\n[chgmsg id=\"n1\" layered=\"1\"]\r\n[chgmsg id=\"n2\" layered=\"0\"]\r\n[stop]\r\n",
     );
     let mut host = QueryHost { fullscreen: Some(false) };
-    let halt = machine.step(&mut host, Default::default(), 64).expect("the stream halts");
-    assert_eq!(halt, VmYield::Halted);
+    let halt = machine.step(&mut host, Default::default(), 64).expect("the stream parks");
+    assert_eq!(halt, VmYield::WaitForInput, "`[stop]` parks the stream");
 
     // an `id`-less chgmsg mints through the engine generator, not established
     let (_dir, mut machine) = query_machine("*top\r\n[chgmsg]\r\n[stop]\r\n");
@@ -810,8 +810,8 @@ fn artemis_scetween_follows_the_native_handler() {
     };
     let halt = machine
         .step(&mut host, Default::default(), 64)
-        .expect("the stream halts");
-    assert_eq!(halt, VmYield::Halted);
+        .expect("the stream parks");
+    assert_eq!(halt, VmYield::WaitForInput, "`[stop]` parks the stream");
     let transitions = &machine.message_transitions()["m1"];
     assert_eq!(transitions.show.len(), 2);
     assert_eq!(
@@ -865,7 +865,7 @@ fn artemis_scetween_follows_the_native_handler() {
     let halt = machine
         .step(&mut host, Default::default(), 64)
         .expect("unknown mode and type are no-ops");
-    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(halt, VmYield::WaitForInput, "`[stop]` parks the stream");
     assert_eq!(machine.message_transitions().len(), 1, "only the init entry");
     let transitions = &machine.message_transitions()["m1"];
     assert!(transitions.show.is_empty(), "the second init cleared the list");

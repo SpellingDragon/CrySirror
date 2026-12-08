@@ -740,7 +740,7 @@ fn test_machine_reaches_first_wait_from_synthetic_boot() {
     // The next step drains the queue (the `tags.synthetic_probe` Lua handler)
     // and then runs `[stop]`.
     let halt = machine.step(&mut host, Default::default(), 64).expect("queue drain and stop");
-    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(halt, VmYield::WaitForInput, "the trailing `[stop]` parks");
     assert!(machine.halted());
     // A handler receives the attributes under their native keys: a bare word of
     // the queued table is the positional argument `"0"`, a named field keeps
@@ -813,7 +813,7 @@ end\n\
     let (_dir, mut machine) = boot_machine(script);
     let mut host = host();
     let outcome = machine.step(&mut host, Default::default(), 64).expect("probe runs to `[stop]`");
-    assert_eq!(outcome, VmYield::Halted);
+    assert_eq!(outcome, VmYield::WaitForInput, "`[stop]` parks the stream");
     for (name, expect) in [("lookup_hit", "1000"), ("lookup_def", "1000")] {
         let value = machine.global(name);
         let value = value.as_bytes().map(|bytes| String::from_utf8_lossy(bytes).into_owned());
@@ -861,7 +861,7 @@ end\n\
     let (_dir, mut machine) = boot_machine(script);
     let mut host = host();
     let outcome = machine.step(&mut host, Default::default(), 64).expect("probe runs to `[stop]`");
-    assert_eq!(outcome, VmYield::Halted);
+    assert_eq!(outcome, VmYield::WaitForInput, "`[stop]` parks the stream");
     for name in ["or_probe_direct", "or_probe_branch"] {
         let value = machine.global(name);
         let value = value.as_bytes().map(|bytes| String::from_utf8_lossy(bytes).into_owned());
@@ -950,9 +950,9 @@ end\n\
 
     // Step 3 fires the re-registered handler once more; the successful call
     // clears the slot and nothing re-registers, so the one-shot slot stays
-    // empty and the stream halts.
-    let third = machine.step(&mut step_host, Default::default(), 64).expect("halt");
-    assert_eq!(third, VmYield::Halted);
+    // empty and the stream parks at its `[stop]`.
+    let third = machine.step(&mut step_host, Default::default(), 64).expect("park");
+    assert_eq!(third, VmYield::WaitForInput, "the stream parks at `[stop]`");
     assert_eq!(counter(&machine, "frame_hits"), 2);
     assert_eq!(machine.event_handler(EventSlot::EnterFrame), None, "the slot was not cleared");
 
@@ -1100,16 +1100,8 @@ fn test_real_boot_passes_first_wait() {
                 first_wait = Some((label.to_string(), items));
             }
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -1183,16 +1175,8 @@ fn test_real_boot_passes_persist_gate() {
                 first_wait = Some(machine.position().1);
             }
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -1269,16 +1253,8 @@ fn test_real_boot_passes_var_gate() {
                 first_wait = Some(machine.position().1);
             }
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -1347,16 +1323,8 @@ fn test_real_boot_passes_magic_path_gate() {
                 first_wait = Some(machine.position().1);
             }
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -1426,16 +1394,8 @@ fn test_real_boot_passes_set_event_handler_gate() {
                 first_wait = Some(machine.position().1);
             }
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -1734,7 +1694,7 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
     // The click wait resumes on the next step, which runs the trailing
     // `[stop]`.
     let second = machine.step(&mut host, Default::default(), 256).unwrap();
-    assert_eq!(second, VmYield::Halted);
+    assert_eq!(second, VmYield::WaitForInput, "the trailing `[stop]` parks");
     assert!(
         host.log.contains("audio_resource_preparation"),
         "worker receipts were not polled: {:?}",
@@ -1748,7 +1708,7 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
 
     // The next step finishes the publications and runs `[stop]`.
     let third = machine.step(&mut host, Default::default(), 256).unwrap();
-    assert_eq!(third, VmYield::Halted);
+    assert_eq!(third, VmYield::WaitForInput, "the trailing `[stop]` parks");
     assert!(host.log.contains("audio_preparation"), "{:?}", host.log.calls());
     assert!(machine.halted());
 }
@@ -2514,7 +2474,7 @@ fn artemis_duplicate_tag_precedence_has_evidence() {
     let consumed = machine
         .step(&mut host_a, Default::default(), 64)
         .expect("the consumed `[stop]` leaves the stream running");
-    assert_eq!(consumed, VmYield::Halted, "the stream reaches its end");
+    assert_eq!(consumed, VmYield::WaitForInput, "the stream parks at its end");
     assert!(
         flag(&machine, "after_stop"),
         "the framework filter returned 1 but the native `[stop]` still halted"
@@ -2524,8 +2484,8 @@ fn artemis_duplicate_tag_precedence_has_evidence() {
     let mut host_b = host();
     let halted = machine
         .step(&mut host_b, Default::default(), 64)
-        .expect("the native `[stop]` halts");
-    assert_eq!(halted, VmYield::Halted);
+        .expect("the native `[stop]` parks");
+    assert_eq!(halted, VmYield::WaitForInput);
     assert!(
         !flag(&machine, "after_stop"),
         "the framework filter returned 0 but the native `[stop]` was skipped"
@@ -2553,7 +2513,7 @@ fn artemis_duplicate_tag_precedence_has_evidence() {
     let drained = machine
         .step(&mut host_c, Default::default(), 64)
         .expect("the queue drains the native stop");
-    assert_eq!(drained, VmYield::Halted);
+    assert_eq!(drained, VmYield::WaitForInput);
     assert!(
         !flag(&machine, "after_queue"),
         "the queued `stop` went through the Lua filter instead of the native handler"
@@ -2753,16 +2713,8 @@ fn test_real_boot_passes_chgmsg_gate() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -2814,16 +2766,8 @@ fn test_real_boot_passes_scetween_gate() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -2875,16 +2819,8 @@ fn test_real_boot_passes_save_gate() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -2983,7 +2919,7 @@ end\n\
     input.buttons_down = crysirror_core::service::buttons::ENTER;
     input.buttons_pressed = crysirror_core::service::buttons::ENTER;
     let halt = machine.step(&mut host, input, 64).expect("the wait passes");
-    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(halt, VmYield::WaitForInput, "the wait passes to the `[stop]` park");
     assert!(truth(&machine, "enter_down"), "ENTER is down");
     assert!(truth(&machine, "enter_edge"), "ENTER was just pressed");
     assert!(!truth(&machine, "enter_up"), "no release edge on a press");
@@ -3008,7 +2944,7 @@ end\n\
     let halt = machine
         .step(&mut host2, Default::default(), 64)
         .expect("resume and stop");
-    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(halt, VmYield::WaitForInput, "the trailing `[stop]` parks");
     assert!(!truth(&machine, "enter_down"), "released means not down");
     assert!(!truth(&machine, "enter_edge"), "no new press");
     assert!(truth(&machine, "enter_up"), "the release edge is observed once");
@@ -3095,7 +3031,7 @@ function click_out() click_out_seen = 1 end\n\
     let mut input = crysirror_core::service::InputFrame::default();
     input.buttons_pressed = crysirror_core::service::buttons::ENTER;
     let halt = machine.step(&mut host, input, 64).expect("resume and stop");
-    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(halt, VmYield::WaitForInput, "the trailing `[stop]` parks the stream");
     assert!(flag(&machine, "click_out_seen"), "onClickWaitOut did not fire");
     assert_eq!(machine.script_status(), 3, "the [stop] handler writes 3");
 }
@@ -3121,8 +3057,8 @@ end\n\
     let mut host = host();
     let halt = machine
         .step(&mut host, Default::default(), 64)
-        .expect("the stream halts");
-    assert_eq!(halt, VmYield::Halted);
+        .expect("the stream parks");
+    assert_eq!(halt, VmYield::WaitForInput, "`[stop]` parks the stream");
     assert_eq!(counter(&machine, "initial"), 0, "the chain starts at RUN");
     assert_eq!(counter(&machine, "written"), 7);
     assert_eq!(machine.script_status(), 3, "`[stop]` writes status 3 (0x157726)");
@@ -3253,7 +3189,7 @@ function skip_out() skip_out_seen = 1 end\n\
     let halt = machine
         .step(&mut host, Default::default(), 64)
         .expect("the skip completes and the tail stops");
-    assert_eq!(halt, VmYield::Halted);
+    assert_eq!(halt, VmYield::WaitForInput, "the tail `[stop]` parks the stream");
     assert!(!flag(&machine, "skipped"), "the skipped block ran");
     assert!(flag(&machine, "arrived"), "the stream did not reach the label");
     assert!(flag(&machine, "skip_out_seen"), "onDebugSkipOut did not fire");
@@ -3337,16 +3273,8 @@ fn test_real_boot_passes_artemis_open_batch() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -3846,16 +3774,8 @@ fn test_real_boot_passes_artemis_batch3() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -3914,16 +3834,8 @@ fn test_real_boot_passes_artemis_batch4() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -3963,13 +3875,32 @@ fn test_real_boot_passes_artemis_batch4() {
 
 // ---- batch 2: boot-path tag and method surface -----------------------------
 
-/// Steps the machine until it halts, waits for input or fails; the returned
-/// text is `halted`, `input`, `budget`, or the formatted error.
+/// The stop label the boot probes print for a finished step.
+///
+/// A parked stream (`[stop]`, a spent container) is `halted`: the machine's
+/// own flag is set and the probes record that state, not the yield the host
+/// sees. A live input wait (`[@]`, `[wait click]`) is `input`. An empty
+/// answer means the frame passed without stopping.
+fn stop_state(machine: &Machine, yielded: VmYield) -> &'static str {
+    match yielded {
+        VmYield::WaitUntil(_) => "",
+        VmYield::WaitForInput if machine.halted() => "halted",
+        VmYield::WaitForInput => "input",
+        VmYield::Halted => "halted",
+        VmYield::BudgetExhausted => "budget",
+    }
+}
+
+/// Steps the machine until its stream stops, waits for input or fails; the
+/// returned text is the machine's stop state: `halted` (a `[stop]` park, a
+/// spent container or an engine exit — [Machine::halted]), `input` (a live
+/// input wait), `budget`, or the formatted error.
 fn drain_to_stop(machine: &mut Machine, host: &mut Host) -> String {
     for _ in 0..16 {
         match machine.step(host, Default::default(), 256) {
             Ok(VmYield::WaitUntil(_)) => {}
             Ok(VmYield::Halted) => return "halted".to_string(),
+            Ok(VmYield::WaitForInput) if machine.halted() => return "halted".to_string(),
             Ok(VmYield::WaitForInput) => return "input".to_string(),
             Ok(VmYield::BudgetExhausted) => return "budget".to_string(),
             Err(error) => return format!("{error:#}"),
@@ -5017,8 +4948,8 @@ fn artemis_trans_records_the_fade_request_without_a_vm_wait() {
         .expect("the queued fade transition runs");
     assert_eq!(
         outcome,
-        VmYield::Halted,
-        "the timed form arms no clock cell, so the stream continues past it"
+        VmYield::WaitForInput,
+        "the timed form arms no clock cell, so the stream runs on to `[stop]` and parks"
     );
     let transition = machine.last_transition().expect("the request is recorded");
     assert_eq!(transition.kind(), &TransitionKind::Fade);
@@ -5055,7 +4986,7 @@ fn artemis_trans_input_text_selects_the_tail_status() {
             machine
                 .step(&mut clock, Default::default(), 256)
                 .expect("the queued fade transition runs"),
-            VmYield::Halted,
+            VmYield::WaitForInput,
             "input={input}"
         );
         assert_eq!(
@@ -5092,8 +5023,8 @@ fn artemis_trans_rule_and_instant_forms_follow_the_handler() {
         .expect("the queued rule transition runs");
     assert_eq!(
         outcome,
-        VmYield::Halted,
-        "the rule form arms no clock cell either"
+        VmYield::WaitForInput,
+        "the rule form arms no clock cell either, so the stream parks at `[stop]`"
     );
     let transition = machine.last_transition().expect("the request is recorded");
     assert_eq!(
@@ -5165,7 +5096,11 @@ fn artemis_timed_trans_leaves_the_window_to_the_queued_wait() {
             break;
         }
     }
-    assert_eq!(outcome, VmYield::Halted, "the stream continues past the wait");
+    assert_eq!(
+        outcome,
+        VmYield::WaitForInput,
+        "the stream runs on past the wait to the `[stop]` park"
+    );
 }
 
 
@@ -5388,7 +5323,7 @@ end\n\
     let first = machine.step(&mut step_host, Default::default(), 64).expect("first wait");
     assert_eq!(first, VmYield::WaitForInput);
     let second = machine.step(&mut step_host, Default::default(), 64).expect("the tick");
-    assert_eq!(second, VmYield::Halted);
+    assert_eq!(second, VmYield::WaitForInput, "the stream parks at `[stop]`");
     assert_eq!(
         counter(&machine, "frame_hits"),
         1,
@@ -5934,16 +5869,8 @@ fn test_real_boot_passes_artemis_batch2() {
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -5999,13 +5926,14 @@ fn test_real_boot_passes_artemis_batch2() {
 
 // ---- the `if`/`estimate` batch ---------------------------------------------
 
-/// Drives the stream to `Halted`, stepping through `[wt]` frame yields.
+/// Drives the stream to its stop ([Machine::halted]: a `[stop]` park, a spent
+/// container or an engine exit), stepping through `[wt]` frame yields.
 fn run_to_halt(machine: &mut Machine) {
     let mut host = host();
     for _ in 0..16 {
-        match machine.step(&mut host, Default::default(), 64).expect("the stream passes") {
-            VmYield::Halted => return,
-            _ => {}
+        machine.step(&mut host, Default::default(), 64).expect("the stream passes");
+        if machine.halted() {
+            return;
         }
     }
     panic!("the stream did not halt");
@@ -6251,19 +6179,13 @@ fn test_real_boot_passes_if_gate() {
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
     let mut host = ticking_host(64);
     let mut stop = String::new();
+    let mut park_yield = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
+                park_yield = format!("{yielded:?}");
                 break;
             }
             Err(error) => {
@@ -6278,7 +6200,11 @@ fn test_real_boot_passes_if_gate() {
         stop = "wait".to_string();
     }
     let (label, items) = machine.position();
+    // `stop` is the machine's state (`halted` = the stream is parked or
+    // exited), so the recorded label keeps naming the same stop; the yield
+    // the host sees is printed beside it.
     println!("boot_passed_if={label}:{items}:{stop}");
+    println!("boot_park_yield={park_yield}");
 
     let after = snapshot(&root);
     assert_eq!(before, after, "the probe changed the game directory");
@@ -6369,12 +6295,10 @@ function title_button() reached = 1 end\n\
     let mut host = host();
     let mut stop = String::new();
     for _ in 0..64 {
-        match machine.step(&mut host, Default::default(), 64).expect("the stream passes") {
-            VmYield::Halted => {
-                stop = "halted".to_string();
-                break;
-            }
-            _ => {}
+        machine.step(&mut host, Default::default(), 64).expect("the stream passes");
+        if machine.halted() {
+            stop = "halted".to_string();
+            break;
         }
     }
     let (label, _) = machine.position();
@@ -6458,7 +6382,7 @@ fn artemis_lyevent_refuses_an_unestablished_shape() {
         let mut error = String::new();
         for _ in 0..16 {
             match machine.step(&mut host, Default::default(), 64) {
-                Ok(VmYield::Halted) => break,
+                Ok(_) if machine.halted() => break,
                 Ok(_) => {}
                 Err(cause) => {
                     error = format!("{cause:#}");
@@ -6513,7 +6437,11 @@ end\n\
         "the tween wrote before its first frame"
     );
 
-    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 64).expect("the parked step"),
+        VmYield::WaitForInput,
+        "the frame services keep running while the stream is parked"
+    );
     assert_eq!(
         machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
         Some("128"),
@@ -6527,7 +6455,11 @@ end\n\
     );
     assert_eq!(machine.tween_count(), 1, "the tween ended early");
 
-    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 64).expect("the parked step"),
+        VmYield::WaitForInput,
+        "the frame services keep running while the stream is parked"
+    );
     assert_eq!(
         machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
         Some("255"),
@@ -6569,7 +6501,11 @@ end\n\
     let mut host = ticking_host(500);
     assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
     assert_eq!(machine.tween_count(), 1, "the retail shape did not start a tween");
-    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 64).expect("the parked step"),
+        VmYield::WaitForInput,
+        "the frame services keep running while the stream is parked"
+    );
     assert_eq!(
         machine
             .layer_properties("500.4.1")
@@ -6611,14 +6547,22 @@ function stop_it() e:tag{\"lytweendel\", id=\"1\"} end\n\
         VmYield::WaitUntil(5_400)
     );
     assert_eq!(machine.tween_count(), 1, "the tween did not start");
-    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 64).expect("the parked step"),
+        VmYield::WaitForInput,
+        "the frame services keep running while the stream is parked"
+    );
     assert_eq!(machine.tween_count(), 0, "`lytweendel` left the tween running");
     assert_eq!(
         machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
         Some("128"),
         "the deleted animation did not keep its last sampled value"
     );
-    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 64).expect("the parked step"),
+        VmYield::WaitForInput,
+        "the frame services keep running while the stream is parked"
+    );
     assert_eq!(
         machine.layer_properties("1").and_then(|sheet| sheet.get("alpha")),
         Some("128"),
@@ -6660,7 +6604,7 @@ fn artemis_lytween_refuses_an_unestablished_shape() {
         let mut error = String::new();
         for _ in 0..16 {
             match machine.step(&mut host, Default::default(), 64) {
-                Ok(VmYield::Halted) => break,
+                Ok(_) if machine.halted() => break,
                 Ok(_) => {}
                 Err(cause) => {
                     error = format!("{cause:#}");
@@ -6723,7 +6667,11 @@ end\n\
     input.pointer_y = 650;
     input.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
     input.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
-    assert_eq!(machine.step(&mut host, input, 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, input, 64).expect("the step"),
+        VmYield::WaitForInput,
+        "the click lands on a parked stream, which stays parked"
+    );
     assert!(truth(&machine, "clicks"), "the click inside the button did not land");
 
     // The same press outside the rectangle reaches no handler.
@@ -6735,7 +6683,11 @@ end\n\
     outside.pointer_y = 100;
     outside.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
     outside.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
-    assert_eq!(machine.step(&mut host2, outside, 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host2, outside, 64).expect("the step"),
+        VmYield::WaitForInput,
+        "a press outside the button leaves the stream parked"
+    );
     assert!(!truth(&machine, "clicks"), "a press outside the button fired a handler");
 }
 
@@ -6772,7 +6724,11 @@ end\n\
     let mut enter = crysirror_core::service::InputFrame::default();
     enter.buttons_down = crysirror_core::service::buttons::ENTER;
     enter.buttons_pressed = crysirror_core::service::buttons::ENTER;
-    assert_eq!(machine.step(&mut host, enter, 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host, enter, 64).expect("the step"),
+        VmYield::WaitForInput,
+        "the key lands on a parked stream, which stays parked"
+    );
     assert!(truth(&machine, "pushes"), "the registered key did not fire");
     assert!(
         truth(&machine, "pushed_key_is_13"),
@@ -6786,7 +6742,11 @@ end\n\
     let mut space = crysirror_core::service::InputFrame::default();
     space.buttons_down = crysirror_core::service::buttons::SPACE;
     space.buttons_pressed = crysirror_core::service::buttons::SPACE;
-    assert_eq!(machine.step(&mut host2, space, 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine.step(&mut host2, space, 64).expect("the step"),
+        VmYield::WaitForInput,
+        "an unregistered key leaves the stream parked"
+    );
     assert!(!truth(&machine, "pushes"), "an unregistered key fired a handler");
 }
 
@@ -6843,19 +6803,13 @@ fn test_real_boot_title_button_answers_a_pointer() {
     let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
     let mut host = ticking_host(64);
     let mut stop = String::new();
+    let mut park_yield = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, Default::default(), 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                stop = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                stop = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                stop = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                stop = stop_state(&machine, yielded).to_string();
+                park_yield = format!("{yielded:?}");
                 break;
             }
             Err(error) => {
@@ -6867,9 +6821,14 @@ fn test_real_boot_title_button_answers_a_pointer() {
     }
     let (label, items) = machine.position();
     println!("title_parked={label}:{items}:{stop}");
+    println!("title_park_yield={park_yield}");
     eprintln!("DEBUG diag={}", diagnostics(&machine));
     assert_eq!(label, "title1_next2", "the title container's steady state");
     assert_eq!(stop, "halted", "the title's own `[stop]` parks the stream");
+    assert_eq!(
+        park_yield, "WaitForInput",
+        "the park must not hand the host a terminal yield"
+    );
     assert_eq!(machine.script_status(), 3, "`[stop]` writes status 3");
 
     // The wrapper's three records for `bt_start` (`csv_android.tbl:588`,
@@ -6910,7 +6869,12 @@ fn test_real_boot_title_button_answers_a_pointer() {
         ("title1_next2", items),
         "a press outside every button moved the title"
     );
-    assert_eq!(missed, VmYield::Halted, "the outside press left the park");
+    assert_eq!(
+        missed,
+        VmYield::WaitForInput,
+        "the outside press left the stream parked (the park's yield, not a terminal one)"
+    );
+    assert!(machine.halted(), "the title's `[stop]` is still the machine's stop");
     assert!(
         !truth(&machine, "allkeystop"),
         "a press outside every button ran a title handler"
@@ -6981,16 +6945,8 @@ fn test_real_boot_title_button_answers_a_pointer() {
     for _ in 0..256 {
         match machine.step(&mut host, hover, 4096) {
             Ok(VmYield::WaitUntil(_)) => {}
-            Ok(VmYield::WaitForInput) => {
-                next = "input".to_string();
-                break;
-            }
-            Ok(VmYield::Halted) => {
-                next = "halted".to_string();
-                break;
-            }
-            Ok(VmYield::BudgetExhausted) => {
-                next = "budget".to_string();
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                next = stop_state(&machine, yielded).to_string();
                 break;
             }
             Err(error) => {
@@ -7043,16 +6999,8 @@ fn test_real_boot_title_button_answers_a_pointer() {
                 for _ in 0..256 {
                     match machine.step(&mut host, hover, 4096) {
                         Ok(VmYield::WaitUntil(_)) => {}
-                        Ok(VmYield::WaitForInput) => {
-                            past = "input".to_string();
-                            break;
-                        }
-                        Ok(VmYield::Halted) => {
-                            past = "halted".to_string();
-                            break;
-                        }
-                        Ok(VmYield::BudgetExhausted) => {
-                            past = "budget".to_string();
+                        Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                            past = stop_state(&machine, yielded).to_string();
                             break;
                         }
                         Err(error) => {
@@ -7177,10 +7125,9 @@ fn scratch_real_boot_click2_enter() {
     let mut host = ticking_host(64);
     // Boot to the title's own `[stop]`.
     for _ in 0..512 {
-        match machine.step(&mut host, Default::default(), 4096) {
-            Ok(VmYield::Halted) => break,
-            Ok(_) => {}
-            Err(error) => panic!("boot failed: {error:#}"),
+        machine.step(&mut host, Default::default(), 4096).unwrap_or_else(|error| panic!("boot failed: {error:#}"));
+        if machine.halted() {
+            break;
         }
     }
     let (parked, _) = machine.position();
@@ -7197,8 +7144,10 @@ fn scratch_real_boot_click2_enter() {
     let mut out = String::new();
     for _ in 0..512 {
         match machine.step(&mut host, hover, 4096) {
-            Ok(VmYield::WaitForInput) => { out = "input".into(); break }
-            Ok(VmYield::Halted) => { out = "halted".into(); break }
+            Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                out = stop_state(&machine, yielded).into();
+                break
+            }
             Ok(_) => {}
             Err(error) => { out = format!("error:{}", format!("{error:#}").lines().next().unwrap_or("")); break }
         }
@@ -7228,9 +7177,10 @@ fn scratch_real_boot_click2_enter() {
         if stop.is_empty() {
             for _ in 0..1024 {
                 match machine.step(&mut host, idle, 4096) {
-                    Ok(VmYield::WaitForInput) => { stop = "input".into(); break }
-                    Ok(VmYield::Halted) => { stop = "halted".into(); break }
-                    Ok(VmYield::BudgetExhausted) => { stop = "budget".into(); break }
+                    Ok(yielded @ (VmYield::WaitForInput | VmYield::Halted | VmYield::BudgetExhausted)) => {
+                        stop = stop_state(&machine, yielded).into();
+                        break
+                    }
                     Ok(_) => {}
                     Err(error) => { stop = format!("error:{}", format!("{error:#}").lines().next().unwrap_or("")); break }
                 }

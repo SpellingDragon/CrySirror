@@ -1512,7 +1512,13 @@ pub struct Machine {
     clock_wait: Option<ClockWait>,
     /// The last native `trans` request (`[engine+0x3604]` keeps its id).
     transition: Option<Transition>,
+    /// The stream is not advancing: a `[stop]` parked it, the container ran
+    /// out of items, the script stack emptied, or the engine exit ran.
     halted: bool,
+    /// The native `exit` handler wrote status 14 (0x157f82). That is the one
+    /// status the tick's jump table leaves the engine for (0x14f7c5); every
+    /// other halt above parks the stream while the tick keeps running.
+    exited: bool,
 }
 
 impl Machine {
@@ -1595,6 +1601,7 @@ impl Machine {
             clock_wait: None,
             transition: None,
             halted: false,
+            exited: false,
         })
     }
 
@@ -1789,7 +1796,10 @@ impl Machine {
         self.hover.as_deref()
     }
 
-    /// True once a `[stop]`/`[exit]` or script end was reached.
+    /// True once the stream stopped advancing: a `[stop]` parked it, the
+    /// container ran out of items, or the engine exit ran. Only the exit is
+    /// terminal for the player; a park keeps the frame services and input
+    /// running (`docs/validation/artemis-title-interaction.md` §1, §4).
     pub fn halted(&self) -> bool {
         self.halted
     }
@@ -1798,6 +1808,25 @@ impl Machine {
     /// far. A `[wt]` yield is reported at the position of that item.
     pub fn position(&self) -> (&str, usize) {
         (&self.label, self.item_index)
+    }
+
+    /// The yield a stream that is not advancing hands the host.
+    ///
+    /// The native tick (`0x14f510`) only leaves the engine on status 14
+    /// (`0x14f7c5`); status 3, which `[stop]` writes at `0x157726`, parks the
+    /// stream while the tick keeps walking the frame-update list, firing
+    /// `onEnterFrame` and sampling input (`docs/validation/artemis-title-interaction.md`
+    /// §1, §4). `VmYield::Halted` is the adapter port's terminal yield — the
+    /// runtime stops stepping a session that returns it — so a parked stream
+    /// yields `WaitForInput` instead: the input pump keeps running and the
+    /// `jump` a click enqueues takes the stream off the stop
+    /// (`title_start`, `system/ui/title.lua:303-308`, §10.5).
+    fn park_yield(&self) -> VmYield {
+        if self.exited {
+            VmYield::Halted
+        } else {
+            VmYield::WaitForInput
+        }
     }
 
     /// Advances the tag stream and the tag queue.
@@ -1864,9 +1893,10 @@ impl Machine {
         // the media services, which is how the title screen reacts to a button
         // (`docs/validation/artemis-title-interaction.md` §1, §4). Only the
         // stream is parked, so the frame services above stay in front of this
-        // return.
+        // return, and the yield is the park's `WaitForInput` — a `Halted` here
+        // would end the host session instead (`park_yield`).
         if self.halted {
-            return Ok(VmYield::Halted);
+            return Ok(self.park_yield());
         }
         // A click wait that yielded `WaitForInput` on the previous step leaves
         // status 1 when the stream resumes; the native status writer 0x1558a0
@@ -1897,7 +1927,7 @@ impl Machine {
         let mut used = 0u32;
         loop {
             if self.halted {
-                return Ok(VmYield::Halted);
+                return Ok(self.park_yield());
             }
             // The native tick drains `engine+0xb0c` to empty *before* the
             // script stream advances: status 0 enters at 0x14f819, a non-empty
@@ -1924,8 +1954,13 @@ impl Machine {
                 return Ok(VmYield::BudgetExhausted);
             }
             let Some(item) = self.next_item() else {
+                // The container has no item left. The native cursor then
+                // simply sits past the last item while the tick keeps
+                // running — this is not the status-14 exit — so the stream
+                // parks like a `[stop]` and the flag records it for the
+                // probes and the diagnostics.
                 self.halted = true;
-                return Ok(VmYield::Halted);
+                return Ok(VmYield::WaitForInput);
             };
             used += 1;
             match item.kind {
@@ -2373,6 +2408,12 @@ impl Machine {
                 tag.only(&[])?;
                 self.frames.pop();
                 if self.frames.is_empty() {
+                    // The `return` handler (0x157df0) only pops the script
+                    // stack; what the engine does with an emptied stack is not
+                    // established, so this keeps the terminal yield rather
+                    // than inventing a park. The retail streams refill the
+                    // stack from Lua (`reset2`, `system/ui/title.lua:313-357`),
+                    // not by returning off the bottom.
                     self.halted = true;
                     return Ok(Some(VmYield::Halted));
                 }
@@ -2406,10 +2447,16 @@ impl Machine {
                 tag.only(&[])?;
                 // The native handlers write their status through the same
                 // cells: `stop` (0x157690) sets 3 at 0x157726, `exit`
-                // (0x157f40) sets 14 at 0x157f82.
-                self.set_script_status(if tag.name == "stop" { 3 } else { 14 })?;
+                // (0x157f40) sets 14 at 0x157f82. Only 14 is the tick's exit
+                // arm (0x14f7c5); status 3 parks the stream and the tick keeps
+                // running (§4 of `docs/validation/artemis-title-interaction.md`),
+                // so the park keeps the `halted` flag and hands the host the
+                // park yield instead of a terminal one.
+                let exiting = tag.name != "stop";
+                self.set_script_status(if exiting { 14 } else { 3 })?;
                 self.halted = true;
-                Ok(Some(VmYield::Halted))
+                self.exited = exiting;
+                Ok(Some(self.park_yield()))
             }
             "calllua" => {
                 // The handler reads `function` (0x7de284) from the tag map and
