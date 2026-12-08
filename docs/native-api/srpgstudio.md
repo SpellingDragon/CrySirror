@@ -3155,16 +3155,15 @@ synthetic element.
 
 ### What stays open
 
-The `IScriptClass` object's own writer behind `unit.getClass()` (see the class
-record section below: the record and its three parameter tables are decoded,
-the object at `+0x144` is read but its writer is not located),
-the item-id resolution the player-mode loader does not perform,
+The item-id resolution the player-mode loader does not perform,
 `getMapCommonEventList`'s `session+0x56F88` object, `joinGuestUnit`, the
 class-`0x12C` chip record's picture layout behind the sixteen lists at
 `[0x503270]+0x490` (the cell word, the selector route, the list lookup and the
 map-state gate are decoded above; the `+0x4D0` block has no loader in this
 image), and the async event object `session+0x56F68` behind `0x426810` — all
-under `SATD-srpgstudio-battle-setup`.
+under `SATD-srpgstudio-battle-setup`. The `IScriptClass` wrapper itself is now
+located: the binder `0x4778D0` creates it at `+0x144` (see the class record
+section below).
 
 ## The class record behind `IScriptUnit.getClass` (2026-12-09)
 
@@ -3272,7 +3271,7 @@ Every entry below is a store performed by the load; a "list N" entry is a
 | `+0xD0` | 4 | object created and loaded here; `getPrototypeInfo` candidate | `0x47737E..0x4773DA` |
 | `+0xD4` | 11 x 4 | maximum-parameter table | `0x477430` -> `0x474860` |
 | `+0x130` | text | third text | `0x4773E5` |
-| `+0x144` | 4 | `IScriptClass` object pointer; the constructor zeroes it and the load does not write it (writer not located, see below) | `0x48CA09` |
+| `+0x144` | 4 | `IScriptClass` object pointer; the constructor zeroes it and the load does not write it, the binder `0x4778D0` creates it after the load (see below) | `0x48CA09` |
 
 ### The parameter tables
 
@@ -3322,14 +3321,16 @@ The `IScriptClass` descriptor list (file offset `0x14EC74`, interface hash
 | `getBonusExp` | `+0x50` | only version-gated scalar left unclaimed; inferred |
 | `getMaxLv` | `+0x48` or `+0x4C` | one of the two words; which one is not proven |
 | `getClassOption` / `getClassMotionFlag` / `getClassRank` | `+0x64`, `+0x28`, `+0x24` | candidate words only; not proven |
-| `getClassAnime` / `getMotionIdCollection` | `+0x58`/`+0x5C`/`+0x60` | three `0x9C6` lists exist; which list is which is not proven |
-| `getEquipmentWeaponTypeReferenceList` / `getRaceReferenceList` | `+0xC4`/`+0xC8`/`+0xCC` | three `0x9D0` lists exist; which is which is not proven |
+| `getClassAnime` | `+0x30/+0x34`, `+0x38/+0x3C`, `+0x40/+0x44` | slot 22 (`0x42DBE0`) reads the three pairs indexed by its argument and resolves the packed id in the base-data lists at `[0x503270]+0x130`/`+0x138`; that resolution is not decoded |
+| `getMotionIdCollection` | - | no candidate cell; the `+0x58`/`+0x5C`/`+0x60` `0x9C6` id lists feed the three reference lists instead |
+| `getEquipmentWeaponTypeReferenceList` / `getRaceReferenceList` | `+0x150` / `+0x158` | the binder `0x4778D0` builds both as `CScriptReferenceList`s over the `+0x5C`/`+0x60` id lists (classes `0xCB`/`0xDD`); which is which is not proven (the `+0x154` list over `+0x58` is the class-4 skill list) |
 | `getCharChipLoopType` | - | no candidate field yet |
 
-No `name` member appears in the `IScriptClass` list: the class record carries
-three texts (`+0x18`, `+0x1C`, `+0x130`), but which one is the display name,
-if any is exposed, is not proven. The unit's `getName` (slot 8) reads the unit
-record, not this one.
+No `name` member appears in the `IScriptClass` typelib list, but the wrapper
+itself answers `getName`/`getDescription` from the `+0x18`/`+0x1C` texts (slots 8
+and 9, `0x42D8C0`/`0x42D950`; retail reads them on class objects). The typelib
+table is therefore not the wrapper's full member set — see "The class wrapper's
+`getSkillReferenceList`" below.
 
 ### Corrections to the earlier stop note
 
@@ -3339,18 +3340,25 @@ record, not this one.
   `0x48EFD0`), not a frame list. The frame list at `+0x1C` belongs to the
   class-`0x12C` chip record.
 * `+0x28` is a single 32-bit word of this record (`0x477275`).
+* `getEquipmentWeaponTypeReferenceList`/`getRaceReferenceList` are **not** over
+  the `+0xC4`/`+0xC8`/`+0xCC` `0x9D0` lists. The binder `0x4778D0` creates three
+  `CScriptReferenceList` objects at `+0x150`/`+0x154`/`+0x158` over the
+  `+0x5C`/`+0x58`/`+0x60` `0x9C6` id lists; which of `+0x150`/`+0x158` is which
+  member remains unproven, and the class-4 list at `+0x154` is the class's
+  skill list (see "The class wrapper's `getSkillReferenceList`" below).
 * `+0x304` is a **session** field, not a record field. `0x4068F3` and
   `0x430432` form it as `[0x502FB4]+0x304` and pair it with
   `[session+0x270]`; the class-1 record is only `0x168` bytes.
 
 ### What stays open
 
-The writer of the `IScriptClass` object at `+0x144` (the record constructor
-zeroes the slot and the load never stores it; no store to `+0x144` from the
-class list was found, so either a post-load pass or the script binder creates
-it), the exact member-name-to-offset binding for the sixteen `IScriptClass`
-members, the consumer of the `+0x98` growth table, and which text is the class
-display name.
+The exact member-name-to-offset binding for the sixteen `IScriptClass` members,
+the consumer of the `+0x98` growth table, and which text is the class display
+name. The `+0x144` writer is no longer open: the post-load pass
+`0x4596A5..0x4596C1` walks the class-1 list and calls the binder `0x4778D0` on
+every record, which creates the wrapper and the record's parameter and
+reference-list objects (see "The class wrapper's `getSkillReferenceList`"
+below).
 
 ### Reproducing the excerpts
 
@@ -3455,17 +3463,65 @@ count (`PlaceUnit::skill_reference_count`); `tests/host_api.rs` pins the member
 over a synthetic element with a non-zero count (and the named `getTypeData`
 refusal).
 
+### The class wrapper's `getSkillReferenceList` (slot 21)
+
+`unit.getClass()` answers `[class node+0x144]`. The writer is now located: the
+post-load pass `0x4596A5..0x4596C1` walks the class-1 list
+`[0x503270]+0x1FC` and calls `0x4778D0` on every record. That function is the
+class-1 record's script binder; it creates, in order:
+
+| Record cell | Object | Constructor site |
+| --- | --- | --- |
+| `+0x144` | 0x10-byte `CScriptClass` wrapper (vtable `0x4DEACC`, `[+4]` = record, `+8 = 1`, `+0xC` script template `0x4E362C`) | `0x4778F8..0x47793D` |
+| `+0x148` | 0x3C-byte `CScriptParameter` (vtable `0x4DEF38`) over the base table `+0x6C` | `0x477943..0x47798E` |
+| `+0x14C` | the same parameter wrapper over the growth table `+0x98` | `0x477994..0x4779E2` |
+| `+0x150` | `CScriptReferenceList` (vtable `0x4E02DC`): `+0x234 = [[0x503270]+0x220]`, `+0x238 = [record+0x5C]`, `+0x23C = 0xCB` | `0x477A04..0x477A39` |
+| `+0x154` | the same list: `+0x234 = [[0x503270]+0x208]` (**class 4, skills**), `+0x238 = [record+0x58]`, `+0x23C = 4` | `0x477A52..0x477AB1` |
+| `+0x158` | the same list: `+0x234 = [[0x503270]+0x29C]`, `+0x238 = [record+0x60]`, `+0x23C = 0xDD` | `0x477AD0..0x477B31` |
+| `+0x15C` | the `0x46F8C0` object over the `+0x130` text | `0x477B4C..0x477B6E` |
+
+The wrapper's vtable is identified by its RTTI complete object locator:
+`[0x4DEAC8] = 0x4F2500`, whose type descriptor reads
+`.?AVCScriptClass@@` (the same walk gives `.?AVCScriptUnit@@` for `0x4DFB04`,
+`.?AVCScriptReferenceList@@` for `0x4E02DC` and `.?AVCScriptParameter@@` for
+`0x4DEF38`). Its class hierarchy is `IUnknown`, `IDispatch`, `IScriptClass`,
+and the `IScriptClass` methods start at slot 7. Slot 21 (`0x42DBB0`) answers
+`[record+0x154]` AddRef'd — the class-side analogue of `0x42D2F0`
+(`[element+0x1B4]`). The neighbouring reference-list slots are 11 (`0x42DAE0`,
+`+0x150`) and 17 (`0x42DB80`, `+0x158`); slot 29 (`0x42E040`) answers the
+`+0x15C` object, which is not a reference list.
+
+The `IScriptClass` typelib table (`0x14EC5C`) does not name this member, but
+the wrapper implements more than the table names: retail reads `getName`
+(`+0x18`, slot 8 `0x42D8C0`) and `getDescription` (`+0x1C`, slot 9 `0x42D950`)
+the same way (`singleton\singleton-rendercontrol.js`,
+`screen\screen-unitmenu.js`), and `_pushObjectSkill`'s `ObjectType.CLASS` arm
+calls `getSkillReferenceList` on the class object
+(`singleton\singleton-skillcontrol.js:280`). Of the three reference lists,
+`+0x154` is the only one resolving the class-4 (skill) data list and the one
+built over `+0x58`, so slot 21 is the class's skill list; `+0x150`/`+0x158`
+remain the unproven weapon-type/race pair.
+
+Measured on this copy: the enemy's `+0x54` id is `0`, which resolves to class
+record 0; that record carries an empty `+0x58` list, so `getTypeCount`
+(`0x428220`) answers 0 and the retail `_pushSkillValue` loop does not reach
+`getTypeData` on the class either. `tests/host_api.rs` pins the count and the
+named `getTypeData` refusal over a synthetic class record.
+
+Corrections: the `+0x58`/`+0x5C`/`+0x60` `0x9C6` lists are the id sources of
+the three reference lists above, not anime/motion lists; the three `0x9D0`
+lists at `+0xC4`/`+0xC8`/`+0xCC` are built as arrays by `0x476AA0` and are not
+these reference-list objects.
+
 ### What stays open
 
 The class-4 (skill) record and its `+0x1A8` script object, so `getTypeData`
 keeps a named `Open` failure (`SATD-srpgstudio-skill-reference-list`); the
-`getHiddenCount` resolution shares that data. The retail chain then calls the
-same member on the **class** object (`_pushObjectSkill`'s `ObjectType.CLASS`
-arm, `singleton\singleton-skillcontrol.js`): the native class wrapper at
-`[node+0x144]` answers `getSkillReferenceList`, but the `IScriptClass` typelib
-table (`0x14EC5C`, 20 records) does not declare it, so that wrapper implements
-more than the table names — its interface set is the open item already recorded
-above (`SATD-srpgstudio-class-list`).
+`getHiddenCount` resolution shares that data. On the class wrapper the
+member-name binding of slots 11 and 17 (which of `+0x150`/`+0x158` is the
+weapon-type list and which the race list) and the wrapper's remaining
+interface groups after the `IScriptClass` vtable are unproven
+(`SATD-srpgstudio-class-list`).
 
 ### Erratum: the measured member slots
 
@@ -3486,7 +3542,15 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x4767C0 80
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x428060 45
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x428220 20
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x428280 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x4778D0 140
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42DBB0 16 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42DAE0 16
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42DB80 16
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x4596A0 24 --bytes
 ```
+
+The wrapper identity is the RTTI chain `[vtable-4]` → complete object locator,
+`COL+0xC` → type descriptor, name at descriptor `+8`.
 
 The typelib tables are read with a small name-table walker: each record is
 `<tag u32><offset u32><length u8><kind u8><hash u16><name><descriptor>`, with

@@ -2212,7 +2212,14 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
         ctx.realm(),
         NativeFunction::from_copy_closure_with_captures(
             skill_reference_list,
-            JsValue::from(f64::from(unit.skill_reference_count)),
+            skill_reference_basis(
+                unit.skill_reference_count,
+                "the element resolves the record's +0x144 0x9C6 id in the class-4 \
+                 (skill) data list at [0x503270]+0x208 and answers that record's \
+                 +0x1A8 script object; the class-4 record and its wrapper are not \
+                 decoded"
+                    .to_string(),
+            ),
         ),
     )
     .name(JsString::from("getSkillReferenceList"))
@@ -2263,13 +2270,17 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
 ///
 /// `0x42C4C0` resolves the element's `+0x54` id in the base-data class list
 /// (`[0x503270]+0x1FC`, id `[node+8]`, head node when no node matches) and
-/// answers `[node+0x144]`. That wrapper slot is zeroed by the record
-/// constructor and no located store fills it, so the port answers the class
+/// answers `[node+0x144]`. The class-1 record's script binder `0x4778D0` (run
+/// over the whole list at `0x4596B7`) creates that wrapper (vtable `0x4DEACC`,
+/// `CScriptClass`, `[wrapper+4]` = record) together with the record's three
+/// `CScriptReferenceList` objects at `+0x150`/`+0x154`/`+0x158` and the two
+/// `CScriptParameter` objects at `+0x148`/`+0x14C`. The port answers the class
 /// **record** the load built (see [`crate::class_list`]). The members the probe
 /// proved answer the record's cells; `getParameterBonus()` answers the
-/// `IScriptParameter` over the base table ([`parameter_object`]); the members
-/// whose cell is only a candidate keep a named `Open` failure instead of an
-/// invented value.
+/// `IScriptParameter` over the base table ([`parameter_object`]);
+/// `getSkillReferenceList()` answers the `+0x154` list (see [`class_object`]'s
+/// comment); the members whose cell is only a candidate keep a named `Open`
+/// failure instead of an invented value.
 fn class_object(
     _this: &JsValue,
     _args: &[JsValue],
@@ -2372,6 +2383,44 @@ fn class_object(
         object
             .set(JsString::from("isClassTypeMatched"), matched, false, ctx)
             .map_err(|error| js_err(format!("srpgstudio: IScriptClass.isClassTypeMatched: {error}")))?;
+        // `getSkillReferenceList` (`0x42DBB0`, `CScriptClass` vtable slot 21):
+        // the body answers `[record+0x154]` AddRef'd (null when the cell is
+        // null), the reference list the binder `0x4778D0` builds at
+        // `0x477A39..0x477AD6`: `+0x238` = the record's `+0x58` `0x9C6` id
+        // list, `+0x234` = the class-4 (skill) data list (`[0x503270]+0x208`)
+        // and `+0x23C = 4`. `getTypeCount` (`0x428220`) counts the `+0x238`
+        // nodes, i.e. this walk's `+0x58` list. The member is not in the
+        // `IScriptClass` typelib table (`0x14EC5C`): the wrapper implements more
+        // than the table names (retail reads `getName` `+0x18` and
+        // `getDescription` `+0x1C` the same way), and the three reference lists
+        // (`+0x150` class `0xCB`, `+0x154` class 4, `+0x158` class `0xDD`) leave
+        // the class-4 list as the class's skill list; retail calls the member on
+        // a class object at `singleton\singleton-skillcontrol.js:280`
+        // (`_pushObjectSkill`'s `ObjectType.CLASS` arm).
+        let skill_list = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                skill_reference_list,
+                skill_reference_basis(
+                    u32::try_from(record.list_58.len()).unwrap_or(u32::MAX),
+                    "the class record resolves its +0x58 0x9C6 id in the class-4 \
+                     (skill) data list at the reference list's +0x234 \
+                     ([0x503270]+0x208) and answers that record's +0x1A8 script \
+                     object; the class-4 record and its wrapper are not decoded"
+                        .to_string(),
+                ),
+            ),
+        )
+        .name(JsString::from("getSkillReferenceList"))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from("getSkillReferenceList"), skill_list, false, ctx)
+            .map_err(|error| {
+                js_err(format!(
+                    "srpgstudio: IScriptClass.getSkillReferenceList: {error}"
+                ))
+            })?;
         // The members whose cell is a candidate only, plus the `+0xD0` object
         // whose binding is not proven and the member with no candidate cell.
         // The record keeps the data; the call fails by name until the binding
@@ -2379,11 +2428,33 @@ fn class_object(
         for (name, reason) in [
             ("getClassOption", "the +0x64 word is a candidate and the member binding is not proven"),
             ("getClassMotionFlag", "the +0x28 word is a candidate and the member binding is not proven"),
-            ("getClassRank", "the +0x24 tag word is a candidate and the member binding is not proven"),
-            ("getClassAnime", "the +0x58/+0x5C/+0x60 lists exist; which one is the anime is not proven"),
-            ("getMotionIdCollection", "the +0x58/+0x5C/+0x60 lists exist; which one is the collection is not proven"),
-            ("getEquipmentWeaponTypeReferenceList", "the +0xC4/+0xC8/+0xCC lists exist; which one is the weapon-type list is not proven"),
-            ("getRaceReferenceList", "the +0xC4/+0xC8/+0xCC lists exist; which one is the race list is not proven"),
+            (
+                "getClassRank",
+                "the +0x24 tag word is a candidate and the member binding is not proven",
+            ),
+            (
+                "getClassAnime",
+                "slot 22 (0x42DBE0) reads the three +0x30/+0x34, +0x38/+0x3C and \
+                 +0x40/+0x44 pairs and resolves the packed id in the base-data lists at \
+                 [+0x503270]+0x130/+0x138; that resolution is not decoded",
+            ),
+            (
+                "getMotionIdCollection",
+                "no proven cell; the +0x58/+0x5C/+0x60 id lists feed the three \
+                 reference lists (0x4778D0), not this member",
+            ),
+            (
+                "getEquipmentWeaponTypeReferenceList",
+                "the +0x150 (over the +0x5C id list, class 0xCB) and +0x158 (over the \
+                 +0x60 id list, class 0xDD) reference lists exist; which is the \
+                 weapon-type list is not proven",
+            ),
+            (
+                "getRaceReferenceList",
+                "the +0x150 (over the +0x5C id list, class 0xCB) and +0x158 (over the \
+                 +0x60 id list, class 0xDD) reference lists exist; which is the race \
+                 list is not proven",
+            ),
             ("getPrototypeInfo", "the +0xD0 object is loaded and kept, but its member binding is not proven"),
             ("getCharChipLoopType", "no candidate cell is located for this member"),
         ] {
@@ -2548,34 +2619,48 @@ fn session_unit_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
     declared_get("unit", args, ctx)
 }
 
-/// The `IScriptReferenceList` object `unit.getSkillReferenceList()` answers.
+/// The `IScriptReferenceList` object `getSkillReferenceList()` answers, on the
+/// unit wrapper and on the class wrapper.
 ///
 /// The typelib's table (`0x155140`) declares exactly three members —
 /// `getTypeData`, `getTypeCount`, `getHiddenCount` — and the native bodies bind
-/// the first two to the object `0x4767C0` builds at `element+0x1B4`:
+/// the first two to the same 0x248-byte object (`vtable 0x4E02DC`) built in two
+/// places:
+///
+/// - the class-0 element constructor `0x4767C0` stores it at `element+0x1B4`,
+///   with `+0x238` = the element's `+0x144` `0x9C6` id list and `+0x23C = 4`;
+/// - the class-1 record's script binder `0x4778D0` stores one at
+///   `record+0x154`, with `+0x238` = the record's `+0x58` `0x9C6` id list and
+///   `+0x23C = 4` (`0x477AB6..0x477AD6`).
+///
+/// Both `+0x234` cells are the class-4 (skill) data list
+/// (`[0x503270]+0x208`), so the walk is the same for the two owners:
 ///
 /// - `getTypeCount` (`0x428220`) counts the `+0x238` node list (`+0x234`'s
-///   count only when `+0x238` is null, a state the loader never leaves). The
-///   constructor stores the element's `+0x144` `0x9C6` list there, so the answer
-///   is the count this walk measured on the record.
+///   count only when `+0x238` is null, a state the loader never leaves), which
+///   is the id-list count the owner's walk measured.
 /// - `getTypeData(i)` (`0x428060`) bounds `i` by that count, walks to the i-th
-///   node, reads the id at `node+0xC`, resolves it in the class-4 data list at
-///   `[0x503270]+0x10` (`+0x234`, `[node+8] == id`) and answers that record's
-///   `+0x1A8` script object. The class-4 record and that wrapper are not
-///   decoded, so the member keeps a named `Open` failure instead of an invented
-///   skill.
+///   node, reads the id at `node+0xC`, resolves it in the class-4 data list
+///   (`+0x234`, `[node+8] == id`) and answers that record's `+0x1A8` script
+///   object. The class-4 record and that wrapper are not decoded, so the
+///   member keeps a named `Open` failure instead of an invented skill; the
+///   caller supplies the id source the failure names.
 /// - `getHiddenCount` (`0x428280`) walks the same ids to count the resolved
 ///   entries a hidden record backs; same undecoded data, and no member of this
 ///   path reaches it, so it stays undeclared and the `get` trap names it.
 ///
 /// The `+0x240`/`+0x244` constructor cells (a flag and a script wrapper) back
 /// no member of this interface.
+///
+/// The captured basis is `(count, reason)`: the owner's measured `+0x238` node
+/// count and the sentence the `getTypeData` refusal names it with.
 fn skill_reference_list(
     _this: &JsValue,
     _args: &[JsValue],
-    count: &JsValue,
+    basis: &(JsValue, JsValue),
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
+    let (count, reason) = basis;
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let get_type_count = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -2594,20 +2679,25 @@ fn skill_reference_list(
                 "srpgstudio: IScriptReferenceList.getTypeCount: {error}"
             ))
         })?;
+    let reason = reason.to_string(ctx)?.to_std_string_escaped();
     open_member_method(
         &object,
         "IScriptReferenceList",
         "getTypeData",
-        &format!(
-            "the element resolves the record's +0x144 0x9C6 id in the class-4 (skill) \
-             data list at [0x503270]+0x10 and answers that record's +0x1A8 script \
-             object; the class-4 record and its wrapper are not decoded \
-             ({SATD_SKILL_REFERENCE_LIST})"
-        ),
+        &format!("{reason} ({SATD_SKILL_REFERENCE_LIST})"),
         ctx,
     )
     .map_err(js_anyhow)?;
     Ok(declared_object(object, skill_reference_list_get, ctx))
+}
+
+/// The basis a `skill_reference_list` capture carries: the measured `+0x238`
+/// node count and the `getTypeData` refusal's id source.
+fn skill_reference_basis(count: u32, reason: String) -> (JsValue, JsValue) {
+    (
+        JsValue::from(f64::from(count)),
+        JsValue::from(JsString::from(reason)),
+    )
 }
 
 /// The `get` trap of a unit skill reference list.

@@ -86,14 +86,17 @@
 //!
 //! # What the port does not answer
 //!
-//! The `+0x144` field (the `IScriptClass` wrapper `0x42C4C0` answers) is
-//! zeroed by the constructor (`0x48CA09`) and no store from the load or the
-//! list path was located, so the port answers the class **record** the native
-//! would hand out and documents that empty wrapper state; a class object built
-//! from the record's cells is what this file exposes. The reference lists
-//! (which of `+0x58`/`+0x5C`/`+0x60` is anime versus motion, which of
-//! `+0xC4`/`+0xC8`/`+0xCC` is weapon versus race) are kept by position but the
-//! member bindings stay `SATD-srpgstudio-class-list`.
+//! The `+0x144` field is the `IScriptClass` wrapper `0x42C4C0` answers; the
+//! post-load pass `0x4596A5..0x4596C1` creates it (and the record's parameter
+//! and reference-list objects) with the binder `0x4778D0`, so the port answers
+//! the class **record** the wrapper carries and builds the script members from
+//! the record's cells. The binder creates three `CScriptReferenceList` objects:
+//! `+0x154` over `+0x58` (class 4, skills), `+0x150` over `+0x5C` (class
+//! `0xCB`) and `+0x158` over `+0x60` (class `0xDD`). Which of the latter two is
+//! the weapon-type list and which the race list is not proven, so those two
+//! member bindings stay `SATD-srpgstudio-class-list`; the `+0x154` list is
+//! `getSkillReferenceList` (slot 21, `0x42DBB0`). The `+0xC4`/`+0xC8`/`+0xCC`
+//! `0x9D0` lists are arrays built by `0x476AA0`, not these reference lists.
 
 use anyhow::{Result, bail};
 
@@ -232,11 +235,16 @@ pub struct ClassRecord {
     pub prototype: PrototypeInfo,
     /// `+0x54`: the `0x9CA` reference list.
     pub references: Vec<ClassReference>,
-    /// `+0x58`: the first `0x9C6` list.
+    /// `+0x58`: the class skill id list. The binder `0x4778D0` builds the
+    /// `+0x154` `CScriptReferenceList` over it (`+0x23C = 4`, the class-4 data
+    /// list), which `IScriptClass.getSkillReferenceList` (`0x42DBB0`, vtable
+    /// slot 21) answers.
     pub list_58: Vec<u32>,
-    /// `+0x5C`: the second `0x9C6` list.
+    /// `+0x5C`: the second `0x9C6` list. The `+0x150` list (class `0xCB`) is
+    /// built over it; weapon type or race, unproven.
     pub list_5c: Vec<u32>,
-    /// `+0x60`: the third `0x9C6` list (tag `>= 0x461`).
+    /// `+0x60`: the third `0x9C6` list (tag `>= 0x461`). The `+0x158` list
+    /// (class `0xDD`) is built over it; the other of weapon type/race.
     pub list_60: Vec<u32>,
     /// `+0xC4`/`+0xC8`/`+0xCC`: the three `0x9D0` lists.
     pub list_c4: [Vec<u32>; 3],

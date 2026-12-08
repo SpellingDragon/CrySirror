@@ -1177,22 +1177,21 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // through the decoded class list (`getClass` -> `getParameterBonus`
             // -> `getAssistValue`), answers the unit's
             // `getSkillReferenceList` -> `getTypeCount` (the record's `+0x144`
-            // list is empty, so the entry's skill loop runs zero times), and
-            // stops at the same member on the *class* object the entry walks
-            // next (`_pushObjectSkill`'s `ObjectType.CLASS` arm calls
-            // `cls.getSkillReferenceList()`): the native class wrapper at
-            // `[node+0x144]` answers it even though the `IScriptClass` typelib
-            // table (`0x14EC5C`, 20 records) does not declare it, and that
-            // wrapper's own interface set is unlocated
-            // (`SATD-srpgstudio-class-list`). A run that stopped anywhere else
-            // did not reach the scene the newGame branch selects.
+            // list is empty, so the entry's skill loop runs zero times), answers
+            // the class's `getSkillReferenceList` -> `getTypeCount` (the class
+            // record's `+0x58` list is empty on record 0, the class the enemy's
+            // `+0x54` id resolves to), and stops at the unit's
+            // `getTurnStateList`, the next arm of `_pushObjectSkill`
+            // (`ObjectType.STATE`): the port's unit wrapper does not declare
+            // that member yet. A run that stopped anywhere else did not reach
+            // the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("IScriptClass does not declare \"getSkillReferenceList\""),
-                "the BATTLESETUP entry names the class member it stops on: {first}"
+                stop.contains("unit does not declare \"getTurnStateList\""),
+                "the BATTLESETUP entry names the unit member it stops on: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1215,11 +1214,10 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// cells. The class object answers its base parameter bonus from the class list
 /// (`getClass` -> `getParameterBonus` -> `getAssistValue`), the unit answers its
 /// `getSkillReferenceList` -> `getTypeCount` (the record's `+0x144` id list is
-/// empty, so `_pushSkillValue`'s loop runs zero times), and the stop is the
-/// same member on the class object (`ObjectType.CLASS` arm): the native class
-/// wrapper at `[node+0x144]` answers `getSkillReferenceList` even though the
-/// `IScriptClass` typelib table does not declare it, and that wrapper's own
-/// interface set is unlocated (`SATD-srpgstudio-class-list`).
+/// empty, so `_pushSkillValue`'s loop runs zero times), the class answers the
+/// same member (the class record's `+0x58` id list is empty on record 0), and
+/// the entry stops at the unit's `getTurnStateList` — the `ObjectType.STATE` arm
+/// of `_pushObjectSkill`, a member the port's unit wrapper does not declare yet.
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1301,15 +1299,16 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `_pushSkillValue`): the member answers the `IScriptReferenceList` the
     // class-0 constructor builds at `element+0x1B4`, its `getTypeCount`
     // (`0x428220`) counts the record's `+0x144` id list (empty on this enemy),
-    // and the entry moves on to `ObjectType.CLASS`, whose
-    // `cls.getSkillReferenceList()` stops by name: the native class wrapper at
-    // `[node+0x144]` answers the member, but the `IScriptClass` typelib table
-    // (`0x14EC5C`, 20 records) does not declare it and that wrapper's own
-    // interface set is unlocated (`SATD-srpgstudio-class-list`). The record the
-    // stop belongs to is pinned by the diagnostics below.
+    // so the loop runs zero times. The `ObjectType.CLASS` arm then answers the
+    // same member on the class object (the port serves the `+0x154` list over
+    // the class record's `+0x58` id list, which is empty on record 0), and the
+    // next arm, `ObjectType.STATE`, asks `unit.getTurnStateList()` — a member
+    // the port's unit wrapper does not declare — which is the stop. The record
+    // the stop belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("IScriptClass does not declare \"getSkillReferenceList\""),
-        "the BATTLESETUP entry answers the unit's skill list and stops at the class's: {first}"
+        stop.contains("unit does not declare \"getTurnStateList\""),
+        "the BATTLESETUP entry answers the unit's and the class's skill lists and stops at \
+         the unit's turn-state list: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

@@ -1881,6 +1881,91 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
             && message.contains("SATD-srpgstudio-class-list"),
         "{message}"
     );
+    // With the class list published, `unit.getClass()` answers the class object
+    // and `getSkillReferenceList` (`0x42DBB0`, `CScriptClass` vtable slot 21)
+    // answers the `IScriptReferenceList` the binder `0x4778D0` builds at
+    // `record+0x154`: `+0x238` = the record's `+0x58` `0x9C6` id list,
+    // `+0x234` = the class-4 (skill) data list and `+0x23C = 4`. `getTypeCount`
+    // (`0x428220`) counts the `+0x238` nodes, so the fixture's three `+0x58`
+    // ids answer `3`; `getTypeData` resolves them in the class-4 data list,
+    // which is not decoded, so it refuses by name. The member is not in the
+    // `IScriptClass` typelib table (`0x14EC5C`): the wrapper implements more
+    // than the table names, and retail calls the member on a class object
+    // (`singleton\singleton-skillcontrol.js:280`).
+    {
+        use crysirror_srpgstudio::class_list::{
+            ClassList, ClassRecord, ParameterTable, PrototypeInfo,
+        };
+        let empty = ParameterTable {
+            present: 1,
+            values: [0; 11],
+        };
+        let record = ClassRecord {
+            index: 0,
+            class_type: 0,
+            tag: 0,
+            word_28: 0,
+            motion: (0, 0x20000),
+            max_lv: (1, 1),
+            word_50: 0,
+            word_64: 0,
+            word_100: 0xFFFF_FFFF,
+            word_138: 1,
+            graphics: (0, 0x20000),
+            name: "テスト".to_string(),
+            description: String::new(),
+            text_130: String::new(),
+            text_13c: String::new(),
+            base: empty,
+            growth: empty,
+            maximum: [0; 11],
+            growth_104: empty,
+            prototype: PrototypeInfo {
+                graphics: (0, 0x20000),
+                name: String::new(),
+                description: String::new(),
+                parameters: [0; 11],
+                tables: Vec::new(),
+            },
+            references: Vec::new(),
+            list_58: vec![7, 8, 9],
+            list_5c: Vec::new(),
+            list_60: Vec::new(),
+            list_c4: [Vec::new(), Vec::new(), Vec::new()],
+            event_count: 0,
+            at: 0,
+            size: 0,
+        };
+        let class_list = ClassList {
+            at: 0,
+            count: 1,
+            records: vec![record],
+            end: 0,
+            unit_list_at: 0,
+            unit_count: 0,
+        };
+        let published = Ok(class_list);
+        crysirror_srpgstudio::script_js::base_data(&[], None, Some(&published), &mut ctx)?;
+        let class = call_script_method(element, "getClass", &[], &mut ctx)?;
+        let class = class.as_object().expect("a class object");
+        let skills = call_script_method(class, "getSkillReferenceList", &[], &mut ctx)?;
+        let skills = skills.as_object().expect("a class reference-list object");
+        let count = call_script_method(skills, "getTypeCount", &[], &mut ctx)?;
+        assert_eq!(
+            count.as_number(),
+            Some(3.0),
+            "getTypeCount answers the class record's +0x58 list count"
+        );
+        let error = call_script_method(skills, "getTypeData", &[JsValue::from(0.0)], &mut ctx)
+            .expect_err("the class-4 skill record and its +0x1A8 wrapper are not decoded");
+        let message = error.to_string();
+        assert!(
+            message.contains("getTypeData")
+                && message.contains("+0x58")
+                && message.contains("SATD-srpgstudio-skill-reference-list"),
+            "{message}"
+        );
+    }
     Ok(())
 }
 
