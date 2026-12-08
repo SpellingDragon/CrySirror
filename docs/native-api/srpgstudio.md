@@ -978,9 +978,9 @@ order misplaces those two words. The run is 41 words (`+0x38C..=+0x42C`).
 ### Addressing the block
 
 The 0x45CE5A chain walks the whole section from its first byte; in the retail
-copy the project block sits at `0x148432E` of the 21,919,990-byte plaintext,
-after ≈21.5 MB of map/unit/class lists whose `load` bodies the port does not
-decode. The port therefore addresses the block by its own grammar (as it does
+copy the six window texts sit at `0x148432E` of the 21,919,990-byte plaintext,
+after ≈21.4 MB of project cells whose `load` bodies the port does not decode.
+The port therefore addresses the block by its own grammar (as it does
 for the page list and the command-layout tables): the six texts, the numeric
 block, the `0x195`/`0x9C4` lists and the full gated extension run must all
 decode, and exactly one candidate may remain. On the retail copy the grammar
@@ -1866,7 +1866,8 @@ Reads, in this order (tag `0x524`: every gate below passes):
 
 1. `+0x20` width, `+0x24` height, `+0x28` `n`, then `n*8` bytes copied to
    `+0x30`.
-2. `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`, then one word read and dropped.
+2. `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4` — the last one's cursor advance is the
+   `0x47FB21..0x47FB2A` block, so there is no extra skipped word.
 3. `+0x1C8` (tag `>= 0x406`, else `1`), `+0x1CC`/`+0x1D0` (tag `>= 0x43D`, else
    `0`/`-1`).
 4. `+0x1D8`/`+0x1DC`, then `0x38` bytes at `+0x1E8`.
@@ -1896,43 +1897,77 @@ entry with the record, and copies the object's `+0x228`/`+0x230` into
 resets with top **3** (`0x449B60`, count 1) and `0x46EF50(3, -1)` enters
 `SceneType.BATTLESETUP`.
 
-### This copy's list is not addressed (measured)
+### The block starts at the section start (corrected 2026-12-10)
 
-The project block is the record the framing walk `0x45CE5A` addresses:
-`0x45CCC0` starts the loader's stream at `[reader+0x40]` (buffer) plus
-`[reader+0x60] + 0xA8` (cursor), and the walk that sets those two cells is not
-decoded. Two scans of the 21,919,990-byte data section looked for the list
-directly:
+The framing walk is the container hand-off, and the port already implements it.
+`0x45C6F0` copies the container's `0xA8`-byte header to `reader+0x4C`
+(`0x45C84C..0x45C856`), so `reader+0x60` — the cell `0x45CCC0` adds `0xA8` to
+for its cursor (`0x45CD04..0x45CD37`) — is header word `+0x14`. On this copy
+that word plus `0xA8` is the **first byte of the plaintext section**, and the
+remaining length (`0x45CD11`, `[reader+0x44] - [reader+0x60] - 0xA8`) is the
+whole section. The project loader then reads, in order:
 
-| Scan | Result |
+1. `0x45CE2E..0x45CE34`: 16 bytes into `project+0x00`;
+2. `0x45CE3D..0x45CE49`: one leading word (`0xFF` selects one more skipped
+   word, `0x45CE4C..0x45CE57`);
+3. `0x45CE5A` → `0x494CE0(project+0xA0)` → `0x48F120(0x190, project+0xA0)`
+   (`0x494CF8`), the map list.
+
+Steps 1 and 2 are `DataSection`'s key-material copy and leading word, so the
+map list's count is at `DataSection::cursor()` (`0x14`, leading word `238`).
+The six texts at `0x148432E` are *inside* the same block, which is why the
+grammar scan reached them while the list at the block's start was unread.
+
+### The map list, measured (2026-12-10)
+
+| Fact | Value |
 | --- | --- |
-| `count(1..=4096)` + records, every 2-byte offset, requiring each record's prefix (width/height/`n`/arrays/four texts) to parse: 639 candidate starts, the longest run 6 of 96 records | chance shapes only |
-| Record prefix sites (name text non-empty), longest chain whose ids step by one | 464 sites, longest chain **3**, and every named site is event data (`新規イベント`, `制限`, …) |
+| List offset | `0x14` (`DataSection::cursor()`) |
+| Declared count | **169** |
+| Record 1 | index `149`, `20x15`, region count `5`, name `新規マップ`, empty description, sub-lists `3/0/0/1/0/2` |
+| Walk reached | `0` records: record 1's six lists end at `0xA9E` and its tail (`0x47FEDC`) is unread |
 
-So the count of this copy's map list is **unread, not zero**: the native would
-fault on a null lookup (`0x418A50` reads `[esi+8]` without a guard), which means
-the list carries the start map, but the section's flat stream does not expose
-it. The port therefore fails `BaseData.getMapList` by name and prints
-`P2A-MAP count=unread` instead of answering a fabricated count.
+Record 1's own fields decode exactly through the `0x47FA80` order above; its two
+`20*15*4` cell arrays occupy `0xAC..0xA0C`, both `+0x28C`/`+0x290` texts are
+empty, `+0x10`/`+0x14` are `0`/`0x20000`, the name carries the engine default
+`新規マップ`, the description is empty, and the six counts sit at `0xA30`.
+The six sub-lists are **interleaved** — each `0x48F120` call reads its own
+count and records (`0x47FD05..0x47FD74`), so the stream is `count, records` six
+times, not six counts up front. On the retail copy those six lists are
+`3/3/1/0/0/0` and they end at `0xA9E`, where the class-`0` placement lists
+(`+0x22C`, `+0x234`, `+0x298`) and the `0x1F4`×6, `0x192`, `0x197` run follows
+(`0x47FEDC`) — so `0xA9E` is the measured end of the decoded part of record 1.
+`src/map_list.rs` reproduces that decode and refuses by name at the first
+class-`0` list or at the unread tail. The class-`0` record (`0x475940`, vtable `0x4E1800` slot 2)
+reads a `0x50`-byte block, `0x28`/`8`-byte skips, the `0x429`/`0x46B` gated
+words and two texts before its own `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/`0x9CC`
+lists, so the retail map table needs that grammar before `getMapList` can
+answer records or `newGame` can read start map `1`.
 
 ### Behaviour evidence
 
+- Synthetic: `src/map_list.rs` `the_map_list_starts_at_the_handoff_cursor`,
+  `the_count_and_the_first_record_decode` (count, index, `2x3`, name, the six
+  counts, and the class-`0` stop naming `0x475940`),
+  `a_list_without_placement_records_walks_complete` (the `0x196`/`0xCE`
+  grammars walk when no class-`0` list is non-empty),
+  `a_short_section_fails_by_name`, `an_oversized_region_count_fails_by_name`,
+  `an_editor_tag_is_refused_by_name`.
 - Synthetic: `tests/host_api.rs` `srpg_base_data_map_list_refuses_by_name` — the
-  member fails by name through `SATD-srpgstudio-scene-table`, naming the
-  class-`0x190` list and the unread count.
-- Synthetic: `tests/host_api.rs`
-  `srpg_scene_controller_new_game_names_the_branch_the_project_selects` — the
-  stop now names the list, the record loader `0x47FA80`, the map-object ctor
-  `0x47F270`, the install `0x418E00` and the unread framing walk.
+  member fails by name through `SATD-srpgstudio-scene-table`, naming project
+  `+0xA0` and the unread table.
+- Retail (`SRPG_CENSUS_GAME`): `tests/project.rs`
+  `srpg_map_list_real_copy_measures_the_count` prints `map_list_at`,
+  `map_list_count`, `map_list_walked` and `map_list_stop`, and requires the walk
+  stop to name `0x475940`.
 - Retail: the title transition test keeps `title_enter_frames=91` and its fill
   ramp; its first stop line keeps `SceneController.newGame is Open`.
 
 ### What stays open
 
-- The framing walk `0x45CCC0`/`0x45CE5A` that addresses the project block (and
-  with it the map list's count).
-- The class-`0` record loader `0x475940` (the two `+0x228`/`+0x230` lists) and
-  the `0xCE` record (`0x482690`), both needed before a map record can be walked
-  end to end.
+- The class-`0` placement record `0x475940` and the six lists it reads; with it
+  the 169-record walk completes and `getMapList` can answer real records.
+- The class-`0` record's own sub-grammars (`0x9C6` item/skill lists, `0x1F4`,
+  `0x194`, `0x2710`, `0xD3`, `0x9CC`).
 - The two lazy record tables `0x480260`/`0x480370` and `0x45C040`'s seven
   pointers; the rest-scene branch (`+0x56FA8` = 2).
