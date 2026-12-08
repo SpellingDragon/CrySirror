@@ -43,6 +43,18 @@
 //! visible `Blocked` diagnostic that keeps the session alive. The other three
 //! handoffs are a named skip (`opening`) or a named `Open`
 //! (`staffroll`/`map_main`).
+//!
+//! ## The rewritten game-scene execution (02.10.9)
+//!
+//! The Game scene runs under the declared execution table
+//! ([`Machine::begin_game_execution`], design §02.10.9): the unread operators
+//! the flow meets (`0x1B` timer advance, the five comparison forms, conditional
+//! jumps, value operators and unread compact commands as recorded no-ops) run
+//! the adapter's own semantics and record one note per site
+//! (`SATD-bishop-game-execution`). **This is `rewritten game-scene execution —
+//! not a restoration`**: the retail effects are in the unreadable engine, and
+//! operators outside the table still stop the session with their names, which
+//! the `Blocked` state draws.
 
 use crate::entry::{Scene, SceneManager};
 use crate::title_scene::{DIAGNOSTIC_VISUAL_ID, TitleEvent};
@@ -325,6 +337,8 @@ impl VmAdapter for BishopVm {
             "scene_handoffs": scenes.handoffs().len(),
             "scene_diagnostics": scenes.diagnostics(),
             "text_started": machine.text_started(),
+            "game_execution": machine.game_execution(),
+            "game_execution_notes": machine.execution_notes(),
             "message": machine.message().map(|line| serde_json::json!({
                 "index": line.index,
                 "key": line.translation_key(),

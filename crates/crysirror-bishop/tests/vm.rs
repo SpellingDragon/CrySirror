@@ -4605,8 +4605,11 @@ fn bishop_title_start_enters_game_scene() {
     code.push(0x0A);
     let main = code.len();
     code.extend(marker(5));
-    code.push(0x1B);
-    code.extend([0u8; 11]);
+    // 02.10.9: the Game-scene execution policy runs the 0x1b timer form
+    // (`init_position` wrote #time = 1, so it advances to 2), then the
+    // outside-table control byte 0x00 keeps its named stop.
+    code.extend(unary12(0x1B, 3, 1, 1));
+    code.push(0x00);
     code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
     let labels = [
         ("boot", 0x00),
@@ -4667,16 +4670,23 @@ fn bishop_title_start_enters_game_scene() {
         "the title layers are removed on the scene change"
     );
 
-    // The Game tick runs prologue → main and turns the 0x1B stop into a
-    // visible Blocked diagnostic; the session survives.
+    // The Game tick runs prologue → main: the 02.10.9 policy executes the
+    // 0x1b timer form (#time 1 → 2), then the outside-table control byte 0x00
+    // keeps its named stop and becomes a visible Blocked diagnostic; the
+    // session survives.
     let before = host.commands.len();
     let yielded = vm
         .step(&mut host, InputFrame::default(), 100_000)
-        .expect("the 0x1B stop is a visible Blocked state, not a dead session");
+        .expect("the outside-table stop is a visible Blocked state");
     assert_eq!(yielded, VmYield::WaitUntil(host.now + 16));
+    assert_eq!(
+        vm.machine().script_variable(1),
+        Some(ScriptValue::Integer(2)),
+        "the 0x1b timer form advanced #time under the declared table"
+    );
     match vm.scenes().scene() {
         Scene::Blocked { message } => {
-            assert!(message.contains("opcode 0x1b"), "{message}");
+            assert!(message.contains("opcode 0x00"), "{message}");
             assert!(message.contains("pc 0x"), "{message}");
             assert!(message.contains("SATD-bishop-bsx-semantics"), "{message}");
         }
@@ -4693,7 +4703,7 @@ fn bishop_title_start_enters_game_scene() {
         })
         .collect();
     assert_eq!(drawn.len(), 1, "the Blocked message is drawn once");
-    assert!(drawn[0].contains("opcode 0x1b"));
+    assert!(drawn[0].contains("opcode 0x00"));
     assert!(
         host.commands[before..].iter().all(|command| match command {
             Command::PutVisual { node, .. } => match &node.visual {
@@ -4713,10 +4723,17 @@ fn bishop_title_start_enters_game_scene() {
     let diagnostics: serde_json::Value =
         serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
     assert_eq!(diagnostics["scene"], "blocked");
+    assert_eq!(diagnostics["game_execution"], true);
+    assert!(
+        diagnostics["game_execution_notes"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("timer advance")))),
+        "the timer definition is kept in diagnostics"
+    );
     assert!(
         diagnostics["scene_diagnostics"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("opcode 0x1b")))),
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("opcode 0x00")))),
         "the stop is kept in diagnostics"
     );
 }
@@ -4736,7 +4753,11 @@ fn bishop_message_line_reaches_shared_text() {
     let first = code.len();
     code.extend(message_line(0));
     code.extend(message_line_with_speaker(1, 1));
+    // 02.10.9: #time = 1 written, the timer form advances it, then the
+    // outside-table control byte 0x00 keeps the named stop.
+    code.extend(mov18(3, 1, 0, 1));
     code.extend(unary12(0x1B, 3, 1, 1));
+    code.push(0x00);
     let labels = [("boot", 0x00), ("scene", scene as u32)];
     let pack = build_program_with_messages(
         b"3.3",
@@ -4845,8 +4866,9 @@ fn bishop_message_line_reaches_shared_text() {
     assert_eq!(line.character_name.as_deref(), Some("ナナコ"));
     assert_eq!(line.translation_key(), "bishop:bsxx.dat#msg:1");
 
-    // A direction advances too; the next instruction is the unary 0x1b, which
-    // stays a named stop naming its measured operand.
+    // A direction advances too; the next instructions are the timer form
+    // (which advances #time to 2 under the declared table) and the
+    // outside-table control byte 0x00, which keeps its named stop.
     let error = machine
         .step(
             &mut host,
@@ -4856,12 +4878,23 @@ fn bishop_message_line_reaches_shared_text() {
             },
             100,
         )
-        .expect_err("the 12-byte 0x1b form is not executed");
+        .expect_err("the outside-table control byte keeps its named stop");
     let text = format!("{error:#}");
-    assert!(text.contains("opcode 0x1b"), "{text}");
-    assert!(text.contains("kind 3"), "{text}");
-    assert!(text.contains("width 1"), "{text}");
-    assert!(text.contains("variable[1] `#time`"), "{text}");
+    assert_eq!(
+        machine.script_variable(1),
+        Some(ScriptValue::Integer(2)),
+        "the timer form advanced #time from 1 to 2"
+    );
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("timer advance")),
+        "{:?}",
+        machine.execution_notes()
+    );
+    assert!(text.contains("opcode 0x00"), "{text}");
+    assert!(text.contains("control form"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 }
 
@@ -4898,14 +4931,18 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     code.push(0x0A);
     let main = code.len();
     code.extend(marker(5));
-    code.push(0x1B);
-    code.extend([0u8; 11]);
+    // 02.10.9: #time = 1 is written, the timer form advances it to 2, and the
+    // outside-table control byte 0x00 keeps its named stop (the Blocked leg).
+    code.extend(mov18(3, 1, 0, 1));
+    code.extend(unary12(0x1B, 3, 1, 1));
+    code.push(0x00);
     let scene = code.len();
     code.extend(marker(6));
     let first = code.len();
     code.extend(message_line(0));
     code.extend(message_line_with_speaker(1, 1));
     code.extend(unary12(0x1B, 3, 1, 1));
+    code.push(0x00);
     code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
     let labels = [
         ("boot", 0x00),
@@ -4941,7 +4978,9 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
         .expect("the title menu draws");
     assert_eq!(vm.scenes().scene(), &Scene::Title);
 
-    // 开始 → Game; the prologue path stops at main's 0x1b.
+    // 开始 → Game; the 02.10.9 policy runs the prologue path, advances #time
+    // through the 0x1b timer form, and stops on the outside-table control
+    // byte 0x00.
     vm.step(
         &mut host,
         InputFrame {
@@ -4956,9 +4995,14 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     vm.step(&mut host, InputFrame::default(), 100_000)
         .expect("the prologue path runs to its named stop");
     assert!(
-        matches!(vm.scenes().scene(), Scene::Blocked { message } if message.contains("opcode 0x1b")),
+        matches!(vm.scenes().scene(), Scene::Blocked { message } if message.contains("opcode 0x00")),
         "{:?}",
         vm.scenes().scene()
+    );
+    assert_eq!(
+        vm.machine().script_variable(1),
+        Some(ScriptValue::Integer(2)),
+        "the main-line timer form advanced #time to 2"
     );
     assert!(!vm.machine().text_started());
 
@@ -5015,8 +5059,9 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
         Some("bishop:bsxx.dat#msg:1".to_string())
     );
 
-    // Cancel advances as well; the program's next instruction is a command, so
-    // the scene returns to the visible Blocked state instead of dying.
+    // Cancel advances as well; the program's next instruction is the timer
+    // form (it advances #time), then the outside-table 0x00 returns the scene
+    // to the visible Blocked state instead of dying.
     vm.step(
         &mut host,
         InputFrame {
@@ -5031,9 +5076,21 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
         "{:?}",
         vm.scenes().scene()
     );
+    assert_eq!(
+        vm.machine().script_variable(1),
+        Some(ScriptValue::Integer(3)),
+        "the scene-tail timer form advanced #time to 3"
+    );
     let diagnostics: serde_json::Value =
         serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
     assert_eq!(diagnostics["text_started"], true);
+    assert_eq!(diagnostics["game_execution"], true);
+    assert!(
+        diagnostics["game_execution_notes"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("timer advance")))),
+        "the timer definition is kept in diagnostics"
+    );
     assert_eq!(diagnostics["message"]["index"], 1);
     assert_eq!(diagnostics["message"]["key"], "bishop:bsxx.dat#msg:1");
     assert!(
@@ -5083,6 +5140,444 @@ fn bishop_message_outside_pool_fails_by_name() {
     );
     assert!(text.contains("bishop:bsxx.dat#msg:5"), "{text}");
     assert!(text.contains("SATD-bishop-game-scene"), "{text}");
+}
+
+// ---- 02.10.9: the Game-scene execution rewrite (SATD-bishop-game-execution) --
+
+/// One 18-byte comparison form with the measured `0x12` operand layout:
+/// destination kind 3 at +6, source kind 0 at +12 (design §02.10.9.2).
+fn compare18(op: u8, variable: u32, value: i32) -> Vec<u8> {
+    let mut bytes = mov18(3, variable, 0, value as u32);
+    bytes[0] = op;
+    bytes
+}
+
+/// The 02.10.9 execution-table fixture: `main` advances `#time`, branches to
+/// `morning` on the first tick, `morning` calls a two-line scene, and the
+/// scene returns into the loop (so the timer runs repeatedly).
+fn execution_arc_program() -> Vec<u8> {
+    let mut code = marker(0);
+    code.extend([0x03, 0, 0, 0, 0]);
+    let prologue = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(3, 0, 0, 1)); // #day = 1
+    code.extend(mov18(3, 1, 0, 0)); // #time = 0
+    let prologue_goto = code.len();
+    code.extend([0x03, 0, 0, 0, 0]);
+    let main = code.len();
+    code.extend(marker(2));
+    code.extend(unary12(0x1B, 3, 1, 1)); // #time += 1 (declared)
+    code.extend(compare18(0x11, 1, 1)); // #time == 1 (declared)
+    let morning_jump = code.len();
+    code.extend([0x06, 0, 0, 0, 0]);
+    code.push(0x09);
+    code.extend(3u32.to_le_bytes()); // call morning
+    let loop_at = code.len();
+    code.push(0x03);
+    code.extend(2u32.to_le_bytes()); // goto main
+    let morning = code.len();
+    code.extend(marker(3));
+    code.extend(compare18(0x11, 0, 1)); // #day == 1 (declared)
+    let morning_skip = code.len();
+    code.extend([0x06, 0, 0, 0, 0]);
+    code.push(0x09);
+    code.extend(4u32.to_le_bytes()); // call scene
+    let morning_return = code.len();
+    code.push(0x0A);
+    let scene = code.len();
+    code.extend(marker(4));
+    code.extend(message_line(0));
+    code.extend(message_line_with_speaker(1, 1));
+    code.push(0x0A);
+    // Patch the operand bytes of the four 5-byte forms. The decoder's edge
+    // rule splits them: `0x03`/`0x09` name label ids, the `0x05`/`0x06`
+    // conditional jumps name code-block offsets (design §02.10.6).
+    code[6..10].copy_from_slice(&1u32.to_le_bytes()); // goto prologue (label 1)
+    code[prologue_goto + 1..prologue_goto + 5].copy_from_slice(&2u32.to_le_bytes()); // goto main (label 2)
+    code[morning_jump + 1..morning_jump + 5].copy_from_slice(&(loop_at as u32).to_le_bytes());
+    code[morning_skip + 1..morning_skip + 5].copy_from_slice(&(morning_return as u32).to_le_bytes());
+    let labels = [
+        ("boot", 0x00),
+        ("prologue", prologue as u32),
+        ("main", main as u32),
+        ("morning", morning as u32),
+        ("scene", scene as u32),
+    ];
+    build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title", "ナナコ"],
+        &["#day", "#time"],
+        &["最初の行です。", "二番目の行です。"],
+    )
+}
+
+/// Anchor (α⁺, 02.10.9): the Game-scene execution policy advances `main`'s
+/// `0x1B` timer, the declared comparisons select `morning`, the scene's two
+/// pool lines reach the shared text surface, and the flow returns into the
+/// loop and advances the timer again. Every definition records one note per
+/// site (`SATD-bishop-game-execution`).
+#[test]
+fn bishop_game_execution_advances_the_main_loop() {
+    let pack = execution_arc_program();
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("prologue").expect("prologue resolves by name");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert!(machine.game_execution());
+
+    let mut messages: Vec<(u32, String)> = Vec::new();
+    let mut last_pc = None;
+    for _ in 0..400 {
+        let input = if machine.message_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        machine
+            .step(&mut host, input, 64)
+            .expect("the declared table advances the game flow");
+        host.now += 16;
+        if let Some(line) = machine.message() {
+            if last_pc != Some(line.pc) {
+                last_pc = Some(line.pc);
+                messages.push((line.index, line.text.clone()));
+            }
+        }
+        if machine
+            .script_variable(1)
+            .is_some_and(|value| matches!(value, ScriptValue::Integer(n) if n >= 3))
+        {
+            break;
+        }
+    }
+
+    assert_eq!(
+        messages,
+        vec![
+            (0, "最初の行です。".to_string()),
+            (1, "二番目の行です。".to_string()),
+        ],
+        "the scene's pool lines reached the shared text surface"
+    );
+    // The step budget runs several loop turns, so the tick count is whatever
+    // the budget allowed: the claim is that the timer kept advancing after the
+    // scene returned, not a fixed count.
+    assert!(
+        matches!(
+            machine.script_variable(1),
+            Some(ScriptValue::Integer(tick)) if tick >= 3
+        ),
+        "the 0x1B timer advanced #time 0 -> 1 (morning) and kept ticking after the scene: {:?}",
+        machine.script_variable(1)
+    );
+    let notes = machine.execution_notes();
+    // Both declared comparison sites ran: `main`'s `#time == 1` and
+    // `morning`'s `#day == 1` (one note per site).
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.contains("comparison 0x11"))
+            .count(),
+        2,
+        "main and morning each ran their declared comparison: {notes:?}"
+    );
+    assert_eq!(
+        notes
+            .iter()
+            .filter(|note| note.contains("timer advance"))
+            .count(),
+        1,
+        "the timer site records one note although it ran three times: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note.contains("comparison 0x11")),
+        "the comparison table use is recorded: {notes:?}"
+    );
+    assert!(
+        notes.iter().all(|note| note.contains("SATD-bishop-game-execution")),
+        "{notes:?}"
+    );
+}
+
+/// Anchor (α⁺, 02.10.9): the unread value operators and compact commands are
+/// recorded no-ops — they neither write the variable nor start a resource —
+/// and the `0x37` non-entry site stops being a refusal inside the policy.
+#[test]
+fn bishop_game_execution_defines_unread_operators() {
+    let mut code = marker(0);
+    code.extend(mov18(3, 1, 0, 1)); // #time = 1
+    code.extend(unary12(0x1B, 3, 1, 1)); // timer: 1 -> 2
+    code.extend(mov18(3, 0, 0, 2)); // #day = 2
+    code.extend(compare18(0x19, 0, 7)); // value operator: recorded, no write
+    code.extend(mov18(4, 1, 0, 0));
+    code.extend(mov18(4, 2, 0, 0));
+    code.push(0x26); // compact command: recorded
+    code.extend(mov18(4, 1, 0, 0));
+    code.extend(mov18(4, 2, 0, 0));
+    code.push(0x26); // a second site: its own note
+    code.extend(mov18(4, 1, 1, 0)); // stage name[0] for the 0x37
+    code.push(0x37); // non-entry 0x37: recorded
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &["black"], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("the recorded operators advance the pc"),
+        VmYield::Halted,
+        "the fixture ends after the recorded operators"
+    );
+    assert_eq!(
+        machine.script_variable(1),
+        Some(ScriptValue::Integer(2)),
+        "the timer form advanced #time"
+    );
+    assert_eq!(
+        machine.script_variable(0),
+        Some(ScriptValue::Integer(2)),
+        "the 0x19 value operator did not write #day"
+    );
+    let notes = machine.execution_notes();
+    let count = |needle: &str| notes.iter().filter(|note| note.contains(needle)).count();
+    assert_eq!(count("timer advance"), 1, "{notes:?}");
+    assert_eq!(count("value operator 0x19"), 1, "{notes:?}");
+    assert_eq!(count("compact command 0x26"), 2, "one note per site: {notes:?}");
+    assert_eq!(count("compact command 0x37"), 1, "{notes:?}");
+    assert!(
+        notes.iter().all(|note| note.contains("SATD-bishop-game-execution")),
+        "{notes:?}"
+    );
+}
+
+/// Anchor (α⁻, 02.10.9): the declared table is a closed set. Outside it the
+/// named refusal stays: the control byte `0x00`, a conditional jump with no
+/// pending comparison, and — with the policy off — the `0x1B` itself.
+#[test]
+fn bishop_game_execution_unknown_operator_fails_by_name() {
+    // The control byte 0x00 is outside the table even inside the policy.
+    let mut code = marker(0);
+    code.push(0x00);
+    let pack = build_program(b"3.3", &code, &[("boot", 0)]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("0x00 stays refused"),
+    );
+    assert!(text.contains("opcode 0x00"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+
+    // A conditional jump needs the comparison it consumes right before it.
+    let mut code = marker(0);
+    code.extend(operand(0x06, 0));
+    let pack = build_program(b"3.3", &code, &[("boot", 0)]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("a jump with no pending condition is refused"),
+    );
+    assert!(text.contains("no pending comparison condition"), "{text}");
+    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+
+    // Without the policy the 0x1B keeps the 02.10c named stop: the table is a
+    // Game-scene boundary, not a global VM change.
+    let mut code = marker(0);
+    code.extend(unary12(0x1B, 3, 1, 1));
+    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 10)
+            .expect_err("the strict VM keeps the 0x1b refusal"),
+    );
+    assert!(text.contains("opcode 0x1b"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert!(!machine.game_execution());
+}
+
+/// Read-only retail evidence for the 02.10.9 arc: `BISHOP_CENSUS_GAME` names
+/// the installed copy, the real `boot.lua` chain reaches the title handoff,
+/// and starting at `prologue` under the declared table crosses `main` →
+/// `morning` → `L07_001`'s seven pool lines → the next story segment
+/// `L01_022`'s first line, then reports the farthest stop. The game root is
+/// never written.
+#[test]
+fn bishop_retail_game_flow_crosses_a_scene() {
+    let Some(root) = std::env::var_os("BISHOP_CENSUS_GAME") else {
+        eprintln!(
+            "skip bishop_retail_game_flow_crosses_a_scene: BISHOP_CENSUS_GAME is unset (read-only retail run)"
+        );
+        return;
+    };
+    let game = std::path::PathBuf::from(&root);
+    let boot = std::fs::read(game.join(BOOT_ARCHIVE)).expect("the retail boot volume reads");
+    let pack = std::fs::read(game.join(SCRIPT_PACK)).expect("the retail script pack reads");
+    let mut host = FixtureHost::new(&[(BOOT_ARCHIVE, boot), (SCRIPT_PACK, pack)]);
+    let mut machine = Machine::new(CLIENT, config()).expect("the synthetic config validates");
+
+    // The retail boot chain: boot.lua, the rewritten units, the boot body with
+    // its frame waits, then the title entry-body handoff.
+    let mut steps = 0;
+    while !machine.suspended() {
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the retail boot chain runs");
+        host.now += 16;
+        steps += 1;
+        assert!(steps < 2_000, "the retail boot did not reach the title handoff");
+    }
+    let handoff = machine
+        .take_entry_handoff()
+        .expect("the title body records its handoff");
+    assert_eq!(handoff.label, "title");
+    assert_eq!(machine.current_label(), Some(handoff_label_id(&machine, "title")));
+
+    // 开始 → Game under the declared execution table.
+    machine.enter("prologue").expect("prologue resolves by name");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let mut lines: Vec<(String, u32, String)> = Vec::new();
+    let mut last_pc = None;
+    let mut stop: Option<String> = None;
+    let mut crossed = false;
+    for step in 0..4_000 {
+        let input = if machine.message_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        match machine.step(&mut host, input, 100_000) {
+            Ok(_) => {}
+            Err(error) => {
+                stop = Some(format!("{error:#}"));
+                break;
+            }
+        }
+        host.now += 16;
+        if let Some(line) = machine.message() {
+            if last_pc != Some(line.pc) {
+                last_pc = Some(line.pc);
+                let label = machine
+                    .current_label()
+                    .and_then(|id| machine.program().and_then(|program| program.label(id)))
+                    .map(|label| label.name.clone())
+                    .unwrap_or_default();
+                lines.push((label, line.index, line.text.clone()));
+                if lines.len() >= 8 {
+                    crossed = true;
+                }
+            }
+        }
+        if crossed {
+            break;
+        }
+        assert!(step < 3_999, "the retail flow did not reach the next segment");
+    }
+
+    // L07_001's seven lines, in order, then L01_022's first line.
+    let expected: [&str; 7] = [
+        "「…………嗯，嗯……」",
+        "被告知起床时间的闹钟声唤醒，我从深沉的梦境中缓缓苏醒过来。",
+        "「嗯，嗯～～……」",
+        "「……呼，早安！真是个阳光明媚的好天气啊……！」",
+        "拉开窗帘，淡蓝色的清爽晴空和耀眼的阳光瞬间铺满了视野。",
+        "「真清爽啊……简直就像是连老天爷都在祝福即将开始狩猎的我一样。」",
+        "「好，从今天开始就要彻底搞定那群家伙了，一定要干劲十足地去执行才行……！」",
+    ];
+    let l07: Vec<&(String, u32, String)> = lines
+        .iter()
+        .filter(|entry| entry.0 == "L07_001")
+        .collect();
+    assert_eq!(l07.len(), 7, "L07_001 displayed its seven lines: {lines:?}");
+    for (index, text) in expected.iter().enumerate() {
+        assert_eq!(l07[index].2, *text, "L07_001 line {index}");
+    }
+    assert_eq!(l07[0].1, 36939, "the first L07_001 pool index");
+    let next = lines
+        .iter()
+        .find(|entry| entry.0 == "L01_022")
+        .expect("the flow crossed into the next story segment");
+    assert_eq!(
+        next.2, "「那么……」",
+        "L01_022's first pool line is the crossing evidence: {lines:?}"
+    );
+    assert_eq!(next.1, 6210);
+    assert!(machine.game_execution());
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("timer advance")),
+        "the timer definition is recorded"
+    );
+
+    // Continue to the farthest stop so the report carries its original text.
+    let mut farther = 0;
+    while stop.is_none() && !machine.halted() && farther < 6_000 {
+        let input = if machine.message_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        match machine.step(&mut host, input, 100_000) {
+            Ok(_) => {}
+            Err(error) => stop = Some(format!("{error:#}")),
+        }
+        host.now += 16;
+        farther += 1;
+    }
+    println!(
+        "retail_game_flow=lines:{} stop:{}",
+        lines.len(),
+        stop.as_deref().unwrap_or("<none>")
+    );
+}
+
+/// The label id of one program label, for evidence assertions.
+fn handoff_label_id(machine: &Machine, name: &str) -> u32 {
+    machine
+        .program()
+        .expect("the retail program is open")
+        .label_named(name)
+        .expect("the named label exists")
+        .id
 }
 
 /// Read-only retail evidence for the declared text start: `BISHOP_CENSUS_GAME`

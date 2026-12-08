@@ -276,7 +276,7 @@ use crysirror_core::{
 use crysirror_lua::{Dialect, Lua, TableRef, Value};
 use crysirror_resource::{DecodeContext, FormatRegistry, read_all};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// The script container profile this machine executes.
@@ -509,13 +509,27 @@ const SCRIPT_CALL: u8 = 0x09;
 const SCRIPT_RETURN: u8 = 0x0A;
 /// `0x04 <offset>`: unconditional jump to a code-block offset.
 const SCRIPT_JUMP: u8 = 0x04;
-/// `0x05`/`0x06 <offset>`: conditional true/false jumps; refused until the
-/// 18-byte operator family that produces their condition is decoded.
+/// `0x05`/`0x06 <offset>`: conditional true/false jumps. The condition is
+/// produced by the preceding comparison; outside the Game-scene execution
+/// policy they stay the named stop (`SATD-bishop-bsx-semantics`), and inside
+/// it they execute the declared table of design §02.10.9.2
+/// (`SATD-bishop-game-execution`).
 const SCRIPT_TRUE_JUMP: u8 = 0x05;
 const SCRIPT_FALSE_JUMP: u8 = 0x06;
+/// `0x1B`: the 12-byte unary form the Game-scene execution policy reads as a
+/// timer advance (design §02.10.9.2): the target script variable's integer is
+/// incremented by one, recorded once per site. The engine effect is not in the
+/// shipped data; the reading is the adapter's own
+/// (`SATD-bishop-game-execution`).
+const SCRIPT_TIMER_ADVANCE: u8 = 0x1B;
+/// The five comparison forms of the 18-byte operator family. The corpus fixes
+/// the set: all 1,410 `0x05`/`0x06` sites are preceded by one of these five.
+/// Their directions are the adapter's declared table (design §02.10.9.2).
+const SCRIPT_COMPARISONS: [u8; 5] = [0x0C, 0x0D, 0x0E, 0x10, 0x11];
 /// `0x37 <name>`: the entry-body tail. The four engine-entry bodies hand off
 /// to the adapter scene manager (design §02.10.8, `crate::entry`); every
-/// other site stays the named stop.
+/// other site is a recorded no-op inside the Game-scene execution policy
+/// (design §02.10.9.2) and the named stop outside it.
 const SCRIPT_ENTRY_COMMAND: u8 = 0x37;
 /// `0x1D`: display message. Its operands are measured (variant, message-table
 /// index and, for a variant `>= 1` site, the speaker-name index), and the text
@@ -631,6 +645,20 @@ pub struct Machine {
     message_wait: bool,
     /// Whether the declared game text has started (`SATD-bishop-game-scene`).
     text_started: bool,
+    /// The Game-scene execution policy (design §02.10.9): when on, the unread
+    /// operators of the game flow run the declared semantics table
+    /// (`SATD-bishop-game-execution`). Off in Boot/Title and in every strict
+    /// VM path, where the same operators keep their named refusal.
+    game_execution: bool,
+    /// The condition the last comparison left for the next `0x05`/`0x06`.
+    /// `None` outside the comparison→jump adjacency: a jump without a pending
+    /// condition is refused, never guessed (`SATD-bishop-game-execution`).
+    condition: Option<bool>,
+    /// One note per declared-semantics site: the operator, its site and what
+    /// the rewrite did. Kept in execution order for diagnostics.
+    execution_notes: Vec<String>,
+    /// The sites a note was already recorded for (once per site).
+    noted_sites: BTreeSet<(u8, u32)>,
 }
 
 impl Machine {
@@ -671,6 +699,10 @@ impl Machine {
             message: None,
             message_wait: false,
             text_started: false,
+            game_execution: false,
+            condition: None,
+            execution_notes: Vec::new(),
+            noted_sites: BTreeSet::new(),
         })
     }
 
@@ -784,6 +816,33 @@ impl Machine {
         self.text_started
     }
 
+    /// Turns on the Game-scene execution policy (design §02.10.9).
+    ///
+    /// The declared semantics table for the unread operators (`0x1B` timer
+    /// advance, the five comparison forms, conditional jumps, recorded no-ops)
+    /// applies only while the machine advances the Game scene's flow. The
+    /// boot/title/entry paths and every strict VM test keep the named
+    /// refusals (`SATD-bishop-game-execution`, `SATD-bishop-bsx-semantics`).
+    pub fn begin_game_execution(&mut self) -> Result<()> {
+        ensure!(
+            self.booted,
+            "Bishop machine cannot start the Game-scene execution policy before the boot tick \
+             (SATD-bishop-game-execution)"
+        );
+        self.game_execution = true;
+        Ok(())
+    }
+
+    /// Whether the Game-scene execution policy is on.
+    pub fn game_execution(&self) -> bool {
+        self.game_execution
+    }
+
+    /// The declared-semantics notes, one per site, in execution order.
+    pub fn execution_notes(&self) -> &[String] {
+        &self.execution_notes
+    }
+
     /// Starts the declared game text at the program's first display-message
     /// instruction and returns its code-block offset.
     ///
@@ -821,6 +880,10 @@ impl Machine {
         self.message_wait = false;
         self.return_stack.clear();
         self.text_started = true;
+        // The declared text start is a Game-scene path: the unread operators
+        // the following flow meets run the declared table (design §02.10.9).
+        self.game_execution = true;
+        self.condition = None;
         Ok(site)
     }
 
@@ -844,8 +907,9 @@ impl Machine {
     /// Enters an engine entry label and returns its id.
     ///
     /// The program counter moves to the label's `0x38` marker; the next
-    /// [`Machine::step`] executes the marker and then refuses the first
-    /// unproven instruction by name.
+    /// [`Machine::step`] executes the marker and then either the Game-scene
+    /// declared table (when [`Machine::begin_game_execution`] is on) or the
+    /// named refusal of the first unproven instruction.
     pub fn enter(&mut self, name: &str) -> Result<u32> {
         ensure!(
             self.booted,
@@ -858,8 +922,10 @@ impl Machine {
         self.handoff = None;
         self.handoff_pc = None;
         self.suspended = false;
-        // A fresh engine entry has no caller to return to.
+        // A fresh engine entry has no caller to return to, and no comparison
+        // condition carries across entries.
         self.return_stack.clear();
+        self.condition = None;
         Ok(label.id)
     }
 
@@ -1070,6 +1136,15 @@ impl Machine {
     /// registers. Every other opcode stops here by name with its code offset
     /// and `SATD-bishop-bsx-semantics`; a refused instruction does not advance
     /// the program counter.
+    ///
+    /// Under the Game-scene execution policy ([`Machine::begin_game_execution`],
+    /// design §02.10.9) the unread operators the game flow meets run the
+    /// declared table instead: `0x1B` advances its script variable by one, the
+    /// five comparison forms (`0x0C`/`0x0D`/`0x0E`/`0x10`/`0x11`) set the
+    /// condition the next `0x05`/`0x06` consumes, value operators and unread
+    /// compact commands are recorded no-ops, and every definition records one
+    /// note per site (`SATD-bishop-game-execution`). Operators outside that
+    /// table keep their named refusal in both policies.
     fn step_program(
         &mut self,
         program: &BsxProgram,
@@ -1108,31 +1183,343 @@ impl Machine {
                     };
                     self.current_label = Some(id);
                     self.pc += instruction.length as usize;
+                    self.condition = None;
                 }
-                SCRIPT_MOV => self.exec_mov(program, instruction)?,
-                SCRIPT_GUARD => self.exec_guard(instruction),
-                SCRIPT_GOTO => self.exec_goto(program, instruction)?,
-                SCRIPT_CALL => self.exec_call(program, instruction)?,
-                SCRIPT_RETURN => self.exec_return(instruction)?,
-                SCRIPT_JUMP => self.exec_jump(program, instruction)?,
-                0x1E => self.exec_eyecatch_start(program, instruction, now)?,
-                0x27 | 0x35 => return self.exec_frame_wait(program, instruction, now),
+                SCRIPT_MOV => {
+                    self.exec_mov(program, instruction)?;
+                    self.condition = None;
+                }
+                SCRIPT_GUARD => {
+                    self.exec_guard(instruction);
+                    self.condition = None;
+                }
+                SCRIPT_GOTO => {
+                    self.exec_goto(program, instruction)?;
+                    self.condition = None;
+                }
+                SCRIPT_CALL => {
+                    self.exec_call(program, instruction)?;
+                    self.condition = None;
+                }
+                SCRIPT_RETURN => {
+                    self.exec_return(instruction)?;
+                    self.condition = None;
+                }
+                SCRIPT_JUMP => {
+                    self.exec_jump(program, instruction)?;
+                    self.condition = None;
+                }
+                0x1E => {
+                    self.exec_eyecatch_start(program, instruction, now)?;
+                    self.condition = None;
+                }
+                0x27 | 0x35 => {
+                    self.condition = None;
+                    return self.exec_frame_wait(program, instruction, now);
+                }
                 SCRIPT_MESSAGE => {
                     self.exec_message(program, host, instruction)?;
+                    self.condition = None;
                     return Ok(VmYield::WaitUntil(now + FRAME_MS));
+                }
+                SCRIPT_TRUE_JUMP | SCRIPT_FALSE_JUMP if self.game_execution => {
+                    self.exec_game_jump(program, instruction)?;
+                }
+                SCRIPT_TIMER_ADVANCE if self.game_execution => {
+                    self.exec_game_timer(program, instruction)?;
+                }
+                op if self.game_execution && SCRIPT_COMPARISONS.contains(&op) => {
+                    self.exec_game_compare(program, instruction)?;
                 }
                 SCRIPT_ENTRY_COMMAND => {
                     if self.entry_body_site(program, instruction.offset as usize) {
                         self.exec_entry_handoff(program, instruction)?;
                         return Ok(VmYield::WaitUntil(now + FRAME_MS));
                     }
-                    return Err(unproven_instruction(program, instruction, &self.script));
+                    if self.game_execution {
+                        self.exec_game_record(program, instruction)?;
+                    } else {
+                        return Err(unproven_instruction(program, instruction, &self.script));
+                    }
+                }
+                op if self.game_execution && game_recorded_operator(op) => {
+                    self.exec_game_record(program, instruction)?;
                 }
                 _ => return Err(unproven_instruction(program, instruction, &self.script)),
             }
             spent += 1;
         }
         Ok(VmYield::BudgetExhausted)
+    }
+
+    /// `0x1B`: the Game-scene timer advance (design §02.10.9.2).
+    ///
+    /// The 12-byte form's measured operand is the `0x12` destination field
+    /// (kind 3 = script variable at every sample site). The declared reading
+    /// increments that variable's integer by one; the engine's effect is not
+    /// in the shipped data, so nothing else is claimed. An unset or non-integer
+    /// variable fails by name instead of being treated as zero, and the note is
+    /// recorded once per site (`SATD-bishop-game-execution`).
+    fn exec_game_timer(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let at = instruction.offset as usize;
+        let operand = program.unary_operand(instruction);
+        ensure!(
+            operand.kind == 3,
+            "Bishop BSXScript pc 0x{at:x}: 0x1b timer form carries destination kind {}, not the measured script-variable kind 3 (SATD-bishop-game-execution)",
+            operand.kind
+        );
+        let name = program
+            .variable(operand.id)
+            .with_context(|| {
+                format!(
+                    "Bishop BSXScript pc 0x{at:x}: 0x1b timer form names script variable {} outside the {}-entry descriptor 6/7 table (SATD-bishop-game-execution)",
+                    operand.id,
+                    program.variables().len()
+                )
+            })?
+            .to_owned();
+        let current = self.script_integer(operand.id as usize, program, at, "0x1b timer form")?;
+        let next = current.checked_add(1).with_context(|| {
+            format!(
+                "Bishop BSXScript pc 0x{at:x}: 0x1b timer form overflows script variable {} `{name}` (was {current}) (SATD-bishop-game-execution)",
+                operand.id
+            )
+        })?;
+        self.script.variables[operand.id as usize] = Some(ScriptValue::Integer(next));
+        let id = operand.id;
+        self.note_once(
+            instruction,
+            format!(
+                "timer advance: script variable {id} `{name}` {current} -> {next} (declared semantics, design §02.10.9.2)"
+            ),
+        );
+        self.condition = None;
+        self.pc += instruction.length as usize;
+        Ok(())
+    }
+
+    /// One of the five comparison forms under the Game-scene execution policy
+    /// (design §02.10.9.2): reads the target variable, compares it with the
+    /// measured integer source, and leaves the result for the next
+    /// `0x05`/`0x06`.
+    ///
+    /// The direction per opcode is the adapter's declared table, not an
+    /// observed engine effect (`SATD-bishop-game-execution`). The measured
+    /// shape is checked, not assumed: destination kind 3 at every sample site,
+    /// integer source kind 0 on every site this flow reaches; anything else
+    /// fails by name.
+    fn exec_game_compare(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let code = program.code();
+        let at = instruction.offset as usize;
+        let dest_kind = code[at + SCRIPT_MOV_DEST_KIND];
+        let dest_id = u32::from_le_bytes([
+            code[at + SCRIPT_MOV_DEST_ID],
+            code[at + SCRIPT_MOV_DEST_ID + 1],
+            code[at + SCRIPT_MOV_DEST_ID + 2],
+            code[at + SCRIPT_MOV_DEST_ID + 3],
+        ]);
+        let source_kind = code[at + SCRIPT_MOV_SOURCE_KIND];
+        let source_value = u32::from_le_bytes([
+            code[at + SCRIPT_MOV_SOURCE_VALUE],
+            code[at + SCRIPT_MOV_SOURCE_VALUE + 1],
+            code[at + SCRIPT_MOV_SOURCE_VALUE + 2],
+            code[at + SCRIPT_MOV_SOURCE_VALUE + 3],
+        ]);
+        ensure!(
+            dest_kind == 3,
+            "Bishop BSXScript pc 0x{at:x}: comparison 0x{:02x} carries destination kind {dest_kind}, not the measured script-variable kind 3 (SATD-bishop-game-execution)",
+            instruction.op
+        );
+        ensure!(
+            source_kind == 0,
+            "Bishop BSXScript pc 0x{at:x}: comparison 0x{:02x} carries source kind {source_kind}, not the measured integer kind 0 (SATD-bishop-game-execution)",
+            instruction.op
+        );
+        let literal = source_value as i32;
+        let name = program
+            .variable(dest_id)
+            .with_context(|| {
+                format!(
+                    "Bishop BSXScript pc 0x{at:x}: comparison 0x{:02x} names script variable {dest_id} outside the {}-entry descriptor 6/7 table (SATD-bishop-game-execution)",
+                    instruction.op,
+                    program.variables().len()
+                )
+            })?
+            .to_owned();
+        let value = self.script_integer(
+            dest_id as usize,
+            program,
+            at,
+            &format!("comparison 0x{:02x}", instruction.op),
+        )?;
+        let relation = comparison_relation(instruction.op);
+        let condition = match relation {
+            "==" => value == literal,
+            "!=" => value != literal,
+            ">=" => value >= literal,
+            ">" => value > literal,
+            "<=" => value <= literal,
+            other => unreachable!("declared comparison relation {other}"),
+        };
+        self.condition = Some(condition);
+        // One note per comparison opcode: the table direction is a declared
+        // reading, so its first use says so.
+        let op = instruction.op;
+        self.note_once(
+            instruction,
+            format!(
+                "comparison 0x{op:02x} runs the declared relation `{relation}` (script variable {dest_id} `{name}` vs {literal}; design §02.10.9.2)"
+            ),
+        );
+        self.pc += instruction.length as usize;
+        Ok(())
+    }
+
+    /// `0x05`/`0x06 <offset>` under the Game-scene execution policy: take the
+    /// condition the preceding comparison left and branch on it.
+    ///
+    /// A jump without a pending condition is refused by name — the sample's
+    /// adjacency (every jump preceded by one of the five comparison forms) is
+    /// the evidence, and this machine never guesses a direction.
+    fn exec_game_jump(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let at = instruction.offset as usize;
+        let Some(condition) = self.condition.take() else {
+            let form = if instruction.op == SCRIPT_TRUE_JUMP {
+                "true"
+            } else {
+                "false"
+            };
+            bail!(
+                "Bishop BSXScript pc 0x{at:x}: {form} jump 0x{:02x} has no pending comparison condition; the declared table only branches on the five comparison forms it just executed (SATD-bishop-game-execution)",
+                instruction.op
+            );
+        };
+        let Some(target) = program.instruction_operand(instruction) else {
+            bail!(
+                "Bishop BSXScript condition jump at code offset 0x{at:x} has no u32 offset operand (length {}) (SATD-bishop-game-execution)",
+                instruction.length
+            );
+        };
+        // The decoder validated the offset on an instruction boundary; keep
+        // the check here so a hand-built stream cannot leave it.
+        ensure!(
+            program.instruction_at(target).is_some(),
+            "Bishop BSXScript pc 0x{at:x}: condition jump target 0x{target:x} is not an instruction boundary (SATD-bishop-game-execution)"
+        );
+        let branch = if instruction.op == SCRIPT_TRUE_JUMP {
+            condition
+        } else {
+            !condition
+        };
+        if branch {
+            self.pc = target as usize;
+        } else {
+            self.pc += instruction.length as usize;
+        }
+        Ok(())
+    }
+
+    /// A value operator or unread compact command under the Game-scene
+    /// execution policy: record it once and advance, changing nothing.
+    ///
+    /// The result model of the other 18-byte operators and the whole compact
+    /// command table are not in the readable image (design §02.10.9.2), so the
+    /// rewrite neither writes a variable nor starts a resource from them. The
+    /// note names the site and the measured operand shape; it is recorded once
+    /// per site (`SATD-bishop-game-execution`).
+    fn exec_game_record(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let code = program.code();
+        let at = instruction.offset as usize;
+        let detail = if instruction.length == 18 {
+            let dest_kind = code[at + SCRIPT_MOV_DEST_KIND];
+            let dest_id = u32::from_le_bytes([
+                code[at + SCRIPT_MOV_DEST_ID],
+                code[at + SCRIPT_MOV_DEST_ID + 1],
+                code[at + SCRIPT_MOV_DEST_ID + 2],
+                code[at + SCRIPT_MOV_DEST_ID + 3],
+            ]);
+            let source_value = u32::from_le_bytes([
+                code[at + SCRIPT_MOV_SOURCE_VALUE],
+                code[at + SCRIPT_MOV_SOURCE_VALUE + 1],
+                code[at + SCRIPT_MOV_SOURCE_VALUE + 2],
+                code[at + SCRIPT_MOV_SOURCE_VALUE + 3],
+            ]);
+            let variable = if dest_kind == 3 {
+                program.variable(dest_id).unwrap_or("?")
+            } else {
+                "?"
+            };
+            format!("value operator 0x{:02x} (kind {dest_kind}, variable {dest_id} `{variable}`, literal {source_value})", instruction.op)
+        } else {
+            let arity = crate::vm::command_argument_count(instruction.op)
+                .map_or_else(|| "unmeasured".to_string(), |count| count.to_string());
+            format!(
+                "compact command 0x{:02x} (measured arity {arity})",
+                instruction.op
+            )
+        };
+        self.note_once(
+            instruction,
+            format!(
+                "recorded, not executed: {detail}; the effect is not in the readable image (declared semantics, design §02.10.9.2)"
+            ),
+        );
+        self.condition = None;
+        self.pc += instruction.length as usize;
+        Ok(())
+    }
+
+    /// Reads one script variable as an integer for the declared semantics.
+    ///
+    /// An absent cell or a non-integer value fails by name: the rewrite does
+    /// not treat "never written" as zero (`SATD-bishop-game-execution`).
+    fn script_integer(
+        &self,
+        id: usize,
+        program: &BsxProgram,
+        at: usize,
+        form: &str,
+    ) -> Result<i32> {
+        let value = self.script.variables.get(id).copied().flatten();
+        let name = program.variable(id as u32).unwrap_or("?");
+        match value {
+            Some(ScriptValue::Integer(value)) => Ok(value),
+            Some(other) => bail!(
+                "Bishop BSXScript pc 0x{at:x}: {form} reads script variable {id} `{name}`, which holds {other:?}, not an integer (SATD-bishop-game-execution)"
+            ),
+            None => bail!(
+                "Bishop BSXScript pc 0x{at:x}: {form} reads script variable {id} `{name}` before any executed instruction wrote it; the rewrite does not treat an unset variable as zero (SATD-bishop-game-execution)"
+            ),
+        }
+    }
+
+    /// Records one declared-semantics note per site.
+    fn note_once(&mut self, instruction: &BsxInstruction, note: String) {
+        if self
+            .noted_sites
+            .insert((instruction.op, instruction.offset))
+        {
+            self.execution_notes.push(format!(
+                "pc 0x{:x}: {note} (SATD-bishop-game-execution)",
+                instruction.offset
+            ));
+        }
     }
 
     /// `0x1D`: display message — the one command whose operands and text source
@@ -1770,6 +2157,34 @@ fn command_argument_count(op: u8) -> Option<u8> {
         0x3F => Some(2),
         _ => None,
     }
+}
+
+/// The declared relation of one comparison form (design §02.10.9.2).
+///
+/// The five opcodes are pinned by the corpus (every `0x05`/`0x06` site is
+/// preceded by one of them); their directions are the adapter's reading, not
+/// an observed engine effect (`SATD-bishop-game-execution`).
+fn comparison_relation(op: u8) -> &'static str {
+    match op {
+        0x11 => "==",
+        0x10 => "!=",
+        0x0C => ">=",
+        0x0D => ">",
+        0x0E => "<=",
+        other => unreachable!("0x{other:02x} is not a declared comparison form"),
+    }
+}
+
+/// Whether the Game-scene execution policy records this opcode as a no-op.
+///
+/// The other 18-byte value operators and the unread compact commands: their
+/// result models / the command table are not in the readable image, so the
+/// declared table records them and changes nothing (design §02.10.9.2,
+/// `SATD-bishop-game-execution`). The forms outside this set keep their named
+/// refusal (control bytes, payloads, the unmeasured `0x39`).
+fn game_recorded_operator(op: u8) -> bool {
+    matches!(op, 0x0C..=0x0E | 0x0F | 0x13..=0x19 | 0x3A..=0x3C)
+        || matches!(op, 0x1F..=0x26 | 0x28..=0x32 | 0x3F..=0x41)
 }
 
 /// One argument-register value as the refusal message names it.

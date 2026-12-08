@@ -135,12 +135,15 @@ impl SceneManager {
         Ok(())
     }
 
-    /// Confirms 开始 on the title menu: enters the Game scene at `prologue`.
+    /// Confirms 开始 on the title menu: enters the Game scene at `prologue`
+    /// and turns on the Game-scene execution policy (design §02.10.9).
     ///
     /// The start label is the label-name seam: `opening` ends in
     /// `0x03 goto prologue(17)`, and `prologue` runs implemented operations up
     /// to `0x03 goto main(18)`, so `prologue` is the minimal game entry
-    /// (`SATD-bishop-entry-rewrite`).
+    /// (`SATD-bishop-entry-rewrite`). From there the unread operators of the
+    /// game flow run the declared table (`SATD-bishop-game-execution`) — the
+    /// execution layer is a rewrite, not a restoration.
     pub fn start_game(&mut self, machine: &mut Machine) -> Result<()> {
         ensure!(
             matches!(self.scene, Scene::Title),
@@ -149,6 +152,7 @@ impl SceneManager {
             self.scene
         );
         machine.enter("prologue")?;
+        machine.begin_game_execution()?;
         self.scene = Scene::Game;
         Ok(())
     }
