@@ -1830,10 +1830,10 @@ impl Machine {
         let Some(name) = self.bindings.event_handler(slot).map(str::to_owned) else {
             return Ok(());
         };
-        let function = self.lua.global(&name);
+        let function = self.lua_function(&name);
         ensure!(
             matches!(function, Value::Function(_)),
-            "{}: the registered handler `{name}` is not a Lua global function; the \
+            "{}: the registered handler `{name}` is not a Lua function; the \
              native trigger reports the missing function and keeps the slot \
              (0x146940/0x1bc9a6)",
             slot.name()
@@ -2205,10 +2205,15 @@ impl Machine {
                 // (`system/extend/image_sys.lua:91`) and the key path's
                 // `key`/`name`/`group`/`btn` (`system/adv/keyconfig.lua:143-145`,
                 // re-dispatched by `call_lua`, `system/adv/system.lua:221-226`).
-                // See `host_map::CALLLUA_ATTRIBUTES`.
-                tag.only(host_map::CALLLUA_ATTRIBUTES)?;
+                // See `host_map::CALLLUA_ATTRIBUTES`. A `tags.*` name is the
+                // executor's AST re-dispatch (`host_map::AST_DISPATCH_PREFIX`):
+                // its keys are the command's own table, so the closed list
+                // only applies to the framework's own dispatches.
                 let name = tag.required_attr("function")?.to_string();
-                let function = self.lua.global(&name);
+                if !name.starts_with(host_map::AST_DISPATCH_PREFIX) {
+                    tag.only(host_map::CALLLUA_ATTRIBUTES)?;
+                }
+                let function = self.lua_function(&name);
                 ensure!(
                     matches!(function, Value::Function(_)),
                     "{}: `[calllua function=\"{name}\"]` is not a Lua function",
@@ -3075,11 +3080,42 @@ impl Machine {
         self.invoke_lua_handler(&function, &tag)
     }
 
+    /// One Lua function by the name a `function` attribute carries.
+    ///
+    /// A dotted name is a table path, not a global key. The scenario executor
+    /// writes `["function"] = "tags."..p[1]`
+    /// (`system/adv/mainloop.lua:186-190`) and `tags` is a plain Lua table
+    /// (`system/extend/script.lua:80` `function tags.ex`), so `tags.ex` can
+    /// only resolve by walking `tags` then `ex`. The engine resolves it that
+    /// way: the shared dispatch helper (RVA 0x1bc7a0) builds the
+    /// one-character string `.` (literal 0x3d1f90, `push 1` / `push 0x7d1f90`
+    /// at 0x1bc80e/0x1bc810) and hands the name to the split at 0x1bc84d; the
+    /// `calllua` handler calls the same helper (0x1580f1) and the event
+    /// trigger does too (0x14698f). An unresolvable path answers `Nil` and the
+    /// caller reports it by name.
+    fn lua_function(&self, name: &str) -> Value {
+        let mut parts = name.split('.');
+        let Some(first) = parts.next() else {
+            return Value::Nil;
+        };
+        let mut value = self.lua.global(first);
+        for part in parts {
+            let Value::Table(table) = value else {
+                return Value::Nil;
+            };
+            match self.lua.get_field(table, part) {
+                Ok(next) => value = next,
+                Err(_) => return Value::Nil,
+            }
+        }
+        value
+    }
+
     /// Calls one Lua function with the tag table, as the `calllua` handler
     /// does (RVA 0x158080): one attribute is read — `function` — and the tag's
     /// own map becomes the call's table argument.
     fn invoke_lua_handler(&mut self, name: &str, tag: &Tag) -> Result<()> {
-        let function = self.lua.global(name);
+        let function = self.lua_function(name);
         ensure!(
             matches!(function, Value::Function(_)),
             "{}: `handler` names `{name}`, which is not a Lua function",

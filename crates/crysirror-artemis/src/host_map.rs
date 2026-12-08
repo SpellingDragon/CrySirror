@@ -549,6 +549,23 @@ pub const CALLLUA_HANDLER: u32 = 0x158080;
 pub const CALLLUA_ATTRIBUTES: &[&str] =
     &["function", "sys", "wait", "skip", "key", "name", "group", "btn"];
 
+/// The prefix the scenario executor gives the function it re-dispatches.
+///
+/// `scriptMainloop` (`system/adv/mainloop.lua:170-191`) takes one AST command
+/// `v` and, when the framework defines `tags[v[1]]` (`:186`), copies it,
+/// writes `["function"] = "tags."..p[1]` and `p[1] = "calllua"` into the copy
+/// (`:188-189`), and dispatches that (`:190`). The tag map is therefore the
+/// command's own parameter table: `script/dayjump.ast:4`
+/// `{"ex",func="autosave"}` arrives as
+/// `calllua function="tags.ex" func="autosave"`, and
+/// `script/mapmove.ast:17` `{"select",name="map",mw=…,mode="ex",func="map"}`
+/// keeps four caller keys. None of them is a native field (the handler reads
+/// only `function`, [`CALLLUA_ATTRIBUTES`]), and the command set is the game's
+/// own script vocabulary, so the keys of a `tags.*` dispatch are transport by
+/// construction while any other `calllua` keeps the closed list. The dotted
+/// name itself is a table path, not a global key: see `Machine::lua_function`.
+pub const AST_DISPATCH_PREFIX: &str = "tags.";
+
 /// The native `save` handler (RVA 0x15a800).
 ///
 /// The constructor registers it beside the name literal at file 0x3d7120

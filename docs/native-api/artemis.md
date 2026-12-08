@@ -292,7 +292,7 @@ The capability mapping is per route:
 | `call` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d707c; handler 0x157ad0 reads `file` (0x7d8a68) and `label` (0x7de200) | adapter control flow over shared `crysirror-lua` | Dispatched | `file` loads the other container and enters its label (the boot pre-caches the three ASB scripts, `system/first.iet:213-215`); without `file` the caller's stream is reused |
 | `return` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7084 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `exit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d708c | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094; handler 0x158080 reads `function` (0x7de284) only and hands the tag's attribute map to the Lua call as its table argument | adapter control flow over shared `crysirror-lua` | Dispatched | the queued `trans_clear` enqueue's `sys`/`wait`/`skip` (`system/extend/image_sys.lua:91`) are the function's own `p` fields, and `eq` is exempt at the queue seam for every tag; an unlisted key still fails by name |
+| `calllua` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7094; handler 0x158080 reads `function` (0x7de284) only and hands the tag's attribute map to the Lua call as its table argument; the name is a **dotted table path** (the dispatch helper 0x1bc7a0 splits on `.`, literal file 0x3d1f90) | adapter control flow over shared `crysirror-lua` | Dispatched | the queued `trans_clear` enqueue's `sys`/`wait`/`skip` (`system/extend/image_sys.lua:91`) are the function's own `p` fields, and `eq` is exempt at the queue seam for every tag; a `tags.<name>` dispatch (`system/adv/mainloop.lua:186-190`) hands the command's own table over, so its keys are transport, while any other name keeps the closed list and an unlisted key still fails by name |
 | `callnative` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d709c | — | Fails visibly (Open) | native function registry lives in .data and cannot be separated statically |
 | `debug` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70a8 | — | Fails visibly (Open) | debug channel semantics not established |
 | `debugprint` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d70b0 | — | Fails visibly (Open) | debug channel semantics not established |
@@ -848,6 +848,21 @@ queue table handed over, the boot passes the batch-6 stop
 whole `system/first.iet` stream out: `title:34:halted`, after `[loading off
 logo]`, `[lydel id="2"]`, `[calllua title_init]` and the `*title` block's own
 `[stop]` (`system/first.iet:51-57`).
+
+**Update 2026-12-08 (batch 13): the dotted name is a table path.** The
+`function` value the executor writes is `"tags."..p[1]`
+(`system/adv/mainloop.lua:186-190`), and `tags` is a plain Lua table
+(`system/extend/script.lua:80` `function tags.ex`), so the name can only
+resolve by walking the table. The engine's dispatch helper does exactly that:
+it builds the one-character string `.` (literal file 0x3d1f90, `push 1` /
+`push 0x7d1f90` at 0x1bc80e/0x1bc810) and hands the name to the split at
+0x1bc84d. Both name consumers use that helper — `calllua` at 0x1580f1 and the
+event trigger at 0x14698f — so a dotted registration in
+`e:setEventHandler{…}` is a table path too. `Machine::lua_function` walks the
+same path and answers `Nil` for an unresolvable one; the caller reports it by
+name. The command's own keys (`func` in `script/dayjump.ast:4`, four of them
+in `script/mapmove.ast:17`) ride along in the argument table, which is why the
+closed vocabulary applies to the framework's dispatch names only.
 
 ### Duplicate names (07.8)
 

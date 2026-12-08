@@ -4508,6 +4508,93 @@ fn artemis_calllua_refuses_an_unknown_attribute_by_name() {
     }
 }
 
+/// A dotted `function` name is a table path, not a global key.
+///
+/// `scriptMainloop` (`system/adv/mainloop.lua:186-190`) writes
+/// `["function"] = "tags."..p[1]`, so `script/dayjump.ast:4`
+/// `{"ex",func="autosave"}` arrives as `calllua function="tags.ex"
+/// func="autosave"` and the name only resolves by walking the `tags` table
+/// (`system/extend/script.lua:80` `function tags.ex`). The engine's shared
+/// dispatch helper splits on `.` (RVA 0x1bc7a0, the `.` literal at file
+/// 0x3d1f90), and the command's own keys ride along as transport: the handler
+/// reads only `function`, so `func` is the callee's parameter, not a native
+/// field.
+#[test]
+fn artemis_calllua_resolves_a_dotted_table_path() {
+    let script = "\
+*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\ttags = {}\n\
+\tfunction tags.ex(engine, p)\n\
+\t\tseen_function = p[\"function\"]\n\
+\t\tseen_func = p.func\n\
+\tend\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[lua]\n\
+e:tag{\"calllua\", [\"function\"]=\"tags.ex\", func=\"autosave\"}\n\
+[/lua]\n\
+[wt]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let mut host = ticking_host(16);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let seen = |name: &str| match machine.global(name) {
+        crysirror_lua::Value::Str(bytes) => String::from_utf8(bytes.to_vec()).expect("UTF-8"),
+        other => panic!("`{name}` is {other:?}"),
+    };
+    assert_eq!(
+        seen("seen_function"),
+        "tags.ex",
+        "the dotted name did not reach the callee"
+    );
+    assert_eq!(
+        seen("seen_func"),
+        "autosave",
+        "the command's own key did not ride along"
+    );
+}
+
+/// The event trigger resolves its name through the same helper as `calllua`:
+/// the trigger body (RVA 0x146940) calls 0x1bc7a0 at 0x14698f, so a dotted
+/// registration is a table path too.
+#[test]
+fn artemis_event_handler_resolves_a_dotted_table_path() {
+    let (_dir, mut machine) = boot_machine(
+        "*top\n\
+[lua]\n\
+function event_boot(engine)\n\
+\te = engine\n\
+\tframe_hits = 0\n\
+\ttags = {}\n\
+\tfunction tags.tick()\n\
+\t\tframe_hits = frame_hits + 1\n\
+\tend\n\
+end\n\
+function register_tick()\n\
+\te:setEventHandler{ onEnterFrame = \"tags.tick\" }\n\
+end\n\
+[/lua]\n\
+[calllua function=\"event_boot\"]\n\
+[calllua function=\"register_tick\"]\n\
+[@]\n\
+[stop]\n",
+    );
+    let mut step_host = host();
+    let first = machine.step(&mut step_host, Default::default(), 64).expect("first wait");
+    assert_eq!(first, VmYield::WaitForInput);
+    let second = machine.step(&mut step_host, Default::default(), 64).expect("the tick");
+    assert_eq!(second, VmYield::Halted);
+    assert_eq!(
+        counter(&machine, "frame_hits"),
+        1,
+        "the dotted handler did not run"
+    );
+}
+
 /// The queue selector is transport, not a handler field: `lyc2` forwards
 /// `p.eq` into the queued `lyc` table (`system/adv/image.lua:430-434`) and the
 /// native `lyc` handler (0x166f90) has no literal for `eq`, so `Tag::only`
