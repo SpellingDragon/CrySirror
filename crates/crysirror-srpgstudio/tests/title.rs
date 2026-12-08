@@ -1171,18 +1171,18 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // installed the start map and the reset stack entered BATTLESETUP;
             // the entry passes the map-info size cells, the map's empty custom
             // object and the two session words (`setStartEndType`,
-            // `setMapBoundaryValue`), and reaches `EnemyList.getMainList` ->
-            // `session.getEnemyList`, which now answers the record's measured
-            // enemy count and refuses the element. A run that stopped anywhere
-            // else did not reach the scene the newGame branch selects.
+            // `setMapBoundaryValue`), answers the enemy list's measured count
+            // *and* its class-0 element (a unit object over the record's own
+            // cells), and stops at the unit's equipment member `getItem`. A run
+            // that stopped anywhere else did not reach the scene the newGame
+            // branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("session.getEnemyList answered its element count")
-                    && stop.contains("+0x228"),
-                "the BATTLESETUP entry names the list cell it stops on: {first}"
+                stop.contains("unit does not declare \"getItem\""),
+                "the BATTLESETUP entry names the unit member it stops on: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1199,11 +1199,12 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// the scene stack's top is 3 and `Session::installed_map` carries the retail
 /// record (`+8` index 1, `25x18`, name `OP`). The entry then answers the map's
 /// size cells, the map's empty custom object, the two session words
-/// (`setStartEndType`, `setMapBoundaryValue`) and the enemy list's measured
-/// count (`session.getEnemyList` -> the record's `+0x228`, `sub_lists[3]` = 1 on
-/// this copy). The stop is the list's first element: a class-`0` map object
-/// whose encoding is unread, so the run names that cell instead of drawing a
-/// battle-setup frame from invented fields (`SATD-srpgstudio-battle-setup`).
+/// (`setStartEndType`, `setMapBoundaryValue`), the enemy list's measured count
+/// (`session.getEnemyList` -> the record's `+0x228`, `sub_lists[3]` = 1 on this
+/// copy) and that list's one class-0 element as a unit object over the record's
+/// cells. The stop is the unit's equipment member `getItem`, whose backing cells
+/// (`+0x1FC` and the class object's `+0x118`) this port discards
+/// (`SATD-srpgstudio-battle-setup`).
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1272,14 +1273,17 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `CurrentMap.prepareMap` finishes and `_completeSceneMemberData`
     // (`scene\scene-battlesetup.js:106`) stores the two session words, builds
     // the straight flows and enters `OpeningEventFlowEntry`; its
-    // `_checkUnitParameter` asks `EnemyList.getMainList` for
-    // `session.getEnemyList`, which answers the record's `+0x228` count and
-    // refuses its first element (`SATD-srpgstudio-battle-setup`). The record the
-    // stop belongs to is pinned by the diagnostics below.
+    // `_checkUnitParameter` walks `FilterControl.getAliveListArray`, which gets
+    // the enemy list's one element as a unit object (`getAliveState` and
+    // `getUnitStyle().getFusionParent()` answer from the record's own cells),
+    // then `_resetUnit` -> `UnitProvider.setupFirstUnit` ->
+    // `MapHpControl.updateHp` -> `ParamBonus.getMhp(unit)` asks the unit's
+    // `getItem`, whose cells (`+0x1FC` and the class object's `+0x118`) this port
+    // prices and discards (`SATD-srpgstudio-battle-setup`). The record the stop
+    // belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("session.getEnemyList answered its element count")
-            && stop.contains("+0x228"),
-        "the BATTLESETUP entry stops at the session's getEnemyList cell: {first}"
+        stop.contains("unit does not declare \"getItem\""),
+        "the BATTLESETUP entry walks the enemy unit and stops at its equipment member: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

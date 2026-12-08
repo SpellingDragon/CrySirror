@@ -1196,6 +1196,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 name: "新規マップ".to_string(),
                 description: String::new(),
                 sub_lists: [3, 3, 1, 0, 0, 0],
+                place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
                 end: 0x136C,
             },
@@ -1218,6 +1219,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 name: "異星の守護者".to_string(),
                 description: String::new(),
                 sub_lists: [4, 4, 1, 0, 0, 0],
+                place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
                 end: 0x2000,
             },
@@ -1380,6 +1382,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         name: "新規マップ".to_string(),
         description: String::new(),
         sub_lists: [3, 3, 1, 0, 0, 2],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
         end: 0x136C,
     };
@@ -1493,6 +1496,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         name: "新規マップ".to_string(),
         description: String::new(),
         sub_lists: [0, 0, 0, 0, 0, 0],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
         end: 0x136C,
     };
@@ -1603,14 +1607,12 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         style: 0x20000,
         name: "新規マップ".to_string(),
         description: String::new(),
-        sub_lists: [0, 0, 0, 1, 2, 3],
+        sub_lists: [0, 0, 0, 0, 0, 0],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [3, 4, 5, 6, 7, 8],
         end: 0x136C,
     };
-    let expected: [(&str, f64, &str); 9] = [
-        ("getEnemyList", 1.0, "+0x228"),
-        ("getAllyList", 2.0, "+0x230"),
-        ("getGuestList", 3.0, "+0x294"),
+    let expected: [(&str, f64, &str); 6] = [
         ("getPlaceEventList", 3.0, "+0x238"),
         ("getAutoEventList", 4.0, "+0x23C"),
         ("getTalkEventList", 5.0, "+0x240"),
@@ -1632,7 +1634,7 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         let message = error.to_string();
         assert!(message.contains(member), "{message}");
         assert!(message.contains(offset), "{message}");
-        assert!(message.contains("SATD-srpgstudio-battle-setup"), "{message}");
+        assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
         // A name outside the list's two members fails by name.
         let error = call_script_method(list, "getDataArray", &[], &mut ctx)
             .expect_err("the list declares only getCount/getData");
@@ -1641,6 +1643,109 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
             "{error}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow::Result<()> {
+    // The three class-0 unit lists answer elements, not a refusal. The answer is
+    // the `IScriptUnit` wrapper (typelib table `0x14E044`, vtable `0x4DFB04`,
+    // `[wrapper+4]` = the class-0 record), so each answered member returns the
+    // cell its own body reads; an index past the retained elements is the
+    // engine's own null (`0x438AC0`'s miss arm).
+    use crysirror_srpgstudio::map_list::PlaceUnit;
+    let unit = PlaceUnit {
+        name: "謎の化け物".to_string(),
+        description: "テスト".to_string(),
+        map_x: 10,
+        map_y: 9,
+        level: 1,
+        word_54: 0,
+        unit_type: 4,
+        importance: 7,
+        import_src_id: 0xFFFF_FFFF,
+        original_motion_color: 0x1020_3040,
+        hp: 21,
+        exp: 22,
+        sortie_state: 0,
+        alive_state: 0,
+        wait: 0,
+        invisible: 1,
+        immortal: 0,
+        injury: 1,
+        action_stop: 0,
+        class_up_count: 3,
+    };
+    let mut ctx = Context::default();
+    let record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 25,
+        height: 18,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        cells: vec![0; 450],
+        cells_second: vec![0; 450],
+        tile_text: "OP".to_string(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "OP".to_string(),
+        description: String::new(),
+        sub_lists: [0, 0, 0, 1, 0, 0],
+        place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
+        tail_events: [0; 6],
+        end: 0x4587AC,
+    };
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let list = call_script_method(session, "getEnemyList", &[], &mut ctx)?;
+    let list = list.as_object().expect("a list object");
+    let count = call_script_method(list, "getCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(1.0), "the enemy list count");
+    let element = call_script_method(list, "getData", &[JsValue::from(0.0)], &mut ctx)?;
+    let element = element.as_object().expect("a unit object");
+    let numbers: [(&str, f64); 11] = [
+        ("getUnitType", 4.0),
+        ("getImportance", 7.0),
+        ("getOriginalMotionColor", 270_544_960.0),
+        ("getMapX", 10.0),
+        ("getMapY", 9.0),
+        ("getLv", 1.0),
+        ("getHp", 21.0),
+        ("getExp", 22.0),
+        ("getAliveState", 0.0),
+        ("getSortieState", 0.0),
+        ("getClassUpCount", 3.0),
+    ];
+    for (member, expected) in numbers {
+        let answer = call_script_method(element, member, &[], &mut ctx)?;
+        assert_eq!(answer.as_number(), Some(expected), "{member}");
+    }
+    for (member, expected) in [("isWait", false), ("isInvisible", true), ("isInjury", true)] {
+        let answer = call_script_method(element, member, &[], &mut ctx)?;
+        assert_eq!(answer.as_boolean(), Some(expected), "{member}");
+    }
+    for (member, expected) in [("getName", "謎の化け物"), ("getDescription", "テスト")] {
+        let answer = call_script_method(element, member, &[], &mut ctx)?;
+        let text = answer
+            .to_string(&mut ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .to_std_string_escaped();
+        assert_eq!(text, expected, "{member}");
+    }
+    // An index past the retained elements is null, not an invented unit.
+    let missing = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
+    assert!(missing.is_null(), "getData(1) is null: {missing:?}");
+    // The members the retained cells do not back fail by name. `getClass` reads
+    // `+0x1FC`/`+0x144` through the `0xB0`/`0x134` blocks the walk discards.
+    let error = call_script_method(element, "getClass", &[], &mut ctx)
+        .expect_err("an unbacked member is not answered");
+    let message = error.to_string();
+    assert!(message.contains("does not declare \"getClass\""), "{message}");
     Ok(())
 }
 

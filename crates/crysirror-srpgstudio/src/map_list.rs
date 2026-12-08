@@ -164,22 +164,88 @@ const SUB_LIST_CLASSES: [u32; 6] = [
 
 /// One class-`0` placement record: the element the session's unit lists answer.
 ///
-/// The grammar is the one the walk already prices (`0x475940`), and the two
-/// fields kept here are the ones its own loader writes without a version gate:
-/// the `+0x40` text and the four words at `+0x48`..`+0x54`. On this copy's start
-/// map (record 63, `+8` index 1, `OP`, `25x18`) the enemy list's single element
-/// is named `謎の化け物` with `10, 9, 1, 0`, and the ally list's is `体育教師`
-/// with `0, 0, 1, 0`. The first two words sit inside the map's own extent, which
-/// makes them *candidates* for the map coordinates the `getMapX`/`getMapY`
-/// members answer; that mapping is not measured (the `IScriptUnit` wrapper and
-/// its field reads are unlocated), so the fields keep their offsets as names and
-/// no member answers from them (`SATD-srpgstudio-battle-setup`).
+/// The grammar is the walk's (`0x475940`), and every field below is a cell the
+/// `IScriptUnit` implementation reads. The interface is one name table in the
+/// `MyScriptLib` typelib (`game.exe` file offset `0x14E044`, 119 records: one
+/// interface, 16 properties and 102 methods) whose method order is the wrapper
+/// vtable's order: base `0x4DFB04`, slot `7 + index` per method, exactly like
+/// `IScriptGameSession`'s `0x4DEB70`. `[wrapper+4]` is this object, so each
+/// getter's `element + N` names the cell:
+///
+/// | Member | Slot | Body | Cell |
+/// | --- | ---: | ---: | --- |
+/// | `getName` | 8 | `0x42BBB0` | `+0x40` (`SysAllocString` of the `BSTR`) |
+/// | `getDescription` | 10 | `0x42BBD0` | `+0x44` |
+/// | `getLv` | 33 | `0x42BD90` | `+0x50` |
+/// | `getExp` | 35 | `0x42BDD0` | `+0x16C` |
+/// | `getHp` | 37 | `0x42BE10` | `+0x168` |
+/// | `getClassUpCount` | 60 | `0x42D070` | `+0x190` |
+/// | `getMapX` | 63 | `0x42BE70` | `+0x48` |
+/// | `getMapY` | 65 | `0x42BED0` | `+0x4C` |
+/// | `getAliveState` | 74 | `0x42C230` | `+0x174` |
+/// | `getSortieState` | 76 | `0x42C270` | `+0x170` |
+/// | `isWait` | 91 | `0x42CCA0` | `+0x178` |
+/// | `isInvisible` | 93 | `0x42CCE0` | `+0x17C` |
+/// | `isImmortal` | 95 | `0x42CD20` | `+0x180` |
+/// | `isInjury` | 97 | `0x42CDA0` | `+0x184` |
+/// | `isActionStop` | 101 | `0x42CE20` | `+0x18C` |
+///
+/// `+0x54` is a loader-written word no `IScriptUnit` member reads, so it keeps
+/// its offset as a name. `StartEndType` is not a unit member at all: the word is
+/// the session's (`setStartEndType`, slot 45, `0x43D7C0`), while a unit carries
+/// `SortieType` at `+0x170` and `AliveType` at `+0x174`.
+///
+/// On this copy's start map (record 63, `+8` index 1, `OP`, `25x18`) the enemy
+/// list's single element is `謎の化け物` at `10, 9`, level `1`, hp `23`, and
+/// `sub_lists[4..6]` are `0, 0`, so the ally and guest lists hold no element
+/// (pinned in `tests/project.rs`). **Erratum 2026-12-09:** the note this struct
+/// replaced claimed the ally list's element was `体育教師` at `0, 0`; the two
+/// counts are zero, so that element belongs to another list (the map's class-0
+/// tail lists at `+0x22C`/`+0x234`, which no session member answers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceUnit {
-    /// The `+0x40` text (`0x48EFD0`), the element's own name on this copy.
+    /// `+0x40`: the text `getName` (`0x42BBB0`) answers.
     pub name: String,
-    /// The four words at `+0x48`, `+0x4C`, `+0x50` and `+0x54`, in stream order.
-    pub words: [u32; 4],
+    /// `+0x44`: the text `getDescription` (`0x42BBD0`) answers.
+    pub description: String,
+    /// `+0x48`: `getMapX` (`0x42BE70`).
+    pub map_x: u32,
+    /// `+0x4C`: `getMapY` (`0x42BED0`).
+    pub map_y: u32,
+    /// `+0x50`: `getLv` (`0x42BD90`).
+    pub level: u32,
+    /// `+0x54`: loader-written, read by no `IScriptUnit` member.
+    pub word_54: u32,
+    /// `+0xA8`: `getUnitType` (`0x42CC00`).
+    pub unit_type: u32,
+    /// `+0xAC`: `getImportance` (`0x42CC20`).
+    pub importance: u32,
+    /// `+0xDC`: the cell `getImportSrcId` (`0x42C190`) reads. Kept as the
+    /// record's word: the member is not answered because the native's return
+    /// width (a signed sentinel would read `-1`, not `4294967295`) is unmeasured.
+    pub import_src_id: u32,
+    /// `+0xE4`: `getOriginalMotionColor` (`0x42BFB0`).
+    pub original_motion_color: u32,
+    /// `+0x168`: `getHp` (`0x42BE10`).
+    pub hp: u32,
+    /// `+0x16C`: `getExp` (`0x42BDD0`).
+    pub exp: u32,
+    /// `+0x170`: `getSortieState` (`0x42C270`), a `SortieType`.
+    pub sortie_state: u32,
+    /// `+0x174`: `getAliveState` (`0x42C230`), an `AliveType`.
+    pub alive_state: u32,
+    /// `+0x178`: `isWait` (`0x42CCA0`).
+    pub wait: u32,
+    /// `+0x17C`: `isInvisible` (`0x42CCE0`).
+    pub invisible: u32,
+    /// `+0x180`: `isImmortal` (`0x42CD20`).
+    pub immortal: u32,
+    /// `+0x184`: `isInjury` (`0x42CDA0`).
+    pub injury: u32,
+    /// `+0x18C`: `isActionStop` (`0x42CE20`).
+    pub action_stop: u32,
+    /// `+0x190`: `getClassUpCount` (`0x42D070`).
+    pub class_up_count: u32,
 }
 
 /// One decoded map record.
@@ -251,6 +317,9 @@ pub struct MapRecord {
     /// (`[0x502FB4]+0x28C`/`+0x290`, what `0x43D3A0`/`0x43D3D0` read) and
     /// `0x43D400` reads `[+0x264]+0x294` for the guest list.
     pub sub_lists: [u32; 6],
+    /// The elements of that list's three class-0 sub-lists, in `sub_lists`
+    /// order: enemy (`+0x228`), ally (`+0x230`), guest (`+0x294`).
+    pub place_units: [Vec<PlaceUnit>; 3],
     /// The six event-list counts at `+0x238`..`+0x24C`
     /// (`0x47FF3C..0x47FF9E`, class `0x1F4`), in stream order. The six
     /// members slots 11..16 of `IScriptGameSession` answer them in the same
@@ -285,6 +354,21 @@ impl MapRecord {
             _ => return None,
         };
         Some((offset, count))
+    }
+
+    /// The elements of the list one `IScriptGameSession` member answers, for the
+    /// three class-0 unit lists.
+    ///
+    /// `None` for the event lists: their class-`0x1F4` elements are priced and
+    /// discarded (`SATD_MAP_LIST`), so a caller never walks a fabricated list.
+    pub fn script_list_units(&self, member: &str) -> Option<&[PlaceUnit]> {
+        let slot = match member {
+            "getEnemyList" => 0,
+            "getAllyList" => 1,
+            "getGuestList" => 2,
+            _ => return None,
+        };
+        Some(&self.place_units[slot])
     }
 }
 
@@ -442,8 +526,20 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     // The six sub-lists are interleaved: one `0x48F120` call each, so the stream
     // is `count, records` six times (`0x47FD05..0x47FD74`).
     let mut sub_lists = [0u32; 6];
+    let mut place_units: [Vec<PlaceUnit>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut unit_slot = 0;
     for (slot, class) in SUB_LIST_CLASSES.iter().copied().enumerate() {
-        sub_lists[slot] = cursor.list(class, 0, "map sub-list")?;
+        if class == MAP_OBJECT_CLASS {
+            // The three unit lists are kept element by element: their class-0
+            // records are the objects `getEnemyList`/`getAllyList`/`getGuestList`
+            // hand the script, and every unit getter reads one of their cells.
+            let units = cursor.place_list(0, "map unit sub-list")?;
+            sub_lists[slot] = units.len() as u32;
+            place_units[unit_slot] = units;
+            unit_slot += 1;
+        } else {
+            sub_lists[slot] = cursor.list(class, 0, "map sub-list")?;
+        }
     }
     // The tail `0x47FEDC`, player path.
     cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x22C")?;
@@ -500,6 +596,7 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         name: name.trim_end_matches('\0').to_string(),
         description: description.trim_end_matches('\0').to_string(),
         sub_lists,
+        place_units,
         tail_events,
         end: cursor.at,
     })
@@ -725,7 +822,9 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
                 cursor.word("0x1FE word +0x38")?;
             }
         }
-        MAP_OBJECT_CLASS => place(cursor, depth)?,
+        MAP_OBJECT_CLASS => {
+            place(cursor, depth)?;
+        }
         R_1F8 => {
             // General factory case `0x48DEA7`, vtable `0x4E1CC4`, load
             // `0x47D3C0` — the same two words `0x197` reads.
@@ -897,19 +996,23 @@ fn event(cursor: &mut Reader, depth: usize) -> Result<()> {
 
 /// The `0x475940` placement record on the player path: the prefix, then
 /// `0x4760C0`'s tables and the three lists at `0x475E2C..0x475E50`.
-fn place(cursor: &mut Reader, depth: usize) -> Result<()> {
+///
+/// The returned [`PlaceUnit`] keeps the cells the `IScriptUnit` getters read;
+/// `+0x54` is the one loader word kept without a member.
+fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
     // `C+0x00..+0x0C`: `+0x48`, `+0x4C`, `+0x50`, `+0x54`.
-    for _ in 0..4 {
-        cursor.word("place word +0x48")?;
-    }
+    let map_x = cursor.word("place word +0x48")?;
+    let map_y = cursor.word("place word +0x4C")?;
+    let level = cursor.word("place word +0x50")?;
+    let word_54 = cursor.word("place word +0x54")?;
     cursor.take(PLACE_BLOCK, "place block +0x58")?;
     cursor.take(0x28, "place block +0x10C")?;
     cursor.word("place word +0x104")?;
     cursor.word("place word +0x108")?;
-    cursor.word("place word +0xA8")?;
-    cursor.word("place word +0xAC")?;
-    cursor.word("place word +0xDC")?;
-    cursor.word("place word +0xE4")?;
+    let unit_type = cursor.word("place word +0xA8")?;
+    let importance = cursor.word("place word +0xAC")?;
+    let import_src_id = cursor.word("place word +0xDC")?;
+    let original_motion_color = cursor.word("place word +0xE4")?;
     // `+0xE8` is a `u16`: the stream leaves the four-byte grid from `C+0xA0` on.
     if cursor.tag >= 0x429 {
         cursor.half("place word +0xE8")?;
@@ -925,10 +1028,21 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<()> {
     cursor.word("place word +0x100")?;
     cursor.word("place word +0x38")?;
     cursor.word("place word +0x3C")?;
-    cursor.text("place text +0x40")?;
-    cursor.text("place text +0x44")?;
-    // Ten words `+0x168`..`+0x190`.
-    cursor.take(0x28, "place words +0x168..+0x190")?;
+    let name = cursor.text("place text +0x40")?;
+    let description = cursor.text("place text +0x44")?;
+    // Ten words `+0x168`..`+0x190`, in the order `0x475B79..0x475C31` stores
+    // them: hp, exp, wait, invisible, immortal, injury, action stop, sortie
+    // state, alive state, class-up count.
+    let hp = cursor.word("place word +0x168")?;
+    let exp = cursor.word("place word +0x16C")?;
+    let wait = cursor.word("place word +0x178")?;
+    let invisible = cursor.word("place word +0x17C")?;
+    let immortal = cursor.word("place word +0x180")?;
+    let injury = cursor.word("place word +0x184")?;
+    let action_stop = cursor.word("place word +0x18C")?;
+    let sortie_state = cursor.word("place word +0x170")?;
+    let alive_state = cursor.word("place word +0x174")?;
+    let class_up_count = cursor.word("place word +0x190")?;
     // `0x483A10` is `0x2C` bytes at tag >= 0x418 and `0x28` below it.
     cursor.take(if cursor.tag >= 0x418 { 0x2C } else { 0x28 }, "place 0x483A10 block")?;
     // `0x483B50`: the flag word, then eleven words only when it is zero.
@@ -970,7 +1084,28 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<()> {
     cursor.list(R_1F4, depth + 1, "place 0x1F4 list +0x144 tail")?;
     cursor.list(R_194, depth + 1, "place 0x194 list +0x138")?;
     cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x140")?;
-    Ok(())
+    Ok(PlaceUnit {
+        name: name.trim_end_matches('\0').to_string(),
+        description: description.trim_end_matches('\0').to_string(),
+        map_x,
+        map_y,
+        level,
+        word_54,
+        unit_type,
+        importance,
+        import_src_id,
+        original_motion_color,
+        hp,
+        exp,
+        sortie_state,
+        alive_state,
+        wait,
+        invisible,
+        immortal,
+        injury,
+        action_stop,
+        class_up_count,
+    })
 }
 
 /// A command object's own `load`, keyed by the `0x1F6` type word (`0x4857E0`).
@@ -1802,6 +1937,31 @@ impl Reader<'_> {
         list(self, class, depth, what)
     }
 
+    /// One class-`0` list whose elements are kept: the count, then each record's
+    /// index and `0x475940` body (`0x48F120`).
+    fn place_list(&mut self, depth: usize, what: &str) -> Result<Vec<PlaceUnit>> {
+        let at = self.at;
+        let count = self.word(what)?;
+        if count > MAX_RECORDS {
+            bail!(
+                "the {what} at {at:#x} declares {count} class-0 records (limit {MAX_RECORDS})"
+            );
+        }
+        let mut units = Vec::with_capacity(count as usize);
+        for ordinal in 0..count {
+            let index = self.word("list record index").with_context(|| {
+                format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+            })?;
+            units.push(place(self, depth).with_context(|| {
+                format!(
+                    "the {what} at {at:#x} record {} of {count} (index {index})",
+                    ordinal + 1
+                )
+            })?);
+        }
+        Ok(units)
+    }
+
     /// One text: `u32` byte length, then that many UTF-16LE bytes (`0x48EFD0`).
     fn text(&mut self, what: &str) -> Result<String> {
         let at = self.at;
@@ -1859,7 +2019,23 @@ mod tests {
     /// puts every later field off the four-byte grid, which is the arrangement
     /// the retail copy measures (`0xC0A`, `0xC1C`, `0xC96`, `0xCC6`).
     fn place_prefix(name: &str, script: &str, tail: &[u8]) -> Vec<u8> {
-        let mut body = words(&[0, 0, 0, 0]); // +0x48, +0x4C, +0x50, +0x54
+        place_prefix_values(name, "", [0; 4], [0; 10], script, tail)
+    }
+
+    /// The same prefix with the cells the `IScriptUnit` getters read.
+    ///
+    /// `words4` is the `+0x48`/`+0x4C`/`+0x50`/`+0x54` group and `block` the ten
+    /// words `0x475B79..0x475C31` stores: hp, exp, wait, invisible, immortal,
+    /// injury, action stop, sortie state, alive state, class-up count.
+    fn place_prefix_values(
+        name: &str,
+        description: &str,
+        words4: [u32; 4],
+        block: [u32; 10],
+        script: &str,
+        tail: &[u8],
+    ) -> Vec<u8> {
+        let mut body = words(&words4); // +0x48, +0x4C, +0x50, +0x54
         body.extend_from_slice(&[0u8; PLACE_BLOCK]); // +0x58
         body.extend_from_slice(&[0u8; 0x28]); // +0x10C
         body.extend_from_slice(&words(&[0, 1])); // +0x104, +0x108
@@ -1869,8 +2045,8 @@ mod tests {
         body.extend_from_slice(&words(&[0, 0, 0, 0, 0, 0])); // +0xE0..+0x100
         body.extend_from_slice(&words(&[0, 0])); // +0x38, +0x3C
         push_text(&mut body, name); // +0x40
-        push_text(&mut body, ""); // +0x44
-        body.extend_from_slice(&[0u8; 0x28]); // the ten words +0x168..+0x190
+        push_text(&mut body, description); // +0x44
+        body.extend_from_slice(&words(&block)); // the ten words +0x168..+0x190
         body.extend_from_slice(&[0u8; 0x2C]); // 0x483A10
         body.extend_from_slice(&words(&[0])); // 0x483B50 flag: zero
         body.extend_from_slice(&[0u8; 0x2C]); // its eleven words
@@ -1943,6 +2119,18 @@ mod tests {
     /// One map record with `2x3` cells and the given sub-list counts. A non-zero
     /// class-`0` count appends one placement record carrying `events`.
     fn one_record(name: &str, sub_lists: [u32; 6], events: &[u8]) -> Vec<u8> {
+        one_record_with(name, sub_lists, || {
+            place_prefix("鳥型", "{ }", &place_tail(events))
+        })
+    }
+
+    /// The same record with a caller-chosen class-`0` unit body, so a test can
+    /// pin the cells the unit getters read.
+    fn one_record_with(
+        name: &str,
+        sub_lists: [u32; 6],
+        unit: impl Fn() -> Vec<u8>,
+    ) -> Vec<u8> {
         let mut body = words(&[1, 149, 2, 3, 5]); // count, index, width, height, sortie positions
         body.extend_from_slice(&[0u8; 5 * 8]); // +0x30
         body.extend_from_slice(&[0u8; 16]); // +0x2C, +0x1E0, +0x1C0, +0x1C4
@@ -1974,7 +2162,7 @@ mod tests {
                         body.extend_from_slice(&words(&[2]));
                     }
                     // `0x475940`: the placement record.
-                    _ => body.extend_from_slice(&place_prefix("鳥型", "{ }", &place_tail(events))),
+                    _ => body.extend_from_slice(&unit()),
                 }
             }
         }
@@ -2025,6 +2213,66 @@ mod tests {
         assert!(list.complete(), "{:?}", list.stop);
         assert_eq!(list.records.len(), 1);
         assert_eq!(list.records[0].sub_lists, [0, 0, 0, 1, 0, 0]);
+    }
+
+    /// The class-`0` element's cells reach [`PlaceUnit`] in the loader's own
+    /// order, so the unit getters answer the record and not a guess.
+    ///
+    /// `+0x48`/`+0x4C` are `getMapX`/`getMapY` (`0x42BE70`/`0x42BED0`), `+0x50`
+    /// is `getLv` (`0x42BD90`), and the ten-word block is
+    /// `0x475B79..0x475C31`'s order: hp, exp, wait, invisible, immortal, injury,
+    /// action stop, sortie state, alive state, class-up count.
+    #[test]
+    fn a_placement_record_keeps_the_cells_the_unit_getters_read() {
+        let unit = || {
+            place_prefix_values(
+                "謎の化け物",
+                "テスト",
+                [10, 9, 1, 0],
+                [21, 22, 0, 1, 1, 0, 1, 0, 0, 3],
+                "{ }",
+                &place_tail(&[]),
+            )
+        };
+        let section = section(&one_record_with("マップ", [0, 0, 0, 1, 1, 0], unit));
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        assert!(list.complete(), "{:?}", list.stop);
+        let record = &list.records[0];
+        assert_eq!(record.sub_lists, [0, 0, 0, 1, 1, 0]);
+        let enemy = record
+            .script_list_units("getEnemyList")
+            .expect("the enemy list keeps its elements");
+        assert_eq!(enemy.len(), 1);
+        let unit = &enemy[0];
+        assert_eq!(unit.name, "謎の化け物");
+        assert_eq!(unit.description, "テスト");
+        assert_eq!((unit.map_x, unit.map_y), (10, 9));
+        assert_eq!(unit.level, 1);
+        assert_eq!(unit.word_54, 0);
+        assert_eq!(unit.hp, 21);
+        assert_eq!(unit.exp, 22);
+        assert_eq!((unit.wait, unit.invisible, unit.immortal), (0, 1, 1));
+        assert_eq!((unit.injury, unit.action_stop), (0, 1));
+        assert_eq!((unit.sortie_state, unit.alive_state), (0, 0));
+        assert_eq!(unit.class_up_count, 3);
+        // The ally list holds one element of its own, and the guest list none.
+        assert_eq!(
+            record
+                .script_list_units("getAllyList")
+                .expect("the ally list")
+                .len(),
+            1
+        );
+        assert_eq!(
+            record
+                .script_list_units("getGuestList")
+                .expect("the guest list")
+                .len(),
+            0
+        );
+        // An event list keeps no elements: its class-`0x1F4` bodies are priced
+        // and discarded, so a caller cannot walk a fabricated event.
+        assert!(record.script_list_units("getPlaceEventList").is_none());
     }
 
     /// An event's page and its command walk: the `0x1F4` type-4 body is absent,

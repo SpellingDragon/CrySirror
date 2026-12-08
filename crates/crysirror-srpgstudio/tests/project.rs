@@ -532,6 +532,37 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         "the start map's six event lists are {:?}",
         start.tail_events
     );
+    // The three class-0 object lists carry their elements, and every cell below
+    // is one the `IScriptUnit` wrapper reads: `getName` `+0x40`, `getMapX`
+    // `+0x48`, `getMapY` `+0x4C`, `getLv` `+0x50` (`0x42BBB0`, `0x42BE70`,
+    // `0x42BED0`, `0x42BD90`). The start map places one enemy and one ally and
+    // no guest, which is what `FilterControl.getAliveListArray` walks.
+    let enemy = start
+        .script_list_units("getEnemyList")
+        .expect("the enemy list keeps its elements");
+    let ally = start
+        .script_list_units("getAllyList")
+        .expect("the ally list keeps its elements");
+    let guest = start
+        .script_list_units("getGuestList")
+        .expect("the guest list keeps its elements");
+    println!("map_list_start_enemy={enemy:?}");
+    println!("map_list_start_ally={ally:?}");
+    println!("map_list_start_guest={guest:?}");
+    anyhow::ensure!(enemy.len() == 1, "the enemy list holds one unit: {enemy:?}");
+    anyhow::ensure!(ally.is_empty(), "the ally list is empty: {ally:?}");
+    anyhow::ensure!(guest.is_empty(), "the guest list is empty: {guest:?}");
+    let enemy = &enemy[0];
+    anyhow::ensure!(
+        enemy.name == "謎の化け物" && (enemy.map_x, enemy.map_y) == (10, 9),
+        "the enemy unit is 謎の化け物 at 10,9: {enemy:?}"
+    );
+    anyhow::ensure!(enemy.level == 1, "the enemy unit is level 1: {enemy:?}");
+    anyhow::ensure!(enemy.hp == 23, "the enemy unit's hp cell is 23: {enemy:?}");
+    anyhow::ensure!(
+        enemy.sortie_state == 0 && enemy.alive_state == 0,
+        "the enemy unit starts SORTIE/ALIVE: {enemy:?}"
+    );
     // The two cell arrays are the record's `width * height` words; the start map
     // keeps an ascending low-half id (`0x2002_0001`, `0x2002_0002`, ...) and the
     // second array the same word with the high half `0x3002`, so the two arrays

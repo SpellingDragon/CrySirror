@@ -1996,11 +1996,15 @@ const SESSION_LISTS: [&str; 9] = [
 /// One script-visible list over a record's native list cell.
 ///
 /// `getCount` answers the count the loader wrote into the record (the engine's
-/// own bound), and `getData` fails by name: the elements are class-`0`
-/// `0x48F120` records and a class-`0x1F4` event record whose per-element
-/// encoding is unread, so an element object built from a guess would
-/// misrepresent the map. The id names the unread encoding rather than the
-/// member, because the member itself now answers.
+/// own bound) and `getData(i)` the element at that position:
+///
+/// - The three class-0 unit lists answer a unit object built from the element's
+///   measured cells ([`session_unit`]); an index outside the retained elements
+///   answers null, which is what the engine's own `getData` writes for an index
+///   past the count (`0x438AC0`'s miss arm stores `0` into the out-parameter).
+/// - The six class-`0x1F4` event lists keep a named refusal: their elements are
+///   priced and discarded (`SATD-srpgstudio-map-list`), so the port never walks
+///   a fabricated event.
 fn session_list(
     member: &str,
     offset: &'static str,
@@ -2022,7 +2026,7 @@ fn session_list(
         .set(JsString::from("getCount"), getter, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: session list .getCount: {error}"))?;
     let payload = format!("{member}|{offset}");
-    let refuse = FunctionObjectBuilder::new(
+    let data = FunctionObjectBuilder::new(
         ctx.realm(),
         NativeFunction::from_copy_closure_with_captures(
             |_this, args, payload, ctx| {
@@ -2031,11 +2035,31 @@ fn session_list(
                 let index = args
                     .first()
                     .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
-                Err(js_err(format!(
-                    "srpgstudio: session.{member} answered its element count from the record's \
-                     {offset} cell, but element {index} is a class-0 map object whose encoding is \
-                     not decoded; the port does not fabricate a unit (SATD-srpgstudio-battle-setup)"
-                )))
+                if !UNIT_LIST_MEMBERS.contains(&member) {
+                    return Err(js_err(format!(
+                        "srpgstudio: session.{member} answered its element count from the \
+                         record's {offset} cell, but its elements are class-0x1F4 event records \
+                         this port prices and discards; the port does not fabricate one \
+                         (SATD-srpgstudio-map-list)"
+                    )));
+                }
+                let unit = INSTALLED_MAP.with(|slot| {
+                    let record = slot.borrow();
+                    record
+                        .as_ref()
+                        .and_then(|record| record.script_list_units(member))
+                        .and_then(|units| {
+                            usize::try_from(index)
+                                .ok()
+                                .and_then(|index| units.get(index))
+                                .cloned()
+                        })
+                });
+                let Some(unit) = unit else {
+                    return Ok(JsValue::null());
+                };
+                session_unit(&unit, ctx)
+                    .map_err(|error| js_err(format!("srpgstudio: session.{member}[{index}]: {error}")))
             },
             JsValue::from(JsString::from(payload)),
         ),
@@ -2044,9 +2068,135 @@ fn session_list(
     .length(1)
     .build();
     object
-        .set(JsString::from("getData"), refuse, false, ctx)
+        .set(JsString::from("getData"), data, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: session list .getData: {error}"))?;
     Ok(declared_object(object, game_session_list_get, ctx))
+}
+
+/// The three `IScriptGameSession` members whose elements are class-0 units.
+const UNIT_LIST_MEMBERS: [&str; 3] = ["getEnemyList", "getAllyList", "getGuestList"];
+
+/// One class-0 unit, as the `IScriptUnit` wrapper answers it.
+///
+/// The wrapper is the typelib's `IScriptUnit` table (`0x14E044`, 102 methods) on
+/// the vtable at `0x4DFB04`; `[wrapper+4]` is the class-0 record, so each
+/// answered member returns the element cell its body reads (see
+/// [`crate::map_list::PlaceUnit`] for the slot/body/cell table). The members the
+/// element's retained cells do not back keep a named refusal through the `get`
+/// trap: `FusionControl`'s `getFusionParent` and the sortie panel reach members
+/// over the `0xB0`/`0x134`/`0x144` blocks this port prices and discards, and a
+/// zero answer there would claim a unit state the record never carried.
+fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let words: [(&str, u32); 11] = [
+        ("getMapX", unit.map_x),
+        ("getMapY", unit.map_y),
+        ("getLv", unit.level),
+        ("getHp", unit.hp),
+        ("getExp", unit.exp),
+        ("getAliveState", unit.alive_state),
+        ("getSortieState", unit.sortie_state),
+        ("getClassUpCount", unit.class_up_count),
+        ("getUnitType", unit.unit_type),
+        ("getImportance", unit.importance),
+        ("getOriginalMotionColor", unit.original_motion_color),
+    ];
+    for (name, word) in words {
+        set_unit_member(&object, name, JsValue::from(f64::from(word)), ctx)?;
+    }
+    // The five flag members answer a `VARIANT_BOOL`: each body ends
+    // `neg ecx; sbb ecx, ecx; mov word ptr [out], cx`, i.e. `-1` for a non-zero
+    // cell and `0` for zero, which the script engine hands over as a boolean.
+    for (name, word) in [
+        ("isWait", unit.wait),
+        ("isInvisible", unit.invisible),
+        ("isImmortal", unit.immortal),
+        ("isInjury", unit.injury),
+        ("isActionStop", unit.action_stop),
+    ] {
+        set_unit_member(&object, name, JsValue::from(word != 0), ctx)?;
+    }
+    for (name, text) in [
+        ("getName", unit.name.as_str()),
+        ("getDescription", unit.description.as_str()),
+    ] {
+        set_unit_member(
+            &object,
+            name,
+            JsValue::from(JsString::from(text)),
+            ctx,
+        )?;
+    }
+    // `getUnitStyle` (`0x42D5B0`): the `IScriptUnitStyle` wrapper (typelib
+    // `0x153E24`, 15 methods, vtable `0x4DE2A0`) over the same element.
+    let style = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(session_unit_style),
+    )
+    .name(JsString::from("getUnitStyle"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getUnitStyle"), style, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.getUnitStyle: {error}")))?;
+    Ok(declared_object(object, session_unit_get, ctx))
+}
+
+/// The `IScriptUnitStyle` object `unit.getUnitStyle()` answers.
+///
+/// The three fusion members read cells the class-0 constructor writes and the
+/// loader never touches: `+0x274 = -1` (the parent id), `+0x27C = -2` (the child
+/// id) and `+0x278 = -2` (the data id), at `0x48C89C..0x48C8B0`. The native
+/// getters (`getFusionParent` `0x434A40`, `getFusionChild`, `getFusionData`)
+/// resolve those ids through the session's unit list (`[0x503270]+0x2A0`) and
+/// answer null when no unit carries one, which is what the two sentinels
+/// guarantee on this copy, so the answer is null rather than a looked-up unit.
+/// `FusionControl.getFusionParent` (`singleton\singleton-fusioncontrol.js`) is
+/// the caller the battle-setup entry's `AllUnitList.getAliveList` reaches.
+fn session_unit_style(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for name in ["getFusionChild", "getFusionParent", "getFusionData"] {
+        set_unit_member(&object, name, JsValue::null(), ctx)?;
+    }
+    Ok(declared_object(object, session_unit_style_get, ctx))
+}
+
+/// The `get` trap of a unit-style object.
+fn session_unit_style_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("unit style", args, ctx)
+}
+
+/// One answered unit member: the value is the element cell, captured at build
+/// time so the answer cannot drift from the record the list came from.
+fn set_unit_member(
+    object: &JsObject,
+    name: &'static str,
+    value: JsValue,
+    ctx: &mut Context,
+) -> JsResult<()> {
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(value.clone()),
+            value,
+        ),
+    )
+    .name(JsString::from(name))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.{name}: {error}")))?;
+    Ok(())
+}
+
+/// The `get` trap of a unit object.
+fn session_unit_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("unit", args, ctx)
 }
 
 /// The `get` trap of a session list object.
