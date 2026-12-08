@@ -1585,15 +1585,18 @@ below); 3 is 未证具名+SATD.
 ### The tables `0x494460` loads before the project block
 
 The call before the project texts (`0x49436F` → `0x494460`) reads, at this
-copy's tag `0x524`:
+copy's tag `0x524`. Its `this` is the **`+0x1F8` sub-block** (`0x45CE7F` loads
+`[0x503270]+0x1F8` into `ecx`), so the cells below are sub-block relative: add
+`0x1F8` for the project offset (the `+0xA0` row is project `+0x298`, not the
+map list at project `+0xA0`).
 
-| Project cell | Class | Grammar (record) |
-| --- | --- | --- |
-| `+0x7C..+0x90`, six cells | `0xD4` (`0x482530`) | two words at `+0x10`/`+0x14`, texts at `+0x18`/`+0x1C`, three words at `+0x20`/`+0x24`/`+0x28` |
-| `+0x94` | `0x196` (`0x47DD70`) | one text at `+0xC` |
-| `+0x98`, two cells | `0xE3` (`0x4822E0`) | one text at `+0xC`; tag `>= 0x505`: one word at `+0x10` |
-| `+0xA0` | `0x9C6` (`0x47DDF0`) | one word per record |
-| `+0xA4` | `0xDD` (`0x47C0B0`) | text at `+0x20`, two words at `+0x10`/`+0x14`, texts at `+0x18`/`+0x1C` |
+| Sub-block cell | Project offset | Class | Grammar (record) |
+| --- | --- | --- | --- |
+| `+0x7C..+0x90`, six cells | `+0x274..+0x288` | `0xD4` (`0x482530`) | two words at `+0x10`/`+0x14`, texts at `+0x18`/`+0x1C`, three words at `+0x20`/`+0x24`/`+0x28` |
+| `+0x94` | `+0x28C` | `0x196` (`0x47DD70`) | one text at `+0xC` |
+| `+0x98`, two cells | `+0x290` | `0xE3` (`0x4822E0`) | one text at `+0xC`; tag `>= 0x505`: one word at `+0x10` |
+| `+0xA0` | `+0x298` | `0x9C6` (`0x47DDF0`) | one word per record |
+| `+0xA4` | `+0x29C` | `0xDD` (`0x47C0B0`) | text at `+0x20`, two words at `+0x10`/`+0x14`, texts at `+0x18`/`+0x1C` |
 
 Gate shapes: six `0xD4` cells at tag `>= 0x3F5`, five at `0x3F4`, none below
 `0x3F4`; the `0xDD` list at tag `>= 0x41D` (`0xD7` at `+0x23C` from `0x404`
@@ -1826,3 +1829,110 @@ shop; only `_isScreenDisplayable` is on this path.
   reads.
 - The point-shop blobs' element conversion, the layout wrapper and
   `isShopDisplayable` (`SATD-srpgstudio-base-data-lists`).
+
+## The project map list: `getMapList`, class `0x190` (2026-12-09)
+
+Appended by the map-list leaf. One retail copy (`game.exe` 1.316, data.dts tag
+`0x524`), read-only static evidence; addresses are virtual addresses (image
+base `0x400000`).
+
+### Where the list lives
+
+The project loader `0x45CE40` reads the block in one cursor order: 16 bytes into
+`project+0x00`, one word, then `0x494CE0` with `ecx = project+0xA0` (`0x45CE5B`)
+and `0x495110` with `+0x130`, `0x494160` with `+0x1F8` (the base-data lists and
+the config texts), then `+0x6B0` and the cells behind it. `0x494CE0` loads, at
+this copy's tag:
+
+| Project cell | Class | Write point |
+| --- | --- | --- |
+| `+0xA0` | `0x190` | `0x494CF8..0x494CFF`: `push 0x190`; `lea edx,[ebx]`; `call 0x48F120` |
+| `+0xA4`, `+0xA8` | `0x384` | `0x494D04..0x494D1D` |
+| `+0xAC` | `0x385` | `0x494D38` (tag `>= 0x4FE`) |
+| `+0xB0` | `0x1F4` | `0x494D5D` (tag `>= 0x3F9`; below it `0x45D7C0(0x1F4)` builds an empty container) |
+
+`getMapList` is therefore project `+0xA0` — a **`loadDataList` container of
+records, not a pointer array**: `0x45D7C0` allocates the `0x30`-byte container
+(vtable `0x4E276C`, class id at `+8`, head sentinel at `+4` whose `+8` is `-1`),
+`0x48F120` reads a `u32` count and per record a `u32` list index (into the
+record's `+8`) followed by the record's loader, and links the records through
+their `+4` word. The record is the `0x320`-byte object of factory case
+`0x48D7D7` (`cmp ecx,0x190`: `push 0x320`; ctor `0x47F270`; vtable `0x4E1350`),
+so every record is one object with the list index at `+8`.
+
+### The record grammar (`0x47FA80`, vtable `0x4E1350` slot 2)
+
+Reads, in this order (tag `0x524`: every gate below passes):
+
+1. `+0x20` width, `+0x24` height, `+0x28` `n`, then `n*8` bytes copied to
+   `+0x30`.
+2. `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`, then one word read and dropped.
+3. `+0x1C8` (tag `>= 0x406`, else `1`), `+0x1CC`/`+0x1D0` (tag `>= 0x43D`, else
+   `0`/`-1`).
+4. `+0x1D8`/`+0x1DC`, then `0x38` bytes at `+0x1E8`.
+5. `width*height*4` bytes into a fresh array at `+0x220`, and again into
+   `+0x224`.
+6. Two texts `+0x28C`/`+0x290`, two words `+0x10`/`+0x14`, the **name**
+   `+0x18`, the **description** `+0x1C`.
+7. Six sub-lists: `0x196` → `+0x280`, `0x196` → `+0x284`, `0xCE` → `+0x260`,
+   `0` → `+0x228`, `0` → `+0x230`, and (tag `>= 0x3EE`) `0` → `+0x294` — below
+   that gate an empty container through `0x45D7C0`.
+8. When `[0x510554]` is set and its `+0x34` is non-zero (an editor session),
+   the record copies `+0x22C`..`+0x254` from the sibling `0x45A730(record+8)`.
+
+`0x45A730` is the lookup `newGame` runs: it walks `[0x503270]+0xA0` comparing
+each record's `+8` with the requested id, lazily builds the record's `+0x30C`
+cache (`0x480260`) and `+0x308` cache (`0x480370`), and hands
+`+0x228`/`+0x22C`/`+0x230`/`+0x234`/`+0x254`/`+0x294`/`+0x298` to `0x45C040`.
+
+### The start-map install
+
+`SceneController.newGame` (`0x438F80` → `0x416530`) pushes project `+0x374` (the
+start map id; `1` on this copy) and `ecx = session+0x250` into `0x418A50`, which
+looks the id up (`0x45A730`), allocates `0x320`, runs the map-object ctor
+`0x47F270`, copies the record's id into `+8`, calls the object's first vtable
+entry with the record, and copies the object's `+0x228`/`+0x230` into
+`session+0x250+0x3C`/`+0x40`. `0x418E00` then installs it, the scene stack
+resets with top **3** (`0x449B60`, count 1) and `0x46EF50(3, -1)` enters
+`SceneType.BATTLESETUP`.
+
+### This copy's list is not addressed (measured)
+
+The project block is the record the framing walk `0x45CE5A` addresses:
+`0x45CCC0` starts the loader's stream at `[reader+0x40]` (buffer) plus
+`[reader+0x60] + 0xA8` (cursor), and the walk that sets those two cells is not
+decoded. Two scans of the 21,919,990-byte data section looked for the list
+directly:
+
+| Scan | Result |
+| --- | --- |
+| `count(1..=4096)` + records, every 2-byte offset, requiring each record's prefix (width/height/`n`/arrays/four texts) to parse: 639 candidate starts, the longest run 6 of 96 records | chance shapes only |
+| Record prefix sites (name text non-empty), longest chain whose ids step by one | 464 sites, longest chain **3**, and every named site is event data (`新規イベント`, `制限`, …) |
+
+So the count of this copy's map list is **unread, not zero**: the native would
+fault on a null lookup (`0x418A50` reads `[esi+8]` without a guard), which means
+the list carries the start map, but the section's flat stream does not expose
+it. The port therefore fails `BaseData.getMapList` by name and prints
+`P2A-MAP count=unread` instead of answering a fabricated count.
+
+### Behaviour evidence
+
+- Synthetic: `tests/host_api.rs` `srpg_base_data_map_list_refuses_by_name` — the
+  member fails by name through `SATD-srpgstudio-scene-table`, naming the
+  class-`0x190` list and the unread count.
+- Synthetic: `tests/host_api.rs`
+  `srpg_scene_controller_new_game_names_the_branch_the_project_selects` — the
+  stop now names the list, the record loader `0x47FA80`, the map-object ctor
+  `0x47F270`, the install `0x418E00` and the unread framing walk.
+- Retail: the title transition test keeps `title_enter_frames=91` and its fill
+  ramp; its first stop line keeps `SceneController.newGame is Open`.
+
+### What stays open
+
+- The framing walk `0x45CCC0`/`0x45CE5A` that addresses the project block (and
+  with it the map list's count).
+- The class-`0` record loader `0x475940` (the two `+0x228`/`+0x230` lists) and
+  the `0xCE` record (`0x482690`), both needed before a map record can be walked
+  end to end.
+- The two lazy record tables `0x480260`/`0x480370` and `0x45C040`'s seven
+  pointers; the rest-scene branch (`+0x56FA8` = 2).
