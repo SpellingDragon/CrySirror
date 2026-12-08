@@ -318,7 +318,7 @@ The capability mapping is per route:
 | `scein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7160 | — | Refused visibly | PS Vita SCE platform API |
 | `sceout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7168 | — | Refused visibly | PS Vita SCE platform API |
 | `fontdefault` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7170 | — | Fails visibly (Open) | default-face binding not established |
-| `fontinit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d717c | `font_library` / `text_measurement` | Dispatched | — |
+| `fontinit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d717c | `font_library` / `text_measurement` | Dispatched | loads `file` under `name`; the retail boot never calls it (no `fontinit` in any `.iet`/`.asb`, one Lua call: the attribute-less `e:tag{"fontinit"}` at `system/ui/config.lua:230`, which needs the native default-face reset before it can be handled) |
 | `/font` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7188 | — | Fails visibly (Open) | font stack model not established |
 | `scetween` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7190; handler RVA 0x15e2c0; reads `mode`/`type`/`param`/`ease`/`diff`/`time`/`msec`/`delay`/`randomdelay` only | adapter VM state: per-container transition tracks (`in`/`out`/`show`/`hide` maps `[engine+0x3550]`..`+0x3568`, keyed by the current container id) and renderer backlog tracks (`backlog_down_in`/`backlog_down_out`/`backlog_up_in`/`backlog_up_out` at `[[engine+0x6c]+0x2bc]`..`+0x2e0`) | Dispatched | the draw path that plays the tracks is Open; an absent or unknown `ease` leaves the native ordinal slot uninitialized (only written on a match), so that branch fails by name |
 | `prohibit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d719c | — | Dispatched | `head`/`foot` are stored on the current message container `[engine+0x3450]`; the text-layer consumer stays Open with the layout (SATD-artemis-message-text) |
@@ -530,7 +530,26 @@ though the contiguous table does not hold them.
 | `lua` | native tag | handler RVA 0xb7ee0 (the shared platform stub also used by `vibrate`/`purchase`/`trophy`) | — | Not registered | no script issues it as a tag; the `.iet` `[lua]` block is parser-level |
 | `print` | native tag | handler RVA 0x15ccb0; reads only `data` (file 0x3d7d6c); issued by `tag{"print"…}` in `system/adv`/`system/init.lua` | shared `TextRun` through `HostServices::submit`: the container's `font`/`lyprop` record supplies face/size/area/colour, `simple-horizontal-v1` is the layout profile | Dispatched | the native fitting call (window vtable `+0xc8`/`+0xd0`) and its overflow branches (`0x7de448`, `0x7de48c`) are not modelled; ruby layout stays Open (`SATD-artemis-message-text`) |
 | `rp` | native tag | handler RVA 0x15d5a0; issued by `tag{"rp"…}` in `system/adv`/`system/extra` | adapter VM state: follows the `writebacklog` cell `[engine+0x35c8]` | Dispatched | the active backlog-annotation path renders `s.backlog.annotation` through 0x1b1e40, which is not modelled |
-| `font` | native tag | handler RVA 0x15dca0; issued by `tag{"font"…}` in `system/adv/message.lua`, `system/ui` and by `set_textfont` with the whole `csv.font` record (`system/init.lua:429-465`) | adapter VM state (the container node's property sheet, `FONT_ATTRIBUTES`) | Dispatched | the parsed property sheet is stored on the container node's layer record; the vocabulary is the layer/text name table at `exe` file 0x3d6c08-0x3d6df2 plus the record keys the framework passes through (`show`/`stack`/`ruby`/`prohibit`/`indent`, evidenced by `system/csv_windows.tbl`); the face stack, glyph style and draw path stay Open (`SATD-artemis-message-text`) |
+| `font` | native tag | handler RVA 0x15dca0; issued by `tag{"font"…}` in `system/adv/message.lua`, `system/ui` and by `set_textfont` with the whole `csv.font` record (`system/init.lua:429-465`) | adapter VM state (the container node's property sheet, `FONT_ATTRIBUTES`) plus the shared `font_library` when the face is a pack path | Dispatched | the parsed property sheet is stored on the container node's layer record; the vocabulary is the layer/text name table at `exe` file 0x3d6c08-0x3d6df2 plus the record keys the framework passes through (`show`/`stack`/`ruby`/`prohibit`/`indent`, evidenced by `system/csv_windows.tbl`); a face that is a pack path is opened through `font_library` and published under the canonical alias (see "Text faces" below); the face stack, glyph style, the native font-cache container and the draw path stay Open (`SATD-artemis-message-text`) |
+
+Text faces arrive as **pack paths**, not `fontinit` bindings:
+`set_textfont` resolves the record's symbolic face through the `init` table
+(`system/init.lua:443`, `font.face = font.face and init[font.face] or
+'ＭＳ ゴシック'`; `system/csv_windows.tbl:29` is
+`["font01"] = "font/VL-Gothic-Regular.ttf"`) and the boot's first text is
+`base_fontcache` (`system/adv/cache.lua:290-304`), reached from
+`system/first.iet:32-35` (`[calllua function="font_cache"]`), which queues
+`chgmsg id="basefont.font01"`, `font face=init["font01"]`, `print`, `/chgmsg`.
+The native `font` handler therefore opens the path through its font cache. The
+`font` handler body is not disassembled here: the evidence is the script flow
+above (a path face printed with no `fontinit` in the corpus) plus the engine's
+cache vocabulary: `font_cache`, `loadFontCache`, `restoreFontCache`,
+`_font_cache/`, `index.dat`, `ini.FontCacheSize` and `FONT_CACHE_SIZE`, with
+the RTTI classes `CFont`, `CFontProperty`, `CRenderedFontFile` and
+`CSystemFont` (`fontdefault`/`restoreFontCache` remain the Open cache rows).
+The adapter opens the same pack entry through the shared `font_library`, binds
+the path to the canonical alias and defers the publication to the frame whose
+`poll_fonts` reads the receipt; a face the pack cannot open fails by name.
 
 `var` is the framework's variable channel: `e:tag{"var", name="game.os",
 system="os"}` stores a system answer, `e:tag{"var", name="t.exit", data=(file)}`

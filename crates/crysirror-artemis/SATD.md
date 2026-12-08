@@ -302,9 +302,12 @@ text-layer consumers of the flag and layout state batch 2 stores
 
 **Detail.** `fontinit` loads a pack face into the shared `font_library`
 asynchronously and polls the receipt; the container record's `face` names one
-of those bindings (the tag's `name`, else its `file`), and the draw resolves it
-to the canonical alias the worker published, refusing a face outside the table
-by name (loading and never-bound are named apart). The message container itself
+of those bindings (the tag's `name`, else its `file`). When no binding holds
+the name, the draw opens the face as a pack path through the same worker — the
+retail framework hands over pack paths, not bindings (see the 2026-12-09
+game-batch-2 update). Either way the run carries the canonical alias the
+worker published, refusing a face the pack cannot open by name (loading,
+never-bound and not-in-the-pack are named apart). The message container itself
 is open: the layout policy (ruby, indent, word parts, link hotspots), the
 `fontdefault` binding and the face stack (`rubyface` is stored, no draw path
 reads it), the backlog model, the window caption/status bar surfaces, the IME
@@ -403,6 +406,52 @@ the same Open item as the rest of this record, so the flag is named state with
 no reader rather than a modelled suppression; the container's queued-command
 vector is likewise not a queue the adapter runs (the break is applied at
 dispatch, which is the same frame the native `e:tag` would drain it in).
+
+**Update 2026-12-09 (game batch 2, face resolution).** The container record's
+`face` is a **pack path**, not a `fontinit` binding name. `set_textfont`
+(`system/init.lua:429-465`) copies the whole `csv.font` record, resolves its
+symbolic face through the `init` table at `system/init.lua:443`
+(`font.face = font.face and init[font.face] or 'ＭＳ ゴシック'`) and sends the
+result with `e:tag(font)`; `system/csv_windows.tbl:29` is
+`["font01"] = "font/VL-Gothic-Regular.ttf"`. The retail boot never calls
+`fontinit` at all: `system_initialize` calls `font_init` (`init.lua:189`),
+`system_starting` enqueues `jump … label="game_start"`
+(`init.lua:285`), `system/first.iet:32-35` runs
+`[calllua function="font_cache"][wt]`, and `system/adv/cache.lua:290-304`
+(`base_fontcache`, "font本体を読み込んでおく") is what queues the boot's first
+text: `chgmsg id="basefont.font01"`, `font face=init["font01"]`,
+`print data="　"`, `/chgmsg`. The whole corpus has no `fontinit` tag in any
+`.iet`/`.asb` and one Lua call, the attribute-less `e:tag{"fontinit"}` at
+`system/ui/config.lua:230`. So the native `font` handler resolves a face path
+itself; the engine-side mechanism is the font cache (image strings `font_cache`,
+`loadFontCache`, `restoreFontCache`, `_font_cache/`, `index.dat`,
+`ini.FontCacheSize`, `FONT_CACHE_SIZE`; RTTI `CFont`, `CFontProperty`,
+`CRenderedFontFile`, `CSystemFont`), which is why
+`e:restoreFontCache`/`fontdefault` are the two Open rows in this record.
+
+The adapter now opens a face that is neither a binding nor a pending job from
+the mounted pack and loads it through the shared `font_library` with the same
+`FontLoadSpec`/poll machinery as `fontinit`, binding the path itself in
+`Machine::fonts` to the canonical alias the worker published. Because
+`FontLibrary::begin` is asynchronous, the draw leaves the container in
+`Machine::deferred_text` (with the drawing tag) and the frame yields
+`VmYield::WaitUntil(now)` — the same frame-boundary hold `var system="unixtime"`
+uses — so `poll_fonts` + `retry_deferred_text` publish the `TextRun` on the
+next frame with the canonical alias, and the stream cannot reach a `[stop]`
+with the text unpublished. A repeated print while the job is pending reuses the
+job (`PendingFont::face`); a face the pack cannot open fails by name with both
+reasons (never bound, not in the pack). The literal path never reaches the
+shared layer. Evidence: `artemis_container_face_from_the_pack_loads_without_fontinit`
+(one `font_library.begin`, the run carries `__font/7/font/main.ttf`, the raw
+path is absent) and `artemis_container_face_absent_from_the_pack_fails_by_name`;
+the mutation that removes the pack open turns the first red. A read-only retail
+probe (the installed pack mounted by offset, a synthetic font worker and
+in-memory storage/log/image stubs) opens `font/VL-Gothic-Regular.ttf`
+(27,462,932 B, the census size) exactly once, publishes the `basefont.font01`
+warm-up text under the canonical alias, and carries the boot past the face to
+the next unrelated stop (`splay` at `title_windows`, the audio-status seam).
+The native fitting/draw branches, the `fontdefault` binding and the font-cache
+container itself stay Open as above.
 
 ## SATD-artemis-pointer-glyph-tick
 
