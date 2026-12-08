@@ -11,12 +11,14 @@
 //!
 //! * [`Status::Handled`] — dispatched to a shared service or to modelled
 //!   interpreter state;
-//! * [`Status::Open`] — a capability gap with no host mapping; the call either
-//!   fails by name (see [`Status::Open`] below and ADR 0105) or, when the
-//!   instruction has an established advance, is captured as
-//!   [`Status::Recorded`]: the request and its handler address land in
+//! * [`Status::Open`] — a capability gap with no host mapping; the call fails
+//!   by name or, when the instruction has an established advance, is captured
+//!   as [`Status::Recorded`]: the request and its handler address land in
 //!   [`crate::vm::Machine::unmapped`], the instruction advances, and the
-//!   machine warns once per opcode — no effect is invented;
+//!   machine warns once per opcode — no effect is invented. No inventory entry
+//!   keeps the fail-by-name form today: `0xe1` degrades (the movie ends
+//!   instantly, [`crate::vm::Machine::degraded`]) and every other gap is
+//!   captured;
 //! * [`Status::OriginalNoop`] — the retail build itself does nothing here
 //!   (debug-only output), so "no effect" is the native behaviour.
 //!
@@ -102,7 +104,7 @@ const fn call(
     }
 }
 
-use Status::{Handled, Open, OriginalNoop, Recorded};
+use Status::{Handled, OriginalNoop, Recorded};
 
 /// Every `AGS.dll` export the instruction handlers reach, in export order.
 pub const INVENTORY: &[Call] = &[
@@ -583,8 +585,9 @@ pub const INVENTORY: &[Call] = &[
         "_CTaskMoviePlay@16",
         0x40514f,
         "Play a movie",
-        Open,
-        "frames are Indeo 5; no shared decoder (ADR 0105)",
+        Handled,
+        "movie-ended degradation: `vm::Machine` records the name once in `degraded()` and the \
+         script continues; Indeo 5 frames stay a decoder gap (SATD #1)",
         "0xe1",
     ),
     call(

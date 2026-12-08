@@ -32,7 +32,7 @@
 //! | `0x72`..`0x76` | `0x404de8`..`0x404eef` | menu/UI calls into `0x41d630`..`0x41ed84` (open) |
 //! | `0x80` `0x81` | `0x405090` `0x40509a` | `0x423809` table clear / `0x423a1c` 100-byte status message at `ground+0x3f588` |
 //! | `0xe0` | `0x40513b` | `_AgsTaskFreeChildAll@4(0)` |
-//! | `0xe1` | `0x40514f` | `_CTaskMoviePlay@16(name, 0x1002, 0, 0)` |
+//! | `0xe1` | `0x40514f` | `_CTaskMoviePlay@16(name, 0x1002, 0, 0)`: the movie task ends instantly and the name lands in [`Machine::degraded`] — the frames are Indeo 5 and no shared decoder exists (SATD #1) |
 //! | `0xe2` `0xe3` | `0x405198` `0x4051f5` | `0x413440(value, name)` / `0x4051f5` value form |
 //!
 //! Operand tags are the value dispatcher at `0x40562d`:
@@ -301,29 +301,6 @@ impl Operand {
     }
 }
 
-/// An opcode that reaches a syscall with no host mapping at all.
-///
-/// It is a distinct type so a host can translate it to
-/// `crysirror_core::Error::Unsupported` without matching on message text.
-#[derive(Debug)]
-pub struct OpenSyscall {
-    /// Inventory id from [`crate::syscalls::INVENTORY`].
-    pub id: &'static str,
-    pub detail: String,
-}
-
-impl std::fmt::Display for OpenSyscall {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "syscall `{}` is open and does not dispatch: {}",
-            self.id, self.detail
-        )
-    }
-}
-
-impl std::error::Error for OpenSyscall {}
-
 /// An instruction whose advance is established but whose effect is not.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unmapped {
@@ -362,6 +339,13 @@ pub struct Machine {
     /// Opcodes already warned about, so an open instruction is named once in
     /// the log instead of once per execution.
     reported: BTreeSet<u8>,
+    /// Movies `0xe1` asked for and ended instantly: their frames are Indeo 5
+    /// with no shared decoder (SATD #1), so the task completes at once, the
+    /// script continues and each name is warned about once.
+    ///
+    /// Diagnostic state, not script state: deliberately outside the `AOIVMS10`
+    /// snapshot so the save format does not grow for a per-process log record.
+    degraded: BTreeSet<String>,
     /// Instructions executed across every frame, for evidence prints.
     executed: u64,
     /// Scripts `0x38` opened, in order.
@@ -537,6 +521,7 @@ impl Machine {
             draws: Vec::new(),
             unmapped: Vec::new(),
             reported: BTreeSet::new(),
+            degraded: BTreeSet::new(),
             executed: 0,
             opened: Vec::new(),
             stack: Vec::new(),
@@ -636,6 +621,14 @@ impl Machine {
     /// Opcodes that warned as open, one entry per distinct opcode.
     pub fn reported_unhandled(&self) -> &BTreeSet<u8> {
         &self.reported
+    }
+
+    /// Movie names `0xe1` degraded to an instant end, sorted and distinct.
+    ///
+    /// The gap survives in diagnostics instead of ending the run: a missing
+    /// decorative resource degrades to its completed form.
+    pub fn degraded(&self) -> &BTreeSet<String> {
+        &self.degraded
     }
 
     pub fn loaded(&self) -> &[String] {
@@ -1743,8 +1736,11 @@ impl Machine {
 
     /// Decode and record one opcode whose effect stays open.
     fn record_layout(&mut self, opcode: u8, unit: u32, pc: usize) -> Result<()> {
-        // `0xe1` is the only used opcode with no host mapping at all: the movie
-        // frames are Indeo 5, a shared-capability gap (ADR 0105).
+        // `0xe1` is `_CTaskMoviePlay@16`: the movies are decorative opening
+        // clips whose frames are Indeo 5, a shared-capability gap (SATD #1).
+        // A missing decorative resource degrades to its completed form, so the
+        // task ends instantly, the name is reported once and the script
+        // continues instead of refusing.
         if opcode == 0xe1 {
             let name = self.operand(opcode, unit, pc)?;
             let name = match name {
@@ -1755,13 +1751,8 @@ impl Machine {
                     .unwrap_or_else(|| format!("<string {index} out of heap>")),
                 other => other.describe(),
             };
-            return Err(anyhow::Error::new(OpenSyscall {
-                id: "_CTaskMoviePlay",
-                detail: format!(
-                    "0xe1 at unit {unit} (pc {pc:#06x}) asks for movie {name}; the frames are \
-                     Indeo 5 and no shared decoder exists (ADR 0105)"
-                ),
-            }));
+            self.degrade_movie(&name);
+            return Ok(());
         }
         let Some(layout) = layout(opcode) else {
             bail!(
@@ -1817,6 +1808,17 @@ impl Machine {
             handler: handler(opcode),
             detail,
         });
+    }
+
+    /// Absorb one `0xe1`: the movie ends instantly and the gap is named once
+    /// per movie name, not once per execution.
+    fn degrade_movie(&mut self, name: &str) {
+        if self.degraded.insert(name.to_string()) {
+            log::warn!(
+                "aoi: movie '{name}' ends instantly: its frames are Indeo 5 and no shared \
+                 decoder exists (ADR 0105, SATD #1); the script continues"
+            );
+        }
     }
 
     /// `0x405d08`: append `<u>` + line + `</u>` to the message buffer.

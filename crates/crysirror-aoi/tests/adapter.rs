@@ -227,13 +227,62 @@ impl crysirror_runtime::runtime::VmFactory for DuplicateFactory {
     }
 }
 
+/// `0xe1` is `_CTaskMoviePlay@16`. Its movies are Indeo 5 and no shared
+/// decoder exists (SATD #1), so the task degrades to "movie ended instantly":
+/// one diagnostic per movie name and the script keeps running past it.
 #[test]
-fn test_unimplemented_syscall_fails_visibly() {
-    // `0xe1 <string 0>`: `_CTaskMoviePlay@16`, whose frames are Indeo 5.
-    let code = [0xe1u8, 0x04, 0x00, 0x00];
-    let script = synthetic(&code, &["dragon.avi"]);
+fn test_movie_opcode_degrades_and_the_script_continues() {
+    // `0xe1 <string 0>` twice: the same `_CTaskMoviePlay(dragon.avi)` call.
+    let code = [0xe1u8, 0x04, 0x00, 0x00, 0xe1, 0x04, 0x00, 0x00];
     let dir = game_dir("movie", &code, &["dragon.avi"]);
-    let mut config = Config {
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    config.validate().expect("the fixture config is valid");
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    let outcome = vm
+        .step(&mut host, NO_INPUT, 2)
+        .expect("a missing decorative movie degrades instead of failing");
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(outcome, VmYield::BudgetExhausted, "both 0xe1 advanced");
+    assert_eq!(vm.last_error(), None, "the degradation is not an error");
+    assert_eq!(vm.machine().unit(), 2, "the script ran past both 0xe1");
+    assert_eq!(
+        vm.machine().pc(),
+        8,
+        "the cursor advanced over both instructions"
+    );
+    assert_eq!(
+        vm.machine()
+            .degraded()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["dragon.avi"],
+        "one diagnostic per movie name, not one per execution"
+    );
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
+    assert_eq!(
+        diagnostics["degraded"],
+        serde_json::json!(["dragon.avi"]),
+        "the decoder gap is observable in the VM diagnostics"
+    );
+}
+
+/// The generic invariant keeps a carrier: an opcode the profile's byte map
+/// leaves undefined still fails visibly instead of being skipped.
+#[test]
+fn test_undefined_opcode_fails_by_name() {
+    // `0x08` has no handler and no operand layout in this profile, so
+    // `record_layout` bails before reading any operand byte.
+    let code = [0x08u8];
+    let dir = game_dir("undefined-opcode", &code, &[]);
+    let config = Config {
         root: dir.display().to_string(),
         container: "t.box".to_string(),
         entry: "t0.txt".to_string(),
@@ -243,18 +292,21 @@ fn test_unimplemented_syscall_fails_visibly() {
     let mut host = RecordingHost::new();
     let error = vm
         .step(&mut host, NO_INPUT, 8)
-        .expect_err("an open syscall must not dispatch");
+        .expect_err("an opcode outside the table must not advance");
     fs::remove_dir_all(&dir).ok();
     match error {
-        crysirror_core::Error::Unsupported(id) => assert_eq!(id, "_CTaskMoviePlay"),
-        other => panic!("expected Unsupported with the syscall name, got {other:?}"),
+        crysirror_core::Error::Io(text) => {
+            assert!(
+                text.contains("opcode 0x08 at unit 0 (pc 0x0000) is not in this profile's \
+                               instruction table"),
+                "{text}"
+            );
+            assert!(text.contains("index 0x7 is undefined"), "{text}");
+        }
+        other => panic!("expected the named failure, got {other:?}"),
     }
-    // The same script reached through the machine keeps the typed error, so a
-    // host can tell a capability gap from a decode failure.
-    let mut machine = Machine::load(script).expect("load");
-    let mut host = RecordingHost::new();
-    let mount = crysirror_aoi::archive::mount_archives(&fixture_dir("movie-mount"), CLIENT);
-    let _ = (&mut machine, &mut host, mount);
+    let recorded = vm.last_error().expect("the failure is retained for diagnostics");
+    assert!(recorded.contains("0x405476"), "{recorded}");
 }
 
 #[test]
@@ -323,8 +375,12 @@ fn test_syscall_inventory_covers_all_profile_entries() {
         "the inventory holds {} of the 63 script-reachable AGS.dll exports",
         INVENTORY.len()
     );
+    // The fail-by-name form has no carrier any more: `0xe1` degrades (the
+    // movie ends instantly) and every other gap is captured. A call that needs
+    // the refusal form adds itself here.
+    assert_eq!(counts[2], 0, "{counts:?}");
     assert!(
-        counts[0] > 0 && counts[1] > 0 && counts[2] > 0,
+        counts[0] > 0 && counts[1] > 0 && counts[3] > 0,
         "{counts:?}"
     );
     for opcode in USED {

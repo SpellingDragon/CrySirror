@@ -39,7 +39,7 @@ use crysirror_runtime::runtime::VmFactory;
 use serde::{Deserialize, Serialize};
 
 use crate::archive::{Mount, mount_archives};
-use crate::vm::{Machine, OpenSyscall};
+use crate::vm::Machine;
 
 /// Adapter id registered in [`AdapterRegistry`].
 pub const ENGINE_ID: &str = "aoi";
@@ -313,10 +313,7 @@ impl AoiVm {
 }
 
 fn vm_error(error: anyhow::Error) -> crysirror_core::Error {
-    match error.downcast_ref::<OpenSyscall>() {
-        Some(open) => crysirror_core::Error::Unsupported(open.id),
-        None => crysirror_core::Error::Io(format!("{error:#}")),
-    }
+    crysirror_core::Error::Io(format!("{error:#}"))
 }
 
 impl VmAdapter for AoiVm {
@@ -442,6 +439,7 @@ impl VmAdapter for AoiVm {
             "depth": self.machine.depth(),
             "draws": self.machine.draws().len(),
             "recorded": self.machine.unmapped().len(),
+            "degraded": self.machine.degraded(),
             "slots": self.machine.slots().len(),
             "counters": self.machine.counters().len(),
             "flags": self.machine.flags().len(),

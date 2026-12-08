@@ -54,4 +54,4 @@ pub use native::{
 pub use recording::RecordingHost;
 pub use syscalls::{Call, DrawCall, INVENTORY, Status};
 pub use ui::{Ground, MenuAction, Record, UiEntry, UiPanel};
-pub use vm::{Area, InputState, Machine, OpenSyscall, Operand, Unmapped, Wait};
+pub use vm::{Area, InputState, Machine, Operand, Unmapped, Wait};
