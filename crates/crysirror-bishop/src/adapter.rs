@@ -27,8 +27,11 @@
 //! - Every BSXScript record the machine decodes fails with its program counter
 //!   and, for the two native-call forms, its target: the instruction effects are
 //!   not recovered (`SATD-bishop-opcodes`, `SATD-bishop-native-calls`).
-//! - `OutputData`/`InputData` have no native contract (`SATD-bishop-save`), so
-//!   the original save cannot be produced from a session yet.
+//! - `OutputData`/`InputData` have no recovered native stream contract
+//!   (`SATD-bishop-save`), so the original save cannot be produced from a
+//!   session. The **rewritten save — not a restoration** (design §02.10.10)
+//!   is the adapter's own schema-1 session snapshot on the client Save mount;
+//!   the title 读取 item and the two script bindings use that store.
 //!
 //! `snapshot`/`restore` refuse by name because the shared Lua VM exposes no
 //! state serialisation (`SATD-bishop-snapshot`): a snapshot that cannot restore
@@ -57,8 +60,12 @@
 //! the `Blocked` state draws.
 
 use crate::entry::{Scene, SceneManager};
+use crate::save::{self, SavedScene, SessionSnapshot};
 use crate::title_scene::{DIAGNOSTIC_VISUAL_ID, TitleEvent};
-use crate::vm::{BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK, TEXT_FACE};
+use crate::vm::{
+    BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK, SaveHelper, SaveRequest,
+    TEXT_FACE,
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use crysirror_core::{
     Error,
@@ -72,9 +79,15 @@ use std::sync::Arc;
 /// Factory name and engine id, frozen by the domain proposal.
 pub const ENGINE_ID: &str = "bishop";
 
-/// Snapshot schema. No snapshot is produced yet (`SATD-bishop-snapshot`); the
-/// identifier is reserved so a future format cannot collide with schema 1.
-pub const SNAPSHOT_SCHEMA: u32 = 1;
+/// Schema of the rewritten session save (design §02.10.10) and of the
+/// `VmAdapter` snapshot identifier.
+///
+/// The two are distinct artefacts: `snapshot`/`restore` still refuse because
+/// the shared Lua VM exposes no state serialisation (`SATD-bishop-snapshot`),
+/// while the save face writes [`crate::save::SessionSnapshot`] through the
+/// client Save mount (`SATD-bishop-save`). Both identify their payloads with
+/// this schema so a future format cannot collide with schema 1.
+pub use crate::save::SNAPSHOT_SCHEMA;
 
 /// The launch configuration.
 ///
@@ -132,6 +145,77 @@ impl BishopVm {
         Error::Io(message)
     }
 
+    /// Saves the live Game session as one rewritten save slot (design
+    /// §02.10.10).
+    ///
+    /// **rewritten save — not a restoration.** The write goes through
+    /// `boot.lua`'s own `StoreCommonData` helper (the script's readable call
+    /// surface), whose `OutputData` binding records the request; the adapter
+    /// builds the schema-1 session snapshot and commits it with the shared
+    /// atomic storage write. Only the Game scene is savable: Boot/Title/Blocked
+    /// carry no game progress and fail by name.
+    pub fn save_session(&mut self, host: &mut dyn HostServices, slot: u32) -> anyhow::Result<()> {
+        ensure!(
+            matches!(self.scenes.scene(), Scene::Game),
+            "Bishop rewritten save is taken in the Game scene only, not {:?}; the title scene \
+             carries no game progress (SATD-bishop-save)",
+            self.scenes.scene()
+        );
+        let request = self
+            .machine
+            .call_save_helper(host, SaveHelper::StoreCommon, slot)?;
+        ensure!(
+            request == SaveRequest::Output { slot },
+            "Bishop StoreCommonData recorded {request:?}, not the OutputData request for slot \
+             {slot} (SATD-bishop-save)"
+        );
+        let snapshot = SessionSnapshot::from_machine(
+            &self.machine,
+            SavedScene::Game,
+            self.scenes.menu().cursor(),
+            host.now_ms(),
+        )?;
+        save::write_session(host, self.client, slot, &snapshot)
+    }
+
+    /// Loads one rewritten save slot into the live session (design §02.10.10).
+    ///
+    /// The read validates the whole envelope before the machine or the scene
+    /// changes; a corrupt or absent slot fails by name and leaves the session
+    /// untouched. The script's own `RestoreCommonData` helper is the call
+    /// surface, the same one the save path uses.
+    pub fn load_session(&mut self, host: &mut dyn HostServices, slot: u32) -> anyhow::Result<()> {
+        let request = self
+            .machine
+            .call_save_helper(host, SaveHelper::RestoreCommon, slot)?;
+        ensure!(
+            request == SaveRequest::Input { slot },
+            "Bishop RestoreCommonData recorded {request:?}, not the InputData request for slot \
+             {slot} (SATD-bishop-save)"
+        );
+        let snapshot = save::read_session(host, self.client, slot)?.with_context(|| {
+            format!(
+                "Bishop rewritten save slot no{slot:03} holds no save; nothing to load \
+                 (SATD-bishop-save)"
+            )
+        })?;
+        self.scenes.load_session(&mut self.machine, &snapshot)
+    }
+
+    /// Applies the save requests the script bindings recorded during one
+    /// machine step. A request recorded before the session booted surfaces on
+    /// the first post-boot tick and is refused there by name (no session
+    /// state exists to save), never dropped silently.
+    fn apply_save_requests(&mut self, host: &mut dyn HostServices) -> anyhow::Result<()> {
+        while let Some(request) = self.machine.take_save_request() {
+            match request {
+                SaveRequest::Output { slot } => self.save_session(host, slot)?,
+                SaveRequest::Input { slot } => self.load_session(host, slot)?,
+            }
+        }
+        Ok(())
+    }
+
     /// One machine tick: entry-body handoffs reach the scene manager; a VM
     /// stop in the `Game` scene becomes a visible `Blocked` state instead of
     /// killing the session (design §02.10.8.2). `Boot` keeps the fail-by-name
@@ -145,6 +229,9 @@ impl BishopVm {
     ) -> crysirror_core::Result<VmYield> {
         match self.machine.step(host, input, instruction_budget) {
             Ok(yielded) => {
+                if let Err(error) = self.apply_save_requests(host) {
+                    return Err(self.fail(error));
+                }
                 if let Some(handoff) = self.machine.take_entry_handoff() {
                     if let Err(error) = self.scenes.on_handoff(&mut self.machine, handoff) {
                         return Err(self.fail(error));
@@ -184,6 +271,30 @@ impl BishopVm {
             }
             if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
                 return Err(self.fail(error));
+            }
+        }
+        if event == TitleEvent::Load {
+            // The menu listed the slot on the previous confirm; the adapter
+            // loads it through the script helper and the rewritten store. A
+            // corrupt/absent slot stays a visible Title diagnostic and the
+            // session lives (design §02.10.10.3).
+            let slot = self.scenes.menu_mut().take_pending_load();
+            let result = match slot {
+                Some(slot) => self.load_session(host, slot),
+                None => Err(anyhow!(
+                    "Bishop title 读取 reported a load without a listed slot (SATD-bishop-save)"
+                )),
+            };
+            match result {
+                Ok(()) => {
+                    if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                        return Err(self.fail(error));
+                    }
+                }
+                Err(error) => self
+                    .scenes
+                    .menu_mut()
+                    .set_diagnostic(format!("读取: {error:#}")),
             }
         }
         Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS))
@@ -295,21 +406,22 @@ impl VmAdapter for BishopVm {
         ))
     }
 
-    /// The native save is written by `OutputData`, which has no recovered
-    /// contract, and the retail boot stops at `LoadExScript` before any save
-    /// call (`SATD-bishop-save`). Nothing is exported rather than writing a
-    /// guessed container into the user's Save mount.
+    /// The **original** native container is still unrecovered: its body layout
+    /// is not established (`SATD-bishop-save-body`), so nothing is exported
+    /// rather than writing a guessed container into the user's Save mount. The
+    /// rewritten session save (design §02.10.10) is the adapter's own format
+    /// and is not offered as the original file.
     fn export_original_save(&mut self) -> crysirror_core::Result<Vec<u8>> {
         Err(Error::Unsupported(
-            "Bishop original save export: OutputData has no recovered contract and the \
-             boot stops at LoadExScript (SATD-bishop-save)",
+            "Bishop original save export: the native container's field layout is not recovered \
+             (SATD-bishop-save-body); the rewritten session save is a different format",
         ))
     }
 
     fn import_original_save(&mut self, _bytes: &[u8]) -> crysirror_core::Result<()> {
         Err(Error::Unsupported(
-            "Bishop original save import: InputData has no recovered contract \
-             (SATD-bishop-save)",
+            "Bishop original save import: the native container's field layout is not recovered \
+             (SATD-bishop-save-body); the rewritten session save is a different format",
         ))
     }
 

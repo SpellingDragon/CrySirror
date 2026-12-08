@@ -34,14 +34,16 @@ use crysirror_bishop::vm::{
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::image_processing::ImageResource;
 use crysirror_core::service::{
-    FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, UploadedImage, buttons,
+    ClientStorage, FileSystem, HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, UploadedImage,
+    buttons,
 };
 use crysirror_core::state::{
     ClientId, Color, Command, Limits, Rect, SceneState, TextRun, Visual, VisualNode,
 };
 use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_lua::{Dialect, Lua, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 const CLIENT: ClientId = ClientId(11);
 const NOW: u64 = 7_000;
@@ -306,10 +308,20 @@ struct FixtureHost {
     scene: SceneState,
     /// The sizes of the image resources the title scene published.
     published: Vec<[u32; 2]>,
+    /// The client Save mount's files: the rewritten save store, shared across
+    /// a restart (a second host/machine) in the round-trip test.
+    saves: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
 }
 
 impl FixtureHost {
     fn new(assets: &[(&str, Vec<u8>)]) -> Self {
+        Self::new_with_saves(assets, Arc::new(Mutex::new(BTreeMap::new())))
+    }
+
+    fn new_with_saves(
+        assets: &[(&str, Vec<u8>)],
+        saves: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    ) -> Self {
         Self {
             assets: assets
                 .iter()
@@ -319,7 +331,60 @@ impl FixtureHost {
             commands: Vec::new(),
             scene: SceneState::default(),
             published: Vec::new(),
+            saves,
         }
+    }
+}
+
+/// The client Save mount as an in-memory map. The rewritten save writes
+/// `bishop/rewrite/no###`; a test can plant a corrupt file at the same path.
+struct SaveStore(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+impl ClientStorage for SaveStore {
+    fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        assert_eq!(path.mount(), Mount::Save);
+        self.0
+            .lock()
+            .unwrap()
+            .get(path.relative())
+            .cloned()
+            .ok_or(crysirror_core::Error::NotFound)
+    }
+
+    fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+        assert_eq!(path.mount(), Mount::Save);
+        self.0
+            .lock()
+            .unwrap()
+            .insert(path.relative().to_owned(), data.to_vec());
+        Ok(())
+    }
+
+    fn remove(&self, path: &VfsPath) -> crysirror_core::Result<()> {
+        self.0
+            .lock()
+            .unwrap()
+            .remove(path.relative())
+            .map(|_| ())
+            .ok_or(crysirror_core::Error::NotFound)
+    }
+
+    fn list(&self, mount: Mount, dir: &str) -> crysirror_core::Result<Vec<String>> {
+        assert_eq!(mount, Mount::Save);
+        let prefix = if dir.is_empty() {
+            String::new()
+        } else {
+            format!("{dir}/")
+        };
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|path| path.strip_prefix(&prefix))
+            .filter(|rest| !rest.contains('/'))
+            .map(str::to_owned)
+            .collect())
     }
 }
 
@@ -377,6 +442,11 @@ impl HostServices for FixtureHost {
             size,
             opaque: image.opaque(),
         })
+    }
+
+    fn storage(&mut self, client: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+        assert_eq!(client, CLIENT);
+        Ok(Arc::new(SaveStore(self.saves.clone())))
     }
 }
 
@@ -437,6 +507,23 @@ function split( s, delim )
 end
 CommonData	= CommonData or {};
 PrivateData	= PrivateData or {};
+
+-- The shipped boot.lua's save helpers (design §02.10.10): the rewritten save
+-- calls the script's own helpers, whose OutputData/InputData bindings record
+-- the request.
+function StoreCommonData( _out )
+	OutputData( _out, CommonData );
+end
+function RestoreCommonData( _in )
+	InputData( _in, CommonData );
+end
+function StorePrivateData( _out )
+	OutputData( _out, PrivateData );
+end
+function RestorePrivateData( _in )
+	InputData( _in, PrivateData );
+end
+
 boot_seen	= "shared-lua";
 boot_tokens	= #split( "a,b,c" );
 boot_number	= math.type( 1 );
@@ -4326,13 +4413,13 @@ fn bishop_title_menu_maps_readable_items_to_scenes() {
         statuses,
         vec![
             ItemStatus::Implemented,
-            ItemStatus::Disabled,
+            ItemStatus::Implemented,
             ItemStatus::Disabled,
             ItemStatus::Disabled,
             ItemStatus::Disabled,
             ItemStatus::Disabled,
         ],
-        "只有开始 implemented；余五项具名不可达"
+        "开始与读取 implemented（读取 = 重写存档，§02.10.10）；余四项具名不可达"
     );
 
     let mut host = FixtureHost::new(&[(GRAPHICS_ARCHIVE, graphics_bsa())]);
@@ -4388,7 +4475,7 @@ fn bishop_title_menu_maps_readable_items_to_scenes() {
     assert_eq!(texts[5].0, "  退出");
     assert_ne!(texts[0].1, texts[1].1, "selection is highlighted");
 
-    // Directions cycle the cursor; 开始 stays the only implemented item.
+    // Directions cycle the cursor; 开始 and 读取 are the implemented items.
     menu.tick(
         CLIENT,
         InputFrame {
@@ -4433,13 +4520,26 @@ fn bishop_title_menu_unreachable_item_is_named() {
     let mut menu = TitleMenu::new();
     menu.tick(CLIENT, InputFrame::default(), &mut host)
         .expect("the menu prepares");
+    // 读取 is implemented since design §02.10.10 (its named diagnostic is the
+    // store path in `bishop_rewritten_save_absent_is_named`); the four other
+    // items stay unreachable.
     let cases = [
-        (1, MenuAction::Load, "SATD-bishop-save"),
         (2, MenuAction::Config, "system_config_ex.layout"),
         (3, MenuAction::Museum, "museum"),
         (4, MenuAction::Opening, "op.mpg"),
         (5, MenuAction::Quit, "request_close"),
     ];
+    // Walk off 开始 and 读取 (implemented) to the first unreachable item.
+    menu.tick(
+        CLIENT,
+        InputFrame {
+            buttons_pressed: buttons::DOWN,
+            ..Default::default()
+        },
+        &mut host,
+    )
+    .expect("down moves past 读取");
+    assert_eq!(menu.cursor(), 1);
     for (index, action, key) in cases {
         assert_eq!(menu.cursor(), index - 1, "the loop walks the menu downward");
         menu.tick(
@@ -5774,4 +5874,412 @@ fn bishop_retail_first_message_is_message_pool_entry_zero() {
     let head_operand = program.unary_operand(head);
     assert_eq!(program.variable(head_operand.id), Some("#time"));
     assert_eq!(program.label_named("prologue").map(|label| label.code_offset), Some(0x1095));
+}
+
+// ---- rewritten save (design §02.10.10) -------------------------------------
+
+/// A synthetic program that reaches a stable Game point: `prologue` calls
+/// `init_variable`/`init_position` (which write `#day`/`#time`), jumps to
+/// `main`, stages argument registers 1–2 and waits on `0x27(0, 5)`. The pc
+/// then sits on `end`'s marker with the script variables and registers live:
+/// the rewritten-save anchor.
+fn save_anchor_pack() -> Vec<u8> {
+    let mut code = marker(0);
+    code.extend(operand(0x03, 1));
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let prologue = code.len();
+    code.extend(marker(2));
+    code.extend(operand(0x09, 3));
+    code.extend(operand(0x09, 4));
+    code.extend(operand(0x03, 5));
+    let init_variable = code.len();
+    code.extend(marker(3));
+    code.extend(mov18(3, 0, 0, 7));
+    code.push(0x0A);
+    let init_position = code.len();
+    code.extend(marker(4));
+    code.extend(mov18(3, 1, 0, 3));
+    code.push(0x0A);
+    let main = code.len();
+    code.extend(marker(5));
+    code.extend(mov18(4, 1, 0, 0));
+    code.extend(mov18(4, 2, 0, 5));
+    code.push(0x27);
+    let end = code.len();
+    code.extend(marker(6));
+    code.push(0x00);
+    let labels = [
+        ("boot", 0x00),
+        ("title", title as u32),
+        ("prologue", prologue as u32),
+        ("init_variable", init_variable as u32),
+        ("init_position", init_position as u32),
+        ("main", main as u32),
+        ("end", end as u32),
+    ];
+    build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day", "#time"])
+}
+
+fn save_assets(pack: Vec<u8>) -> Vec<(&'static str, Vec<u8>)> {
+    vec![
+        (
+            BOOT_ARCHIVE,
+            build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())]),
+        ),
+        (SCRIPT_PACK, pack),
+        (GRAPHICS_ARCHIVE, graphics_bsa()),
+    ]
+}
+
+/// Boots one session to the Title handoff (two ticks).
+fn boot_to_title(vm: &mut BishopVm, host: &mut FixtureHost) {
+    vm.step(host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    vm.step(host, InputFrame::default(), 100_000)
+        .expect("the boot body reaches the title handoff");
+    assert_eq!(vm.scenes().scene(), &Scene::Title);
+}
+
+/// One tick of 开始 and one Game tick, leaving the machine at the `0x27` wait.
+fn start_game_to_wait(vm: &mut BishopVm, host: &mut FixtureHost) {
+    vm.step(
+        host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("开始 enters the game");
+    vm.step(host, InputFrame::default(), 100_000)
+        .expect("prologue/main run to the 0x27 wait");
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert_eq!(vm.machine().current_label(), Some(5), "main's marker");
+}
+
+/// Anchor (design §02.10.10): save at a stable Game point, drop the machine,
+/// boot a fresh machine and load the slot. The script-variable table, the
+/// program counter, the current label and the scene come back; the restored
+/// point is live (its next step still executes the program).
+#[test]
+fn bishop_rewritten_save_round_trip_restores_variables_and_position() {
+    let pack = save_anchor_pack();
+    let saves = Arc::new(Mutex::new(BTreeMap::new()));
+    let assets = save_assets(pack);
+    let mut host = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    start_game_to_wait(&mut vm, &mut host);
+    let pc = vm.machine().pc();
+    let label = vm.machine().current_label();
+    assert_eq!(vm.machine().script_variable(0), Some(ScriptValue::Integer(7)));
+    assert_eq!(vm.machine().script_variable(1), Some(ScriptValue::Integer(3)));
+    assert_eq!(vm.machine().script_argument(2), Some(ScriptValue::Integer(5)));
+
+    vm.save_session(&mut host, 0)
+        .expect("the rewritten save writes slot 0 through the script's own helper");
+    assert!(
+        saves
+            .lock()
+            .unwrap()
+            .contains_key("bishop/rewrite/no000"),
+        "the adapter path is separate from the native save/no### files: {:?}",
+        saves.lock().unwrap().keys().collect::<Vec<_>>()
+    );
+
+    // Restart: a new host and a new machine over the same Save mount.
+    let mut host2 = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm2 = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm2, &mut host2);
+    assert_eq!(vm2.machine().script_variable(0), None, "a fresh boot writes nothing");
+    vm2.load_session(&mut host2, 0).expect("the slot loads");
+    assert_eq!(vm2.scenes().scene(), &Scene::Game);
+    assert_eq!(vm2.machine().pc(), pc);
+    assert_eq!(vm2.machine().current_label(), label);
+    assert_eq!(vm2.machine().script_variable(0), Some(ScriptValue::Integer(7)));
+    assert_eq!(vm2.machine().script_variable(1), Some(ScriptValue::Integer(3)));
+    assert_eq!(vm2.machine().script_argument(2), Some(ScriptValue::Integer(5)));
+    assert!(vm2.machine().game_execution(), "the Game policy travels with the save");
+    // The restored point is live: the next step executes `end`'s marker and
+    // stops at the 0x00 control byte by name, exactly like the saved machine.
+    vm2.step(&mut host2, InputFrame::default(), 100)
+        .expect("a Game-scene stop becomes the visible Blocked state");
+    match vm2.scenes().scene() {
+        Scene::Blocked { message } => assert!(message.contains("0x00"), "{message}"),
+        other => panic!("the restored point must reach the 0x00 stop, got {other:?}"),
+    }
+}
+
+/// Anchor (design §02.10.10.3): the title 读取 item is reachable. With a save
+/// present it lists the first slot, a second confirm loads it and removes the
+/// title layers; the scene becomes Game with the saved state.
+#[test]
+fn bishop_title_load_item_lists_and_loads_the_first_slot() {
+    assert_eq!(MENU[1].status, ItemStatus::Implemented);
+    let pack = save_anchor_pack();
+    let saves = Arc::new(Mutex::new(BTreeMap::new()));
+    let assets = save_assets(pack);
+    let mut host = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    start_game_to_wait(&mut vm, &mut host);
+    let pc = vm.machine().pc();
+    vm.save_session(&mut host, 0).expect("the save exists");
+    drop(vm);
+    drop(host);
+
+    let mut host = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("boot");
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("title handoff");
+    vm.step(&mut host, InputFrame::default(), 100)
+        .expect("the title menu draws");
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::DOWN,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("down selects 读取");
+    assert_eq!(vm.scenes().menu().cursor(), 1);
+
+    let before = host.commands.len();
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("the first confirm lists the first slot");
+    let diagnostic = vm
+        .scenes()
+        .menu()
+        .diagnostic()
+        .expect("the listing is visible")
+        .to_owned();
+    assert!(diagnostic.contains("no000"), "{diagnostic}");
+    assert!(diagnostic.contains("SATD-bishop-save"), "{diagnostic}");
+    assert_eq!(vm.scenes().menu().pending_load(), Some(0));
+    assert_eq!(vm.scenes().scene(), &Scene::Title, "listing does not load");
+    assert!(
+        host.commands[before..].iter().any(
+            |command| matches!(command, Command::PutVisual { id, .. } if *id == DIAGNOSTIC_VISUAL_ID)
+        ),
+        "the listed slot reaches the shared text surface"
+    );
+
+    let before = host.commands.len();
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("the second confirm loads the slot");
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert_eq!(vm.machine().pc(), pc);
+    assert_eq!(vm.machine().script_variable(0), Some(ScriptValue::Integer(7)));
+    assert!(
+        host.commands[before..].iter().any(
+            |command| matches!(command, Command::RemoveVisual { id } if *id == MENU_VISUAL_BASE)
+        ),
+        "the title layers leave on the load"
+    );
+}
+
+/// Anchor (negative, design §02.10.10.3): no save is a visible named
+/// diagnostic in the Title scene and a named load error; nothing is loaded
+/// silently and the session stays alive.
+#[test]
+fn bishop_rewritten_save_absent_is_named() {
+    let pack = save_anchor_pack();
+    let assets = save_assets(pack);
+    let mut host = FixtureHost::new(&assets);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    vm.step(&mut host, InputFrame::default(), 100).expect("menu draw");
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::DOWN,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("down selects 读取");
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("confirming 读取 without a save is a diagnostic");
+    let diagnostic = vm
+        .scenes()
+        .menu()
+        .diagnostic()
+        .expect("the absence is visible")
+        .to_owned();
+    assert!(diagnostic.contains("no rewritten save"), "{diagnostic}");
+    assert!(diagnostic.contains("SATD-bishop-save"), "{diagnostic}");
+    assert_eq!(vm.scenes().menu().pending_load(), None);
+    assert_eq!(vm.scenes().scene(), &Scene::Title);
+
+    let error = format!(
+        "{:#}",
+        vm.load_session(&mut host, 0)
+            .expect_err("a missing slot must fail by name")
+    );
+    assert!(error.contains("holds no save"), "{error}");
+    assert!(error.contains("SATD-bishop-save"), "{error}");
+    assert_eq!(vm.scenes().scene(), &Scene::Title, "no state was applied");
+}
+
+/// Anchor (negative, design §02.10.10.2): truncated, mis-magicked,
+/// mis-schema'd, checksum-broken and variable-count-broken slots fail by name
+/// and leave the live session untouched.
+#[test]
+fn bishop_rewritten_save_corrupt_is_refused_by_name() {
+    use crysirror_bishop::save::{decode_session, encode_session};
+
+    let pack = save_anchor_pack();
+    let saves = Arc::new(Mutex::new(BTreeMap::new()));
+    let assets = save_assets(pack);
+    let mut host = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    start_game_to_wait(&mut vm, &mut host);
+    vm.save_session(&mut host, 0).expect("the good save exists");
+    let good = saves
+        .lock()
+        .unwrap()
+        .get("bishop/rewrite/no000")
+        .cloned()
+        .expect("the slot was written");
+
+    let mut wrong_magic = good.clone();
+    wrong_magic[0] ^= 0xFF;
+    let mut wrong_schema = good.clone();
+    wrong_schema[8..12].copy_from_slice(&(crysirror_bishop::adapter::SNAPSHOT_SCHEMA + 1).to_le_bytes());
+    let mut wrong_checksum = good.clone();
+    wrong_checksum[16] ^= 0xFF;
+    let mut wrong_payload = good.clone();
+    let last = wrong_payload.len() - 1;
+    wrong_payload[last] ^= 0xFF;
+    let mut wrong_variables = decode_session(&good).expect("the good payload decodes");
+    wrong_variables.machine.variables.pop();
+    let wrong_variables = encode_session(&wrong_variables).expect("the envelope re-encodes");
+
+    let cases = [
+        ("truncated", good[..good.len() - 1].to_vec(), "payload length"),
+        ("magic", wrong_magic, "magic"),
+        ("schema", wrong_schema, "schema"),
+        ("checksum", wrong_checksum, "checksum"),
+        ("payload", wrong_payload, "payload"),
+        ("variables", wrong_variables, "script variables"),
+    ];
+    let pc = vm.machine().pc();
+    let label = vm.machine().current_label();
+    let scene = vm.scenes().scene().clone();
+    for (name, bytes, expected) in cases {
+        saves
+            .lock()
+            .unwrap()
+            .insert("bishop/rewrite/no000".to_owned(), bytes);
+        let error = format!(
+            "{:#}",
+            vm.load_session(&mut host, 0)
+                .expect_err("a corrupt slot must fail by name")
+        );
+        assert!(error.contains("Bishop rewritten save"), "{name}: {error}");
+        assert!(error.contains(expected), "{name}: {error}");
+        assert!(error.contains("SATD-bishop-save"), "{name}: {error}");
+        assert_eq!(vm.scenes().scene(), &scene, "{name}: no scene change");
+        assert_eq!(vm.machine().pc(), pc, "{name}: no pc change");
+        assert_eq!(vm.machine().current_label(), label, "{name}: no label change");
+    }
+}
+
+/// Anchor (design §02.10.10.3): the script surface is the binding's own. The
+/// adapter's save runs the shipped `StoreCommonData` helper, and a boot script
+/// that calls the binding directly (before the session booted) or with a
+/// non-slot argument fails by name instead of writing a guessed session.
+#[test]
+fn bishop_rewritten_save_script_binding_maps_to_store() {
+    // (a) A boot script without the helper: the adapter refuses to invent it.
+    let bare_boot = "boot_seen = 'no save helpers';";
+    let assets = vec![
+        (
+            BOOT_ARCHIVE,
+            build_bsa(&[(BOOT_SCRIPT, bare_boot.as_bytes())]),
+        ),
+        (SCRIPT_PACK, save_anchor_pack()),
+        (GRAPHICS_ARCHIVE, graphics_bsa()),
+    ];
+    let mut host = FixtureHost::new(&assets);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    start_game_to_wait(&mut vm, &mut host);
+    let error = format!(
+        "{:#}",
+        vm.save_session(&mut host, 0)
+            .expect_err("a boot script without the helper cannot save")
+    );
+    assert!(error.contains("defines no `StoreCommonData`"), "{error}");
+    assert!(error.contains("SATD-bishop-save"), "{error}");
+
+    // (b) The binding records a boot-time OutputData; the first post-boot tick
+    // consumes it and refuses it by name (there is no Game session yet), so
+    // the request is never dropped silently.
+    let saving_boot = format!("{BOOT}\nOutputData( 0, CommonData );\n");
+    let assets = vec![
+        (
+            BOOT_ARCHIVE,
+            build_bsa(&[(BOOT_SCRIPT, saving_boot.as_bytes())]),
+        ),
+        (SCRIPT_PACK, save_anchor_pack()),
+        (GRAPHICS_ARCHIVE, graphics_bsa()),
+    ];
+    let mut host = FixtureHost::new(&assets);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    let error = format!(
+        "{:#}",
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect_err("a boot-time save has no Game session")
+    );
+    assert!(error.contains("Game scene only"), "{error}");
+    assert!(error.contains("SATD-bishop-save"), "{error}");
+
+    // (c) A non-slot first argument is refused at the binding, not guessed.
+    let table_slot_boot = format!("{BOOT}\nOutputData( {{}}, CommonData );\n");
+    let assets = vec![
+        (
+            BOOT_ARCHIVE,
+            build_bsa(&[(BOOT_SCRIPT, table_slot_boot.as_bytes())]),
+        ),
+        (SCRIPT_PACK, save_anchor_pack()),
+        (GRAPHICS_ARCHIVE, graphics_bsa()),
+    ];
+    let mut host = FixtureHost::new(&assets);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    let error = format!(
+        "{:#}",
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect_err("a table slot is not a slot name")
+    );
+    assert!(error.contains("slot argument is table"), "{error}");
+    assert!(error.contains("SATD-bishop-save"), "{error}");
 }

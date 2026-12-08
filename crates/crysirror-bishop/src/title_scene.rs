@@ -129,7 +129,7 @@ pub const MENU: [MenuItem; 6] = [
         asset: "system/title/title_menu_load.bsg",
         caption: "读取",
         action: MenuAction::Load,
-        status: ItemStatus::Disabled,
+        status: ItemStatus::Implemented,
     },
     MenuItem {
         asset: "system/title/title_menu_config.bsg",
@@ -163,6 +163,9 @@ pub enum TitleEvent {
     Idle,
     /// 开始 confirmed: the caller enters the Game scene at `prologue`.
     Start,
+    /// 读取 confirmed on a listed slot: the caller loads the rewritten save
+    /// and hands the scene to `Game` (design §02.10.10).
+    Load,
 }
 
 /// The title menu's live state.
@@ -173,6 +176,8 @@ pub struct TitleMenu {
     present: [bool; MENU.len()],
     background_layers: usize,
     diagnostic: Option<String>,
+    /// The rewritten slot the 读取 item listed; a second confirm loads it.
+    pending_load: Option<u32>,
     asset_diagnostics: Vec<String>,
     drawn_cursor: Option<usize>,
     drawn_diagnostic: Option<String>,
@@ -203,6 +208,35 @@ impl TitleMenu {
         self.present.get(index).copied()
     }
 
+    /// The listed 读取 slot, if the item has listed one and awaits confirm.
+    pub fn pending_load(&self) -> Option<u32> {
+        self.pending_load
+    }
+
+    /// Takes the listed 读取 slot for the adapter's load (design §02.10.10).
+    pub fn take_pending_load(&mut self) -> Option<u32> {
+        self.pending_load.take()
+    }
+
+    /// Draws the adapter's own diagnostic (a load failure stays visible in the
+    /// Title scene instead of killing the session).
+    pub fn set_diagnostic(&mut self, message: String) {
+        self.diagnostic = Some(message);
+    }
+
+    /// Restores the title selection a rewritten save carries.
+    pub fn set_cursor(&mut self, cursor: usize) -> Result<()> {
+        if cursor >= MENU.len() {
+            anyhow::bail!(
+                "Bishop rewritten save title selection {cursor} is outside the {}-item title \
+                 menu (SATD-bishop-save)",
+                MENU.len()
+            );
+        }
+        self.cursor = cursor;
+        Ok(())
+    }
+
     /// One owner tick: prepare once, move the cursor, activate, cancel, draw
     /// the changed menu layers through the shared surface.
     pub fn tick(
@@ -215,6 +249,11 @@ impl TitleMenu {
             self.prepare(client, host)?;
         }
         let pressed = input.buttons_pressed;
+        if pressed & (buttons::UP | buttons::DOWN) != 0 {
+            // Moving the cursor abandons a listed slot: the next confirm lists
+            // again from the save store.
+            self.pending_load = None;
+        }
         if pressed & buttons::UP != 0 {
             self.cursor = (self.cursor + MENU.len() - 1) % MENU.len();
         }
@@ -226,6 +265,11 @@ impl TitleMenu {
             let item = MENU[self.cursor];
             match item.action {
                 MenuAction::Start => event = TitleEvent::Start,
+                MenuAction::Load => {
+                    if self.list_or_load(client, host)? {
+                        event = TitleEvent::Load;
+                    }
+                }
                 action => {
                     self.diagnostic = Some(format!(
                         "title menu item `{}` is unreachable in the rewritten title scene: {} \
@@ -239,9 +283,48 @@ impl TitleMenu {
         if pressed & buttons::ESCAPE != 0 {
             self.cursor = 0;
             self.diagnostic = None;
+            self.pending_load = None;
         }
         self.redraw(client, host)?;
         Ok(event)
+    }
+
+    /// The 读取 item: list the first rewritten save, or confirm the listed one.
+    ///
+    /// Returns true when the listed slot is confirmed and the adapter should
+    /// load it. A missing save, an unreadable store or a corrupt slot stays a
+    /// visible diagnostic in the Title scene; nothing is loaded silently and
+    /// the session is not killed (design §02.10.10.3). The listing itself does
+    /// not parse the slot, so a corrupt file is still listed and fails by name
+    /// on load.
+    fn list_or_load(&mut self, client: ClientId, host: &mut dyn HostServices) -> Result<bool> {
+        if self.pending_load.is_some() {
+            return Ok(true);
+        }
+        match crate::save::first_session_slot(host, client) {
+            Ok(Some(slot)) => {
+                self.pending_load = Some(slot);
+                self.diagnostic = Some(format!(
+                    "读取: rewritten save slot no{slot:03} listed; confirm to load, cancel to \
+                     return (SATD-bishop-save)"
+                ));
+                Ok(false)
+            }
+            Ok(None) => {
+                self.diagnostic = Some(format!(
+                    "读取: no rewritten save under `{}/` on the client Save mount; nothing to load \
+                     (SATD-bishop-save)",
+                    crate::save::REWRITE_DIR
+                ));
+                Ok(false)
+            }
+            Err(error) => {
+                self.diagnostic = Some(format!(
+                    "读取: the rewritten save store cannot be read: {error:#} (SATD-bishop-save)"
+                ));
+                Ok(false)
+            }
+        }
     }
 
     /// Removes the title layers (the scene left `Title`). The next
@@ -264,6 +347,7 @@ impl TitleMenu {
         self.background_layers = 0;
         self.present = [false; MENU.len()];
         self.diagnostic = None;
+        self.pending_load = None;
         self.drawn_cursor = None;
         self.drawn_diagnostic = None;
         Ok(())
@@ -432,8 +516,8 @@ fn unreachable_reason(action: MenuAction) -> &'static str {
     match action {
         MenuAction::Start => "the start item is implemented",
         MenuAction::Load => {
-            "`OutputData`/`InputData` have no recovered contract and the session holds no \
-             storage surface (SATD-bishop-save)"
+            "the 读取 item lists and loads rewritten saves; this reason is not drawn for it \
+             (SATD-bishop-save)"
         }
         MenuAction::Config => {
             "the engine configuration UI is not in the readable image; \

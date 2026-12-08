@@ -264,6 +264,7 @@
 
 use crate::entry::{EntryHandoff, EntryKind};
 use crate::image::EyecatchTimeline;
+use crate::save::{MachineSession, SavedMessage};
 use crate::script::{BsxInstruction, BsxLabel, BsxProgram, MARKER};
 use crate::units::{UNITS, Unit, Units};
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -382,7 +383,8 @@ impl Config {
 /// The three value kinds are the operand forms the sample measures; the
 /// numeric width is the operand's `u32` (the sample writes `0xFFFFFFFF` as
 /// the `-1` literal in 2,232 sites, so the value is signed).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ScriptValue {
     /// Source kind 0: a literal integer (`0xFFFFFFFF` is `-1`).
     Integer(i32),
@@ -408,6 +410,34 @@ struct ScriptStore {
 
 /// The argument-register count: `0x12` destination kind 4 ids span 1..=4.
 const SCRIPT_ARGUMENT_REGISTERS: usize = 4;
+
+/// One `boot.lua` save helper (design §02.10.10): the script's own
+/// `StoreCommonData`/`RestoreCommonData` functions, which call the
+/// `OutputData`/`InputData` bindings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveHelper {
+    StoreCommon,
+    RestoreCommon,
+}
+
+impl SaveHelper {
+    /// The exact global name the shipped `boot.lua` declares.
+    pub fn global(self) -> &'static str {
+        match self {
+            Self::StoreCommon => "StoreCommonData",
+            Self::RestoreCommon => "RestoreCommonData",
+        }
+    }
+}
+
+/// The save operation a `boot.lua` helper requested. The binding records the
+/// request; the adapter consumes it at the machine tick boundary, where the
+/// scene is known and the store can be written or applied (design §02.10.10.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveRequest {
+    Output { slot: u32 },
+    Input { slot: u32 },
+}
 
 /// The frame clock declared for `0x27`/`0x35` waits when no timeline plays.
 /// It is the machine's own tick constant, not an observed engine rate.
@@ -659,6 +689,11 @@ pub struct Machine {
     execution_notes: Vec<String>,
     /// The sites a note was already recorded for (once per site).
     noted_sites: BTreeSet<(u8, u32)>,
+    /// Save operations the boot script's `OutputData`/`InputData` bindings
+    /// recorded (design §02.10.10). The adapter consumes them at the tick
+    /// boundary; a request recorded before the session booted is refused there
+    /// instead of writing an empty session.
+    save_requests: Vec<SaveRequest>,
 }
 
 impl Machine {
@@ -703,6 +738,7 @@ impl Machine {
             condition: None,
             execution_notes: Vec::new(),
             noted_sites: BTreeSet::new(),
+            save_requests: Vec::new(),
         })
     }
 
@@ -776,6 +812,238 @@ impl Machine {
     /// uses), or `None` until the program writes it.
     pub fn script_engine(&self) -> Option<ScriptValue> {
         self.script.engine
+    }
+
+    /// The machine half of a rewritten save (design §02.10.10): the script
+    /// store, program counter, current label, return stack, pending condition,
+    /// execution policy and displayed line, as schema v1 carries them.
+    pub fn session_state(&self) -> Result<MachineSession> {
+        let program = self.program.as_deref().context(
+            "Bishop machine has no BSXScript program to snapshot; the rewritten save needs the \
+             booted session (SATD-bishop-save)",
+        )?;
+        let label_name = self
+            .current_label
+            .and_then(|id| program.label(id))
+            .map(|label| label.name.clone());
+        Ok(MachineSession {
+            pc: self.pc as u64,
+            label: self.current_label,
+            label_name,
+            variables: self.script.variables.clone(),
+            registers: self.script.registers.to_vec(),
+            engine: self.script.engine,
+            return_stack: self
+                .return_stack
+                .iter()
+                .map(|address| *address as u64)
+                .collect(),
+            condition: self.condition,
+            game_execution: self.game_execution,
+            text_started: self.text_started,
+            message: self.message.as_ref().map(SavedMessage::from_line),
+            message_wait: self.message_wait,
+        })
+    }
+
+    /// Restores one schema-1 machine session (design §02.10.10.2).
+    ///
+    /// Every field is validated against the freshly booted program *before*
+    /// anything is written: the variable count must equal the descriptor 6/7
+    /// table's, `pc` and every return address must be instruction boundaries,
+    /// and a stored label id must name the stored label name. A snapshot that
+    /// fails any check leaves the live session untouched and fails by name.
+    pub fn restore_session_state(&mut self, session: &MachineSession) -> Result<()> {
+        let program = self.program.as_deref().context(
+            "Bishop machine has no BSXScript program to restore into; a rewritten save loads only \
+             after the boot tick (SATD-bishop-save)",
+        )?;
+        ensure!(
+            session.variables.len() == program.variables().len(),
+            "Bishop rewritten save carries {} script variables; the program's descriptor 6/7 table \
+             has {} (SATD-bishop-save)",
+            session.variables.len(),
+            program.variables().len()
+        );
+        ensure!(
+            session.registers.len() == SCRIPT_ARGUMENT_REGISTERS,
+            "Bishop rewritten save carries {} argument registers; the machine has \
+             {SCRIPT_ARGUMENT_REGISTERS} (SATD-bishop-save)",
+            session.registers.len()
+        );
+        let code_len = program.code().len() as u64;
+        ensure!(
+            session.pc < code_len,
+            "Bishop rewritten save pc 0x{:x} is outside the 0x{code_len:x}-byte code block \
+             (SATD-bishop-save)",
+            session.pc
+        );
+        let pc = session.pc as usize;
+        program.instruction_at(pc as u32).with_context(|| {
+            format!(
+                "Bishop rewritten save pc 0x{:x} is not an instruction boundary (SATD-bishop-save)",
+                session.pc
+            )
+        })?;
+        match session.label {
+            Some(id) => {
+                let label = program.label(id).with_context(|| {
+                    format!(
+                        "Bishop rewritten save names label {id}, outside the {}-label table \
+                         (SATD-bishop-save)",
+                        program.labels().len()
+                    )
+                })?;
+                if let Some(name) = &session.label_name {
+                    ensure!(
+                        &label.name == name,
+                        "Bishop rewritten save label {id} is `{}`, not the stored `{name}` \
+                         (SATD-bishop-save)",
+                        label.name
+                    );
+                }
+            }
+            None => ensure!(
+                session.label_name.is_none(),
+                "Bishop rewritten save names `{}` without a label id (SATD-bishop-save)",
+                session.label_name.as_deref().unwrap_or_default()
+            ),
+        }
+        for address in &session.return_stack {
+            ensure!(
+                *address < code_len
+                    && program.instruction_at(*address as u32).is_some(),
+                "Bishop rewritten save return address 0x{address:x} is not an instruction \
+                 boundary (SATD-bishop-save)"
+            );
+        }
+        if let Some(message) = &session.message {
+            ensure!(
+                u64::from(message.pc) < code_len,
+                "Bishop rewritten save message pc 0x{:x} is outside the code block \
+                 (SATD-bishop-save)",
+                message.pc
+            );
+        }
+
+        let mut registers = [None; SCRIPT_ARGUMENT_REGISTERS];
+        registers.copy_from_slice(&session.registers);
+        self.script = ScriptStore {
+            variables: session.variables.clone(),
+            registers,
+            engine: session.engine,
+        };
+        self.pc = pc;
+        self.current_label = session.label;
+        self.return_stack = session
+            .return_stack
+            .iter()
+            .map(|address| *address as usize)
+            .collect();
+        self.condition = session.condition;
+        self.game_execution = session.game_execution;
+        self.text_started = session.text_started;
+        self.message = session.message.as_ref().map(SavedMessage::to_line);
+        self.message_wait = session.message_wait;
+        // A restored session starts at the saved instruction, not at a
+        // handoff site or a mid-record continuation the schema does not carry.
+        self.halted = false;
+        self.suspended = false;
+        self.handoff = None;
+        self.handoff_pc = None;
+        self.rep_pending = false;
+        self.eyecatch = None;
+        self.last_wait = None;
+        Ok(())
+    }
+
+    /// Runs one `boot.lua` save helper with the slot as its argument and
+    /// returns the request the `OutputData`/`InputData` binding recorded.
+    ///
+    /// The helper is the script's own (`StoreCommonData`/`RestoreCommonData`
+    /// from the shipped `boot.lua`), so the script-visible call surface stays
+    /// the script's; the binding only records, and the adapter applies the
+    /// store operation where the scene is known (design §02.10.10.3). A boot
+    /// script without the helper fails by name instead of inventing the call.
+    pub fn call_save_helper(
+        &mut self,
+        host: &mut dyn HostServices,
+        helper: SaveHelper,
+        slot: u32,
+    ) -> Result<SaveRequest> {
+        crate::save::rewrite_slot_path(slot)?;
+        ensure!(
+            self.booted,
+            "Bishop {} can run only after the boot tick; the rewritten save needs a booted \
+             session (SATD-bishop-save)",
+            helper.global()
+        );
+        ensure!(
+            self.save_requests.is_empty(),
+            "Bishop {} cannot run while an unconsumed script save request is queued \
+             (SATD-bishop-save)",
+            helper.global()
+        );
+        let function = self.lua.global(helper.global());
+        ensure!(
+            matches!(function, Value::Function(_)),
+            "Bishop boot script defines no `{}` global; the rewritten save calls the script's own \
+             save helper instead of inventing one (SATD-bishop-save)",
+            helper.global()
+        );
+        let client = self.client;
+        let now = host.now_ms();
+        let argument = Value::str(&slot.to_string());
+        let run = {
+            let Machine {
+                lua,
+                chain,
+                units,
+                unit_tables,
+                save_requests,
+                ..
+            } = self;
+            lua.budget = 100_000;
+            let mut bridge = Bridge {
+                chain,
+                units,
+                tables: unit_tables,
+                save_requests,
+                client,
+                now,
+                host,
+            };
+            lua.call(&function, vec![argument], &mut bridge)
+        };
+        run.with_context(|| format!("Bishop boot helper `{}`", helper.global()))?;
+        ensure!(
+            self.save_requests.len() == 1,
+            "Bishop boot helper `{}` recorded {} save requests; exactly one OutputData/InputData \
+             call is the helper contract (SATD-bishop-save)",
+            helper.global(),
+            self.save_requests.len()
+        );
+        let request = self.save_requests.remove(0);
+        let expected = match helper {
+            SaveHelper::StoreCommon => SaveRequest::Output { slot },
+            SaveHelper::RestoreCommon => SaveRequest::Input { slot },
+        };
+        ensure!(
+            request == expected,
+            "Bishop boot helper `{}` recorded {request:?}, not {expected:?} (SATD-bishop-save)",
+            helper.global()
+        );
+        Ok(request)
+    }
+
+    /// Takes one save request the bindings recorded, once the session booted.
+    /// Requests recorded before the boot completed are not surfaced: there was
+    /// no session to save (the adapter refuses them by name at the tick).
+    pub fn take_save_request(&mut self) -> Option<SaveRequest> {
+        if !self.booted || self.save_requests.is_empty() {
+            return None;
+        }
+        Some(self.save_requests.remove(0))
     }
 
     /// Installs one decoded `eyecatch_<object>.txt` timeline under its object
@@ -2050,6 +2318,7 @@ impl Machine {
                 chain,
                 units,
                 unit_tables,
+                save_requests,
                 ..
             } = self;
             lua.budget = budget;
@@ -2057,6 +2326,7 @@ impl Machine {
                 chain,
                 units,
                 tables: unit_tables,
+                save_requests,
                 client,
                 now,
                 host,
@@ -2314,6 +2584,7 @@ struct Bridge<'a> {
     chain: &'a mut Vec<String>,
     units: &'a mut Units,
     tables: &'a mut BTreeMap<Unit, TableRef>,
+    save_requests: &'a mut Vec<SaveRequest>,
     client: ClientId,
     now: u64,
     host: &'a mut dyn HostServices,
@@ -2398,8 +2669,34 @@ impl crysirror_lua::Host for Bridge<'_> {
                 let table = self.load_unit(lua, unit)?;
                 Ok(vec![Value::Table(table)])
             }
-            OUTPUT_DATA => bail!("Bishop OutputData has no native contract yet (SATD-bishop-save)"),
-            INPUT_DATA => bail!("Bishop InputData has no native contract yet (SATD-bishop-save)"),
+            OUTPUT_DATA | INPUT_DATA => {
+                let name = if id == OUTPUT_DATA {
+                    "OutputData"
+                } else {
+                    "InputData"
+                };
+                let slot = save_slot_argument(args.first())?;
+                let data = args.get(1).with_context(|| {
+                    format!(
+                        "Bishop {name} expects the script's data table as its second argument; \
+                         the rewritten save does not interpret it but will not accept a missing \
+                         one (SATD-bishop-save)"
+                    )
+                })?;
+                ensure!(
+                    matches!(data, Value::Table(_)),
+                    "Bishop {name} second argument is a {}, not the script's data table; the \
+                     rewritten save records the call and does not interpret the table \
+                     (SATD-bishop-save)",
+                    data.type_name()
+                );
+                self.save_requests.push(if id == OUTPUT_DATA {
+                    SaveRequest::Output { slot }
+                } else {
+                    SaveRequest::Input { slot }
+                });
+                Ok(Vec::new())
+            }
             id if unit_entry_from_host_id(id).is_some() => {
                 let (unit, entry) = unit_entry_from_host_id(id).expect("checked above");
                 self.units
@@ -2417,6 +2714,49 @@ impl crysirror_lua::Host for Bridge<'_> {
             other => bail!("unknown Bishop Lua host function id {other}"),
         }
     }
+}
+
+/// The slot a `boot.lua` save helper passes to `OutputData`/`InputData`.
+///
+/// The shipped `boot.lua` forwards its own `_out`/`_in` argument verbatim, so
+/// the adapter defines that caller-supplied stream handle as the slot name
+/// (design §02.10.10.3). An integer `0..=26` or a decimal string is accepted;
+/// anything else fails by name rather than guessing a slot.
+fn save_slot_argument(value: Option<&Value>) -> Result<u32> {
+    let slot = match value {
+        Some(Value::Int(value)) if (0..=i64::from(crate::save::SLOT_LAST)).contains(value) => {
+            *value as u32
+        }
+        Some(Value::Num(value))
+            if value.fract() == 0.0
+                && (0.0..=f64::from(crate::save::SLOT_LAST)).contains(value) =>
+        {
+            *value as u32
+        }
+        Some(Value::Str(bytes)) => {
+            let text = String::from_utf8_lossy(bytes);
+            let slot: u32 = text.parse().with_context(|| {
+                format!(
+                    "Bishop rewritten save slot `{text}` is not a decimal slot name \
+                     (SATD-bishop-save)"
+                )
+            })?;
+            ensure!(
+                slot <= crate::save::SLOT_LAST,
+                "Bishop rewritten save slot {slot} is outside no000..=no{:03} \
+                 (SATD-bishop-save)",
+                crate::save::SLOT_LAST
+            );
+            slot
+        }
+        other => bail!(
+            "Bishop OutputData/InputData slot argument is {}, not an integer or decimal string; \
+             the rewritten save defines the helper's caller-supplied stream handle as the slot \
+             (SATD-bishop-save)",
+            other.map(Value::type_name).unwrap_or("missing")
+        ),
+    };
+    Ok(slot)
 }
 
 /// The record machine's mutable state: the sixteen-dword register file, the

@@ -34,6 +34,7 @@
 //! entry controller, not a script-side unit: it adds no `LoadExScript`
 //! registry entry and changes neither `boot_chain` nor `units()`.
 
+use crate::save::{SNAPSHOT_SCHEMA, SavedScene, SessionSnapshot};
 use crate::title_scene::TitleMenu;
 use crate::vm::Machine;
 use anyhow::{Result, ensure};
@@ -197,6 +198,48 @@ impl SceneManager {
         ));
         self.scene = Scene::Game;
         Ok(site)
+    }
+
+    /// Applies one rewritten save (design §02.10.10): the machine session is
+    /// validated and restored by [`Machine::restore_session_state`], then the
+    /// scene becomes `Game`.
+    ///
+    /// The save face is **not a restoration** of the retail save: schema v1 is
+    /// produced only in the Game scene, and the snapshot's own scene tag must
+    /// say so. A title/blocked save and a Game snapshot without the
+    /// Game-scene execution policy fail by name before any live state changes.
+    pub fn load_session(
+        &mut self,
+        machine: &mut Machine,
+        snapshot: &SessionSnapshot,
+    ) -> Result<()> {
+        ensure!(
+            snapshot.schema == SNAPSHOT_SCHEMA,
+            "Bishop rewritten save schema {} != {SNAPSHOT_SCHEMA} (SATD-bishop-save)",
+            snapshot.schema
+        );
+        ensure!(
+            snapshot.scene == SavedScene::Game,
+            "Bishop rewritten save scene is {:?}; schema {SNAPSHOT_SCHEMA} carries Game saves \
+             only (SATD-bishop-save)",
+            snapshot.scene
+        );
+        ensure!(
+            snapshot.machine.game_execution,
+            "Bishop rewritten save carries a Game scene without the Game-scene execution policy; \
+             the snapshot is inconsistent (SATD-bishop-save)"
+        );
+        machine.restore_session_state(&snapshot.machine)?;
+        self.menu.set_cursor(snapshot.title_cursor)?;
+        self.scene = Scene::Game;
+        self.diagnostics.push(format!(
+            "loaded rewritten save: pc 0x{:x}, label {:?}, {} script variables \
+             (SATD-bishop-save)",
+            snapshot.machine.pc,
+            snapshot.machine.label_name.as_deref(),
+            snapshot.machine.variables.len()
+        ));
+        Ok(())
     }
 
     pub fn scene(&self) -> &Scene {
