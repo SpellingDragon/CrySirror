@@ -276,7 +276,7 @@ The capability mapping is per route:
 | Route | Shared capability |
 | --- | --- |
 | image/layer | `upload_encoded_image` + `HostServices::submit` scene commands; `begin_canvas_image` / `begin_layer_prefix_image` / `begin_frame_capture` for captures |
-| audio | `begin_encoded_audio_resource` + `audio_resource_preparation` + `AudioRequest::PlayResource`; `audio_playing` / `audio_info` for transport |
+| audio | `begin_encoded_audio_resource` + `audio_resource_preparation` + `AudioRequest::PlayResource`; `audio_playing` / `audio_info` for transport; immediate channel controls (`SetPan`/`FadeGain`/`Stop`) go through `submit_audio` — the prepared path admits Play-family requests only |
 | text | `font_library` (faces) and `text_measurement` (metrics); the adapter never shapes glyphs |
 | input | `InputFrame` only |
 | native save | `export_original_save` / `import_original_save`, both left at their default `Unsupported` |
