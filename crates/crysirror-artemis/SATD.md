@@ -171,12 +171,47 @@ nodes; then apply the walk's erase range and decide whether `lysave` should
 capture only the named node. `detached_sheets` is the stop-gap the pump reads:
 a `lyprop` whose id has no `lyc` node keeps its sheet so an ancestor's
 `left`/`top` is still available as a hit origin (batch 9). It carries no
-subtree semantics — `lydel id="500"` still erases only the exact key and
-`visible`/`clip` inheritance is not modelled.
+subtree semantics — `lydel id="500"` still erases only the exact key, and
+`clip` inheritance is not modelled. `visible` inheritance is, for the hit test
+only: batch 12's `Machine::layer_hidden` walks the dotted parents and treats a
+`visible="0"` ancestor as hiding the child, because `title_page`
+(`system/ui/title.lua:96-107`) toggles the two parent layers `500.bt`/`500.ex`
+while `csvbtn3` registers every button on its own child layer
+(`system/ui/button.lua:100`), so the two pages' rectangles overlap
+(`bt_load` 497,628 200x67 vs the hidden page's `bt_cg` 512,628 168x67).
 
 **Closure evidence.** A tree-backed layer map driven by the boot's own
 `chgmsg`/`lyc2`/`lydel` id forms, with a screenshot-parity case for a dotted
 delete.
+
+## SATD-artemis-image-pack-paths
+
+**Scope and current location.** `src/vm.rs` `open_layer_image` (the image open
+behind `lyc`), `src/bindings.rs` `resolve_magic_path`, and the `lyc` row of
+`src/host_map.rs`.
+
+**Detail.** The magic-path prefix resolves (`:bg/white` → `image/bg/white`,
+which is how the error names it) and the platform extension rule is applied
+(`rule_ext` `.png`, `system/csv_windows.tbl`), but the retail `game_start`
+transition mask — `system/ui.asb` item 241, line 357,
+`lyc id="1" file=":bg/white"` — opens under neither candidate name:
+
+```
+tag `lyc`: the pack holds no `image/bg/white` or `image/bg/white.png`
+```
+
+So either the installed pack stores the mask under another extension/name or
+the retail `game_start` white sheet is not the shipped asset; the mount's
+name→entry table has not been dumped, so the answer is not established.
+
+**Remaining work.** Dump the four volumes' entry names once (read-only) and
+match `image/bg/white*`; if the entry exists under another extension, the
+extension rule needs that mapping; if it does not, record which name the
+retail build actually ships and how the native image manager would fail.
+
+**Closure evidence.** A name list of the mounted pack restricted to
+`image/bg/white*`, plus the `lyc` dispatch reaching a real image or a named,
+evidence-backed refusal.
 
 ## SATD-artemis-message-text
 
@@ -542,6 +577,20 @@ argument. Not modelled: the native tree walk (clip/`dragarea` shapes,
 penetration, sibling order), pointer coordinates on the tag, the drag family,
 `keyrepeat`, and the twenty non-push `seton*` faces.
 
+**Pump drain (batch 12).** A native `e:tag` dispatches inside the Lua call
+(`0x1c0691` → `0x154e70`), so the tags a pumped handler queues are already
+applied when the frame ends. `Machine::step` therefore runs
+`Machine::run_pump_tags` right after `pump_input`: it takes only the entries
+the pump added (`bindings::take_queued_from(pending)`, arrival index as the
+split) and dispatches them until the pump's work is empty, leaving a queue a
+`[stop]` inherited untouched (status 3 keeps it, §10.1 of
+`docs/validation/artemis-title-interaction.md`). Without the drain a machine
+parked at `[stop]` has no next stream item and the retail title's whole
+reaction — `btn_over`'s `lyprop`, `btn_click`'s `call_lua` — never runs. The
+hit test also skips a layer whose own or inherited `visible` is `"0"`
+(`Machine::layer_hidden`, see `SATD-artemis-layer-path`). Both are pump-model
+choices, not recovered native code: the native tree walk above stays open.
+
 **Closure evidence.** Each registered event fired from its real seam and
 observed by the registering script (the click-wait, save and debug-skip cases
 are exercised by `artemis_click_wait_fires_the_registered_events`,
@@ -860,6 +909,9 @@ named sheet, both observed through the host's composed frames.
 Still open here: `sfadein`/`sfadeout`/`sxfade`/`sfade`/`sefadein`/`sefadeout`/
 `sefade`/`sepan` (`Route::Open("fade curve and fade-record semantics not
 established")`), `splay`'s `buffer`, and `seplay`/`voice`'s `id`/`skippable`.
+Batch 12 added the stop records to this scope: `sstop` (`Route::Audio`,
+vocabulary `["time"]`, handler 0x174320), `sestop` (`["id", "time"]`, handler
+0x175fb0) and `/voice` (empty vocabulary, handler 0x176ec0).
 
 **Detail (corrected).** The native `splay` handler is RVA 0x173bd0 (registered
 by `push 0x7d89c0` at 0x14c370 and `mov edx, 0x573bd0` at 0x14c39a). It reads
@@ -901,7 +953,18 @@ with no presence test, so an absent key would be `atoi("") = 0`, hard left.
 - `splay`'s `buffer` needs a shared loader counterpart (streaming/preload
   budget) before it can be mapped; today it is accepted and logged.
 - `seplay`/`voice`'s `id` and `skippable` need an id-keyed SE registry and a
-  skip-time gate; both stay outside the vocabulary and fail by name.
+  skip-time gate. They are native fields (handler 0x175280 reads `id` at
+  0x7de38c and `skippable` at 0x7ded6c), so they are accepted and recorded
+  instead of refused: every framework SE writes both
+  (`system/media/sound.lua:91`), and `btn_over`'s `se_active()`
+  (`system/ui/button.lua:203`) sends `id="901"` on every rollover, so a
+  refusal turns each hover into a hard error (measured: with the strict list
+  the gated title stops at `title1_next2` item 790 `attribute id="901" is
+  outside the accepted vocabulary`).
+- `sestop`'s `id` is the same gap: the native body resolves it in two SE
+  registries (`[engine+0x3968]` via 0x52bd10, `[[engine+0x74]+0x3c]` via
+  0x57e250) and stops that one voice; the shared mixer stops its single SFX
+  channel and records the id. `sstop`/`sestop`'s `time` is mapped (`fade_ms`).
 
 **Closure evidence (partial, batch 11).** The retail `splay`/`span` pair from
 `bgm_play` is accepted with the per-mille conversion

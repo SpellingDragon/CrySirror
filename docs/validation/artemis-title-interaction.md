@@ -580,3 +580,97 @@ boot_passed_if=title1_next2:90:halted
 - 遗留：`sfade`/`sfadein`/`sfadeout`/`sxfade`/`sefade*` 与 `sepan` 仍 Open；
   `splay` 的 `buffer` 语义未隔离；`seplay` 的 `id`/`skippable` 无共享对应物。
 - §9 ❓1（状态 3 的复位点）仍开放。
+
+## 14. 落地记录（batch 12，2026-12-08）
+
+本节记命中泵的模型从「有合成证据」到「真实数据上走完点击链」，以及它暴露的两条
+音频记录。基线 `fork-main-integration` `7b48fabb`，代码+测试提交 `375353ac`。
+
+### 14.1 泵的模型：一帧内五段
+
+模型链：输入帧 → 命中区 → `lyevent` click → `setonpush` → `title_click`。
+每一段都有代码位置与原生证据：
+
+| 段 | 位置 | 依据 |
+| --- | --- | --- |
+| 输入 | `vm.rs:2864` `pump_input`，由 `step` 在取流项之前调用 | 原生 tick 每帧先跑事件登记项与 `onEnterFrame`（0x14f644..0x14f6e3），再分派脚本状态（0x14f807） |
+| 命中区 | `vm.rs:3006` `hit_test`；矩形 `vm.rs:3083` `layer_rect` | `csvbtn3` 把按钮画在父节点上（`500.bt.2 left=339 top=628`，`button.lua:63`），子层只带 `clip`（`csv_android.tbl:586`），故取 `clip` 宽高 + 自身或最近祖先的 `left`/`top` |
+| 可见性 | `vm.rs:3043` `layer_hidden` | `title_page`（`title.lua:96-107`）只切父层 `500.bt`/`500.ex` 的 `visible`，两个页面的按钮框重叠（`bt_load` 497,628 200x67 vs `bt_cg` 512,628 168x67），隐藏页必须不参与命中 |
+| 层事件 | `vm.rs:2908` `fire_layer_event` | 悬停变化先 `rollout` 再 `rollover`，按下发 `click`；记录整体作 `calllua` 的表实参（`0x158080` 只读 `function`） |
+| 键泵 | `vm.rs:2934` `fire_key_push` | 同帧按键按 `host_map::KEY_BINDINGS` 发 `setonpush`；层事件在前，因为 `btn_clickex` 先写 `flg.btnclick`（`button.lua:159-172`），`setonpush_calllua` 无它则拒（`keyconfig.lua:147-151`） |
+| 泵内队列 | `vm.rs:1926` `run_pump_tags`，调用点 `vm.rs:1585` | 原生 `e:tag` 在 Lua 调用内部即时派发（`0x1c0691` → `0x154e70`），故泵排出的标签必须在同一帧内跑完；`bindings.rs:470` `take_queued_from` 按到达序把泵的产出与 `[stop]` 前留下的队列分开 |
+
+`run_pump_tags` 只取泵新增的项并跑到为空：`btn_click` 的 `call_lua` 会再排一个
+`calllua`，就是 `title_click` 那一层（`system/adv/system.lua:221-226`）。
+`[stop]` 继承下来的队列不动（§10.1）。
+
+### 14.2 两条音停记录
+
+泵一跑起来，`title_start` 的 `bgm_stop`/`se_active` 就真的到达了：`e:tag{"sstop",
+time=(time)}`（`system/media/bgm.lua:61`）与 `e:tag{"seplay", id=…, skippable=…}`
+（`system/media/sound.lua:91`）。三条音停标签的词汇表按处理器定（`/voice` 一并列出，
+它读不到属性）：
+
+| 标签 | 处理器 | 词汇 | 映射 |
+| --- | --- | --- | --- |
+| `sstop` | 0x174320（`push 0x7d89dc`@0x14c4a2、`mov edx,0x574320`@0x14c4c3） | `time` | `atoi` → 停止调用 0x53cbb0 的毫秒淡出 = `fade_ms` |
+| `sestop` | 0x175fb0（`push 0x7d8a1c`@0x14c76c、`mov edx,0x575fb0`@0x14c78d） | `id`、`time` | `id` 在两张 SE 表里解析（`[engine+0x3968]` 0x52bd10；`[[engine+0x74]+0x3c]` 0x57e250），无共享对应物故记录；`time` → `fade_ms` |
+| `/voice` | 0x176ec0 | 无 | 体只把标签复制进 voice 队列（0x176efd） |
+
+`seplay` 的 `id`/`skippable` 由「按名拒绝」改为「接受并记录」：处理器确实读它们
+（`0x7de38c`/`0x7ded6c`），且框架每个 SE 都写（`sound.lua:91`），`btn_over` 的
+`se_active()`（`button.lua:203`）在每次悬停发 `id="901"`。回退对比（严格词表）实测：
+
+```
+the hover step: queued tag (label `title1_next2`, item 790): tag `seplay`:
+attribute id="901" is outside the accepted vocabulary ["file", "loop", "gain", "buffer", "time"]
+```
+
+即严格词表下每次悬停都是硬失败——旧断言与原生证据相反，改的是断言面不是实现让步。
+
+### 14.3 测试钉住
+
+- `test_vm_sound_records_refuse_foreign_and_out_of_range_fields`（`tests/vm.rs:1709`）：
+  `vol` 按名出词汇表、`gain=1001`/`pan=-1001` 按名越界、`span` 缺 `pan` 按名拒绝；
+  `seplay id=3 skippable=1` 通过，`seplay vol=80` 仍按名拒绝并列新词汇。
+- `artemis_layer_click_fires_the_registered_handler`（`tests/vm.rs:5231`）、
+  `artemis_key_push_fires_the_setonpush_record`（`tests/vm.rs:5295`）：命中框内按下
+  发 `click`、注册键按下跑记录，框外/未注册不动。
+- `test_real_boot_title_button_answers_a_pointer`（`tests/vm.rs:5377`，gated）：
+  真实数据上走完五段（原文见 14.4）。
+
+### 14.4 实测停点（gated，同一命令）
+
+```
+ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> \
+  cargo test -p crysirror-artemis --release
+```
+
+结果 `87 passed; 0 failed`（`tests/vm.rs` 87 项含 15 个 gated 探针），探针原文：
+
+```
+title_parked=title1_next2:90:halted
+title_press_outside=title1_next2:90:Halted
+title_hovered_layer=Some("500.bt.2.0")
+title_hover=Some("0,66,136,66"):Halted
+title_click=game_start:98:error:system/ui.asb:357 (label `game_start`, item 98): tag `lyc`: the pack holds no `image/bg/white` or `image/bg/white.png`; the native image manager appends the platform extension (`rule_ext` `.png`, `system/csv_windows.tbl`)
+title_click_stop=game_start:101:error:queued tag (label `game_start`, item 976): native tag `glyph` is Open: glyph cache model not established
+```
+
+读法：框外按下不动（`allkeystop` 未置、位置不变）；悬停切到 `clip_a` 切片
+`0,66,136,66`；同一点按下后**离开 `title1_next2`**，`allkeystop` 已置、脚本状态不再是
+3，流进入 `ui.asb` 的 `game_start`（`title_start(1)` 的 `jump`），即
+`title_click` → `title_start` 在真实数据上成立。新停点是 `game_start` 项 98 的
+`lyc id="1" file=":bg/white"`：适配器两种候选名（原名与补 `.png`）都没打开——路径/
+扩展名契约的下一份工作，与本批无关；`glyph` 是既有 Open 行。
+
+### 14.5 标题可点性：泵模型已证，人工可玩未证
+
+- **已证**：合成输入帧驱动下，指针 → 命中 → `lyevent click` → `setonpush` →
+  `title_click` → `title_start(1)` → `jump game_start` 全链在零售数据上跑通，
+  且链上的每一步都有独立断言（位置、切片、`allkeystop`、脚本状态）。
+- **未证**：人工用鼠标/触屏玩通——探针注入的是 `InputFrame`，不经过窗口事件循环、
+  坐标变换与真实渲染；也没有截图证明按钮画在屏幕上（§10.4 的保留仍有效）。
+- 遗留：`game_start` 的 `lyc :bg/white` 路径/扩展名契约（新停点）、`glyph` 仍 Open、
+  `sfade*`/`sepan` 仍 Open、`seplay`/`sestop` 的 `id` 无共享 SE 注册表、
+  §9 ❓1（状态 3 的复位点）仍开放——本批证明 `jump` 能把流搬走，未定位原生写回 0 的手。
