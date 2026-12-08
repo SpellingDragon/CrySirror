@@ -2219,4 +2219,6 @@ word (`0x100`) at `0x108E`. Whether that six-byte text is genuine or the `0x1F5`
 head before it is one advance too long is **not settled**, so record 1 still has
 no measured end and the `169`-record walk does not complete. `0x48A800`'s bit
 arms (`0x1F7`/`0x1F9`/`0x1FC`/`0x1FE` and the rest) remain unread, so the
-name-on-first-non-zero-flag refusal stands.
+name-on-first-non-zero-flag refusal stands. `src/map_list.rs` still refuses at
+the class-`0` list by name; this section is the derivation that port must
+follow, not a description of it.
