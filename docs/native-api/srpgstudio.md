@@ -2701,12 +2701,12 @@ Two measurements for the next leaf:
 `tests/project.rs` `srpg_project_text_surface_real_copy_lists_keys` reads the
 same section the port's decode reads, so these keys name stored fields:
 
-| Key family | Source | This copy |
+| Key family | Stored field | This copy |
 | --- | --- | --- |
-| `srpgstudio:data.dts#project:window_title` | `+0x2D8` (`getWindowTitle`, `0x428EA0`) | 1 of the 6 project texts |
-| `srpgstudio:data.dts#project:game_title` | `+0x2DC` (`getGameTitle`, `0x428F50`) | `+0x2E0` `staff_roll_string` (`getStaffRollString`, `0x4290B0`) |
-| `srpgstudio:data.dts#project:staff_roll_string` | `+0x2E0` | |
-| `srpgstudio:data.dts#project:other_text_0..2` | `+0x2E4..+0x2EC` | no getter was read, so nothing draws them yet |
+| `srpgstudio:data.dts#project:window_title` | `+0x2D8`, `getWindowTitle` (`0x428EA0`) | one of the six texts |
+| `srpgstudio:data.dts#project:game_title` | `+0x2DC`, `getGameTitle` (`0x428F50`) | one of the six texts |
+| `srpgstudio:data.dts#project:staff_roll_string` | `+0x2E0`, `getStaffRollString` (`0x4290B0`) | one of the six texts |
+| `srpgstudio:data.dts#project:other_text_0..2` | `+0x2E4`/`+0x2E8`/`+0x2EC`, no getter was read | stored, but nothing draws them yet |
 | `srpgstudio:data.dts#textui:<key>` | text-UI record `+0x0C` (display) / `+0x10` (key), loader `0x4816C0` | 42 records, 356 characters of display text |
 | `srpgstudio:data.dts#ui:<key>` | UI record display/key | 30 records |
 
