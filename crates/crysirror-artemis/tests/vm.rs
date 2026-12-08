@@ -4827,6 +4827,49 @@ end\n\
     assert_eq!(machine.tween_count(), 0, "the finished tween was not retired");
 }
 
+/// The retail record shape: the framework wrapper leaves the caller's own
+/// property key in the tag.
+///
+/// `tween_loop` (`system/adv/image.lua:494-513`) copies the caller's table,
+/// writes `param`/`from`/`to` into the copy and dispatches it, so a retail
+/// `systween id="500.4.1" alpha="0,255" time="500"` (`ui.asb`, item 267)
+/// reaches the handler with `alpha` still present. The folded triple is what
+/// starts the animation; the source key is transport and must not fail the
+/// vocabulary.
+#[test]
+fn artemis_lytween_accepts_the_retail_record_shape() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:tag{\"lyc\", id=\"500.4.1\", file=\"bg/bg99a\"}\n\
+\te:tag{\"lyprop\", id=\"500.4.1\", alpha=\"0\"}\n\
+\te:tag{\"lytween\", id=\"500.4.1\", alpha=\"0,255\", param=\"alpha\", from=\"0\", to=\"255\",\n\
+\t       time=\"1000\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", PROBE.as_bytes().to_vec()),
+        ("bg/bg99a.png", b"\x89PNG\r\n\x1a\n".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = ticking_host(500);
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(machine.tween_count(), 1, "the retail shape did not start a tween");
+    assert_eq!(machine.step(&mut host, Default::default(), 64).expect("the step"), VmYield::Halted);
+    assert_eq!(
+        machine
+            .layer_properties("500.4.1")
+            .and_then(|sheet| sheet.get("alpha")),
+        Some("128"),
+        "the source key broke the folded `alpha` animation"
+    );
+}
+
 /// `lytweendel` (handler 0x16eb50) removes the records of one layer id: the
 /// property stays at the value it last held instead of reaching `to`.
 #[test]

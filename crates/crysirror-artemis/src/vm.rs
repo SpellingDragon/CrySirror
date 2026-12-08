@@ -379,16 +379,21 @@ impl Tag {
     /// Rejects every attribute outside the accepted vocabulary.
     ///
     /// A handled tag may not silently ignore a native field: an attribute this
-    /// leaf has not established fails visibly instead of being dropped. The
-    /// one exception is `eq`: `tag()` consumes it as the enqueue switch
-    /// (`system/adv/func.lua:4-6`) and the retail wrappers forward it into the
-    /// tag tables they hand on (`system/adv/image.lua:430-434`,
-    /// `system/extend/image_sys.lua:85`), while no native handler has a
-    /// literal for it. It is transport to the queue, never a handler field, so
-    /// it is exempt for every tag instead of per-tag.
+    /// leaf has not established fails visibly instead of being dropped. Two
+    /// keys are transport rather than handler fields, so both are exempt for
+    /// every tag instead of per-tag. `eq` is the enqueue switch `tag()`
+    /// consumes (`system/adv/func.lua:4-6`) and the retail wrappers forward
+    /// into the tables they hand on (`system/adv/image.lua:430-434`,
+    /// `system/extend/image_sys.lua:85`), and no native handler has a literal
+    /// for it. A positional element is the other: the framework's helpers fold
+    /// a positional value into the named field but leave the positional key in
+    /// the table they enqueue, as `wait()` does with `p["0"]` while setting
+    /// `p.time` (`system/adv/func.lua:450-453`), and the container records
+    /// write that shape directly (`ui.asb` item 769 is `wait 0="2000"`).
     fn only(&self, allowed: &[&str]) -> Result<()> {
         for (name, value) in &self.attrs {
-            if allowed.contains(&name.as_str()) || name == "eq" {
+            let positional = !name.is_empty() && name.bytes().all(|byte| byte.is_ascii_digit());
+            if allowed.contains(&name.as_str()) || name == "eq" || positional {
                 continue;
             }
             let written = match value {
@@ -587,6 +592,25 @@ const LAYER_EVENT_ATTRIBUTES: [(&str, host_map::NativeEvent); 6] = [
 /// through the `lyprop` sheet (the completion synthesises one, literal
 /// `lyprop` at 0x16e969).
 const TWEEN_PARAMS: [&str; 6] = ["alpha", "left", "top", "xscale", "yscale", "rotate"];
+
+/// The attributes a `lytween` record is dispatched with.
+///
+/// The handler reads one folded triple — `param` naming a [`TWEEN_PARAMS`]
+/// property, `from` and `to` its endpoints — and this list is that triple plus
+/// the keys the framework's own wrapper passes through. `tween_loop`
+/// (`system/adv/image.lua:494-513`) copies the caller's table, writes
+/// `param`/`from`/`to` into the copy and dispatches it, so the property the
+/// caller wrote stays in the tag: the retail title's records are
+/// `systween id="500.4.1" alpha="0,255" time="500"` (`ui.asb`, items 267-271)
+/// and reach the handler as `alpha="0,255"` **and** `param="alpha"
+/// from="0" to="255"`. The source key is accepted as transport, the same way
+/// the `lyevent` row accepts the wrapper's sibling keys; `zoom` is the one
+/// caller key with no [`TWEEN_PARAMS`] spelling — the wrapper turns it into two
+/// tags, `xscale` then `yscale` (`system/adv/image.lua:486-488`).
+const TWEEN_ATTRIBUTES: &[&str] = &[
+    "id", "param", "from", "to", "time", "msec", "delay", "ease", "sys", "event", "x", "y",
+    "alpha", "rotate", "xscale", "yscale", "zoom",
+];
 
 /// The easing curves a tween can select.
 ///
@@ -2541,9 +2565,7 @@ impl Machine {
     /// not drop an animation instruction it has not established, and the
     /// title path needs none of the loop/repeat/callback fields.
     fn begin_tween(&mut self, tag: &Tag) -> Result<()> {
-        tag.only(&[
-            "id", "param", "from", "to", "time", "msec", "delay", "ease", "sys", "event",
-        ])?;
+        tag.only(TWEEN_ATTRIBUTES)?;
         let id = tag.required_attr("id")?.into_owned();
         let param = tag.required_attr("param")?.into_owned();
         ensure!(
