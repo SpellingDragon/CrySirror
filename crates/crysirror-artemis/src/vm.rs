@@ -1524,6 +1524,12 @@ impl Machine {
             .map(|ruby| (ruby.base.as_str(), ruby.ruby.as_str()))
     }
 
+    /// The registered layer the pointer was last over, as `pump_input` left
+    /// it, for evidence and diagnostics.
+    pub fn hovered_layer(&self) -> Option<&str> {
+        self.hover.as_deref()
+    }
+
     /// True once a `[stop]`/`[exit]` or script end was reached.
     pub fn halted(&self) -> bool {
         self.halted
@@ -1564,7 +1570,21 @@ impl Machine {
         // frame services are: status 3 parks the stream, not the engine, and a
         // registered `lyevent`/`setonpush` handler is what takes the stream off
         // a `[stop]` (`docs/validation/artemis-title-interaction.md` §4, §10.4).
+        //
+        // The tags those handlers dispatch have to run before the frame ends.
+        // The native `e:tag` is an immediate dispatch (0x1c0691 → 0x154e70);
+        // the adapter queues it and runs the queue before the next stream item
+        // (§8 records that deviation), but a machine parked at `[stop]` has no
+        // next stream item, and the retail title's whole reaction is `e:tag`:
+        // `btn_over` writes the button's lit slice (`system/ui/button.lua:211`)
+        // and `btn_click` hands `exec` on through `call_lua`
+        // (`...:192`, `system/adv/system.lua:221-226`). Without this drain the
+        // pump reports a hit and nothing visible or scripted follows.
+        let pending = self.bindings.queued().len();
         self.pump_input()?;
+        if let Some(yielded) = self.run_pump_tags(host, pending, budget)? {
+            return Ok(yielded);
+        }
         // A script parked at `[stop]` (status 3) is not a stopped engine: the
         // native tick keeps sampling input, firing `onEnterFrame` and polling
         // the media services, which is how the title screen reacts to a button
@@ -1613,19 +1633,7 @@ impl Machine {
                 if used >= budget {
                     return Ok(VmYield::BudgetExhausted);
                 }
-                let queued = self
-                    .bindings
-                    .take_tag()
-                    .context("the tag queue reported work but yielded nothing")?;
-                let tag = Tag {
-                    name: queued.name,
-                    attrs: queued.attrs,
-                    source: "queued tag".to_string(),
-                    line: None,
-                    index: self.queued_index,
-                    label: self.label.clone(),
-                };
-                self.queued_index += 1;
+                let tag = self.take_queued_tag()?;
                 used += 1;
                 if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
                     return Ok(yielded);
@@ -1898,6 +1906,63 @@ impl Machine {
         Ok(())
     }
 
+    /// Pops one queued tag and wraps it as the dispatcher's input.
+    fn take_queued_tag(&mut self) -> Result<Tag> {
+        let queued = self
+            .bindings
+            .take_tag()
+            .context("the tag queue reported work but yielded nothing")?;
+        Ok(self.tag_from_queued(queued))
+    }
+
+    /// Runs the tags the input pump queued, ahead of the stream's own queue.
+    ///
+    /// `pending` is the queue length before the pump ran. Only what the pump
+    /// added is taken: a `[stop]` keeps the stream's queue, as status 3 does
+    /// natively (`docs/validation/artemis-title-interaction.md` §10.1), so the
+    /// two populations are told apart by arrival. A pumped handler can queue
+    /// more in turn — `btn_click`'s `call_lua` queues the `calllua` that runs
+    /// `title_click` — so the drain repeats until the pump's work is empty.
+    fn run_pump_tags(
+        &mut self,
+        host: &mut dyn HostServices,
+        pending: usize,
+        budget: u32,
+    ) -> Result<Option<VmYield>> {
+        let mut used = 0u32;
+        while self.bindings.queued().len() > pending {
+            let tags = self.bindings.take_queued_from(pending);
+            for queued in tags {
+                ensure!(
+                    used < budget,
+                    "the input pump's dispatches queued more than {budget} tags in one frame; \
+                     the native `e:tag` dispatches each one immediately (0x1c0691) and cannot \
+                     leave work for a later frame"
+                );
+                used += 1;
+                let tag = self.tag_from_queued(queued);
+                if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
+                    return Ok(Some(yielded));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Wraps one already-popped queue entry as the dispatcher's input.
+    fn tag_from_queued(&mut self, queued: crate::bindings::QueuedTag) -> Tag {
+        let tag = Tag {
+            name: queued.name,
+            attrs: queued.attrs,
+            source: "queued tag".to_string(),
+            line: None,
+            index: self.queued_index,
+            label: self.label.clone(),
+        };
+        self.queued_index += 1;
+        tag
+    }
+
     fn run_tag(
         &mut self,
         host: &mut dyn HostServices,
@@ -2068,9 +2133,12 @@ impl Machine {
             "calllua" => {
                 // The handler reads `function` (0x7de284) from the tag map and
                 // nothing else; the tag's map itself becomes the call's table
-                // argument, which is how the queued `trans_clear` enqueue's
-                // `wait`/`skip`/`sys` (`system/extend/image_sys.lua:91`) reach
-                // its Lua body. See `host_map::CALLLUA_ATTRIBUTES`.
+                // argument, which is how the caller's own keys reach its Lua
+                // body — the queued `trans_clear` enqueue's `wait`/`skip`/`sys`
+                // (`system/extend/image_sys.lua:91`) and the key path's
+                // `key`/`name`/`group`/`btn` (`system/adv/keyconfig.lua:143-145`,
+                // re-dispatched by `call_lua`, `system/adv/system.lua:221-226`).
+                // See `host_map::CALLLUA_ATTRIBUTES`.
                 tag.only(host_map::CALLLUA_ATTRIBUTES)?;
                 let name = tag.required_attr("function")?.to_string();
                 let function = self.lua.global(&name);
@@ -2168,7 +2236,17 @@ impl Machine {
                 self.pan_audio(host, &tag)?;
                 Ok(None)
             }
-            "sstop" | "sestop" | "/voice" => {
+            "sstop" => {
+                tag.only(host_map::SSTOP_ATTRIBUTES)?;
+                self.stop_audio(host, &tag)?;
+                Ok(None)
+            }
+            "sestop" => {
+                tag.only(host_map::SESTOP_ATTRIBUTES)?;
+                self.stop_audio(host, &tag)?;
+                Ok(None)
+            }
+            "/voice" => {
                 tag.only(&[])?;
                 self.stop_audio(host, &tag)?;
                 Ok(None)
@@ -2843,6 +2921,12 @@ impl Machine {
             index: self.queued_index,
             label: self.label.clone(),
         };
+        log::debug!(
+            target: "crysirror_artemis",
+            "lyevent `{}`: dispatching layer {id} to handler {}",
+            event.stem(),
+            record.handler
+        );
         self.invoke_lua_handler(&record.handler, &tag)
     }
 
@@ -2907,7 +2991,18 @@ impl Machine {
     /// the one with the greatest draw order and, on a tie, the greatest id.
     /// The native sibling order of a path tree is not established
     /// (`SATD-artemis-layer-path`), so a tie is broken by the key instead of
-    /// guessed at; the retail title buttons do not overlap.
+    /// guessed at.
+    ///
+    /// A layer the tree switched off is not a candidate. `title_page`
+    /// (`system/ui/title.lua:96-107`) toggles `visible` on the two parents
+    /// `500.bt`/`500.ex` only, while `csvbtn3` registers every row of
+    /// `csv.ui_title` on its own child layer (`system/ui/button.lua:100`), so
+    /// both pages stay registered and their rectangles overlap: `bt_load` is
+    /// `497,628 200x67` and the other page's `bt_cg` is `512,628 168x67`
+    /// (`system/csv_android.tbl:589`, `:596`). Without the inherited
+    /// `visible`, a press meant for one page lands on the hidden page's
+    /// button. The retail data fixes the inheritance: the parent is the only
+    /// node the page switch writes.
     fn hit_test(&self, x: i32, y: i32) -> Result<Option<String>> {
         let mut ids: BTreeSet<&String> = BTreeSet::new();
         for (_, id) in self.layer_events.keys() {
@@ -2915,6 +3010,9 @@ impl Machine {
         }
         let mut best: Option<(&String, i32)> = None;
         for id in ids {
+            if self.layer_hidden(id) {
+                continue;
+            }
             let Some((left, top, width, height)) = self.layer_rect(id)? else {
                 continue;
             };
@@ -2937,6 +3035,39 @@ impl Machine {
         Ok(best.map(|(id, _)| id.clone()))
     }
 
+    /// Whether a layer or one of its ancestors states `visible="0"`.
+    ///
+    /// `lyprop visible` writes the parent a page switch toggles
+    /// (`system/ui/title.lua:96-107`); a child inherits it, which is the only
+    /// shape the retail page switch can mean.
+    fn layer_hidden(&self, id: &str) -> bool {
+        let hidden = |key: &str| {
+            self.sheet(key)
+                .and_then(|sheet| sheet.get("visible"))
+                .is_some_and(|value| value.trim() == "0")
+        };
+        if hidden(id) {
+            return true;
+        }
+        let mut current = id;
+        while let Some((parent, _)) = current.rsplit_once('.') {
+            if hidden(parent) {
+                return true;
+            }
+            current = parent;
+        }
+        false
+    }
+
+    /// The property sheet of one id: a live layer's, or the one `lyprop`
+    /// stored for an id that has no node (`detached_sheets`).
+    fn sheet(&self, key: &str) -> Option<&PropertySheet> {
+        self.layers
+            .get(key)
+            .map(|layer| &layer.properties)
+            .or_else(|| self.detached_sheets.get(key))
+    }
+
     /// The stage rectangle of one layer.
     ///
     /// The origin is the layer's own `left`/`top` or, when it has none, the
@@ -2950,14 +3081,8 @@ impl Machine {
     /// A layer with neither an origin nor an extent has no established hit
     /// area and is skipped, not silently treated as a point at the origin.
     fn layer_rect(&self, id: &str) -> Result<Option<(i64, i64, i64, i64)>> {
-        let sheet = |key: &str| -> Option<&PropertySheet> {
-            self.layers
-                .get(key)
-                .map(|layer| &layer.properties)
-                .or_else(|| self.detached_sheets.get(key))
-        };
         let value = |key: &str, name: &str| -> Option<i64> {
-            sheet(key)?
+            self.sheet(key)?
                 .get(name)
                 .and_then(|raw| raw.trim().parse::<i64>().ok())
         };
@@ -2967,7 +3092,8 @@ impl Machine {
         let Some(top) = value(id, "top").or_else(|| self.ancestor_value(id, "top")) else {
             return Ok(None);
         };
-        let clip = sheet(id)
+        let clip = self
+            .sheet(id)
             .and_then(|sheet| sheet.get("clip"))
             .map(str::trim)
             .filter(|clip| !clip.is_empty());
@@ -3003,12 +3129,8 @@ impl Machine {
     fn ancestor_value(&self, id: &str, name: &str) -> Option<i64> {
         let mut current = id;
         while let Some((parent, _)) = current.rsplit_once('.') {
-            let sheet = self
-                .layers
-                .get(parent)
-                .map(|layer| &layer.properties)
-                .or_else(|| self.detached_sheets.get(parent));
-            if let Some(value) = sheet
+            if let Some(value) = self
+                .sheet(parent)
                 .and_then(|sheet| sheet.get(name))
                 .and_then(|raw| raw.trim().parse::<i64>().ok())
             {
@@ -3197,6 +3319,23 @@ impl Machine {
                 tag.name
             );
         }
+        // `seplay`'s two registry fields: the handler reads `id` (0x7de38c) and
+        // `skippable` (0x7ded6c) into the SE object it plays. The shared mixer
+        // has no id-keyed SE registry and no skip-time gate, so the values are
+        // accepted and recorded (`SATD-artemis-audio-record`); refusing them
+        // would fail every framework SE, whose own writer sends `id`
+        // (`system/ui/button.lua:202` → `se_active()`).
+        for field in ["id", "skippable"] {
+            if let Some(value) = tag.attr(field) {
+                log::debug!(
+                    target: "crysirror_artemis",
+                    "{}: tag `{}`: `{field}` \"{value}\" has no shared counterpart; \
+                     the SE plays on the shared channel without it",
+                    tag.origin(),
+                    tag.name
+                );
+            }
+        }
         let mut parameters = AudioParameters {
             gain: sound_gain(gain),
             pan: sound_pan(pan),
@@ -3318,12 +3457,50 @@ impl Machine {
         Ok(())
     }
 
+    /// The native stop records: `sstop` (handler RVA 0x174320), `sestop`
+    /// (0x175fb0) and `/voice` (0x176ec0).
+    ///
+    /// `sstop` reads `time` (0x7de434) through the same presence test `splay`
+    /// uses (0x17437b), parses it with `atoi` (0x1743c1 → 0x6cbcef) and hands
+    /// it to 0x53cbb0 with the BGM handle at `[engine+0x3958]`; it is a
+    /// millisecond fade, the pair `splay` stores as `parameters.fade_ms`.
+    /// `bgm_stop` is the retail writer (`system/media/bgm.lua:55-67`):
+    /// `e:tag{"sstop", time=(time)}`, and the deferred
+    /// `e:enqueueTag{"sstop", time="0"}` once the wait passes.
+    ///
+    /// `sestop` resolves `id` (0x7de38c) in two SE registries
+    /// (`[engine+0x3968]` via 0x52bd10, then `[[engine+0x74]+0x3c]` via
+    /// 0x57e250) and then reads `time` (0x7de434) as the fade. The shared
+    /// mixer has no id-keyed SE registry, so the id is recorded, not mapped
+    /// (`SATD-artemis-audio-record`), and the stop targets the one SFX channel.
+    ///
+    /// `/voice` reads no attribute at all: its body (0x176ec0-0x176f89) copies
+    /// the tag into the voice queue and returns.
     fn stop_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         let channel = match tag.name.as_str() {
             "sstop" => BGM_CHANNEL,
             "sestop" => SFX_CHANNEL,
             _ => VOICE_CHANNEL,
         };
+        // `only` has already refused every name outside the vocabulary, so a
+        // present `time` is one the handler reads.
+        let fade_ms = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            fade_ms >= 0,
+            "{}: tag `{}`: `time` {fade_ms} is negative; the handler feeds it to the \
+             stop call (0x53cbb0) as a millisecond fade",
+            tag.origin(),
+            tag.name
+        );
+        if let Some(id) = tag.attr("id") {
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `{}`: `id` \"{id}\" has no shared SE registry; the stop targets \
+                 the shared SFX channel instead",
+                tag.origin(),
+                tag.name
+            );
+        }
         let playing = host
             .audio_playing(self.client, channel)
             .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;
@@ -3335,7 +3512,7 @@ impl Machine {
                 self.client,
                 AudioRequest::Stop {
                     channel,
-                    fade_ms: 0.,
+                    fade_ms: fade_ms as f32,
                 },
             )
             .with_context(|| format!("{}: tag `{}` channel {channel}", tag.origin(), tag.name))?;

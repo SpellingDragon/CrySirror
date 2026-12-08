@@ -1746,15 +1746,31 @@ fn test_vm_sound_records_refuse_foreign_and_out_of_range_fields() {
     let text = format!("{error:#}");
     assert!(text.contains("tag `span` requires `pan`"), "{text}");
 
-    // `seplay` reads `id`/`skippable`, which have no shared counterpart; they
-    // stay outside its vocabulary and fail by name rather than being dropped.
+    // `seplay` reads `id` (0x7de38c) and `skippable` (0x7ded6c) into the SE
+    // object it plays. Both are native fields, so they are accepted and
+    // recorded rather than refused (`SATD-artemis-audio-record`); every
+    // framework SE carries them (`system/media/sound.lua:91`).
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n[seplay file=\"se/bgm01.ogg\" id=3 skippable=1]\n[stop]\n",
+    );
+    let accepted = machine.step(&mut host, Default::default(), 64);
+    assert!(
+        accepted.is_ok(),
+        "`id`/`skippable` are `seplay`'s own handler fields: {accepted:?}"
+    );
+
+    // A name neither stop record nor `seplay` reads still fails by name.
     let (_dir, mut machine) =
-        boot_sound_machine("*first\n[seplay id=3 file=\"se/bgm01.ogg\"]\n");
+        boot_sound_machine("*first\n[seplay file=\"se/bgm01.ogg\" vol=80]\n");
     let error = machine
         .step(&mut host, Default::default(), 64)
-        .expect_err("`id` has no shared SE registry");
+        .expect_err("`vol` is not a native `seplay` field");
     let text = format!("{error:#}");
-    assert!(text.contains("attribute id=\"3\""), "{text}");
+    assert!(text.contains("attribute vol=\"80\""), "{text}");
+    assert!(
+        text.contains(r#"["file", "loop", "gain", "buffer", "time", "id", "skippable"]"#),
+        "{text}"
+    );
 }
 
 #[test]
@@ -5316,4 +5332,230 @@ end\n\
     space.buttons_pressed = crysirror_core::service::buttons::SPACE;
     assert_eq!(machine.step(&mut host2, space, 64).expect("the step"), VmYield::Halted);
     assert!(!truth(&machine, "pushes"), "an unregistered key fired a handler");
+}
+
+/// Gated: the retail title answers a pointer, all the way to `title_click`.
+///
+/// The chain the retail sources fix, and the gate at each link:
+///
+/// 1. `csvbtn3` writes one `lyevent` per state key
+///    (`system/ui/button.lua:100`); the wrapper `lyevent(param)`
+///    (`system/adv/keyconfig.lua:442-498`) turns it into three tags, one per
+///    `click`/`over`/`out` key, each `handler="calllua"` with
+///    `["function"] = click`/`over`/`out` and `type = click`/`rollover`/
+///    `rollout`.
+/// 2. A press inside the button's rectangle runs the `type="click"` record,
+///    which is `btn_clickex` (`button.lua:155-164`): it only stores
+///    `flg.btnclick = p.key`.
+/// 3. The click's own key code (`1` = `VK_LBUTTON`) then runs the `setonpush`
+///    record (`keyconfig.lua:95-160`), which refuses a click key with no
+///    `flg.btnclick` (`keyconfig.lua:147-151`) — so the layer event has to
+///    come first, exactly the order `pump_input` uses.
+/// 4. In UI mode that record dispatches `scr.btnfunc[group.."|"..cursor]`
+///    (`keyconfig.lua:249-252`), which the wrapper stored as `btn_click`; the
+///    key it arrives with is the key code, not the button name, and the button
+///    is `btn.cursor` — set by the `rollover` link's `btn_over`
+///    (`button.lua:226`), never by the click (`title_cursor` is commented out,
+///    `system/ui/title.lua:115-117`, so nothing seeds a cursor).
+/// 5. `btn_click` (`button.lua:166-198`) reads `getBtnInfo(btn.cursor).exec`
+///    (`csv_android.tbl:588` = `title_click`) and dispatches it.
+///
+/// `title_click` (`title.lua:122-153`) switches on `btn.cursor` and
+/// `bt_start` runs `title_start(1)` (`title.lua:291-309`): `allkeyoff()`
+/// (`allkeystop=true`, `system/adv/system.lua:173`), `delbtn('ttl1')`,
+/// `bgm_stop`, then `e:tag{"jump", label="game_start"}` — the cursor move that
+/// takes the stream off the title's `[stop]`.
+///
+/// Anchors, in the order the product sees them:
+/// - a press outside every registered button leaves the title parked and
+///   `allkeystop` unset (the `flg.btnclick` gate refuses the key path);
+/// - a hover switches `500.bt.2.0` to its `clip_a` slice (`0,66,136,66`),
+///   which is `btn_over`'s only shape;
+/// - the press then leaves `title1_next2`, sets `allkeystop` and returns the
+///   script status cell to 0.
+#[test]
+fn test_real_boot_title_button_answers_a_pointer() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("test_real_boot_title_button_answers_a_pointer: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let stamp = std::time::SystemTime::now();
+    let before = snapshot(&root);
+
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = ticking_host(64);
+    let mut stop = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                stop = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                stop = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                stop = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                stop = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, items) = machine.position();
+    println!("title_parked={label}:{items}:{stop}");
+    eprintln!("DEBUG diag={}", diagnostics(&machine));
+    assert_eq!(label, "title1_next2", "the title container's steady state");
+    assert_eq!(stop, "halted", "the title's own `[stop]` parks the stream");
+    assert_eq!(machine.script_status(), 3, "`[stop]` writes status 3");
+
+    // The wrapper's three records for `bt_start` (`csv_android.tbl:588`,
+    // layer `500.bt.2.0`).
+    for event in [
+        host_map::NativeEvent::Click,
+        host_map::NativeEvent::Rollover,
+        host_map::NativeEvent::Rollout,
+    ] {
+        assert!(
+            machine
+                .layer_events()
+                .contains_key(&(event, "500.bt.2.0".to_string())),
+            "`bt_start` has no `{}` registration: {:?}",
+            event.stem(),
+            machine
+                .layer_events()
+                .keys()
+                .filter(|(_, id)| id.starts_with("500."))
+                .map(|(event, id)| format!("{}:{id}", event.stem()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // A press at (100, 300) is inside no registered button: the click record
+    // never runs, so `flg.btnclick` stays unset and the key path refuses
+    // (`keyconfig.lua:147-151`). The title stays parked.
+    let mut outside = crysirror_core::service::InputFrame::default();
+    outside.pointer_x = 100;
+    outside.pointer_y = 300;
+    outside.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    outside.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    let missed = machine.step(&mut host, outside, 4096).expect("the outside press");
+    let (missed_label, missed_items) = machine.position();
+    println!("title_press_outside={missed_label}:{missed_items}:{missed:?}");
+    assert_eq!(
+        (missed_label, missed_items),
+        ("title1_next2", items),
+        "a press outside every button moved the title"
+    );
+    assert_eq!(missed, VmYield::Halted, "the outside press left the park");
+    assert!(
+        !truth(&machine, "allkeystop"),
+        "a press outside every button ran a title handler"
+    );
+
+    // `bt_start` is `339,628 136x66` (`csv_android.tbl:586`); (407, 661) is
+    // inside it and inside no other registered button.
+    for id in ["500.bt.2", "500.bt.2.0", "500", "500.bt", "500.ex", "500.bt.3"] {
+        eprintln!(
+            "DEBUG {id}: layer={:?} detached={:?}",
+            machine
+                .layer_properties(id)
+                .map(|sheet| format!("{sheet:?}").chars().take(200).collect::<String>()),
+            machine
+                .detached_sheet(id)
+                .map(|sheet| format!("{sheet:?}").chars().take(200).collect::<String>()),
+        );
+    }
+    let mut hover = crysirror_core::service::InputFrame::default();
+    hover.pointer_x = 407;
+    hover.pointer_y = 661;
+    let hovered = machine.step(&mut host, hover, 4096).expect("the hover step");
+    println!("title_hovered_layer={:?}", machine.hovered_layer());
+    let clip = machine
+        .layer_properties("500.bt.2.0")
+        .and_then(|sheet| sheet.get("clip"));
+    println!("title_hover={clip:?}:{hovered:?}");
+    assert_eq!(
+        clip,
+        Some("0,66,136,66"),
+        "the rollover did not switch `bt_start` to its `clip_a` slice"
+    );
+    assert!(
+        !truth(&machine, "allkeystop"),
+        "the hover alone ran `title_start`"
+    );
+
+    // The press at the same point: the click record (`btn_clickex`) sets
+    // `flg.btnclick`, the key-1 record passes that gate and dispatches
+    // `btn_click`, whose `btn.cursor` the hover set.
+    let mut press = hover;
+    press.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    press.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    let clicked = machine.step(&mut host, press, 4096);
+    let (clicked_label, clicked_items) = machine.position();
+    let clicked = match clicked {
+        Ok(yielded) => format!("{yielded:?}"),
+        Err(error) => format!("error:{}", format!("{error:#}").lines().next().unwrap_or("")),
+    };
+    println!("title_click={clicked_label}:{clicked_items}:{clicked}");
+    assert_ne!(
+        clicked_label, "title1_next2",
+        "the press did not take the title off its `[stop]`: {clicked}"
+    );
+    assert!(
+        truth(&machine, "allkeystop"),
+        "`title_start` did not run `allkeyoff` (`system/adv/system.lua:173`): {clicked}"
+    );
+    assert_ne!(
+        machine.script_status(),
+        3,
+        "`title_start`'s `jump` did not resume the stream: {clicked}"
+    );
+
+    // Keep going with the button released: the stop the game reaches from
+    // `title_click` is the evidence, not the parked title.
+    let mut next = String::new();
+    for _ in 0..256 {
+        match machine.step(&mut host, hover, 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(VmYield::WaitForInput) => {
+                next = "input".to_string();
+                break;
+            }
+            Ok(VmYield::Halted) => {
+                next = "halted".to_string();
+                break;
+            }
+            Ok(VmYield::BudgetExhausted) => {
+                next = "budget".to_string();
+                break;
+            }
+            Err(error) => {
+                let text = format!("{error:#}");
+                next = format!("error:{}", text.lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (next_label, next_items) = machine.position();
+    if next.is_empty() {
+        next = "wait".to_string();
+    }
+    println!("title_click_stop={next_label}:{next_items}:{next}");
+
+    let after = snapshot(&root);
+    assert_eq!(before, after, "the probe changed the game directory");
+    for (path, _, modified) in &after {
+        assert!(
+            *modified <= stamp,
+            "{path} was written during the probe ({modified:?} > {stamp:?})"
+        );
+    }
 }

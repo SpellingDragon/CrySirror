@@ -461,9 +461,15 @@ pub const SEPLAY_HANDLER: u32 = 0x175280;
 ///
 /// `id` and `skippable` are read by the handler but have no shared
 /// counterpart (the shared mixer has no id-keyed SE registry and no
-/// skip-time gate), so they stay outside the accepted set and fail by name
-/// instead of being dropped (`SATD-artemis-audio-record`).
-pub const SEPLAY_ATTRIBUTES: &[&str] = &["file", "loop", "gain", "buffer", "time"];
+/// skip-time gate). They are still native fields, so they are accepted and
+/// recorded (`play_audio`) instead of failing by name: the framework's own SE
+/// path sends them — every `lyevent` rollover runs `se_active()`
+/// (`system/ui/button.lua:202`), whose `seplay` carries `id="901"`
+/// (`csv_android.tbl`, `sysse` rows) — so rejecting them makes every button
+/// hover a hard error. Mapping them into the shared mixer stays
+/// `SATD-artemis-audio-record`.
+pub const SEPLAY_ATTRIBUTES: &[&str] =
+    &["file", "loop", "gain", "buffer", "time", "id", "skippable"];
 
 /// The native `span` handler (RVA 0x174f30).
 ///
@@ -475,6 +481,39 @@ pub const SPAN_HANDLER: u32 = 0x174f30;
 
 /// The `span` attribute vocabulary (handler RVA 0x174f30).
 pub const SPAN_ATTRIBUTES: &[&str] = &["pan", "time"];
+
+/// The native `sstop` handler (RVA 0x174320).
+///
+/// The constructor pair is `push 0x7d89dc` (`"sstop"`, 0x14c4a2) and
+/// `mov edx, 0x574320` (0x14c4c3). The body reads `time` (0x7de434) through
+/// the presence test `splay` uses (0x17437b), parses it with `atoi`
+/// (0x1743c1 → 0x6cbcef) and hands it to 0x53cbb0 with the BGM handle at
+/// `[engine+0x3958]`; no other attribute literal exists in the body.
+pub const SSTOP_HANDLER: u32 = 0x174320;
+
+/// The `sstop` attribute vocabulary (handler RVA 0x174320).
+///
+/// The retail writer is `bgm_stop` (`system/media/bgm.lua:55-67`):
+/// `e:tag{"sstop", time=(time)}`, and the deferred
+/// `e:enqueueTag{"sstop", time="0"}` once its wait passes.
+pub const SSTOP_ATTRIBUTES: &[&str] = &["time"];
+
+/// The native `sestop` handler (RVA 0x175fb0).
+///
+/// The constructor pair is `push 0x7d8a1c` (`"sestop"`, 0x14c76c) and
+/// `mov edx, 0x575fb0` (0x14c78d). The body resolves `id` (0x7de38c) in two
+/// SE registries — `[engine+0x3968]` through 0x52bd10 (0x176025) and, when
+/// that misses, `[[engine+0x74]+0x3c]` through 0x57e250 (0x176266) — and then
+/// reads `time` (0x7de434) as the fade. The retail writer is
+/// `system/ui.asb` `game_start`, item 235: `sestop id="901" time="1500"`.
+pub const SESTOP_HANDLER: u32 = 0x175fb0;
+
+/// The `sestop` attribute vocabulary (handler RVA 0x175fb0).
+///
+/// `id` has no shared counterpart: the shared mixer has one SFX channel and no
+/// id-keyed SE registry, so the value is recorded and the stop targets the
+/// channel (`SATD-artemis-audio-record`).
+pub const SESTOP_ATTRIBUTES: &[&str] = &["id", "time"];
 
 /// The native `calllua` handler (RVA 0x158080).
 ///
@@ -488,15 +527,23 @@ pub const CALLLUA_HANDLER: u32 = 0x158080;
 /// and looks it up in the tag's map at `[tag+0x1c]` (0x5580e3). The same map
 /// is what the Lua call hands the function as its table argument: the helper
 /// (0x5bc7a0) reads `[engine+0x7c]+0x1c` (0x5bcfb1) and sets each entry into
-/// the call's table (0x5c5e20 at 0x5bd050). The three remaining keys are the
-/// queued command's own parameters, never native fields: the retail
-/// `trans_clear` enqueue passes `wait`/`skip`/`sys`
-/// (`system/extend/image_sys.lua:91`), which that function reads as
-/// `p.wait`/`p.skip`/`p.sys` (`system/extend/image_sys.lua:97-102`), and the
-/// queue selector `eq` beside them is exempted at the queue seam for every
-/// tag (`Tag::only`). No other name has a literal in the body, so an unlisted
-/// key still fails by name.
-pub const CALLLUA_ATTRIBUTES: &[&str] = &["function", "sys", "wait", "skip"];
+/// the call's table (0x5c5e20 at 0x5bd050). Every other key is the caller's
+/// own parameter, never a native field, and two retail writers ship their
+/// caller's map through this tag:
+///
+/// * the queued `trans_clear` enqueue passes `wait`/`skip`/`sys`
+///   (`system/extend/image_sys.lua:91`), which that function reads as
+///   `p.wait`/`p.skip`/`p.sys` (`...:97-102`);
+/// * the key path's `callfunc` passes `key`/`name`/`group`/`btn`
+///   (`system/adv/keyconfig.lua:143-145`), and `call_lua` re-dispatches the
+///   *same* table with `function` replaced (`system/adv/system.lua:221-226`),
+///   so the click's route (`btn_click` → `title_click`) carries all four.
+///
+/// The queue selector `eq` rides along for every tag (`Tag::only`). No other
+/// name has a literal in the body and no other retail writer is established, so
+/// an unlisted key still fails by name.
+pub const CALLLUA_ATTRIBUTES: &[&str] =
+    &["function", "sys", "wait", "skip", "key", "name", "group", "btn"];
 
 /// The native `save` handler (RVA 0x15a800).
 ///

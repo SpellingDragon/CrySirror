@@ -460,6 +460,17 @@ impl Bindings {
         self.queue.pop_front()
     }
 
+    /// Takes every entry queued after the first `pending` ones.
+    ///
+    /// The input pump's dispatches have to run in the frame they arrive
+    /// (`e:tag` is immediate in the native, 0x1c0691), while a queue left by
+    /// `e:enqueueTag` on a parked stream stays where it is
+    /// (`docs/validation/artemis-title-interaction.md` §10.1). The queue is one
+    /// deque, so the arrival index is what separates the two populations.
+    pub fn take_queued_from(&mut self, pending: usize) -> Vec<QueuedTag> {
+        self.queue.split_off(pending.min(self.queue.len())).into()
+    }
+
     /// Installs the tag handler table, the state `e:setTagFilter` keeps.
     pub fn install_tag_filter(&mut self, table: TableRef) {
         self.tag_filter = Some(table);
