@@ -2021,7 +2021,7 @@ in the tail is the container rebuild `0x45D7C0` inside the two `0x3EE` gate arms
 | Routine | Reads | Source |
 | --- | --- | --- |
 | `0x4834B0` (`+0x264`) | four words, one skipped word, tag `>= 0x43D` one word, one `0x195` list | `0x4834BA`..`0x483525` |
-| `0x483A10` (`+0xC` of a `0` record) | nine words, one skipped word, tag `>= 0x418` two words = `0x30` bytes | `0x483A1A`..`0x483AF7` |
+| `0x483A10` (`+0xC` of a `0` record) | nine words, one skipped word, tag `>= 0x418` two words = `0x30` bytes — **erratum 2026-12-08: there is no skipped word and the block is `0x2C`** | `0x483A1A`..`0x483AF7` |
 | `0x483B50` (`+0xB0` of a `0` record) | one word; **only when it is zero** an `0x2C`-byte block follows (eleven words); non-zero leaves the target zeroed | `0x483B73`..`0x483C84` |
 | `0x483F60` (`+0x2A4`) | tag `>= 0x418` `0x30` bytes, then `0x4747C0` copies `0x30` more at tag `>= 0x4F9`, then tag `>= 0x41B` one word | `0x483F60`..`0x484001` |
 | `0x48A800` (a `0x300`-byte object) | one **flags** word, then only the bits set read anything (bit 0: one word + one `0x9C6` list, bit 1 …); zero flags read nothing else | `0x48A81B`..`0x48AEAC` |
@@ -2036,8 +2036,9 @@ index:
 3. Copy `0x28` bytes from `C+0x60`, then skip `0x28`, and read two words
    (`+0x104`/`+0x108`) at `C+0x88`.
 4. Skip `8`; `+0xA8`; `+0xAC`; `+0xDC`; `+0xE4`; one skipped word.
-5. Tag `>= 0x429` one word into `+0xE8` (else `-1`); tag `>= 0x46B` one word
-   into `+0xEC` (else `0`).
+5. Tag `>= 0x429` one **`u16`** into `+0xE8` (else `-1`); tag `>= 0x46B` one word
+   into `+0xEC` (else `0`). **Erratum 2026-12-08: the `+0xE8` read is two
+   bytes, so the cursor leaves the four-byte grid from `C+0xA0` on.**
 6. `+0xE0`, then `+0xF0`/`+0xF4`, `+0xF8`/`+0xFC`, `+0x100`, `+0x38`/`+0x3C`
    with the `0x475B41` advances.
 7. Two texts `+0x40`/`+0x44`.
@@ -2046,6 +2047,10 @@ index:
 9. `0x483A10` at `+0xC`, `0x483B50` at `+0xB0`, a text `+0x134`, one `0x9C6`
    list `+0x144`, then `0xD3` → `+0x148`, `0x9CC` → `+0x150`, `0x9C6` →
    `+0x154`, `0x1F4` → `+0x13C`, `0x194` → `+0x138`, `0x9C6` → `+0x140`.
+   **Erratum 2026-12-08: the six lists between `+0x144` and `+0x1F4` are read by
+   `0x4760C0` on the player path, not at `0x475C86` (that is the editor arm); the
+   player order also carries `0x9D2`, `0xD8`, three more `0x9CC` lists and the
+   `+0x198`/`+0x19C`/`+0x1A4` pair. See the class-`0` prefix section.**
 
 The twenty-entry id table and the `0x2710` list at `0x475E80`/`0x475EF8` are
 inside the editor arm, so a player run never reads them.
@@ -2071,7 +2076,7 @@ inside the editor arm, so a player run never reads them.
 (`0x489BDD`), then two words, skip `8` + one word, a counted blob (`u32 n` then
 `n` bytes), tag `>= 0x3F7` two words, tag `>= 0x4D2` three words; types `1`,
 `4`, `5` no body; type `2` three words, tag `>= 0x3F7` one word, tag `>= 0x42D`
-one word; type `3` three words, tag `>= 0x3F6` a text, tag `>= 0x469` a text;
+one word; type `3` two words (**erratum 2026-12-08: two, not three**), tag `>= 0x3F6` a text, tag `>= 0x469` a text;
 type `6` one word; type `7` tag `>= 0x406` `0x20` bytes; type `9` tag `>= 0x455`
 `0x1C` bytes; type `12` one word, `-1` leaves the defaults, otherwise `0x18`
 bytes.
@@ -2105,3 +2110,112 @@ the `169`-record walk cannot start and `getMapList` answers no records.
 `0x1F4` type `0`'s counted blob and the `0x4D2`/`0x3F7` blocks are read from the
 code but not yet exercised by measured data, and `0x1FE`/`0x1F7`/`0x1FC`/`0x1F9`
 (`0x48A800`'s bit arms) are unread.
+
+## The class-`0` prefix, re-derived instruction by instruction (2026-12-08)
+
+Appended by the class-`0` prefix leaf. Same copy (`game.exe` 1.316, `data.dts` tag
+`0x524`), read-only static evidence. Three advances in the earlier tables above
+were mispriced; this section replaces them. Record 1's class-`0` record now
+carries a measured end for its own fields and six of its nine tail lists.
+
+### The prefix, with cursor `C` = the byte after the list index
+
+`0x475940` receives the reader in `ebx`; `[ebx]` is the file base and `[ebx+4]`
+the cursor. Two idioms recur and both were misread before: a read that does
+**not** advance leaves the cursor on its own word, and the following `add
+dword [ebx+4],4` is the step *past that word*, not past a skipped one. The
+prefix is therefore fully contiguous.
+
+| Cursor | Field | Code |
+| --- | --- | --- |
+| `C+0x00`, `+4`, `+8`, `+C` | `+0x48`, `+0x4c`, `+0x50`, `+0x54` | `0x47595b`..`0x47599c` |
+| `C+0x10`, `0x50` bytes | `+0x58` | `0x47599f`..`0x4759d2` (the `+4` at `0x4759a4` is the step past `+0x54`) |
+| `C+0x60`, `0x28` bytes | `+0x10C` | `0x4759d9`..`0x475a01` |
+| `C+0x88`, `+0x8C` | `+0x104`, `+0x108` | `0x475a09`..`0x475a21` |
+| `C+0x90` | `+0xa8` | `0x475a27` (the `+8` at `0x475a2c` steps past the two words above) |
+| `C+0x94` | `+0xac` | `0x475a3b` |
+| `C+0x98` | `+0xdc` | `0x475a4f` |
+| `C+0x9C` | `+0xe4` | `0x475a63`..`0x475a77` |
+| `C+0xA0`, **2 bytes** | `+0xe8` | `0x475aa4` (`mov ax, word ptr [edx+eax]`) + `0x475aaf` (`add [ebx+4],2`), tag `>= 0x429` |
+| `C+0xA2` | `+0xec` | `0x475ac0`, tag `>= 0x46B` |
+| `C+0xA6` | `+0xe0` | `0x475ae3` (read, no advance) |
+| `C+0xAA`, `+0xAE` | `+0xf0`, `+0xf4` | `0x475af1` |
+| `C+0xB2`, `+0xB6` | `+0xf8`, `+0xfc` | `0x475b0f` |
+| `C+0xBA` | `+0x100` | `0x475b2d` |
+| `C+0xBE`, `+0xC2` | `+0x38`, `+0x3c` | `0x475b41`..`0x475b5e` |
+| `C+0xC6` | text `+0x40`, then text `+0x44` | `0x475b62`, `0x475b6c` |
+| then `0x28` | ten words `+0x168`..`+0x190` | `0x475b71`..`0x475c37` |
+| then `0x2C` | `0x483a10` (`+0xC`) | `0x475c3b` |
+| then 4 | the `0x483b50` flag (`+0xB0`) | `0x475c47` |
+| then `0x2C` when that flag is zero | eleven words | `0x483be2`..`0x483c84` |
+| then | text `+0x134` | `0x475c54` |
+| then | one `0x9c6` list `+0x144` | `0x475c66` |
+| then | `0x4760c0`, then `0x1f4`/`0x194`/`0x9c6` lists | `0x475e1a`, `0x475e2c`..`0x475e50` |
+
+### The three corrections
+
+1. **`+0xe8` is a 16-bit field.** `0x475aa4` loads `ax` and `0x475aaf` advances
+   the cursor by two, so the earlier table's "one word" is wrong and the stream
+   is two-byte granular from `C+0xA0` on. This is why the gate "landed two bytes
+   off the grid": it does not; the format is `u16` there. `C = 0xB44` puts the
+   `+0xe0` word at `0xBEA` — an offset `2 (mod 4)` — exactly as measured.
+2. **`0x483a10` consumes `0x2C`, not `0x30`.** Its nine words end at `P+0x24`;
+   `0x483a9c`..`0x483aa7` then store `P+0x24` into the cursor and `0x483ac7`
+   reads through that same live `ecx`, so the two tag-gated words sit at `P+0x24`
+   and `P+0x28`. There is no skipped word in this routine (`P` = entry cursor,
+   tag `>= 0x418`; below the tag it is `0x28`).
+3. **A player run calls `0x4760c0`.** The `+0xd3`/`+0x9cc`/`+0x9c6` run behind
+   `0x475c86` is the *editor* arm and copies from the sibling record
+   `0x45c3a0` without touching the stream; the earlier step 9 mixed that arm into
+   the player order. `0x4760c0` instead reads, in order: a `0xd3` list (`+0x148`,
+   tag `>= 0x3ef`), a `0x9cc` list (`+0x150`, tag `>= 0x3f1`), a `0x9c6` list
+   (`+0x154`, tag `>= 0x446`), a `0x9d2` list (`+0x158`, tag `>= 0x491`), a
+   `0xd8` list (`+0x14c`, tag `>= 0x406`), three `0x9cc` lists (`+0x15c`,
+   `+0x160`, `+0x164`, tag `>= 0x43f`), then tag `>= 0x4a4` a word `+0x198` and
+   a text `+0x19c`, and tag `>= 0x4a5` a word `+0x1a4`.
+
+### The loaders those reads reach (vtable slot 2)
+
+| Class | `load` | Reads |
+| ---: | ---: | --- |
+| `0x9CC` | `0x484370` | two words |
+| `0x9CE` | `0x47DE60` | two words |
+| `0x9D2` | `0x4771C0` | three `0x9CC` lists |
+| `0xD8` | `0x47D7D0` | word, word, then tag `>= 0x41F` two words |
+| `0xD3` | `0x47D600` | one word; `0x483E60` (six words, then a tag `>= 0x4EC` word, contiguous); a `0x9C6` list; tag `>= 0x4CE` a `0x1FE` list |
+| `0x1FE` | `0x4828C0` | word, word, `0xC` bytes, `0xC` bytes, word, `0xC` bytes, word, then tag `>= 0x4D5` word = `0x3C` |
+| `0x1F4` | `0x489A20` | type word, `+0x5C` word, the type body, two words, a `0x1F5` list, a text, two words, the name, the description |
+| `0x194` | `0x482E00` | two words; an `0x48A800` block when the second is non-zero; a type sub-record (`0`/`1`: one word, `2`: `0x10` bytes + a tag word, `0x64`: a text); a word; a `0x9C6` list; a word; tag `>= 0x424` a word + a `0x9C6` list (+ `0x483F60` when its high half is set); tag `>= 0x40D` a word + a `0x9CE` list |
+
+`0x1F4` type `3` is two words and then (tag `>= 0x3F6`) a text and (tag
+`>= 0x469`) a text; the earlier table's "three words" was one word too many.
+
+### Measured on this copy
+
+| Offset | Fact |
+| --- | --- |
+| `0xB44` | the class-`0` record's `C` (index `0` at `0xB40`) |
+| `0xB54`, `0xBA4` | its `0x50`-byte block (the `-1` run `0xB70`..`0xBA0`) and its `0x28`-byte block |
+| `0xBEA` | `+0xe0`, at `2 (mod 4)` because of the `+0xe8` `u16` |
+| `0xC0A` | `+0x40` = `霧島　千代子` (`0x0E` bytes) |
+| `0xC1C` | `+0x44` = `闇の能力：能力の詳細は一切不明。` (`0x22` bytes) |
+| `0xC96` | the `0x483b50` flag, `0`; its eleven words run `0xC9A`..`0xCC6` |
+| `0xCC6` | `+0x134` = a `522`-byte script, `{ stateGuardNo:0,\r\nUnitCommandNoWait:['(挑発)',…` |
+| `0xED8` | the `0xd3` list = `2` records |
+| `0xF3C` | the `0x9cc` list = `20` records with sequential indices `0`..`19`, ending `0x1030` |
+
+The two texts at `0xC0A`/`0xC1C` and the script at `0xCC6` are the check: they
+decode as a name, a description and an object script, which a mispriced prefix
+cannot produce.
+
+### What stays open
+
+The walk now passes `0xCC6` and reaches the record's `0x1F4` list at `0x1054`
+(`2` records). Its first record is type `3`; the type-`3` text it reads is six
+bytes at `0x106C`, which leaves the cursor at `0x1076` (`2 mod 4`), the `0x1F5`
+list then counts at `0x1082`, and the walk stops on a non-zero `0x48A800` flags
+word (`0x100`) at `0x108E`. Whether that six-byte text is genuine or the `0x1F5`
+head before it is one advance too long is **not settled**, so record 1 still has
+no measured end and the `169`-record walk does not complete. `0x48A800`'s bit
+arms (`0x1F7`/`0x1F9`/`0x1FC`/`0x1FE` and the rest) remain unread, so the
+name-on-first-non-zero-flag refusal stands.
