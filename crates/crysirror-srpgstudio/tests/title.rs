@@ -1180,18 +1180,23 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // list is empty, so the entry's skill loop runs zero times), answers
             // the class's `getSkillReferenceList` -> `getTypeCount` (the class
             // record's `+0x58` list is empty on record 0, the class the enemy's
-            // `+0x54` id resolves to), and stops at the unit's
-            // `getTurnStateList`, the next arm of `_pushObjectSkill`
-            // (`ObjectType.STATE`): the port's unit wrapper does not declare
-            // that member yet. A run that stopped anywhere else did not reach
-            // the scene the newGame branch selects.
+            // `+0x54` id resolves to), answers the unit's `getTurnStateList` ->
+            // `getCount` (the record's `+0x24C` `0x271D` turn-state list is
+            // created empty by the initializer and the map walk never fills it,
+            // so `_pushObjectSkill`'s state loop runs zero times), and stops at
+            // the `ObjectType.TERRAIN` arm: `PosChecker.getTerrainFromPos`
+            // forwards to `session.getTerrainFromPos(x, y, true)`
+            // (`singleton\singleton-system.js:455`), a game-session member the
+            // port's session object does not declare. A run that stopped
+            // anywhere else did not reach the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             anyhow::ensure!(
-                stop.contains("unit does not declare \"getTurnStateList\""),
-                "the BATTLESETUP entry names the unit member it stops on: {first}"
+                stop.contains("game session does not declare \"getTerrainFromPos\""),
+                "the BATTLESETUP entry answers the unit's turn-state list and stops at the \
+                 session's terrain member: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1215,9 +1220,12 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
 /// (`getClass` -> `getParameterBonus` -> `getAssistValue`), the unit answers its
 /// `getSkillReferenceList` -> `getTypeCount` (the record's `+0x144` id list is
 /// empty, so `_pushSkillValue`'s loop runs zero times), the class answers the
-/// same member (the class record's `+0x58` id list is empty on record 0), and
-/// the entry stops at the unit's `getTurnStateList` — the `ObjectType.STATE` arm
-/// of `_pushObjectSkill`, a member the port's unit wrapper does not declare yet.
+/// same member (the class record's `+0x58` id list is empty on record 0), the
+/// unit answers `getTurnStateList` -> `getCount` (the record's `+0x24C`
+/// `0x271D` turn-state list is created empty and the map walk never fills it),
+/// and the entry stops at the `ObjectType.TERRAIN` arm: `PosChecker` forwards
+/// to `session.getTerrainFromPos(x, y, true)`, a game-session member the port
+/// does not declare yet.
 #[test]
 fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1301,14 +1309,19 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // (`0x428220`) counts the record's `+0x144` id list (empty on this enemy),
     // so the loop runs zero times. The `ObjectType.CLASS` arm then answers the
     // same member on the class object (the port serves the `+0x154` list over
-    // the class record's `+0x58` id list, which is empty on record 0), and the
-    // next arm, `ObjectType.STATE`, asks `unit.getTurnStateList()` — a member
-    // the port's unit wrapper does not declare — which is the stop. The record
-    // the stop belongs to is pinned by the diagnostics below.
+    // the class record's `+0x58` id list, which is empty on record 0), the
+    // `ObjectType.STATE` arm asks `unit.getTurnStateList()` and its `getCount`
+    // answers 0 (the record's `+0x24C` `0x271D` turn-state list is created
+    // empty by the initializer `0x474A60` and the map walk never fills it), so
+    // the state loop runs zero times, and the `ObjectType.TERRAIN` arm asks
+    // `PosChecker.getTerrainFromPos`, which forwards to
+    // `session.getTerrainFromPos(x, y, true)` — a game-session member the port
+    // does not declare — which is the stop. The record the stop belongs to is
+    // pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("unit does not declare \"getTurnStateList\""),
-        "the BATTLESETUP entry answers the unit's and the class's skill lists and stops at \
-         the unit's turn-state list: {first}"
+        stop.contains("game session does not declare \"getTerrainFromPos\""),
+        "the BATTLESETUP entry answers the unit's turn-state list and stops at the session's \
+         terrain member: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

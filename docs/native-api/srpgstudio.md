@@ -3555,3 +3555,176 @@ The wrapper identity is the RTTI chain `[vtable-4]` → complete object locator,
 The typelib tables are read with a small name-table walker: each record is
 `<tag u32><offset u32><length u8><kind u8><hash u16><name><descriptor>`, with
 `kind 0x38` for an interface and a `0x57` descriptor run after each member.
+
+## The turn-state list behind `IScriptUnit.getTurnStateList` (2026-12-09)
+
+Appended by the narrow probe for the battle-setup stop that followed the
+class object's `getSkillReferenceList`. Same copy (`game.exe` 1.316), same
+read-only static rule; addresses are virtual (image base `0x400000`).
+
+### The member
+
+`getTurnStateList` is the 79th `IScriptUnit` method in the typelib table at
+`0x14E044` and vtable slot 85 of `0x4DFB04`; its body is `0x42D320`:
+
+```
+0042D320  push ebp
+...
+0042D345  mov eax, [ebp + 8]        ; arg0: IScriptUnit wrapper
+0042D348  push 0x10
+0042D34A  mov eax, [eax + 4]        ; the class-0 element
+0042D34D  mov ebx, [eax + 0x24C]    ; the turn-state list
+0042D353  call 0x49ADC7             ; operator new(0x10)
+0042D358  mov edi, eax
+0042D367  lea ecx, [edi + 0xC]
+0042D36A  mov dword ptr [edi], 0x4DF424   ; CScriptDataList
+0042D370  mov dword ptr [edi + 8], 1
+0042D377  mov dword ptr [ecx], 0
+0042D37D  mov edx, [0x50323C]       ; the script engine
+0042D384  push 0x4E34EC              ; the list's script template
+0042D38C  call [esi + 0x18]
+0042D392  mov [edi + 4], ebx         ; the wrapper's payload cell
+0042D395  mov [eax], edi             ; arg1: out pointer
+```
+
+The body builds a fresh `CScriptDataList` (`0x10` bytes, vtable `0x4DF424`,
+`+4` = `[element+0x24C]`, `+8 = 1`, `+0xC = 0`) on every call; it does not
+answer a cached cell the way `getSkillReferenceList` answers `+0x1B4`.
+
+### The list at `+0x24C`
+
+The class-0 unit record is `0x320` bytes (`0x48C6A0`'s class-0 branch). Its
+initializer `0x474A60` creates every one of the record's lists with the tag
+factory `0x45D7C0`; the turn-state one is created empty here:
+
+```
+00474D8C  mov ecx, 0x271D            ; TURNSTATEDATA
+00474D97  call 0x45D7C0
+00474DA1  mov [esi + 0x24C], eax     ; +0x24C
+00474DA7  call 0x45D7C0              ; (0x9CC -> +0x250, 0x9C6 -> +0x254)
+```
+
+`0x45D7C0` allocates the generic 0x30-byte data list: `+0` = a function table
+whose first entry is `0x4966C0` (`mov ecx, [ecx+8]; jmp 0x48C6A0`, i.e. build
+a record of the list's tag class), `+4` = a sentinel record (`[+8] = -1`),
+`+8` = the tag, `+0xC = 1`. `0x48F120` is the stream reader that fills such a
+list (count word, then per record: `+8` from a word, then the class's body
+reader); it is the same routine the class-0 and class-1 lists use.
+
+The only stream fill of the unit's `+0x24C` list is `0x476310`, which reads
+tag `0x271D` into `+0x24C`, `0x9CC` into `+0x250` and `0x9C6` into `+0x254`.
+`0x476310` is called once, at `0x475F0E`, from inside the player-mode tail
+behind the gate at `0x475E58`:
+
+```
+00475E58  mov eax, [0x510554]       ; the engine's player/game object
+00475E5D  test eax, eax
+00475E5F  je 0x475FDF                ; skip the tail
+00475E65  cmp dword ptr [eax + 0x34], 0
+00475E69  je 0x475FDF
+...
+00475F0B  mov ecx, edi
+00475F0D  push ebx
+00475F0E  call 0x476310
+```
+
+The map walk this port implements prices the three list reads at
+`0x475E1A..0x475E50` and does not enter the gated tail, so every unit it
+builds carries the empty list the initializer created. `[0x510554]` is
+created by `0x45E2CD` with `+0x34 = 0`.
+
+The element class is `TURNSTATEDATA` (`0x271D`, `0x24` bytes, vtable
+`0x4E1638`). Its fields, from the factory `0x48C6A0` and the reader
+`0x48C0E0`:
+
+| Cell | Value |
+| --- | --- |
+| `+4` | next list node |
+| `+8` | list id |
+| `+0xC` | first serialized word |
+| `+0x10` | third word (default `1` below tag `0x48E`) |
+| `+0x14` | second word — the **state data id** the wrapper resolves |
+| `+0x18` | an object built from the `+0x1C` text (`0x46F8C0`) |
+| `+0x1C` | a text |
+| `+0x20` | the cached `CScriptTurnState` wrapper (binder `0x48C1B0`) |
+
+### `IScriptDataList`
+
+The typelib table at `0x155040` (`tag 0x396C`) declares `getData`,
+`getDataFromId`, `getCollectionData`, the `collectionIndex` property,
+`getCollectionDataFromId`, `getCount`, `exchangeUnit`, and the `dataSrc` /
+`dataDest` properties. The bodies on the `0x4DF424` vtable use the same
+slot rule as the other wrappers (interface method *i* = slot `7 + i`):
+
+- `getData(i)` (slot 7, `0x438920`): counts the nodes under `[list+4]+4`;
+  an index outside the count stores null in the out pointer (`0x43898F`).
+  In range it walks to node `i` and calls `0x438B50`, whose branch for class
+  `0x271D` answers `[node+0x20]` AddRef'd — the `CScriptTurnState` wrapper.
+- `getCount` (slot 11, `0x438EC0`): counts the same nodes.
+
+`0x438B50` covers the whole family of list element tags this data uses; the
+tag lives at `[list+8]`, not on the node.
+
+### The element wrapper and `getState`
+
+`0x48C1B0` builds the `CScriptTurnState` wrapper at `node+0x20`: `0x14`
+bytes, vtable `0x4E0270`, `+8` = the TURNSTATEDATA record, `+0xC = 1`, and a
+second object built over the record's `+0x1C` text through `0x46F8C0`.
+
+The typelib (`0x154F20`) names `setTurn`, `getRemovalCount`,
+`setRemovalCount`, `setLocked`, `locked` and `isLocked`, but the wrapper
+implements more than the table names. Retail's `_pushObjectSkill`
+(`singleton\singleton-skillcontrol.js:307`) calls `list.getData(i).getState()`,
+which is slot 11 (`0x43B5F0`):
+
+```
+0043B5F0  mov eax, [0x503270]
+0043B5F8  mov eax, [eax + 0x20C]    ; the class-5 (state) data list
+0043B60C  mov eax, [ebp + 8]        ; the wrapper
+0043B60F  mov eax, [eax + 8]        ; the record
+0043B612  mov eax, [eax + 0x14]     ; the state data id
+0043B615  cmp [ecx + 8], eax        ; find [node+8] == id
+...
+0043B635  mov esi, [ecx + 0x94]     ; the state record's script object
+```
+
+So the `ObjectType.STATE` arm resolves each turn-state entry's `+0x14` id in
+the class-5 data list at `[0x503270]+0x20C` (`base + 0x14`, the class the
+`0x494160` loader reads with tag 5) and answers that record's `+0x94`
+wrapper. The same id list is what the class-5 branch of `0x438B50` wraps as
+`[record+0x94]`, so the two paths agree.
+
+The neighbouring getters are the wrapper's own cells: slot 7 (`0x43B570`)
+answers `[record+0xC]`, slot 8 (`0x43B590`) writes it, slot 9 (`0x43B5B0`)
+answers `[record+0x10]`, slot 10 (`0x43B5D0`) writes it. Slot 12
+(`0x43B660`) is the larger member the table's `setTurn`-area names cover.
+
+### Measured on this copy
+
+The start map's enemy (record 63, `謎の化け物`) is built by the class-0
+initializer, so its `+0x24C` list is present and empty: `getCount` answers
+0 and `_pushObjectSkill`'s state loop never reaches `getData`. The retail
+run confirms it by continuing to the `ObjectType.TERRAIN` arm. The port
+answers `getTurnStateList` with a `CScriptDataList`-shaped object whose
+`getCount` is 0 and whose `getData(i)` is the native miss arm's null; the
+retained `PlaceUnit` has no turn-state entries to build
+(`SATD-srpgstudio-battle-setup` covers the unit-body debt).
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42D320 30 --bytes
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x474D8C 12
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x475E58 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C6A0 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48E24C 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C1B0 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x438920 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x438EC0 16
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x43B5F0 30
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x45D7C0 30
+python3 ~/.pc2android/analysis/residue/srpg_typelib.py 0x14E044 0x14F400
+```
+
+The typelib walker prints the `IScriptUnit` member order that fixes slot 85
+(`getTurnStateList`) and the `IScriptDataList` order at `0x155040`.

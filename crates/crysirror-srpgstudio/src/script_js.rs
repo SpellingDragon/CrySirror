@@ -2232,6 +2232,26 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
                 "srpgstudio: IScriptUnit.getSkillReferenceList: {error}"
             ))
         })?;
+    // `getTurnStateList` (`0x42D320`, slot 85): the body builds a fresh
+    // `CScriptDataList` (0x10 bytes, vtable `0x4DF424`) whose payload is
+    // `[element+0x24C]` — the unit record's `0x271D` (TURNSTATEDATA) list.
+    // The class-0 initializer `0x474A60` creates that list empty
+    // (`0x474D8C..0x474DA1`), and the only stream fill (`0x476310`) sits
+    // behind the player-mode gate at `0x475E58` (`[0x510554]` and its
+    // `+0x34`), the branch the map walk does not take (see
+    // [`crate::map_list::place`]). So every unit this port builds carries the
+    // empty list and `getCount` answers 0; `getData(i)` is the native miss
+    // arm's null (see [`turn_state_list`]).
+    let turn_states = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(turn_state_list),
+    )
+    .name(JsString::from("getTurnStateList"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getTurnStateList"), turn_states, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.getTurnStateList: {error}")))?;
     // `getClass` (`0x42C4C0`, slot 18) resolves the element's `+0x54` class id
     // in the base-data class list at `[0x503270]+0x1FC` (`[node+8]` id) and
     // answers the node (`+0x144` is the unlocated wrapper; the port answers the
@@ -2707,6 +2727,71 @@ fn skill_reference_list_get(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     declared_get("unit skill reference list", args, ctx)
+}
+
+/// The `IScriptDataList` object `unit.getTurnStateList()` answers.
+///
+/// `0x42D320` (`IScriptUnit` vtable slot 85) builds a fresh `CScriptDataList`
+/// (0x10 bytes, vtable `0x4DF424`) whose `+4` is `[element+0x24C]`, the unit
+/// record's native turn-state list:
+///
+/// - The list is a class-`0x271D` (`TURNSTATEDATA`, 0x24-byte records, vtable
+///   `0x4E1638`) list. The class-0 initializer `0x474A60` creates every one of
+///   the record's lists, and `0x474D8C..0x474DA1` creates this one empty.
+/// - The only stream fill is `0x476310` (`+0x24C` = tag `0x271D`, `+0x250` =
+///   `0x9CC`, `+0x254` = `0x9C6`), called at `0x475F0E` from inside the
+///   player-mode tail gated at `0x475E58` (`[0x510554]` non-null and
+///   `[+0x34]` non-zero). The port's map walk does not enter that branch
+///   (see [`crate::map_list`]), so every unit it builds carries the empty
+///   list and `getCount` (`CScriptDataList` slot 11, `0x438EC0`, which counts
+///   the nodes under `[list+4]`) answers 0.
+/// - `getData(i)` (`CScriptDataList` slot 7, `0x438920`) bounds `i` by that
+///   node count and stores null in the out pointer for an out-of-range index
+///   (`0x43898F`), which is every index here. A present entry would answer
+///   the `CScriptTurnState` wrapper cached at `node+0x20` (binder `0x48C1B0`,
+///   vtable `0x4E0270`); its `getState` (`0x43B5F0`, the wrapper's slot 11)
+///   resolves `[node+0x14]` in the class-5 (state) data list at
+///   `[0x503270]+0x20C` and answers that record's `+0x94` script object, the
+///   `ObjectType.STATE` arm's next read. The port retains no entry to build.
+///
+/// The typelib table (`0x155040`) also names `getDataFromId`,
+/// `getCollectionData`, `getCollectionDataFromId`, `exchangeUnit` and the two
+/// properties; no member of the retail path reaches them, so they stay
+/// undeclared and the `get` trap names them.
+fn turn_state_list(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let get_count = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx: &mut Context| {
+            Ok(JsValue::from(0.0))
+        }),
+    )
+    .name(JsString::from("getCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCount"), get_count, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptDataList.getCount: {error}")))?;
+    let get_data = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx: &mut Context| Ok(JsValue::null())),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getData"), get_data, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptDataList.getData: {error}")))?;
+    Ok(declared_object(object, turn_state_list_get, ctx))
+}
+
+/// The `get` trap of a unit turn-state list.
+fn turn_state_list_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("unit turn-state list", args, ctx)
 }
 
 /// The `get` trap of a session list object.

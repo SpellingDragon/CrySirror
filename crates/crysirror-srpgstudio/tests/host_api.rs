@@ -1865,6 +1865,28 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
     // An index past the retained elements is null, not an invented unit.
     let missing = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
     assert!(missing.is_null(), "getData(1) is null: {missing:?}");
+    // `getTurnStateList` (`0x42D320`, `IScriptUnit` vtable slot 85) wraps the
+    // unit record's `+0x24C` `0x271D` (TURNSTATEDATA) list in a fresh
+    // `CScriptDataList`. The class-0 initializer `0x474A60` creates the list
+    // empty and the map walk never enters the player-mode tail that fills it
+    // (`0x475E58` gate on `0x476310`), so `getCount` (`0x438EC0`) answers 0 and
+    // `getData(i)` (`0x438920`) is the native miss arm's null (`0x43898F`).
+    let states = call_script_method(element, "getTurnStateList", &[], &mut ctx)?;
+    let states = states.as_object().expect("a data-list object");
+    let state_count = call_script_method(states, "getCount", &[], &mut ctx)?;
+    assert_eq!(
+        state_count.as_number(),
+        Some(0.0),
+        "the turn-state list is the empty 0x271D list"
+    );
+    for index in [0.0, 1.0] {
+        let answer =
+            call_script_method(states, "getData", &[JsValue::from(index)], &mut ctx)?;
+        assert!(
+            answer.is_null(),
+            "getData({index}) is the native miss arm's null: {answer:?}"
+        );
+    }
     // The class object reads the element's `+0x54` id through the class list
     // at `[0x503270]+0x1FC`, which `root.getBaseData()` publishes. This
     // fixture builds a session over a map record only, so no base data was
