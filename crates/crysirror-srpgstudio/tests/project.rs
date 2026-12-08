@@ -301,12 +301,40 @@ fn srpg_project_config_real_copy_reports_fields() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The retail map list is addressed at the section's hand-off cursor: the count
-/// is measured, record 1 walks to its measured end `0x136C`, and the walk
-/// continues into record 2. Record 1 is the gate; a later stop may not pass
-/// silently, so it must name the construct it stopped at and carry its debt id.
+/// FNV-1a over one record's measured fields, in walk order.
+///
+/// The digest is the whole-list alignment pin: every record's index, size,
+/// region count, end offset and name enter it, so a port that drifts by one
+/// byte anywhere in the 169-record walk changes it. The expected value comes
+/// from the independent Python walk (`walk28.py` in
+/// `~/.pc2android/analysis/residue`, which reads the same decrypted section).
+fn map_record_digest(records: &[crysirror_srpgstudio::map_list::MapRecord]) -> u64 {
+    let mut hash: u64 = 0xCBF2_9CE4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x100_0000_01B3);
+        }
+    };
+    for record in records {
+        eat(&record.index.to_le_bytes());
+        eat(&record.width.to_le_bytes());
+        eat(&record.height.to_le_bytes());
+        eat(&record.regions.to_le_bytes());
+        eat(&(record.end as u64).to_le_bytes());
+        eat(record.name.as_bytes());
+        eat(&[0]);
+    }
+    hash
+}
+
+/// The retail map list is addressed at the section's hand-off cursor and walks
+/// all 169 records: every record's index, size, region count, name and end
+/// offset is the one the independent Python walk measures, the first record
+/// ends at `0x136C`, and the last ends at `0xB91FEE`. A stop would have to name
+/// the construct it stopped at and carry its debt id.
 #[test]
-fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
+fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
         println!("skipped: SRPG_CENSUS_GAME is not set (retail map list)");
         return Ok(());
@@ -316,18 +344,22 @@ fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
     println!("map_list_at={:#x}", list.at);
     println!("map_list_count={}", list.count);
     println!("map_list_walked={}", list.records.len());
-    for record in list.records.iter().take(4) {
+    let mut start = list.at + 4;
+    for (ordinal, record) in list.records.iter().enumerate() {
         println!(
-            "map_list_record=index {} {}x{} regions {} tile {} name {} end {:#x}",
+            "map_list_record={} at={:#x} end={:#x} index={} {}x{} n={} name={}",
+            ordinal + 1,
+            start,
+            record.end,
             record.index,
             record.width,
             record.height,
             record.regions,
-            record.tile_text,
-            record.name,
-            record.end
+            record.name
         );
+        start = record.end;
     }
+    println!("map_list_digest={:#018x}", map_record_digest(&list.records));
     println!("map_list_stop_at={:#x}", list.stop_at);
     println!(
         "map_list_stop={}",
@@ -340,14 +372,21 @@ fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
         list.at
     );
     anyhow::ensure!(list.count == 169, "the retail list declares 169 records");
-    // The core judgement: record 1 finishes, and every field is one the copy
-    // measures.
+    // The whole list, not a prefix: the walk finishes every declared record and
+    // reports no stop.
     anyhow::ensure!(
-        !list.records.is_empty(),
-        "record 1 walks: walked {} of {} records",
+        list.stop.is_none(),
+        "the walk stops at {:#x}: {}",
+        list.stop_at,
+        list.stop.as_deref().unwrap_or("-")
+    );
+    anyhow::ensure!(
+        list.records.len() == list.count as usize,
+        "the walk finishes {} of {} records",
         list.records.len(),
         list.count
     );
+    anyhow::ensure!(list.complete(), "the list reports complete");
     let first = &list.records[0];
     anyhow::ensure!(first.index == 149, "record 1's index is 149");
     anyhow::ensure!(
@@ -361,49 +400,59 @@ fn srpg_map_list_real_copy_walks_record_one() -> anyhow::Result<()> {
         "record 1 ends where the copy measures it: {:#x}",
         first.end
     );
-    // The walk continues past record 1. Record 2 is the boundary check the copy
-    // measures (`26x22`, tile text `南中学校前`, name `異星の守護者`); when the
-    // walk does not finish it, the stop has to say so instead of the test
-    // reading it as a pass.
-    match list.record_with_index(90) {
-        Some(second) => {
-            anyhow::ensure!(
-                (second.width, second.height) == (26, 22),
-                "record 2 is 26x22: {}x{}",
-                second.width,
-                second.height
-            );
-            anyhow::ensure!(
-                second.tile_text == "南中学校前",
-                "record 2's tile text is 南中学校前: {}",
-                second.tile_text
-            );
-            anyhow::ensure!(
-                second.name == "異星の守護者",
-                "record 2's name is 異星の守護者: {}",
-                second.name
-            );
-        }
-        None => {
-            let stop = list.stop.as_deref().unwrap_or("-");
-            anyhow::ensure!(
-                stop.contains("map record 2 of"),
-                "record 2 (index 90) is not walked, so the stop must name it: {stop}"
-            );
-        }
-    }
-    // A stop is allowed only when it names the record and carries its debt id:
-    // a walk that stops without either would answer records it did not measure.
-    if let Some(stop) = &list.stop {
-        anyhow::ensure!(
-            stop.contains(crysirror_srpgstudio::map_list::SATD_MAP_LIST),
-            "the stop carries its debt id: {stop}"
-        );
-        anyhow::ensure!(
-            stop.contains("map record "),
-            "the stop names the record it stopped in: {stop}"
-        );
-    }
+    // Record 2 is the first record whose tile text is set (`26x22`,
+    // `南中学校前`, `異星の守護者`), the boundary the earlier port stopped at.
+    let second = list
+        .record_with_index(90)
+        .expect("record 2 (index 90) walks");
+    anyhow::ensure!(
+        (second.width, second.height) == (26, 22),
+        "record 2 is 26x22: {}x{}",
+        second.width,
+        second.height
+    );
+    anyhow::ensure!(
+        second.tile_text == "南中学校前",
+        "record 2's tile text is 南中学校前: {}",
+        second.tile_text
+    );
+    anyhow::ensure!(
+        second.name == "異星の守護者",
+        "record 2's name is 異星の守護者: {}",
+        second.name
+    );
+    // The last record ends the list; the walk ends at the same offset.
+    let last = list.records.last().expect("records are non-empty");
+    anyhow::ensure!(last.index == 101, "record 169's index is 101");
+    anyhow::ensure!(
+        (last.width, last.height) == (27, 28),
+        "record 169 is 27x28: {}x{}",
+        last.width,
+        last.height
+    );
+    anyhow::ensure!(last.regions == 5, "record 169 carries 5 region pairs");
+    anyhow::ensure!(
+        last.name == "明日に架かる橋",
+        "record 169's name is 明日に架かる橋: {}",
+        last.name
+    );
+    anyhow::ensure!(
+        last.end == 0xB91FEE,
+        "record 169 ends where the copy measures it: {:#x}",
+        last.end
+    );
+    anyhow::ensure!(
+        list.stop_at == last.end,
+        "the walk ends at the last record's end {:#x}: {:#x}",
+        last.end,
+        list.stop_at
+    );
+    // Every record's measured fields, aligned against the Python walk.
+    anyhow::ensure!(
+        map_record_digest(&list.records) == 0x2715_7101_3E62_242E,
+        "the 169-record digest is the Python walk's: {:#018x}",
+        map_record_digest(&list.records)
+    );
     Ok(())
 }
 

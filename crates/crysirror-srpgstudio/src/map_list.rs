@@ -76,19 +76,30 @@
 //! (`+0x134` script), `0xED8` (`0xD3` list), `0xF3C` (`0x9CC` list) and `0x1344`
 //! (the record's end) for record 1's only placement record at `0xB40`.
 //!
-//! # What the walk still needs
+//! # The walk completes
 //!
-//! Record 1 (index `149`) ends at `0x136C`, which is a boundary and not a lucky
-//! stop: record 2 begins there (`90`, `26x22`, name `異星の守護者`). The walk
-//! continues into record 2 and stops at the first construct this port cannot
-//! price; [`MapList::stop`] names the class, the offset and the command type, and
-//! never reports a record it did not finish.
+//! The retail list declares 169 records and the walk finishes all of them,
+//! ending at `0xB91FEE`; the independent Python model
+//! (`~/.pc2android/analysis/residue/walk28.py`, reading the same decrypted
+//! section) walks the same 169 records and reports the same per-record index,
+//! size, region count, name and end offset. `tests/project.rs`
+//! `srpg_map_list_real_copy_walks_all_records` pins the first record (`0x136C`),
+//! record 2 (`0x987C`, `南中学校前`, `異星の守護者`), the last record
+//! (`0xB91FEE`, `明日に架かる橋`) and one FNV-1a digest over all 169 records'
+//! measured fields, so a port that drifts anywhere in the walk fails.
+//!
+//! The walk *retains* each record's header (`index`, size, region count), its
+//! two `+0x28C`/`+0x290` texts, the `+0x10`/`+0x14` words, name, description
+//! and the six sub-list counts. The bodies it walks — the placement records,
+//! events, pages and commands — are priced and discarded, so no sub-list
+//! element is addressable yet; that is what the remaining debt id covers.
 
 use anyhow::{Context, Result, bail};
 
 use crate::event::DataSection;
 
-/// Debt id: the map record classes this port still prices by table only.
+/// Debt id: the map record classes whose *bodies* this port prices but does
+/// not retain (the list itself, every record and every class, walks complete).
 pub const SATD_MAP_LIST: &str = "SATD-srpgstudio-map-list";
 
 /// The class of the map list (`0x494CF8`).
@@ -1965,12 +1976,12 @@ mod tests {
     #[test]
     fn an_oversized_region_count_fails_by_name() {
         let mut body = one_record("map", [0; 6], &[]);
-        body[16..20].copy_from_slice(&9u32.to_le_bytes()); // the region count
+        body[16..20].copy_from_slice(&(MAX_REGIONS + 1).to_le_bytes()); // the region count
         let section = section(&body);
         let list = decode(&section, 0x524).expect("the count is measured");
-        let text = list.stop.expect("nine regions do not fit 0x38 bytes");
+        let text = list.stop.expect("a count past the fixed field is refused");
         assert!(text.contains("region pairs"), "{text}");
-        assert!(text.contains("at most 7 fit"), "{text}");
+        assert!(text.contains(&format!("at most {MAX_REGIONS} fit")), "{text}");
     }
 
     /// A container tag below the editor gate is refused by name.

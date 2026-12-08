@@ -18,7 +18,12 @@
 /// The title scene type (`SceneType.TITLE`, `scene\scene-title.js`).
 pub const TITLE_SCENE: i32 = 0;
 
-/// The scene type that marks a running event command (native `0x0A`).
+/// The battle-setup scene type (`SceneType.BATTLESETUP`). `SceneController.newGame`
+/// (`0x438F80` → `0x416530`) resets the stack to this type on the start-map
+/// branch and runs `0x46EF50(3, -1)`.
+pub const BATTLE_SETUP_SCENE: i32 = 3;
+
+/// The event scene type that marks a running event command (native `0x0A`).
 pub const EVENT_SCENE: i32 = 0x0A;
 
 /// One record of the engine's scene stack.

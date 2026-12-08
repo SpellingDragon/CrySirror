@@ -1250,26 +1250,67 @@ fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyh
     // `+0x37C`: non-zero enters the rest scene (6) after setting the session
     // mode cell `+0x56FA8` to 2; zero prepares the start map (`0x418A50` →
     // `0x45A730`, project map list `+0xA0`) and enters scene 3 (BATTLESETUP).
-    // Neither chain is decoded, so each branch answers its own named stop.
+    // The rest branch answers its named stop; the map branch runs when the walk
+    // finished the record, and hands the install to the driver through
+    // `take_new_game_request`.
     let mut ctx = Context::default();
     let map_branch = crysirror_srpgstudio::script_js::scene_controller(
         0,
         crysirror_srpgstudio::script_js::NewGameStart {
             start_map: 1,
             rest_entry: 0,
-            ..Default::default()
+            start_map_walked: true,
+            map_count: 169,
+            map_walked: 169,
         },
         &mut ctx,
     )?;
     let object = map_branch.as_object().expect("the scene controller");
+    assert!(
+        !crysirror_srpgstudio::script_js::take_new_game_request(),
+        "no request is pending before the call"
+    );
+    let returned = call_script_method(object, "newGame", &[], &mut ctx)
+        .expect("the start-map branch runs: the walk finished the record");
+    assert!(
+        returned.is_undefined(),
+        "newGame answers undefined: {returned:?}"
+    );
+    assert!(
+        crysirror_srpgstudio::script_js::take_new_game_request(),
+        "the install and the scene-3 dispatch are the driver's work"
+    );
+    assert!(
+        !crysirror_srpgstudio::script_js::take_new_game_request(),
+        "the request is drained once"
+    );
+
+    // A walk that does not carry the id cannot install anything: the call names
+    // the lookup instead of pushing a scene this copy's engine never enters.
+    let missing = crysirror_srpgstudio::script_js::scene_controller(
+        0,
+        crysirror_srpgstudio::script_js::NewGameStart {
+            start_map: 1,
+            rest_entry: 0,
+            start_map_walked: false,
+            map_count: 169,
+            map_walked: 169,
+        },
+        &mut ctx,
+    )?;
+    let object = missing.as_object().expect("the scene controller");
     let error = call_script_method(object, "newGame", &[], &mut ctx)
-        .expect_err("the start-map preparation is not decoded");
+        .expect_err("the walk does not carry start map 1");
     let message = error.to_string();
     assert!(message.contains("start map 1"), "{message}");
-    assert!(message.contains("scene 3 (BATTLESETUP)"), "{message}");
+    assert!(message.contains("169 of 169"), "{message}");
     assert!(
-        message.contains("SATD-srpgstudio-scene-table"),
+        message.contains("SATD-srpgstudio-map-list"),
         "{message}"
+    );
+    assert!(
+        !crysirror_srpgstudio::script_js::take_new_game_request(),
+        "a refused call requests nothing"
     );
 
     let rest_branch = crysirror_srpgstudio::script_js::scene_controller(
@@ -1288,5 +1329,48 @@ fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyh
     assert!(message.contains("+0x37C is 0x7"), "{message}");
     assert!(message.contains("rest scene (6)"), "{message}");
     assert!(message.contains("+0x56FA8"), "{message}");
+    Ok(())
+}
+
+#[test]
+fn srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads() -> anyhow::Result<()> {
+    // `session.getCurrentMapInfo()` answers null before `newGame` installs a
+    // map (the stock `CurrentMap.prepareMap` null branch), and after the
+    // install it answers the map-info object: every member fails by name,
+    // because the `0x320`-byte map object's script interface is not decoded.
+    // The message names the record and the BATTLESETUP first frame's reads.
+    let mut ctx = Context::default();
+    let value =
+        crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
+    assert!(map.is_null(), "no map is installed yet: {map:?}");
+
+    let record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 20,
+        height: 15,
+        regions: 5,
+        tile_text: String::new(),
+        tile_note: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "新規マップ".to_string(),
+        description: String::new(),
+        sub_lists: [3, 3, 1, 0, 0, 2],
+        end: 0x136C,
+    };
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
+    let map = map.as_object().expect("the installed map answers an object");
+    let error = call_script_method(map, "getMapWidth", &[], &mut ctx)
+        .expect_err("the map object's interface is not decoded");
+    let message = error.to_string();
+    assert!(message.contains("IScriptMapInfo.getMapWidth"), "{message}");
+    assert!(message.contains("record index 1"), "{message}");
+    assert!(message.contains("20x15"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-scene-table"), "{message}");
+    assert!(message.contains("BATTLESETUP"), "{message}");
     Ok(())
 }

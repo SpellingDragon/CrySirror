@@ -1824,7 +1824,9 @@ shop; only `_isScreenDisplayable` is on this path.
 
 - The map record table (`getMapList`, project `+0xA0`) and the preparation
   chain `0x480260`/`0x480370`/`0x47F270`/`0x418E00`
-  (`SATD-srpgstudio-scene-table`).
+  (`SATD-srpgstudio-scene-table`). **Corrected:** the record table walks 169 of
+  169 records and `newGame` installs start map `1` (§"The 169-record walk and the
+  start-map install"); the preparation chain's caches stay open.
 - The rest-scene branch (`+0x56FA8` = 2) and the rest-area tables RestScene
   reads.
 - The point-shop blobs' element conversion, the layout wrapper and
@@ -1925,7 +1927,7 @@ grammar scan reached them while the list at the block's start was unread.
 | List offset | `0x14` (`DataSection::cursor()`) |
 | Declared count | **169** |
 | Record 1 | index `149`, `20x15`, region count `5`, name `新規マップ`, empty description, sub-lists `3/0/0/1/0/2` |
-| Walk reached | `0` records: record 1's six lists end at `0xA9E` and its tail (`0x47FEDC`) is unread |
+| Walk reached | `0` records: record 1's six lists end at `0xA9E` and its tail (`0x47FEDC`) is unread — **corrected: 169 of 169**, ending `0xB91FEE` (§"The 169-record walk and the start-map install" below) |
 
 Record 1's own fields decode exactly through the `0x47FA80` order above; its two
 `20*15*4` cell arrays occupy `0xAC..0xA0C`, both `+0x28C`/`+0x290` texts are
@@ -2492,3 +2494,107 @@ and the remaining command spans (`0x44C`..`0x44F`, `0x4B0`..`0x4B3`,
 `0x5DC`..`0x5E0`, `0x640`..`0x648`, `0x6A5`, `0x708`) are what the rest of the
 169 records still need, and behind them the map preparation chain
 `0x480260`/`0x480370`/`0x47F270`/`0x418E00` (`SATD-srpgstudio-map-list`).
+**Corrected:** those spans are priced and the walk completes 169 of 169
+(§"The 169-record walk and the start-map install").
+
+## The 169-record walk and the start-map install
+
+Appended by the map-list completion leaf. Same copy (`game.exe` 1.316), same
+read-only static rule. Addresses are virtual addresses (image base `0x400000`).
+This section closes the record-table debt the previous two sections left open
+and records the first scene the title's Enter hands over to.
+
+### The walk completes, and the alignment is a digest
+
+`src/map_list.rs` walks all 169 records the list declares and ends at
+`0xB91FEE`. The independent model (`walk28.py`, `~/.pc2android/analysis/residue`,
+reading the same decrypted section with its own grammar) reports the same 169
+records: identical start, end, `+8` index, width, height, region count and name
+for every record, so the port's per-class ends are the model's and not a
+coincidence of one record. The command and list spans the earlier leaves left
+open (`0x44C`..`0x44F`, `0x4B0`..`0x4B3`, `0x5DC`..`0x5E0`, `0x640`..`0x648`,
+`0x6A5`, `0x708`, the `0x1F8`/`0x1F9`/`0x1FC`/`0x1FD`/`0x1FF` and `0xD5`
+classes) are priced in that completion: each record's end is one the grammar
+predicts from the record before it.
+
+`tests/project.rs` `srpg_map_list_real_copy_walks_all_records` pins the whole
+list with one FNV-1a digest over `(index, width, height, region count, end,
+name)` in walk order — `0x271571013E62242E` — plus record 1 (`0x136C`), record 2
+(`0x987C`, `南中学校前`, `異星の守護者`), the last record (`0xB91FEE`,
+`明日に架かる橋`) and the list's own end. A port that drifts by one byte
+anywhere in the 169 records changes the digest.
+
+The walk *retains* each record's header, its two `+0x28C`/`+0x290` texts, the
+`+0x10`/`+0x14` words, name, description and the six sub-list counts. The
+bodies it walks — placement records, events, pages, commands — are priced and
+discarded, so `SATD-srpgstudio-map-list` now covers that retention gap only,
+not the walk.
+
+### `newGame` runs the start-map branch
+
+1. Project `+0x37C` is `0`, so `0x416530` takes the map branch: `0x418A50` →
+   `0x45A730` looks project `+0x374` (`1`) up in the project map list at
+   `+0xA0`, and the walked table answers record 63 — `+8` index `1`, `25x18`,
+   region count `0`, name `OP`, sub-lists `4/4/1/1/0/0`, end `0x4587AC`.
+2. `0x47F270` builds the `0x320`-byte map object and `0x418E00` installs it.
+   The port stores the record at `Session::installed_map`: the cells
+   `+0x3C`/`+0x40` receive the record's third and fourth sub-list containers
+   (`+0x228`/`+0x230`), whose counts are the walk's `sub_lists[3]`/`sub_lists[4]`
+   — the elements inside them are walked but not retained.
+3. The stack resets with top **3** (`0x449B60`, count 1) and `0x46EF50(3, -1)`
+   runs `ScriptCall_Enter(3, -1)` — `SceneType.BATTLESETUP`. The native call
+   happens inside the title's `ScriptCall_Move`, which a JS native cannot
+   re-enter; the driver drains the request right after the frame's `Move`, and
+   the two draw layers of that same frame read the reset record
+   (`0x404CD7`/`0x404E24` each read the stack).
+
+`SceneController.newGame` therefore answers `undefined` on this branch instead
+of a refusal; the rest branch (`+0x37C` non-zero) and a map id the walk does not
+carry still fail by name.
+
+### The stop: the map object's script interface
+
+`ScriptCall_Enter(3, -1)` → `SceneManager.enterSceneManagerCycle(3)` →
+`BattleSetupScene.setSceneData` → `SceneManager.resetCurrentMap` →
+`session.getCurrentMapInfo()` → `CurrentMap.prepareMap` →
+`mapInfo.getMapWidth()`. The map object's script interface is not decoded, so
+the port answers a map-info object whose every member fails by name. The tables
+that stop the BATTLESETUP first frame, named:
+
+| Table | Evidence | Members the frame reads |
+| --- | --- | --- |
+| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the interface's implementation addresses are unread | `getMapWidth`/`getMapHeight` (`singleton\singleton-currentmap.js:12/13`), `isBattleSetupScreenDisplayable`, `isMapScroll` (`scene\scene-battlesetup.js`), `getId`, `getName`, `getShopDataList`, `getLocalSwitchTable`, `getSortieMaxCount` (other unit call sites) |
+| The session's unit and player tables | the session object `0x426660` (interface built at `0x409F3F`); the record loader behind its members is unread | `joinGuestUnit`, `getOpeningEventList`, `setStartEndType`, `PlayerList`/`SortieSetting` |
+| The map chip graphics and the map layer's preparation | `MapLayer.prepareMapLayer` → `MouseControl.prepareMouseControl` → `_checkMapBoundaryValue` | the map chip asset set and the map layer's boundary tables |
+
+Behind them the map preparation chain `0x480260`/`0x480370` (the record's
+lazy `+0x30C`/`+0x308` caches `0x45A730` builds) stays unread.
+
+### Behaviour evidence
+
+- Retail: `srpg_map_list_real_copy_walks_all_records` — `map_list_count=169`,
+  `map_list_walked=169`, `map_list_stop=-`, last record `0xB91FEE`, digest
+  `0x271571013E62242E`.
+- Retail: `srpg_title_real_copy_enter_draws_the_transition_fill` keeps
+  `title_enter_frames=91` and the 26-step fill ramp (`[0, 10, …, 250]`); its
+  first stop line moves from the `newGame` refusal to:
+
+  ```
+  I/O: srpgstudio: ScriptCall_Enter failed: ... srpgstudio: IScriptMapInfo.getMapWidth
+  is Open (SATD-srpgstudio-scene-table); the installed start map is record index 1
+  (25x18, name "OP", ...) ...
+  ```
+
+  and the test asserts the `ScriptCall_Enter` stage and that member name.
+- Synthetic: `tests/host_api.rs` `srpg_scene_controller_new_game_names_the_branch_the_project_selects`
+  (the map branch answers `undefined` and requests the install; the missing-id
+  branch names `169 of 169` and the map-list debt; the rest branch keeps its
+  named refusal) and `srpg_session_map_info_names_the_interface_the_battlesetup_frame_reads`
+  (`getCurrentMapInfo` is null before the install and names `IScriptMapInfo`
+  after it).
+
+### What stays open
+
+The map object's script interface, the session's unit/player tables, the map
+chip graphics, the map-preparation caches and the rest-scene branch
+(`SATD-srpgstudio-scene-table`).

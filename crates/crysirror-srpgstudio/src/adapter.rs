@@ -276,6 +276,13 @@ struct Session {
     /// class `0x190`), or the reason its walk stopped; `None` until the data
     /// section is read.
     map_list: Option<std::result::Result<crate::map_list::MapList, String>>,
+    /// `[0x502FB4]+0x250+0x3C`/`+0x40`: the map record `SceneController.newGame`
+    /// found through `0x45A730` and `0x418E00` installed, `None` before that
+    /// install. The native cells receive the record's third and fourth
+    /// sub-list containers; the port keeps the record's identity and counts
+    /// (`MapRecord::sub_lists`), and `session.getCurrentMapInfo` answers a
+    /// map-info object that names every member rather than a guessed field.
+    installed_map: Option<crate::map_list::MapRecord>,
     /// `[0x502FB4]+0x4F20C`: the event exit code.
     exit_code: i32,
     /// `[0x502FB4]+0x56F8C -> +0xA4`: the event background state.
@@ -321,6 +328,7 @@ impl Session {
             project_ui: None,
             project_graphics: None,
             map_list: None,
+            installed_map: None,
             exit_code: 0,
             background: 0,
             chain_slots: 0,
@@ -934,10 +942,14 @@ impl SrpgVm {
 
     /// Run one frame: `Move`, then the two scene draw layers, then the commit.
     ///
-    /// Returns whether the frame changed the committed visual set. The event
-    /// layer (`0x404E4A`) is the third draw of the native order; this leaf does
-    /// not drive event commands in `present` (the command machine stays with
-    /// 06.9's direct tests), so no event layer is drawn here.
+    /// Returns whether the frame changed the committed visual set. The two
+    /// layer numbers read the scene stack themselves (`0x404CD7`/`0x404E24`
+    /// each read the record), so a scene change the move performed — the one
+    /// `SceneController.newGame` performs — is what the draw layers of the same
+    /// frame see. The event layer (`0x404E4A`) is the third draw of the native
+    /// order; this leaf does not drive event commands in `present` (the
+    /// command machine stays with 06.9's direct tests), so no event layer is
+    /// drawn here.
     fn scene_frame(&mut self, host: &mut dyn HostServices) -> Result<bool> {
         let (scene_type, command_type) = {
             let session = self.session.borrow();
@@ -954,13 +966,73 @@ impl SrpgVm {
         }
         self.draw.borrow_mut().begin_frame();
         self.run_hook(host, "Move", &[scene_type, command_type])?;
-        self.run_hook(host, "Draw", &[scene_type, 0, -1])?;
-        self.run_hook(host, "Draw", &[scene_type, 1, command_type])?;
+        // `SceneController.newGame` resets the stack and dispatches
+        // `0x46EF50(3, -1)` from inside `ScriptCall_Move`. A JS native cannot
+        // re-enter the hook runner, so the driver drains the request here; the
+        // draw layers then read the reset stack, which is where the natives'
+        // record read sits relative to the move (`0x404C60`).
+        self.drain_new_game(host)?;
+        let (draw_scene, draw_command) = {
+            let session = self.session.borrow();
+            scene::frame_target(&session.scenes)
+                .context("srpgstudio: the draw layers run with an empty scene stack")?
+        };
+        self.run_hook(host, "Draw", &[draw_scene, 0, -1])?;
+        self.run_hook(host, "Draw", &[draw_scene, 1, draw_command])?;
         let changed = self.draw.borrow_mut().commit(host, self.client)?;
         log::debug!(
             "srpgstudio: frame for scene {scene_type} (command {command_type}) committed {changed}"
         );
         Ok(changed)
+    }
+
+    /// `SceneController.newGame`'s start-map branch: `0x418A50`'s lookup in the
+    /// project map list (`0x45A730`), the install (`0x418E00`), the stack reset
+    /// with top 3 (`0x449B60`, count 1) and `0x46EF50(3, -1)`
+    /// (`SceneType.BATTLESETUP`).
+    ///
+    /// The native order installs the map before it pushes the scene; a map id
+    /// the walk does not carry has no record to install, so the call fails by
+    /// name instead of presenting a scene this copy's engine never enters.
+    /// [`Session::installed_map`] is the cells `+0x3C`/`+0x40` the ctor's
+    /// `+0x228`/`+0x230` copies fill; the map object's own script interface is
+    /// not decoded, so the scene's first member read names it
+    /// (`src/script_js.rs` `map_info_get`).
+    fn drain_new_game(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if !crate::script_js::take_new_game_request() {
+            return Ok(());
+        }
+        let start_map = self.session.borrow().project_config()?.tail_words[2];
+        let record = {
+            let session = self.session.borrow();
+            match session.map_list.as_ref() {
+                Some(Ok(list)) => list.record_with_index(start_map).cloned(),
+                _ => None,
+            }
+        };
+        let record = match record {
+            Some(record) => record,
+            None => bail!(
+                "srpgstudio: SceneController.newGame prepares start map {start_map}, but the \
+                 project map list carries no record with that +8 index; the install cannot run \
+                 ({})",
+                crate::map_list::SATD_MAP_LIST
+            ),
+        };
+        log::info!(
+            "srpgstudio: newGame installed start map {start_map} (record {}, {}x{}, {:?}); the \
+             scene stack resets to SceneType.BATTLESETUP and 0x46EF50(3, -1) enters it",
+            record.index,
+            record.width,
+            record.height,
+            record.name
+        );
+        {
+            let mut session = self.session.borrow_mut();
+            session.installed_map = Some(record);
+            scene::change_scene(&mut session.scenes, scene::BATTLE_SETUP_SCENE);
+        }
+        self.run_hook(host, "Enter", &[scene::BATTLE_SETUP_SCENE, -1])
     }
 
     /// Call one `ScriptCall_*` hook under its declared argument shape.
@@ -1367,7 +1439,9 @@ impl RootSurface {
     ///
     /// The handler copies the session interface constructed at start-up
     /// (`0x409F3F`, wrapper vtable `0x4DEB70`) with `AddRef`. The port holds
-    /// that object with no map: `root.openMap` answers false, so the demo entry
+    /// the map `SceneController.newGame` installed (if any) and hands it to the
+    /// session object, whose `getCurrentMapInfo` answers it; with no map the
+    /// member answers null, `root.openMap` answers false, so the demo entry
     /// degrades to `NotEnter` and the map layer draws nothing
     /// (`SATD-srpgstudio-map-scene`).
     fn current_session(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
@@ -1378,7 +1452,8 @@ impl RootSurface {
             "srpgstudio: root.getCurrentSession is {:?}, not Handled",
             row.status
         );
-        crate::script_js::game_session(ctx)
+        let installed = self.session.borrow().installed_map.clone();
+        crate::script_js::game_session(installed.as_ref(), ctx)
     }
 
     /// `root.getMaterialManager()`: the material manager object (`0x426620`).

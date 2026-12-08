@@ -1036,6 +1036,12 @@ function ScriptCall_Draw(sceneType, layerNumber, commandType) {
 /// every frame. The test pins that the solid range reaches the host through
 /// the shared sprite path on the retail copy and records where the path stops
 /// after it (a named stop is reported, never silently green).
+///
+/// The default entry's action calls `SceneController.newGame`, which installs
+/// start map `1` and enters `SceneType.BATTLESETUP`; that scene's first frame
+/// reads the map object's script interface, which is not decoded, so the run
+/// has to name that interface instead of drawing a battle-setup frame from
+/// invented fields.
 #[test]
 fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
@@ -1158,6 +1164,19 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             anyhow::ensure!(
                 !stop.contains("not a callable function"),
                 "the retail path stopped on an unattributed member lookup: {stop}"
+            );
+            // The stop sits inside `ScriptCall_Enter` for scene 3: `newGame`
+            // installed the start map and the reset stack entered BATTLESETUP,
+            // whose first frame reads the map object's interface. A run that
+            // stopped anywhere else did not reach the scene the newGame branch
+            // selects.
+            anyhow::ensure!(
+                stop.contains("ScriptCall_Enter"),
+                "the stop is the BATTLESETUP entry, not a later frame: {first}"
+            );
+            anyhow::ensure!(
+                stop.contains("IScriptMapInfo.getMapWidth"),
+                "the BATTLESETUP first frame names the map interface it misses: {first}"
             );
         }
         None => println!("title_stop=none"),

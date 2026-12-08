@@ -1850,13 +1850,21 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
 /// wrapper vtable `0x4DEB70`); the stock `SetupControl.setup` reaches the
 /// session through `MapLayer.prepareMapLayer` → `UnitRangePanel.initialize`,
 /// which asks it for a map simulator, so a session object exists before a map
-/// does. The port holds no map (`root.openMap` answers false, so the demo entry
-/// degrades to `NotEnter`): [`Self::map`] is empty, and the map draw members
-/// answer no operation because there is no map set to draw. The scroll,
-/// turn and unit members of the interface belong to the map scene the port
-/// does not step ([`crate::adapter`] `SATD-srpgstudio-map-scene`), so they are
-/// not declared and fail through the object's `get` trap by name.
-pub fn game_session(ctx: &mut Context) -> Result<JsValue> {
+/// does. `installed` is the record `SceneController.newGame` put into
+/// `session+0x250+0x3C`/`+0x40` (`0x418A50`, `0x418E00`); before that install
+/// `getCurrentMapInfo` answers null and the stock `CurrentMap.prepareMap` null
+/// branch applies (the demo entry degrades to `NotEnter`). After it, the member
+/// answers a map-info object whose every member fails by name: the map
+/// object's script interface is not decoded, and the BATTLESETUP first frame
+/// is where that shows. The scroll, turn and unit members of the session
+/// belong to the map scene the port does not step ([`crate::adapter`]
+/// `SATD-srpgstudio-map-scene`), so they are not declared and fail through the
+/// object's `get` trap by name.
+pub fn game_session(
+    installed: Option<&crate::map_list::MapRecord>,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    INSTALLED_MAP.with(|slot| *slot.borrow_mut() = installed.cloned());
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let simulator = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -1908,10 +1916,65 @@ fn game_session_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> 
     declared_get("game session", args, ctx)
 }
 
-/// `session.getCurrentMapInfo()`: no map is open, so the stock null branch
-/// applies (`CurrentMap.prepareMap` guards on it).
-fn session_current_map_info(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::null())
+thread_local! {
+    /// The map record `SceneController.newGame` installed, published by
+    /// [`game_session`] so the map-info members can name it in their refusal.
+    static INSTALLED_MAP: RefCell<Option<crate::map_list::MapRecord>> = const { RefCell::new(None) };
+}
+
+/// `session.getCurrentMapInfo()`: the installed map's info object, or null
+/// before `newGame` installed one (the stock `CurrentMap.prepareMap` null
+/// branch).
+///
+/// The object answers no member: the map object `0x418A50` allocates and
+/// `0x418E00` installs is the `0x320`-byte class-`0x190` record with vtable
+/// `0x4E1350`, and none of its script members is decoded — the stock unit call
+/// sites are the only measured member names. Every read fails by name and
+/// lists the BATTLESETUP first frame's missing tables instead of answering a
+/// zero or a guessed field.
+fn session_current_map_info(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let installed = INSTALLED_MAP.with(|slot| slot.borrow().is_some());
+    if !installed {
+        return Ok(JsValue::null());
+    }
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    Ok(declared_object(object, map_info_get, ctx))
+}
+
+/// The `get` trap of the map-info object: every member fails by name.
+fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let target = args.first().and_then(JsValue::as_object).ok_or_else(|| {
+        JsNativeError::typ().with_message("srpgstudio: IScriptMapInfo target is not an object")
+    })?;
+    let key = args.get(1).cloned().unwrap_or_else(JsValue::undefined);
+    if let Some(symbol) = key.as_symbol() {
+        return target.get(symbol.clone(), ctx);
+    }
+    let name = key.to_string(ctx)?.to_std_string_escaped();
+    let facts = INSTALLED_MAP.with(|slot| slot.borrow().clone());
+    let record = match facts {
+        Some(record) => format!(
+            "record index {} ({}x{}, name {:?}, region count {}, sub-lists {:?}, end {:#x})",
+            record.index,
+            record.width,
+            record.height,
+            record.name,
+            record.regions,
+            record.sub_lists,
+            record.end
+        ),
+        None => "no record".to_string(),
+    };
+    Err(js_err(format!(
+        "srpgstudio: IScriptMapInfo.{name} is Open (SATD-srpgstudio-scene-table); the installed \
+         start map is {record}, and the map object 0x418A50 builds and 0x418E00 installs \
+         (0x320 bytes, class 0x190, vtable 0x4E1350) has no decoded script member. The \
+         SceneType.BATTLESETUP first frame reads getMapWidth/getMapHeight \
+         (singleton\\singleton-currentmap.js:12/13), isBattleSetupScreenDisplayable and \
+         isMapScroll (scene\\scene-battlesetup.js); the session's unit/player tables \
+         (joinGuestUnit, getOpeningEventList), the map chip graphics and the map object's \
+         own tables stay unread (docs/native-api/srpgstudio.md, crate::map_list)"
+    )))
 }
 
 /// `session.createMapSimulator()`: a simulators state object.
@@ -2524,12 +2587,13 @@ pub fn scene_controller(
     // sets `+0x56FA8` to 2 and enters the rest scene (6) when project `+0x37C`
     // is non-zero, or prepares the start map (`0x418A50` → `0x45A730` looks the
     // map id up in the project map list at `+0xA0`, then `0x418E00` installs
-    // the map) and enters scene 3 (BATTLESETUP). Neither branch can run here:
-    // the map record table and the rest-area tables are not decoded, so the
-    // member answers the branch this copy's data selects, by name
-    // (`SATD-srpgstudio-scene-table`). The store into `+0x56FA4` is not
-    // modelled: every decoded reader of that cell is in the chain below the
-    // stop.
+    // the map) and enters scene 3 (BATTLESETUP). The rest branch refuses by
+    // name (`SATD-srpgstudio-scene-table`): the rest-area tables are not
+    // decoded. The map branch runs when the walk finished the record the id
+    // names; the install and the `0x46EF50(3, -1)` dispatch are the frame
+    // driver's work ([`take_new_game_request`]), because the native call
+    // re-enters the hook runner from inside `ScriptCall_Move` and the port
+    // cannot re-enter it from a JS native.
     let new_game = FunctionObjectBuilder::new(
         ctx.realm(),
         NativeFunction::from_copy_closure_with_captures(
@@ -2538,9 +2602,15 @@ pub fn scene_controller(
                     .to_string(ctx)
                     .map_err(|error| js_err(format!("SceneController.newGame: {error}")))?
                     .to_std_string_escaped();
+                if message.is_empty() {
+                    NEW_GAME_REQUESTED.with(|slot| slot.set(true));
+                    return Ok(JsValue::undefined());
+                }
                 Err(js_err(message))
             },
-            JsValue::from(JsString::from(new_game_refusal(start))),
+            JsValue::from(JsString::from(
+                new_game_refusal(start).unwrap_or_default(),
+            )),
         ),
     )
     .name(JsString::from("newGame"))
@@ -2624,29 +2694,22 @@ fn initialize_meta_session(base: &JsValue, args: &[JsValue], ctx: &mut Context) 
 }
 
 /// The named stop `SceneController.newGame` answers for the branch this copy's
-/// project data selects.
-fn new_game_refusal(start: NewGameStart) -> String {
+/// project data selects, or `None` when the handler runs: the start map's
+/// record is among the walked project map list, so `0x418A50` finds it and
+/// `0x418E00` installs it ([`take_new_game_request`] hands that to the driver).
+fn new_game_refusal(start: NewGameStart) -> Option<String> {
     if start.rest_entry != 0 {
-        format!(
+        Some(format!(
             "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
              copy's project +0x37C is {:#x}, so 0x416530 sets the session mode cell +0x56FA8 to \
              2 and enters the rest scene (6); the rest-area tables RestScene reads are not \
              decoded (docs/native-api/srpgstudio.md)",
             start.rest_entry
-        )
+        ))
     } else if start.start_map_walked {
-        format!(
-            "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
-             copy's project +0x37C is 0, so 0x416530 prepares start map {}: 0x45A730 found the \
-             record's +8 in the project map list at +0xA0, 0x47F270 builds the 0x320-byte map \
-             object and 0x418E00 would install it, and the scene stack resets with top 3 before \
-             0x46EF50(3, -1) enters SceneType.BATTLESETUP; the install itself (the session cells \
-             +0x3C/+0x40 and the BATTLESETUP scene's first frame) is not decoded \
-             (crate::map_list)",
-            start.start_map
-        )
+        None
     } else {
-        format!(
+        Some(format!(
             "srpgstudio: SceneController.newGame is Open (SATD-srpgstudio-scene-table); this \
              copy's project +0x37C is 0, so 0x416530 prepares start map {} (0x418A50 -> 0x45A730 \
              compares each record's +8 in the project map list at +0xA0, then 0x47F270 builds the \
@@ -2658,8 +2721,24 @@ fn new_game_refusal(start: NewGameStart) -> String {
             start.map_count,
             start.start_map,
             crate::map_list::SATD_MAP_LIST
-        )
+        ))
     }
+}
+
+thread_local! {
+    /// Set by `SceneController.newGame` when the handler runs: the start-map
+    /// lookup, the install and the `0x46EF50(3, -1)` dispatch follow, and they
+    /// are the frame driver's work — the native call re-enters the hook runner
+    /// from inside `ScriptCall_Move`, which a JS native cannot do. The driver
+    /// drains it right after the frame's `Move`, before the draw layers, which
+    /// is where the native reset lands relative to `0x404C60`.
+    static NEW_GAME_REQUESTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Take `SceneController.newGame`'s request, if the handler ran since the last
+/// drain.
+pub fn take_new_game_request() -> bool {
+    NEW_GAME_REQUESTED.with(|slot| slot.replace(false))
 }
 
 /// `root.getConfigInfo()`: the `IScriptConfigInfo` object.
