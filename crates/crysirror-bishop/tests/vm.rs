@@ -6182,6 +6182,9 @@ fn bishop_rewritten_save_corrupt_is_refused_by_name() {
     let mut wrong_variables = decode_session(&good).expect("the good payload decodes");
     wrong_variables.machine.variables.pop();
     let wrong_variables = encode_session(&wrong_variables).expect("the envelope re-encodes");
+    let mut wrong_cursor = decode_session(&good).expect("the good payload decodes");
+    wrong_cursor.title_cursor = MENU.len();
+    let wrong_cursor = encode_session(&wrong_cursor).expect("the envelope re-encodes");
 
     let cases = [
         ("truncated", good[..good.len() - 1].to_vec(), "payload length"),
@@ -6190,6 +6193,7 @@ fn bishop_rewritten_save_corrupt_is_refused_by_name() {
         ("checksum", wrong_checksum, "checksum"),
         ("payload", wrong_payload, "payload"),
         ("variables", wrong_variables, "script variables"),
+        ("cursor", wrong_cursor, "title selection"),
     ];
     let pc = vm.machine().pc();
     let label = vm.machine().current_label();

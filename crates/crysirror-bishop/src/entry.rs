@@ -229,6 +229,17 @@ impl SceneManager {
             "Bishop rewritten save carries a Game scene without the Game-scene execution policy; \
              the snapshot is inconsistent (SATD-bishop-save)"
         );
+        // The title selection is validated here, before the machine restore:
+        // `TitleMenu::set_cursor` would otherwise be the first fallible step
+        // after the session was already replaced (fail-closed: a refused save
+        // changes nothing).
+        ensure!(
+            snapshot.title_cursor < crate::title_scene::MENU.len(),
+            "Bishop rewritten save title selection {} is outside the {}-item title menu \
+             (SATD-bishop-save)",
+            snapshot.title_cursor,
+            crate::title_scene::MENU.len()
+        );
         machine.restore_session_state(&snapshot.machine)?;
         self.menu.set_cursor(snapshot.title_cursor)?;
         self.scene = Scene::Game;
