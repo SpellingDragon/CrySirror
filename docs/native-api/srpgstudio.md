@@ -2671,8 +2671,11 @@ layer 1 per frame. For scene 3 the first frame's whole drawing is:
 `BattleSetupScene.setSceneData` calls `SceneManager.setEffectAllRange(true)`
 before any of this, which is `root.getScreenEffect().setAlpha(255)` +
 `.setRange(EffectRangeType.ALL)` (`executive\executive-scenemanager.js:135`).
-The port stores both and draws nothing, so even a completed entry would commit
-an empty visual set (`DrawState::commit` → no command → `WaitForInput`).
+The port stores both and draws nothing. The frame's other calls draw from state
+the port does not carry (the marking panel, the range panel and the chip light
+all need a unit or a cursor, and the straight flow draws only in its `FADEIN`
+mode), so no operation reaches `DrawState::commit` and the frame could not be
+committed even with the entry complete.
 
 The tables in front of a drawn frame, named:
 

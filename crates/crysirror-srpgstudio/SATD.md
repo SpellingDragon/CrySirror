@@ -324,13 +324,14 @@ behaviour is everything `SceneType.BATTLESETUP` reads and draws between
 `ScriptCall_Enter(3, -1)` and its first committed frame.
 
 **What is measured.** The entry runs and the stop is its first member:
-`IScriptMapInfo.getMapWidth` (`singleton\singleton-currentmap.js:12`), with the
+`IScriptMapInfo.getMapWidth` (`singleton\singleton-currentmap.js:15`), with the
 record's own facts in the refusal (`+8` index `1`, `25x18`, `OP`, end
 `0x4587AC`). The frame's whole drawing is `session.drawMapSet(0, 0)` /
 `drawMapGrid` (layer 0), `session.drawUnitSet` (layer 1) and
 `root.drawAsyncEventData` (layer 1); the port answers the first three as
-declared no-draw members and the last with no output, so a completed entry
-still commits an empty visual set.
+declared no-draw members and the last with no output, and the panels that draw
+beside them need unit state the port does not carry, so no operation reaches
+`DrawState::commit`.
 
 **Remaining work.** Four tables, in the order the entry meets them:
 
