@@ -2222,3 +2222,114 @@ arms (`0x1F7`/`0x1F9`/`0x1FC`/`0x1FE` and the rest) remain unread, so the
 name-on-first-non-zero-flag refusal stands. `src/map_list.rs` still refuses at
 the class-`0` list by name; this section is the derivation that port must
 follow, not a description of it.
+
+## The `0x48A800` bit arms and record 1's measured end (2026-12-08)
+
+Appended by the bit-arms leaf. Same copy (`game.exe` 1.316, `data.dts` tag
+`0x524`), read-only static evidence; addresses are virtual addresses. The
+`0x300`-byte condition object's bit arms are now read, and with them record 1
+of the map list walks to a measured end at `0x136C`.
+
+### `0x48A800`, bit by bit (`0x48A81B`..`0x48AEAC`)
+
+The routine first reads one flags word (`0x48A81B`..`0x48A829`) and allocates
+the objects it always needs, then walks the bits in order, each bit reading
+only its own fields. The tag gates below select the `>= 0x502` arm of bit 0 and
+the `>= 0x4CE` arm of bit 2; this copy takes both.
+
+| Bit | Reads | Code |
+| ---: | --- | --- |
+| `0x1` | one word, one word, a `0x9C6` list | `0x48A970`..`0x48A994` |
+| `0x2` | the `0x1F7` object (`0x487590`, vtable `0x4E2140`) load: three `0x1F7` lists | `0x48A9D6`..`0x48A9FC`, `0x487660` |
+| `0x4` | a `0x1FE` list (tag `>= 0x4CE`) | `0x48AA14`..`0x48AA1D` |
+| `0x8` | two words | `0x48AADC`..`0x48AAF1` |
+| `0x10` | `0x14` bytes | `0x48AAFA`..`0x48AB0C` |
+| `0x20` | `0x14` bytes | `0x48AB15`..`0x48AB27` |
+| `0x40` | `0xC` bytes | `0x48AB30`..`0x48AB44` |
+| `0x80` | a `0x1F9` list | `0x48AB4C`..`0x48AB56` |
+| `0x100` | a `0x1FA` list | `0x48AB69`..`0x48AB73` |
+| `0x200` | `0x14` bytes, two `0x1FC` lists, a `0x484050` block (tag `>= 0x442`) | `0x48AB86`..`0x48ABD2` |
+| `0x400` | `0xC` bytes, a `0x9C6` list, two words, a `0x9C6` list, a `0x484050` block, one word (tag `>= 0x4FE`) | `0x48ABF7`..`0x48AC9A` |
+| `0x800` | `0x14` bytes, a `0x9C6` list, a `0x484050` block (tag `>= 0x487`) | `0x48ACA6`..`0x48ACEA` |
+| `0x1000` | `0x10` bytes | `0x48ACFA`..`0x48AD09` |
+| `0x2000` | `0x4C` bytes | `0x48AD15`..`0x48AD5B` |
+| `0x4000` | `0xC` bytes | `0x48AD67`..`0x48AD81` |
+| `0x8000` | two words | `0x48AD8D`..`0x48ADA8` |
+| `0x10000` | two words | `0x48ADB4`..`0x48ADCF` |
+| `0x20000` | one word, a `0x9C6` list | `0x48ADDB`..`0x48ADFA` |
+| `0x40000` | one word, one text | `0x48AE0D`..`0x48AE27` |
+| `0x80000` | one word, one word, a `0x9C6` list | `0x48AE37`..`0x48AE6A` |
+| `0x100000` | `0x10` bytes, a `0x484050` block | `0x48AE7D`..`0x48AE97` |
+
+`0x484050` is itself one word (low `u16` count into `+0`, read at `0x484067`), a
+`0x9C6` list (call at `0x484073`) and, when the word's high half is set at tag
+`>= 0x4FD`, one `0x483F60` block (`0x48408C`..`0x484098`). `0x483F60` is
+`0x30` bytes at tag `>= 0x418`, `0x30` more through `0x4747C0` at tag
+`>= 0x4F9`, then one word at tag `>= 0x41B` = `0x64` bytes on this copy.
+
+### The `0x1FA` record (`0x482A40`, vtable `0x4E1C94`)
+
+In read order: `+0xC`, `+0x10`, `+0x14`, `+0x18`, `+0x1C`, `+0x20` (tag
+`>= 0x488`), `+0x24` — seven words; one `0x483F60` block (`+0x28`); `+0xFC`,
+`+0x100`, `+0x104`, `+0xF8`; one **count word** whose low half is stored at
+`+0x8C` and whose high half gates a `0x483F60` at `+0x94`; a `0x9C6` list
+(`+0x90`) at tag `>= 0x41D`; and at tag `>= 0x442` two words `+0x108`/`+0x10C`.
+The branch below tag `0x41D` builds the same fields from a fixed `0x38`-byte
+run and reads the `0x9C6` list through `0x4966D0`, so the counted blob is the
+older framing only.
+
+### Errata to the two tables above
+
+1. **`0x4834B0` has no skipped word.** `0x4834BA`..`0x4834EE` read four words,
+   each advancing after its own read; `0x4834F1` is the step past the fourth.
+   The tag word of the `0x43D` gate is at `P+0x10` and the `0x195` list follows
+   at `P+0x14`, so the routine is `0x14` bytes plus that list. The map tail's
+   entry 14 is therefore five words, not six.
+2. **The `0x194` record is its whole run, not two words and a word.** `0x482E0A`
+   reads `+0xC` (the type), `0x482E15` reads `+0x10` (and `0x48B1D0` when it is
+   set), the type object's slot-1 load follows (`0`/`1`: one word, `2`: `0x10`
+   bytes then one word at tag `>= 0x3F1`, `0x64`: a text), then one word `+0x30`, a `0x9C6` list
+   `+0x2C`, one word `+0x34`, the `0x424` word with its `0x9C6` list, and the
+   `0x40D` word with its `0x9CE` list. For type `0` that is `0x2C` bytes.
+
+### Measured on this copy
+
+| Offset | Fact |
+| --- | --- |
+| `0x1054` | the class-`0` record's `0x1F4` list, `2` records |
+| `0x105C` | the first record, type `3`, text `挑発` (`0x6311 0x767A`) plus a NUL |
+| `0x1082` | its `0x1F5` page list, `1` page; condition `1`, flags `0x100` |
+| `0x1092` | the bit-`0x100` `0x1FA` list, `1` record: seven words, one `0x483F60`, four words, count word `3`, a `0x9C6` list of `1`, two words |
+| `0x1142` | the page's `0x1F6` list, `2` commands: type `0x12E` and type `0x644` |
+| `0x11A2` | the event's name `挑発`; the second event at `0x11B4` is `挑発解除` |
+| `0x1310` | the class-`0` record's `0x194` list, `1` record of type `0`, `0x2C` bytes |
+| `0x1344` | the class-`0` record ends (start `0xB44`, `0x800` bytes) |
+| `0x1344`..`0x136C` | the map tail: `0x4834B0` (`0x14`), the `0x195`, `0x197`, `0xD6` lists, one word, the `0x9C6` list |
+| `0x136C` | **record 1 ends**; record 2 begins (index `90`, `26x22`, no regions) |
+
+Record 2 decodes as a real map — name `異星の守護者`, tile text `南中学校前`,
+four `0x196` records `敵の全滅`/`全ての敵を倒せ！`/`味方の全滅`/`主人公の死亡` —
+which is the check that `0x136C` is a boundary and not a lucky stop.
+
+### The six-byte type-`3` text is genuine
+
+`0x106C` decodes as `挑発` (`U+6311 U+767A`) followed by a NUL. The same record's
+`+0x134` script lists `UnitCommandNoWait:['(挑発)','(挑発解除)']`, and the two
+`0x1F4` records of the list carry the names `挑発` and `挑発解除` at
+`0x11A2`/`0x12FE`. The page head before it is therefore **not** one advance too
+long: the `0x1F5` count at `0x1082` and its condition word at `0x108A` fall on
+the words the earlier section measured.
+
+### What stays open
+
+The command objects behind `0x1F6` are keyed by type (`0x4857E0`); each type's
+`load` is its own routine and the walk needs every one it meets. Read so far:
+`0`/`0x64` (four words and a text), `1` (three words), `2` (two words, tag
+`>= 0x40F` two words, a text), `3` (two words, tag `>= 0x40F` one word, a text),
+`0x65` (two words and a text), `0x12C` (three words), `0x12D`/`0x12F` (two
+words), `0x12E` (four words), `0x130` (two words, tag `>= 0x45E` one word),
+`0x1F7` (three `0x1F7` lists), `0x3E8`/`0x3E9` (seven words), `0x579` (three
+words), `0x644` (one word, `0xC` bytes, two words). Record 2 stops at
+`0x42D6` on type `0x3EA` (`0x488A70`: five words, an `n*4` blob, seven words
+with two tag gates, and two nested class loads) — the next leaf's first item,
+not a boundary error. `169` records still need the remaining command classes.
