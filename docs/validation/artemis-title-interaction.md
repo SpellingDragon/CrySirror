@@ -396,3 +396,101 @@ title1_next:86:error:system/ui.asb:333 (label `title1_next`, item 86): Lua handl
   键泵，见 11.1。仍未定位的只剩原生那棵树的走查本身（`clip`/`dragarea` 形状、穿透、
   兄弟次序），所以 `hit_test` 是泵的模型而不是原生实现的复刻（`SATD-artemis-event-callbacks`）。
 - ❓1、❓3、❓4 状态不变（❓3/❓4 已在 10.5 解）。
+
+## 12. 落地记录（batch 10，2026-12-08）
+
+本节记 `uitrans` 契约与它暴露的两个面：属性 `$` 替换的作用域，和标题 BGM 的音频记录。
+基线 `fork-main-integration` `7df69ae3`（batch 9 末）。
+
+### 12.1 `uitrans` 的契约
+
+失败项是 `system/ui.asb:333`（`asb_dump` 项 229）：
+
+```
+[229] uitrans (line 333) 0="$t.time"
+```
+
+标签只有一个位置键 `0`，值是变量表达式。链路全在 Lua：`uitrans` 不在原生标签表里
+（`host_map::native_tag` 无此行），故按 `tags.<name>` 派发——`tags.uitrans(e,p)`
+（`system/adv/system.lua:265`）→ `uitrans(p)`
+（`system/extend/image_sys.lua:125-130`）：
+
+```lua
+p.fade = conf.sysani == 0 and 0 or p.fade or p["0"] or init.ui_fade
+p.sys  = true
+trans(p)
+```
+
+`trans(p)`（`...:16-41`）取 `time = p.time or p.fade or "bg_fade"`、过
+`time = init[time] or time`，再 `checkDashTime(time)`；`checkDashTime`
+（`system/extend/image_bg.lua:54-61`）的 `tn(time)` 落在第 57 行 `if r > 0 and c > 1`
+的 `r` 上。所以 `time` 只来自位置键或 `init.ui_fade`（`system/csv_android.tbl:166`
+＝ `250`）。
+
+`t.time` 由 `title_init` 写：`title.lua:55` 写 `init.ui_fade`（`title1_next` 分支），
+`title.lua:62` 写 `"0"`（`title_windows` 分支）。实跑取后者（§10.3），故本机真实值是
+`"0"`，替换后 `uitrans` 走**瞬时**切换，与零售一致。
+
+### 12.2 nil 的根因：属性没有过 `$` 替换
+
+原生在派发器里对**每个标签的每个属性值**做替换（0x15550e 取属性表、0x155520 逐项、
+0x155531 数前导 `$`、0x15558c 取子串、0x155618 调变量管理器访问器 0x13eaa0、
+0x155634 回写；0x1556dc 回到 0x155520 直到表走完，之后 0x1556eb 才解析 handler），
+`e:tag`（0x1c0691）与队列项（0x14fbd7）都进 0x154e70，故两条路径同一遍。
+
+适配器只在 `if`/`elseif` 里调 `eval_attribute`（`vm.rs` 旧 2020 行），别的标签的值原样
+进 Lua。探针（新锚）取值：
+
+```
+without the pass: seen = "$t.time|nil;"     -- tostring(p["0"]) .. "|" .. tostring(tonumber(p["0"]))
+with the pass:    seen = "250|250;300|300;"
+```
+
+即 `tonumber("$t.time")` 为 nil，正是 `image_bg.lua:57` 的 `r`。
+
+### 12.3 代码位置
+
+| 面 | 位置 | 做什么 |
+| --- | --- | --- |
+| 替换 | `crates/crysirror-artemis/src/vm.rs` `Machine::expand_attributes` | 派发前对整张属性表做 `crate::expr::substitute`；具名值与 `.iet` 的裸词（位置参数）同一遍；答案先收集再回写，因为错误上下文借用标签 |
+| 触发点 | `vm.rs` `Machine::run_tag` 入口 | 先替换再分流，`tags.<name>` 过滤器与原生体看到同一份答案；流项与队列项共用 |
+| `if`/`elseif` | `vm.rs` `"if" \| "elseif"` 臂 | 删掉臂内第二次 `eval_attribute`：原生只做一遍，重复替换会再解一层 `$$` 的答案 |
+
+替换失败（未确立的运算符等）沿用 `SATD-artemis-estimate-expression` 的具名拒绝，
+上下文仍是 `tag `<name>`: attribute expression `<value>``。
+
+### 12.4 测试钉住
+
+- `artemis_dollar_substitution_reaches_every_attribute`（`tests/vm.rs`）：`var` 写
+  `t.time=250` 后，`[uitrans 0="$t.time"]` 的 `p["0"]` 是 `250` 且 `tonumber` 得 250；
+  随后的 `[uitrans 0="300"]` 原样，两句合一断言 `250|250;300|300;`。
+- `artemis_attribute_substitution_reuses_the_estimate_language`（`tests/vm.rs`）：
+  `[uitrans 0="$a == 0"]` 在非 `if` 标签上同样以 `operator `==` is Open` 失败，证明
+  表达式语言是派发器的一层而不是 `estimate` 的私有物。
+
+### 12.5 实测停点
+
+`ARTEMIS_CENSUS_GAME=<夜這いする七人の孕女 The Motion> cargo test -p crysirror-artemis
+--release --`（2026-12-08，`137 passed; 0 failed`，`tests/vm.rs` 82 项含 14 个 gated
+探针）的 `boot_passed_if` 原文：
+
+```
+boot_passed_if=title_windows:36:error:queued tag (label `title_windows`, item 747): tag `splay`: attribute gain="1000" is outside the accepted vocabulary ["file", "loop", "vol"]
+```
+
+读法：上一批的 `uitrans` 不再是停点（替换把 `t.time="0"` 送进 `p["0"]`），但**停点比
+上一批靠前**：上一批已越过 item 747/748 并停在 `title1_next:86` 的 `uitrans`，本批停在
+`title_windows` 的 item 747。原因是
+`title_windows` 自己的 `bgm file="$t.bgm"`（`system/ui.asb:264`）现在真的解析出
+`t.bgm`（`title.lua:53` 写 `init.title_bgm`），于是零售 `bgm_play`
+（`system/media/bgm.lua:21-39`）走到 `e:tag{"splay", …, gain=(sound_gain(...))}`。
+`splay` 的原生字段是 `file`/`loop`/`gain`/`pan`/`buffer`（handler 0x173bd0），适配器的
+`vol` 不是它的字段——这是 `SATD-artemis-audio-record`，`span`（`bgm.lua:39`，
+`Route::Open`）紧随其后。**音频记录不过，标题链到不了 `uitrans` 的下一代停点。**
+
+### 12.6 标题交互的实际状态：仍未交互
+
+- 本轮只跑 boot 探针，`HostServices` 不产生按键/点击（`Default::default()`），
+  `title_click` → `title_start(1)`（`title.lua:122-153`、`291-309`）仍未触达。
+- **title 是否可点：未证**。本批把墙从 `uitrans` 挪到音频记录，标题容器仍未走到稳态
+  `[stop]`（`ui.asb` 项 233）。§9 ❓1（状态 3 的复位点）仍开放。

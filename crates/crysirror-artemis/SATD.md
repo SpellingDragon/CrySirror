@@ -851,6 +851,46 @@ native no-wait shape, so what remains is the composite itself.
 visually late by `time`, and a rule transition whose mask is loaded from the
 named sheet, both observed through the host's composed frames.
 
+## SATD-artemis-audio-record
+
+**Scope and current location.** `src/vm.rs` `play_audio` and the audio rows of
+`src/host_map.rs`: `splay`/`seplay`/`voice` (`Route::Audio`) with the vocabulary
+`["file", "loop", "vol"]`, and `sfadein`/`sfadeout`/`sxfade`/`sfade`
+(`Route::Open("volume unit and fade curve not established")`), `span`
+(`Route::Open("pan has no shared channel property")`).
+
+**Detail.** The native `splay` handler is RVA 0x173bd0 (registered by
+`push 0x7d89c0` at 0x14c370 and `mov edx, 0x573bd0` at 0x14c39a). It reads
+exactly `loop` (0x7d8a60, `push 4`), the positional `"0"` (0x7d7f1c,
+`push 1`), `buffer` (0x7d5470), `file` (0x7d8a68, `push 4`), `gain`
+(0x7ded60, `push 4`) and `pan` (0x7ded68, `push 3`), plus a Shift-JIS
+"file not found or unsupported" message at 0x3dd624. It reads no `vol`, and no
+`time`. The adapter's vocabulary therefore names a field the handler does not
+have and omits three it does.
+
+The retail record is `e:tag{"splay", file=(':bgm/'..file..game.soundext),
+time=(time), loop=(loop), gain=(gain)}` followed by
+`e:tag{"span", pan=(pan), time=(ptime)}` (`system/media/bgm.lua:38-39`).
+`gain` is `sound_gain(p.vol or 100)` (`system/media/sound.lua:125-133`): the
+input is a 0..100 step count and the answer is 0..1000, so the handler's unit is
+per-mille with 1000 = unity. `pan` is `sound_pan` (`...:99-112`): -1000..1000
+with 0 centered, and the string forms `c`/`l`/`r`/`l<n>`/`r<n>`. `time` on
+`splay` is written by the wrapper but unread by the handler, i.e. transport.
+
+**Remaining work.** Establish the native gain unit against the shared mixer
+(`AudioParameters.gain` today comes from the adapter's `vol` percent), then read
+`gain` (0..1000) with `time` as transport. `span`'s recorded reason is stale:
+the shared surface does carry a stereo position (`AudioParameters.pan`, 0..1
+with 0.5 centred, and `AudioRequest::Balance`), so what is missing is the native
+pan-to-shared mapping and the per-request fade, not a channel property.
+`buffer` (load without playing) has no established shared counterpart yet.
+
+**Closure evidence.** The retail `splay`/`span` pair from `bgm_play` accepted
+with the per-mille conversion, and a behaviour check that a `gain="1000"`
+source plays at unity while `gain="500"` is half, plus a `span pan="l100"`
+moving the voice left. Until then the tags fail by name rather than dropping the
+fields.
+
 ## SATD-artemis-tag-boolean-attribute
 
 **Scope and current location.** `src/bindings.rs` `attr_value`, the queued-tag

@@ -624,11 +624,12 @@ engine entry and `tests/vm.rs` freezes the state per name.
 (`system/first.iet:40`) is the whole retail surface of the conditional tags.
 
 * **Binding.** A substituted attribute value is evaluated before the handler:
-  the dispatcher (RVA 0x155520..0x1555ed) counts the leading `$` bytes of
-  every value, strips them and hands the remainder to the variable manager's
-  expression reader (accessor 0x13eaa0, reader 0x1e47e0); the answer replaces
-  the value, once per leading `$` (`$$name` re-evaluates the first answer).
-  Values without a leading `$` are not touched.
+  the dispatcher counts the leading `$` bytes of every value, strips them and
+  hands the remainder to the variable manager's expression reader (accessor
+  0x13eaa0, reader 0x1e47e0); the answer replaces the value, once per leading
+  `$` (`$$name` re-evaluates the first answer). Values without a leading `$` are
+  not touched. The pass covers every attribute of every tag, not only
+  `estimate` — see `### $ substitution at dispatch (batch 10)`.
 * **Handler.** `if` and `elseif` share handler 0x17d3f0. It reads `estimate`,
   reads its leading integer with C `atoi` (0x2cbcef), and when that integer is
   zero writes the `index` attribute's integer into the script cursor
@@ -668,6 +669,37 @@ engine entry and `tests/vm.rs` freezes the state per name.
   so `brand_logo` and every later `trans` stop on it; recorded as
   `SATD-artemis-lua-or-assignment` (fixed in the shared compiler,
   `crysirror-lua` `assign`, commit `dbe87a37`, outside this adapter's surface).
+
+### `$` substitution at dispatch (batch 10)
+
+The substitution is the dispatcher's, not the `if` handler's: it runs once per
+dispatch over the tag's whole attribute map, before any handler is resolved
+(framework `tags.<name>` filter or native body). 0x15550e takes the map at
+`[tag+0x28]`, 0x155520 begins per-entry work, 0x155531 counts the leading `$`,
+0x15558c copies the remainder into a temporary (0x4a7f70), 0x155618 calls the
+variable manager accessor (0x13eaa0) once per `$`, and 0x155634 writes the
+answer back over the value; 0x1556dc loops to 0x155520 while entries remain,
+and only then does 0x1556eb resolve the handler (0x5bd2f0). Because `e:tag`
+(0x1c0691) and the queued-tag path (0x14fbd7) both enter 0x154e70, the same
+pass covers a stream tag and a queued one.
+
+The retail sites outside `if` are
+`system/ui.asb:333` `uitrans 0="$t.time"`, `system/ui.asb:264,329`
+`bgm file="$t.bgm"`, `system/ui.asb:107,125` `calllua function="$t.lua"`
+and `system/first.iet:40` `load file="$t.load"`. A bare word of an `.iet` item
+(`[loading off logo]`) is the positional argument at that slot, i.e. an
+attribute *value* in the native map, so it takes the same pass.
+
+**Behaviour evidence (2026-12-08, gated real boot).** Before the pass the
+`tags.uitrans` handler received `p["0"]="$t.time"` unreplaced; `uitrans(p)`
+(`system/extend/image_sys.lua:125-130`) folded that text into `p.fade` and
+`trans(p)` handed it to `checkDashTime` (`...:36-41`), whose `tn(time)` answered
+nil, so `system/extend/image_bg.lua:57` compared a number with nil. With the
+pass wired `title_windows`'s own `bgm` (`system/ui.asb:264`) becomes live as
+well — `t.bgm` is `init.title_bgm` (`system/ui/title.lua:53`) — and the retail
+`bgm_play` (`system/media/bgm.lua:21-39`) reaches `e:tag{"splay", …,
+gain=(gain)}`, which the adapter's narrower `splay` vocabulary refuses
+(`SATD-artemis-audio-record`).
 
 ### Screen transitions (`trans`, batch 6)
 

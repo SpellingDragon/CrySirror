@@ -4521,6 +4521,76 @@ fn artemis_estimate_rejects_unestablished_operators() {
     );
 }
 
+/// The dispatcher substitutes `$` in **every** attribute, not only `estimate`.
+///
+/// `system/ui.asb:333` is `uitrans 0="$t.time"`, and `title.lua:55` stores
+/// `t.time` from `init.ui_fade` (`system/csv_android.tbl:166` → `250`). The
+/// native dispatcher walks the tag's whole attribute map at
+/// 0x155520..0x155698, strips the leading `$` bytes and writes the variable
+/// manager's answer (accessor 0x13eaa0) back before it resolves a handler, so
+/// the `tags.uitrans` table carries `"250"` rather than the literal text — a
+/// literal answers `tonumber` nil, and `uitrans(p)` → `trans(p)` →
+/// `checkDashTime(time)` compares that nil at
+/// `system/extend/image_bg.lua:57`.
+#[test]
+fn artemis_dollar_substitution_reaches_every_attribute() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function setvar() e:tag{\"var\", name=\"t.time\", data=\"250\"} end\n\
+function install()\n\
+\ttags = {}\n\
+\tfunction tags.uitrans(e2, p)\n\
+\t\tseen = (seen or \"\") .. tostring(p[\"0\"]) .. \"|\" .. tostring(tonumber(p[\"0\"])) .. \";\"\n\
+\tend\n\
+\te:setTagFilter(tags)\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"setvar\"][wt]\n\
+[calllua function=\"install\"]\n\
+[uitrans 0=\"$t.time\"]\n\
+[uitrans 0=\"300\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    run_to_halt(&mut machine);
+    assert_eq!(
+        machine
+            .global("seen")
+            .as_bytes()
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned()),
+        Some("250|250;300|300;".to_string()),
+        "the substituted value must reach the handler, a plain one stay untouched"
+    );
+}
+
+/// The substituted text reaches the handler, and the same expression language
+/// governs it: an operator `estimate` has not established fails by name on any
+/// tag, not only on `if`.
+#[test]
+fn artemis_attribute_substitution_reuses_the_estimate_language() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function install()\n\
+\ttags = {}\n\
+\tfunction tags.uitrans(e2, p) seen = tostring(p[\"0\"]) end\n\
+\te:setTagFilter(tags)\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"install\"]\n\
+[uitrans 0=\"$a == 0\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`==` is not established");
+    let text = format!("{error:#}");
+    assert!(text.contains("operator `==` is Open"), "wrong error: {text}");
+}
+
 /// Gated real boot that continues past the `if` gate.
 ///
 /// Batch 5 recorded the stop: `system/first.iet:40`, native tag `if` Open with

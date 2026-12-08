@@ -1876,9 +1876,12 @@ impl Machine {
     fn run_tag(
         &mut self,
         host: &mut dyn HostServices,
-        tag: Tag,
+        mut tag: Tag,
         origin: Origin,
     ) -> Result<Option<VmYield>> {
+        // The dispatcher substitutes `$` values before it resolves a handler,
+        // so the Lua-first arm and the native arm see the same answers.
+        self.expand_attributes(&mut tag)?;
         // A stream name the framework routes through `tags.<name>` runs that
         // handler first; `0`/`false`/`nil` lets the native handler continue.
         // See the module note and `host_map::DUAL_PRECEDENCE`.
@@ -2011,10 +2014,10 @@ impl Machine {
                 // the script cursor the item index the compiler wrote into
                 // `index` (0x17d4d5-0x17d4f1). The comparison itself lives in
                 // the attribute value, already evaluated by the dispatcher's
-                // `$` substitution before the handler runs (0x155520).
+                // `$` substitution before the handler runs (`expand_attributes`,
+                // 0x155520).
                 tag.only(&["estimate", "index"])?;
-                let estimate = tag.required_attr("estimate")?.to_string();
-                let value = self.eval_attribute(&estimate, &tag)?;
+                let value = tag.required_attr("estimate")?.to_string();
                 if crate::expr::atoi(&value) == 0 {
                     let index = tag.required_attr("index")?.to_string();
                     let index: usize = index.parse().with_context(|| {
@@ -2253,6 +2256,56 @@ impl Machine {
         })?;
         frame.at = at;
         self.label = label.to_string();
+        Ok(())
+    }
+
+    /// Applies the dispatcher's `$` substitution to every attribute value.
+    ///
+    /// The native dispatcher walks the tag's whole attribute map before it
+    /// resolves a handler — Lua tag filter or native body — and replaces each
+    /// value whose leading bytes are `$` with the variable manager's
+    /// expression answer (0x15550e..0x1556df iterates the map, 0x155531 counts
+    /// the dollars, 0x155618 calls the accessor 0x13eaa0 and writes the answer
+    /// back over the value at 0x155634). It is one pass per dispatch: a queued
+    /// tag and an `e:tag` both arrive through 0x154e70, and the substitution
+    /// runs once, not once per consumer (`system/ui.asb:333` is
+    /// `uitrans 0="$t.time"`).
+    ///
+    /// A bare word of an `.iet` item is the positional argument at that slot
+    /// (`[loading off logo]`), which is an attribute value in the native map,
+    /// so it takes the same substitution. The surface itself is
+    /// [`crate::expr`].
+    fn expand_attributes(&self, tag: &mut Tag) -> Result<()> {
+        // The error context borrows the tag, so the answers are collected
+        // before the write-back touches it.
+        let attrs = tag.attrs.clone();
+        let mut answers: Vec<Option<String>> = Vec::with_capacity(attrs.len());
+        for (name, value) in &attrs {
+            let text = match value {
+                Some(bytes) => bytes.as_slice(),
+                None => name.as_bytes(),
+            };
+            if text.first() != Some(&b'$') {
+                answers.push(None);
+                continue;
+            }
+            let text = std::str::from_utf8(text).with_context(|| {
+                format!(
+                    "{}: tag `{}`: attribute value is not UTF-8 text, so the `$` \
+                     expression reader cannot evaluate it",
+                    tag.origin(),
+                    tag.name
+                )
+            })?;
+            answers.push(Some(self.eval_attribute(text, tag)?));
+        }
+        for ((name, value), answer) in tag.attrs.iter_mut().zip(answers) {
+            let Some(answer) = answer else { continue };
+            match value {
+                Some(bytes) => *bytes = answer.into_bytes(),
+                None => *name = answer,
+            }
+        }
         Ok(())
     }
 
