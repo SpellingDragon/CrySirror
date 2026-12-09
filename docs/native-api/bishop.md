@@ -190,7 +190,7 @@ table write, the getter 0x5307C0 mirrors it, and 0x5306C0 stores an 8-byte
 value with tag `0x7FF7A516` (light C function) at `L->top` and advances it by
 8 for the `nup = 0` path. The runtime carries
 `$LuaVersion: Lua 5.2.0  Copyright (C) 1994-2011 Lua.org, PUC-Rio $` at RVA
-0x16524D and opens the 5.2 library list (`_G`, `package`, `coroutine`, `table`,
+0x165240 and opens the 5.2 library list (`_G`, `package`, `coroutine`, `table`,
 `io`, `os`, `string`, `bit32`, `math`, `debug`; openers at RVA 0x165578).
 
 **Completeness anchor.** A `{name, impl}` pair binds nothing by itself, so the
@@ -511,7 +511,7 @@ native rows keep their status and the gaps stay registered.
 no `goto`, `//`, bitwise or `\x` escapes. `data/COPYING_lua` reads
 "Copyright (c) 1994-2011 Lua.org, PUC-Rio.", a notice shared by Lua 5.1 and
 5.2.0; the measured runtime is Lua 5.2.0 (the `$LuaVersion` resource at RVA
-0x16524D, the 5.2 library list at RVA 0x165578 with `bit32`, and the
+0x165240, the 5.2 library list at RVA 0x165578 with `bit32`, and the
 `LUA_RIDX_GLOBALS` = 2 pseudo-index in the binding setter, 02.1c). The
 shared `crysirror-lua` `compile` front end covers this text, and
 `Dialect::Lua51` stays the selected front end because `boot.lua` uses no
