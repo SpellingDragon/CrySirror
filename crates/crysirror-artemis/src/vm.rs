@@ -3031,6 +3031,14 @@ impl Machine {
         let previous_asset = self.replaced_layer_asset(&id);
         let handle = self.layer_handle(tag, &id)?;
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
+        // The delivery harness reads content edges from named lines: the
+        // framework's `bg` maps to `lyc` calls, so the scene crossing is the
+        // `bg17a` sheet appearing here (the animated scene's frame delta
+        // cannot judge it, 2026-12-09).
+        log::info!(
+            target: "crysirror_artemis",
+            "P2ALyc id={id} file={file}"
+        );
         let z = self.layer_z(&id);
         let Some((file, bytes)) = self.open_layer_image(&file)? else {
             // The native node exists with an empty sheet: nothing is drawn,
