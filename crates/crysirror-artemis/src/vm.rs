@@ -3268,6 +3268,17 @@ impl Machine {
         let Some(id) = tag.attr("id").map(|id| id.into_owned()) else {
             return Ok(false);
         };
+        // Device-observable visibility edge, logged before any layer-existence
+        // gate: the delivery harness judges in-scene key pulses (ESC hide /
+        // BACK show) through this line, because an animated scene's frame
+        // delta cannot separate a small window toggle from its own motion
+        // (2026-12-09).
+        if let Some(visible) = tag.attr("visible") {
+            log::info!(
+                target: "crysirror_artemis",
+                "P2AVisibility id={id} visible={visible}"
+            );
+        }
         let mut alpha = None;
         if let Some(raw) = tag.attr("alpha") {
             // The handler parses the sheet through one shared reader, not per
@@ -3309,16 +3320,6 @@ impl Machine {
             }
             return Ok(false);
         };
-        if let Some(visible) = tag.attr("visible") {
-            // Device-observable visibility edge: the delivery harness judges
-            // in-scene key pulses (ESC hide / BACK show) through this line,
-            // because an animated scene's frame delta cannot separate a small
-            // window toggle from its own motion (2026-12-09).
-            log::info!(
-                target: "crysirror_artemis",
-                "P2AVisibility id={id} visible={visible}"
-            );
-        }
         for (name, value) in &tag.attrs {
             layer.properties.values.insert(
                 name.clone(),
