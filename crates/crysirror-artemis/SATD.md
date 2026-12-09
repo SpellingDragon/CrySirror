@@ -1425,3 +1425,17 @@ whether the timeline really belongs to the layer node.
 **Closure evidence.** A retail frame where a timeline id advances and the drawn
 sheet changes with it — screenshot parity for two `time` values — plus the
 disassembly of the sampling path that reads the map the handler fills.
+
+## SATD-artemis-capture-consumer
+
+`takess`/`savess` start a shared frame capture; the adapter polls the job and
+drops the product, releasing the renderer's frame lease
+(`Machine::poll_captures`). The native body stores the screenshot in an engine
+bitmap that later tags/scripts may read; no shared consumer for that bitmap is
+established, so the pixels are not retained today. The GPU cache bound
+(256 MiB, `crysirror-wgpu`) made the old abandoned-job behaviour fail by name
+once a boot called it repeatedly (2026-12-09 device run).
+
+**Closure evidence.** A retail path that reads the screenshot bitmap (e.g. a
+transition reusing the frozen frame) mapped onto a shared image handle, with a
+screenshot-parity run showing the same pixels are drawn.

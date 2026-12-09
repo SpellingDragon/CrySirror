@@ -172,10 +172,28 @@ impl Log {
     }
 }
 
+/// The capture product a `takess`/`savess` job hands back once polled.
+#[derive(Debug)]
+struct TestImageProduct;
+impl crysirror_core::image_processing::ImageResource for TestImageProduct {
+    fn client(&self) -> ClientId {
+        CLIENT
+    }
+    fn size(&self) -> [u32; 2] {
+        [64, 64]
+    }
+    fn rgba(&self) -> std::sync::Arc<[u8]> {
+        std::sync::Arc::from(vec![0u8; 64 * 64 * 4])
+    }
+    fn opaque(&self) -> bool {
+        true
+    }
+}
+
 struct TestImage;
 impl ImageProcess for TestImage {
     fn poll(&mut self) -> crysirror_core::Result<ImageProcessState> {
-        Ok(ImageProcessState::Pending)
+        Ok(ImageProcessState::Ready(std::sync::Arc::new(TestImageProduct)))
     }
 }
 
@@ -1675,9 +1693,20 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
     assert_eq!(machine.boot_config().script, "system/first.iet");
     let mut host = host();
 
-    let first = machine
+    let mut first = machine
         .step(&mut host, Default::default(), 256)
-        .expect("boot chain reaches the first wait");
+        .expect("boot chain runs");
+    // The chain starts a `savess`/`takess` capture, and the renderer lease
+    // holds the stream one frame until the job lands; a couple of steps reach
+    // the click wait.
+    for _ in 0..4 {
+        if first == VmYield::WaitForInput {
+            break;
+        }
+        first = machine
+            .step(&mut host, Default::default(), 256)
+            .expect("boot chain resumes after the capture");
+    }
     // `system/init.lua`'s `e:tag{"seplay"}` runs at the loop head before
     // `[lyc]` (the native tick drains `engine+0xb0c` ahead of the stream,
     // 0x14f819 → 0x14fb57), so by the time the stream reaches the bare `[wt]`

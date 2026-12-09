@@ -53,6 +53,7 @@ use crysirror_core::service::{
     ClientStorage, EncodedAudio, FontJob, FontLoadSource, FontLoadSpec, HostServices, InputFrame,
     SIMPLE_TEXT_LAYOUT,
 };
+use crysirror_core::image_processing::{ImageJob, ImageProcessState};
 use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode};
 use crysirror_core::vm::VmYield;
 use crysirror_lua::value::Key;
@@ -1501,6 +1502,12 @@ pub struct Machine {
     /// Message containers whose `TextRun` a draw had to leave for a later
     /// frame because its face was still on the font worker.
     deferred_text: BTreeMap<String, DeferredText>,
+    /// `takess`/`savess` frame captures on the shared renderer. Their `Ready`
+    /// product is a per-frame texture lease the renderer preserves while a
+    /// reader holds it, so the job is polled and the product dropped as soon
+    /// as it lands — abandoning the job (the old behaviour) accumulates one
+    /// full-frame texture per capture until the 256 MiB cache cap trips.
+    pending_captures: Vec<(&'static str, ImageJob)>,
     /// Label of the executing item, used in failure locations.
     label: String,
     item_index: usize,
@@ -1600,6 +1607,7 @@ impl Machine {
             pending_variable: None,
             fonts: BTreeMap::new(),
             deferred_text: BTreeMap::new(),
+            pending_captures: Vec::new(),
             label: "first".to_string(),
             item_index: 0,
             queued_index: 0,
@@ -1865,6 +1873,7 @@ impl Machine {
         self.drain_host_requests()?;
         self.poll_audio(host)?;
         self.poll_fonts(host)?;
+        self.poll_captures()?;
         // A face a draw opened from a pack path binds here once the worker
         // publishes it; the container's text is then published with the
         // canonical alias the draw deferred.
@@ -1895,6 +1904,12 @@ impl Machine {
         // before a `[stop]`) runs. The hold sits in front of the `halted`
         // return because a parked machine's input handler can draw text too.
         if !self.deferred_text.is_empty() {
+            return Ok(VmYield::WaitUntil(self.now));
+        }
+        // A capture the previous frame started settles before the stream
+        // moves: the renderer preserves its frame texture while the job holds
+        // the reader.
+        if !self.pending_captures.is_empty() {
             return Ok(VmYield::WaitUntil(self.now));
         }
         // A script parked at `[stop]` (status 3) is not a stopped engine: the
@@ -2616,10 +2631,16 @@ impl Machine {
                 // The native body freezes the composed stage; the shared
                 // frame capture is that composite. Canvas 0 is never
                 // allocated — every layer handle is its own surface id — so
-                // the old literal id was a dangling reference.
-                host.begin_frame_capture(self.client)
+                // the old literal id was a dangling reference. The job is
+                // polled by `poll_captures` and its product dropped: the
+                // renderer leases one full-frame texture per live reader, and
+                // the native screenshot bitmap has no modelled consumer yet
+                // (SATD-artemis-capture-consumer).
+                let job = host
+                    .begin_frame_capture(self.client)
                     .with_context(|| format!("{}: tag `takess`", tag.origin()))?;
-                Ok(None)
+                self.pending_captures.push(("takess", job));
+                Ok(Some(VmYield::WaitUntil(self.now)))
             }
             "savess" => {
                 tag.only(host_map::SAVESS_ATTRIBUTES)?;
@@ -6057,6 +6078,37 @@ impl Machine {
                             self.pending_audio.remove(index);
                         }
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Polls the `takess`/`savess` captures and drops each ready product.
+    ///
+    /// The renderer keeps a capture's frame texture alive while a reader
+    /// holds it; the native screenshot bitmap's consumers are not modelled
+    /// (SATD-artemis-capture-consumer), so the reader is released the moment
+    /// the capture lands and the lease retires with the next frame.
+    fn poll_captures(&mut self) -> Result<()> {
+        let mut index = 0;
+        while index < self.pending_captures.len() {
+            let kind = self.pending_captures[index].0;
+            match self.pending_captures[index].1.poll()? {
+                ImageProcessState::Pending => index += 1,
+                ImageProcessState::Failed(error) => {
+                    self.pending_captures.remove(index);
+                    bail!("{kind} capture failed: {error}");
+                }
+                ImageProcessState::Ready(image) => {
+                    log::debug!(
+                        target: "crysirror_artemis",
+                        "{kind} capture ready ({}x{}); the native screenshot bitmap has no \
+                         modelled consumer, so the frame lease is released",
+                        image.size()[0],
+                        image.size()[1]
+                    );
+                    self.pending_captures.remove(index);
                 }
             }
         }
