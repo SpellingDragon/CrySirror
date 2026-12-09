@@ -2808,6 +2808,18 @@ impl Machine {
                 Ok(None)
             }
             "scetween" => {
+                if let Some(kind) = tag.attr("type") {
+                    if matches!(kind.as_ref(), "hide" | "show") {
+                        // The delivery harness observes the ESC/BACK message
+                        // hide/show edges through this named line: the animated
+                        // scene's frame delta cannot separate the small alpha
+                        // tween from its own motion (2026-12-09).
+                        log::info!(
+                            target: "crysirror_artemis",
+                            "P2AScetween type={kind}"
+                        );
+                    }
+                }
                 self.update_scene_tween(&tag)?;
                 Ok(None)
             }
