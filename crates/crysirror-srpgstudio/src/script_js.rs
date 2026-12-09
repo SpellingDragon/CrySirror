@@ -2084,7 +2084,12 @@ fn session_get_terrain_from_pos(
         })?;
     let terrain = installed_terrain().unwrap_or_default();
     match terrain.resolve(word, second_array) {
-        crate::terrain::Answer::Resolved(resolved) => terrain_record_object(&resolved, ctx),
+        crate::terrain::Answer::Resolved(resolved) => {
+            // The answer the script sees, kept for the adapter's diagnostics so
+            // a test can pin the terrain the installed map's cell resolves to.
+            LAST_TERRAIN.with(|slot| *slot.borrow_mut() = Some(resolved.clone()));
+            terrain_record_object(&resolved, ctx)
+        }
         crate::terrain::Answer::Refused(reason) => Err(js_err(format!(
             "srpgstudio: {METHOD}({x}, {y}, {second_array}) resolves the installed map {}/{}x{} \
              cell word 0x{word:08X} through the class-0x12C chip lists at [0x503270]+0x490 \
@@ -2128,6 +2133,43 @@ fn terrain_record_object(
     object
         .set(JsString::from("getId"), get_id, false, ctx)
         .map_err(|error| js_err(format!("srpgstudio: {INTERFACE}.getId: {error}")))?;
+    // `getSkillReferenceList` is wrapper slot 15 (`0x436000`): the body reads
+    // `[record+0x118]`, AddRefs it and stores it in the out-parameter. The
+    // post-load binder `0x45BDD0` creates that object for every record of the
+    // matched chip's `+0x20` list (`0x45BF3A..0x45BF5C`): a `0x248`-byte
+    // `CScriptReferenceList` (vtable `0x4E02DC`, template `0x4E2D1C`) with
+    // `+0x234` = the class-4 (skill) data list `[0x503270]+0x208`,
+    // `+0x238` = this record's `+0x40` `0x9C6` id list and `+0x23C = 4`. The
+    // script calls it on a terrain at `singleton\singleton-skillcontrol.js:317`
+    // (`_pushObjectSkill`'s `ObjectType.TERRAIN` arm -> `_pushSkillValue` ->
+    // `data.getSkillReferenceList()`), so the typelib's nine-name table is a
+    // subset of the wrapper's members, exactly as on the class wrapper. The
+    // member is not in that table, and `0x14E508` (the unit's slot 14) is the
+    // only `getSkillReferenceList` the typelib names.
+    let skill_list = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            skill_reference_list,
+            skill_reference_basis(
+                u32::try_from(resolved.record.skills.len()).unwrap_or(u32::MAX),
+                "the terrain record's +0x118 list resolves its +0x40 0x9C6 id in the \
+                 class-4 (skill) data list at the reference list's +0x234 \
+                 ([0x503270]+0x208) and answers that record's +0x1A8 script object; \
+                 the class-4 record and its wrapper are not decoded"
+                    .to_string(),
+            ),
+        ),
+    )
+    .name(JsString::from("getSkillReferenceList"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getSkillReferenceList"), skill_list, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: {INTERFACE}.getSkillReferenceList: {error}"
+            ))
+        })?;
     for (name, reason) in [
         (
             "getMapChipImage",
@@ -3374,6 +3416,7 @@ pub fn reset_session_scalars() {
     SESSION_SCALARS.with(|slot| slot.set((START_END_NONE, 0)));
     SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
     install_terrain(None);
+    LAST_TERRAIN.with(|slot| *slot.borrow_mut() = None);
 }
 
 thread_local! {
@@ -3394,6 +3437,23 @@ pub fn install_terrain(terrain: Option<crate::terrain::Terrain>) {
 /// before the answer is built.
 fn installed_terrain() -> Option<crate::terrain::Terrain> {
     INSTALLED_TERRAIN.with(|slot| slot.borrow().clone())
+}
+
+/// The installed terrain structures for the adapter's diagnostics.
+pub fn installed_terrain_snapshot() -> Option<crate::terrain::Terrain> {
+    installed_terrain()
+}
+
+thread_local! {
+    /// The last terrain `getTerrainFromPos` resolved, for the adapter's
+    /// diagnostics: the cell, the table and the record the script received.
+    static LAST_TERRAIN: RefCell<Option<crate::terrain::Resolved>> =
+        const { RefCell::new(None) };
+}
+
+/// The last terrain `getTerrainFromPos` resolved, for the adapter's diagnostics.
+pub fn last_terrain() -> Option<crate::terrain::Resolved> {
+    LAST_TERRAIN.with(|slot| slot.borrow().clone())
 }
 
 /// Words in the map-state array: `0x43E006` bounds the index by `8`.

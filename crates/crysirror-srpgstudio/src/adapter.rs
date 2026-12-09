@@ -721,16 +721,28 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().class_list = Some(class_list);
-        // The base-data terrain structures `getTerrainFromPos` reads: the two
-        // class-0x64 tables at `project+0x210`/`+0x214` and the chip lists at
-        // `+0x490`, addressed by their own grammar after the class list. A
-        // section that carries none installs the empty state, which is the
-        // native constructor's (the lookup then answers its error arm).
-        let terrain_from = match &self.session.borrow().class_list {
+        // The base-data terrain structures `getTerrainFromPos` reads, scanned in
+        // the loader's own stream order (`0x492220`/`0x45CCC0`): the sixteen
+        // class-0x12C chip lists `0x495250` reads at `project+0x490` lie
+        // **between the map list and the class-0 unit list**, and the two
+        // class-0x64 tables `0x494160` reads at `+0x210`/`+0x214` lie **after
+        // the class-1 list**. A section that carries neither installs the empty
+        // state (this copy's chip lists are absent by header `+0x10` bit 0, so
+        // the lookup answers the native chip-miss fallback `0x48EE3C`).
+        let chip_to = match &self.session.borrow().class_list {
+            Some(Ok(list)) => list.unit_list_at,
+            _ => section.bytes().len(),
+        };
+        let tables_from = match &self.session.borrow().class_list {
             Some(Ok(list)) => list.end,
             _ => class_scan_from,
         };
-        match crate::terrain::decode(&section, header.tag, terrain_from) {
+        match crate::terrain::decode(
+            &section,
+            header.tag,
+            (class_scan_from, chip_to),
+            tables_from,
+        ) {
             Ok(terrain) => {
                 log::info!(
                     "srpgstudio: terrain structures: chip block {:?} ({} chip record(s)), \
@@ -1144,6 +1156,35 @@ impl VmAdapter for SrpgVm {
             "scene": scene.unwrap_or(0),
             "scene_command": scene_command,
             "installed_map": installed_map,
+            // The base-data terrain structures behind `getTerrainFromPos`: the
+            // class-0x12C chip block (absent in this copy by header `+0x10`
+            // bit 0) and the two class-0x64 table lists `0x494160` reads.
+            "terrain": crate::script_js::installed_terrain_snapshot().map(|terrain| {
+                serde_json::json!({
+                    "chip_block": terrain.chip_block,
+                    "chips": terrain.chips.len(),
+                    "by_name_at": terrain.by_name_at,
+                    "by_name": terrain.by_name.len(),
+                    "by_id_at": terrain.by_id_at,
+                    "by_id": terrain.by_id.len(),
+                })
+            }),
+            // The terrain the last in-bounds cell resolved to: the table, the
+            // index, the array id and the record's name.
+            "terrain_last": crate::script_js::last_terrain().map(|resolved| {
+                serde_json::json!({
+                    "chip": resolved.chip,
+                    "chip_name": resolved.chip_name,
+                    "selector": resolved.selector,
+                    "table": resolved.table.trim_end_matches('\0'),
+                    "table_width": resolved.table_width,
+                    "index": resolved.index,
+                    "id": resolved.id,
+                    "second": resolved.second,
+                    "record": resolved.record.id,
+                    "record_name": resolved.record.name.trim_end_matches('\0'),
+                })
+            }),
             "scene_entered": self.scene_entered,
             "draw_commits": self.draw.borrow().commits(),
             "draw_visuals": self.draw.borrow().visuals().len(),

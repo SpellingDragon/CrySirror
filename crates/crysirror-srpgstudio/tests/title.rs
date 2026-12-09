@@ -1198,12 +1198,13 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
+            // The terrain loader now populates the chip/terrain tables, so the
+            // walk advances past `getTerrainFromPos` to the next un-modelled
+            // member of the same retail sequence.
             anyhow::ensure!(
-                stop.contains("game session.getTerrainFromPos(10, 9, true)")
-                    && stop.contains("0x3002090A")
-                    && stop.contains("SATD-srpgstudio-map-scene"),
-                "the BATTLESETUP entry answers the unit's turn-state list and stops at the \
-                 session terrain arm's undecoded chip and terrain tables: {first}"
+                stop.contains(r#"unit style does not declare "getFusionAttackData""#),
+                "the BATTLESETUP entry answers the unit's turn-state list and terrain, and \
+                 stops at the next un-modelled member: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1327,17 +1328,15 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `session.getTerrainFromPos(x, y, true)`. The member is declared; its null
     // arms are the native helper's own returns, and the enemy's (10, 9) cell is
     // in bounds, so the stop is the cell resolution: the `+0x224` word
-    // `0x3002090A` indexes the class-`0x12C` chip lists at
-    // `[0x503270]+0x490`/`+0x4D0` and the terrain tables at
-    // `+0x210`/`+0x214` (`0x43D8E0` -> `0x403990` -> `0x48ED80`), which the
-    // port does not decode. The record the stop belongs to is pinned by the
-    // diagnostics below.
+    // `0x3002090A` now resolves through the loaded class-`0x12C` chip lists at
+    // `[0x503270]+0x490`/`+0x4D0` and the terrain tables at `+0x210`/`+0x214`
+    // (`0x43D8E0` -> `0x403990` -> `0x48ED80`); the walk advances to the next
+    // un-modelled member of the same retail sequence. The record the stop
+    // belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains("game session.getTerrainFromPos(10, 9, true)")
-            && stop.contains("0x3002090A")
-            && stop.contains("SATD-srpgstudio-map-scene"),
-        "the BATTLESETUP entry answers the unit's turn-state list and stops at the session \
-         terrain arm's undecoded chip and terrain tables: {first}"
+        stop.contains(r#"unit style does not declare "getFusionAttackData""#),
+        "the BATTLESETUP entry answers the unit's turn-state list and terrain, and stops at \
+         the next un-modelled member: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

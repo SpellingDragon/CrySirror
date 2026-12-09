@@ -106,16 +106,41 @@
 //! `getPassableAggregation`, `getTerrainGroup`. `getId` (`0x42BB90`, vtable
 //! slot 7) answers `[wrapper+4][+8]`, i.e. the record's list id.
 //!
+//! # Where the two structures sit in the stream
+//!
+//! `0x492220` runs the project loader's cursor in stream order: the project map
+//! list (`0x494CE0`, class `0x190`), one class-`0x1F4` list, then
+//! `0x495250(project+0x490)` — the sixteen class-`0x12C` chip lists — then the
+//! `project+0x10` block, the `+0x4C` block, a class-`0x464` block and only then
+//! the base-data pair `0x494160` (classes `0`/`1`/`2`/`3`/`4`/`5`, the two
+//! class-`0x64` tables, class `0xCF`, ...). So the chip block lies **between
+//! the map list and the class-0 unit list**, and the two class-`0x64` tables lie
+//! **after the class-1 list**. The port therefore scans each structure in its
+//! own window instead of one window after the class list.
+//!
+//! The retail chain `0x45CCC0` instead takes both structures from the document
+//! header's own block table: `0x45D225` splits the word at header `+0x10`
+//! (`0x3F` in this copy) into five "already present elsewhere" flags, and
+//! `0x45CF2F` skips the sixteen class-`0x12C` lists when bit 0 is set
+//! (`0x45D200` frees the same lists under the same flag), while `0x494160`'s
+//! class-`0x64` reads are unconditional in both chains. In this copy bit 0 is
+//! set, so the native has **no** chip list for either selector family and the
+//! decoder's chip-miss fallback (`0x48EE3C`) is the arm the installed map
+//! reaches; the terrain tables are present and real.
+//!
 //! # What this copy carries
 //!
-//! The retail section (21,919,990 plaintext bytes) holds **no** class-`0x12C`
-//! chip records, **no** class-`0x64` table records and **no** class-`0x65`
-//! terrain records: whole-section scans with these grammars find none, and the
-//! section has no `0xFFFF`-heavy `u16` array run a terrain table would need. The
-//! datasets are empty here, so the native's in-bounds arm has no chip and no
-//! `+0x214` head and reaches its error arm instead of a terrain. The port answers
-//! that state by name ([`SATD_TERRAIN`]) rather than inventing a terrain; a copy
-//! that carries the records resolves through [`Terrain::resolve`].
+//! The retail section (21,919,990 plaintext bytes) carries **no** class-`0x12C`
+//! chip block: a strict scan of the window between the map list (ends
+//! `0xB91FEE`) and the class-0 unit list (`0x13B572C`) finds no sixteen-list run
+//! whose records carry names, which matches header `+0x10` bit 0 above. The two
+//! class-`0x64` lists are present at `0x146C7DA` (the by-name list, seventeen
+//! tables, ends `0x1473E0C`) and `0x1473E0C` (the by-id list, seven tables, ends
+//! `0x1478964`), each table carrying its `u16` arrays and its class-`0x65`
+//! records (`genndai32W`/`Mountains`/`異空間`/... by name, `屋外`/`屋内`/... by
+//! id). `tests/title.rs` pins the pair and the answer the installed map's
+//! `(10, 9)` cell resolves to. A copy without the pair installs the empty state
+//! and the lookup answers the decoder's own error arm ([`SATD_TERRAIN`]).
 
 use anyhow::{Result, bail};
 
@@ -155,6 +180,13 @@ pub struct TerrainRecord {
     pub name: String,
     /// The text at `+0x1C`.
     pub description: String,
+    /// The `+0x40` `0x9C6` list's ids, in list order. The script binder
+    /// `0x45BDD0` builds the record's `+0x118` reference list over this list
+    /// (`+0x238` = `record+0x40`, `+0x23C = 4`, the class-4 skill data list),
+    /// and `0x436000` (wrapper slot 15) answers it AddRef'd, which is the
+    /// `getSkillReferenceList` the script's `_pushSkillValue` calls on a
+    /// terrain (`singleton\singleton-skillcontrol.js:317`).
+    pub skills: Vec<u32>,
 }
 
 /// One class-`0x64` terrain table: the row width, the two id arrays and the
@@ -354,31 +386,39 @@ impl Answer {
     }
 }
 
-/// Decode the three structures from a section, scanning from `from`.
+/// Decode the three structures from a section.
 ///
-/// The section is walked in loader order: the maps first, then the base-data
-/// block. The classes between the map list and the terrain tables are not
-/// decoded by this port, so both structures are addressed by their own grammar
-/// the way [`crate::class_list`] addresses its pair: one fully walked run of
-/// sixteen class-`0x12C` lists and one fully walked pair of class-`0x64` lists.
-/// Zero and two or more runs both fail by name.
-pub fn decode(section: &crate::event::DataSection, tag: u32, from: usize) -> Result<Terrain> {
+/// `chips` is the window the project loader walks between the map list and the
+/// class-0 unit list, where `0x495250` reads the sixteen class-`0x12C` lists;
+/// `tables_from` is where `0x494160` reads the two class-`0x64` lists, after the
+/// class-1 list. Each structure is addressed by its own grammar the way
+/// [`crate::class_list`] addresses its pair: one fully walked run of sixteen
+/// class-`0x12C` lists and one fully walked pair of class-`0x64` lists, with
+/// every table naming itself and at least one list carrying a terrain record.
+/// Zero runs install the native constructor's empty state; two or more fail by
+/// name instead of picking one.
+pub fn decode(
+    section: &crate::event::DataSection,
+    tag: u32,
+    chips: (usize, usize),
+    tables_from: usize,
+) -> Result<Terrain> {
     let bytes = section.bytes();
     let mut terrain = Terrain::default();
+    // The chip block: sixteen class-`0x12C` lists in the stream window. A run
+    // is accepted only when every list carries at least one named chip record,
+    // because a zero-filled payload and an event record both parse as sixteen
+    // empty lists.
+    let (chip_from, chip_to) = chips;
+    let chip_to = chip_to.min(bytes.len());
     let mut chip_runs: Vec<(usize, Vec<Vec<ChipRecord>>)> = Vec::new();
-    let mut table_pairs: Vec<(usize, Vec<TerrainTable>, usize, Vec<TerrainTable>)> = Vec::new();
-    let mut at = from.max(section.cursor());
+    let mut at = chip_from.max(section.cursor());
     // Lists are not four-byte aligned (records carry texts), so the scan steps
-    // two bytes; a count word itself is a full word.
-    while at + 4 <= bytes.len() {
-        if let Some((end, lists)) = chip_run_at(bytes, at) {
+    // two bytes.
+    while at + 4 <= chip_to {
+        if let Some((end, lists)) = chip_run_at(bytes, at, chip_to) {
             chip_runs.push((at, lists));
             at = end;
-            continue;
-        }
-        if let Some(found) = table_pair_at(bytes, at, tag) {
-            at = found.2;
-            table_pairs.push(found);
             continue;
         }
         at += 2;
@@ -390,6 +430,23 @@ pub fn decode(section: &crate::event::DataSection, tag: u32, from: usize) -> Res
             chip_runs.len(),
             offsets.join(", ")
         );
+    }
+    if let Some((at, lists)) = chip_runs.pop() {
+        terrain.chip_block = Some(at);
+        // `0x48ED80` reads the block's **first** list, never a list indexed by
+        // the selector.
+        terrain.chips = lists.into_iter().next().unwrap_or_default();
+    }
+    // The two class-`0x64` lists, read back to back by `0x494160`.
+    let mut table_pairs: Vec<(usize, Vec<TerrainTable>, usize, Vec<TerrainTable>)> = Vec::new();
+    let mut at = tables_from.max(section.cursor());
+    while at + 4 <= bytes.len() {
+        if let Some(found) = table_pair_at(bytes, at, tag) {
+            at = found.2;
+            table_pairs.push(found);
+            continue;
+        }
+        at += 2;
     }
     if table_pairs.len() > 1 {
         let offsets: Vec<String> = table_pairs
@@ -403,10 +460,6 @@ pub fn decode(section: &crate::event::DataSection, tag: u32, from: usize) -> Res
             offsets.join(", ")
         );
     }
-    if let Some((at, lists)) = chip_runs.pop() {
-        terrain.chip_block = Some(at);
-        terrain.chips = lists.into_iter().next().unwrap_or_default();
-    }
     if let Some((at, by_name, _, by_id)) = table_pairs.pop() {
         terrain.by_name_at = Some(at);
         terrain.by_name = by_name;
@@ -415,23 +468,58 @@ pub fn decode(section: &crate::event::DataSection, tag: u32, from: usize) -> Res
     Ok(terrain)
 }
 
-/// One run of [`CHIP_LISTS`] class-`0x12C` lists at `at`.
-fn chip_run_at(bytes: &[u8], at: usize) -> Option<(usize, Vec<Vec<ChipRecord>>)> {
+/// One run of [`CHIP_LISTS`] class-`0x12C` lists at `at`, all inside `limit`.
+fn chip_run_at(bytes: &[u8], at: usize, limit: usize) -> Option<(usize, Vec<Vec<ChipRecord>>)> {
     let mut cursor = Cursor { bytes, at };
     let mut lists = Vec::with_capacity(CHIP_LISTS);
     for _ in 0..CHIP_LISTS {
-        lists.push(cursor.chip_list().ok()?);
+        if cursor.at >= limit {
+            return None;
+        }
+        let list = cursor.chip_list().ok()?;
+        // A chip list names its chips; an all-empty list is a zero run, not a
+        // block member (`0x48EE30` compares the name's sibling id, but a block
+        // with no names at all is not a chip block).
+        if !list.iter().any(|chip| !chip.name.trim_end_matches('\0').is_empty()) {
+            return None;
+        }
+        lists.push(list);
     }
     Some((cursor.at, lists))
 }
 
 /// One pair of class-`0x64` lists at `at`; the tuple is
 /// `(offset, by-name, end, by-id)`.
-fn table_pair_at(bytes: &[u8], at: usize, tag: u32) -> Option<(usize, Vec<TerrainTable>, usize, Vec<TerrainTable>)> {
+fn table_pair_at(
+    bytes: &[u8],
+    at: usize,
+    tag: u32,
+) -> Option<(usize, Vec<TerrainTable>, usize, Vec<TerrainTable>)> {
     let mut cursor = Cursor { bytes, at };
     let by_name = cursor.table_list(tag).ok()?;
+    let second = cursor.at;
     let by_id = cursor.table_list(tag).ok()?;
-    Some((at, by_name, cursor.at, by_id))
+    // `0x480810`'s text at `+0x24` is the name the `+0x210` lookup compares, so
+    // a real table names itself; its `+0x20` list is the terrain set, so at
+    // least one list carries a named record. The section's zero runs and event
+    // payloads parse as nameless tables with empty record lists.
+    for list in [&by_name, &by_id] {
+        if !list
+            .iter()
+            .all(|table| !table.name.trim_end_matches('\0').is_empty())
+        {
+            return None;
+        }
+        if !list.iter().any(|table| {
+            table
+                .records
+                .iter()
+                .any(|record| !record.name.trim_end_matches('\0').is_empty())
+        }) {
+            return None;
+        }
+    }
+    Some((at, by_name, second, by_id))
 }
 
 /// A sequential reader over the section bytes with named failures.
@@ -494,12 +582,15 @@ impl Cursor<'_> {
         for _ in 0..count {
             let id = self.word("chip record id +0x8")?;
             let second = self.word("chip record word +0x10")?;
-            if second > 0x10000 {
+            // `0x47E2E0` reads this word unbounded; the bound is this port's
+            // corruption guard, wide enough for the `0x20000`-shaped values the
+            // map payloads here carry.
+            if second > 0x10_0000 {
                 bail!("the chip record {id} carries +0x10 = {second:#x}");
             }
             let name = self.text("chip name +0xC")?;
             let trailing = self.word("chip record word +0x24")?;
-            if trailing > 0x10000 {
+            if trailing > 0x10_0000 {
                 bail!("the chip record {id} carries +0x24 = {trailing:#x}");
             }
             chips.push(ChipRecord {
@@ -579,9 +670,13 @@ impl Cursor<'_> {
         if tag >= 0x441 {
             self.word("terrain record word +0x38")?;
         }
-        if tag >= 0x465 {
-            self.id_list()?;
-        }
+        // `+0x40`: the class-4 skill id list the script binder turns into the
+        // record's `getSkillReferenceList`.
+        let skills = if tag >= 0x465 {
+            self.id_list()?
+        } else {
+            Vec::new()
+        };
         if tag >= 0x487 {
             self.text("terrain record text +0xA4")?;
             let packed = self.word("terrain record word +0xA8")?;
@@ -606,17 +701,21 @@ impl Cursor<'_> {
             pair,
             name,
             description,
+            skills,
         })
     }
 
-    /// One `0x9C6` id list: a count, then `{ id, word }` per record (`0x47DDF0`).
-    fn id_list(&mut self) -> Result<()> {
+    /// One `0x9C6` id list: a count, then `{ id, word }` per record
+    /// (`0x47DDF0`). The answers are the `+0xC` words, the ids `getTypeData`
+    /// resolves in the owner's data list.
+    fn id_list(&mut self) -> Result<Vec<u32>> {
         let count = self.count("0x9C6 id list", MAX_RECORDS)?;
+        let mut values = Vec::with_capacity(count as usize);
         for _ in 0..count {
             self.word("0x9C6 record id +0x8")?;
-            self.word("0x9C6 record word +0xC")?;
+            values.push(self.word("0x9C6 record word +0xC")?);
         }
-        Ok(())
+        Ok(values)
     }
 }
 
