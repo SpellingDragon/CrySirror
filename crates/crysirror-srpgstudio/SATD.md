@@ -814,13 +814,19 @@ still answers null. Then delete this entry.
 ## SATD-srpgstudio-save-format
 
 **Scope and current location.** [`script_js::load_save_manager`](src/script_js.rs)
-and the `LoadSaveManager` rows: `saveFile`, `loadFile` and
-`setTemporaryInterruptionData` fail by name with this id, while
-`getSaveFileCount` answers the session's cached count (0 on a launch that read
-none). The affected behaviour is the native load/save manager
-(`root.getLoadSaveManager`, handler `0x4267C0` → `[0x5032F4]`) and the save
-format behind it. The native-api reference's `save:save%02d.sav` row carries the
-same id.
+and the `LoadSaveManager` rows: the twelve file/folder members (`saveFile`,
+`loadFile`, the interruption-file family, the two sync scans and the info
+members) fail by name with this id, while `getSaveFileCount` answers the
+session's cached count (0 on a launch that read none) and
+`setTemporaryInterruptionData` answers through
+[`save`](src/save.rs) — it gates on the savable scene types and the
+`game.ini` `[game] ScriptErrorTerminate` switch (`0x446A40..0x446A66`; this
+copy's zero key closes the native serialization, a no-op either way) and, when
+the gate opens, stores the port's `Checkpoint` prefix stream in the session
+cells (`[0x502FB4]+0x2C8`/`+0x2CC`). The affected behaviour is the native
+load/save manager (`root.getLoadSaveManager`, handler `0x4267C0` →
+`[0x5032F4]`) and the save format behind it. The native-api reference's
+`save:save%02d.sav` row carries the same id.
 
 **Recovered 2026-12-09 (read-only static probe; see
 [the native-api section](../../docs/native-api/srpgstudio.md#the-save-manager-and-its-temporary-interruption-data-2026-12-09)).**
@@ -869,3 +875,4 @@ entry and its references.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-09 | Recovered the manager object, the fourteen-member dispatch, the shared writer/reader pair, the 0x28-byte header and the `setTemporaryInterruptionData` checkpoint, so the BATTLESETUP stop is classified as the save format rather than a member gap; nothing was implemented. | The stream body (list records, the 0x190 table, four cells, the stamp) and the restart switch's ini key. |
+| 2026-12-09 | Implemented `src/save.rs` and answered `setTemporaryInterruptionData`: the ini restart switch (this copy: zero key, native no-op), the savable-scene gate, the 0x28 header (magic/fingerprint/stamp/version) with the reader's own gates, the 0x0C body prefix (map id, step, elapsed time) and the interruption session cells; the twelve file members keep named refusals with their handler's first missing service. The BATTLESETUP stop advanced past the manager to `game session does not declare "getMapCommonEventList"`. | The file envelope (`save%02d.sav` writer/reader, the folder scan), the body layers past `+0x0C` (five session words, uneval custom text, the 0x190 table, four list groups, `0x4966D0`), the project fingerprint (`SATD-srpgstudio-project-fields`) and a wall-clock stamp source. |

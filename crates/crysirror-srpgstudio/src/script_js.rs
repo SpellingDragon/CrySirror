@@ -1663,9 +1663,50 @@ fn empty_list_data(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> Js
     Ok(JsValue::null())
 }
 
-/// `root.getLoadSaveManager()`: the load/save manager object.
-pub fn load_save_manager(ctx: &mut Context) -> Result<JsValue> {
+/// The session cells the load/save manager's gate reads.
+///
+/// The native setter reads the session directly (`[0x502FB4]+0x56FB8` and
+/// `[0x510500]+8` at `0x446A3A..0x446A66`); the port publishes the two values
+/// when `root.getLoadSaveManager()` builds the object, the same way
+/// [`game_session`] publishes the installed record. The one retail call site
+/// (`singleton\singleton-wrapper.js:60`) uses the manager in the same
+/// expression that fetches it, so the snapshot is the value the handler reads.
+#[derive(Debug, Clone, Copy)]
+pub struct SaveGate {
+    /// The base scene record's type (`[0x502FB4]+0x56FB8`, `root.getBaseScene`).
+    pub base_scene: i32,
+    /// Whether `game.ini`'s `[game] ScriptErrorTerminate` is non-zero. The
+    /// native app cell is `[0x510500]+8`, written by the ini reader at
+    /// `0x44BBD9`: `1` when the key is missing or `0`, `0` when it is
+    /// non-zero, and the setter proceeds only when it is `0`.
+    pub restart_on_error: bool,
+}
+
+/// `root.getLoadSaveManager()`: the `IScriptLoadSaveManager` object.
+///
+/// The interface declares fourteen members at vtable indices 7..20 of the
+/// object `[0x5032F4]` (vtable `0x4DE398`); thirteen of them are file or
+/// session operations on the save folder, and only one is on the flow this
+/// port runs: `setTemporaryInterruptionData` (`0x446A30`, member 18), the
+/// in-memory checkpoint `RetryControl.register` takes at the end of the
+/// battle-setup entry.
+///
+/// That member answers now. Its gate is the scene type (`3`/`4`/`6` or
+/// `[0x14, 0xC350]`, `0x446A40..0x446A5D`) and the restart switch
+/// (`0x446A5D..0x446A66`); when both pass it serializes with the same writer
+/// `saveFile` uses and stores the bytes at `[0x502FB4]+0x2C8`/`+0x2CC`. The
+/// port serializes the three body fields it holds and stores them in
+/// [`crate::save`]'s session cells; the fields it cannot carry are named there.
+///
+/// The other thirteen members keep their named refusal: the port writes no
+/// save file, and every one of them needs the file envelope (`0x41A5A0` path
+/// builder, `0x416DF0` writer, `0x496D00` whole-file reader) plus the body
+/// layers `crate::save` does not decode (`SATD-srpgstudio-save-format`).
+pub fn load_save_manager(ctx: &mut Context, gate: SaveGate) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
+    // `getSaveFileCount` (`0x446890`) answers `[[0x502FB4]+0x56F94]+8`, the
+    // cached scan's count. The port never scans the save folder, so the cached
+    // record table is empty — the value a launch that read no file holds.
     let count = FunctionObjectBuilder::new(
         ctx.realm(),
         NativeFunction::from_copy_closure_with_captures(
@@ -1679,15 +1720,42 @@ pub fn load_save_manager(ctx: &mut Context) -> Result<JsValue> {
     object
         .set(JsString::from("getSaveFileCount"), count, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.getSaveFileCount: {error}"))?;
-    for name in ["saveFile", "loadFile", "setTemporaryInterruptionData"] {
+    let gate = gate_values(ctx, gate)?;
+    let checkpoint = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            set_temporary_interruption_data,
+            JsValue::from(gate),
+        ),
+    )
+    .name(JsString::from("setTemporaryInterruptionData"))
+    .length(3)
+    .build();
+    object
+        .set(
+            JsString::from("setTemporaryInterruptionData"),
+            checkpoint,
+            false,
+            ctx,
+        )
+        .map_err(|error| {
+            anyhow!("srpgstudio: LoadSaveManager.setTemporaryInterruptionData: {error}")
+        })?;
+    // `isInterruptionFileLoadable` (`0x446BD0`) asks the save folder whether
+    // `interruption.sav` exists; the port never reads that folder, so the
+    // answer would be a zeroed scan rather than the folder's state.
+    for (name, reason) in SAVE_MANAGER_OPEN_MEMBERS {
         let method = FunctionObjectBuilder::new(
             ctx.realm(),
             NativeFunction::from_copy_closure_with_captures(
-                |_this, _args, name, _ctx| {
-                    let name = name.to_string(_ctx).map_err(|error| js_err(format!("LoadSaveManager: {error}")))?;
+                move |_this, _args, name, _ctx| {
+                    let name = name
+                        .to_string(_ctx)
+                        .map_err(|error| js_err(format!("LoadSaveManager: {error}")))?;
                     Err(js_err(format!(
-                        "srpgstudio: LoadSaveManager.{} is Open (SATD-srpgstudio-save-format); the port writes no save file",
-                        name.to_std_string_escaped()
+                        "srpgstudio: LoadSaveManager.{} is Open ({}); {reason}",
+                        name.to_std_string_escaped(),
+                        crate::save::SATD_SAVE_FORMAT,
                     )))
                 },
                 JsValue::from(JsString::from(name)),
@@ -1700,7 +1768,153 @@ pub fn load_save_manager(ctx: &mut Context) -> Result<JsValue> {
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.{name}: {error}"))?;
     }
-    Ok(object.into())
+    Ok(declared_object(object, load_save_manager_get, ctx))
+}
+
+/// The gate as the two numbers the member closure carries, in one object
+/// (Boa's native closures take a single traced capture).
+fn gate_values(ctx: &mut Context, gate: SaveGate) -> Result<JsValue> {
+    let values = JsObject::with_object_proto(ctx.intrinsics());
+    values
+        .set(
+            JsString::from("scene"),
+            JsValue::from(gate.base_scene),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager gate.scene: {error}"))?;
+    values
+        .set(
+            JsString::from("restart"),
+            JsValue::from(gate.restart_on_error),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager gate.restart: {error}"))?;
+    Ok(values.into())
+}
+
+/// The twelve `IScriptLoadSaveManager` members that stay open, with the step
+/// their handler needs.
+///
+/// Each name is a vtable row of the object at `[0x5032F4`] (see
+/// `docs/native-api/srpgstudio.md`); the string is the reason, so the refusal
+/// carries the handler's first missing service rather than "not implemented".
+const SAVE_MANAGER_OPEN_MEMBERS: [(&str, &str); 12] = [
+    (
+        "saveFile",
+        "0x446780 builds the slot path through 0x41A5A0 and writes 0x416EC0's stream with \
+         0x496C80/0x496DC0",
+    ),
+    (
+        "loadFile",
+        "0x446820 opens the slot path through 0x496D00 and parses it with 0x4171C0",
+    ),
+    (
+        "getSaveFileInfo",
+        "0x4468B0 reads the cached record table at [[0x502FB4]+0x56F94]+0x2C+index*0x28, which \
+         only the folder scan 0x41A100 fills",
+    ),
+    (
+        "copyFile",
+        "0x4468E0 copies two slot paths with CopyFileW (0x4C512C) and rescans",
+    ),
+    (
+        "deleteFile",
+        "0x446950 deletes the slot path with DeleteFileW (0x4C51E8) and rescans",
+    ),
+    (
+        "saveInterruptionFile",
+        "0x4469B0 writes `interruption.sav` through 0x416DF0",
+    ),
+    (
+        "loadInterruptionFile",
+        "0x446B30 reads `interruption.sav` through 0x496D00 and 0x4171C0",
+    ),
+    (
+        "deleteInterruptionFile",
+        "0x446B90 deletes `interruption.sav` with DeleteFileW (0x4C51E8)",
+    ),
+    (
+        "isInterruptionFileLoadable",
+        "0x446BD0 asks the save folder for `interruption.sav` through 0x41A670/GetFileAttributesW \
+         (0x4C523C), which needs the folder scan the port does not run",
+    ),
+    (
+        "getInterruptionFileInfo",
+        "0x446C20 answers the cached `interruption.sav` record at [[0x502FB4]+0x56F94]+0",
+    ),
+    (
+        "syncSaveFile",
+        "0x41A100 rescans `save%02d.sav` for slots 0..N and rebuilds the cached record table",
+    ),
+    (
+        "syncInterruptionFile",
+        "0x41A220 refreshes the cached `interruption.sav` record",
+    ),
+];
+
+/// The `get` trap of the load/save manager object: the fourteen declared
+/// members resolve, any other name is a TypeError naming the interface.
+fn load_save_manager_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptLoadSaveManager", args, ctx)
+}
+
+/// `LoadSaveManager.setTemporaryInterruptionData(step, mapId, obj)` (member 18,
+/// `0x446A30`).
+///
+/// The handler is not a file writer. It accepts scene types `3`, `4` and `6`
+/// and any type in `[0x14, 0xC350]` (`0x446A40..0x446A5D`), proceeds only when
+/// `[0x510500]+8` is zero (`0x446A5D..0x446A66`), and then runs the save
+/// serializer `0x416EC0` into a fresh `0x3700000`-byte buffer whose length and
+/// bytes replace `[0x502FB4]+0x2C8`/`+0x2CC` (`0x446ABF..0x446B0A`). Nothing is
+/// returned: the script-error path (`0x46E576..0x46E636`) is the only reader.
+///
+/// This copy's `game.ini` carries `ScriptErrorTerminate=0`, whose cell is `1`,
+/// so the native call is a no-op here — the port serializes nothing in that
+/// case either. A copy with the key non-zero stores the port's
+/// [`crate::save::Checkpoint`] stream.
+fn set_temporary_interruption_data(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.setTemporaryInterruptionData";
+    if args.len() != 3 {
+        return Err(js_err(format!(
+            "srpgstudio: {METHOD} takes 3 argument(s), got {}",
+            args.len()
+        )));
+    }
+    let gate = gate
+        .as_object()
+        .ok_or_else(|| js_err(format!("srpgstudio: {METHOD} gate is not an object")))?;
+    let base_scene = gate
+        .get(JsString::from("scene"), ctx)?
+        .to_number(ctx)? as i32;
+    if !crate::save::savable_scene(base_scene) {
+        // `0x446A57 ja 0x446B1B`: not a savable scene, the handler returns
+        // without touching the buffer.
+        return Ok(JsValue::undefined());
+    }
+    if !gate
+        .get(JsString::from("restart"), ctx)?
+        .to_boolean()
+    {
+        // `0x446A66 jne 0x446B1B`: the restart switch is closed, so nothing is
+        // serialized and the previous buffer is left alone.
+        return Ok(JsValue::undefined());
+    }
+    let step = js_int_arg(args, 0, METHOD, ctx)?;
+    let map_id = js_int_arg(args, 1, METHOD, ctx)?;
+    let checkpoint = crate::save::Checkpoint {
+        map_id: map_id as u32,
+        step: step as u32,
+        elapsed_ms: crate::save::elapsed_ms(),
+    };
+    crate::save::store_interruption(checkpoint.encode());
+    Ok(JsValue::undefined())
 }
 
 thread_local! {
@@ -3579,6 +3793,9 @@ pub fn reset_session_scalars() {
     SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
     install_terrain(None);
     LAST_TERRAIN.with(|slot| *slot.borrow_mut() = None);
+    // `[0x503178]`, `[0x502FB4]+0x571EC` and the temporary checkpoint buffer
+    // the load/save manager keeps.
+    crate::save::reset();
 }
 
 thread_local! {
@@ -4426,6 +4643,9 @@ fn initialize_meta_session(base: &JsValue, args: &[JsValue], ctx: &mut Context) 
         .ok_or_else(|| js_err("srpgstudio: MetaSession.setDifficulty is not a method".to_string()))?;
     let difficulty = args.first().cloned().unwrap_or(JsValue::null());
     setter.call(&meta.clone().into(), &[difficulty], ctx)?;
+    // `0x4164E9`: the new meta session starts at zero elapsed play time, which
+    // is the value the save writer reads from `[0x503178]` (`0x4176A8`).
+    crate::save::clear_elapsed();
     Ok(JsValue::undefined())
 }
 

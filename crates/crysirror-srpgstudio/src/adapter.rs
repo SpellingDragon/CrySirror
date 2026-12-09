@@ -33,7 +33,7 @@ use std::{
     cell::RefCell,
     collections::BTreeMap,
     fs::File,
-    path::PathBuf,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -250,6 +250,12 @@ struct Session {
     high_perf: bool,
     /// `game.ini` `TestPlay`: the test-play flag.
     test_play: bool,
+    /// `[0x510500]+8`: the script-error restart switch. `0x44BBD9` writes it
+    /// from `game.ini`'s `[game] ScriptErrorTerminate` — `1` when the key is
+    /// missing or `0`, `0` when it is non-zero — and
+    /// `LoadSaveManager.setTemporaryInterruptionData` (`0x446A5D..0x446A66`)
+    /// serializes only when the cell is `0`.
+    script_error_restart: bool,
     /// `[0x510500]+4 -> +8`: the absolute-hit flag; `None` is the null pointer
     /// the handler answers FALSE from.
     absolute_hit: Option<bool>,
@@ -331,6 +337,7 @@ impl Session {
             full_screen: false,
             high_perf: false,
             test_play: false,
+            script_error_restart: false,
             absolute_hit: None,
             console: false,
             settings: [false; 7],
@@ -455,6 +462,9 @@ pub struct SrpgVm {
     page_offset: Option<usize>,
     /// The frame boundary handed to the host.
     frame_due: Option<u64>,
+    /// The host clock read at the previous frame boundary; `[0x503178]` grows
+    /// by the difference (`0x44E02C`).
+    last_tick: Option<u64>,
     /// Set once `changeScene(0)` ran and `ScriptCall_Enter(0, -1)` returned.
     scene_entered: bool,
     /// The frame's draw list and the last committed visual set.
@@ -477,6 +487,7 @@ impl SrpgVm {
             events: None,
             page_offset: None,
             frame_due: None,
+            last_tick: None,
             scene_entered: false,
             draw: Rc::new(RefCell::new(draw::DrawState::new(screen))),
         }
@@ -509,6 +520,12 @@ impl SrpgVm {
                     .any(|record| record.name.to_ascii_lowercase().ends_with(".js"))
             })
             .context("srpgstudio: the store run carries no `.js` unit")?;
+        // `game.ini`'s `[game] ScriptErrorTerminate`: the app cell
+        // `[0x510500]+8` the ini reader writes at `0x44BBD9` (1 for a missing
+        // or zero key, 0 for a non-zero one). The load/save manager's
+        // temporary checkpoint is armed only when the cell is 0.
+        self.session.borrow_mut().script_error_restart =
+            read_script_error_restart(&self.config.game_dir);
         self.boot = Boot::Opened { file, store };
         Ok(())
     }
@@ -894,6 +911,13 @@ impl SrpgVm {
             self.run_hook(host, "Enter", &[scene::TITLE_SCENE, -1])?;
         }
         let now = host.now_ms();
+        // `0x44E02C` adds the frame's own delta to `[0x503178]`, the elapsed
+        // play time the save writer reads (`0x4176A8`); the port adds the host
+        // clock's delta at the same frame boundary.
+        if let Some(previous) = self.last_tick {
+            crate::save::add_elapsed(u32::try_from(now.saturating_sub(previous)).unwrap_or(u32::MAX));
+        }
+        self.last_tick = Some(now);
         match self.frame_due {
             None => {
                 let due = now.saturating_add(FRAME_MS);
@@ -1047,6 +1071,57 @@ fn port(error: anyhow::Error) -> Error {
     Error::Io(format!("{error:#}"))
 }
 
+/// `game.ini`'s `[game] ScriptErrorTerminate` as the app cell holds it.
+///
+/// The native reads the key with `GetPrivateProfileIntW` under the copy's own
+/// `game.ini` (`0x44B9B7`..`0x44BBD9`) and stores `1` when the key is missing
+/// or zero and `0` when it is non-zero, so a missing or unreadable file leaves
+/// the restart path disabled exactly as the API's `-1` default does. Only this
+/// key is read; the others under `[game]` stay with
+/// `SATD-srpgstudio-project-fields`. Keys and values are ASCII, so a copy whose
+/// comments are Shift_JIS still parses.
+fn read_script_error_restart(game_dir: &Path) -> bool {
+    let path = game_dir.join("game.ini");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut section = String::new();
+    for line in text.lines() {
+        let line = line.split(';').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+            section = name.trim().to_ascii_lowercase();
+            continue;
+        }
+        if section != "game" {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("ScriptErrorTerminate") {
+            continue;
+        }
+        let value = value.trim();
+        let digits: String = value
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == '-' || *c == '+')
+            .collect();
+        let parsed = digits.parse::<i32>().unwrap_or(0);
+        log::info!(
+            "srpgstudio: {} [game] ScriptErrorTerminate = {parsed}; the temporary interruption \
+             checkpoint is {}",
+            path.display(),
+            if parsed == 0 { "disabled" } else { "armed" }
+        );
+        return parsed != 0;
+    }
+    false
+}
+
 impl VmAdapter for SrpgVm {
     fn engine_id(&self) -> &'static str {
         ENGINE_ID
@@ -1163,6 +1238,11 @@ impl VmAdapter for SrpgVm {
             "scene": scene.unwrap_or(0),
             "scene_command": scene_command,
             "installed_map": installed_map,
+            // The load/save manager's session cells: `[0x503178]` (the elapsed
+            // play time the save writer copies) and the temporary checkpoint
+            // `setTemporaryInterruptionData` keeps at `[0x502FB4]+0x2C8`.
+            "elapsed_ms": crate::save::elapsed_ms(),
+            "save_checkpoint_bytes": crate::save::interruption_len(),
             // The base-data terrain structures behind `getTerrainFromPos`: the
             // class-0x12C chip block (absent in this copy by header `+0x10`
             // bit 0) and the two class-0x64 table lists `0x494160` reads.
@@ -1328,10 +1408,13 @@ impl RootSurface {
 
     /// `root.getLoadSaveManager()`: the load/save manager object.
     ///
-    /// The title asks `getSaveFileCount` to pick its default entry; the port
-    /// writes no save yet, so the client save mount has no readable file and
-    /// the count is 0 (a literal, not a guess: the count reads the mount once
-    /// the save leaf lands). The write/load entry points fail by name.
+    /// The manager's one script-visible member on this port's flow is
+    /// `setTemporaryInterruptionData`, which `RetryControl.register` takes at
+    /// the end of the battle-setup entry. Its gate reads the base scene record's
+    /// type (`[0x502FB4]+0x56FB8`) and the `game.ini` restart switch
+    /// (`[0x510500]+8`), so both are published with the object the way
+    /// [`Self::current_session`] publishes the installed record. The title's
+    /// `getSaveFileCount` is still 0: the port never scans the save folder.
     fn load_save_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("getLoadSaveManager")
             .context("srpgstudio: getLoadSaveManager is not in ROOT_MEMBERS")?;
@@ -1340,7 +1423,14 @@ impl RootSurface {
             "srpgstudio: root.getLoadSaveManager is {:?}, not Handled",
             row.status
         );
-        crate::script_js::load_save_manager(ctx)
+        let gate = {
+            let session = self.session.borrow();
+            crate::script_js::SaveGate {
+                base_scene: session.base_scene(),
+                restart_on_error: session.script_error_restart,
+            }
+        };
+        crate::script_js::load_save_manager(ctx, gate)
     }
 
     /// `root.getExternalData()`: the external-data object.

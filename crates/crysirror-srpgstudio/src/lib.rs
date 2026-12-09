@@ -11,6 +11,7 @@ pub mod host_api;
 pub mod map_list;
 pub mod media;
 pub mod project;
+pub mod save;
 pub mod scene;
 pub mod script_js;
 pub mod terrain;
