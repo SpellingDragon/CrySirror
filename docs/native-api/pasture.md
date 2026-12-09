@@ -787,3 +787,160 @@ the alternate layout the mode word `0xc4bdf6c != 3` selects
 (`0x476e04`–`0x476d9c`), segment 8 (`push 8` @ `0x158c6`) drawn into the
 `map.tad` quad buffer, and the global draw atlas `0x84bbdd0`, which the body
 does not bind itself.
+
+## 14. Game screen: the commission board (state 4, 09.4)
+
+The command bar's six slots are the label-table entries at `0x4a348c`
+(`0x475170`/`78`/`80`/`88`/`90`/`98`, drawn by the loop at
+`0x42c0c0`–`0x42c441`). Slot 0 stores game screen state 4
+(`movl $4,0x4(%esi)` @ `0x42a19f`) after clearing the row hover
+`0xc4bde78`, the word `0xc4bde7c`, the close hover `0xc4bde80` and the slot's
+alert badge `0xc4bc3a0 + 4 * slot` (`0x42a194`). The game body dispatches state
+4 to the board update `0x41a370` (draw `0x41a720`).
+
+| Slot | Label segment | State | Port status |
+| --- | --- | --- | --- |
+| 0 | `0x75170` | 4 | implemented (`crate::game::CommissionScreen`) |
+| 1 | `0x75178` | 5 | implemented (item box, §13) |
+| 2 | `0x75180` | 6 | named `Open` (body not read; arm `0x42a227`, store `0x42a22c`) |
+| 3 | `0x75188` | 7 | named `Open` (skills page; arm `0x42a256`, store `0x42a266`) |
+| 4 | `0x75190` | `0x14` | implemented (DATA screen) |
+| 5 | `0x75198` | `0x15` | implemented (settings screen) |
+
+Records. The board reads four 16-byte records at `0xc4bcef0`
+(`movl $0xc4bcef0,%edi` @ `0x41a38d`), bound `0xc4bcf30`
+(`cmpl $0xc4bcf30` @ `0x41a68d`; the draw loop bounds `0xc4bcf34` @ `0x41b02e`):
+`+0` commission id 1..7, `+4` deadline day, `+8` a word the draw only tests,
+`+0xc` row art segment. A record with `+0 <= 0` is skipped by both bodies
+(`testl (%edi),%ecx; jle` @ `0x41a394`). The row writer is **not located**: only
+deleters and readers were found, so the port keeps the record model and opens an
+empty board instead of inventing rows.
+
+Hit strip and close paths. Rows are hit at `x 962..1052`
+(`0x477008`/`0x477038`) and `y = 193 + 81i +/- 21`
+(`0x476cd8`, `0x476bf4`, `0x476b34`), bounds inclusive (`comiss`/`jb` @
+`0x41a3a4`–`0x41a3f8`); a hit stores `i + 1` in `0xc4bde78` (`0x41a408`) with or
+without a press. The close box is x `1029..1067`, y `102..140`
+(`0x477018`/`0x47704c`, `0x476c34`/`0x476c80` @ `0x41a6a1`–`0x41a6e0`); a left
+press inside sets the close hover `0xc4bde80` and leaves, and any right press
+leaves (`0x41a6f5`–`0x41a70c`: state 0 at `0xc4bdf5c`, bar hover 0 at
+`0xc4bdf88`).
+
+Row clicks (`0x41a413`–`0x41a658`, by the record's commission id):
+
+- 1..5: a 12-slot free-person scan (`0xc4bce2c` flag `== 1` and `0xc4bc60c`
+  record word `== 0`, `0x41a41f`–`0x41a448`) decides. On success the body plays
+  se 1, stores controller destination 3 at `0xc4bc2f0` (`0x41a4b6`) and target
+  `id + 1` at `0xc4bc2f4` (`0x41a4c7`–`0x41a52d`); with no free slot it plays
+  se 3 and loads the page `0x489990` (`0x41a44a`–`0x41a480`).
+- 6: stores screen state 7 (`0x41a537`), the skills page.
+- 7: with the item cell array empty (`cmpl $0,0xc4bce64` @ `0x41a563`) it loads
+  the page `0x487c80` (`0x41a593`); otherwise the confirm `0x407690(1)`
+  (`0x41a5a7`) leads to screen state `0xa` and a block re-initialisation
+  (`0x41a5dd`–`0x41a658`).
+
+The port carries these as `crate::game::CommissionAction` values and reports
+them as a named `Open` at the adapter: the destination-3 person screen, the
+skills page and the state-`0xa` block are not recovered, and the id-7 guard
+reads the item box's array, which the board does not own.
+
+Day expiry. The per-frame pass at `0x426e19`–`0x426e75` walks the same four
+records: a live record whose `+4` deadline is not after the day counter
+`0xc4bc320` (`cmpl 0x4(%edi),%esi; jl keep` @ `0x426e2b`) is removed by
+shifting the following records up one slot and zeroing the last
+(`0x426e35`–`0x426e61`). The loop advances both the pointer and the index after
+a shift, so the record moved into the vacated slot is not re-tested until the
+next frame; `CommissionScreen::expire` keeps that order.
+
+Draw (`0x41a720`–`0x41b189`). Two containers: the item object `0x4aa9a8`
+(`pic\menu\item.tad`, `0x763bc`) carries the panel segment 0 (`push 0` @
+`0x41a7bc`), each row's band segment 1 (`push 1` @ `0x41a9c9`), the hovered
+row's band and chip segments 6/7 (`push 6` @ `0x41ae69`, `push 7` @ `0x41af70`)
+and the close-button art 14/15 (`push 0xe` @ `0x41b0db`, `push 0xf` @
+`0x41b165`); the map object `0x4aae40` (`pic\menu\map.tad`, `0x76398`) carries
+the slot-0 icon segment 7 at the title emblem (`push 7` @ `0x41a856`), NDC
+`(-0.6921875, 0.7305555)..(-0.6140625, 0.5916666)` = `(197, 97)..(247, 147)`.
+The panel uses the same four NDC literals as the item box (§13).
+
+| Part | Box | Evidence |
+| --- | --- | --- |
+| Title | `float4(258, 102, 200, 40)`, 24 px, label-table entry 0 (`0x4a348c` → `0x475170`) | `0x477820`, `0x41c00000` @ `0x41a872`–`0x41a8c0` |
+| Empty marker | `float4(440, 305, 400, 40)`, 24 px, pointer `[0x4a31bc]` = `0x475224` (one unit, read in place) | `0x477a70` @ `0x41a8ce`–`0x41a91c` |
+| Row band | x 207..1073, `y = 234 + 81i +/- 2.5` | `0x477304`/`0x476954`, `0x476d40`/`0x476ae4` |
+| Row label | `(265, y, 800, 40)`, 21 px; pointer = table `0x47bcf0` first dword of row `id` | `0x43848000`/`0x44480000`/`0x42200000` @ `0x41ab3f`–`0x41ac38` |
+| DAY line | `(265, y + 16, 800, 40)`, 21 px; template `[0x4a31c4]` = `0x475230`, `%d` = record `+4` | `0x41ac42`–`0x41acd8` |
+| Fee label | `(150, y + 16 - 20, 800, 40)`, 21 px; text `[0x4a31cc]` = `0x475248` | `0x43160000`/`0x44480000` @ `0x41ad00`–`0x41ad5f` |
+| Fee amount | `(260, same y, 400, 40)`, 21 px; `wsprintfW` of template `[0x450880]` = `%d P` with the **constant** `0xbb8` | `0x43820000`/`0x43c80000`, `push $0xbb8` @ `0x41ad69`–`0x41ad9e` |
+| Execute | `(907, 192 + 81i - 20, 200, 40)`, 21 px; text `[0x4a31d4]` = `0x475250` | `0x4462c000`/`0x43480000`, `0x476cd4` @ `0x41af84`–`0x41afff` |
+
+The label anchors: a record with a deadline or an art segment draws its label at
+`y = 193 + 81i - 16 - 20` and then its DAY/fee/execute lines; a record with both
+words zero draws the label only, at `y = 193 + 81i - 20` (`0x41ab23`–`0x41ab6a`
+versus `0x41abb1`–`0x41abfb`, and the branch at `0x41aba7`). The table at
+`0x47bcf0` is 5 dwords per row; row `id`'s first dword is the label pointer
+(`0x44c990`, `0x44c9c0`, `0x44c9e4`, `0x44ca08`, `0x44ca30`, `0x44ca54`,
+`0x44ca88` for ids 1..7), so the label is a pool run read at runtime and the
+source embeds no game text. The fee amount is a constant in this build: `+8`
+only enables the fee line (`cmpl $0,0x4(%esi)` @ `0x41ace2`).
+
+Rerun commands:
+
+```
+EXE="$HOME/Downloads/cabi-被隔离的人们-解压/M/07/game.exe"
+objdump -d --start-address=0x42a18c --stop-address=0x42a1c9 "$EXE"   # slot 0 -> state 4 @ 0x42a19f
+objdump -d --start-address=0x41a370 --stop-address=0x41a720 "$EXE"   # the four row arms + close paths
+objdump -d --start-address=0x41a720 --stop-address=0x41b189 "$EXE"   # the draw body
+objdump -d --start-address=0x426e19 --stop-address=0x426e80 "$EXE"   # the expiry shift
+python3 - "$EXE" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+pe = struct.unpack_from('<I', b, 0x3c)[0]
+n = struct.unpack_from('<H', b, pe + 6)[0]
+o = pe + 24
+base = struct.unpack_from('<I', b, o + 28)[0]
+t = o + struct.unpack_from('<H', b, pe + 20)[0]
+secs = []
+for i in range(n):
+    h = t + i * 40
+    name = b[h:h + 8].split(b'\0')[0].decode()
+    vsize, va, raw, ptr = struct.unpack_from('<IIII', b, h + 8)
+    secs.append((name, va, vsize, ptr))
+def off(va):
+    rva = va - base
+    for _, sva, vsz, ptr in secs:
+        if sva <= rva < sva + vsz:
+            return ptr + rva - sva
+def u32(va):
+    return struct.unpack_from('<I', b, off(va))[0]
+def f32(va):
+    return struct.unpack_from('<f', b, off(va))[0]
+def text(va):                         # one NUL-terminated UTF-16LE run
+    o = off(va)
+    out = []
+    while True:
+        u = struct.unpack_from('<H', b, o)[0]
+        if u == 0:
+            return ''.join(out)
+        out.append(chr(u))
+        o += 2
+for i in range(6):                    # the label table (pointer, id) pairs
+    va = u32(0x4a348c + 8 * i)
+    print('slot', i, hex(va), repr(text(va)))
+for i in range(9):                    # the commission table, 5 dwords per row
+    print('row', i, [hex(u32(0x47bcf0 + 20 * i + 4 * k)) for k in range(5)])
+for va in (0x477008, 0x477038, 0x476cd8, 0x476bf4, 0x476b34, 0x477a70,
+           0x476d40, 0x476ae4, 0x476b20, 0x476b30, 0x476cd4):
+    print(hex(va), f32(va))
+PY
+cd /tmp/wt-integration && cargo test -p crysirror-pasture --release --test game 2>&1 | tee /tmp/pasture-commission14.log | tail -1; grep -q 'test result: ok' /tmp/pasture-commission14.log && grep -qE '^test pasture_commission_(board_opens_and_closes|rows_draw_and_expire) \.\.\. ok' /tmp/pasture-commission14.log
+```
+
+The record array, the click table and the draw above are established by these
+byte reads and by the synthetic fixtures of `tests/game.rs`; no frame of the
+original program was observed.
+
+Still open ❓: the writer of the commission records at `0xc4bcef0` (the port
+opens an empty board), the meaning of the `0xc4bde7c` word the entry clears,
+the alert-badge art (`0xc4bc3a0`), the row art segments the table's second
+dword names (2..8), the free-person scan's two arrays, and the destination-3
+person screen, skills page and state-`0xa` block behind the row clicks.
