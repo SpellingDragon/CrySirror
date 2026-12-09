@@ -2814,18 +2814,36 @@ fn js_anyhow(error: anyhow::Error) -> boa_engine::JsError {
 
 /// The `IScriptUnitStyle` object `unit.getUnitStyle()` answers.
 ///
-/// The three fusion members read cells the class-0 constructor writes and the
-/// loader never touches: `+0x274 = -1` (the parent id), `+0x27C = -2` (the child
-/// id) and `+0x278 = -2` (the data id), at `0x48C89C..0x48C8B0`. The native
-/// getters (`getFusionParent` `0x434A40`, `getFusionChild`, `getFusionData`)
-/// resolve those ids through the session's unit list (`[0x503270]+0x2A0`) and
-/// answer null when no unit carries one, which is what the two sentinels
-/// guarantee on this copy, so the answer is null rather than a looked-up unit.
+/// The fusion members read cells the class-0 initializer writes and the loader
+/// never touches: `+0x274 = -1` (the parent id), `+0x278 = -2` (the data id),
+/// `+0x27C = -2` (the child id) and `+0x1BC = -2` (the fusion-attack id), at
+/// `0x48C89C..0x48C8B0` and `0x48C914`. The native getters (`getFusionParent`
+/// `0x434A40`, `getFusionChild` `0x434B00`, `getFusionData` `0x434AB0`,
+/// `getFusionAttackData` `0x434CB0`) resolve those ids and answer the looked-up
+/// object or null when the lookup misses, which is what the sentinels guarantee
+/// on this copy, so the answer is null rather than a looked-up unit.
 /// `FusionControl.getFusionParent` (`singleton\singleton-fusioncontrol.js`) is
 /// the caller the battle-setup entry's `AllUnitList.getAliveList` reaches.
+///
+/// `getFusionAttackData` is the member the parameter read adds after
+/// `getFusionData()` answers null: `FusionControl.getLastValue` asks it for
+/// every index. Its cell is written only by the pair the same interface keeps
+/// beside it: `startFusionAttack` (`0x434C70`) stores the argument record's
+/// `+8` id into `+0x1BC` and `endFusionAttack` (`0x434C90`) restores `-2`. The
+/// getter resolves the id in the project list at `[0x503270]+0x2A0` (the list
+/// `getFusionParent` walks) and answers the hit node's `+0x2C8` reference,
+/// AddRef'd; `-2` never matches a node's `+8` index, so a unit the map walk
+/// built answers null. The non-null path needs a started attack and the fusion
+/// data record behind it, which no port path reaches (the entry's parameter
+/// read is the only caller and it runs before any attack).
 fn session_unit_style(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    for name in ["getFusionChild", "getFusionParent", "getFusionData"] {
+    for name in [
+        "getFusionChild",
+        "getFusionParent",
+        "getFusionData",
+        "getFusionAttackData",
+    ] {
         set_unit_member(&object, name, JsValue::null(), ctx)?;
     }
     Ok(declared_object(object, session_unit_style_get, ctx))

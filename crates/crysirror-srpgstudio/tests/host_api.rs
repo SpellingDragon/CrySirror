@@ -1997,6 +1997,28 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
             "getData({index}) is the native miss arm's null: {answer:?}"
         );
     }
+    // `getUnitStyle` (`0x42D5B0`) builds the `IScriptUnitStyle` wrapper over the
+    // same element. The fusion getters read the cells the class-0 initializer
+    // writes: `+0x274 = -1`, `+0x278 = -2`, `+0x27C = -2` (`0x48C89C..0x48C8B0`)
+    // and the fusion-attack id `+0x1BC = -2` (`0x48C914`). Only
+    // `startFusionAttack` (`0x434C70`) rewrites `+0x1BC`; nothing on the
+    // battle-setup walk does, so `getFusionAttackData` (`0x434CB0`) misses its
+    // lookup and answers null. `FusionControl.getLastValue` is the caller: the
+    // parameter read asks it after `getFusionData()` answers null.
+    let style = call_script_method(element, "getUnitStyle", &[], &mut ctx)?;
+    let style = style.as_object().expect("a unit-style object");
+    for member in [
+        "getFusionChild",
+        "getFusionParent",
+        "getFusionData",
+        "getFusionAttackData",
+    ] {
+        let answer = call_script_method(style, member, &[], &mut ctx)?;
+        assert!(
+            answer.is_null(),
+            "{member} answers the initializer's sentinel as null: {answer:?}"
+        );
+    }
     // The class object reads the element's `+0x54` id through the class list
     // at `[0x503270]+0x1FC`, which `root.getBaseData()` publishes. This
     // fixture builds a session over a map record only, so no base data was

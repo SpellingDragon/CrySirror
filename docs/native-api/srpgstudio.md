@@ -3882,3 +3882,90 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48EE90 130 --bytes
 The typelib walker's record order fixes the member's slot 24
 (`getPlayerList` is record 0 / slot 7, `getTerrainFromPos` record 18 /
 slot 24, `getMapBoundaryValue` record 13 / slot 19).
+
+## The fusion-attack member behind `IScriptUnitStyle.getFusionAttackData` (2026-12-09)
+
+Appended by the probe for the battle-setup stop that followed the terrain
+tables. Same copy (`game.exe` 1.316), same read-only static rule; addresses
+are virtual (image base `0x400000`), typelib arguments are file offsets.
+
+### The member and its vtable
+
+`unit.getUnitStyle()` (`0x42D5B0`) allocates a `0x10`-byte wrapper over the
+element with vtable `0x4DE2A0`. That vtable carries the seven
+IUnknown/IDispatch slots and **18** method slots (entries 7..24):
+
+| Slot | Body | Cell | Member |
+| ---: | ---: | --- | --- |
+| 7 | `0x434A10` | `[element+0x1A8]` AddRef'd | undeclared accessor (the element's own `IScriptUnit` wrapper) |
+| 8 | `0x434A40` | `+0x274` | `getFusionParent` |
+| 9 | `0x434AB0` | `+0x278` | `getFusionData` |
+| 10 | `0x434B00` | `+0x27C` | `getFusionChild` |
+| 11..14 | `0x434B50`, `0x434B70`, `0x434C00`, `0x434C30` | writes `+0x274`, `+0x278`, `+0x27C`; clears all | `setFusionParent`, `setFusionData`, `setFusionChild`, `clearFusionInfo` |
+| 15 | `0x434C70` | writes `+0x1BC` | `startFusionAttack` |
+| 16 | `0x434C90` | `+0x1BC = -2` | `endFusionAttack` |
+| 17 | `0x434CB0` | reads `+0x1BC` | **`getFusionAttackData`** |
+| 18..22 | `0x434D20`, `0x434D90`, `0x434DC0`, `0x434DF0`, `0x434E10` | `+0x280`, `+0x284` | `getMetamorphozeData`, `setMetamorphozeData`, `clearMetamorphozeData`, `getMetamorphozeTurn`, `setMetamorphozeTurn` |
+| 23 | `0x434E30` | `element+0x54` via `[0x503270]+0x1FC` -> `[node+0x144]` | `getSourceClass` |
+| 24 | `0x434E80` | writes `+0x288` | `enableMetamorphozeData` |
+
+The typelib run at `0x153E24` declares 15 names (records 1..15: `getFusionChild`,
+`getFusionParent`, `setFusionData`, `setFusionChild`, `setFusionParent`,
+`clearFusionInfo`, `startFusionAttack`, `endFusionAttack`,
+`getFusionAttackData`, `setMetamorphozeData`, `clearMetamorphozeData`,
+`getMetamorphozeTurn`, `setMetamorphozeTurn`, `getSourceClass`,
+`enableMetamorphozeData`). `getFusionData` and `getMetamorphozeData` are absent
+from that run although `singleton\singleton-fusioncontrol.js` calls both, and
+the run order is **not** the vtable order (`setFusionData` is record 3 but its
+body is vtable slot 12). The table above is fixed by the cell pairing: each
+setter writes the cell its getter reads.
+
+### `getFusionAttackData` (`0x434CB0`)
+
+```
+00434CB0  push ebp
+00434CB3  mov eax, [0x503270]        ; project / base-data singleton
+00434CB8  mov eax, [eax + 0x2A0]     ; the list getFusionParent also walks
+...
+00434CCC  mov eax, [ebp + 8]
+00434CCF  mov eax, [eax + 4]         ; the element
+00434CD2  mov eax, [eax + 0x1BC]     ; the fusion-attack id
+00434CD8  cmp [ecx + 8], eax         ; walk nodes by id
+...
+00434CF8  mov esi, [ecx + 0x2C8]     ; the hit node's reference
+00434CFD..CC05  AddRef (vtable +4)
+00434D08  mov [out], esi
+```
+
+A miss (empty list, or no node whose `+8` equals the id) writes the null out
+pointer at `0x434CE7` and returns. The id is `-2` on every unit the map walk
+builds: the class-0 initializer stores it with the fusion sentinels —
+
+```
+0048C89C  mov dword ptr [esi + 0x274], 0xFFFFFFFF   ; parent
+0048C8A6  mov dword ptr [esi + 0x278], 0xFFFFFFFE   ; fusion data
+0048C8B0  mov dword ptr [esi + 0x27C], 0xFFFFFFFE   ; child
+0048C8BA  mov dword ptr [esi + 0x280], 0xFFFFFFFE   ; metamorphoze data
+0048C914  mov dword ptr [esi + 0x1BC], 0xFFFFFFFE   ; fusion-attack data
+```
+
+— and only `startFusionAttack` (`0x434C70`: `[thisElement+0x1BC] =
+[argElement+8]`) rewrites it; `endFusionAttack` (`0x434C90`) restores `-2`.
+`-2` never matches a list index, so the member answers null.
+
+### The caller
+
+`FusionControl.getLastValue` (`singleton\singleton-fusioncontrol.js`) is the
+parameter read's path: `getFusionData()` answers null, then
+`getFusionAttackData()` is asked; null leaves the parameter unchanged.
+`MetamorphozeControl.getLastValue` then asks `getMetamorphozeData` (vtable slot
+18, cell `+0x280 = -2` from `0x48C8BA`).
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/residue/srpg_typelib.py 153E24 154050
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434CB0 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C880 30
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434C70 20
+```

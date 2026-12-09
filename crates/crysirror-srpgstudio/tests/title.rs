@@ -1183,28 +1183,26 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // `+0x54` id resolves to), answers the unit's `getTurnStateList` ->
             // `getCount` (the record's `+0x24C` `0x271D` turn-state list is
             // created empty by the initializer and the map walk never fills it,
-            // so `_pushObjectSkill`'s state loop runs zero times), and stops at
-            // the `ObjectType.TERRAIN` arm: `PosChecker.getTerrainFromPos`
-            // forwards to `session.getTerrainFromPos(x, y, true)`
-            // (`singleton\singleton-system.js:455`). The member is declared and
-            // keeps the native null arms, so the stop is the cell resolution it
-            // cannot answer: the enemy stands on (10, 9), whose `+0x224` word
-            // `0x3002090A` (`0x43D8E0` -> `0x403990` -> `0x48ED80`) indexes the
-            // class-`0x12C` chip lists at `[0x503270]+0x490`/`+0x4D0` and the
-            // terrain tables at `+0x210`/`+0x214`, neither of which the port
-            // decodes. A run that stopped anywhere else did not reach the scene
-            // the newGame branch selects.
+            // so `_pushObjectSkill`'s state loop runs zero times), resolves the
+            // `ObjectType.TERRAIN` arm's cell through the loaded chip/terrain
+            // tables (`0x43D8E0` -> `0x403990` -> `0x48ED80`), and enters the
+            // unit parameter read: `FusionControl.getLastValue` asks
+            // `getFusionData()` (null from the `+0x278` sentinel) and then
+            // `getFusionAttackData()` (null from the `+0x1BC` sentinel), and
+            // `MetamorphozeControl.getLastValue` next asks
+            // `getMetamorphozeData`, which the style object does not declare.
+            // A run that stopped anywhere else did not reach the scene the
+            // newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
-            // The terrain loader now populates the chip/terrain tables, so the
-            // walk advances past `getTerrainFromPos` to the next un-modelled
-            // member of the same retail sequence.
+            // The fusion getters answer the initializer's sentinels, so the
+            // parameter read advances to the metamorphoze member.
             anyhow::ensure!(
-                stop.contains(r#"unit style does not declare "getFusionAttackData""#),
-                "the BATTLESETUP entry answers the unit's turn-state list and terrain, and \
-                 stops at the next un-modelled member: {first}"
+                stop.contains(r#"unit style does not declare "getMetamorphozeData""#),
+                "the BATTLESETUP entry answers the fusion getters and stops at the next \
+                 un-modelled member: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1323,20 +1321,20 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `ObjectType.STATE` arm asks `unit.getTurnStateList()` and its `getCount`
     // answers 0 (the record's `+0x24C` `0x271D` turn-state list is created
     // empty by the initializer `0x474A60` and the map walk never fills it), so
-    // the state loop runs zero times, and the `ObjectType.TERRAIN` arm asks
-    // `PosChecker.getTerrainFromPos`, which forwards to
-    // `session.getTerrainFromPos(x, y, true)`. The member is declared; its null
-    // arms are the native helper's own returns, and the enemy's (10, 9) cell is
-    // in bounds, so the stop is the cell resolution: the `+0x224` word
-    // `0x3002090A` now resolves through the loaded class-`0x12C` chip lists at
+    // the state loop runs zero times, and the `ObjectType.TERRAIN` arm's cell
+    // resolves through the loaded class-`0x12C` chip lists at
     // `[0x503270]+0x490`/`+0x4D0` and the terrain tables at `+0x210`/`+0x214`
-    // (`0x43D8E0` -> `0x403990` -> `0x48ED80`); the walk advances to the next
-    // un-modelled member of the same retail sequence. The record the stop
-    // belongs to is pinned by the diagnostics below.
+    // (`0x43D8E0` -> `0x403990` -> `0x48ED80`). The walk then enters the unit
+    // parameter read: `FusionControl.getLastValue` asks `getFusionData()` (null
+    // from the `+0x278` sentinel) and `getFusionAttackData()` (null from the
+    // `+0x1BC` sentinel), and `MetamorphozeControl.getLastValue` asks
+    // `getMetamorphozeData`, the next un-modelled member of the same retail
+    // sequence. The record the stop belongs to is pinned by the diagnostics
+    // below.
     anyhow::ensure!(
-        stop.contains(r#"unit style does not declare "getFusionAttackData""#),
-        "the BATTLESETUP entry answers the unit's turn-state list and terrain, and stops at \
-         the next un-modelled member: {first}"
+        stop.contains(r#"unit style does not declare "getMetamorphozeData""#),
+        "the BATTLESETUP entry answers the fusion getters and stops at the next un-modelled \
+         member: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
