@@ -1508,6 +1508,10 @@ pub struct Machine {
     /// as it lands — abandoning the job (the old behaviour) accumulates one
     /// full-frame texture per capture until the 256 MiB cache cap trips.
     pending_captures: Vec<(&'static str, ImageJob)>,
+    /// Decorative media the port ended instantly: the files of `video`
+    /// tags the shared decoder cannot present (SATD-artemis-video). Sorted,
+    /// one entry per file, and reported in diagnostics.
+    degraded: BTreeSet<String>,
     /// Label of the executing item, used in failure locations.
     label: String,
     item_index: usize,
@@ -1608,6 +1612,7 @@ impl Machine {
             fonts: BTreeMap::new(),
             deferred_text: BTreeMap::new(),
             pending_captures: Vec::new(),
+            degraded: BTreeSet::new(),
             label: "first".to_string(),
             item_index: 0,
             queued_index: 0,
@@ -2356,6 +2361,25 @@ impl Machine {
             ),
         }
         match tag.name.as_str() {
+            "video" => {
+                // The shared port has no video decoder (SATD-artemis-video).
+                // The clip is decorative playback, so the tag degrades to the
+                // native's completed state: one diagnostic per file and the
+                // script continues (README 引擎行为基准 「影片结束」; the same
+                // ruling as the Aoi `_CTaskMoviePlay` degradation).
+                let file = tag
+                    .attr("file")
+                    .map(|value| value.into_owned())
+                    .unwrap_or_else(|| "video".to_string());
+                if self.degraded.insert(file.clone()) {
+                    log::warn!(
+                        target: "crysirror_artemis",
+                        "video `{file}` ends instantly: no shared video decoder \
+                         (SATD-artemis-video); the script continues"
+                    );
+                }
+                Ok(None)
+            }
             "jump" => {
                 tag.only(&["label", "file"])?;
                 let label = tag.required_attr("label")?.to_string();
@@ -6281,6 +6305,7 @@ impl Machine {
             "queued": self.bindings.queued().len(),
             "layers": self.layers.keys().cloned().collect::<Vec<_>>(),
             "image_misses": self.image_misses.iter().cloned().collect::<Vec<_>>(),
+            "degraded": self.degraded.iter().cloned().collect::<Vec<_>>(),
             "pending_audio": self.pending_audio.len(),
             "fonts": self.fonts.keys().cloned().collect::<Vec<_>>(),
             "unlisted_methods": unlisted,

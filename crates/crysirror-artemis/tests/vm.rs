@@ -1599,7 +1599,6 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
 
     // Deliberate refusals named by the leaf.
     for name in [
-        "video",
         "lyshader",
         "httpget",
         "httppost",
@@ -4596,6 +4595,27 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
     assert!(
         last.contains(crysirror_core::service::SIMPLE_TEXT_LAYOUT),
         "{last}"
+    );
+}
+
+/// A `video` tag degrades to the native's completed state: decorative
+/// playback the shared port cannot present (SATD-artemis-video) names the
+/// file once in the machine's degraded list and the script continues.
+#[test]
+fn artemis_video_degrades_to_the_completed_state() {
+    let script = queued_boot(
+        "e:tag{\"video\", file=\"movie/op.mpg\"}\n\
+         e:tag{\"video\", file=\"movie/op.mpg\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let diagnostics: serde_json::Value =
+        serde_json::from_slice(&machine.diagnostics()).expect("diagnostics are JSON");
+    assert_eq!(
+        diagnostics["degraded"],
+        serde_json::json!(["movie/op.mpg"]),
+        "one diagnostic per movie file"
     );
 }
 

@@ -434,7 +434,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "sepan", route: Route::Audio },
     Entry { name: "voice", route: Route::Audio },
     Entry { name: "/voice", route: Route::Audio },
-    Entry { name: "video", route: Route::Unsupported("video frame presentation has no shared decoder frame path") },
+    Entry { name: "video", route: Route::Control },
     Entry { name: "vibrate", route: Route::Unsupported("device vibration outside the host contract") },
     Entry { name: "if", route: Route::Control },
     Entry { name: "elseif", route: Route::Control },

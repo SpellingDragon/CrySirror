@@ -1439,3 +1439,15 @@ once a boot called it repeatedly (2026-12-09 device run).
 **Closure evidence.** A retail path that reads the screenshot bitmap (e.g. a
 transition reusing the frozen frame) mapped onto a shared image handle, with a
 screenshot-parity run showing the same pixels are drawn.
+
+## SATD-artemis-video
+
+`video` tags name clips the reference engine presents through its own movie
+pipeline; the shared port has no video decoder. The tag degrades to the
+native's completed state — one diagnostic per file in `Machine::degraded()` and
+the diagnostics, then the script continues (the same ruling as the Aoi
+`_CTaskMoviePlay` degradation, 2026-12-09).
+
+**Closure evidence.** A shared video decoder (or a frame-sequence pipeline)
+that presents these clips, with screenshot parity against the reference
+playback and the degrade entries removed.
