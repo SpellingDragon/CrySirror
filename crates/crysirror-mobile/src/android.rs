@@ -10,9 +10,11 @@ use jni::{
 static CONTEXT: Mutex<Option<jni::objects::GlobalRef>> = Mutex::new(None);
 /// Android discards stdout, and the runtime's per-key translation lines are
 /// `log::info!`. This installs the only outlet a device harness can read:
-/// logcat tag `P2ATranslation`, restricted to the translation module so the
-/// channel carries one line per distinct key (bounded by the runtime's own
-/// 1024-key budget) instead of every engine log at Info.
+/// logcat tag `P2ATranslation`, restricted to the translation module and the
+/// engine adapters' named probe lines, so the channel carries one line per
+/// distinct key (bounded by the runtime's own 1024-key budget) and the
+/// adapters' bounded `P2A*` evidence lines instead of every engine log at
+/// Info.
 static LOGGING: std::sync::Once = std::sync::Once::new();
 fn init_logcat() {
     LOGGING.call_once(|| {
@@ -22,7 +24,9 @@ fn init_logcat() {
                 .with_max_level(log::LevelFilter::Info)
                 .with_filter(
                     android_logger::FilterBuilder::new()
-                        .parse("off,crysirror_runtime::translation=info")
+                        .parse("off,crysirror_runtime::translation=info,\
+                            crysirror_artemis=info,crysirror_srpgstudio=info,\
+                            crysirror_pasture=info")
                         .build(),
                 ),
         );
