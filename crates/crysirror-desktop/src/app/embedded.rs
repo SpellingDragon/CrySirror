@@ -402,9 +402,11 @@ fn attach_surface(
         // Embedded sessions target mobile GPUs (Android/iOS) where the shared
         // system memory comfortably holds a larger texture set than the
         // desktop-class 256 MiB default; the Artemis 七人 boot legitimately
-        // referenced 325 textures / 268 MB in one scene (2026-12-09). Console
-        // hosts keep the default through the console player path.
-        next.set_texture_budget(512 * 1024 * 1024);
+        // referenced 325 textures / 268 MB in one scene and the first game
+        // frame referenced 540 textures / 534 MB — a Motion game's animation
+        // frames are hundreds of live layers (2026-12-09). Console hosts keep
+        // the default through the console player path.
+        next.set_texture_budget(768 * 1024 * 1024);
         core.rt().host.mesh_frame_history = Some(next.mesh_frame_history_provider());
         *renderer = Some((next, config.format));
     }
