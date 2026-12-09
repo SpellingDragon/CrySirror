@@ -1209,14 +1209,15 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // project block's measured map-common list and the opening event
             // element/page — and the page's 0x579 (VICTORYMAP) command now
             // starts the event machine, so `ScriptCall_Enter` COMPLETES. The
-            // scene then runs its first frame; its `ScriptCall_Draw` stops at
-            // the host member `root.drawFadeLight`, whose script argument has
-            // no VARIANT shape at the host boundary yet (a host_api surface,
-            // not an engine-semantics gap).
+            // scene then runs its first frame; its `ScriptCall_Draw` crosses
+            // the host member `root.drawFadeLight` (accepted with its renderer
+            // open) and stops at `session.drawUnitSet`, whose chip graphics
+            // sets ([session+0x490]/[+0x4D0]) and unit drawing state are not
+            // decoded yet (SATD-srpgstudio-map-scene).
             anyhow::ensure!(
-                stop.contains("drawFadeLight"),
+                stop.contains("drawUnitSet"),
                 "the BATTLESETUP entry completes and the first frame's Draw \
-                 stops at the host member drawFadeLight: {first}"
+                 stops at drawUnitSet: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1356,13 +1357,13 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // (3 records, none OPENING — the caller's filter yields nothing), so the
     // entry proceeds to the start map's opening event list, whose class-0x1F4
     // The entry now completes: the opening page's command starts the event
-    // machine, and the first frame's Draw stops at the host member
-    // `root.drawFadeLight` (VARIANT-shaped arguments missing at the host
-    // boundary — a host_api surface, not an engine-semantics gap).
+    // machine, the first frame's Draw crosses the host member drawFadeLight,
+    // and it stops at session.drawUnitSet (chip graphics sets and the unit
+    // drawing state are not decoded — SATD-srpgstudio-map-scene).
     anyhow::ensure!(
-        stop.contains("drawFadeLight"),
+        stop.contains("drawUnitSet"),
         "the BATTLESETUP entry completes and the first frame's Draw stops \
-         at drawFadeLight: {first}"
+         at drawUnitSet: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

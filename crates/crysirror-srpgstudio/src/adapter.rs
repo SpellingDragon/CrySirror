@@ -1531,6 +1531,21 @@ impl RootDispatch for RootSurface {
         member: &str,
         args: &[JsValue],
     ) -> Result<JsValue> {
+        // `0x426950` fills a fade-light rectangle and hands it to the device;
+        // the port has no renderer for it (the row stays Open), but the CALL
+        // must cross the host boundary so the scene frame can proceed — its
+        // first argument is an object, which the VARIANT surface cannot
+        // carry, so this member answers Undefined before the generic
+        // marshaling instead of failing the frame.
+        if member == "drawFadeLight" {
+            if args.len() != 3 {
+                bail!(
+                    "srpgstudio: root.drawFadeLight takes 3 argument(s), got {}",
+                    args.len()
+                );
+            }
+            return Ok(JsValue::undefined());
+        }
         let mut arguments = Vec::with_capacity(args.len());
         for value in args {
             arguments.push(variant_of(value)?);
