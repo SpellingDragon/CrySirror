@@ -1486,10 +1486,13 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
     //   cells would go through the chip lists at `[0x503270]+0x490`/`+0x4D0`,
     //   which stay undecoded, so that state names them instead of presenting an
     //   empty map.
-    // - `drawMapGrid` has no state gate: `0x43DF70` draws whenever a record is
-    //   installed, so an installed record names the undecoded colour/inset.
+    // - `drawMapGrid` has no state gate: `0x43DDD0` draws the cell grid with
+    //   the call's colour/alpha arguments whenever a record is installed, so an
+    //   installed record names the undecoded cell size and scroll origin.
     // - `drawUnitSet` over the record's empty unit lists is the native empty
-    //   loop and answers `undefined`.
+    //   loop and answers `undefined`; a non-empty list names the unit chip
+    //   graphics block `[0x503270]+0x4D0` whose class-0x12C records this copy
+    //   does not carry (a separate test pins that message).
     crysirror_srpgstudio::script_js::reset_session_scalars();
     let mut ctx = Context::default();
     let record = crysirror_srpgstudio::map_list::MapRecord {
@@ -1615,9 +1618,111 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
 }
 
 #[test]
+fn srpg_session_draw_unit_set_names_the_unit_chip_block_it_cannot_upload() -> anyhow::Result<()> {
+    // `session.drawUnitSet(flag, flag, flag, index, index2)` is the unit
+    // renderer body `0x43DF90` (five declared arguments; the dispatch pushes
+    // `argc` plus the arguments and the body pops `argc + 5`). It publishes the
+    // two animation indices at `session+0x56F4C`/`+0x56F50` and runs
+    // `0x404190`, whose per-unit placement is
+    // `[session+0xF08] * map_x - scroll_x + +0x29C`, and whose chip lookup
+    // `0x48E660` reads the class record's `+0x10`/`+0x14` graphics pair (with
+    // the unit's `+0xE8` keyword substituted by `0x405D10`) against the unit
+    // chip block `[0x503270]+0x4D0` list 1. The class-`0x12C` record that block
+    // would carry is the sprite sheet; this copy's section carries no such
+    // block, so a non-empty unit list names exactly that construct instead of
+    // drawing a unit layer from nothing.
+    use crysirror_srpgstudio::map_list::PlaceUnit;
+    let unit = PlaceUnit {
+        name: "謎の化け物".to_string(),
+        description: "テスト".to_string(),
+        map_x: 10,
+        map_y: 9,
+        level: 1,
+        word_54: 0,
+        unit_type: 4,
+        importance: 7,
+        import_src_id: 0xFFFF_FFFF,
+        original_motion_color: 0,
+        hp: 21,
+        exp: 22,
+        sortie_state: 0,
+        alive_state: 0,
+        wait: 0,
+        invisible: 0,
+        immortal: 0,
+        injury: 0,
+        action_stop: 0,
+        class_up_count: 0,
+        item_ids: [0xFFFF_FFFF; 20],
+        parameters: [21, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        skill_reference_count: 0,
+        custom_script: String::new(),
+    };
+    let mut ctx = Context::default();
+    let mut record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 25,
+        height: 18,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        cells: vec![0; 450],
+        cells_second: vec![0; 450],
+        tile_text: "OP".to_string(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "OP".to_string(),
+        description: String::new(),
+        sub_lists: [0, 0, 0, 1, 0, 0],
+        place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
+        tail_events: [0; 6],
+        opening_events: Vec::new(),
+        end: 0x4587AC,
+    };
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let args: Vec<JsValue> = [1.0, 1.0, 1.0, 0.0, 0.0]
+        .iter()
+        .copied()
+        .map(JsValue::from)
+        .collect();
+    let error = call_script_method(session, "drawUnitSet", &args, &mut ctx)
+        .expect_err("a non-empty unit list names the missing unit chip block");
+    let message = error.to_string();
+    // The member, the source record and the placed unit the walk reaches.
+    assert!(message.contains("drawUnitSet"), "{message}");
+    assert!(message.contains("0x43DF90"), "{message}");
+    assert!(message.contains("unit renderer 0x404190"), "{message}");
+    assert!(message.contains("25x18"), "{message}");
+    assert!(message.contains("1 unit(s)"), "{message}");
+    assert!(message.contains("enemy list's"), "{message}");
+    assert!(message.contains("謎の化け物"), "{message}");
+    assert!(message.contains("cell (10, 9)"), "{message}");
+    assert!(message.contains("class 0"), "{message}");
+    // The missing construct is the unit chip graphics block and its sheet,
+    // not the whole member.
+    assert!(message.contains("[0x503270]+0x4D0"), "{message}");
+    assert!(message.contains("class-0x12C chip block"), "{message}");
+    assert!(message.contains("+0x304/+0x3FC"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
+    // An empty unit list is still the native empty loop.
+    record.place_units.clone_from(&[Vec::new(), Vec::new(), Vec::new()]);
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let answer = call_script_method(session, "drawUnitSet", &args, &mut ctx)?;
+    assert!(answer.is_undefined(), "the empty list draws nothing: {answer:?}");
+    Ok(())
+}
+
+
+    #[test]
 fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lists(
 ) -> anyhow::Result<()> {
-    // `session.getTerrainFromPos(x, y, flag)` is `IScriptGameSession` slot 24
+// `session.getTerrainFromPos(x, y, flag)` is `IScriptGameSession` slot 24
     // (`0x43D8E0`): the body reads the third argument as a `VARIANT_BOOL`
     // (`cmp word [ebp+0x14], -1`), calls `0x403990(x, y, flag, 0, 0)` and
     // answers `[record+0x114]` (AddRef through vtable slot 1). The helper's own

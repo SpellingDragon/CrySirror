@@ -4216,15 +4216,25 @@ fn session_create_map_simulator(
     map_simulator(ctx).map_err(|error| js_err(format!("srpgstudio: {error:#}")))
 }
 
-/// The three map draw entries: the call sites and argument shapes are measured,
-/// and the native drawing behind each needs the session's chip graphics sets
-/// (`session+0x490`/`+0x4D0`), which the port does not decode.
+/// The three map draw entries: the call sites, the argument shapes and the
+/// native bodies behind them are measured; the drawings need the map/unit chip
+/// graphics the port does not decode.
+///
+/// The bodies are identified by the dispatch's argument convention: the script
+/// engine pushes `(argc, arguments...)` and each body pops `argc` plus its own
+/// declared arguments (`ret 0xC` = `argc` + two, `ret 0x18` = `argc` + five).
+/// That convention corrects the earlier slot-only reading: `0x43DDD0` pops
+/// `argc` + 2 and draws the cell grid with the call's two arguments as colour
+/// and alpha (`drawMapGrid(0x0, 64)` is a semi-transparent black), `0x43DF90`
+/// pops `argc` + 5 and reads the two animation indices `drawUnitSet` passes to
+/// the unit renderer, and `0x43DF70` pops `argc` alone and reads no argument,
+/// so it is an internal helper no script call reaches.
 ///
 /// | Entry | Call site | What the native draws | What a shared-draw mapping needs |
 /// | --- | --- | --- | --- |
-/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips: `0x43DDC0` forwards to `0x403FC0`, which calls the scroll-aware blitter `0x4060B0` → `0x4062D0` once per cell array (`+0x220` first pass, `+0x224` second) | the cell word is decoded ([`crate::map_list::MapCell`]: chip id `bits 16..28`, selector `bits 28..32`), but the chip picture comes from the two graphics-set lists at `session+0x490`/`+0x4D0`, which no decoded table fills |
-/// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the grid over the chips | the cell boundary is the project record's chip size (`+0x708`/`+0x70C`, `root.getMapChipWidth`/`getMapChipHeight`); the line's colour and inset are the unread session handler's (`0x406220` → `0x494800`'s `session+0xAC` lookup, `[0x50302C]`) |
-/// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | each unit of the session's unit list at its cell | the chip graphics sets plus unit state; with no unit installed the native loop draws nothing, which is the state the port answers |
+/// | `drawMapSet(x, y)` | `MapLayer.drawMapLayer` (`singleton\singleton-currentmap.js:192`, `(0, 0)`) | the visible map chips: `0x43DDC0` forwards to `0x403FC0`, which calls the scroll-aware blitter `0x4060B0` → `0x4062D0` once per cell array (`+0x220` first pass, `+0x224` second) | the cell word is decoded ([`crate::map_list::MapCell`]: chip id `bits 16..28`, selector `bits 28..32`), but the chip picture comes from the two graphics-set lists at `[0x503270]+0x490`/`+0x4D0`, which no decoded table fills |
+/// | `drawMapGrid(x, y)` | the same layer at `:194`, `(0, 64)`, only when `root.isSystemSettings(SystemSettingsType.MAPGRID)` holds | the cell-boundary grid: `0x43DDD0` draws one line per visible row and column through the graphics device's line slot (`+0x38`), tinted with the call's two arguments (`(0x0, 64)`) | the cell size (`session+0xF08`/`+0xF0C`, the project record's `+0x708`/`+0x70C`), the scroll origin (`session+0x258`/`+0x25C`) and the map bounds (`+0x20`/`+0x24`) |
+/// | `drawUnitSet(flag, flag, flag, index, index2)` | `MapLayer.drawUnitLayer` at `:215`, `(true, true, true, i, i2)` | the unit chips: `0x43DF90` publishes the two animation indices at `session+0x56F4C`/`+0x56F50` (bounded by `[0x50302C]`, default `4`) and runs the unit renderer `0x404190`, which walks the session's lists and places each unit's chip at `cell * chip-size - scroll + unit+0x29C/+0x2A0`; the chip comes from the unit chip block `[0x503270]+0x4D0` (`0x48E660`) keyed by the class record's `+0x10`/`+0x14` pair with the unit's `+0xE8` keyword override (`0x405D10`) | the class-`0x12C` unit chip record (sheet words `+0x28`/`+0x2C`/`+0x30`, row/column tables `+0x304`/`+0x3FC`, frame list `+0x1C`), its runtime-pool division, the project chip size and the scroll origin |
 ///
 /// Each entry consumes the native argument shape first, then:
 /// - no installed record (or a record with no cells for `drawMapSet`, or no
@@ -4284,44 +4294,117 @@ fn session_draw_map_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) ->
     )))
 }
 
-/// `session.drawMapGrid(x, y)`: `0x43DF70` draws the grid through `0x406220`,
-/// whose colour and inset come from `0x494800`'s `session+0xAC` lookup and
-/// `[0x50302C]`; both are undecoded.
+/// `session.drawMapGrid(x, y)`: `0x43DDD0` draws the cell-boundary grid — one
+/// horizontal line per visible row and one vertical line per visible column
+/// through the graphics device's line slot (`0x43DEF3`/`0x43DF4D`, vtable
+/// `+0x38`), using the call's two arguments as the line colour and alpha (the
+/// retail call `drawMapGrid(0x0, 64)` is a semi-transparent black). The line
+/// positions need the cell size (`session+0xF08`/`+0xF0C`, the project
+/// record's `+0x708`/`+0x70C`), the scroll origin (`session+0x258`/`+0x25C`)
+/// and the map bounds (`+0x20`/`+0x24`); the port decodes the bounds but
+/// stores the project's chip size as zero (`SATD-srpgstudio-project-fields`)
+/// and does not model the scroll, so an installed record refuses by name.
 fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_shape(args, "game session.drawMapGrid", 2, ctx)?;
     let Some(record) = installed_record() else {
         return Ok(JsValue::undefined());
     };
     Err(js_err(format!(
-        "srpgstudio: game session.drawMapGrid draws the grid over the installed map {}/{}x{} \
-         through 0x406220, whose colour and inset come from 0x494800's session+0xAC lookup and \
-         [0x50302C]; those inputs are not decoded (SATD-srpgstudio-map-scene)",
+        "srpgstudio: game session.drawMapGrid draws the cell grid over the installed map {}/{}x{} \
+         through the graphics device's line slot (0x43DDD0; the call's colour/alpha arguments are \
+         consumed), and its line positions need the cell size (session+0xF08/+0xF0C, the project \
+         record's +0x708/+0x70C, stored as zero by this port) and the scroll origin \
+         (session+0x258/+0x25C, not modelled) (SATD-srpgstudio-map-scene; \
+         SATD-srpgstudio-project-fields)",
         record.index, record.width, record.height
     )))
 }
 
-/// `session.drawUnitSet(a, b, c, index, index2)`: `0x43DDD0` walks the unit
-/// lists; an empty list is the native empty state and answers `undefined`, a
-/// non-empty one would draw units over the undecoded chip sets.
+/// `session.drawUnitSet(flag, flag, flag, index, index2)`: the measured body is
+/// `0x43DF90` (five declared arguments). It publishes the call's two animation
+/// indices at `session+0x56F4C`/`+0x56F50` (each bounded by `[0x50302C]`,
+/// default `4`) and runs the unit renderer `0x404190`, which walks the
+/// session's lists (player `+0x1FC`, enemy `+0x28C`, ally `+0x290`, guest
+/// `+0x294`; the port's player list is the empty session list) and draws each
+/// visible unit's chip at
+///
+/// ```text
+/// x = [session+0xF08] * unit+0x48 - [session+0x258] + unit+0x29C + [0x5102C8] - 8
+/// y = [session+0xF0C] * unit+0x4C - [session+0x25C] + unit+0x2A0 + [0x5102CC] - 8
+/// ```
+///
+/// (`0x4044F5..0x404558`, then `0x405D70`'s cull/offset block). The chip itself
+/// resolves through the class record's `+0x10`/`+0x14` graphics pair, with the
+/// unit's `+0xE8` keyword substituted into the low word by `0x405D10`, against
+/// the unit chip graphics block `[0x503270]+0x4D0`'s list `1` (`0x48E660`);
+/// the class-`0x12C` record it would carry holds the sheet words
+/// (`+0x28`/`+0x2C`/`+0x30`), the row/column frame tables (`+0x304`/`+0x3FC`)
+/// and the frame list (`+0x1C`) the blitter `0x4068B0` slices. **This copy's
+/// data section carries no class-`0x12C` chip block at all** (the header
+/// `+0x10` bit-0 arm `0x45CF2F` routes the retail chain around it, and a scan
+/// of the section between the map list and the base-data block finds none), so
+/// the lookup answers null — the native empty state for every unit here, and
+/// the reason no sprite sheet exists for the port to upload. The unit cells
+/// the walk also reads (`+0x29C`/`+0x2A0` slide offsets, `+0x1A4`/`+0x1C0`/
+/// `+0x27C` draw guards) are not retained by [`crate::map_list::PlaceUnit`].
+///
+/// An empty unit list answers `undefined` (the native empty loop); a non-empty
+/// one refuses by name instead of presenting an empty unit layer as drawn.
 fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_shape(args, "game session.drawUnitSet", 5, ctx)?;
     let Some(record) = installed_record() else {
         return Ok(JsValue::undefined());
     };
-    let units = record
-        .place_units
-        .iter()
-        .map(Vec::len)
-        .sum::<usize>();
-    if units == 0 {
+    // The native walk order: the session's player list (empty in the port: no
+    // original save is loaded, so `PlayerList` answers the empty `DataList`),
+    // then the record's enemy, ally and guest lists.
+    let mut units: Vec<(&crate::map_list::PlaceUnit, &str)> = Vec::new();
+    for (slot, list) in ["enemy", "ally", "guest"].iter().enumerate() {
+        units.extend(record.place_units[slot].iter().map(|unit| (unit, *list)));
+    }
+    if units.is_empty() {
         return Ok(JsValue::undefined());
     }
+    let (unit, list) = units[0];
+    let class = class_note(unit.word_54);
     Err(js_err(format!(
-        "srpgstudio: game session.drawUnitSet draws the installed map {}/{}x{}'s {units} unit(s) \
-         over the chip graphics sets at [session+0x490]/[session+0x4D0]; those lists and the \
-         unit drawing state are not decoded (SATD-srpgstudio-map-scene)",
-        record.index, record.width, record.height
+        "srpgstudio: game session.drawUnitSet (native 0x43DF90 -> the unit renderer 0x404190) \
+         draws the installed map {}/{}x{}'s {count} unit(s) through the unit chip graphics block \
+         [0x503270]+0x4D0: the first is the {list} list's {name:?} at cell ({x}, {y}), whose \
+         sprite is the {class} graphics pair resolved there (0x48E660, list 1) into a \
+         class-0x12C chip record whose sheet words +0x28/+0x2C/+0x30 and row/column tables \
+         +0x304/+0x3FC name the runtime-pool division; this copy's data section carries no \
+         class-0x12C chip block at all, so the lookup answers null and the sprite has no sheet \
+         to upload, and the unit's placement cells the walk also reads (+0x29C/+0x2A0 slide, \
+         +0x1A4/+0x1C0/+0x27C guards) are not retained (SATD-srpgstudio-map-scene)",
+        record.index,
+        record.width,
+        record.height,
+        count = units.len(),
+        name = unit.name,
+        x = unit.map_x,
+        y = unit.map_y,
+        class = class,
     )))
+}
+
+/// The class text of the first unit `drawUnitSet` reaches: the id and, when the
+/// decoded class list holds it, the record's `+0x10`/`+0x14` graphics pair the
+/// chip lookup `0x405D10` reads.
+fn class_note(id: u32) -> String {
+    CLASS_LIST.with(|slot| {
+        let slot = slot.borrow();
+        match slot.as_ref() {
+            Some(Ok(list)) => match list.resolve(id) {
+                Some(record) => format!(
+                    "class {id} (record {}, graphics pair {:#x}/{:#x})",
+                    record.index, record.graphics.0, record.graphics.1
+                ),
+                None => format!("class {id} (no record in the decoded class list)"),
+            },
+            _ => format!("class {id} (the class list is not loaded)"),
+        }
+    })
 }
 
 /// `StartEndType.NONE`, the session constructor's `+0x56F70` value

@@ -2743,8 +2743,8 @@ layer 1 per frame. For scene 3 the first frame's whole drawing is:
 
 | Layer | Call | What it draws natively | Port state |
 | --- | --- | --- | --- |
-| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state | `drawMapSet` consumes the native argument shape and answers `undefined` while map state 0 is clear (`0x403FCE`); with the state set it refuses by name because the sixteen class-`0x12C` chip lists at `[0x503270]+0x490` are undecoded. `drawMapGrid` refuses for any installed record (`0x43DF70`), and the cell word itself is decoded (`MapCell`: chip id `bits 16..27`, selector `bits 28..31`) |
-| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light | `drawUnitSet` records no operation; an empty unit list is the native empty state, and the marking/range panels need the unit tables |
+| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state; the grid body `0x43DDD0` draws one line per visible cell row/column with the call's colour/alpha | `drawMapSet` consumes the native argument shape and answers `undefined` while map state 0 is clear (`0x403FCE`); with the state set it refuses by name because the sixteen class-`0x12C` chip lists at `[0x503270]+0x490` are undecoded. `drawMapGrid` refuses for any installed record (its line positions need the project chip size and the scroll origin), and the cell word itself is decoded (`MapCell`: chip id `bits 16..27`, selector `bits 28..31`) |
+| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light; the unit renderer body `0x43DF90` → `0x404190` places each unit's chip at `cell * chip-size - scroll + unit+0x29C/+0x2A0` and looks it up in `[0x503270]+0x4D0` | `drawUnitSet` walks the record's unit lists and names the unit chip graphics block; an empty unit list is the native empty state, and this copy's section carries no class-`0x12C` chip record for the lookup |
 | 1 | `root.drawAsyncEventData` (`0x426810`) | the screen effect and the async event list | `Handled` with no output (ADR 0105: the fade has no `Visual` variant) |
 
 `BattleSetupScene.setSceneData` calls `SceneManager.setEffectAllRange(true)`
@@ -2761,7 +2761,7 @@ The tables in front of a drawn frame, named:
 | Table | Evidence | Members the entry/frame reads |
 | --- | --- | --- |
 | The map object's script interface (`IScriptMapInfo`) | record class `0x190`, ctor `0x47F270`, vtable `0x4E1350`, wrapper `0x4DEFF8` (the `+0x30C` cache `0x480260` builds) | answered from record cells: `getMapWidth`/`getMapHeight`, `getId`, `getName`, `getMapName`, `getChapterNumber`, `getSortieMaxCount`, `getSortiePosX`/`getSortiePosY`, `getMapType`, `isBattleSetupScreenDisplayable`, `isMapScroll`; still named: `custom`, `getForceSortieCount`, `getShopDataList`, `getLocalSwitchTable` (`SATD-srpgstudio-map-info`) |
-| The map chip draw path | `session.drawMapSet`/`drawMapGrid`/`drawUnitSet` (`0x428...` handlers unread); the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`) are walked and discarded, and the chip asset set lives in the pool | the layer's scroll origin, the chip index per cell, the chip graphics |
+| The map chip draw path | `session.drawMapSet` (`0x43DDC0` → `0x403FC0` → `0x4062D0`), `drawMapGrid` (`0x43DDD0`, the cell grid through the device's line slot) and `drawUnitSet` (`0x43DF90` → `0x404190`, the unit chips); the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`) are walked and discarded, and the chip asset set lives in the pool | the layer's scroll origin, the chip index per cell, the chip graphics |
 | The session's unit/player tables | the session interface built at `0x409F3F` | `setStartEndType`, `setMapBoundaryValue`, `getOpeningEventList`, `joinGuestUnit`, `PlayerList`/`SortieSetting` behind `FilterControl` |
 | The screen effect's drawing | `setEffectAllRange(true)` → alpha 255 / range `ALL`; the drawing sits in `0x426810` | the effect colour, its range, the per-frame fill |
 
@@ -2872,8 +2872,8 @@ The members the entry and the first frame reach:
 | `getMapBoundaryValue` | 19 | `0x43D670` | `+0x4F200` |
 | `setMapBoundaryValue` | 20 | `0x43D690` | `+0x4F200 = max(value, 0)` (`xor ecx, ecx; test eax, eax; cmovg ecx, eax`) |
 | `drawMapSet` | 29 | `0x43DDC0` | forwards `(x, y)` to `0x403FC0`, which returns unless map state 0 is set (`0x403FCE`) and a record is installed |
-| `drawMapGrid` | 30 | `0x43DF70` | current map `+0x1E0`, `0x406220` |
-| `drawUnitSet` | 31 | `0x43DDD0` | the visible cell range's lines through the graphics device (`0x43DEF3`/`0x43DF4D`) |
+| `drawMapGrid` | 31 | `0x43DDD0` | the cell grid: one line per visible row and column through the graphics device's line slot (`[edx+0x38]` at `0x43DEF3`/`0x43DF4D`), with the call's two arguments as colour and alpha |
+| `drawUnitSet` | 32 | `0x43DF90` | the unit renderer `0x404190`: the call's two animation indices are bounded by `[0x50302C]` (default `4`) and published at `session+0x56F4C`/`+0x56F50`; each unit's chip resolves through `[0x503270]+0x4D0` |
 | `getStartEndType` | 44 | `0x43D7A0` | `+0x56F70` |
 | `setStartEndType` | 45 | `0x43D7C0` | `+0x56F70 = value` (no range check) |
 | `setMapState` | 49 | `0x43E000` | `[session + 4*index + 0x268] = (value == -1)`, `index <= 8` |
@@ -2960,10 +2960,11 @@ Unchanged in kind, and now named at its two inputs:
   and the port stores both. What stays unbuilt is the async event object, not
   a `Visual` variant.
 
-`drawUnitSet` stays the native empty loop: `_checkUnitParameter` runs before any
-unit exists, `session.getGuestList()` is not decoded, and `MapLayer.drawUnitLayer`
-draws the marking/range/light panels from unit and cursor state the port does not
-carry.
+`drawUnitSet` is the unit renderer behind the five-argument member (see
+"### The unit draw member" below): `_checkUnitParameter` runs before any unit
+exists, and `MapLayer.drawUnitLayer` draws the marking/range/light panels from
+unit and cursor state the port does not carry, so no unit sprite reaches the
+frame until the unit chip graphics block is addressed.
 
 ### Corrections to the earlier sections
 
@@ -3131,10 +3132,57 @@ when `[0x502FB4]+0x268` is clear (`0x403FCE`, repeated at `0x4060F4`), and
 `setMapState(index, value)` (slot 49, `0x43E000`) is that word's only writer —
 `[session + 4*index + 0x268] = (value == -1)` for `index <= 8`. `isMapState`
 (slot 50, `0x43E030`) answers `-1` for a clear word and `0` for a set one.
-`drawMapGrid` (`0x43DF70`) has no such gate: it draws through `0x406220`
-whenever a record is installed, and `drawUnitSet` (`0x43DDD0`) draws the
-visible range's lines through the graphics device (`[edx+0x38]` at
-`0x43DEF3`/`0x43DF4D`) without consulting the map state either.
+`drawMapGrid` (`0x43DDD0`) has no such gate either: it draws the cell grid
+through the device's line slot whenever a record is installed, with the call's
+two arguments as colour and alpha (`drawMapGrid(0x0, 64)` is a semi-transparent
+black). The unit member `drawUnitSet` (`0x43DF90`) also ignores the map state;
+it is described in the next subsection.
+
+### The unit draw member (`drawUnitSet`, `0x43DF90`)
+
+The three draw members are distinguished by the script dispatch's argument
+convention: the engine pushes `(argc, arguments...)` and each body pops `argc`
+plus its declared arguments. `0x43DDD0` pops `argc` + 2 and uses its two
+arguments as the line colour and alpha, which is `drawMapGrid(0x0, 64)`'s
+semi-transparent black grid; `0x43DF90` pops `argc` + 5 and reads exactly the
+two animation indices `drawUnitSet(true, true, true, index, index2)` passes
+(`[ebp+0x18]`/`[ebp+0x1C]`, bounded by `[0x50302C]`); `0x43DF70` pops `argc`
+alone and reads no argument, so it is an internal helper no script member
+reaches. The earlier assignment of `0x43DDD0` to `drawUnitSet` (2026-12-11)
+contradicted those shapes and is corrected here.
+
+`drawUnitSet` publishes the two indices at `session+0x56F4C`/`+0x56F50` and runs
+the unit renderer `0x404190`, which walks the session's four lists (player
+`+0x1FC`, enemy `+0x28C`, ally `+0x290`, guest `+0x294`; the guest list joins
+only in the four-list arm `0x4041FE`). The per-unit placement
+(`0x4044F5..0x404558`, repeated for the team passes) is
+
+```text
+xPixel = [session+0xF08] * unit+0x48 - [session+0x258] + unit+0x29C + [0x5102C8] - 8
+yPixel = [session+0xF0C] * unit+0x4C - [session+0x25C] + unit+0x2A0 + [0x5102CC] - 8
+```
+
+with `session+0xF08`/`+0xF0C` the chip cell size, `session+0x258`/`+0x25C` the
+scroll origin and `[0x5102C8]`/`[0x5102CC]` the blitter's window offset
+(`0x405D70` re-applies the same sum before its cull test).
+
+The sprite: the class record's `+0x10`/`+0x14` graphics pair is passed through
+`0x405D10`, which substitutes the unit's `u16` `+0xE8` keyword into the low
+word when it is not `0xFFFF`; `0x48E660` searches the unit chip graphics block
+`[0x503270]+0x4D0`'s list `1` for the record whose `+8` matches. The
+class-`0x12C` record carries the sheet words `+0x28`/`+0x2C`/`+0x30`, the
+row/column frame tables `+0x304`/`+0x3FC` and the frame list `+0x1C` the
+blitter `0x4068B0` slices into the cell rect. **This copy's data section
+carries no class-`0x12C` chip block at all**: the header `+0x10` bit-0 arm
+`0x45CF2F` routes the retail chain around the sixteen-list read, a scan of the
+section between the map list's end (`0xB91FEE`) and the base-data block finds
+no sixteen-list run with named records, and the store run carries scripts and
+UI PNGs only. The lookup therefore answers null for every unit on this copy —
+the native empty state — and no sprite sheet exists for the port to upload
+(`SATD-srpgstudio-map-scene`). The port implements the walk, the placement and
+the lookup inputs, and names that missing block; the unit cells the renderer
+also reads (`+0x29C`/`+0x2A0` slide offsets, `+0x1A4`/`+0x1C0`/`+0x27C` draw
+guards) are not retained by the map walk yet.
 
 ### Measured on this copy
 
@@ -3915,6 +3963,16 @@ it). So one of the property records after `name` (records 29..33) owns a vtable
 slot, and `7 + method index` runs one low from that record on. It stays exact
 through slot 31 (`drawMapSet` 29, `drawMapGrid` 30, `drawUnitSet` 31), which is
 why the members in this port's walk (slots 7..24) are unaffected.
+
+**Erratum 2026-12-10 (corrects the slot rows above).** The draw entries'
+argument shapes identify their bodies: slot 30's body (`0x43DF70`) pops `argc`
+alone and reads no argument, slot 31's (`0x43DDD0`) pops `argc` + 2 and uses
+the call's two arguments as the grid's colour/alpha, and slot 32's (`0x43DF90`)
+pops `argc` + 5 and runs the unit renderer `0x404190` with the two animation
+indices. The script members are therefore `drawMapGrid` = slot 31 and
+`drawUnitSet` = slot 32; the extra slot sits at 30 (an internal helper no
+script member reaches). The port's `drawMapGrid`/`drawUnitSet` follow the
+bodies, not the earlier numbering.
 
 ### Reproducing the excerpts
 

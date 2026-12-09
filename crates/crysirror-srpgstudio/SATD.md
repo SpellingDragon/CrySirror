@@ -339,12 +339,15 @@ count and the element as an `IScriptUnit` over the class-0 record's own cells,
 (empty) runtime item slots, and the run now stops at `unit.getClass()` — the
 class record's parameter table is not decoded. The frame's
 whole drawing is `session.drawMapSet(0, 0)` / `drawMapGrid` (layer 0),
-`session.drawUnitSet` (layer 1) and `root.drawAsyncEventData` (layer 1); the
-port answers the first three as declared no-draw members
-(`script_js::session_draw_no_map` maps each call site to the shared-draw input
-it would need, and an empty unit list is the native empty state) and the last
-with no output, and the panels that draw beside them need unit state the port
-does not carry, so no operation reaches `DrawState::commit`.
+`session.drawUnitSet` (layer 1) and `root.drawAsyncEventData` (layer 1). The
+two session map entries answer `undefined` while their gates/empty states hold
+and name their missing inputs otherwise; `drawUnitSet` now models the unit
+renderer (`0x43DF90` → `0x404190`: the list walk, the placement
+`cell * chip-size - scroll + slide`, and the chip lookup inputs) and names the
+unit chip graphics block `[0x503270]+0x4D0`, whose class-`0x12C` records this
+copy's section does not carry. `root.drawAsyncEventData` crosses with no
+output, and the panels that draw beside the unit layer need unit/cursor state
+the port does not carry, so no sprite reaches `DrawState::commit`.
 
 **Remaining work.** Four tables, in the order the entry meets them:
 

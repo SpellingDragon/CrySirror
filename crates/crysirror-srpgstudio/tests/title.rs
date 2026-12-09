@@ -1211,13 +1211,20 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // starts the event machine, so `ScriptCall_Enter` COMPLETES. The
             // scene then runs its first frame; its `ScriptCall_Draw` crosses
             // the host member `root.drawFadeLight` (accepted with its renderer
-            // open) and stops at `session.drawUnitSet`, whose chip graphics
-            // sets ([session+0x490]/[+0x4D0]) and unit drawing state are not
-            // decoded yet (SATD-srpgstudio-map-scene).
+            // open) and stops at `session.drawUnitSet`, the unit renderer
+            // `0x43DF90` → `0x404190`: the port measures the walk, the
+            // placement (`cell * chip-size - scroll + slide`) and the unit
+            // chip lookup `0x48E660` over `[0x503270]+0x4D0`, and names the
+            // class-`0x12C` chip block this copy's section does not carry
+            // (SATD-srpgstudio-map-scene).
             anyhow::ensure!(
                 stop.contains("drawUnitSet"),
                 "the BATTLESETUP entry completes and the first frame's Draw \
                  stops at drawUnitSet: {first}"
+            );
+            anyhow::ensure!(
+                stop.contains("[0x503270]+0x4D0"),
+                "the drawUnitSet stop names the unit chip graphics block: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1358,12 +1365,17 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // entry proceeds to the start map's opening event list, whose class-0x1F4
     // The entry now completes: the opening page's command starts the event
     // machine, the first frame's Draw crosses the host member drawFadeLight,
-    // and it stops at session.drawUnitSet (chip graphics sets and the unit
-    // drawing state are not decoded — SATD-srpgstudio-map-scene).
+    // and it stops at session.drawUnitSet (the unit renderer 0x43DF90 ->
+    // 0x404190; the unit chip graphics block [0x503270]+0x4D0 and its
+    // class-0x12C records are not in this copy — SATD-srpgstudio-map-scene).
     anyhow::ensure!(
         stop.contains("drawUnitSet"),
         "the BATTLESETUP entry completes and the first frame's Draw stops \
          at drawUnitSet: {first}"
+    );
+    anyhow::ensure!(
+        stop.contains("[0x503270]+0x4D0"),
+        "the drawUnitSet stop names the unit chip graphics block: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
