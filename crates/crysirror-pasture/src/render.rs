@@ -278,6 +278,30 @@ pub const DATA_TEXT_SITES: &[TextSite] = &[
         name: "commission-execute",
         rva: 0x41afff,
     },
+    TextSite {
+        name: "network-title",
+        rva: 0x4196b4,
+    },
+    TextSite {
+        name: "network-service-label",
+        rva: 0x419aac,
+    },
+    TextSite {
+        name: "skills-title",
+        rva: 0x41fab0,
+    },
+    TextSite {
+        name: "skills-research",
+        rva: 0x41fbae,
+    },
+    TextSite {
+        name: "skills-name",
+        rva: 0x4205ad,
+    },
+    TextSite {
+        name: "skills-description",
+        rva: 0x42064a,
+    },
 ];
 
 /// Resolve one screen text draw site the same way [`text_site`] resolves

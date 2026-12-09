@@ -33,8 +33,8 @@
 //!   without a behaviour of their own and stay deferred (README).
 //! * Click dispatch `0x42a18c`–`0x42a2c2` by hover value 1..5: slot 0 stores
 //!   screen state 4 (the commission board, [`CommissionScreen`]), slot 1 state
-//!   5, slot 2 state 6 (a board the port does not hold), slot 3 state 7
-//!   (the skills page),
+//!   5, slot 2 state 6 (the network hub, [`NetworkScreen`]), slot 3 state 7
+//!   (the skills page, [`SkillsScreen`]),
 //!   slot 4 **state `0x14`** (the DATA save/load screen, store @ `0x42a2b8`)
 //!   with the DATA object reset to save direction 0 (`0x42a2c2`–`0x42a324`).
 //!   The sixth
@@ -121,6 +121,12 @@ pub enum GameScreen {
     Commission,
     /// 5: the item box (`0x415280`; [`ItemScreen`]).
     Item,
+    /// 6: the network hub (`0x4191f0` update, `0x419520` draw;
+    /// [`NetworkScreen`]).
+    Network,
+    /// 7: the skills page (`0x41f5f0` update, `0x41f910` draw;
+    /// [`SkillsScreen`]).
+    Skills,
     /// `0x14`: the DATA save/load screen (`0x423890` update, `0x424270` draw).
     Data,
     /// `0x15`: the settings screen (`0x42ec50`; [`crate::settings`]).
@@ -134,6 +140,8 @@ impl GameScreen {
             GameScreen::Map => 0,
             GameScreen::Commission => 4,
             GameScreen::Item => 5,
+            GameScreen::Network => 6,
+            GameScreen::Skills => 7,
             GameScreen::Data => 0x14,
             GameScreen::Settings => 0x15,
         }
@@ -145,6 +153,8 @@ impl GameScreen {
             GameScreen::Map => "map",
             GameScreen::Commission => "commission",
             GameScreen::Item => "item",
+            GameScreen::Network => "network",
+            GameScreen::Skills => "skills",
             GameScreen::Data => "data",
             GameScreen::Settings => "settings",
         }
@@ -192,28 +202,19 @@ impl CommandItem {
     ///
     /// Slot 0 stores screen state 4 (`0x42a19f`), the commission board
     /// [`CommissionScreen`]; slot 1 stores state 5 (`0x42a1d1`), the item box
-    /// `0x415280`; slot 2 stores state 6 (its label is label-table entry 2,
-    /// segment `0x75180`) and slot 3 state 7 (its label is entry 3, segment
-    /// `0x75188`); both bodies are not recovered and stay the named `Open`.
-    /// Slot 4 stores screen state `0x14` (the DATA save/load screen) and resets
-    /// the DATA object to the save direction; slot 5 stores screen state `0x15`
-    /// (the settings screen, design 08.19).
+    /// `0x415280`; slot 2 stores state 6 (`0x42a22c`), the network hub
+    /// [`NetworkScreen`]; slot 3 stores state 7 (`0x42a266`), the skills page
+    /// [`SkillsScreen`]; slot 4 stores screen state `0x14` (the DATA save/load
+    /// screen) and resets the DATA object to the save direction; slot 5 stores
+    /// screen state `0x15` (the settings screen, design 08.19).
     pub fn dispatch(self) -> Result<Option<CommandDispatch>> {
         match self.0 {
             0 => Ok(Some(CommandDispatch::Commission)),
             1 => Ok(Some(CommandDispatch::Item)),
+            2 => Ok(Some(CommandDispatch::Network)),
+            3 => Ok(Some(CommandDispatch::Skills)),
             4 => Ok(Some(CommandDispatch::Data)),
             5 => Ok(Some(CommandDispatch::Settings)),
-            2 => bail!(
-                "Open: the slot-2 board behind the label at segment 0x75180 is not recovered \
-                 (the arm at 0x42a227 stores game screen state 6 @ 0x42a22c; the state-6 \
-                 body is not read)"
-            ),
-            3 => bail!(
-                "Open: the slot-3 page behind the label at segment 0x75188 is not recovered \
-                 (the arm at 0x42a256 stores game screen state 7 @ 0x42a266; the state-7 \
-                 body is not read)"
-            ),
             // The six-slot loop runs slots 0..6 (`cmp edi,6` @ 0x42a337), so no
             // other index is produced.
             _ => bail!(
@@ -232,6 +233,10 @@ pub enum CommandDispatch {
     Commission,
     /// Slot 1: open the item box (`0x42a1d1` stores state 5).
     Item,
+    /// Slot 2: open the network hub (`0x42a22c` stores state 6).
+    Network,
+    /// Slot 3: open the skills page (`0x42a266` stores state 7).
+    Skills,
     /// Slot 4: open the DATA screen in the save direction (`0x42a2b8`).
     Data,
     /// Slot 5: open the settings screen (`0x42a3aa` stores state `0x15`).
@@ -1242,7 +1247,7 @@ impl CommissionScreen {
     ) -> Result<()> {
         draw_item_frame(scene, host, PANEL_SEGMENT, PANEL)?;
         draw_segment(scene, host, ICON_SEGMENT, EMBLEM)?;
-        let title = commission_text(table, image, COMMISSION_TITLE_ID, "title")?;
+        let title = run_text(table, image, COMMISSION_TITLE_ID, "title")?;
         draw_item_text(
             scene,
             host,
@@ -1252,7 +1257,7 @@ impl CommissionScreen {
             TITLE_SIZE_PX,
         )?;
         if self.is_empty() {
-            let empty = commission_text(table, image, COMMISSION_EMPTY_ID, "empty marker")?;
+            let empty = run_text(table, image, COMMISSION_EMPTY_ID, "empty marker")?;
             draw_item_text(
                 scene,
                 host,
@@ -1262,18 +1267,18 @@ impl CommissionScreen {
                 TITLE_SIZE_PX,
             )?;
         } else {
-            let day_template = commission_text(table, image, COMMISSION_DAY_ID, "DAY template")?;
+            let day_template = run_text(table, image, COMMISSION_DAY_ID, "DAY template")?;
             let fee_label =
-                commission_text(table, image, COMMISSION_FEE_LABEL_ID, "fee label")?;
+                run_text(table, image, COMMISSION_FEE_LABEL_ID, "fee label")?;
             let fee_template =
-                commission_text(table, image, COMMISSION_FEE_FORMAT_ID, "fee template")?;
-            let execute = commission_text(table, image, COMMISSION_EXECUTE_ID, "execute label")?;
+                run_text(table, image, COMMISSION_FEE_FORMAT_ID, "fee template")?;
+            let execute = run_text(table, image, COMMISSION_EXECUTE_ID, "execute label")?;
             for slot in 0..COMMISSION_ROWS {
                 let Some(row) = self.rows[slot] else {
                     continue;
                 };
                 draw_item_frame(scene, host, ROW_SEGMENT, commission_row_band(slot))?;
-                let label = commission_text(
+                let label = run_text(
                     table,
                     image,
                     commission_label_id(row.id)?,
@@ -1495,11 +1500,12 @@ fn commission_label_y(slot: usize, row: CommissionRow) -> i32 {
     }
 }
 
-/// Read one board text by pool id: the rebuilt pool first, then the executable
-/// run in place. The empty marker and the four format literals are one- or
-/// two-unit runs that the pool's two-unit admission leaves out, and the native
-/// body dereferences the pointer either way.
-fn commission_text<'a>(
+/// Read one screen text by pool id: the rebuilt pool first, then the executable
+/// run in place. Short runs (the commission board's empty marker and format
+/// literals, the network labels, the skills templates) fall below the pool's
+/// two-unit admission, and the native bodies dereference the pointer either
+/// way.
+fn run_text<'a>(
     table: &'a TextTable,
     image: &[u8],
     id: u32,
@@ -1509,6 +1515,995 @@ fn commission_text<'a>(
         return Ok(std::borrow::Cow::Borrowed(segment.text()));
     }
     let text = crate::story::read_text_by_id(image, id)
-        .with_context(|| format!("Pasture commission {what} run {id:#010x}"))?;
+        .with_context(|| format!("Pasture screen {what} run {id:#010x}"))?;
     Ok(std::borrow::Cow::Owned(text))
+}
+
+// -- the network hub (screen state 6, `0x4191f0` / `0x419520`) ---------------
+
+/// Pool id of the hub title: label-table entry 2 (`0x4a348c` + 16, the word
+/// `[0x4a2dbc]` the body pushes at `0x4196ae`; the entry points at
+/// `0x475180`).
+pub const NETWORK_TITLE_ID: u32 = 0x75180;
+/// Slots the port models: the five services the draw loop and the label table
+/// reach. The native unlock array runs eight words (`0xc4bc3cc`–`0xc4bc3ec`,
+/// `cmpl $0xc4bc3ec,%ebx` @ `0x418efa`) and the out-of-game click helper
+/// `0x418db0` walks all eight, but the draw caps at index 5
+/// (`leal -0x1(%esi),%eax; cmpl $0x5,%eax` @ `0x419700`) and the last four
+/// label pairs point at the empty run, so slots 6..8 have no face and no
+/// dispatch arm.
+pub const NETWORK_SLOTS: usize = 5;
+/// Columns per drawn row: the inner counter resets every four draws
+/// (`cmpl $0x4,%edi; jl` @ `0x419bef`), so index 4 lands alone on row 1.
+pub const NETWORK_COLUMNS: usize = 4;
+
+/// First cell centre x (`0x476da0` = 291.0).
+pub const NETWORK_CELL_X: i32 = 291;
+/// Cell pitch x (`0x476c74` = 135.0).
+pub const NETWORK_CELL_STEP_X: i32 = 135;
+/// First cell centre y (`0x476d38` = 231.0).
+pub const NETWORK_CELL_Y: i32 = 231;
+/// Cell pitch y (`0x476c94` = 157.0).
+pub const NETWORK_CELL_STEP_Y: i32 = 157;
+
+/// Half-width of a cell's band quad (`0x476b9c` = 51.0).
+pub const NETWORK_BAND_HALF_X: i32 = 51;
+/// Half-height of a cell's band quad (`0x476b78` = 41.0).
+pub const NETWORK_BAND_HALF_Y: i32 = 41;
+/// Half-width of the hovered band (`0x476ba8` = 56.0 @ `0x41974d`).
+pub const NETWORK_HOVER_HALF_X: i32 = 56;
+/// Half-height of the hovered band (`0x476b8c` = 46.0 @ `0x419799`).
+pub const NETWORK_HOVER_HALF_Y: i32 = 46;
+
+/// Half-side of the per-cell alert badge (`0x476b18` = 13.0 @ `0x419ae6`).
+pub const NETWORK_BADGE_HALF: i32 = 13;
+/// The badge's centre x from the cell centre (`0x476b80` = 43.0).
+pub const NETWORK_BADGE_X: i32 = 43;
+/// The badge's centre y from the cell centre (`0x476ce4` = 198.0 against the
+/// `231 + 157 i` row line, i.e. 33 above it).
+pub const NETWORK_BADGE_Y: i32 = -33;
+
+/// The label box's left edge from the cell centre (`0x476c30` = 100.0).
+pub const NETWORK_LABEL_OFFSET_X: i32 = 100;
+/// The label box's top edge from the cell centre: the body adds `0x476da0`
+/// (291.0) to the row base and subtracts `0x476b30` (20.0), i.e. 40 below the
+/// cell centre (`0x419a64`–`0x419a6c`).
+pub const NETWORK_LABEL_OFFSET_Y: i32 = 40;
+
+/// The in-game hit strip of cell 1: x `240..342` (`0x476d4c`/`0x476de0`),
+/// y `187..307` (`0x476ccc`/`0x476db8`), tested at `0x419227`–`0x41926f`.
+pub const NETWORK_SHOP_BOX: Rect = Rect {
+    x: 240,
+    y: 187,
+    width: 102,
+    height: 120,
+};
+/// The in-game hit strip of cell 2: x `375..477` (`0x476e10`/`0x476e78`), the
+/// same y range (`0x4192dc`–`0x419324`).
+pub const NETWORK_LIVE_BOX: Rect = Rect {
+    x: 375,
+    y: 187,
+    width: 102,
+    height: 120,
+};
+
+/// The cell band segment (`push 0x10` @ `0x4198e0`).
+pub const NETWORK_BAND_SEGMENT: usize = 0x10;
+/// The hovered cell's band segment (`push 0x11` @ `0x4197bb`).
+pub const NETWORK_HOVER_SEGMENT: usize = 0x11;
+/// The alert badge segment, drawn from `pic\menu\map.tad` (`push 0x2b` @
+/// `0x419b5b`); the command bar draws the same segment (`0x42c3b4`).
+pub const NETWORK_BADGE_SEGMENT: usize = 0x2B;
+/// The hub panel segment in `pic\menu\item.tad` (`push 0xc` @ `0x41959e`).
+pub const NETWORK_PANEL_SEGMENT: usize = 0xC;
+/// The embedded slot-2 icon segment in `pic\menu\map.tad` (`push 9` @
+/// `0x41964a`; the slot's bar icon is `7 + 2`).
+pub const NETWORK_EMBLEM_SEGMENT: usize = 9;
+
+/// Text draw sites of the hub body: the title (`0x4196b4`) and one cell label
+/// (`0x419aac`).
+pub const NETWORK_TITLE_SITE: u32 = 0x4196B4;
+/// Cell-label draw site.
+pub const NETWORK_LABEL_SITE: u32 = 0x419AAC;
+
+/// Pool ids of the five service labels, in slot order: the second dword of
+/// each pair of the table at `0x4a2dc0` (`pushl (%eax)` @ `0x419aaa`). Slots
+/// 6..9 of that table point at the empty run `0x4c920` and are never drawn.
+pub const NETWORK_LABEL_IDS: [u32; NETWORK_SLOTS] =
+    [0x75DAC, 0x75DB4, 0x75DC4, 0x75DCC, 0x75DD8];
+
+/// Pool id of one service label; slots past [`NETWORK_SLOTS`] fail by name.
+pub fn network_label_id(slot: usize) -> Result<u32> {
+    match NETWORK_LABEL_IDS.get(slot) {
+        Some(id) => Ok(*id),
+        None => bail!(
+            "the network hub has no drawn slot {slot}: the label table at 0x4a2dc0 \
+             carries five service runs and the draw caps at index 5 (`cmp $5` @ 0x419703)"
+        ),
+    }
+}
+
+/// The page word `0xc4bdf6c` that unlocks cell 1: the body compares it with
+/// `0xf` (`cmpl $0xf` @ `0x41921e`).
+pub const NETWORK_SHOP_GATE: u32 = 0xF;
+/// The page word that unlocks cell 2 (`cmpl $0x10` @ `0x4192d3`).
+pub const NETWORK_LIVE_GATE: u32 = 0x10;
+/// The sub-page a cell-1 click stores in `0xc4bde70` (`0x4192c4`); its update
+/// body is `0x41b290`.
+pub const NETWORK_SHOP_PAGE: u32 = 1;
+/// The sub-page a cell-2 click stores (`0x419370`); its update body is
+/// `0x416380`.
+pub const NETWORK_LIVE_PAGE: u32 = 2;
+
+/// What a network cell opens. Every variant names a native destination page
+/// the port does not hold: the shop/live/darknet bodies (`0x41b290`, `0x416380`,
+/// `0x41baa0`, `0x416a90`) and the transport order (`0x43fac0`) are not
+/// recovered, so the adapter reports the action instead of switching a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetworkAction {
+    /// Cell 1 (`0x41927c` sets hover 1, `0x4192c4` stores page 1): the shop
+    /// page, whose update is `0x41b290` and draw `0x41baa0`.
+    Shop {
+        /// The sub-page word stored at `0xc4bde70` ([`NETWORK_SHOP_PAGE`]).
+        page: u32,
+    },
+    /// Cell 2 (`0x419331` sets hover 2, `0x419370` stores page 2): the live
+    /// page, whose update is `0x416380` and draw `0x416a90`.
+    Live {
+        /// The sub-page word stored at `0xc4bde70` ([`NETWORK_LIVE_PAGE`]).
+        page: u32,
+    },
+}
+
+/// What one hub tick hands the adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkUpdate {
+    /// A press the hub consumed: a cell click or a close press.
+    pub hit: bool,
+    /// The hub closes: the close box, a right press (`0x419459`), or the port's
+    /// ESC binding, which feeds the same right-press byte.
+    pub close: bool,
+    /// The cell click's native destination page, reported as a named `Open`.
+    pub action: Option<NetworkAction>,
+}
+
+/// The network hub (`0xc4bdf5c` = 6, update `0x4191f0`, draw `0x419520`).
+///
+/// The screen owns the eight unlock words (`0xc4bc3cc`), the five badge words
+/// (`0xc4bc3b8`), the 1-based cell hover (`0xc4bde6c`), the sub-page word
+/// (`0xc4bde70`) and the close hover (`0xc4bde74`). The writers of the arrays
+/// are the save reader and the skills page's side effect, not this body, so
+/// [`NetworkScreen::unlock`] is the write seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetworkScreen {
+    unlocked: [bool; NETWORK_SLOTS],
+    badges: [u32; NETWORK_SLOTS],
+    hover: u32,
+    subpage: u32,
+    close_hover: bool,
+    page_word: u32,
+}
+
+impl Default for NetworkScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NetworkScreen {
+    /// A fresh hub. The native entry `0x42a22c` stores state 6 and clears the
+    /// hover, the sub-page word and the close hover; the arrays start at their
+    /// `.data` values, which are zero in a fresh session.
+    pub const fn new() -> Self {
+        Self {
+            unlocked: [false; NETWORK_SLOTS],
+            badges: [0; NETWORK_SLOTS],
+            hover: 0,
+            subpage: 0,
+            close_hover: false,
+            page_word: 0,
+        }
+    }
+
+    /// The 1-based cell hover (`0xc4bde6c`), 0 when the pointer is off a cell.
+    pub const fn hover(&self) -> u32 {
+        self.hover
+    }
+
+    /// The sub-page word (`0xc4bde70`); the entry clears it and a cell click
+    /// stores the cell's 1-based index there.
+    pub const fn subpage(&self) -> u32 {
+        self.subpage
+    }
+
+    /// Whether the pointer is inside the close box (`0xc4bde74`).
+    pub const fn close_hover(&self) -> bool {
+        self.close_hover
+    }
+
+    /// Whether one slot is unlocked (`0xc4bc3cc + 4 * slot`); a slot outside
+    /// the array reads as locked.
+    pub fn unlocked(&self, slot: usize) -> bool {
+        self.unlocked.get(slot).copied().unwrap_or(false)
+    }
+
+    /// The badge word of one drawn slot (`0xc4bc3b8 + 4 * slot`); nonzero
+    /// draws segment `0x2b` at the cell's top-right corner (`0x419ac4`).
+    pub fn badge(&self, slot: usize) -> u32 {
+        self.badges.get(slot).copied().unwrap_or(0)
+    }
+
+    /// The script-page word `0xc4bdf6c` the two in-game cells gate on. The page
+    /// scheduler `0x4315a0` stores the current page there (`0x4315fa`).
+    pub const fn page_word(&self) -> u32 {
+        self.page_word
+    }
+
+    /// Store the page word, the scheduler's `0x4315fa` write.
+    pub fn set_page_word(&mut self, word: u32) {
+        self.page_word = word;
+    }
+
+    /// Unlock one slot, the seam for the array writers (the save reader at
+    /// `0x428b57` and the skills page at `0x41f81b`); a slot outside the array
+    /// fails by name.
+    pub fn unlock(&mut self, slot: usize, badge: u32) -> Result<()> {
+        if slot >= NETWORK_SLOTS {
+            bail!(
+                "the network hub has no drawn slot {slot}: the label table at 0x4a2dc0 \
+                 carries five service runs and the draw caps at index 5 (`cmp $5` @ 0x419703)"
+            );
+        }
+        self.unlocked[slot] = true;
+        self.badges[slot] = badge;
+        Ok(())
+    }
+
+    /// One update tick in the native order (`0x4191f0`): the sub-page check,
+    /// the two in-game cell boxes, then the close box and the two close paths.
+    ///
+    /// The non-game helper `0x418db0` (eight slots in five columns, reached
+    /// when `0xc4bc338 != 1`) is not ported: the hub is only reachable from the
+    /// in-game command bar, and the port has no out-of-game mode to reach it
+    /// from.
+    pub fn update(&mut self, pointer: &DataPointer) -> NetworkUpdate {
+        let mut update = NetworkUpdate::default();
+        self.hover = 0;
+        self.close_hover = false;
+        // `0x4191f6`: a stored sub-page leaves for that page's body before the
+        // grid is tested. The port never stores one, but a caller may have.
+        if self.subpage != 0 {
+            return update;
+        }
+        let shop = self.page_word == NETWORK_SHOP_GATE
+            && in_box(&NETWORK_SHOP_BOX, pointer.x, pointer.y);
+        let live = self.page_word == NETWORK_LIVE_GATE
+            && in_box(&NETWORK_LIVE_BOX, pointer.x, pointer.y);
+        if shop || live {
+            self.hover = if shop { 1 } else { 2 };
+            if pointer.left_pressed {
+                update.hit = true;
+                update.action = Some(if shop {
+                    NetworkAction::Shop {
+                        page: NETWORK_SHOP_PAGE,
+                    }
+                } else {
+                    NetworkAction::Live {
+                        page: NETWORK_LIVE_PAGE,
+                    }
+                });
+            }
+        }
+        // `0x419408`–`0x4194a8`: the box sets the close hover, a left press
+        // inside leaves and any right press leaves (`0x4a3ff2`).
+        self.close_hover = in_box(&CLOSE_BOX, pointer.x, pointer.y);
+        if (self.close_hover && pointer.left_pressed) || pointer.right_pressed {
+            update.hit = true;
+            update.close = true;
+        }
+        update
+    }
+
+    /// Queue the hub frame (body `0x419520`, page 0): the `item.tad` panel,
+    /// the `map.tad` slot icon, the title, one band per unlocked cell with its
+    /// label and badge, then the close-button art.
+    pub fn draw(
+        &self,
+        scene: &mut Scene,
+        host: &mut dyn HostServices,
+        table: &TextTable,
+        image: &[u8],
+    ) -> Result<()> {
+        draw_item_frame(scene, host, NETWORK_PANEL_SEGMENT, PANEL)?;
+        draw_segment(scene, host, NETWORK_EMBLEM_SEGMENT, EMBLEM)?;
+        let title = run_text(table, image, NETWORK_TITLE_ID, "network title")?;
+        draw_item_text(
+            scene,
+            host,
+            NETWORK_TITLE_SITE,
+            &title,
+            TITLE_BOX,
+            TITLE_SIZE_PX,
+        )?;
+        for slot in 0..NETWORK_SLOTS {
+            if !self.unlocked[slot] {
+                continue;
+            }
+            if self.hover == slot as u32 + 1 {
+                draw_item_frame(scene, host, NETWORK_HOVER_SEGMENT, network_hover(slot))?;
+            }
+            draw_item_frame(scene, host, NETWORK_BAND_SEGMENT, network_band(slot))?;
+            let label = run_text(
+                table,
+                image,
+                network_label_id(slot)?,
+                "network service label",
+            )?;
+            draw_item_text(
+                scene,
+                host,
+                NETWORK_LABEL_SITE,
+                &label,
+                network_label_box(slot),
+                RECORD_SIZE_PX,
+            )?;
+            if self.badges[slot] > 0 {
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: SITE,
+                        segment: NETWORK_BADGE_SEGMENT,
+                        dest: network_badge(slot),
+                        tint: TINT,
+                    },
+                )?;
+            }
+        }
+        if self.close_hover {
+            draw_item_frame(scene, host, CLOSE_HOVER_SEGMENT, CLOSE_BOX)?;
+        }
+        draw_item_frame(scene, host, CLOSE_SEGMENT, CLOSE_BOX)?;
+        Ok(())
+    }
+}
+
+/// One slot's column and row: the draw loop resets its column counter every
+/// four cells (`cmpl $0x4,%edi` @ `0x419bef`), so slot 4 sits alone on row 1.
+pub const fn network_cell(slot: usize) -> (usize, usize) {
+    (slot % NETWORK_COLUMNS, slot / NETWORK_COLUMNS)
+}
+
+/// One slot's centre: `291 + 135 * column`, `231 + 157 * row`.
+pub const fn network_centre(slot: usize) -> (i32, i32) {
+    let (column, row) = network_cell(slot);
+    (
+        NETWORK_CELL_X + NETWORK_CELL_STEP_X * column as i32,
+        NETWORK_CELL_Y + NETWORK_CELL_STEP_Y * row as i32,
+    )
+}
+
+/// One slot's band quad: the centre `+/-51` x `+/-41`.
+pub fn network_band(slot: usize) -> Rect {
+    let (x, y) = network_centre(slot);
+    Rect {
+        x: x - NETWORK_BAND_HALF_X,
+        y: y - NETWORK_BAND_HALF_Y,
+        width: (NETWORK_BAND_HALF_X * 2) as u32,
+        height: (NETWORK_BAND_HALF_Y * 2) as u32,
+    }
+}
+
+/// The hovered slot's band: the centre `+/-56` x `+/-46` (`0x476ba8`,
+/// `0x476b8c` @ `0x419774`–`0x41979e`).
+pub fn network_hover(slot: usize) -> Rect {
+    let (x, y) = network_centre(slot);
+    Rect {
+        x: x - NETWORK_HOVER_HALF_X,
+        y: y - NETWORK_HOVER_HALF_Y,
+        width: (NETWORK_HOVER_HALF_X * 2) as u32,
+        height: (NETWORK_HOVER_HALF_Y * 2) as u32,
+    }
+}
+
+/// One slot's label box: the centre `-100` x, `+40` y, 200 x 40, 20 px face
+/// (`0x43480000`/`0x42200000`/`0x41a00000` @ `0x419a43`–`0x419a9d`).
+pub fn network_label_box(slot: usize) -> Rect {
+    let (x, y) = network_centre(slot);
+    Rect {
+        x: x - NETWORK_LABEL_OFFSET_X,
+        y: y + NETWORK_LABEL_OFFSET_Y,
+        width: 200,
+        height: 40,
+    }
+}
+
+/// One slot's badge quad: a 26 x 26 square centred `+43` x and `-33` y from
+/// the cell centre (`0x476b80`/`0x476ce4`/`0x476b18` @ `0x419ad4`–`0x419b32`).
+pub fn network_badge(slot: usize) -> Rect {
+    let (x, y) = network_centre(slot);
+    Rect {
+        x: x + NETWORK_BADGE_X - NETWORK_BADGE_HALF,
+        y: y + NETWORK_BADGE_Y - NETWORK_BADGE_HALF,
+        width: (NETWORK_BADGE_HALF * 2) as u32,
+        height: (NETWORK_BADGE_HALF * 2) as u32,
+    }
+}
+
+// -- the skills page (screen state 7, `0x41f5f0` / `0x41f910`) ----------------
+
+/// Skills the page shows: the update's loop tests `cmpl $0x9,%esi` at its head
+/// (`0x41f610`) and the draw's counter stops at `cmpl $0xa,%ecx`
+/// (`0x41fef7`), so nine entries (`0x47bfa8`, seven dwords each).
+pub const SKILLS: usize = 9;
+/// Path literal of the icon atlas the page draws (`0x4452ab` pushes
+/// `0x47664c`), `pic\icon\tech.tad`.
+pub const SKILL_ICON_SITE: u32 = 0x7664C;
+/// Pool id of the page title: label-table entry 3 (`0x4a34a4` = `0x475188`,
+/// pushed at `0x41faaa`).
+pub const SKILL_TITLE_ID: u32 = 0x75188;
+
+/// Hit half-extent of a skill icon (`0x476b5c` = 33.0 @ `0x41f624`).
+pub const SKILL_HIT_HALF: i32 = 33;
+/// Half-extent of the icon quad (`0x476b54` = 30.0 @ `0x41ffd7`).
+pub const SKILL_ICON_HALF: i32 = 30;
+/// Half-extent of the learned frame (`0x476b58` = 32.0 @ `0x41ff13`).
+pub const SKILL_LEARNED_HALF: i32 = 32;
+/// Half-extent of the availability badge (`0x476b1c` = 15.0 @ `0x4200de`).
+pub const SKILL_BADGE_HALF: i32 = 15;
+/// The badge's centre x from the icon centre (`0x476b40` = 25.0 @ `0x4200ca`).
+pub const SKILL_BADGE_X: i32 = 25;
+/// The badge's centre y from the icon centre (`0x476b38` = 22.0 @ `0x4200d6`).
+pub const SKILL_BADGE_Y: i32 = -22;
+
+/// An unlearned icon's frame segment (`0x4202cd` pushes `0x20`).
+pub const SKILL_FRAME_SEGMENT: usize = 0x20;
+/// The hovered icon's frame segment (`0x420272` pushes `0x21`).
+pub const SKILL_HOVER_SEGMENT: usize = 0x21;
+/// The learned icon's frame segment (`push 0x23` @ `0x41ff81`).
+pub const SKILL_LEARNED_SEGMENT: usize = 0x23;
+/// The availability badge segment (`push 0x24` @ `0x420173`).
+pub const SKILL_BADGE_SEGMENT: usize = 0x24;
+/// The page's panel segment in `pic\menu\item.tad` (`push 0x1d` @ `0x41f9ac`).
+pub const SKILL_PANEL_SEGMENT: usize = 0x1D;
+/// The embedded slot-3 icon segment in `pic\menu\map.tad` (`push 0xa` @
+/// `0x41fa46`; the slot's bar icon is `7 + 3`).
+pub const SKILL_EMBLEM_SEGMENT: usize = 0xA;
+
+/// The research-points line's box (`0x477bf0` = `float4(815, 105, 600, 40)`),
+/// drawn at 20 px (`0x41fb9c`).
+pub const RESEARCH_BOX: Rect = Rect {
+    x: 815,
+    y: 105,
+    width: 600,
+    height: 40,
+};
+/// The selected skill's name and state box (`0x477d50` =
+/// `float4(215, 473, 850, 40)`).
+pub const SKILL_INFO_BOX: Rect = Rect {
+    x: 215,
+    y: 473,
+    width: 850,
+    height: 40,
+};
+/// The first description line's top (`0x476eb8` = 538.0 less `0x476b30` = 20,
+/// @ `0x4205cb`–`0x420623`).
+pub const SKILL_DESCRIPTION_Y: i32 = 518;
+/// Distance between the two description lines (`0x476b64` = 35.0).
+pub const SKILL_DESCRIPTION_STEP: i32 = 35;
+/// Funds one research point converts to (the `imull $0x1f4` @ `0x41f6f6`).
+pub const SKILL_POINT_VALUE: u32 = 500;
+/// The skill whose purchase removes commission 6 from the board (`cmpl $2,%esi`
+/// @ `0x41f7b0`, then the record scan `cmpl $6,(%eax)` @ `0x41f7c0`).
+pub const SKILL_REMOVE_COMMISSION: usize = 2;
+/// The commission id that purchase removes.
+pub const SKILL_REMOVED_COMMISSION_ID: u32 = 6;
+/// The skill whose purchase unlocks network slot 5 (`cmpl $5,%esi` @ `0x41f816`,
+/// `movl $1,0xc4bc3dc` @ `0x41f81b`).
+pub const SKILL_UNLOCK_SERVICE: usize = 5;
+/// The point-exchange skill (`cmpl $4,%esi` @ `0x41f6bd`): a click converts
+/// every held research point into [`SKILL_POINT_VALUE`] funds, plays se 9 and
+/// never stores a learned word (`jmp 0x41f84e` @ `0x41f725` skips it). With no
+/// points it falls into the se 3 failure path (`jle 0x41f827` @ `0x41f6c9`).
+pub const SKILL_EXCHANGE: usize = 4;
+/// The network slot that purchase unlocks (`0xc4bc3dc` = unlock index 4).
+pub const SKILL_UNLOCKED_SERVICE: usize = 4;
+
+/// Text draw sites of the page body: the title (`0x41fab0`), the
+/// research-points line (`0x41fbae`), the selected name (`0x4205ad`) and a
+/// description line (`0x42064a`). The native also draws the missing-prerequisite
+/// line (`0x420760`), the short-points line (`0x4207cb`) and the shared
+/// cost/acquired line (`0x420846`); those stay deferred with the info line
+/// they belong to (docs §15).
+pub const SKILL_TITLE_SITE: u32 = 0x41FAB0;
+/// Research-points line draw site.
+pub const SKILL_RESEARCH_SITE: u32 = 0x41FBAE;
+/// Selected-skill name draw site.
+pub const SKILL_NAME_SITE: u32 = 0x4205AD;
+/// Description-line draw site.
+pub const SKILL_DESCRIPTION_SITE: u32 = 0x42064A;
+
+/// Pool id of the research preview template `[0x4a2bfc]` = `0x475ec0`
+/// (`"<label>  x%d   ->   %d"`; the label is game text and stays in the pool).
+pub const SKILL_RESEARCH_CONVERT_ID: u32 = 0x75EC0;
+/// Pool id of the plain balance template `[0x4a2c24]` = `0x475f5c`
+/// (`"<label>  x%d"`).
+pub const SKILL_RESEARCH_ID: u32 = 0x75F5C;
+/// The shared empty run several table rows point their second description at
+/// (`0x44c920`): the native body draws it as an empty line, and the port skips
+/// it instead of asking the pool for a run with no units.
+pub const SKILL_NO_EFFECT_ID: u32 = 0x4C920;
+
+/// One row of the skills table at `0x47bfa8` (seven dwords).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SkillRow {
+    prerequisite: u32,
+    points: u32,
+    funds: u32,
+    name: u32,
+    description: u32,
+    effect: u32,
+    id: u32,
+}
+
+impl SkillRow {
+    /// The prerequisite's 1-based skill id (0 for none; the update tests
+    /// `[0xc4bc350 + 4 * prerequisite]` = `learned[prerequisite - 1]`).
+    pub const fn prerequisite(self) -> u32 {
+        self.prerequisite
+    }
+
+    /// Research points the purchase costs (`+4`).
+    pub const fn points(self) -> u32 {
+        self.points
+    }
+
+    /// Funds the purchase costs (`+8`).
+    pub const fn funds(self) -> u32 {
+        self.funds
+    }
+
+    /// Pool id of the skill name (`+0xc`).
+    pub const fn name(self) -> u32 {
+        self.name
+    }
+
+    /// Pool id of the first description run (`+0x10`).
+    pub const fn description(self) -> u32 {
+        self.description
+    }
+
+    /// Pool id of the second description run (`+0x14`); several rows point at
+    /// the shared empty run.
+    pub const fn effect(self) -> u32 {
+        self.effect
+    }
+
+    /// The table's tail word (`+0x18`, ids 2..`0xa`); no recovered body reads
+    /// it, so the port carries it verbatim.
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+}
+
+/// The nine rows of `0x47bfa8`, in slot order.
+pub const SKILL_ROWS: [SkillRow; SKILLS] = [
+    SkillRow { prerequisite: 0, points: 5, funds: 0, name: 0x4CAA4, description: 0x4CAB0, effect: 0x4C920, id: 2 },
+    SkillRow { prerequisite: 1, points: 10, funds: 0, name: 0x4CADC, description: 0x4CAB0, effect: 0x4C920, id: 3 },
+    SkillRow { prerequisite: 0, points: 10, funds: 10000, name: 0x4CAEC, description: 0x4CB00, effect: 0x4C920, id: 4 },
+    SkillRow { prerequisite: 3, points: 10, funds: 30000, name: 0x4CB48, description: 0x4CB00, effect: 0x4C920, id: 5 },
+    SkillRow { prerequisite: 0, points: 0, funds: 0, name: 0x4CB5C, description: 0x4CB70, effect: 0x4C920, id: 6 },
+    SkillRow { prerequisite: 0, points: 5, funds: 0, name: 0x4CBD0, description: 0x4CBE0, effect: 0x4CC3C, id: 7 },
+    SkillRow { prerequisite: 6, points: 5, funds: 0, name: 0x4CC4C, description: 0x4CC5C, effect: 0x4CC88, id: 8 },
+    SkillRow { prerequisite: 6, points: 5, funds: 0, name: 0x4CCBC, description: 0x4CCC8, effect: 0x4C920, id: 9 },
+    SkillRow { prerequisite: 8, points: 5, funds: 0, name: 0x4CD08, description: 0x4CD18, effect: 0x4C920, id: 0xA },
+];
+
+/// The nine icon centres of `0x47c14c` (three floats each; the third is the
+/// icon index 1..9 stored as its bit pattern).
+pub const SKILL_CENTRES: [(i32, i32); SKILLS] = [
+    (252, 213),
+    (392, 213),
+    (497, 213),
+    (637, 213),
+    (990, 213),
+    (252, 352),
+    (442, 312),
+    (442, 392),
+    (560, 392),
+];
+
+/// The two counters the page reads: research points (`0xc4bc34c`, the `+4`
+/// cost column) and funds (`0xc4bc318`, the `+8` column). Both live outside the
+/// page and their writers are not recovered here, so the caller supplies them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillResources {
+    /// Research points (`0xc4bc34c`).
+    pub points: u32,
+    /// Funds (`0xc4bc318`).
+    pub funds: u32,
+}
+
+/// What a skill click carries out.
+///
+/// Every variant is a named boundary, not a wired transition: the page's own
+/// purchase path spends two counters the port does not model and mutates the
+/// commission board and the network unlock array, so the adapter reports the
+/// action instead of switching state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillAction {
+    /// The purchase passes both checks (`0x41f72a`–`0x41f7a5`): the native
+    /// spends the two counters, sets the learned word and applies the two
+    /// side effects below.
+    Learn {
+        /// 0-based skill slot.
+        skill: usize,
+        /// Research points spent (`+4`).
+        points: u32,
+        /// Funds spent (`+8`).
+        funds: u32,
+        /// The commission record the purchase removes (skill 3, id 6).
+        removes_commission: Option<u32>,
+        /// The network slot the purchase unlocks (skill 6, slot 5).
+        unlocks_service: Option<usize>,
+    },
+    /// The point-exchange skill (`0x41f6c2`–`0x41f725`): `points` research
+    /// points convert into `funds` funds and no learned word is stored.
+    Exchange {
+        /// 0-based skill slot ([`SKILL_EXCHANGE`]).
+        skill: usize,
+        /// Research points converted.
+        points: u32,
+        /// Funds received ([`SKILL_POINT_VALUE`] per point).
+        funds: u32,
+    },
+    /// The point-exchange skill with no points held (`jle 0x41f827`): se 3.
+    NoPoints {
+        /// 0-based skill slot ([`SKILL_EXCHANGE`]).
+        skill: usize,
+    },
+    /// A prerequisite is not learned yet (`0x41f6af`/`0x41f6b7` → se 3).
+    Requires {
+        /// 0-based skill slot.
+        skill: usize,
+        /// The 1-based prerequisite skill id.
+        prerequisite: u32,
+    },
+    /// One counter is short (`0x41f72f`–`0x41f748` → se 3).
+    Unaffordable {
+        /// 0-based skill slot.
+        skill: usize,
+        /// Research points required.
+        points: u32,
+        /// Funds required.
+        funds: u32,
+    },
+}
+
+/// What one page tick hands the adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillsUpdate {
+    /// A press the page consumed: an icon click or a close press.
+    pub hit: bool,
+    /// The page closes: the close box, a right press (`0x41f8ba`), or the
+    /// port's ESC binding, which feeds the same right-press byte.
+    pub close: bool,
+    /// The icon click's native outcome, reported as a named `Open`.
+    pub action: Option<SkillAction>,
+}
+
+/// The skills page (`0xc4bdf5c` = 7, update `0x41f5f0`, draw `0x41f910`).
+///
+/// The page owns the nine learned words (`0xc4bc354`), the 1-based icon hover
+/// (`0xc4bdf34`) and the close hover (`0xc4bdf38`); the two counters and the
+/// learned array are written elsewhere (the save reader and the purchase path),
+/// so [`SkillsScreen::grant`] is the write seam.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkillsScreen {
+    learned: [bool; SKILLS],
+    hover: u32,
+    close_hover: bool,
+    resources: SkillResources,
+}
+
+impl Default for SkillsScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SkillsScreen {
+    /// A fresh page. The native entry `0x42a266` stores state 7 and clears the
+    /// hover and the close hover; the learned array starts at its `.data`
+    /// value, zero in a fresh session.
+    pub const fn new() -> Self {
+        Self {
+            learned: [false; SKILLS],
+            hover: 0,
+            close_hover: false,
+            resources: SkillResources { points: 0, funds: 0 },
+        }
+    }
+
+    /// The 1-based icon hover (`0xc4bdf34`).
+    pub const fn hover(&self) -> u32 {
+        self.hover
+    }
+
+    /// Whether the pointer is inside the close box (`0xc4bdf38`).
+    pub const fn close_hover(&self) -> bool {
+        self.close_hover
+    }
+
+    /// Whether one skill is learned (`0xc4bc354 + 4 * slot`); a slot outside
+    /// the table reads as unlearned.
+    pub fn learned(&self, slot: usize) -> bool {
+        self.learned.get(slot).copied().unwrap_or(false)
+    }
+
+    /// The two counters the page reads.
+    pub const fn resources(&self) -> SkillResources {
+        self.resources
+    }
+
+    /// Store the two counters, the seam for their writers.
+    pub fn set_resources(&mut self, resources: SkillResources) {
+        self.resources = resources;
+    }
+
+    /// Mark one skill learned, the seam for the array writer; a slot outside
+    /// the table fails by name.
+    pub fn grant(&mut self, slot: usize) -> Result<()> {
+        if slot >= SKILLS {
+            bail!(
+                "the skills page has no skill {slot}: the table at 0x47bfa8 holds \
+                 {SKILLS} rows (`cmpl $0x9` @ 0x41f610)"
+            );
+        }
+        self.learned[slot] = true;
+        Ok(())
+    }
+
+    /// The page's action for one slot: the prerequisite first, then the two
+    /// costs (`0x41f6a2`–`0x41f7a5`).
+    fn action(&self, slot: usize) -> SkillAction {
+        let row = SKILL_ROWS[slot];
+        let prerequisite = row.prerequisite();
+        if prerequisite > 0 && !self.learned[(prerequisite - 1) as usize] {
+            return SkillAction::Requires {
+                skill: slot,
+                prerequisite,
+            };
+        }
+        if slot == SKILL_EXCHANGE {
+            return if self.resources.points == 0 {
+                SkillAction::NoPoints { skill: slot }
+            } else {
+                SkillAction::Exchange {
+                    skill: slot,
+                    points: self.resources.points,
+                    funds: self.resources.points * SKILL_POINT_VALUE,
+                }
+            };
+        }
+        if self.resources.points < row.points() || self.resources.funds < row.funds() {
+            return SkillAction::Unaffordable {
+                skill: slot,
+                points: row.points(),
+                funds: row.funds(),
+            };
+        }
+        SkillAction::Learn {
+            skill: slot,
+            points: row.points(),
+            funds: row.funds(),
+            removes_commission: (slot == SKILL_REMOVE_COMMISSION)
+                .then_some(SKILL_REMOVED_COMMISSION_ID),
+            unlocks_service: (slot == SKILL_UNLOCK_SERVICE).then_some(SKILL_UNLOCKED_SERVICE),
+        }
+    }
+
+    /// One update tick in the native order (`0x41f5f0`): the nine icon boxes,
+    /// then the close box and the two close paths.
+    pub fn update(&mut self, pointer: &DataPointer) -> SkillsUpdate {
+        let mut update = SkillsUpdate::default();
+        self.hover = 0;
+        self.close_hover = false;
+        for slot in 0..SKILLS {
+            if !skill_hit(slot, pointer.x, pointer.y) {
+                continue;
+            }
+            // `0x41f680` stores the 1-based hover on the geometry hit.
+            self.hover = slot as u32 + 1;
+            // `0x41f678`: a learned skill leaves before the press is read.
+            if self.learned[slot] || !pointer.left_pressed {
+                continue;
+            }
+            update.hit = true;
+            update.action = Some(self.action(slot));
+        }
+        // `0x41f868`–`0x41f8c1`: the box sets the close hover, a left press
+        // inside leaves and any right press leaves.
+        self.close_hover = in_box(&CLOSE_BOX, pointer.x, pointer.y);
+        if (self.close_hover && pointer.left_pressed) || pointer.right_pressed {
+            update.hit = true;
+            update.close = true;
+        }
+        update
+    }
+
+    /// Queue the page frame (body `0x41f910`): the `item.tad` panel, the
+    /// `map.tad` slot icon, the title, the research-points line, one icon per
+    /// skill with its frame and availability badge, the selected skill's name
+    /// and two description lines, then the close-button art.
+    ///
+    /// The native also draws a cost/state line into [`SKILL_INFO_BOX`], the
+    /// same box it draws the name into (`0x4209b8` reloads `0x477d50`); no
+    /// frame of the original was observed, so the port draws the name and the
+    /// descriptions and leaves that line out rather than stacking two blocks in
+    /// one box (docs §15).
+    pub fn draw(
+        &self,
+        scene: &mut Scene,
+        host: &mut dyn HostServices,
+        table: &TextTable,
+        image: &[u8],
+    ) -> Result<()> {
+        draw_item_frame(scene, host, SKILL_PANEL_SEGMENT, PANEL)?;
+        draw_segment(scene, host, SKILL_EMBLEM_SEGMENT, EMBLEM)?;
+        let title = run_text(table, image, SKILL_TITLE_ID, "skills title")?;
+        draw_item_text(
+            scene,
+            host,
+            SKILL_TITLE_SITE,
+            &title,
+            TITLE_BOX,
+            TITLE_SIZE_PX,
+        )?;
+        let research = self.research_line(table, image)?;
+        draw_item_text(
+            scene,
+            host,
+            SKILL_RESEARCH_SITE,
+            &research,
+            RESEARCH_BOX,
+            COUNT_SIZE_PX,
+        )?;
+        for (slot, (x, y)) in SKILL_CENTRES.iter().enumerate() {
+            let learned = self.learned[slot];
+            let hovered = self.hover == slot as u32 + 1;
+            let segment = if learned {
+                SKILL_LEARNED_SEGMENT
+            } else if hovered {
+                SKILL_HOVER_SEGMENT
+            } else {
+                SKILL_FRAME_SEGMENT
+            };
+            let half = if learned {
+                SKILL_LEARNED_HALF
+            } else {
+                SKILL_HIT_HALF
+            };
+            draw_item_frame(scene, host, segment, square(*x, *y, half))?;
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: SKILL_ICON_SITE,
+                    segment: slot + 1,
+                    dest: square(*x, *y, SKILL_ICON_HALF),
+                    tint: TINT,
+                },
+            )?;
+            let prerequisite = SKILL_ROWS[slot].prerequisite();
+            if prerequisite == 0 || self.learned[(prerequisite - 1) as usize] {
+                draw_item_frame(
+                    scene,
+                    host,
+                    SKILL_BADGE_SEGMENT,
+                    square(*x + SKILL_BADGE_X, *y + SKILL_BADGE_Y, SKILL_BADGE_HALF),
+                )?;
+            }
+        }
+        if self.hover == 0 {
+            return self.draw_close(scene, host);
+        }
+        let slot = (self.hover - 1) as usize;
+        let row = SKILL_ROWS[slot];
+        let name = run_text(table, image, row.name(), "skill name")?;
+        draw_item_text(
+            scene,
+            host,
+            SKILL_NAME_SITE,
+            &name,
+            SKILL_INFO_BOX,
+            RECORD_SIZE_PX,
+        )?;
+        for (line, id) in [row.description(), row.effect()].into_iter().enumerate() {
+            if id == SKILL_NO_EFFECT_ID {
+                continue;
+            }
+            let text = run_text(table, image, id, "skill description")?;
+            let bounds = Rect {
+                x: SKILL_INFO_BOX.x,
+                y: SKILL_DESCRIPTION_Y + SKILL_DESCRIPTION_STEP * line as i32,
+                width: SKILL_INFO_BOX.width,
+                height: SKILL_INFO_BOX.height,
+            };
+            draw_item_text(
+                scene,
+                host,
+                SKILL_DESCRIPTION_SITE,
+                &text,
+                bounds,
+                RECORD_SIZE_PX,
+            )?;
+        }
+        self.draw_close(scene, host)
+    }
+
+    /// The close-button art (`0xe` hovered, `0xf` otherwise).
+    fn draw_close(&self, scene: &mut Scene, host: &mut dyn HostServices) -> Result<()> {
+        if self.close_hover {
+            draw_item_frame(scene, host, CLOSE_HOVER_SEGMENT, CLOSE_BOX)?;
+        }
+        draw_item_frame(scene, host, CLOSE_SEGMENT, CLOSE_BOX)
+    }
+
+    /// The research-points line (`0x41fab5`–`0x41fb6c`): the conversion preview
+    /// for the exchange skill, the affordable preview for another skill, and
+    /// the plain balance otherwise.
+    fn research_line(&self, table: &TextTable, image: &[u8]) -> Result<String> {
+        let points = i32::try_from(self.resources.points).context("research points")?;
+        let hover = self.hover as usize;
+        if hover == SKILL_EXCHANGE + 1 {
+            if points > 0 {
+                let format =
+                    run_text(table, image, SKILL_RESEARCH_CONVERT_ID, "research preview")?;
+                let funds = i32::try_from(self.resources.points * SKILL_POINT_VALUE)
+                    .context("research conversion")?;
+                return format_site(&format, &[FormatArg::Int(points), FormatArg::Int(funds)]);
+            }
+            let format = run_text(table, image, SKILL_RESEARCH_ID, "research balance")?;
+            return format_site(&format, &[FormatArg::Int(points)]);
+        }
+        if hover > 0 {
+            let row = SKILL_ROWS[hover - 1];
+            let learned = self.learned[hover - 1];
+            let affordable = self.resources.points >= row.points()
+                && self.resources.funds >= row.funds()
+                && !learned
+                && (row.prerequisite() == 0
+                    || self.learned[(row.prerequisite() - 1) as usize]);
+            if affordable {
+                let format = run_text(table, image, SKILL_RESEARCH_CONVERT_ID, "research preview")?;
+                let rem = i32::try_from(self.resources.points - row.points())
+                    .context("research remainder")?;
+                return format_site(&format, &[FormatArg::Int(points), FormatArg::Int(rem)]);
+            }
+        }
+        let format = run_text(table, image, SKILL_RESEARCH_ID, "research balance")?;
+        format_site(&format, &[FormatArg::Int(points)])
+    }
+}
+
+/// The icon under a client point (`0x41f610`–`0x41f672`), bounds inclusive on
+/// the `+/-33` extent.
+pub fn skill_hit(slot: usize, x: i32, y: i32) -> bool {
+    let Some((centre_x, centre_y)) = SKILL_CENTRES.get(slot).copied() else {
+        return false;
+    };
+    x >= centre_x - SKILL_HIT_HALF
+        && x <= centre_x + SKILL_HIT_HALF
+        && y >= centre_y - SKILL_HIT_HALF
+        && y <= centre_y + SKILL_HIT_HALF
+}
+
+/// A square destination centred on `(x, y)`; the skills page's frames, icons
+/// and badges are all centred squares.
+pub const fn square(x: i32, y: i32, half: i32) -> Rect {
+    Rect {
+        x: x - half,
+        y: y - half,
+        width: (half * 2) as u32,
+        height: (half * 2) as u32,
+    }
 }
