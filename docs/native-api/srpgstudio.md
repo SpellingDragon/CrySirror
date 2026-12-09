@@ -787,8 +787,8 @@ rule. Addresses are virtual addresses (image base `0x400000`).
 | Piece | Evidence | Reading |
 | --- | --- | --- |
 | Scene stack and `changeScene` | `0x403660`: record type at `[edi+0x56FB8]`, command at `[edi+0x56FC4]`, count `[edi+0x57120]=1` (`0x403758..0x403773`), then `ScriptCall_Enter` via `0x403809` | `src/scene.rs::change_scene` resets the stack to one `{scene_type, command: None}` record; `frame_target` hands the driver `(scene_type, -1)` when no command runs |
-| Per-frame move | `0x44EAB0` → `call 0x402770` (`0x44EBEE`); `0x402770` reads the top record's type and command and dispatches `ScriptCall_Move` (`0x4027EE`, dispatcher `0x46F060`) | `adapter.rs::scene_frame` calls `ScriptCall_Move(sceneType, commandType)` once per 16 ms boundary |
-| Per-frame draw order | frame method `0x44EC40` → `call 0x404C60` (`0x44EC7C`); `Draw(sceneType, 0, -1)` at `0x404CD7`, `Draw(sceneType, 1, commandType)` at `0x404E24`, event layer at `0x404E4A` (dispatcher `0x46F140`) | `scene_frame` runs `Draw(sceneType, 0, -1)` then `Draw(sceneType, 1, commandType)`; the event layer stays with the 06.9 machine, which `present` does not drive |
+| Per-frame move | `0x44EAB0` → `call 0x402770` (`0x44EBEE`); `0x402770` reads the top record's type and command and dispatches `ScriptCall_Move` (`0x4027EE`, dispatcher `0x46F060`) | `adapter.rs::scene_frame` calls `ScriptCall_Move(sceneType, commandType)` once per 16 ms boundary, except for the event record's own move: the machine's cycle call replaces the script `EventCommandManager` container, which the port does not build |
+| Per-frame draw order | frame method `0x44EC40` → `call 0x404C60` (`0x44EC7C`); `Draw(sceneType, 0, -1)` at `0x404CD7`, per record `Draw(scene, index+1, command)` at `0x404E24`, event layer `Draw(0x0A, index+1, 0)` at `0x404E4A` for the record type `0x0A` while `[session+0xEF8]` is clear (`0x404E2F..0x404E3D`), the message-stay second call at `0x404E83` | `scene_frame` runs `Draw(sceneType, 0, -1)` then `Draw(sceneType, 1, commandType)`, then `event_layer`: one machine cycle call and the `MessageShow` line through the frame's draw state when the top record is the event scene. The message-stay second call stays open |
 | Frame commit | one `host.submit` per frame in `src/draw.rs::DrawState::commit` | the draw object graph records operations into a per-frame `DrawList`; the frame end derives stable `(kind, name, occurrence)` ids and sends one `PutVisual`/`RemoveVisual` diff. A frame with no operations is not submitted. Each text run's face is resolved through `host.font_library(client).resolve_alias`; an unpublished name draws with the host `default` face after a logged substitution (Aoi 03.14's `resolve_message_face` rule), and a host without a font library fails by name before anything is submitted |
 | Draw object graph | `root.getGraphicsManager` `0x4265C0`; `root.queryTextUI` `0x427320`; `root.queryUI` `0x4272D0` | `src/draw.rs` builds `GraphicsManager` (`drawText`, `drawCharText`, `drawTextRange`, `createCacheGraphics`, `setRenderCache`, `resetRenderCache`) and cache/picture objects as Boa natives over the `DrawList`; text methods become `Visual::Text` with the target range as bounds, a cache `drawStretchParts` over one picture becomes one stretched `Visual::Sprite` |
 
@@ -796,6 +796,53 @@ rule. Addresses are virtual addresses (image base `0x400000`).
 `fill`/`fillRange` (no `Visual` variant for a solid fill) and the cache pixel
 effects (`setColor`, `drawParts`) fail by name. The gaps are registered in
 ADR 0105 and in `SATD-srpgstudio-title-surface`.
+
+### The event layer: the third draw (2026-12-10)
+
+`0x404C60` is not three flat calls: after the layer-0 call at `0x404CD7` it
+loops over the scene stack (`0x404DAF..0x404EA1`, record stride `0x24`, count at
+`[ebx+0x57120]`) and gives each record layer number `index + 1`:
+
+| Step | Evidence | Reading |
+| --- | --- | --- |
+| Layer 0 | `0x404CC4..0x404CD7`: `push -1`, `push 0`, `push [ebx+0x56FB8]`, `call 0x46F140` | `ScriptCall_Draw(sceneType, 0, -1)` — the map layer |
+| Per-record layer | `0x404DE0..0x404E24`: record type `edi`, command word `esi` (`[+0xC]` of `[+0x56FC4]`, or `-1`), a type jump table (`cmp edi, 9`, `lea eax, [edi-0x14]; cmp eax, 0xC33C`), `push -1`, `push ecx`, `push edi`, `call 0x46F140` | `ScriptCall_Draw(scene, index + 1, command)` — the scene manager layer |
+| Event layer gate | `0x404E2F..0x404E3D`: `cmp edi, 0x0A`, `cmp [ebx+0xEF8], 0` | only a record of type `0x0A` (EVENT) with the transient `+0xEF8` flag clear |
+| Event layer call | `0x404E3D..0x404E4A`: `push 0`, `push ecx`, `push edi`, `call 0x46F140` | `ScriptCall_Draw(0x0A, index + 1, 0)` — command type **0** (`MessageShow`) |
+| Message-stay second call | `0x404E4F..0x4050C3`: the command word is tested against a set (`2`, `3`, `100`..`103`, `0xCB`, `0x1F5`, `0x1FA`, `0x44C`…`0x44F` …, jump tables at `0x4050DC`/`0x4051B0`), then `push esi`, `push [ebp-0x1C]`, `push 0x0A`, `call 0x46F140` at `0x404E83` | `ScriptCall_Draw(0x0A, index + 1, commandType)` — the views that stay drawn while a later command runs |
+
+The script side of the third call is `executive\executive-scriptcall.js`'s
+`else` branch: `EventCommandManager.drawEventCommandManagerCycle(commandType)` →
+`EventCommandController.drawEventCommandControllerCycle` →
+`eventContainer.drawEventCommandCycle()`. For `MessageShow`
+(`eventcommand\eventcommand-messageshow.js`) that draws
+`this._messageView.drawMessageView()` only while `_messageView` exists — the
+enter call builds it — and `MessageView.drawMessageView`
+(`utility\utility-messageview.js`) returns early while
+`MessageViewControl.isHidden()`.
+
+The port reads this as the frame's third step (`adapter.rs::event_layer`):
+when the top scene record is the event scene, one `Machine::step` cycle call
+runs (the event move the script container would take), the record is published
+as the top scene command and `root.getEventCommandObject()`, and the
+`MessageShow` line is drawn through `DrawState` — the record's verbatim text in
+the bottom band, white, with the `srpg-default` 16 px face the `TextUI.getFont`
+answer already uses, resolved through the host font library at commit. The
+window's hidden flag is read from the store's `MessageViewControl` singleton in
+the script realm, so a menu that calls `setHidden` is honoured without a second
+copy of the flag.
+
+| Port decision | Why |
+| --- | --- |
+| The event move is the machine's cycle call, not `ScriptCall_Move` | the script `EventCommandManager` container holds `MessageShowEventCommand` objects whose enter builds `FaceView` and reads `getDefaultMessageLayout` (`Open`); the machine is the port's container |
+| The `MessageShow` move answers `CONTINUE` | `MessageView.moveMessageView` waits for the player's confirm; the port has no confirm path yet, so the message stays (`SATD-srpgstudio-event-command-body`) |
+| The line is drawn by the port, not `FaceView` | the message layout (`project+0x6CC`, `getDefaultMessageLayout` `0x4275E0`) is undecoded; only the placement band is a placeholder, the text is verbatim |
+| The event starts when the battle-setup entry returns | the native start is `EventChecker.moveEventChecker` → `event.startEvent()` → `0x46EF50(0x0A, command)`; the map event records are retained as counts only (`SATD-srpgstudio-map-list`) |
+
+What stays open from this layer: the message-stay second call and the windows
+of `MessageTerop`/`StillMessage`/`MessageScroll`/`ChoiceShow`, the
+`FaceView`/`MessageLayout` body, and the confirm/`moveMessageView` path — all
+registered under `SATD-srpgstudio-event-command-body`.
 
 ### The retail title path (observed 2026-12-07, read only)
 

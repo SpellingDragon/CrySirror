@@ -82,6 +82,13 @@ use anyhow::{Context, Result, bail};
 /// `load` was read only as a prefix.
 pub const SATD_EVENT_PARAMS: &str = "SATD-srpgstudio-event-params";
 
+/// Command type of `MessageShow`, the factory's zero case (`load` `0x486A60`).
+///
+/// The native event draw layer passes this type as its command wherever it
+/// asks for the message window (`0x404E3D..0x404E4A` pushes `0`), and the
+/// `MessageShow` wrapper (`0x4E012C`) is the one this port read.
+pub const MESSAGE_SHOW: u32 = 0;
+
 /// `MoveResult.SELECT`: the command's selection resolved.
 pub const MOVE_SELECT: i32 = 0;
 /// `MoveResult.CANCEL`: the command was cancelled.
@@ -1236,14 +1243,13 @@ impl CommandObject {
     /// table has an entry per type, not a null for unknown ones).
     pub fn accessors(&self) -> &'static [&'static str] {
         match self.type_id {
-            0 => MESSAGE_SHOW_ACCESSORS,
+            MESSAGE_SHOW => MESSAGE_SHOW_ACCESSORS,
             _ => &[],
         }
     }
 
     /// Answer one accessor.
-    pub fn answer(&self, name: &str) -> AccessorAnswer {
-        if !self.accessors().contains(&name) {
+    pub fn answer(&self, name: &str) -> AccessorAnswer {        if !self.accessors().contains(&name) {
             return AccessorAnswer::Refused(
                 "the accessor is not one the type's interface declares",
             );
@@ -1505,6 +1511,48 @@ impl Machine {
         self.frames
     }
 
+    /// Run one frame of the event layer with the port's own answers.
+    ///
+    /// The port does not evaluate the class bodies
+    /// ([`crate::event`]'s header; `SATD-srpgstudio-event-command-body`), so
+    /// the answer is the boundary the port already reports:
+    ///
+    /// * `enterEventCommandCycle` is answered `OK` — the port draws the record
+    ///   itself;
+    /// * a `MessageShow` move is answered `CONTINUE`: the native view
+    ///   (`MessageView.moveMessageView`) waits for the player's confirm, and the
+    ///   port has no confirm path yet, so the message stays on screen;
+    /// * every other class's move is answered `END`, the plain boundary the
+    ///   machine ran before this layer existed. Such a command draws nothing
+    ///   (`message_text` answers `None`), so the answer invents no effect.
+    ///
+    /// A finished machine keeps answering [`Frame::End`].
+    pub fn step(&mut self) -> Result<Frame> {
+        let Some(record) = self.current() else {
+            return Ok(Frame::End);
+        };
+        let answer = match self.phase() {
+            Phase::Enter => Answer::Enter(true),
+            Phase::Move if record.type_id == MESSAGE_SHOW => Answer::Move(MOVE_CONTINUE),
+            Phase::Move => Answer::Move(MOVE_END),
+            Phase::Done => return Ok(Frame::End),
+        };
+        self.frame(answer)
+    }
+
+    /// The record whose view the event layer draws this frame.
+    ///
+    /// `MessageShowEventCommand.drawEventCommandCycle` draws only while its
+    /// `_messageView` exists, and the enter call builds it — so a record still
+    /// entering has no view, and a record whose cycle ended is no longer
+    /// current. The window's own hidden flag (`MessageViewControl`) is read by
+    /// the caller, which owns the script realm.
+    pub fn drawn(&self) -> Option<&CommandRecord> {
+        (self.phase() == Phase::Move)
+            .then(|| self.current())
+            .flatten()
+    }
+
     /// Run one cycle call with what the class body answered.
     ///
     /// An answer whose phase does not match the cycle fails by name, and so does
@@ -1578,4 +1626,19 @@ impl Machine {
         }
         Ok(frames)
     }
+}
+
+/// The line the event layer's message window draws for `record`.
+///
+/// A `MessageShow` record carries its text at the command object's `+0xC`,
+/// which the wrapper's `getText` (`0x429A30`) answers; the stored NUL the
+/// retail lines carry is trimmed. Any other class, or an empty line, draws no
+/// message text — a class whose view the port does not build draws nothing
+/// rather than a borrowed line.
+pub fn message_text(record: &CommandRecord) -> Option<&str> {
+    if record.type_id != MESSAGE_SHOW {
+        return None;
+    }
+    let text = record.texts().first()?.trim_end_matches('\0');
+    (!text.is_empty()).then_some(text)
 }

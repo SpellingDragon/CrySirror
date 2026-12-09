@@ -293,6 +293,39 @@ impl DrawState {
         self.fill_asset = Some(uploaded.path.clone());
         Ok(uploaded.path)
     }
+
+    /// The event layer's message line: one `MessageShow` text in the game
+    /// area's bottom band.
+    ///
+    /// The native view places its window from `root.getDefaultMessageLayout`
+    /// (`0x4275E0`, the project message-layout list at `+0x6CC`) and takes its
+    /// face, size and colour from the layout's text-UI record; the port decodes
+    /// neither (`SATD-srpgstudio-project-fields`, `SATD-srpgstudio-project-ui`).
+    /// It therefore draws the record's own text in the bottom band with the
+    /// documented default the `TextUI.getFont` answer already uses
+    /// (`srpg-default`, 16 px, resolved through the host font library at
+    /// commit), white, wrapped by the shared simple layout. Only the placement
+    /// is a placeholder; the text is verbatim, which is the value a translation
+    /// face binds to.
+    pub fn draw_message_text(&mut self, text: &str) -> Result<()> {
+        let size: u16 = 16;
+        let height = u32::from(size) * 4;
+        let bounds = Rect {
+            x: 0,
+            y: self.screen[1].saturating_sub(height) as i32,
+            width: self.screen[0],
+            height,
+        };
+        let run = TextRun {
+            text: text.to_string(),
+            font: "srpg-default".to_string(),
+            size_px: size,
+            bounds,
+            color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+            layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+        };
+        self.push(Op::Text(run))
+    }
 }
 
 /// Slot id of the fill asset in the host's generated-image namespace.

@@ -22,10 +22,13 @@
 //! [`crate::event::Machine`] runs one enter or move call per frame. The page list
 //! is accepted by its own structure ([`crate::event::locate_page_list`]) because
 //! the fixed sequence of data-class lists before it is not decoded yet; that
-//! residual is recorded in `SATD.md`. While a record runs, the session publishes
-//! it as the top scene record and as the object `root.getEventCommandObject()`
-//! answers. A page whose list ended, or that reached a command `game.exe`
-//! implements alone, waits for the player.
+//! residual is recorded in `SATD.md`. The page starts as the opening event once
+//! the battle-setup entry returns, and its frame runs in the event layer — the
+//! native third draw (`0x404E4A`) — which draws the `MessageShow` line through
+//! the frame's draw state. While a record runs, the session publishes it as the
+//! top scene record and as the object `root.getEventCommandObject()` answers. A
+//! page whose list ended, or that reached a command `game.exe` implements alone,
+//! returns the stack to the base record.
 //! `docs/validation/srpgstudio.md` records what is observed and what stays
 //! unobserved.
 
@@ -55,6 +58,7 @@ use crate::{
     draw,
     event::{
         CommandObject, DataSection, Machine, PageList, VERSION_GATED_TAG, locate_page_list,
+        message_text,
     },
     host_api::{self, RootMember, Status, Variant},
     project::{ProjectConfig, ProjectGraphics, ProjectUi},
@@ -896,8 +900,9 @@ impl SrpgVm {
     /// reset, then its `0x46EF50` dispatch). Each 16 ms boundary then calls
     /// `ScriptCall_Move(sceneType, commandType)` and the two scene layers
     /// `ScriptCall_Draw(sceneType, 0, -1)` and
-    /// `ScriptCall_Draw(sceneType, 1, commandType)` (`0x404CD7`/`0x404E24`);
-    /// the draw list commits at most one visual diff per boundary. A frame
+    /// `ScriptCall_Draw(sceneType, 1, commandType)` (`0x404CD7`/`0x404E24`),
+    /// followed by the event layer (`0x404E4A`, [`SrpgVm::event_layer`]); the
+    /// draw list commits at most one visual diff per boundary. A frame
     /// whose operations equal the previous frame is static, so the host gets
     /// `WaitForInput`; a frame that changes anything keeps the 16 ms cadence.
     fn present(&mut self, host: &mut dyn HostServices) -> Result<VmYield> {
@@ -938,16 +943,19 @@ impl SrpgVm {
         }
     }
 
-    /// Run one frame: `Move`, then the two scene draw layers, then the commit.
+    /// Run one frame: `Move`, the two scene draw layers, the event layer, then
+    /// the commit.
     ///
     /// Returns whether the frame changed the committed visual set. The two
     /// layer numbers read the scene stack themselves (`0x404CD7`/`0x404E24`
     /// each read the record), so a scene change the move performed — the one
     /// `SceneController.newGame` performs — is what the draw layers of the same
     /// frame see. The event layer (`0x404E4A`) is the third draw of the native
-    /// order; this leaf does not drive event commands in `present` (the
-    /// command machine stays with 06.9's direct tests), so no event layer is
-    /// drawn here.
+    /// order: when the top record is the event scene, [`Self::event_layer`]
+    /// runs the event machine's cycle call and draws the `MessageShow` line
+    /// through this frame's draw state. The event scene's `ScriptCall_Move` is
+    /// the machine's cycle call (the script `EventCommandManager` container is
+    /// not built), so the hook is skipped for that record.
     fn scene_frame(&mut self, host: &mut dyn HostServices) -> Result<bool> {
         let (scene_type, command_type) = {
             let session = self.session.borrow();
@@ -965,7 +973,9 @@ impl SrpgVm {
             session.wheel_edges = 0;
         }
         self.draw.borrow_mut().begin_frame();
-        self.run_hook(host, "Move", &[scene_type, command_type])?;
+        if scene_type != scene::EVENT_SCENE {
+            self.run_hook(host, "Move", &[scene_type, command_type])?;
+        }
         // `SceneController.newGame` resets the stack and dispatches
         // `0x46EF50(3, -1)` from inside `ScriptCall_Move`. A JS native cannot
         // re-enter the hook runner, so the driver drains the request here; the
@@ -979,11 +989,91 @@ impl SrpgVm {
         };
         self.run_hook(host, "Draw", &[draw_scene, 0, -1])?;
         self.run_hook(host, "Draw", &[draw_scene, 1, draw_command])?;
+        self.event_layer()?;
         let changed = self.draw.borrow_mut().commit(host, self.client)?;
         log::debug!(
             "srpgstudio: frame for scene {scene_type} (command {command_type}) committed {changed}"
         );
         Ok(changed)
+    }
+
+    /// The event layer (`0x404E4A`): the third draw of the native order.
+    ///
+    /// `0x404C60` reaches this layer inside its per-record loop only for a
+    /// record whose type is `0x0A` and with `[session+0xEF8]` clear
+    /// (`0x404E2F..0x404E3D`), and passes the command type `0`
+    /// (`MessageShow`): `ScriptCall_Draw(0x0A, index + 1, 0)`
+    /// (`0x404E3D..0x404E4A`). The script side of that call is
+    /// `EventCommandManager.drawEventCommandManagerCycle(0)` →
+    /// `MessageShowEventCommand.drawEventCommandCycle`, which draws its
+    /// `_messageView` only once `enterEventCommandCycle` built it and not while
+    /// `MessageViewControl.isHidden()`. The port's machine is that manager's
+    /// container, and the class body's view (`FaceView`, `MessageLayout`) is
+    /// `SATD-srpgstudio-event-command-body`'s gap, so the layer runs the
+    /// machine's cycle call (the command's per-frame move, which the native
+    /// takes in `ScriptCall_Move`'s event branch) and draws the record's line
+    /// through the frame's draw state ([`draw::DrawState::draw_message_text`]).
+    ///
+    /// The running record is published where the native publishes it: the top
+    /// scene record's command type and `root.getEventCommandObject()`'s
+    /// wrapper. When the machine ends, the native end driver (`0x4124B0`)
+    /// returns the stack to the base record; the port pops the event record.
+    /// The same layer's second call for the message-stay command types
+    /// (`0x404E83`) belongs to the views the port does not build and stays
+    /// open.
+    fn event_layer(&mut self) -> Result<()> {
+        if self.events.is_none() {
+            return Ok(());
+        }
+        let top = {
+            let session = self.session.borrow();
+            session.scenes.last().copied()
+        };
+        if !top.is_some_and(|scene| scene.scene_type == scene::EVENT_SCENE) {
+            return Ok(());
+        }
+        let (frame, record, drawn) = {
+            let machine = self.events.as_mut().expect("checked above");
+            let frame = machine.step().context("srpgstudio: the event layer's cycle call")?;
+            let record = machine.current().cloned();
+            let drawn = machine
+                .drawn()
+                .and_then(|record| message_text(record).map(str::to_string));
+            (frame, record, drawn)
+        };
+        log::debug!(
+            "srpgstudio: event layer frame {frame:?} ({} frame(s), {} command(s))",
+            self.events.as_ref().map_or(0, Machine::frames),
+            self.events.as_ref().map_or(0, |machine| machine.commands().len()),
+        );
+        {
+            let mut session = self.session.borrow_mut();
+            match &record {
+                Some(record) => {
+                    session.command = Some(CommandObject::from_record(record));
+                    if let Some(top) = session.scenes.last_mut() {
+                        top.command_type = Some(record.type_id as i32);
+                    }
+                }
+                None => {
+                    session.command = None;
+                    if session.scenes.len() > 1 {
+                        session.scenes.pop();
+                    } else if let Some(top) = session.scenes.last_mut() {
+                        top.command_type = None;
+                    }
+                    log::info!("srpgstudio: the event layer's command list ended");
+                }
+            }
+        }
+        let Some(text) = drawn else {
+            return Ok(());
+        };
+        if message_view_hidden(self.js.as_mut())? {
+            log::debug!("srpgstudio: the event layer's message window is hidden");
+            return Ok(());
+        }
+        self.draw.borrow_mut().draw_message_text(&text)
     }
 
     /// `SceneController.newGame`'s start-map branch: `0x418A50`'s lookup in the
@@ -1032,7 +1122,55 @@ impl SrpgVm {
             session.installed_map = Some(record);
             scene::change_scene(&mut session.scenes, scene::BATTLE_SETUP_SCENE);
         }
-        self.run_hook(host, "Enter", &[scene::BATTLE_SETUP_SCENE, -1])
+        self.run_hook(host, "Enter", &[scene::BATTLE_SETUP_SCENE, -1])?;
+        self.start_opening_event()
+    }
+
+    /// Start the addressed event page as the opening event.
+    ///
+    /// The native start is the map event checker's move
+    /// (`EventChecker.moveEventChecker` → `event.startEvent()` →
+    /// `0x46EF50(0x0A, command)`), and the map event records it walks are not
+    /// decoded (the map list retains their counts only,
+    /// `SATD-srpgstudio-map-list`); the opening flow that would run them sits
+    /// behind the battle-setup entry. The port therefore starts the page it
+    /// addressed at boot once that entry returns, which is where the native
+    /// flow starts it (the entry's moves, one frame later than the port — the
+    /// port runs the start outside the `ScriptCall_*` hooks it cannot re-enter).
+    ///
+    /// The enter call is the machine's own answer
+    /// ([`Machine::step`]); `ScriptCall_Enter`'s event branch is not run
+    /// because the script `EventCommandManager` container would call
+    /// `MessageShowEventCommand`'s body, which builds a `FaceView` and reads
+    /// the undecoded message layout ([`Self::event_layer`]).
+    fn start_opening_event(&mut self) -> Result<()> {
+        let Some(machine) = self.events.as_mut() else {
+            return Ok(());
+        };
+        if machine.finished() {
+            return Ok(());
+        }
+        let frame = machine
+            .step()
+            .context("srpgstudio: the opening event's enter call")?;
+        let Some(record) = machine.current().cloned() else {
+            return Ok(());
+        };
+        log::info!(
+            "srpgstudio: the opening event starts on the addressed page ({} record {} at {:#x}); \
+             the scene stack gains the event record ({:?})",
+            record.class.class,
+            record.index,
+            record.offset,
+            frame
+        );
+        let mut session = self.session.borrow_mut();
+        session.scenes.push(Scene {
+            scene_type: scene::EVENT_SCENE,
+            command_type: Some(record.type_id as i32),
+        });
+        session.command = Some(CommandObject::from_record(&record));
+        Ok(())
     }
 
     /// Call one `ScriptCall_*` hook under its declared argument shape.
@@ -1120,6 +1258,27 @@ fn read_script_error_restart(game_dir: &Path) -> bool {
         return parsed != 0;
     }
     false
+}
+
+/// Whether the store's message window is hidden (`MessageViewControl`).
+///
+/// `MessageViewControl` is the store's own singleton
+/// (`utility\utility-messageview.js`): `isHidden` answers its `_isHidden`
+/// field, which `setHidden` writes (a menu pauses the window) and `reset`
+/// clears. The port builds no `FaceView`, but the flag lives in the script
+/// realm, so the event layer asks the realm instead of keeping a second copy.
+/// A store without the unit (a synthetic fixture) has no flag and answers
+/// false, the native initial value.
+pub fn message_view_hidden(js: Option<&mut Js>) -> Result<bool> {
+    let Some(js) = js else {
+        return Ok(false);
+    };
+    let value = js
+        .eval_code(
+            "typeof MessageViewControl === 'undefined' ? false : MessageViewControl.isHidden()",
+        )
+        .context("srpgstudio: the event layer reads MessageViewControl.isHidden")?;
+    Ok(value.as_boolean().unwrap_or(false))
 }
 
 impl VmAdapter for SrpgVm {
