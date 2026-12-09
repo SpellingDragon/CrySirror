@@ -4571,6 +4571,17 @@ impl Machine {
                 .push(self.message_layer.clone().unwrap_or_default());
         }
         self.message_layer = Some(id.to_string());
+        // Opening a container starts a fresh message: the framework prints
+        // every line into the same container (`system/adv/message.lua`
+        // `message_control` opens it, prints, and closes with `/chgmsg`), and
+        // the native message layer draws the block's own text. Without this
+        // clear the TextRun accumulates every previous line and only the
+        // first line can ever match the translation table (2026-12-09 device
+        // run: `#971` hit once, later runs were line1+line2+…).
+        let key = self.node_key(&id);
+        if let Some(layer) = self.layers.get_mut(&key) {
+            layer.text = MessageText::default();
+        }
         // The native helper `0x5dca30` adjusts the selected container
         // record's draw mode: `layered="0"` stores -1, any other value +1,
         // and an absent attribute leaves the record's mode at its default 0.

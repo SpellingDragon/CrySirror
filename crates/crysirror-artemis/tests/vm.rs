@@ -4599,6 +4599,47 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
     );
 }
 
+/// Re-opening a message container starts its text over: the framework prints
+/// every line into the same container (`system/adv/message.lua`
+/// `message_control` opens `1.80.mw.adv`, prints, and closes), and the native
+/// message layer draws the block's own text. Without the clear the `TextRun`
+/// accumulates every previous line, so only the first line of a scene can
+/// match the translation table (2026-12-09 device run).
+#[test]
+fn artemis_chgmsg_reopen_restarts_the_container_text() {
+    let script = queued_boot(
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"mw\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", left=\"0\", top=\"0\", \
+         width=\"400\", height=\"80\", color=\"0xffffff\"}\n\
+         e:tag{\"print\", data=\"first\"}\n\
+         e:tag{\"/chgmsg\"}\n\
+         e:tag{\"chgmsg\", id=\"mw\"}\n\
+         e:tag{\"print\", data=\"second\"}\n\
+         e:tag{\"/chgmsg\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let text = machine.layer_text("mw").expect("the message container");
+    assert_eq!(
+        text.text(),
+        "second",
+        "the reopened container kept the previous line's text"
+    );
+    let last = host
+        .log
+        .calls()
+        .into_iter()
+        .filter(|call| call.starts_with("submit.PutVisual.text:"))
+        .next_back()
+        .expect("the second line was never published");
+    assert!(
+        last.contains("second|__font/7/font01|20|0,0,400,80"),
+        "the reopened container lost its record: {last}"
+    );
+}
+
 /// `lydel` removes the layer node but not the message-container record.
 ///
 /// The native container records live in engine-level maps keyed by
