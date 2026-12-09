@@ -1202,13 +1202,13 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             // The fusion and metamorphoze getters answer the initializer's
-            // sentinels and the unit's custom object is the empty one its
-            // empty record text builds, so the EP pass advances to the class
-            // object's un-modelled custom member.
+            // sentinels, the unit's and class objects' custom properties, and
+            // the walk now reaches the save manager's temporary-interruption
+            // API, whose format is the registered save-format open item.
             anyhow::ensure!(
-                stop.contains(r#"IScriptClass does not declare "custom""#),
-                "the BATTLESETUP entry answers the sentinel getters and the unit's custom \
-                 object, then stops at the class custom member: {first}"
+                stop.contains("LoadSaveManager.setTemporaryInterruptionData is Open"),
+                "the BATTLESETUP entry answers the sentinel getters and both custom \
+                 properties, then stops at the save manager: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1337,14 +1337,15 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `getMetamorphozeData()` (null from the `+0x280` sentinel), and the custom
     // script's `_checkUnitParameter` override (`OT_AddStatus\UnitEP.js`) runs
     // its EP pass: `OT_SetMaxEP`/`OT_SetNowEP` write through `unit.custom` (the
-    // empty object the record's empty `+0x134` text builds), and `OT_isEPCustom`
-    // then reads `unit.getClass().custom`, the next un-modelled member of the
-    // same retail sequence. The record the stop belongs to is pinned by the
-    // diagnostics below.
+    // empty object the record's empty `+0x134` text builds), both custom
+    // properties answer, and the walk reaches the save manager's
+    // temporary-interruption API — a different subsystem whose format is the
+    // registered save-format open item (SATD-srpgstudio-save-format). The
+    // record the stop belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains(r#"IScriptClass does not declare "custom""#),
-        "the BATTLESETUP entry answers the sentinel getters and the unit's custom object, \
-         then stops at the class custom member: {first}"
+        stop.contains("LoadSaveManager.setTemporaryInterruptionData is Open"),
+        "the BATTLESETUP entry answers the sentinel getters and both custom \
+         properties, then stops at the save manager: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

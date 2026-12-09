@@ -106,6 +106,13 @@ use crate::event::DataSection;
 /// `+0x144` wrapper's writer and the two-word `getMaxLv` choice.
 pub const SATD_CLASS_LIST: &str = "SATD-srpgstudio-class-list";
 
+/// Debt id: the class record's `+0x130` custom-data text, which the binder
+/// `0x4778D0` evaluates through `sys_getObjectFromString` (`0x46F8C0`) into the
+/// `+0x15C` object `IScriptClass.custom` (`0x42E040`) answers. This port does
+/// not run a record's custom-data text, so the member fails by name instead of
+/// answering an empty object the record does not describe.
+pub const SATD_CLASS_CUSTOM: &str = "SATD-srpgstudio-class-custom";
+
 /// Upper bound on one list count, so a corrupt count fails by name.
 const MAX_RECORDS: u32 = 1 << 16;
 /// Upper bound on one text (`0x48EFD0` reads a byte length and copies it).

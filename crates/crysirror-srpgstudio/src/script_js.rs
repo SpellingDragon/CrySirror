@@ -2739,6 +2739,44 @@ fn class_object(
                     "srpgstudio: IScriptClass.getSkillReferenceList: {error}"
                 ))
             })?;
+        // `custom` is a data property, not a member function: `0x42E040`
+        // (CScriptClass vtable slot 29) answers the record's `+0x15C` object
+        // AddRef'd, which the binder `0x4778D0` filled by passing the record's
+        // `+0x130` text to `sys_getObjectFromString` (`0x477B5D..0x477B66`) and
+        // storing the answer (`0x477B6E`). The helper parses the empty string on
+        // its null/empty arm (`0x46F913`), so a record with no text answers the
+        // empty object; a non-empty text keeps a named refusal for the same
+        // reason the unit's `custom` does (see [`class_custom_witness`]).
+        if record.text_130.is_empty() {
+            let custom = JsObject::with_object_proto(ctx.intrinsics());
+            object
+                .set(JsString::from("custom"), JsValue::from(custom), false, ctx)
+                .map_err(|error| js_err(format!("srpgstudio: IScriptClass.custom: {error}")))?;
+        } else {
+            let facts = JsValue::from(JsString::from(format!(
+                "class record {} ({:?}) carries a {} UTF-16 unit custom-data text",
+                record.index,
+                record.name,
+                record.text_130.encode_utf16().count()
+            )));
+            let witness = FunctionObjectBuilder::new(
+                ctx.realm(),
+                NativeFunction::from_copy_closure_with_captures(class_custom_witness, facts),
+            )
+            .name(JsString::from("custom"))
+            .length(0)
+            .build();
+            object
+                .define_property_or_throw(
+                    JsString::from("custom"),
+                    boa_engine::property::PropertyDescriptor::builder()
+                        .get(witness)
+                        .enumerable(true)
+                        .configurable(false),
+                    ctx,
+                )
+                .map_err(|error| js_err(format!("srpgstudio: IScriptClass.custom: {error}")))?;
+        }
         // The members whose cell is a candidate only, plus the `+0xD0` object
         // whose binding is not proven and the member with no candidate cell.
         // The record keeps the data; the call fails by name until the binding
@@ -2787,6 +2825,26 @@ fn class_object(
         }
         Ok(declared_object(object, class_object_get, ctx))
     })
+}
+
+/// The `custom` property of a class whose `+0x130` text is not empty: the native
+/// would evaluate that text into the record's `+0x15C` object; this port does
+/// not run it, so the read names the class and the evaluation instead of
+/// answering an empty object the record does not describe.
+fn class_custom_witness(
+    _this: &JsValue,
+    _args: &[JsValue],
+    facts: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let facts = facts.to_string(ctx)?.to_std_string_escaped();
+    Err(js_err(format!(
+        "srpgstudio: IScriptClass.custom is Open on the {facts}: the class binder evaluates the \
+         record's +0x130 text through sys_getObjectFromString (0x46F8C0) at 0x477B66 into the \
+         +0x15C cache (0x477B6E), the member (0x42E040) answers that cache, and this port does \
+         not run a record's custom-data text ({})",
+        crate::class_list::SATD_CLASS_CUSTOM
+    )))
 }
 
 /// The `get` trap of the `IScriptClass` object.
