@@ -2573,6 +2573,10 @@ impl Machine {
                     return Ok(Some(VmYield::WaitForInput));
                 }
                 self.set_script_status(0)?;
+                // A press that arrives while `@` executes is consumed here
+                // directly (no click_wait hold). The harness's press edges
+                // read this line just like the resume one.
+                log::info!(target: "crysirror_artemis", "P2AClick pressed");
                 Ok(None)
             }
             "wait" => self.begin_wait(&tag),
