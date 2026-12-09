@@ -1165,6 +1165,11 @@ impl SrpgVm {
             session.installed_map = Some(record);
             scene::change_scene(&mut session.scenes, scene::BATTLE_SETUP_SCENE);
         }
+        // `0x418A50` copies the six tail event lists into the map object
+        // `0x418D80`, which seeds each element's executed mark with `FREE`
+        // (`+0xC = 0`); the port's copy of that registry restarts with the
+        // install.
+        crate::script_js::reset_opening_event_state();
         self.run_hook(host, "Enter", &[scene::BATTLE_SETUP_SCENE, -1])?;
         self.start_opening_event()
     }

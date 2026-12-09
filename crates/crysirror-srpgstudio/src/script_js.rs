@@ -2515,6 +2515,9 @@ fn session_list(
                 let index = args
                     .first()
                     .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                if member == "getOpeningEventList" {
+                    return session_opening_event(index, ctx);
+                }
                 if !UNIT_LIST_MEMBERS.contains(&member) {
                     return Err(js_err(format!(
                         "srpgstudio: session.{member} answered its element count from the \
@@ -2806,6 +2809,279 @@ fn session_project_list_member(
          port's project decode, so {member} refuses instead of fabricating an empty list \
          (SATD-srpgstudio-map-list)"
     )))
+}
+
+/// One `getOpeningEventList().getData(i)` element: the `IScriptEvent` wrapper
+/// over the record's class-`0x1F4` element (`0x4DD930`).
+///
+/// The native wrapper is the 0x14-byte object the per-element binder `0x48A290`
+/// caches at the record's `+0x68`; `[wrapper+4]` is the element. This object
+/// answers the six members the battle-setup entry's
+/// `EventChecker.enterEventChecker` reads (`utility\utility-event.js`):
+///
+/// - `getExecutedMark`/`setExecutedMark` (`0x443880`/`0x4438B0`): the mark
+///   registry the map install `0x418D80` copies per element as
+///   `{ +0xC: 0, +0x10: element+8 }` into the map object's `+0x50`
+///   (`session+0x2A0`); `0x415EC0` reads `+0xC` back (`FREE` = 0).
+/// - `isEvent` (`0x4438E0`): the `+0x5C` enable word, then the page list
+///   `+0x4C` through `0x416200`, which selects the last condition-free page.
+///   A page whose condition word is non-zero needs the `0x48A800` block and
+///   its evaluator `0x4127C0`; they are not decoded and the member refuses by
+///   name instead of guessing the page.
+/// - `useCachedEventPage` (`0x443B30`): stores `[element+0x60] = (arg == -1)`
+///   (the native tests the `VARIANT_BOOL` word against `-1`).
+/// - `getAssociateRecollectionEvent` (`0x443B50`): type 8 or a zero `+0x50`
+///   answers null; a set gate resolves `+0x54` in `[0x503270]+0x440`, a table
+///   this port does not decode.
+/// - `startEvent` (`0x443A50`): selects the page and starts its command list
+///   (`0x443AC1..0x443ADC` → `0x412350`). The page's command classes have no
+///   read cycle for this container, so the port stops the start by name
+///   instead of claiming the event ran.
+///
+/// Every other `IScriptEvent` member is a named refusal through the object's
+/// `get` trap.
+fn session_opening_event(index: i64, ctx: &mut Context) -> JsResult<JsValue> {
+    let retained = INSTALLED_MAP.with(|slot| {
+        let record = slot.borrow();
+        record.as_ref().map(|record| {
+            let events = record
+                .script_list_events("getOpeningEventList")
+                .unwrap_or(&[])
+                .to_vec();
+            (record.tail_events[3], events)
+        })
+    });
+    let Some((count, events)) = retained else {
+        return Err(js_err(
+            "srpgstudio: session.getOpeningEventList.getData: the installed map record is gone, \
+             so the list cannot answer an element (SATD-srpgstudio-map-list)"
+                .to_string(),
+        ));
+    };
+    let event = usize::try_from(index)
+        .ok()
+        .and_then(|index| events.get(index))
+        .cloned();
+    let Some(event) = event else {
+        if index >= 0 && (index as u64) < u64::from(count) {
+            return Err(js_err(format!(
+                "srpgstudio: session.getOpeningEventList.getData({index}): the list declares \
+                 {count} element(s) but the record walk kept {}; the port does not fabricate \
+                 the missing element (SATD-srpgstudio-map-list)",
+                events.len()
+            )));
+        }
+        return Ok(JsValue::null());
+    };
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let id = event.id;
+    for (name, function) in [
+        (
+            "getExecutedMark",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
+                let mark = OPENING_EVENT_STATE.with(|state| {
+                    state.borrow().get(&id).copied().unwrap_or(OpeningEventState::FREE)
+                });
+                Ok(JsValue::from(f64::from(mark.mark)))
+            }) as NativeFunction,
+        ),
+        (
+            "setExecutedMark",
+            NativeFunction::from_copy_closure(move |_this, args, ctx| {
+                let mark = args
+                    .first()
+                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                OPENING_EVENT_STATE.with(|state| {
+                    state
+                        .borrow_mut()
+                        .entry(id)
+                        .or_insert(OpeningEventState::FREE)
+                        .mark = mark as u32;
+                });
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "isEvent",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
+                let event = opening_event_at(index)?;
+                Ok(JsValue::from(opening_event_page(index, &event)?.is_some()))
+            }),
+        ),
+        (
+            "useCachedEventPage",
+            NativeFunction::from_copy_closure(move |_this, args, _ctx| {
+                let enabled = args.first().map_or(false, |value| value.to_boolean());
+                OPENING_EVENT_STATE.with(|state| {
+                    state
+                        .borrow_mut()
+                        .entry(id)
+                        .or_insert(OpeningEventState::FREE)
+                        .use_cached_event_page = enabled;
+                });
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getAssociateRecollectionEvent",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
+                let event = opening_event_at(index)?;
+                // `0x443B59`/`0x443B5F`: type 8, or a zero `+0x50`, is the
+                // null answer before the recollection table is touched.
+                if event.kind == 8 || event.recollection_gate == 0 {
+                    return Ok(JsValue::null());
+                }
+                Err(js_err(format!(
+                    "srpgstudio: session.getOpeningEventList.getData({index})\
+                     .getAssociateRecollectionEvent: the element's +0x54 id \
+                     {:#x} resolves in the recollection table at [0x503270]+0x440 \
+                     (0x443B65..0x443BAB), which this port does not decode \
+                     (SATD-srpgstudio-map-list)",
+                    event.recollection_id
+                )))
+            }),
+        ),
+        (
+            "startEvent",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
+                let event = opening_event_at(index)?;
+                let page = opening_event_page(index, &event)?;
+                let Some(page) = page else {
+                    // No condition-free page: the native answer is the same
+                    // as `0x443ABD`'s null test, nothing starts.
+                    return Ok(JsValue::undefined());
+                };
+                let command = page.commands.first().copied();
+                let carries = match command {
+                    Some(kind) => {
+                        format!("carries command type {kind} (0x{kind:X}), whose class/cycle")
+                    }
+                    None => "carries no command".to_string(),
+                };
+                Err(js_err(format!(
+                    "srpgstudio: session.getOpeningEventList.getData({index}).startEvent: the \
+                     measured page {} {carries} this port has not read, so the event command \
+                     machine is not started (SATD-srpgstudio-event-params)",
+                    page.index
+                )))
+            }),
+        ),
+    ] {
+        let method = FunctionObjectBuilder::new(ctx.realm(), function)
+            .name(JsString::from(name))
+            .length(0)
+            .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| {
+                js_err(format!(
+                    "srpgstudio: session.getOpeningEventList.getData({index}).{name}: {error}"
+                ))
+            })?;
+    }
+    Ok(declared_object(object, session_opening_event_get, ctx))
+}
+
+/// The `get` trap of one opening-event element: only the six measured members
+/// answer; the rest of `IScriptEvent` is a named refusal.
+fn session_opening_event_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptEvent (map opening event)", args, ctx)
+}
+
+/// The opening-event element at `index`, cloned out of the installed record.
+///
+/// A lookup that misses after the element object exists means the installed map
+/// changed under the caller; the member refuses by name instead of reading a
+/// different record.
+fn opening_event_at(index: i64) -> JsResult<crate::map_list::MapEvent> {
+    let event = INSTALLED_MAP.with(|slot| {
+        let record = slot.borrow();
+        record.as_ref().and_then(|record| {
+            record.script_list_events("getOpeningEventList").and_then(|events| {
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|index| events.get(index))
+                    .cloned()
+            })
+        })
+    });
+    event.ok_or_else(|| {
+        js_err(format!(
+            "srpgstudio: session.getOpeningEventList.getData({index}): the element is no longer \
+             in the installed map record (SATD-srpgstudio-map-list)"
+        ))
+    })
+}
+
+/// The page `0x416200` selects for `event`, when every page the walk reaches is
+/// condition-free.
+///
+/// The native body tests `+0x5C` first (a zero disables the event), then walks
+/// the `+0x4C` pages: a page with a non-zero condition word is evaluated by
+/// `0x4127C0` and skipped when it answers false, and every condition-free page
+/// replaces the candidate, so the last one wins. The evaluator and its
+/// `0x48A800` block are not decoded, so a conditioned page refuses by name
+/// rather than read as if it failed.
+fn opening_event_page<'a>(
+    index: i64,
+    event: &'a crate::map_list::MapEvent,
+) -> JsResult<Option<&'a crate::map_list::MapEventPage>> {
+    if event.enabled == 0 {
+        return Ok(None);
+    }
+    let mut selected = None;
+    for page in &event.pages {
+        if page.condition != 0 {
+            return Err(js_err(format!(
+                "srpgstudio: session.getOpeningEventList.getData({index}).isEvent: page {} \
+                 carries condition word {:#x}; the 0x48A800 condition structure and its \
+                 evaluator 0x4127C0 are not decoded (SATD-srpgstudio-map-list)",
+                page.index, page.condition
+            )));
+        }
+        selected = Some(page);
+    }
+    Ok(selected)
+}
+
+/// The executed mark and cached-page flag of one opening event, keyed by the
+/// element's `+8` id.
+///
+/// The native storage is the map install's own copy of the six event lists
+/// (`0x418D80` seeds every node with `+0xC = 0`), so the port keeps one entry
+/// per element and drops it when a map is installed or a host loads
+/// ([`reset_opening_event_state`]).
+#[derive(Debug, Clone, Copy)]
+struct OpeningEventState {
+    /// `EventExecutedType`: `FREE = 0`, `EXECUTED = 1`
+    /// (`constants\constants-enumeratedtype.js`).
+    mark: u32,
+    /// The `+0x60` cell `useCachedEventPage` writes; the cache branch of
+    /// `0x416220` also needs `+0x64`, which only the battle-event members
+    /// write, so the flag is kept without a page behind it.
+    use_cached_event_page: bool,
+}
+
+impl OpeningEventState {
+    const FREE: Self = Self {
+        mark: 0,
+        use_cached_event_page: false,
+    };
+}
+
+thread_local! {
+    static OPENING_EVENT_STATE: RefCell<std::collections::BTreeMap<u32, OpeningEventState>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// Drop the opening events' marks and cached-page flags for a new map install
+/// or a new host.
+pub fn reset_opening_event_state() {
+    OPENING_EVENT_STATE.with(|state| state.borrow_mut().clear());
 }
 
 /// The three `IScriptGameSession` members whose elements are class-0 units.
@@ -4059,6 +4335,7 @@ pub fn reset_session_scalars() {
     SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
     install_terrain(None);
     LAST_TERRAIN.with(|slot| *slot.borrow_mut() = None);
+    reset_opening_event_state();
     // `[0x503178]`, `[0x502FB4]+0x571EC` and the temporary checkpoint buffer
     // the load/save manager keeps.
     crate::save::reset();

@@ -1198,6 +1198,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 sub_lists: [3, 3, 1, 0, 0, 0],
                 place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
+        opening_events: Vec::new(),
                 end: 0x136C,
             },
             crysirror_srpgstudio::map_list::MapRecord {
@@ -1221,6 +1222,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 sub_lists: [4, 4, 1, 0, 0, 0],
                 place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
+        opening_events: Vec::new(),
                 end: 0x2000,
             },
         ],
@@ -1384,6 +1386,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         sub_lists: [3, 3, 1, 0, 0, 2],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
+        opening_events: Vec::new(),
         end: 0x136C,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
@@ -1510,6 +1513,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         sub_lists: [0, 0, 0, 0, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
+        opening_events: Vec::new(),
         end: 0x136C,
     };
     let calls: [(&str, &[f64]); 3] = [
@@ -1659,6 +1663,7 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
         sub_lists: [0, 0, 0, 0, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
+        opening_events: Vec::new(),
         end: 0x136C,
     };
     record.cells_second[2 * 20 + 1] = 0x2002_0100;
@@ -1801,6 +1806,7 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         sub_lists: [0, 0, 0, 0, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [3, 4, 5, 6, 7, 8],
+        opening_events: Vec::new(),
         end: 0x136C,
     };
     let expected: [(&str, f64, &str); 6] = [
@@ -1818,13 +1824,20 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         let list = list.as_object().expect("a list object");
         let answer = call_script_method(list, "getCount", &[], &mut ctx)?;
         assert_eq!(answer.as_number(), Some(count), "{member} count");
-        // The element encoding is unread, so `getData` names the cell and the
-        // member instead of answering a fabricated unit.
+        // The element encoding of the five non-opening lists is unread, so
+        // `getData` names the cell and the member instead of answering a
+        // fabricated unit. The opening list is the one whose elements are
+        // kept; this fixture declares six but retains none, so the mismatch
+        // is refused by name rather than answered as null.
         let error = call_script_method(list, "getData", &[JsValue::from(0.0)], &mut ctx)
             .expect_err("a class-0 element is not decoded");
         let message = error.to_string();
         assert!(message.contains(member), "{message}");
-        assert!(message.contains(offset), "{message}");
+        if member == "getOpeningEventList" {
+            assert!(message.contains("declares 6 element(s)"), "{message}");
+        } else {
+            assert!(message.contains(offset), "{message}");
+        }
         assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
         // A name outside the list's two members fails by name.
         let error = call_script_method(list, "getDataArray", &[], &mut ctx)
@@ -1838,40 +1851,94 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
 }
 
 #[test]
-fn srpg_session_map_common_event_list_declares_the_project_cell_and_refuses_its_count() -> anyhow::Result<()> {
-    // `getMapCommonEventList` (`0x43D5B0`, `IScriptGameSession` slot 17) reads
-    // the session's `+0x56F88` cell (written only by the session-setup block
-    // `0x45ED90` from `[0x5102E0]+0xC`, `0x45EDBA..0x45EDCC`), then `[+0]` and
-    // `[+0x1C]`. The chain is live on the player path: the game-data load's
-    // runtime-table builder `0x4595F0` (called at `0x45DCD8` with
-    // `ecx = [0x5102E0]+0xC`) tail-calls `0x45A960`, which allocates the
-    // 0x274-byte slot array at `[manager+0]` (`0x45A98A..0x45A9B2`) and fills
-    // slot `+0x1C` from `[0x503270]+0xB0` via the wrapper `0x459550`
-    // (`0x45AA4C..0x45AA5D`). The answer is the project block's
-    // map-common-event list; the port does not decode that table, so the
-    // member's `getCount` refuses by name instead of answering an empty list
-    // that would let `EventCommonArray.createArray` continue.
-    crysirror_srpgstudio::script_js::reset_session_scalars();
+fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Result<()> {
+    // `EventChecker._checkEvent` (`utility\utility-event.js`) reads
+    // `getExecutedMark()`/`isEvent()`, then `CapsuleEvent` reads
+    // `getAssociateRecollectionEvent()`, `setExecutedMark(...)`,
+    // `useCachedEventPage(true)` and `startEvent()`. The element below is the
+    // `0x1F4` record's measured shape: id `+8 = 0`, type `+0x20 = 4` (`OPENING`),
+    // enable `+0x5C = 1`, recollection pair `+0x50`/`+0x54 = 0`, one
+    // condition-free page with command type `0x579` (the retail start map's
+    // element, `0x44ABBA`).
+    crysirror_srpgstudio::script_js::reset_opening_event_state();
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::game_session(None, None, &mut ctx)?;
+    let record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 20,
+        height: 15,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        cells: vec![0; 300],
+        cells_second: vec![0; 300],
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "OP".to_string(),
+        description: String::new(),
+        sub_lists: [0, 0, 0, 1, 0, 0],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
+        tail_events: [0, 0, 0, 1, 0, 0],
+        opening_events: vec![crysirror_srpgstudio::map_list::MapEvent {
+            id: 0,
+            kind: 4,
+            enabled: 1,
+            recollection_gate: 0,
+            recollection_id: 0,
+            pages: vec![crysirror_srpgstudio::map_list::MapEventPage {
+                index: 0,
+                condition: 0,
+                commands: vec![0x579],
+            }],
+        }],
+        end: 0x4587AC,
+    };
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
-    let list = call_script_method(session, "getMapCommonEventList", &[], &mut ctx)?;
-    let list = list
-        .as_object()
-        .expect("the member answers a list object, not null");
-    let error = call_script_method(list, "getCount", &[], &mut ctx)
-        .expect_err("the project table has no measured count");
+    let list = call_script_method(session, "getOpeningEventList", &[], &mut ctx)?;
+    let list = list.as_object().expect("a list object");
+    let count = call_script_method(list, "getCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(1.0), "the +0x244 count");
+    let event = call_script_method(list, "getData", &[JsValue::from(0.0)], &mut ctx)?;
+    let event = event.as_object().expect("an element object");
+    // A fresh element answers `FREE` (0): the install `0x418D80` seeds every
+    // registry node with `+0xC = 0` and `0x415EC0` reads that cell.
+    let mark = call_script_method(event, "getExecutedMark", &[], &mut ctx)?;
+    assert_eq!(mark.as_number(), Some(0.0), "a fresh event is FREE");
+    // `0x416200`: the `+0x5C` gate is set and the one page has no condition.
+    let is_event = call_script_method(event, "isEvent", &[], &mut ctx)?;
+    assert_eq!(is_event.as_boolean(), Some(true));
+    // `0x443B5F`: a zero `+0x50` answers null before the table is touched.
+    let reco = call_script_method(event, "getAssociateRecollectionEvent", &[], &mut ctx)?;
+    assert!(reco.is_null());
+    call_script_method(event, "setExecutedMark", &[JsValue::from(1.0)], &mut ctx)?;
+    let mark = call_script_method(event, "getExecutedMark", &[], &mut ctx)?;
+    assert_eq!(mark.as_number(), Some(1.0), "setExecutedMark stores EXECUTED");
+    call_script_method(event, "useCachedEventPage", &[JsValue::from(true)], &mut ctx)?;
+    // `startEvent` selects the measured page and names the unread command
+    // class instead of claiming the page ran.
+    let error = call_script_method(event, "startEvent", &[], &mut ctx)
+        .expect_err("the page's command class is unread");
     let message = error.to_string();
+    assert!(message.contains("startEvent"), "{message}");
+    assert!(message.contains("0x579"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-event-params"), "{message}");
+    // An index past the count is the native `getData` miss (`0x438AC0`).
+    let miss = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
+    assert!(miss.is_null(), "an index past the count answers null");
+    // A member outside the measured six fails by name.
+    let error = call_script_method(event, "getId", &[], &mut ctx)
+        .expect_err("the element answers only the measured members");
     assert!(
-        message.contains("game session.getMapCommonEventList"),
-        "{message}"
+        error.to_string().contains("does not declare \"getId\""),
+        "{error}"
     );
-    assert!(message.contains("[0x503270]+0xB0"), "{message}");
-    assert!(message.contains("0x45A960"), "{message}");
-    assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
     Ok(())
 }
-
 #[test]
 fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow::Result<()> {
     // The three class-0 unit lists answer elements, not a refusal. The answer is
@@ -1928,6 +1995,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         sub_lists: [0, 0, 0, 1, 0, 0],
         place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
         tail_events: [0; 6],
+        opening_events: Vec::new(),
         end: 0x4587AC,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;

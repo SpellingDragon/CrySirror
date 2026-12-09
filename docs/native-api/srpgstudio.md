@@ -4319,3 +4319,88 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x416EC0 90
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x4171C0 120
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x446820 30
 ```
+
+## The map-record event element and the battle-setup event checker (2026-12-10)
+
+Same copy (`game.exe` 1.316, SHA-256 `af4038e9…f40d23e`), same read-only
+static rule; addresses are virtual (image base `0x400000`). The trigger is the
+battle-setup entry's `EventCommonArray.createArray(session.getOpeningEventList(),
+EventType.OPENING)` (`data.dts` `utility\utility-event.js`, UTF-16LE at
+`~0x22F0478A`): `root.getBaseScene()` is 3 there, so the second arm runs, the
+session's map-common list is filtered by `getCommonEventInfo()` and the opening
+list's own elements are appended unchanged; `EventChecker._checkEvent` then
+reads each element's `getExecutedMark()`, `isEvent()` and, through
+`CapsuleEvent`, `getAssociateRecollectionEvent()`, `setExecutedMark()`,
+`useCachedEventPage(true)` and `startEvent()`
+(`~0x22F051BE`..`~0x22F05800` in the same store).
+
+### The wrapper and the typelib table
+
+The per-element binder `0x48A290` allocates a `0x14`-byte wrapper
+(`vtable 0x4DD930`), stores the record at `+4` and caches the wrapper at the
+record's `+0x68`. The type library `MyScriptLib` (embedded, 162,616 B) declares
+`IScriptEvent` (typeinfo 66) with 23 members; its vtable offsets are
+`0x1C + 4*i` after the seven `IUnknown`/`IDispatch` slots:
+
+| Slot | Vtable | Member | Body reads |
+| --- | ---: | --- | --- |
+| 0 | `0x1C` | `getId` | `[record+8]` (`0x42BB90`) |
+| 1 | `0x20` | `getName` | `[record+0x18]` (`0x443820`) |
+| 2 | `0x24` | `getDescription` | `[record+0x1C]` (`0x443850`) |
+| 3 | `0x28` | `getIconResourceHandle` | `[record+0x10]`/`[+0x14]` into a 0x18 wrapper `0x4DF854` (`0x42D9E0`) |
+| 4 | `0x2C` | `getEventType` | `[record+0x20]` (`0x42FD90`) |
+| 5 | `0x30` | `getExecutedMark` | `0x415EC0` (below) |
+| 6 | `0x34` | `setExecutedMark` | `0x415EC0` with the set flag |
+| 7 | `0x38` | `isEvent` | `[record+0x5C]`, then `0x416200` (`0x4438E0`) |
+| 8 | `0x3C` | `startEvent` | `0x416200`, then `[page+0xC]`'s first command to `0x412350` (`0x443A50`) |
+| 9 | `0x40` | `isBattleEvent` | type-3 gate + `0x415A60`; caches `[record+0x64]` (`0x443970`) |
+| 10 | `0x44` | `isBattleEventEx` | type-3 gate + `0x415B30`; caches `[record+0x64]` (`0x4439D0`) |
+| 11 | `0x48` | `startBattleEvent` | type-3 gate + `0x415D00` (`0x443AF0`) |
+| 12 | `0x4C` | `useCachedEventPage` | `[record+0x60] = (arg == -1)` (`0x443B30`) |
+| 13 | `0x50` | `getAssociateRecollectionEvent` | type 8 / `[+0x50] == 0` → null, else `[0x503270]+0x440` by `[+0x54]` (`0x443B50`) |
+| 14 | `0x54` | `isEnabled` | `[record+0x5C] != 0` (`0x443A30`) |
+| 15..21 | `0x58`..`0x70` | `getPlaceEventInfo` … `getRestEventInfo` | the object wrappers the binder hangs at `+0x6C`, `+0x74`, `+0x80`, … (`0x443BF0`…) |
+| 22 | `0x74` | `custom` | `0x443BC0` |
+
+Reproduce the table with
+`python3 ~/.pc2android/analysis/srpgstudio-host/rootitem.py extract <game.exe> /tmp/myscriptlib.tlb`
+and `harness/target/release/examples/dump /tmp/myscriptlib.tlb`: typeinfo 66
+lists the 23 members in exactly this order.
+
+### The executed mark and the page selection
+
+`getExecutedMark`/`setExecutedMark` (`0x443880`/`0x4438B0`) call `0x415EC0`
+with the record and its type word. Per type the body picks the record's own
+list and a session registry: type 0 `+0x238`/`+0x294`, 1 `+0x23C`/`+0x298`,
+2 `+0x240`/`+0x29C`, 4 `+0x244`/`+0x2A0`, 5 `+0x248`/`+0x2A4`, 6 `+0x24C` /
+`[0x502FEC]`, 7 `[0x503270]+0x440`/`+0x571E0`, 9 `[0x503270]+0xB0`/`+0x204`.
+The registry is the map install's copy: `0x418A50` calls `0x418D80` per tail
+list, which clears the destination and appends one node per source element with
+`[node+0xC] = 0` and `[node+0x10] = [element+8]` (`0x418DE2..0x418DEF`). The
+lookup returns `[node+0xC]`, and `1` when no node matches; the install seed
+makes a fresh element answer `FREE = 0` (`EventExecutedType` in
+`constants\constants-enumeratedtype.js`).
+
+`isEvent` (`0x4438E0` → `0x416200`) returns false when `[record+0x5C]` is zero;
+otherwise it walks the `+0x4C` page list. A page with a non-zero
+`[page+0x10]` goes through `0x4127C0(condition, ...)` (`[page+0x14]`) and is
+skipped when the answer is false; every condition-free page replaces the
+candidate, so the last one is the selected page. `startEvent` selects the page
+the same way and, when one exists, pushes the first command node
+(`[page+0xC]`'s list) to `0x412350` — the command machine start.
+
+### The measured opening element (record 63, the `OP` start map)
+
+Record 63 (`0x44A0FA`, end `0x4587AC`) carries one opening element at
+`+0xAB6`: index `0`, type `4`, `+0x5C = 1`, `+0x50 = +0x54 = 0`, one page
+(index `0`, condition `0`), one command (type `0x579`, three-word body from
+`0x486B80`), name `新規イベント`. The port keeps exactly the cells this table
+documents; a page with a condition or a command of another class stays a named
+refusal.
+
+```
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48A290 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x443880 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x416200 60
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x418D80 40
+```

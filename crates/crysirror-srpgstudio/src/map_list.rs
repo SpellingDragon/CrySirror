@@ -327,6 +327,46 @@ pub struct PlaceUnit {
     pub custom_script: String,
 }
 
+/// One class-`0x1F4` element of a map record's tail event lists, as the
+/// `IScriptEvent` wrapper (vtable `0x4DD930`) reads it.
+///
+/// The measured surface is the set `EventChecker.enterEventChecker` reads on
+/// the battle-setup path (`utility\utility-event.js`): `getExecutedMark` /
+/// `setExecutedMark` (the mark registry the map install `0x418D80` seeds with
+/// `+0xC = 0` per element, keyed by `+0x10 = element+8`), `isEvent` (the
+/// `+0x5C` enable word and the `+0x4C` page list through `0x416200`),
+/// `useCachedEventPage` (`+0x60`) and `startEvent` (the selected page's
+/// command list). `getAssociateRecollectionEvent` reads `+0x50`/`+0x54`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEvent {
+    /// `+8`: the list index `0x48F120` writes, which the mark registry and
+    /// the recollection lookup key on.
+    pub id: u32,
+    /// `+0x20`: the event type word (`EventType`).
+    pub kind: u32,
+    /// `+0x5C`: the word `isEvent` tests first; a zero disables the event.
+    pub enabled: u32,
+    /// `+0x50`: the associate-recollection gate.
+    pub recollection_gate: u32,
+    /// `+0x54`: the associate-recollection id.
+    pub recollection_id: u32,
+    /// The `0x1F5` pages at `+0x4C`.
+    pub pages: Vec<MapEventPage>,
+}
+
+/// One `0x1F5` page of a [`MapEvent`]: the condition word `0x48A760` reads and
+/// the `0x1F6` command type words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEventPage {
+    /// The list index `0x48F120` writes to the page's `+8`.
+    pub index: u32,
+    /// The condition word. Non-zero selects the `0x48A800` condition block,
+    /// which the walk prices but the port does not evaluate.
+    pub condition: u32,
+    /// The command type words (`0x4856D0`'s `+0xC`) in stored order.
+    pub commands: Vec<u32>,
+}
+
 /// One decoded map record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapRecord {
@@ -407,6 +447,13 @@ pub struct MapRecord {
     /// (`0x43D4F0`), `getEndingEventList` (`0x43D530`) and
     /// `getCommunicationEventList` (`0x43D570`).
     pub tail_events: [u32; 6],
+    /// The elements of the opening-event list (`+0x244`, `tail_events[3]`),
+    /// kept cell by cell for the battle-setup entry's
+    /// `session.getOpeningEventList().getData(i)`.
+    ///
+    /// The other five lists keep their counts only: no measured caller walks
+    /// their elements yet, so they stay priced-and-discarded (`SATD_MAP_LIST`).
+    pub opening_events: Vec<MapEvent>,
     /// The offset the record ends at (the next record's `u32` index).
     pub end: usize,
 }
@@ -440,8 +487,10 @@ impl MapRecord {
     /// The elements of the list one `IScriptGameSession` member answers, for the
     /// three class-0 unit lists.
     ///
-    /// `None` for the event lists: their class-`0x1F4` elements are priced and
-    /// discarded (`SATD_MAP_LIST`), so a caller never walks a fabricated list.
+    /// `None` for the event lists: their class-`0x1F4` elements are kept only
+    /// for `getOpeningEventList` ([`Self::script_list_events`]); the other five
+    /// stay priced and discarded (`SATD_MAP_LIST`), so a caller never walks a
+    /// fabricated list.
     pub fn script_list_units(&self, member: &str) -> Option<&[PlaceUnit]> {
         let slot = match member {
             "getEnemyList" => 0,
@@ -450,6 +499,17 @@ impl MapRecord {
             _ => return None,
         };
         Some(&self.place_units[slot])
+    }
+
+    /// The elements of the opening-event list (`+0x244`), the one class-`0x1F4`
+    /// list whose elements this port retains.
+    ///
+    /// `getOpeningEventList` (`0x43D4F0`) is the member the battle-setup
+    /// entry's `EventChecker.enterEventChecker` walks
+    /// (`utility\utility-event.js`), so its elements are addressable; the other
+    /// five lists answer `None` and keep their named refusal.
+    pub fn script_list_events(&self, member: &str) -> Option<&[MapEvent]> {
+        (member == "getOpeningEventList").then_some(self.opening_events.as_slice())
     }
 
     /// One cell of the `+0x220` array as the layer blitter reads it
@@ -919,8 +979,16 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     // `+0x23C`, `+0x240`, `+0x244`, `+0x248`, `+0x24C` in this order, which is
     // the order the six event members of `IScriptGameSession` read them in.
     let mut tail_events = [0u32; 6];
+    let mut opening_events = Vec::new();
     for (slot, count) in tail_events.iter_mut().enumerate() {
-        *count = cursor.list(EVENT_CLASS, 0, &format!("map tail event list {slot}"))?;
+        if slot == 3 {
+            // `+0x244`: the opening list's elements are kept for the
+            // battle-setup entry's `getData` (`0x43D4F0`).
+            opening_events = event_list(&mut *cursor, 0, "map tail event list 3")?;
+            *count = opening_events.len() as u32;
+        } else {
+            *count = cursor.list(EVENT_CLASS, 0, &format!("map tail event list {slot}"))?;
+        }
     }
     cursor.list(R_192, 0, "map tail +0x250")?;
     cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x254")?;
@@ -966,6 +1034,7 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         sub_lists,
         place_units,
         tail_events,
+        opening_events,
         end: cursor.at,
     })
 }
@@ -1265,11 +1334,24 @@ fn class_one(cursor: &mut Reader, class_id: u32, depth: usize) -> Result<()> {
     class(cursor, class_id, depth)
 }
 
-/// The head cells of one `0x1F4` record: the type word `+0x20` and, for a
-/// map-common event, its type-9 block `+0x44`.
+/// The head cells of one `0x1F4` record: the type word `+0x20`, the enable
+/// word `+0x5C`, the recollection pair `+0x50`/`+0x54`, the page list `+0x4C`
+/// and, for a map-common event, its type-9 block `+0x44`.
 struct EventHead {
     /// The type word `+0x20` the loader reads first.
     kind: u32,
+    /// `+0x5C`: the word `IScriptEvent.isEvent`'s body tests before the page
+    /// list (`0x41620C`). Loader-written, read by no other measured member.
+    enabled: u32,
+    /// `+0x50`: `getAssociateRecollectionEvent` (`0x443B5F`) answers null when
+    /// it is zero.
+    recollection_gate: u32,
+    /// `+0x54`: the id the same member resolves in `[0x503270]+0x440` when
+    /// the gate is set.
+    recollection_id: u32,
+    /// The `0x1F5` pages at `+0x4C`, with each page's condition word and its
+    /// command type words.
+    pages: Vec<MapEventPage>,
     /// The seven-word type-9 block, when the `0x455` gate read it.
     map_common: Option<[u32; 7]>,
 }
@@ -1282,7 +1364,7 @@ struct EventHead {
 /// `getCommonEventInfo()` reads that block ([`decode_project_events`]).
 fn event(cursor: &mut Reader, depth: usize) -> Result<EventHead> {
     let kind = cursor.word("event type")?;
-    cursor.word("event word +0x5C")?;
+    let enabled = cursor.word("event word +0x5C")?;
     let mut map_common = None;
     match kind {
         0 => {
@@ -1376,15 +1458,127 @@ fn event(cursor: &mut Reader, depth: usize) -> Result<EventHead> {
             cursor.at
         ),
     }
-    cursor.word("event word +0x50")?;
-    cursor.word("event word +0x54")?;
-    cursor.list(R_1F5, depth + 1, "event page list")?;
+    let recollection_gate = cursor.word("event word +0x50")?;
+    let recollection_id = cursor.word("event word +0x54")?;
+    let pages = event_pages(cursor, depth)?;
     cursor.text("event text +0x58")?;
     cursor.word("event word +0x10")?;
     cursor.word("event word +0x14")?;
     cursor.text("event name")?;
     cursor.text("event description")?;
-    Ok(EventHead { kind, map_common })
+    Ok(EventHead {
+        kind,
+        enabled,
+        recollection_gate,
+        recollection_id,
+        pages,
+        map_common,
+    })
+}
+
+/// The `0x1F5` page list at an event's `+0x4C`, keeping each page's condition
+/// word and command type words.
+///
+/// The walk is the generic `0x48F120` list plus the two `class` arms the pages
+/// use (`0x1F5` at `0x48A760`, `0x1F6` at `0x4856D0`), so the stream is priced
+/// exactly as [`list`] prices it; the difference is that the pages are kept.
+fn event_pages(cursor: &mut Reader, depth: usize) -> Result<Vec<MapEventPage>> {
+    let at = cursor.at;
+    let count = cursor.word("event page list count")?;
+    if count > MAX_RECORDS {
+        bail!(
+            "the event page list at {at:#x} declares {count} class-{R_1F5:#x} records (limit \
+             {MAX_RECORDS})"
+        );
+    }
+    let mut pages = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let index = cursor.word("event page index")?;
+        let condition_word = cursor.word("0x1F5 condition word")?;
+        if condition_word != 0 {
+            condition(cursor, depth)?;
+        }
+        let commands = event_command_list(cursor, depth + 1)?;
+        pages.push(MapEventPage {
+            index,
+            condition: condition_word,
+            commands,
+        });
+    }
+    Ok(pages)
+}
+
+/// One `0x1F6` command list inside a page, keeping each record's type word.
+fn event_command_list(cursor: &mut Reader, depth: usize) -> Result<Vec<u32>> {
+    let at = cursor.at;
+    let count = cursor.word("0x1F5 command list count")?;
+    if count > MAX_RECORDS {
+        bail!(
+            "the command list at {at:#x} declares {count} class-{R_1F6:#x} records (limit \
+             {MAX_RECORDS})"
+        );
+    }
+    let mut types = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("command record index")?;
+        let kind = cursor.word("command type")?;
+        let word = cursor.word("command word +0x10")?;
+        if (word >> 16) == 1 {
+            cursor.text("command text")?;
+        }
+        let flags = cursor.word("command word +0x14")?;
+        if flags != 0 {
+            condition(cursor, depth)?;
+        }
+        cursor.word("command object word +8")?;
+        command(cursor, kind).with_context(|| {
+            format!(
+                "the command list at {at:#x} record {} of {count} (index {index})",
+                ordinal + 1
+            )
+        })?;
+        types.push(kind);
+    }
+    Ok(types)
+}
+
+/// One tail event list (`0x47FF3C..0x47FF9E`), keeping each element's measured
+/// cells.
+///
+/// The elements are class-`0x1F4` records; [`event`] prices the body and this
+/// function stores the cells the `IScriptEvent` wrapper reads on the
+/// battle-setup path (`0x4DD930` slots 12..20). A record the body walk cannot
+/// price stops the list by name, the same way [`list`] does.
+fn event_list(cursor: &mut Reader, depth: usize, what: &str) -> Result<Vec<MapEvent>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!(
+            "the {what} at {at:#x} declares {count} class-{EVENT_CLASS:#x} records (limit \
+             {MAX_RECORDS})"
+        );
+    }
+    let mut events = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let head = event(cursor, depth).with_context(|| {
+            format!(
+                "the {what} at {at:#x} record {} of {count} (index {index})",
+                ordinal + 1
+            )
+        })?;
+        events.push(MapEvent {
+            id: index,
+            kind: head.kind,
+            enabled: head.enabled,
+            recollection_gate: head.recollection_gate,
+            recollection_id: head.recollection_id,
+            pages: head.pages,
+        });
+    }
+    Ok(events)
 }
 
 /// The `0x475940` placement record on the player path: the prefix, then
@@ -2539,6 +2733,17 @@ mod tests {
         sub_lists: [u32; 6],
         unit: impl Fn() -> Vec<u8>,
     ) -> Vec<u8> {
+        one_record_with_tail(name, sub_lists, unit, &[])
+    }
+
+    /// The same record with one class-`0x1F4` element in the tail's opening
+    /// list (`+0x244`, the fourth of the six lists).
+    fn one_record_with_tail(
+        name: &str,
+        sub_lists: [u32; 6],
+        unit: impl Fn() -> Vec<u8>,
+        opening: &[u8],
+    ) -> Vec<u8> {
         let mut body = words(&[1, 149, 2, 3, 5]); // count, index, width, height, sortie positions
         body.extend_from_slice(&[0u8; 5 * 8]); // +0x30
         body.extend_from_slice(&[0u8; 16]); // +0x2C, +0x1E0, +0x1C0, +0x1C4
@@ -2576,9 +2781,15 @@ mod tests {
         }
         // The tail: three class-0 lists, six event lists, `0x192`, one class-0
         // list, the inline word, `0x191`, `0x4834B0`, `0x195`, `0x197`, `0xD6`,
-        // the count word and the last `0x9C6` list — all empty.
+        // the count word and the last `0x9C6` list — all empty, except the
+        // opening list when the caller supplies one element.
         body.extend_from_slice(&words(&[0; 3]));
-        body.extend_from_slice(&words(&[0; 6]));
+        for slot in 0..6 {
+            body.extend_from_slice(&words(&[u32::from(slot == 3 && !opening.is_empty())]));
+            if slot == 3 {
+                body.extend_from_slice(opening);
+            }
+        }
         body.extend_from_slice(&words(&[0, 0, 0, 0])); // 0x192, class-0, inline word, 0x191
         body.extend_from_slice(&[0u8; TAIL_BLOCK]);
         body.extend_from_slice(&words(&[0; 4])); // 0x195, 0x197, 0xD6, count word
@@ -2691,6 +2902,39 @@ mod tests {
         let list = decode(&section, 0x524).expect("the fixture list decodes");
         assert!(list.complete(), "{:?}", list.stop);
         assert_eq!(list.records.len(), 1);
+    }
+
+    /// The opening list (`+0x244`) keeps its element cell by cell: the id
+    /// `+8`, the type `+0x20`, the enable word `+0x5C`, the recollection pair
+    /// `+0x50`/`+0x54` and the one condition-free page with the `0x579`
+    /// command type — the cells the `IScriptEvent` wrapper (vtable `0x4DD930`)
+    /// reads on the battle-setup path.
+    #[test]
+    fn the_opening_list_keeps_the_element_the_battle_setup_reads() {
+        let section = section(&one_record_with_tail(
+            "マップ",
+            [0, 0, 0, 1, 0, 0],
+            || place_prefix("鳥型", "{ }", &place_tail(&[])),
+            &one_event(),
+        ));
+        let list = decode(&section, 0x524).expect("the fixture list decodes");
+        assert!(list.complete(), "{:?}", list.stop);
+        let record = &list.records[0];
+        assert_eq!(record.tail_events[3], 1);
+        let events = record
+            .script_list_events("getOpeningEventList")
+            .expect("the opening list keeps its element");
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.id, 0);
+        assert_eq!(event.kind, 4);
+        assert_eq!(event.enabled, 1);
+        assert_eq!((event.recollection_gate, event.recollection_id), (0, 0));
+        assert_eq!(event.pages.len(), 1);
+        assert_eq!((event.pages[0].index, event.pages[0].condition), (0, 0));
+        assert_eq!(event.pages[0].commands, vec![0x579]);
+        // The other five lists keep their counts only.
+        assert!(record.script_list_events("getPlaceEventList").is_none());
     }
 
     /// An unpriced event type stops the walk by name.

@@ -1220,12 +1220,12 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // `getData` refuses by name instead of fabricating one.
             anyhow::ensure!(
                 stop.contains(
-                    "session.getOpeningEventList answered its element count"
+                    "session.getOpeningEventList.getData(0).startEvent"
                 ),
                 "the BATTLESETUP entry answers the sentinel getters, both custom \
                  properties, the save manager's checkpoint member and the \
-                 map-common-event list's measured count, then reaches the opening \
-                 event list's element: {first}"
+                 map-common-event list's measured count, then answers the opening event list's element and page, and \
+                 stops at the page command class's cycle: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1368,7 +1368,7 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // The record the stop belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
         stop.contains(
-            "session.getOpeningEventList answered its element count"
+            "session.getOpeningEventList.getData(0).startEvent"
         ),
         "the BATTLESETUP entry answers the sentinel getters, both custom \
          properties and the save manager's checkpoint member, then reaches the \
