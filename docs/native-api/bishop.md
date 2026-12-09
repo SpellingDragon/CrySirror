@@ -1115,10 +1115,10 @@ reaches the engine: the packer's self-check stops it (see Provenance above).
 The private 02-10 runtime dump started a cracked copy under Wine and reached
 the title screen only — no scene was entered — and it is the source of the
 binding names and bodies alone, not of any behaviour. Every `Open` row is a
-contract to be implemented, not a claim about runtime behaviour. What has been run is the read-only census over one
-installed copy, recorded with its command and date in
-[`docs/validation/bishop.md`](../validation/bishop.md) §行为; this file stays a
-reference.
+contract to be implemented, not a claim about runtime behaviour. What has been
+run is the read-only census over one installed copy, recorded with its command
+and date in [`docs/validation/bishop.md`](../validation/bishop.md) §行为; this
+file stays a reference.
 
 ## Archive and image evidence (02.2/02.3)
 
