@@ -304,7 +304,7 @@ adapter source branch exists (06.2/06.3 delivered three of them).
 | `host:executeCode` | Evaluate script text from an event command | `.rdata` prelude `sys_executeCode`, `sys_isCondition`; [`src/script_js.rs`](../../crates/crysirror-srpgstudio/src/script_js.rs) | Handled: `eval_code` plus the prelude helpers; argument contracts unrecorded |
 | `hook:ScriptCall_*` | 27 engine→script callbacks listed under Execution | `.rdata` hook names; bodies in `executive\executive-scriptcall.js` and `OT_*` | Open |
 | `event:BaseEventCommand` | Per-command enter/move cycle and parameters | `eventcommand\eventcommand-*.js` (32 classes) | Open |
-| `save:save%02d.sav` | Native save/load slot envelope | `.rdata` `save%02d.sav`, `save%03d.sav`, `interruption.sav` | Open |
+| `save:save%02d.sav` | Native save/load slot envelope | `.rdata` `save%02d.sav`/`save%03d.sav`/`interruption.sav` (`0x4DAD38`/`0x4DAD54`/`0x4DAD70`); writer `0x416EC0` / reader `0x4171C0`; 0x28-byte header `SAVS` + project fingerprint + `0x524`; `LoadSaveManager` dispatch below | Open: the header and the setter's in-memory checkpoint are recovered, the stream body is not decoded (`SATD-srpgstudio-save-format`) |
 
 ### Opcode catalogue ownership
 
@@ -4098,3 +4098,177 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x46F8C0 40
 The place-unit census comes from the crate's own reader
 (`PlaceUnit::custom_script`), pinned by
 `tests/project.rs::srpg_map_list_real_copy_walks_all_records`.
+
+## The save manager and its temporary interruption data (2026-12-09)
+
+Appended by the probe for the BATTLESETUP stop that followed
+`unit.getClass().custom`. Same copy (`game.exe` 1.316), same read-only static
+rule; addresses are virtual (image base `0x400000`).
+
+### The object and its dispatch
+
+`root.getLoadSaveManager` (`0x4267C0`) answers the interface at `[0x5032F4]`
+AddRef'd. That cell is written at `0x40A29F`, after the 12-byte object is built
+at `0x40A24F`:
+
+```
+0040A24F  push 0xc
+0040A257  call 0x49ADC7            ; operator new(0xC)
+0040A25F  mov  edi, eax
+0040A26E  mov  dword ptr [edi], 0x4DE398
+0040A274  mov  dword ptr [edi+4], 1
+0040A29F  mov  dword ptr [0x5032F4], edi
+```
+
+The type library's `IScriptLoadSaveManager` (DISPATCH
+`{1024F932-DAA3-40E5-B20A-16E9B0233778}`) declares fourteen members at vtable
+offsets `0x1C..0x50`; the object's vtable `0x4DE398` carries them at indices
+7..20 (the seven `IUnknown`/`IDispatch` entries first):
+
+| idx | slot | member | body |
+| --- | --- | --- | --- |
+| 7 | `0x1C` | `saveFile(index, step, mapId, obj)` | `0x446780` |
+| 8 | `0x20` | `loadFile(index)` | `0x446820` |
+| 9 | `0x24` | `getSaveFileCount()` | `0x446890` |
+| 10 | `0x28` | `getSaveFileInfo(index)` | `0x4468B0` |
+| 11 | `0x2C` | `copyFile(srcIndex, destIndex)` | `0x4468E0` |
+| 12 | `0x30` | `deleteFile(index)` | `0x446950` |
+| 13 | `0x34` | `saveInterruptionFile(step, mapId, obj)` | `0x4469B0` |
+| 14 | `0x38` | `loadInterruptionFile()` | `0x446B30` |
+| 15 | `0x3C` | `deleteInterruptionFile()` | `0x446B90` |
+| 16 | `0x40` | `isInterruptionFileLoadable()` | `0x446BD0` |
+| 17 | `0x44` | `getInterruptionFileInfo()` | `0x446C20` |
+| 18 | `0x48` | `setTemporaryInterruptionData(step, mapId, obj)` | `0x446A30` |
+| 19 | `0x4C` | `syncSaveFile()` | `0x446C50` |
+| 20 | `0x50` | `syncInterruptionFile()` | `0x446C70` |
+
+`getSaveFileCount` answers `[[0x502FB4]+0x56F94]+8`, and `getSaveFileInfo`
+returns the cached record at `[[0x502FB4]+0x56F94] + 0x2C + index*0x28` — the
+file header's size is also the cached record's stride. `syncSaveFile`
+(`0x41A100`) rescans `save%02d.sav` for slots `0..N` and `syncInterruptionFile`
+(`0x41A220`) refreshes the `interruption.sav` record.
+
+### `setTemporaryInterruptionData` (`0x446A30`)
+
+The member writes no file. It serializes the current game state with the same
+serializer the save writer uses and keeps the bytes in the session:
+
+```
+00446A34  mov  edi, [0x502FB4]        ; the session
+00446A3A  mov  eax, [edi+0x56FB8]    ; top scene record's type
+00446A40  cmp  eax, 3 / 4 / 6        ; savable scenes
+00446A4F  add  eax, -0x14
+00446A52  cmp  eax, 0xC33C
+00446A57  ja   0x446B1B              ; not a savable scene
+00446A5D  mov  eax, [0x510500]
+00446A62  cmp  dword ptr [eax+8], 0
+00446A66  jne  0x446B1B              ; restart disabled
+00446A6E  push 0x218                 ; builder header
+00446A84  push 0x3700000             ; 57,671,680-byte snapshot buffer
+00446A96  push dword ptr [ebp+0x14]  ; obj
+00446A9D  push dword ptr [ebp+0x10]  ; mapId
+00446AA7  push dword ptr [ebp+0xc]   ; step
+00446AB4  push ebx
+00446ABF  call 0x416EC0              ; the save serializer
+00446B00  mov  eax, [ebx+4]
+00446B03  mov  [edi+0x2C8], eax      ; serialized length
+00446B0A  mov  [edi+0x2CC], [ebx]    ; data pointer
+```
+
+The 0x218-byte descriptor is `{data, offset, ..., +0x210 callback, +0x214 auto}`;
+the setter frees the previous `+0x2CC` buffer, stores the new one, and frees the
+descriptor. The scene gate accepts types 3, 4 and 6, and any type in
+`[0x14, 0xC350]`; `saveFile` uses the same gate plus 2 and 5. The
+`[0x510500]+8` word is the restart switch the script comment calls `Reload`
+(this copy's `game.ini` carries `ScriptErrorTerminate=0`; which key writes the
+word is not established).
+
+### The stream (`0x416EC0`)
+
+`0x416EC0` writes the save payload; the opener/closer pair is `0x496C80`
+(0x300000-byte memory stream) and `0x496DC0` (`CreateFileW` `0x4C51EC`,
+`WriteFile` `0x4C5208`). The 0x28-byte header:
+
+| offset | bytes |
+| --- | --- |
+| `0x00` | `SAVS` (the four ASCII bytes packed out of the UTF-16 literal at `0x4E2574`) |
+| `0x04` | 16-byte project fingerprint, `[[0x503270]..+0xF]` |
+| `0x14` | 16 bytes from session `+0x571EC` |
+| `0x24` | `u32 0x524` (the 1.316 version; the reader's minimum gate is `0x455`) |
+
+The body: `0x417690` writes the `mapId` argument, `[0x503178]`, the session
+words `+4/+8/+0xC/+0x10/+0x14`, the map record `+8` id and its UTF-16 name
+(`u32` byte count + bytes) through `0x46F9D0`/`0x4C5240`, the 0x190 bytes at
+session `+0x18`, `[0x503118]`, the lists `+0x1FC`/`+0x200`, six lists
+`+0x224..+0x238`, `[0x502FEC]`, and two writers at `+0x240`. The `obj` argument
+becomes a length-prefixed UTF-16 text through the script engine's `uneval`
+(`0x46F9D0`, name literal `0x4DD790`). Back in `0x416EC0` the step/scene word
+(`step == 6` writes 0), `[session+0x4F1E0]`, `[session+0x56FA4]`, session
+`+0x250..+0x260`, the 0x24 bytes `+0x268..+0x288`, the current map id and eight
+lists `+0x294..+0x2B0` follow, the lists through `0x4966D0`.
+
+### The save files and the reader
+
+`saveFile` stores the slot index at `[session+0x571C4]`, builds the path with
+`0x41A5A0` (`[0x503270]+0x9A8` + `Save` + `save%02d.sav`, `save%03d.sav` from
+slot 0x63), and calls `0x416DF0(path, step, mapId, obj)`; `saveInterruptionFile`
+builds `interruption.sav` with `0x41A670` and calls the same `0x416DF0`.
+`loadFile` and `loadInterruptionFile` open the same paths through `0x496D00`
+(GENERIC_READ, whole file) and call `0x4171C0`. That reader takes the 0x28-byte
+header, compares stream`[4..0x13]` with the project's first 16 bytes, copies
+stream`[0x14..0x23]` to session `+0x571EC`, resets the session, restores the map
+and the lists, evaluates the stored custom text with `sys_getObjectFromString`
+(`0x46F8C0`) and invokes the hook named at `0x4DCD1C`, `ScriptCall_Retry`, with
+the object.
+
+The script-error path (`0x46E576..0x46E636`) uses the in-memory copy: with the
+same `[0x510500]+8` gate open and `[session+0x2CC]` non-null it shows a
+MessageBox (`0x4C5380`, caption `SRPG Studio` at `0x4DAB34`, type `0x34` =
+`MB_YESNO|MB_ICONWARNING`) and, on `IDYES` (6), wraps the stored pointer in a
+builder and calls the same `0x4171C0` — the "restart a game" branch the script
+comment describes.
+
+### The caller
+
+`singleton\singleton-wrapper.js` (`RetryControl.register`, `:38`) is the only
+setter call site:
+
+```js
+// Save the temporary save data inside.
+// If the temporary save data exists when there is a script error, it will be loaded and restart a game.
+// If "Reload" is disabled in game.ini, this function does nothing.
+root.getLoadSaveManager().setTemporaryInterruptionData(root.getBaseScene(), mapInfo.getId(), this._getCustomObject());
+```
+
+`scene\scene-battlesetup.js:323` calls `RetryControl.register()` in
+`_completeMemberData`, after `_checkUnitParameter()` and
+`startSortieSetting(true)`, and `map\map-playerturn.js:433` calls it at a turn
+start. `executive\executive-scriptcall.js:22` declares
+`ScriptCall_Retry(customObject)` → `RetryControl.start(customObject)`, the hook
+the reader invokes with the parsed object.
+
+### Verdict
+
+The setter is the engine's in-memory checkpoint, but its bytes are the save-file
+stream: the same `0x416EC0` writer that `saveFile`/`saveInterruptionFile` use,
+and the same `0x4171C0` reader that `loadFile`/`loadInterruptionFile` and the
+script-error restart use. Answering it therefore needs the save format, not a
+bounded scene flag: the port keeps `LoadSaveManager.setTemporaryInterruptionData`
+`Open` under `SATD-srpgstudio-save-format`, and the BATTLESETUP pin does not
+move. What the save-format task still owns: the record grammar behind
+`0x4966D0` (the six `+0x224` lists, the eight `+0x294` lists, `0x417830`), the
+0x190-byte table at session `+0x18`, the cells `[0x503178]`/`[0x503118]`/
+`[0x502FEC]`/`[0x502FF4]`, the session stamp `+0x571EC`, and the `game.ini` key
+behind `[0x510500]+8`.
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/srpgstudio-host/rootitem.py extract \
+  "$HOME/Downloads/新说魔法少女/L2217/L2217/新説魔法少女/game.exe" /tmp/srpg_myScriptLib.tlb
+~/.pc2android/analysis/srpgstudio-host/harness/target/release/examples/dump /tmp/srpg_myScriptLib.tlb
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x446A30 80
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x416EC0 90
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x4171C0 120
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x446820 30
+```

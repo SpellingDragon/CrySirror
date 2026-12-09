@@ -810,3 +810,62 @@ still answers null. Then delete this entry.
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | Decoded the class-`0x12E` lists, the constructor arrays and the pool name/category mapping; `queryUI` returns null on an empty-list search and a named picture on a resolved record. | The runtime pool division's measure, decode and host asset path. |
+
+## SATD-srpgstudio-save-format
+
+**Scope and current location.** [`script_js::load_save_manager`](src/script_js.rs)
+and the `LoadSaveManager` rows: `saveFile`, `loadFile` and
+`setTemporaryInterruptionData` fail by name with this id, while
+`getSaveFileCount` answers the session's cached count (0 on a launch that read
+none). The affected behaviour is the native load/save manager
+(`root.getLoadSaveManager`, handler `0x4267C0` → `[0x5032F4]`) and the save
+format behind it. The native-api reference's `save:save%02d.sav` row carries the
+same id.
+
+**Recovered 2026-12-09 (read-only static probe; see
+[the native-api section](../../docs/native-api/srpgstudio.md#the-save-manager-and-its-temporary-interruption-data-2026-12-09)).**
+The manager is a 12-byte object (vtable `0x4DE398`) whose fourteen
+`IScriptLoadSaveManager` members sit at vtable indices 7..20; the type library
+declares them with their argument lists. The format is one writer/reader pair:
+`0x416EC0` serializes, `0x4171C0` parses. A stream starts with a 0x28-byte
+header — ASCII `SAVS`, the project's first 16 bytes as a fingerprint, 16 bytes
+from session `+0x571EC`, and `u32 0x524` (the 1.316 version; the reader's
+minimum is `0x455`) — then the map id, the map record's id and UTF-16 name, the
+0x190-byte table at session `+0x18`, and four groups of lists (`+0x1FC`/
+`+0x200`, `+0x224..+0x238`, `+0x240`, `+0x294..+0x2B0`). The custom-object
+argument is stored as the script engine's `uneval` text and re-parsed with
+`sys_getObjectFromString` on restore, which invokes `ScriptCall_Retry`.
+
+`saveFile` (`0x446780`) writes `save%02d.sav`/`save%03d.sav` through
+`0x416DF0` → `0x496C80`/`0x416EC0`/`0x496DC0`; `saveInterruptionFile`
+(`0x4469B0`) writes `interruption.sav` the same way; `loadFile` (`0x446820`)
+and `loadInterruptionFile` (`0x446B30`) read the same envelope through
+`0x496D00` → `0x4171C0`. `setTemporaryInterruptionData` (`0x446A30`) is not a
+file writer: it runs the same `0x416EC0` into a 0x3700000-byte session buffer
+(`[0x502FB4]+0x2C8` length, `+0x2CC` data), which the script-error path
+(`0x46E576..0x46E636`) hands back to `0x4171C0` after a MessageBox confirmation.
+That is why the port keeps the member `Open`: the in-memory checkpoint carries
+the save stream, so answering it needs the format.
+
+**Remaining work.** Decode the stream body: the list record grammar behind
+`0x4966D0` (`+0x1FC`/`+0x200`, six `+0x224..+0x238` lists, eight
+`+0x294..+0x2B0` lists, and `0x417830`), the 0x190-byte table at session
+`+0x18`, the cells `[0x503178]`, `[0x503118]`, `[0x502FEC]` and
+`[0x502FF4]`, the session stamp `+0x571EC`, and the `game.ini` key behind the
+restart switch at `[0x510500]+8`. Then implement `saveFile`/`loadFile`/
+`saveInterruptionFile`/`loadInterruptionFile`/`getSaveFileInfo` and the
+temporary checkpoint over the port's session state, keeping the named refusal
+for any record the decode does not cover. The port writes no save file until
+then.
+
+**Closure evidence.** One copy's `save%02d.sav` and `interruption.sav` decode
+field by field through the published grammar, the port's writer reproduces a
+stream the native reader accepts (and vice versa), the temporary checkpoint
+round-trips through the port's session state, and the load/save screens run
+against the port without a named refusal. Record the run in
+[the validation notes](../../docs/validation/srpgstudio.md), then delete this
+entry and its references.
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-09 | Recovered the manager object, the fourteen-member dispatch, the shared writer/reader pair, the 0x28-byte header and the `setTemporaryInterruptionData` checkpoint, so the BATTLESETUP stop is classified as the save format rather than a member gap; nothing was implemented. | The stream body (list records, the 0x190 table, four cells, the stamp) and the restart switch's ini key. |
