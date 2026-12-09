@@ -202,7 +202,12 @@ struct Session {
     pointer: [i32; 2],
     /// Held buttons of the host's last admitted input frame.
     buttons: u64,
-    /// Pressed buttons of the host's last admitted input step.
+    /// Press edges admitted since the last drawn frame. The Android player
+    /// sends `onKeyDown`/`onKeyUp` back to back, so a zero-duration tap can
+    /// land between two frames with no held bit; the edge joins the next
+    /// frame's held and action words and is cleared there, so the tap is
+    /// sampled exactly once — the one-frame rule the pasture delivery keys
+    /// carry.
     pressed: u64,
     /// Held word of the input step that last ran a frame. The device's action
     /// table is rebuilt by the poll (`0x458060`) from the up->down transition
@@ -927,10 +932,12 @@ impl SrpgVm {
         };
         {
             let mut session = self.session.borrow_mut();
+            session.buttons |= session.pressed;
             session.frame_action = (session.buttons & !session.prev_frame_buttons)
                 | session.pressed
                 | session.wheel_edges;
             session.prev_frame_buttons = session.buttons;
+            session.pressed = 0;
             session.wheel_edges = 0;
         }
         self.draw.borrow_mut().begin_frame();
@@ -1067,7 +1074,7 @@ impl VmAdapter for SrpgVm {
             session.mouse_moved |= session.pointer_moved;
             session.pointer = pointer;
             session.buttons = input.buttons_down;
-            session.pressed = input.buttons_pressed;
+            session.pressed |= input.buttons_pressed;
             session.wheel_edges |=
                 input.buttons_pressed & (buttons::WHEEL_DOWN | buttons::WHEEL_UP);
             session.wheel_down |= input.buttons_pressed & buttons::WHEEL_DOWN != 0;

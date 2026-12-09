@@ -789,12 +789,14 @@ function ScriptCall_Draw(sceneType, layerNumber, commandType) {
 }
 "#;
 
-/// A pressed frame answers the action queries (keyboard and mouse) and the
-/// movement event; the held word stays empty because only the pressed word was
-/// given. The release clears the actions but keeps the movement state latch,
-/// the same asymmetry the device's state and action tables carry. A wheel
-/// press latches both its action and its state entry; `InputType.BTN3` (6) has
-/// no host surface, so a host key outside the mapped ids stays unanswered.
+/// One tap answers the next drawn frame even when the host carries no held
+/// bit: the Android player sends `onKeyDown`/`onKeyUp` back to back, so the
+/// edge arrives in the pressed word alone, joins that frame's held word and is
+/// sampled once. The release after the frame clears the actions but keeps the
+/// movement state latch, the same asymmetry the device's state and action
+/// tables carry. A wheel press latches both its action and its state entry;
+/// `InputType.BTN3` (6) has no host surface, so a host key outside the mapped
+/// ids stays unanswered.
 #[test]
 fn srpg_title_input_actions_answer_the_pressed_frame() -> anyhow::Result<()> {
     let unit = utf16(INPUT_UNIT);
@@ -829,9 +831,10 @@ fn srpg_title_input_actions_answer_the_pressed_frame() -> anyhow::Result<()> {
         "the press schedules the next frame: {scheduled:?}"
     );
     host.clock += 16;
-    // The frame-running step carries the pointer another cell, so this frame
-    // itself holds a movement event.
-    let mut press_frame = press;
+    // The drawn frame arrives after the tap's release: no held bit and no
+    // pressed word, only the latched edge. The frame itself carries the
+    // pointer another cell, so it also holds a movement event.
+    let mut press_frame = empty_input();
     press_frame.pointer_x = 6;
     press_frame.pointer_y = 6;
     let pressed_frame = vm
@@ -843,8 +846,8 @@ fn srpg_title_input_actions_answer_the_pressed_frame() -> anyhow::Result<()> {
     );
     assert_eq!(
         visual_texts(&host),
-        vec!["ACT-ENTER", "ACT-MOUSE", "ACT-MOVED", "STATE-MOVED"],
-        "the pressed frame answers the action family"
+        vec!["ACT-ENTER", "ACT-MOUSE", "ACT-MOVED", "STATE-ENTER", "STATE-MOVED"],
+        "the latched tap answers the action family and reads held for one frame"
     );
 
     // A wheel press with no pointer delta: the action table answers the wheel
