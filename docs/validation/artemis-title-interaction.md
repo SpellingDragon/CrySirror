@@ -1064,3 +1064,37 @@ title_click_sprites=86
   `title_click_past_stop=12:click2:391:input`、`title_click_text_runs=63`、
   `title_click_sprites=86`，上传含 `image/bg/bg18a.png` 与
   `image/fg/t07/m/t07ac.png`、`ca.png`、`cb.png`。停点未变，内容链仍可绘。
+
+## 18. 落地记录（click-wait 批，2026-12-09）
+
+**行为改动：`@` 点击等待只认真实 push。** 此前端口在任一后随 step 就释放
+`click_wait`（把 `@` 当普通 hold），advance 会以每帧一行自行前进；本批按原生
+语义收紧：等待只在「本帧有 push」时释放。
+
+证据（只读脚本 + 反汇编）：
+
+- `e:overrideKey{status=…}` 的写入体（`0x143680`）为 `(status & 0x3e) | 1`；
+  `isDown`/`isDownEdge`/`isUpEdge` 读的是位 4/8/16。框架另一状态值 `32`
+  （`system/adv/vsync.lua:42,48,54,74,100,112,129,147`）写 `0x21`——即
+  「引擎代为产生一次按键 push」。
+- `adv_click` 把等待中的推进折算成 `flg.exclick = 124`
+  （`system/adv/adv.lua:188`）；`vsync` 恰把 `flg.exclick` 变成
+  `overrideKey{key=124, status=32}`（`system/adv/vsync.lua:111-113`）。
+- 原生输入 poll 把该帧的 override 字作为该键的 push 事件发布，`@`（handler
+  `0x15c320`）由此释放；状态写入器 `0x1558a0` 在离开等待的转变上触发
+  `onClickWaitOut`。
+- 零售形态（`system/script.asb`：`click2` = `[@]` + `calllua clickEnd`；
+  `system/adv/mainloop.lua:237-244` 在等待跨度内置 `flg.click`）只留这一种
+  解释：若等待不依赖按压即自行恢复，整个 ADV 会逐帧自动跑完、进度与玩家
+  无关。
+
+**实现**：`Bindings::override_push`（本帧 override 字含 `0x20` 位）与
+`Machine::frame_push`（宿主按压边沿 `buttons_pressed != 0` ∨ 框架合成 push）；
+`step` 在 pump 后、状态分派前检查并记录 `P2AClick resumed`；`@` 行的等待分支
+只在无 push 时泊 `WaitForInput`。原先「下一次 step 即释放」的注释与由此写绿
+的三个 vm 测试按新语义改写（恢复帧携带 push，且用探针不监视的键以免污染
+`isUpEdge` 观测）。
+
+**剩余**：`overrideKey` 的其它 status 值（`0x21` 之外的位组合）与
+`flg.exclick` 的完整生命周期未逐一钉；`SATD-artemis-input-keys` 仍为该面的
+登记项。

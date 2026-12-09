@@ -1853,6 +1853,19 @@ impl Machine {
         }
     }
 
+    /// Whether this frame carries an input push.
+    ///
+    /// The click wait `@` (handler 0x15c320) releases on a push, and a push
+    /// reaches the engine two ways: the host's device edge, or a key the
+    /// framework synthesised with `e:overrideKey{status=32}` — `vsync` turns
+    /// `flg.exclick` into exactly that (`system/adv/vsync.lua:111-113`), and
+    /// `adv_click` (`system/adv/adv.lua:188`) is what sets it from a wait.
+    /// The override words live for the frame that wrote them
+    /// ([`Bindings::override_push`]).
+    fn frame_push(&self) -> bool {
+        self.input.buttons_pressed != 0 || self.bindings.override_push()
+    }
+
     /// Advances the tag stream and the tag queue.
     pub fn step(
         &mut self,
@@ -1902,7 +1915,19 @@ impl Machine {
         // pump reports a hit and nothing visible or scripted follows.
         let pending = self.bindings.queued().len();
         self.pump_input()?;
-        if let Some(yielded) = self.run_pump_tags(host, pending, budget)? {
+        let pumped = self.run_pump_tags(host, pending, budget)?;
+        // A push that arrives in this frame releases the click wait in this
+        // frame even when the pump's own dispatches yielded — the button the
+        // press rang opens a screen whose first tag can be an `@` or a
+        // `lyprop` hold. The native tick polls input before it dispatches the
+        // script status, so the release belongs to the same frame as the
+        // press (`docs/validation/artemis-title-interaction.md` §1, §18).
+        if self.click_wait && self.frame_push() {
+            self.click_wait = false;
+            self.set_script_status(0)?;
+            log::info!(target: "crysirror_artemis", "P2AClick resumed");
+        }
+        if let Some(yielded) = pumped {
             return Ok(yielded);
         }
         // A text publication a draw left for a later frame is waiting on the
@@ -1930,9 +1955,22 @@ impl Machine {
             return Ok(self.park_yield());
         }
         // A click wait that yielded `WaitForInput` on the previous step leaves
-        // status 1 when the stream resumes; the native status writer 0x1558a0
-        // fires `onClickWaitOut` on that transition.
+        // status 1 with the stream parked on the `@`; the native status writer
+        // 0x1558a0 fires `onClickWaitOut` on the transition back out, and that
+        // transition is what a press causes. The wait therefore holds until a
+        // push arrives — the host's own press edge or a key the framework
+        // synthesised through `e:overrideKey{status=32}`
+        // (`system/adv/vsync.lua:111-113`, `adv_click`'s `flg.exclick`). The
+        // retail shape leaves no other reading: `system/script.asb`'s `click2`
+        // is `[@]` + `calllua clickEnd` and `system/adv/mainloop.lua:237-244`
+        // sets `flg.click` for exactly the span the wait covers, so a wait
+        // that resumed without a press would run the whole ADV at one line per
+        // frame and no progress would ever depend on the player
+        // (docs/validation/artemis-title-interaction.md §4, §18).
         if self.click_wait {
+            if !self.frame_push() {
+                return Ok(VmYield::WaitForInput);
+            }
             self.click_wait = false;
             self.set_script_status(0)?;
             // The delivery harness judges an in-scene advance press by the
@@ -2568,7 +2606,7 @@ impl Machine {
             "@" => {
                 tag.only(&[])?;
                 self.set_script_status(1)?;
-                if self.input.buttons_pressed == 0 {
+                if !self.frame_push() {
                     self.click_wait = true;
                     return Ok(Some(VmYield::WaitForInput));
                 }
