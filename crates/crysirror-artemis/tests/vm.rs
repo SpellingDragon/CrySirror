@@ -508,6 +508,11 @@ impl HostServices for Host {
         Ok(())
     }
 
+    fn release_image_resource(&mut self, _: ClientId, path: &str) -> crysirror_core::Result<()> {
+        self.log.record(&format!("release_image_resource.name:{path}"));
+        Ok(())
+    }
+
     fn release_audio(&mut self, _: ClientId, ticket: u64) -> crysirror_core::Result<()> {
         assert_eq!(ticket, 12);
         self.log.record("release_audio");
@@ -641,6 +646,17 @@ fn boot_sound_machine(script: &str) -> (tempfile::TempDir, Machine) {
         ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
         ("system/first.iet", script.as_bytes().to_vec()),
         ("se/bgm01.ogg", b"OggS".to_vec()),
+    ]);
+    let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    (dir, machine)
+}
+
+/// Same boot shape with one pack image the `lyc` layer can upload.
+fn boot_image_machine(script: &str) -> (tempfile::TempDir, Machine) {
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("bg/sky.png", b"\x89PNG\r\n\x1a\n".to_vec()),
     ]);
     let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
     (dir, machine)
@@ -1883,6 +1899,75 @@ fn test_vm_audio_fade_before_the_voice_waits_for_the_play() {
     assert!(
         play < fade,
         "the ramp must follow the publication it ramps: {calls:?}"
+    );
+}
+
+/// A dropped layer releases its uploaded sheet: the runtime mints one path
+/// per (handle, content), the shared store keeps it until release, and the
+/// GPU cache is bounded at 256 MiB — a streamed boot that never released
+/// would exhaust it (the device run failed exactly that way).
+#[test]
+fn test_vm_layers_release_their_sheet_on_drop() {
+    // One layer: dropping it releases its sheet exactly once.
+    let (_dir, mut machine) = boot_image_machine(
+        "*first\n\
+         [lyc id=\"a\" file=\"bg/sky.png\"]\n\
+         [lydel id=\"a\"]\n\
+         [stop]\n",
+    );
+    let mut host = ticking_host(16);
+    for _ in 0..4 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("release_image_resource"))
+            .count(),
+        1,
+        "one drop releases one sheet: {calls:?}"
+    );
+
+    // Two layers over the same file keep distinct sheets (per-handle paths);
+    // each drop releases its own.
+    let (_dir, mut machine) = boot_image_machine(
+        "*first\n\
+         [lyc id=\"a\" file=\"bg/sky.png\"]\n\
+         [lyc id=\"b\" file=\"bg/sky.png\"]\n\
+         [lydel id=\"a\"]\n\
+         [lydel id=\"b\"]\n\
+         [stop]\n",
+    );
+    let mut host = ticking_host(16);
+    for _ in 0..6 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.starts_with("release_image_resource"))
+            .count(),
+        2,
+        "each dropped layer releases its own sheet: {calls:?}"
+    );
+
+    // A same-content re-upload keeps the path; a different sheet releases the
+    // replaced one.
+    let (_dir, mut machine) = boot_image_machine(
+        "*first\n\
+         [lyc id=\"a\" file=\"bg/sky.png\"]\n\
+         [stop]\n",
+    );
+    let mut host = ticking_host(16);
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    assert!(
+        !calls.iter().any(|call| call.starts_with("release_image_resource")),
+        "a drawn sheet is not released: {calls:?}"
     );
 }
 

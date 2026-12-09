@@ -1014,6 +1014,15 @@ struct DeferredText {
     container: String,
 }
 
+/// The uploaded sheet one layer draws, if any.
+fn layer_sprite_asset(layer: &Layer) -> Option<VfsPath> {
+    let node = layer.node.as_ref()?;
+    match &node.visual {
+        Visual::Sprite(sprite) => Some(sprite.asset.clone()),
+        _ => None,
+    }
+}
+
 /// One `var system="unixtime"` answer still on the host clock worker.
 ///
 /// The native body (0x17a88f) reads the CRT clock and writes the decimal
@@ -2944,6 +2953,7 @@ impl Machine {
             }
         }
         let id = tag.required_attr("id")?.into_owned();
+        let previous_asset = self.replaced_layer_asset(&id);
         let handle = self.layer_handle(tag, &id)?;
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
         let z = self.layer_z(&id);
@@ -2977,11 +2987,15 @@ impl Machine {
                     text: MessageText::default(),
                 },
             );
+            if let Some(asset) = previous_asset {
+                self.release_layer_image(host, &asset)?;
+            }
             return Ok(());
         };
         let uploaded = host
             .upload_encoded_image(self.client, handle, &file, &bytes)
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
+        let uploaded_relative = uploaded.path.relative().to_owned();
         let bounds = Rect {
             x: 0,
             y: 0,
@@ -3009,6 +3023,34 @@ impl Machine {
         );
         host.submit(self.client, &[Command::PutVisual { id: handle, node }])
             .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
+        if let Some(asset) = previous_asset {
+            if asset.relative() != uploaded_relative {
+                self.release_layer_image(host, &asset)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The uploaded sheet the layer behind `id` currently draws.
+    fn replaced_layer_asset(&self, id: &str) -> Option<VfsPath> {
+        self.layers
+            .get(id)
+            .or_else(|| self.layers.get(&self.node_key(id)))
+            .and_then(layer_sprite_asset)
+    }
+
+    /// Drops one layer's uploaded sheet.
+    ///
+    /// The runtime mints an upload path per (scene handle, content), and two
+    /// live layers never share a handle (`layer_handle` guards the
+    /// collision), so the released path belongs to this layer alone. The
+    /// shared image store keeps a client's texture until the path is
+    /// released and the GPU cache is bounded (256 MiB), so a sheet a `lydel`
+    /// dropped — or a `lyc` replaced — must be released or a boot that
+    /// streams backgrounds exhausts the cache.
+    fn release_layer_image(&self, host: &mut dyn HostServices, asset: &VfsPath) -> Result<()> {
+        host.release_image_resource(self.client, asset.relative())
+            .with_context(|| format!("release image `{}`", asset.relative()))?;
         Ok(())
     }
 
@@ -3876,6 +3918,9 @@ impl Machine {
         self.layer_aliases.retain(|_, target| *target != key);
         host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
             .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
+        if let Some(asset) = layer_sprite_asset(&layer) {
+            self.release_layer_image(host, &asset)?;
+        }
         Ok(())
     }
 
