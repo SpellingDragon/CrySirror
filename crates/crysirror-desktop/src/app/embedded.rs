@@ -403,10 +403,11 @@ fn attach_surface(
         // system memory comfortably holds a larger texture set than the
         // desktop-class 256 MiB default; the Artemis 七人 boot legitimately
         // referenced 325 textures / 268 MB in one scene and the first game
-        // frame referenced 540 textures / 534 MB — a Motion game's animation
-        // frames are hundreds of live layers (2026-12-09). Console hosts keep
-        // the default through the console player path.
-        next.set_texture_budget(768 * 1024 * 1024);
+        // frame referenced 540 textures / 534 MB and the Motion opening's
+        // frame sequence peaked at 588 textures / 803 MB — the animation's
+        // frames are live layers until the scene ends (2026-12-09). Console
+        // hosts keep the default through the console player path.
+        next.set_texture_budget(2048 * 1024 * 1024);
         core.rt().host.mesh_frame_history = Some(next.mesh_frame_history_provider());
         *renderer = Some((next, config.format));
     }
@@ -414,7 +415,7 @@ fn attach_surface(
     // Same platform-budget reasoning as the GPU texture budget above: the
     // resident CPU lease catalog carries the same Motion working set, so the
     // embedded mobile host raises its 512 MiB desktop default.
-    core.rt().set_published_image_budget(1024 * 1024 * 1024);
+    core.rt().set_published_image_budget(2048 * 1024 * 1024);
     Ok(AttachedSurface {
         surface,
         _factory: factory,
