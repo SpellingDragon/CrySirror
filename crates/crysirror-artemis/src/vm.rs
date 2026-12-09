@@ -1938,6 +1938,11 @@ impl Machine {
         if self.click_wait {
             self.click_wait = false;
             self.set_script_status(0)?;
+            // The delivery harness judges an in-scene advance press by the
+            // click wait being consumed — the deterministic effect of the
+            // press regardless of what the time-driven Motion content draws
+            // next (2026-12-09 flow drift).
+            log::info!(target: "crysirror_artemis", "P2AClick resumed");
         }
         // An engaged `wait` predicate resumes once its deadline cell has been
         // reached (tick 0x1507d4 expires it when the clock passes
