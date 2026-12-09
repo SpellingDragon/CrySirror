@@ -3969,3 +3969,69 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434CB0 40
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C880 30
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434C70 20
 ```
+
+## The metamorphoze member behind `IScriptUnitStyle.getMetamorphozeData` (2026-12-09)
+
+Appended by the probe for the battle-setup stop that followed
+`getFusionAttackData`. Same copy (`game.exe` 1.316), same read-only static rule;
+addresses are virtual (image base `0x400000`).
+
+### The member and its cell
+
+`getMetamorphozeData` is vtable slot 18 of the `IScriptUnitStyle` vtable at
+`0x4DE2A0` (body `0x434D20`), and its cell is the element's `+0x280`:
+
+```
+00434D20  push ebp
+00434D23  mov  eax, [ebp + 8]
+00434D26  mov  eax, [eax + 4]        ; the element
+00434D29  mov  ecx, [eax + 0x280]    ; the metamorphoze-data id
+00434D2F  cmp  ecx, -2
+00434D32  je   0x434D5C              ; sentinel: null out
+00434D34  mov  eax, [0x503270]
+00434D39  mov  eax, [eax + 0x2A4]    ; the metamorphoze-data list
+00434D3F  test eax, eax
+00434D41  je   0x434D5C
+00434D43  mov  eax, [eax + 4]
+00434D46  mov  eax, [eax + 4]
+00434D50  cmp  [eax + 8], ecx        ; walk nodes by id
+00434D53  je   0x434D6B
+00434D55  mov  eax, [eax + 4]
+00434D5A  jne  0x434D50
+00434D5C  mov  eax, [ebp + 0xC]
+00434D5F  mov  dword ptr [eax], 0    ; null out
+...
+00434D70  mov  esi, [eax + 0x230]    ; the hit node's reference
+00434D7A..7D  AddRef (vtable +4)
+00434D83  mov  [out], esi
+```
+
+The class-0 initializer writes the sentinel at `0x48C8BA`
+(`mov dword ptr [esi + 0x280], 0xFFFFFFFE`), and the interface's own pair is
+the only writer the interface declares: `setMetamorphozeData` (slot 19,
+`0x434D90`) stores the argument record's `+8` id into `+0x280` (`0x434DA3`)
+and notifies through `0x434EA0`; `clearMetamorphozeData` (slot 20,
+`0x434DC0`) notifies the outgoing record through `0x435110` and restores `-2`
+(`0x434DDB`).
+
+### The caller
+
+`MetamorphozeControl.getLastValue` (`singleton\singleton-fusioncontrol.js:371`)
+asks `getMetamorphozeData(unit)` — the object's own wrapper reads
+`unit.getUnitStyle().getMetamorphozeData()` — and a null leaves the parameter
+unchanged. `ParamGroup.getLastValue` calls it right after
+`FusionControl.getLastValue` (`:124`, `:126`). On this copy's battle-setup walk
+no metamorphoze data is set, so the sentinel arm answers and the parameter read
+finishes.
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434D20 40
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434D90 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x434DC0 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C8B0 12
+```
+
+The vtable dump that fixes the slot is the same `0x4DE2A0` walk the previous
+section records; slot 18 reads `0x434D20`.

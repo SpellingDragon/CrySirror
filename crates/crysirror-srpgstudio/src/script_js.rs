@@ -2836,6 +2836,23 @@ fn js_anyhow(error: anyhow::Error) -> boa_engine::JsError {
 /// built answers null. The non-null path needs a started attack and the fusion
 /// data record behind it, which no port path reaches (the entry's parameter
 /// read is the only caller and it runs before any attack).
+///
+/// `getMetamorphozeData` is the member the parameter read asks after
+/// `FusionControl.getLastValue` returns: `MetamorphozeControl.getLastValue`
+/// (`singleton\singleton-fusioncontrol.js`, the next call in
+/// `ParamGroup.getLastValue`) reads it, and a null leaves the parameter at the
+/// fusion result. The getter (`0x434D20`, vtable slot 18) compares the
+/// element's `+0x280` metamorphoze-data id with `-2` (`0x434D2F`) and writes
+/// the null out on that arm (`0x434D5F`); the initializer `0x48C8BA` stores
+/// `-2`, and only the interface's own pair rewrites it: `setMetamorphozeData`
+/// (`0x434D90`) stores the argument record's `+8` id (`0x434DA3`) and
+/// `clearMetamorphozeData` (`0x434DC0`) notifies the outgoing record
+/// (`0x435110`) and restores `-2` (`0x434DDB`). The non-null arm resolves the
+/// id in the metamorphoze-data list at `[0x503270]+0x2A4` (distinct from the
+/// unit list `getFusionAttackData` walks), compares each node's `+8`
+/// (`0x434D50`) and answers the hit node's `+0x230` reference, AddRef'd
+/// (`0x434D70..0x434D7D`). No port path sets a metamorphoze data, so the
+/// sentinel arm is the only one reached and the answer is null.
 fn session_unit_style(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     for name in [
@@ -2843,6 +2860,7 @@ fn session_unit_style(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> 
         "getFusionParent",
         "getFusionData",
         "getFusionAttackData",
+        "getMetamorphozeData",
     ] {
         set_unit_member(&object, name, JsValue::null(), ctx)?;
     }

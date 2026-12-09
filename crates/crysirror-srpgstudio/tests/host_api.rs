@@ -2004,7 +2004,12 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
     // `startFusionAttack` (`0x434C70`) rewrites `+0x1BC`; nothing on the
     // battle-setup walk does, so `getFusionAttackData` (`0x434CB0`) misses its
     // lookup and answers null. `FusionControl.getLastValue` is the caller: the
-    // parameter read asks it after `getFusionData()` answers null.
+    // parameter read asks it after `getFusionData()` answers null. The
+    // metamorphoze getter (`0x434D20`, vtable slot 18) reads `+0x280 = -2`
+    // (`0x48C8BA`) and answers null from that sentinel arm (`0x434D5F`); only
+    // the interface's own `setMetamorphozeData` (`0x434D90`) rewrites the cell
+    // and `clearMetamorphozeData` (`0x434DC0`) restores `-2`, so
+    // `MetamorphozeControl.getLastValue` gets null too.
     let style = call_script_method(element, "getUnitStyle", &[], &mut ctx)?;
     let style = style.as_object().expect("a unit-style object");
     for member in [
@@ -2012,6 +2017,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         "getFusionParent",
         "getFusionData",
         "getFusionAttackData",
+        "getMetamorphozeData",
     ] {
         let answer = call_script_method(style, member, &[], &mut ctx)?;
         assert!(

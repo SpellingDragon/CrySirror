@@ -1188,20 +1188,23 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // tables (`0x43D8E0` -> `0x403990` -> `0x48ED80`), and enters the
             // unit parameter read: `FusionControl.getLastValue` asks
             // `getFusionData()` (null from the `+0x278` sentinel) and then
-            // `getFusionAttackData()` (null from the `+0x1BC` sentinel), and
-            // `MetamorphozeControl.getLastValue` next asks
-            // `getMetamorphozeData`, which the style object does not declare.
-            // A run that stopped anywhere else did not reach the scene the
-            // newGame branch selects.
+            // `getFusionAttackData()` (null from the `+0x1BC` sentinel),
+            // `MetamorphozeControl.getLastValue` asks `getMetamorphozeData()`
+            // (null from the `+0x280` sentinel), and the custom script's
+            // `_checkUnitParameter` override (`OT_AddStatus\UnitEP.js`,
+            // `OT_SetNowEP`) then reads `unit.custom`, which the unit object
+            // does not declare. A run that stopped anywhere else did not reach
+            // the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
-            // The fusion getters answer the initializer's sentinels, so the
-            // parameter read advances to the metamorphoze member.
+            // The fusion and metamorphoze getters answer the initializer's
+            // sentinels, so the parameter read finishes and the EP pass asks
+            // the unit's custom-data member.
             anyhow::ensure!(
-                stop.contains(r#"unit style does not declare "getMetamorphozeData""#),
-                "the BATTLESETUP entry answers the fusion getters and stops at the next \
+                stop.contains(r#"unit does not declare "custom""#),
+                "the BATTLESETUP entry answers the sentinel getters and stops at the next \
                  un-modelled member: {first}"
             );
         }
@@ -1327,13 +1330,15 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // (`0x43D8E0` -> `0x403990` -> `0x48ED80`). The walk then enters the unit
     // parameter read: `FusionControl.getLastValue` asks `getFusionData()` (null
     // from the `+0x278` sentinel) and `getFusionAttackData()` (null from the
-    // `+0x1BC` sentinel), and `MetamorphozeControl.getLastValue` asks
-    // `getMetamorphozeData`, the next un-modelled member of the same retail
-    // sequence. The record the stop belongs to is pinned by the diagnostics
-    // below.
+    // `+0x1BC` sentinel), `MetamorphozeControl.getLastValue` asks
+    // `getMetamorphozeData()` (null from the `+0x280` sentinel), and the custom
+    // script's `_checkUnitParameter` override (`OT_AddStatus\UnitEP.js`) runs
+    // its EP pass, whose `OT_SetNowEP` reads `unit.custom`, the next un-modelled
+    // member of the same retail sequence. The record the stop belongs to is
+    // pinned by the diagnostics below.
     anyhow::ensure!(
-        stop.contains(r#"unit style does not declare "getMetamorphozeData""#),
-        "the BATTLESETUP entry answers the fusion getters and stops at the next un-modelled \
+        stop.contains(r#"unit does not declare "custom""#),
+        "the BATTLESETUP entry answers the sentinel getters and stops at the next un-modelled \
          member: {first}"
     );
 
