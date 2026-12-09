@@ -802,8 +802,8 @@ alert badge `0xc4bc3a0 + 4 * slot` (`0x42a194`). The game body dispatches state
 | --- | --- | --- | --- |
 | 0 | `0x75170` | 4 | implemented (`crate::game::CommissionScreen`) |
 | 1 | `0x75178` | 5 | implemented (item box, §13) |
-| 2 | `0x75180` | 6 | named `Open` (body not read; arm `0x42a227`, store `0x42a22c`) |
-| 3 | `0x75188` | 7 | named `Open` (skills page; arm `0x42a256`, store `0x42a266`) |
+| 2 | `0x75180` | 6 | implemented (network hub, §15; arm `0x42a227`, store `0x42a22c`) |
+| 3 | `0x75188` | 7 | implemented (skills page, §15; arm `0x42a256`, store `0x42a266`) |
 | 4 | `0x75190` | `0x14` | implemented (DATA screen) |
 | 5 | `0x75198` | `0x15` | implemented (settings screen) |
 
@@ -944,3 +944,233 @@ opens an empty board), the meaning of the `0xc4bde7c` word the entry clears,
 the alert-badge art (`0xc4bc3a0`), the row art segments the table's second
 dword names (2..8), the free-person scan's two arrays, and the destination-3
 person screen, skills page and state-`0xa` block behind the row clicks.
+
+## 15. Game screen: the network hub (state 6) and the skills page (state 7, 09.5)
+
+Both slots the command bar listed as `Open` are recovered. The state
+dispatches map 6 to the network hub and 7 to the skills page:
+
+| State | Update body | Draw body | Draw `ecx` object |
+| --- | --- | --- | --- |
+| 6 | `0x4191f0` (`0x42b531`) | `0x419520` (`0x42e914`) | `0xc4bde6c` |
+| 7 | `0x41f5f0` (`0x42b547`) | `0x41f910` (`0x42e936`) | `0xc4bdf34` |
+
+Entry arms: slot 2 (hover word 3) stores state 6 at `0x42a22c` and clears
+`0xc4bde6c` (cell hover), `0xc4bde70` (sub-page) and `0xc4bde74` (close
+hover, `0x42a233`–`0x42a247`); slot 3 (hover word 4) stores state 7 at
+`0x42a266`, clears `0xc4bdf34`/`0xc4bdf38` and the slot-3 alert badge
+(`0x42a25b`). Both close paths store game screen state 0 and clear the bar
+hover (`0x419492`–`0x41949c`, `0x41f8ea`–`0x41f8f4`), i.e. the same
+close-box (`x 1029..1067`, `y 102..140`) plus right-press convention as the
+commission board, item box and DATA screen.
+
+### 15.1 Network hub (state 6)
+
+The body has two input paths, selected by the in-game word `0xc4bc338`
+(`cmpl $1` @ `0x4191fe`; the same word gates the map overlay draw at
+`0x42e986`).
+
+In-game (`0xc4bc338 == 1`) only two cells react, and each needs a page word:
+
+| Cell | Page word `0xc4bdf6c` | Hit strip | Hover | Click |
+| --- | --- | --- | --- | --- |
+| 1 | `0xf` (`0x41921e`) | x `240..342`, y `187..307` (`0x476d4c`/`0x476de0`, `0x476ccc`/`0x476db8`) | 1 (`0x41927c`) | page 1 (`0x4192c4`) + `0x41b190(1)` |
+| 2 | `0x10` (`0x4192d3`) | x `375..477`, y `187..307` (`0x476e10`/`0x476e78`) | 2 (`0x419331`) | page 2 (`0x419370`) |
+
+The page word `0xc4bdf6c` is the script page id the scheduler `0x4315a0`
+stores (`0x4315fa`), so the two services are only clickable while the story
+sits on those pages. The port carries the word (`NetworkScreen::set_page_word`)
+and does not model the pages themselves.
+
+Out of game (`0xc4bc338 != 1`) the helper `0x418db0` walks the eight unlock
+words `0xc4bc3cc`–`0xc4bc3ec` in five columns (`291 + 135 c`, `247 + 157 r`,
+half extents `51`/`60` = `0x476b9c`/`0x476bb8`) and dispatches by index:
+0 → `0x41b190(1)`, 1 → page 2 with the `0xc4bd310` reset, 2 → the SNS
+branches on `0xc4bc3c0` (pages `0x484a10`, `0x484ae8`, `0x484b18`,
+`0x484a88`, `0x484b48`, `0x484ab8`, or state `0xf`), 3 → `0x43fac0(5)`,
+4 → page 5 (D-NET) after filling `0xc4bdec0` with `{7,8,9,0xa}` and
+`0xb` when `0xc4bc374 == 1`. This helper is **not** ported: the hub is only
+reachable from the in-game bar and the port has no out-of-game mode.
+
+Data. Two parallel arrays in `.data`, zero in a fresh session: badge words
+`0xc4bc3b8`–`0xc4bc3c8` (five) and unlock words `0xc4bc3cc`–`0xc4bc3e8`
+(eight). Writers are the save reader (`0x428b57`, `0x435f54` set
+`0xc4bc3d8`; `0x427fb6`–`0x4286bc` set the others) and the skills page
+(`0xc4bc3dc`); the hub only reads them and the command-bar draw tests the
+badge words (`0x42c2fd`–`0x42c318`).
+
+Labels. The table at `0x4a2dc0` is nine (index, pointer) pairs; the first five
+point at the service runs `0x475dac`, `0x475db4`, `0x475dc4`, `0x475dcc`,
+`0x475dd8` (pool ids `0x75dac`–`0x75dd8`) and pairs 6..9 at the empty run
+`0x44c920`. The draw caps at index 5 (`leal -0x1(%esi),%eax; cmpl $0x5` @
+`0x419700`), so the five service labels are the only drawable cells even
+though the click helper covers eight.
+
+Draw (`0x419520`, page 0). `pic\menu\item.tad` panel segment `0xc`
+(`push 0xc` @ `0x41959e`) at the shared panel NDC literals `0x477334`,
+`0x4769b4`, `0x476974`, `0x477350`; `pic\menu\map.tad` segment 9 (the
+slot-2 icon) at the emblem quad `(197,97)..(247,147)` (`0x47731c`,
+`0x4769a0`, `0x4772a4`, `0x4768d0`, `push 9` @ `0x41964a`); the title
+`[0x4a2dbc]` = `0x475180` (pool id `0x75180`) at `float4(258,102,200,40)`,
+24 px (`0x4196b4`). Per unlocked cell the inner counter resets every four
+draws (`cmpl $0x4,%edi` @ `0x419bef`), so the layout is four columns with
+slot 5 alone on the second row:
+
+| Part | Segment | Box |
+| --- | --- | --- |
+| Band | `0x10` (`0x4198e0`) | centre `(291 + 135c, 231 + 157r)` `+/-51` x `+/-41` (`0x476b9c`/`0x476b78`) |
+| Hover band | `0x11` (`0x4197bb`) | the same centre `+/-56` x `+/-46` (`0x476ba8`/`0x476b8c`) |
+| Label | pooled run | `(x - 100, y + 40, 200, 40)`, 20 px (`0x476c30`, `0x476da0`, `0x476b30`, `0x41a00000` @ `0x419a43`–`0x419a9d`; draw `0x419aac`) |
+| Badge (word `> 0`) | `0x2b` from `map.tad` | 26 x 26 at `(x + 43, y - 33)` (`0x476b80`, `0x476ce4`, `0x476b18` @ `0x419ad4`–`0x419b32`) |
+| Close | `0xe` hovered / `0xf` | `x 1029..1067`, `y 102..140` (`0x419ca6`/`0x420976` region) |
+
+Close. The box sets `0xc4bde74` (`0x41944d`); a left press inside or any
+right press (`0x4a3ff2` @ `0x419459`) stores state 0 and clears the bar hover
+(`0x419492`), then — only when the page word is `0xf` or `0x10` — resets the
+overlay object `0xc4be030` to `(1200, 300, 255, 1.0)` (`0x4194b0`–`0x4194e2`).
+The port does not carry that object.
+
+Port status: `crate::game::NetworkScreen` implements the entry/close arms, the
+two in-game cells with the page word, the eight unlock words and five badge
+words (write seam `unlock`), and the whole page-0 draw. The sub-pages
+(1/2/4/5), the out-of-game helper and the overlay reset stay named boundaries:
+a cell click returns `NetworkAction` and the adapter reports it as `Open`.
+
+### 15.2 Skills page (state 7)
+
+Table `0x47bfa8`: nine rows of seven dwords — prerequisite id (1-based, 0 =
+none), research-point cost, funds cost, name pool id, first description id,
+second description id, and a tail id (`2..0xa`) no recovered body reads.
+Icon table `0x47c14c`: nine (x, y, icon-index) triples.
+
+| # | Prereq | Pts | Funds | Name id | Desc ids | Icon |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | 0 | 5 | 0 | `0x4caa4` | `0x4cab0`, `0x4c920` | `(252,213)` |
+| 2 | 1 | 10 | 0 | `0x4cadc` | `0x4cab0`, `0x4c920` | `(392,213)` |
+| 3 | 0 | 10 | 10000 | `0x4caec` | `0x4cb00`, `0x4c920` | `(497,213)` |
+| 4 | 3 | 10 | 30000 | `0x4cb48` | `0x4cb00`, `0x4c920` | `(637,213)` |
+| 5 | 0 | 0 | 0 | `0x4cb5c` | `0x4cb70`, `0x4c920` | `(990,213)` |
+| 6 | 0 | 5 | 0 | `0x4cbd0` | `0x4cbe0`, `0x4cc3c` | `(252,352)` |
+| 7 | 6 | 5 | 0 | `0x4cc4c` | `0x4cc5c`, `0x4cc88` | `(442,312)` |
+| 8 | 6 | 5 | 0 | `0x4ccbc` | `0x4ccc8`, `0x4c920` | `(442,392)` |
+| 9 | 8 | 5 | 0 | `0x4cd08` | `0x4cd18`, `0x4c920` | `(560,392)` |
+
+Update (`0x41f5f0`). Each icon is hit at its centre `+/-33` (`0x476b5c`);
+hover is stored 1-based in `0xc4bdf34` (`0x41f683`). A left press then:
+a learned skill (`0xc4bc354 + 4 i`, `0x41f678`) leaves; otherwise the
+prerequisite must be learned (`0xc4bc350 + 4 * prerequisite`, i.e. the same
+array indexed 1-based, `0x41f6af`); research points `0xc4bc34c` must cover
+`+4` and funds `0xc4bc318` must cover `+8` (`0x41f72f`, `0x41f741`);
+failures play se 3 (`0x41f827`). Success plays se 9, spends both counters
+through `0x407b50` on `0xc4bc2e0`, stores the learned word (`0x41f7a5`), and
+then: skill 3 removes the commission record with id 6 from `0xc4bcef0`
+(scan `0x41f7c0`, shift up, zero `0xc4bcf20`), and skill 6 sets
+`0xc4bc3dc` (network slot 5). The row-5 branch is the point exchange: with
+points `> 0` it converts at 500 funds per point (`imull $0x1f4` @ `0x41f6f6`).
+
+Draw (`0x41f910`). `item.tad` panel segment `0x1d` (`0x41f9ac`) at the shared
+panel literals; `map.tad` segment `0xa` (slot-3 icon) at the emblem quad;
+title `[0x4a34a4]` = `0x475188` (pool id `0x75188`) at
+`float4(258,102,200,40)`, 24 px (`0x41fab0`); the research line at
+`float4(815,105,600,40)`, 20 px (`0x41fbae`), formatted from `0x75ec0`
+(`研究Pt  x%d   ->   %d`) while an affordable unlearned skill is hovered, and
+from `0x75f5c` (`研究Pt  x%d`) otherwise. Per icon:
+
+| Part | Segment / container | Box |
+| --- | --- | --- |
+| Frame | `0x20` normal, `0x21` hovered, both `item.tad` | centre `+/-33` |
+| Learned frame | `0x23`, `item.tad` | centre `+/-32` (`0x476b58`) |
+| Icon | skill index `1..9`, `pic\icon\tech.tad` (literal `0x47664c` pushed at `0x4452ab`) | centre `+/-30` (`0x476b54`) |
+| Availability badge | `0x24`, `item.tad` | 30 x 30 at `(x + 25, y - 22)` (`0x476b40`/`0x476b38`/`0x476b1c`), drawn when the prerequisite is met |
+
+The hovered skill's name draws at `float4(215,473,850,40)`, 20 px
+(`0x4205ad`); the two description runs (`+0x10`, `+0x14`) draw at
+`(215, 518 + 35 i, 850, 40)` (`0x476eb8` = 538, `0x476b30` = 20, `0x476b64` =
+35, `0x42064a`). The native also draws a state or cost line (acquired
+`0x475f50`, `需要「%s」` `0x475f40`, `研究Pt不足` `0x475f70`, `费用…`
+`0x475ee8`/`0x475f20`) through `0x420760`, `0x4207cb` and `0x420846`, and all
+three reload the *same* box `0x477d50` the name uses. No frame of the original
+was observed, so the port draws the name and the descriptions and leaves that
+line deferred (❓ which block the original shows first). Close art `0xe`/`0xf`.
+
+Port status: `crate::game::SkillsScreen` implements the entry/close arms, the
+nine static rows, hover, the learned-array seam (`grant`), the two counters
+(`set_resources`) and the draws above except the deferred state/cost line. A
+click returns `SkillAction` (`Learn`/`Requires`/`Unaffordable`) and the
+adapter reports it as `Open`: the spend, the learned store, the commission-6
+removal and the network unlock have no port model.
+
+Rerun commands:
+
+```
+EXE="$HOME/Downloads/cabi-被隔离的人们-解压/M/07/game.exe"
+objdump -d --start-address=0x42b520 --stop-address=0x42b550 "$EXE"   # states 6/7 update arms
+objdump -d --start-address=0x42e90a --stop-address=0x42e940 "$EXE"   # states 6/7 draw arms
+objdump -d --start-address=0x42a227 --stop-address=0x42a270 "$EXE"   # slot 2/3 entry arms
+objdump -d --start-address=0x4191f0 --stop-address=0x419520 "$EXE"   # network update
+objdump -d --start-address=0x418db0 --stop-address=0x4191f0 "$EXE"   # out-of-game helper
+objdump -d --start-address=0x419520 --stop-address=0x419dc0 "$EXE"   # network draw
+objdump -d --start-address=0x41f5f0 --stop-address=0x41f910 "$EXE"   # skills update
+objdump -d --start-address=0x41f910 --stop-address=0x420e00 "$EXE"   # skills draw
+python3 - "$EXE" <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+pe = struct.unpack_from('<I', b, 0x3c)[0]
+n = struct.unpack_from('<H', b, pe + 6)[0]
+o = pe + 24
+base = struct.unpack_from('<I', b, o + 28)[0]
+t = o + struct.unpack_from('<H', b, pe + 20)[0]
+secs = []
+for i in range(n):
+    h = t + i * 40
+    name = b[h:h + 8].split(b'\0')[0].decode()
+    vsize, va, raw, ptr = struct.unpack_from('<IIII', b, h + 8)
+    secs.append((name, va, vsize, ptr))
+def off(va):
+    rva = va - base
+    for _, sva, vsz, ptr in secs:
+        if sva <= rva < sva + vsz:
+            return ptr + rva - sva
+def u32(va):
+    return struct.unpack_from('<I', b, off(va))[0]
+def f32(va):
+    return struct.unpack_from('<f', b, off(va))[0]
+def text(va):
+    o = off(va)
+    out = []
+    while True:
+        u = struct.unpack_from('<H', b, o)[0]
+        if u == 0:
+            return ''.join(out)
+        out.append(chr(u))
+        o += 2
+for i in range(9):                                   # 0x4a2dc0 label pairs
+    print('net', i, u32(0x4a2dc0 + 8 * i), hex(u32(0x4a2dc4 + 8 * i)),
+          repr(text(u32(0x4a2dc4 + 8 * i))))
+for i in range(9):                                   # 0x47bfa8 skill rows
+    print('skill', i, [hex(u32(0x47bfa8 + 28 * i + 4 * k)) for k in range(7)])
+for i in range(9):                                   # 0x47c14c icon centres
+    print('icon', i, [f32(0x47c14c + 12 * i + 4 * k) for k in range(3)])
+for va in (0x476da0, 0x476c74, 0x476d38, 0x476c94, 0x476b9c, 0x476b78,
+           0x476ba8, 0x476b8c, 0x476b80, 0x476ce4, 0x476b18, 0x476b5c,
+           0x476b54, 0x476b58, 0x476b40, 0x476b38, 0x476b1c, 0x476eb8,
+           0x476b64, 0x476b30, 0x476d4c, 0x476de0, 0x476ccc, 0x476db8,
+           0x476e10, 0x476e78, 0x476bb8):
+    print(hex(va), f32(va))
+PY
+cd /tmp/wt-integration && cargo test -p crysirror-pasture --release --test game 2>&1 \
+  | tee /tmp/pasture-slot23-15.log | tail -1
+grep -q 'test result: ok' /tmp/pasture-slot23-15.log && \
+  grep -qE '^test pasture_(network_hub_opens_and_closes|skills_page_opens_and_closes) \.\.\. ok' /tmp/pasture-slot23-15.log
+```
+
+The two bodies, the table layouts and the draws above are established by these
+byte reads and by the synthetic fixtures of `tests/game.rs`; no frame of the
+original program was observed.
+
+Still open ❓: what the hub's sub-pages show (`0x41b290` shop, `0x416380`
+live, `0x414000`, `0x41baa0`), the SNS page branches on `0xc4bc3c0`, the
+transport order `0x43fac0`, the meaning of the draw's four-column reset
+against the click helper's five-column layout, the overlay reset
+`0xc4be030`, which of the two `0x477d50` blocks the original shows, and the
+writers of the skills page's two counters (`0xc4bc34c`, `0xc4bc318`).

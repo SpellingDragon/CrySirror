@@ -170,9 +170,14 @@ those bytes into the port's `GameState` is the residual scope.
   hover segments 6/7). The record writer is not located, so a fresh board is
   empty; the id→action table (1..5 person assignment, 6 skills page, 7
   page/state) stays a named `Open` at the adapter because those screens are
-  not recovered. Slot 4 opens the DATA screen in the save direction; slots 2
-  and 3 store game states 6 and 7 whose bodies are unrecovered and fail by
-  name with their label segment; slot 5 opens the settings screen (the sixth
+  not recovered. Slot 2 opens the network hub (state 6, `crate::game::
+  NetworkScreen`): the eight unlock words at `0xc4bc3cc`, the five service
+  labels at `0x4a2dc0`, the two in-game cell boxes gated on the page word
+  `0xc4bdf6c`, and the recovered page-0 draws; the sub-pages stay `Open`.
+  Slot 3 opens the skills page (state 7, `crate::game::SkillsScreen`): the
+  nine static rows of `0x47bfa8`, the icon strip, the learned seam and the
+  draws; the purchase path stays `Open`. Slot 4 opens the DATA screen in the
+  save direction; slot 5 opens the settings screen (the sixth
   arm after the SIX-slot loop, `cmp [esi+0x30],6` @ `0x42a340`, store
   `0x42a3aa`; 08.19 corrects the earlier "no dispatch" reading of `0x42a286`,
   which is slot 4's own arm).
