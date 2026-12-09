@@ -32,9 +32,12 @@
 //!   tooltip from the label table at `0x4a348c`; those three are art variants
 //!   without a behaviour of their own and stay deferred (README).
 //! * Click dispatch `0x42a18c`–`0x42a2c2` by hover value 1..5: slot 0 stores
-//!   screen state 4, slot 1 state 5, slot 2 state 6, slot 3 state 7, slot 4
-//!   **state `0x14`** (the DATA save/load screen, store @ `0x42a2b8`) with the
-//!   DATA object reset to save direction 0 (`0x42a2c2`–`0x42a324`). The sixth
+//!   screen state 4 (the commission board, [`CommissionScreen`]), slot 1 state
+//!   5, slot 2 state 6 (a board the port does not hold), slot 3 state 7
+//!   (the skills page),
+//!   slot 4 **state `0x14`** (the DATA save/load screen, store @ `0x42a2b8`)
+//!   with the DATA object reset to save direction 0 (`0x42a2c2`–`0x42a324`).
+//!   The sixth
 //!   slot's arm sits after the six-slot loop (`cmp [esi+0x30], 6` @ `0x42a340`):
 //!   a left press with hover word 6 stores **state `0x15`** (the settings
 //!   screen) at `0x42a3aa` and clears the settings object's 0x4c-byte blocks
@@ -50,11 +53,23 @@
 //!   draws of the panel, the cells, the per-cell `x%d` count and the selected
 //!   record's name plus its two description lines. [`ItemScreen`] ports the
 //!   grid, the close paths and the draws the translation face needs.
+//! * Slot 0 stores screen state 4 (`0x42a19f`, after clearing the row hover
+//!   `0xc4bde78`, the word `0xc4bde7c` and the close hover `0xc4bde80`) and the
+//!   game body dispatches it to the board update `0x41a370` (draw `0x41a720`).
+//!   The board reads the four 16-byte commission records at `0xc4bcef0`
+//!   (`cmpl $0xc4bcf30` @ `0x41a68d`): `+0` commission id 1..7, `+4` deadline
+//!   day, `+8` fee gate, `+0xc` row art segment. [`CommissionScreen`] ports the
+//!   four-row hit strip (`x 962..1052`, `y 193 + 81i +/- 21`), the close paths
+//!   (`0x41a6f5`/`0x41a6fe`/`0x41a708`), the row click table
+//!   (`0x41a4ac`–`0x41a52d`, `0x41a537`, `0x41a593`, `0x41a60d`) and the
+//!   draws. The record writer is not located, so a fresh board is empty and
+//!   the row action stays a named `Open` at the adapter; the expiry pass
+//!   (`0x426e19`–`0x426e75`) is carried as a faithful in-place shift.
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use crysirror_core::{service::HostServices, state::{Color, Rect}};
 
-use crate::render::{DATA_TEXT_COLOR, NativeDraw, Scene, TextStyle};
+use crate::render::{DATA_TEXT_COLOR, FormatArg, NativeDraw, Scene, TextStyle, format_site};
 use crate::text::TextTable;
 use crate::title::DataPointer;
 
@@ -101,6 +116,9 @@ pub enum GameScreen {
     /// 0: the map default screen; the command bar is the default UI.
     #[default]
     Map,
+    /// 4: the commission board (`0x41a370` update, `0x41a720` draw;
+    /// [`CommissionScreen`]).
+    Commission,
     /// 5: the item box (`0x415280`; [`ItemScreen`]).
     Item,
     /// `0x14`: the DATA save/load screen (`0x423890` update, `0x424270` draw).
@@ -114,6 +132,7 @@ impl GameScreen {
     pub const fn native(self) -> u32 {
         match self {
             GameScreen::Map => 0,
+            GameScreen::Commission => 4,
             GameScreen::Item => 5,
             GameScreen::Data => 0x14,
             GameScreen::Settings => 0x15,
@@ -124,6 +143,7 @@ impl GameScreen {
     pub const fn name(self) -> &'static str {
         match self {
             GameScreen::Map => "map",
+            GameScreen::Commission => "commission",
             GameScreen::Item => "item",
             GameScreen::Data => "data",
             GameScreen::Settings => "settings",
@@ -170,23 +190,29 @@ impl CommandItem {
     /// What a click on this slot does (`0x42a18c`–`0x42a2c2`, plus the sixth
     /// slot's arm at `0x42a340`–`0x42a3d0`).
     ///
-    /// Slot 1 stores screen state 5 (`0x42a1d1`), the item box `0x415280`;
-    /// slots 0, 2 and 3 store states 4, 6 and 7 whose screens
-    /// (`0x42a0d0`'s item branches) are unrecovered; slot 4 stores screen state
-    /// `0x14` (the DATA save/load screen) and resets the DATA object to the
-    /// save direction; slot 5 stores screen state `0x15` (the settings screen,
-    /// design 08.19).
+    /// Slot 0 stores screen state 4 (`0x42a19f`), the commission board
+    /// [`CommissionScreen`]; slot 1 stores state 5 (`0x42a1d1`), the item box
+    /// `0x415280`; slot 2 stores state 6 (its label is label-table entry 2,
+    /// segment `0x75180`) and slot 3 state 7 (its label is entry 3, segment
+    /// `0x75188`); both bodies are not recovered and stay the named `Open`.
+    /// Slot 4 stores screen state `0x14` (the DATA save/load screen) and resets
+    /// the DATA object to the save direction; slot 5 stores screen state `0x15`
+    /// (the settings screen, design 08.19).
     pub fn dispatch(self) -> Result<Option<CommandDispatch>> {
         match self.0 {
+            0 => Ok(Some(CommandDispatch::Commission)),
             1 => Ok(Some(CommandDispatch::Item)),
             4 => Ok(Some(CommandDispatch::Data)),
             5 => Ok(Some(CommandDispatch::Settings)),
-            0 | 2 | 3 => bail!(
-                "Open: the screen behind command-bar item {} is not recovered \
-                 (update 0x42a0d0 stores game screen state {} @ 0x42a18c..0x42a281; \
-                 the object initialisation of item records stays open)",
-                self.0,
-                self.0 + 4
+            2 => bail!(
+                "Open: the slot-2 board behind the label at segment 0x75180 is not recovered \
+                 (the arm at 0x42a227 stores game screen state 6 @ 0x42a22c; the state-6 \
+                 body is not read)"
+            ),
+            3 => bail!(
+                "Open: the slot-3 page behind the label at segment 0x75188 is not recovered \
+                 (the arm at 0x42a256 stores game screen state 7 @ 0x42a266; the state-7 \
+                 body is not read)"
             ),
             // The six-slot loop runs slots 0..6 (`cmp edi,6` @ 0x42a337), so no
             // other index is produced.
@@ -202,6 +228,8 @@ impl CommandItem {
 /// What a command-bar click carries out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandDispatch {
+    /// Slot 0: open the commission board (`0x42a19f` stores state 4).
+    Commission,
     /// Slot 1: open the item box (`0x42a1d1` stores state 5).
     Item,
     /// Slot 4: open the DATA screen in the save direction (`0x42a2b8`).
@@ -337,9 +365,12 @@ fn draw_segment(
 
 /// RVA of the `pic\menu\item.tad` literal the item object `0x4aa9a8` is loaded
 /// from (`0x4519d`); the item body `0x415790` writes its quads into that same
-/// object.
+/// object, and the commission board (`0x41a720`) draws its panel, rows,
+/// hover quads and close button into it as well.
 pub const ITEM_SITE: u32 = 0x763BC;
-/// The panel frame segment the screen draws first (`push 0` @ `0x1582c`).
+/// The panel frame segment the item box draws first (`push 0` @ `0x1582c`); the
+/// commission board draws the same segment into the same container (`push 0`
+/// @ `0x41a7bc`).
 pub const PANEL_SEGMENT: usize = 0;
 /// A cell's frame segment (`push 1` @ `0x15a7e`).
 pub const CELL_SEGMENT: usize = 1;
@@ -371,7 +402,8 @@ pub const FRAME_HALF_Y: i32 = 51;
 
 /// The close box: x `1029`..`1067` (`0x477018`/`0x47704c`), y `102`..`140`
 /// (`0x476c34`/`0x476c80`), bounds inclusive like the native `comiss`/`jb`
-/// chain at `0x415485`–`0x4154b9`.
+/// chain at `0x415485`–`0x4154b9`. The commission board tests the same
+/// rectangle (`0x41a6a1`–`0x41a6e0`).
 pub const CLOSE_BOX: Rect = Rect {
     x: 1029,
     y: 102,
@@ -382,7 +414,8 @@ pub const CLOSE_BOX: Rect = Rect {
 /// The panel quad. The native builds it from the NDC pair (`0x477334` = -0.71,
 /// `0x4769b4` = 0.75) .. (`0x476974` = 0.71, `0x477350` = -0.73) at
 /// `0x157ae`–`0x15843`, which on the 1280x720 client is (185.6, 90.0) ..
-/// (1094.4, 622.8); the port rounds to the pixel grid.
+/// (1094.4, 622.8); the port rounds to the pixel grid. The commission board
+/// builds its panel from the same four literals (`0x41a73e`–`0x41a7a7`).
 pub const PANEL: Rect = Rect {
     x: 186,
     y: 90,
@@ -811,4 +844,671 @@ fn pool_text<'a>(table: &'a TextTable, id: u32, what: &str) -> Result<&'a str> {
                  reads the table word at 0x47bb58 in place"
             )
         })
+}
+
+// -- the commission board (screen state 4, `0x41a370` / `0x41a720`) ----------
+
+/// Records the board holds: the update and draw loops walk `0xc4bcef0` until
+/// `0xc4bcf30` (`cmpl $0xc4bcf30,%edi` @ `0x41a68d`) and `0xc4bcf34`
+/// (`cmpl $0xc4bcf34,%esi` @ `0x41b02e`).
+pub const COMMISSION_ROWS: usize = 4;
+/// Bytes per record: `addl $0x10,%edi` @ `0x41a689`.
+pub const COMMISSION_RECORD_BYTES: usize = 0x10;
+
+/// Left edge of a row's hit strip (`0x477008` = 962.0, `comiss` @ `0x41a3a4`).
+pub const ROW_HIT_LEFT: i32 = 962;
+/// Right edge of a row's hit strip (`0x477038` = 1052.0 @ `0x41a3c8`).
+pub const ROW_HIT_RIGHT: i32 = 1052;
+/// First row centre (`0x476cd8` = 193.0 @ `0x41a3ba`).
+pub const ROW_HIT_Y: i32 = 193;
+/// Row pitch (`0x476bf4` = 81.0 @ `0x41a3b2`).
+pub const ROW_STEP: i32 = 81;
+/// Half-height of a row's hit strip (`0x476b34` = 21.0 @ `0x41a370`).
+pub const ROW_HALF: i32 = 21;
+
+/// The empty board's marker box: `float4(440,305,400,40)` @ `0x477a70`
+/// (`movaps 0x477a70` @ `0x41a8ce`), drawn with the title's 24 px face.
+pub const EMPTY_BOX: Rect = Rect {
+    x: 440,
+    y: 305,
+    width: 400,
+    height: 40,
+};
+
+/// The title emblem: NDC `(-0.6921875, 0.7305555)`..`(-0.6140625,
+/// 0.5916666)` (`0x47731c`/`0x4769a0`, `0x4772a4`/`0x4768d0` @
+/// `0x41a7d8`–`0x41a837`), i.e. `(197, 97)..(247, 147)` on the 1280x720
+/// client. It is the bar's slot-0 icon drawn from `pic\menu\map.tad`.
+pub const EMBLEM: Rect = Rect {
+    x: 197,
+    y: 97,
+    width: 50,
+    height: 50,
+};
+
+/// A row's band segment in `pic\menu\item.tad` (`push 1` @ `0x41a9c9`).
+pub const ROW_SEGMENT: usize = 1;
+/// A hovered row's band segment (`push 6` @ `0x41ae69`).
+pub const ROW_HOVER_SEGMENT: usize = 6;
+/// A hovered row's chip segment over the hit strip (`push 7` @ `0x41af70`).
+pub const ROW_CHIP_SEGMENT: usize = 7;
+/// The close-button art (`push 0xf` @ `0x41b165`).
+pub const CLOSE_SEGMENT: usize = 0xF;
+/// The close-button art while the pointer is inside the box (`push 0xe` @
+/// `0x41b0db`).
+pub const CLOSE_HOVER_SEGMENT: usize = 0xE;
+
+/// A row band's left edge (NDC `0x477304` = -0.6765625 @ `0x41a92c`).
+pub const ROW_BAND_LEFT: i32 = 207;
+/// A row band's right edge (NDC `0x476954` = 0.6765625 @ `0x41a94b`).
+pub const ROW_BAND_RIGHT: i32 = 1073;
+/// The band's centre y (`0x476d40` = 234.0 @ `0x41a9b2`).
+pub const ROW_BAND_Y: i32 = 234;
+/// Half-height of a row band (`0x476ae4` = 2.5 @ `0x41a936`).
+pub const ROW_BAND_HALF: f32 = 2.5;
+
+/// Row text left edge (`0x43848000` = 265.0 @ `0x41ab3f`).
+pub const ROW_TEXT_X: i32 = 265;
+/// The fee label's left edge (`0x43160000` = 150.0 @ `0x41ad00`).
+pub const FEE_LABEL_X: i32 = 150;
+/// The fee amount's left edge (`0x43820000` = 260.0 @ `0x41ad78`).
+pub const FEE_VALUE_X: i32 = 260;
+/// The execute label's left edge (`0x4462c000` = 907.0 @ `0x41afa0`).
+pub const EXECUTE_X: i32 = 907;
+/// Step from a row centre to its DAY line (`0x476b20` = 16.0 @ `0x41ac42`).
+pub const ROW_DAY_STEP: i32 = 16;
+/// Half the nominal text box (`0x476b30` = 20.0 @ `0x41ab62`).
+pub const ROW_BOX_HALF: i32 = 20;
+/// The execute line's centre (`0x476cd4` = 192.0 @ `0x41af8c`).
+pub const EXECUTE_Y: i32 = 192;
+
+/// Pool id of the screen title: label-table entry 0 (`0x4a348c` + 0, the word
+/// the body pushes at `0x41a8ba`; the entry points at `0x475170`).
+pub const COMMISSION_TITLE_ID: u32 = 0x75170;
+/// Pool id of the empty-board marker (`[0x4a31bc]` = `0x475224`, pushed @
+/// `0x41a916`). The run is one unit, below the pool's two-unit admission, so
+/// the draw reads it in place.
+pub const COMMISSION_EMPTY_ID: u32 = 0x75224;
+/// Pool id of the DAY template (`[0x4a31c4]` = `0x475230`, pushed @ `0x41ac68`).
+pub const COMMISSION_DAY_ID: u32 = 0x75230;
+/// Pool id of the fee label (`[0x4a31cc]` = `0x475248`, pushed @ `0x41ad59`).
+pub const COMMISSION_FEE_LABEL_ID: u32 = 0x75248;
+/// Pool id of the execute label (`[0x4a31d4]` = `0x475250`, pushed @ `0x41aff9`).
+pub const COMMISSION_EXECUTE_ID: u32 = 0x75250;
+/// Pool id of the fee amount template (`push $0x450880` @ `0x41ad6e`).
+pub const COMMISSION_FEE_FORMAT_ID: u32 = 0x50880;
+
+/// Pool ids of the seven commission labels, in commission-id order: the first
+/// dword of each 20-byte row of the table at `0x47bcf0`
+/// (`pushl 0x47bcf0(,%eax,4)` with `eax = id * 5` @ `0x41aba0`/`0x41ac31`).
+/// Each pointer lands on an `.rdata` run the pool exports, so the label is read
+/// at runtime and never embedded.
+pub const COMMISSION_LABEL_IDS: [u32; 7] = [
+    0x4C990, 0x4C9C0, 0x4C9E4, 0x4CA08, 0x4CA30, 0x4CA54, 0x4CA88,
+];
+
+/// The amount the fee line prints: the body formats `%d P` with the constant
+/// `0xbb8` (`push $0xbb8` @ `0x41ad69`), not with the record's `+8` word.
+pub const EXECUTION_FEE: u32 = 0xBB8;
+
+/// Controller destination a commission-1..5 click stores (`movl $3,
+/// 0xc4bc2f0` @ `0x41a4b6`).
+pub const ASSIGN_DESTINATION: u32 = 3;
+/// Screen state a commission-6 click stores (`movl $7, 0xc4bdf5c` @ `0x41a537`).
+pub const SKILLS_STATE: u32 = 7;
+/// Script page a commission-7 click loads when the item cell array is empty
+/// (`push $0x487c80` @ `0x41a593`).
+pub const SPECIAL_PAGE: u32 = 0x487C80;
+/// Screen state a commission-7 click stores when the array is not empty
+/// (`movl $0xa, 0xc4bdf5c` @ `0x41a60d`).
+pub const SPECIAL_STATE: u32 = 0xA;
+
+/// Text draw sites of the board body, in native order: the title (`0x41a8c0`),
+/// the empty marker (`0x41a91c`), a row label (`0x41ac38`), its DAY line
+/// (`0x41acd8`), the fee label (`0x41ad5f`), the formatted fee (`0x41addd`) and
+/// the execute label (`0x41afff`). The sites only select the host face; the
+/// texts are the pool/`.rdata` runs above.
+pub const COMMISSION_TITLE_SITE: u32 = 0x41A8C0;
+/// Empty-marker draw site.
+pub const COMMISSION_EMPTY_SITE: u32 = 0x41A91C;
+/// Row-label draw site.
+pub const COMMISSION_LABEL_SITE: u32 = 0x41AC38;
+/// DAY-line draw site.
+pub const COMMISSION_DAY_SITE: u32 = 0x41ACD8;
+/// Fee-label draw site.
+pub const COMMISSION_FEE_LABEL_SITE: u32 = 0x41AD5F;
+/// Formatted-fee draw site (the shared tail call; the label-only branch reuses
+/// the same call).
+pub const COMMISSION_FEE_SITE: u32 = 0x41ADDD;
+/// Execute-label draw site.
+pub const COMMISSION_EXECUTE_SITE: u32 = 0x41AFFF;
+
+/// One commission record: the four native words of a `0xc4bcef0` slot.
+///
+/// The writer of the array is not located, so the port never invents a record;
+/// [`CommissionScreen::insert`] is the write seam for a caller that does have
+/// one. `+8` is carried because the writer's contract is unknown: the draw
+/// only tests it (`cmpl $0,0x4(%esi)` @ `0x41ace2`) to enable the fee line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommissionRow {
+    id: u32,
+    deadline: u32,
+    fee: u32,
+    segment: u32,
+}
+
+impl CommissionRow {
+    /// One record. The id must be one the click table dispatches (1..=7): the
+    /// other words are carried verbatim.
+    pub fn new(id: u32, deadline: u32, fee: u32, segment: u32) -> Result<Self> {
+        if !(1..=7).contains(&id) {
+            bail!(
+                "the commission board has no commission {id}: the click table dispatches \
+                 ids 1..=5 (`cmpl $4` @ 0x41a416), 6 (`cmp 6` @ 0x41a532) and 7 \
+                 (`cmp 7` @ 0x41a55a), and the label table at 0x47bcf0 carries rows 1..=7"
+            );
+        }
+        Ok(Self {
+            id,
+            deadline,
+            fee,
+            segment,
+        })
+    }
+
+    /// Commission id (`+0`).
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+
+    /// Deadline day (`+4`); a record expires once the live day is not before it.
+    pub const fn deadline(self) -> u32 {
+        self.deadline
+    }
+
+    /// The `+8` word, carried; the draw only tests it (nonzero enables the fee
+    /// line, `0x41ace2`).
+    pub const fn fee(self) -> u32 {
+        self.fee
+    }
+
+    /// Row art segment (`+0xc`), drawn from `pic\menu\item.tad`.
+    pub const fn segment(self) -> u32 {
+        self.segment
+    }
+
+    /// The click arm's dispatch (`0x41a4ac`–`0x41a658`).
+    fn action(self) -> CommissionAction {
+        match self.id {
+            1..=5 => CommissionAction::Assign {
+                destination: ASSIGN_DESTINATION,
+                target: self.id + 1,
+            },
+            6 => CommissionAction::Skills {
+                state: SKILLS_STATE,
+            },
+            _ => CommissionAction::Special {
+                page: SPECIAL_PAGE,
+                state: SPECIAL_STATE,
+            },
+        }
+    }
+}
+
+/// What a commission-row click carries out.
+///
+/// Every variant is a named boundary, not a wired transition: the destination
+/// screens, the skills page and the special page/state are not recovered, so
+/// the adapter reports the action instead of switching a state the port does
+/// not hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommissionAction {
+    /// Commission ids 1..=5 (`0x41a4ac`–`0x41a52d`): the native stores
+    /// controller destination 3 (`0xc4bc2f0`) and target `id + 1`
+    /// (`0xc4bc2f4`) after a 12-slot free-person scan (`0xc4bce2c` flag 1 and
+    /// `0xc4bc60c` record word 0) passes and plays se 1; with no free slot it
+    /// plays se 3 and loads the page `0x489990` instead. The port carries the
+    /// destination and target; the scan, the se and the page have no model.
+    Assign { destination: u32, target: u32 },
+    /// Commission 6 (`0x41a537`): store game screen state 7, the skills page.
+    Skills { state: u32 },
+    /// Commission 7 (`0x41a55a`–`0x41a658`): an empty item cell array
+    /// (`0xc4bce64`) loads the page `0x487c80`; otherwise the confirm
+    /// `0x407690(1)` leads to screen state `0xa`. Both outcomes are carried
+    /// because the cell array belongs to the item box, not to this board.
+    Special { page: u32, state: u32 },
+}
+
+/// What one board tick hands the adapter.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CommissionUpdate {
+    /// A press the board consumed: a row click or a close press.
+    pub hit: bool,
+    /// The board closes: the close box, a right press anywhere (the native
+    /// `0x41a6f5` path), or the port's ESC binding, which feeds the same
+    /// right-press byte.
+    pub close: bool,
+    /// The row click's native action, reported as a named `Open`.
+    pub action: Option<CommissionAction>,
+}
+
+/// The commission board (`0xc4bdf5c` = 4, update `0x41a370`, draw `0x41a720`).
+///
+/// The screen owns the four record slots (the native array `0xc4bcef0`), the
+/// 1-based row hover (`0xc4bde78`) and the close hover (`0xc4bde80`). The
+/// entry arm `0x42a19f` also clears `0xc4bde7c`; no recovered body reads that
+/// word, so the port does not carry it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommissionScreen {
+    rows: [Option<CommissionRow>; COMMISSION_ROWS],
+    hover: u32,
+    close_hover: bool,
+}
+
+impl Default for CommissionScreen {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CommissionScreen {
+    /// A fresh board. The native writer is not located, so a new screen is
+    /// empty instead of inventing commissions; the entry arm only clears the
+    /// two hover words.
+    pub const fn new() -> Self {
+        Self {
+            rows: [None; COMMISSION_ROWS],
+            hover: 0,
+            close_hover: false,
+        }
+    }
+
+    /// The four record slots, in native order.
+    pub const fn rows(&self) -> &[Option<CommissionRow>; COMMISSION_ROWS] {
+        &self.rows
+    }
+
+    /// The 1-based row hover (`0xc4bde78`), 0 when the pointer is off a row.
+    pub const fn hover(&self) -> u32 {
+        self.hover
+    }
+
+    /// Whether the pointer is inside the close box (`0xc4bde80`).
+    pub const fn close_hover(&self) -> bool {
+        self.close_hover
+    }
+
+    /// Whether the board shows the empty marker (`cmpl $0,0xc4bcef0` @ `0x41a8c5`:
+    /// the native tests the first slot only).
+    pub fn is_empty(&self) -> bool {
+        self.rows[0].is_none()
+    }
+
+    /// Place one record in the first empty slot; the writer seam for the
+    /// array whose native writer is not located.
+    pub fn insert(&mut self, row: CommissionRow) -> Result<usize> {
+        let slot = self.rows.iter().position(Option::is_none).ok_or_else(|| {
+            anyhow::anyhow!(
+                "the commission board holds {COMMISSION_ROWS} records \
+                 (0xc4bcef0-0xc4bcf30, `cmpl $0xc4bcf30` @ 0x41a68d); no slot is free"
+            )
+        })?;
+        self.rows[slot] = Some(row);
+        Ok(slot)
+    }
+
+    /// The per-frame expiry pass (`0x426e19`–`0x426e75`): every live record
+    /// whose `+4` deadline is not after `day` (`cmpl 0x4(%edi),%esi; jl keep` @
+    /// `0x426e2b`) is removed by shifting the following records up one slot and
+    /// zeroing the last (`0x426e35`–`0x426e61`).
+    ///
+    /// The native loop advances both the slot pointer and the index after a
+    /// shift, so the record moved into the vacated slot is not re-tested until
+    /// the next tick; the port keeps that order (two consecutive expired
+    /// records take two ticks). Returns the number removed.
+    pub fn expire(&mut self, day: u32) -> usize {
+        let mut removed = 0;
+        let mut slot = 0;
+        while slot < COMMISSION_ROWS {
+            let expired = self.rows[slot].is_some_and(|row| row.id > 0 && day >= row.deadline);
+            if !expired {
+                slot += 1;
+                continue;
+            }
+            let mut at = slot;
+            while at + 1 < COMMISSION_ROWS {
+                self.rows[at] = self.rows[at + 1];
+                at += 1;
+            }
+            self.rows[COMMISSION_ROWS - 1] = None;
+            removed += 1;
+            // The native loop skips the record shifted into this slot.
+            slot += 2;
+        }
+        removed
+    }
+
+    /// One update tick in the native order (`0x41a370`): the expiry pass, the
+    /// four row arms, then the close box and the two close paths.
+    ///
+    /// The expiry loop sits outside `0x41a370` (at `0x426e19`) and runs each
+    /// frame in the game body; the port runs it at the head of this tick, the
+    /// only consumer of the record array.
+    pub fn update(&mut self, pointer: &DataPointer, day: u32) -> CommissionUpdate {
+        self.expire(day);
+        let mut update = CommissionUpdate::default();
+        self.hover = 0;
+        self.close_hover = false;
+        for slot in 0..COMMISSION_ROWS {
+            let Some(row) = self.rows[slot] else {
+                continue;
+            };
+            if !commission_row_hit(slot, pointer.x, pointer.y) {
+                continue;
+            }
+            // `0x41a405` stores `i + 1` on the geometry hit, with or without a
+            // press; only a left press dispatches (`0x41a40d`).
+            self.hover = slot as u32 + 1;
+            if !pointer.left_pressed {
+                continue;
+            }
+            update.hit = true;
+            update.action = Some(row.action());
+        }
+        // `0x41a6a1`–`0x41a6f3`: the box sets the close hover, a left press
+        // inside leaves; `0x41a6f5`–`0x41a70c`: any right press leaves.
+        self.close_hover = in_box(&CLOSE_BOX, pointer.x, pointer.y);
+        if (self.close_hover && pointer.left_pressed) || pointer.right_pressed {
+            update.hit = true;
+            update.close = true;
+        }
+        update
+    }
+
+    /// Queue the board frame (body `0x41a720`): the `item.tad` panel, the
+    /// `map.tad` slot-0 emblem, the title, then the empty marker or the rows,
+    /// then the close-button art.
+    ///
+    /// `image` is the executable bytes: the empty marker and the four format
+    /// literals are one- or two-unit runs below the pool's admission, so they
+    /// are read in place with the native predicate, exactly as the story body
+    /// reads its short runs.
+    pub fn draw(
+        &self,
+        scene: &mut Scene,
+        host: &mut dyn HostServices,
+        table: &TextTable,
+        image: &[u8],
+    ) -> Result<()> {
+        draw_item_frame(scene, host, PANEL_SEGMENT, PANEL)?;
+        draw_segment(scene, host, ICON_SEGMENT, EMBLEM)?;
+        let title = commission_text(table, image, COMMISSION_TITLE_ID, "title")?;
+        draw_item_text(
+            scene,
+            host,
+            COMMISSION_TITLE_SITE,
+            &title,
+            TITLE_BOX,
+            TITLE_SIZE_PX,
+        )?;
+        if self.is_empty() {
+            let empty = commission_text(table, image, COMMISSION_EMPTY_ID, "empty marker")?;
+            draw_item_text(
+                scene,
+                host,
+                COMMISSION_EMPTY_SITE,
+                &empty,
+                EMPTY_BOX,
+                TITLE_SIZE_PX,
+            )?;
+        } else {
+            let day_template = commission_text(table, image, COMMISSION_DAY_ID, "DAY template")?;
+            let fee_label =
+                commission_text(table, image, COMMISSION_FEE_LABEL_ID, "fee label")?;
+            let fee_template =
+                commission_text(table, image, COMMISSION_FEE_FORMAT_ID, "fee template")?;
+            let execute = commission_text(table, image, COMMISSION_EXECUTE_ID, "execute label")?;
+            for slot in 0..COMMISSION_ROWS {
+                let Some(row) = self.rows[slot] else {
+                    continue;
+                };
+                draw_item_frame(scene, host, ROW_SEGMENT, commission_row_band(slot))?;
+                let label = commission_text(
+                    table,
+                    image,
+                    commission_label_id(row.id)?,
+                    "row label",
+                )?;
+                draw_item_text(
+                    scene,
+                    host,
+                    COMMISSION_LABEL_SITE,
+                    &label,
+                    commission_label_box(slot, row),
+                    RECORD_SIZE_PX,
+                )?;
+                // A record with neither deadline nor art segment draws its
+                // label only (`0x41aba7` jumps past the DAY/fee/execute
+                // block).
+                if row.deadline != 0 || row.segment != 0 {
+                    let day = format_site(
+                        &day_template,
+                        &[FormatArg::Int(
+                            i32::try_from(row.deadline).context("commission deadline")?,
+                        )],
+                    )?;
+                    draw_item_text(
+                        scene,
+                        host,
+                        COMMISSION_DAY_SITE,
+                        &day,
+                        commission_day_box(slot),
+                        RECORD_SIZE_PX,
+                    )?;
+                    if row.fee > 0 {
+                        draw_item_text(
+                            scene,
+                            host,
+                            COMMISSION_FEE_LABEL_SITE,
+                            &fee_label,
+                            commission_fee_label_box(slot),
+                            RECORD_SIZE_PX,
+                        )?;
+                        let fee = format_site(
+                            &fee_template,
+                            &[FormatArg::Int(
+                                i32::try_from(EXECUTION_FEE).context("execution fee")?,
+                            )],
+                        )?;
+                        draw_item_text(
+                            scene,
+                            host,
+                            COMMISSION_FEE_SITE,
+                            &fee,
+                            commission_fee_box(slot),
+                            RECORD_SIZE_PX,
+                        )?;
+                    }
+                }
+                if self.hover == slot as u32 + 1 {
+                    draw_item_frame(
+                        scene,
+                        host,
+                        ROW_HOVER_SEGMENT,
+                        commission_hover_band(slot, row),
+                    )?;
+                    draw_item_frame(
+                        scene,
+                        host,
+                        ROW_CHIP_SEGMENT,
+                        commission_hover_chip(slot, row),
+                    )?;
+                }
+                if row.deadline != 0 || row.segment != 0 {
+                    draw_item_text(
+                        scene,
+                        host,
+                        COMMISSION_EXECUTE_SITE,
+                        &execute,
+                        commission_execute_box(slot),
+                        RECORD_SIZE_PX,
+                    )?;
+                }
+            }
+        }
+        if self.close_hover {
+            draw_item_frame(scene, host, CLOSE_HOVER_SEGMENT, CLOSE_BOX)?;
+        }
+        draw_item_frame(scene, host, CLOSE_SEGMENT, CLOSE_BOX)?;
+        Ok(())
+    }
+}
+
+/// The row index under a client point (`0x41a392`–`0x41a3f8`), bounds
+/// inclusive on `x 962..1052` and `y (193 + 81i) +/- 21`.
+pub fn commission_row_hit(slot: usize, x: i32, y: i32) -> bool {
+    if slot >= COMMISSION_ROWS {
+        return false;
+    }
+    let centre = ROW_HIT_Y + ROW_STEP * slot as i32;
+    x >= ROW_HIT_LEFT
+        && x <= ROW_HIT_RIGHT
+        && y >= centre - ROW_HALF
+        && y <= centre + ROW_HALF
+}
+
+/// The pool id of one commission's label; `id` is 1-based like the table at
+/// `0x47bcf0`.
+pub fn commission_label_id(id: u32) -> Result<u32> {
+    match id
+        .checked_sub(1)
+        .and_then(|at| usize::try_from(at).ok())
+        .and_then(|at| COMMISSION_LABEL_IDS.get(at))
+    {
+        Some(label) => Ok(*label),
+        None => bail!(
+            "the commission board has no label for commission {id}: the table at 0x47bcf0 \
+             carries rows 1..={} (`pushl 0x47bcf0(,%eax,4)` with eax = id * 5 @ 0x41ac31)",
+            COMMISSION_LABEL_IDS.len()
+        ),
+    }
+}
+
+/// A row's label box: `(265, y, 800, 40)` (`0x43848000`/`0x44480000`/`0x42200000`
+/// @ `0x41ab3f`–`0x41ab53`). `y` is the row centre less 20, and less another
+/// 16 when the row also draws its DAY and fee lines (`0x476b20` @ `0x41abeb`).
+pub fn commission_label_box(slot: usize, row: CommissionRow) -> Rect {
+    Rect {
+        x: ROW_TEXT_X,
+        y: commission_label_y(slot, row),
+        width: 800,
+        height: 40,
+    }
+}
+
+/// A row's DAY box: `(265, centre + 16, 800, 40)` (`0x41ac42`–`0x41ac85`).
+pub fn commission_day_box(slot: usize) -> Rect {
+    Rect {
+        x: ROW_TEXT_X,
+        y: ROW_HIT_Y + ROW_STEP * slot as i32 + ROW_DAY_STEP,
+        width: 800,
+        height: 40,
+    }
+}
+
+/// A row's fee label box: `(150, centre + 16 - 20, 800, 40)`
+/// (`0x43160000`/`0x44480000` @ `0x41ad00`–`0x41ad17`).
+pub fn commission_fee_label_box(slot: usize) -> Rect {
+    Rect {
+        x: FEE_LABEL_X,
+        y: ROW_HIT_Y + ROW_STEP * slot as i32 + ROW_DAY_STEP - ROW_BOX_HALF,
+        width: 800,
+        height: 40,
+    }
+}
+
+/// A row's fee amount box: `(260, the fee label's y, 400, 40)`
+/// (`0x43820000`/`0x43c80000` @ `0x41ad78`–`0x41ad94`).
+pub fn commission_fee_box(slot: usize) -> Rect {
+    Rect {
+        x: FEE_VALUE_X,
+        y: ROW_HIT_Y + ROW_STEP * slot as i32 + ROW_DAY_STEP - ROW_BOX_HALF,
+        width: 400,
+        height: 40,
+    }
+}
+
+/// A row's execute box: `(907, 192 + 81i - 20, 200, 40)`
+/// (`0x4462c000`/`0x43480000`/`0x476cd4`/`0x476b30` @ `0x41afa0`–`0x41afbe`).
+pub fn commission_execute_box(slot: usize) -> Rect {
+    Rect {
+        x: EXECUTE_X,
+        y: EXECUTE_Y + ROW_STEP * slot as i32 - ROW_BOX_HALF,
+        width: 200,
+        height: 40,
+    }
+}
+
+/// A row's band: x `207..1073`, `y` `234 + 81i +/- 2.5` rounded to the pixel
+/// grid (`0x477304`/`0x476954`, `0x476d40`/`0x476ae4`).
+pub fn commission_row_band(slot: usize) -> Rect {
+    let centre = (ROW_BAND_Y + ROW_STEP * slot as i32) as f32;
+    Rect {
+        x: ROW_BAND_LEFT,
+        y: (centre - ROW_BAND_HALF).round() as i32,
+        width: (ROW_BAND_RIGHT - ROW_BAND_LEFT) as u32,
+        height: (ROW_BAND_HALF * 2.0).round() as u32,
+    }
+}
+
+/// The hovered row's band: x `207..1073`, the label box's y `+/- 21`
+/// (`0x477304`/`0x476954` and `0x476b34` @ `0x41adec`–`0x41ae14`).
+pub fn commission_hover_band(slot: usize, row: CommissionRow) -> Rect {
+    commission_hover_rect(ROW_BAND_LEFT, ROW_BAND_RIGHT, slot, row)
+}
+
+/// The hovered row's chip: x `962..1052` (the hit strip, `0x476894`/`0x476920`
+/// @ `0x41ae2d`/`0x41ae7b`), the same row band height.
+pub fn commission_hover_chip(slot: usize, row: CommissionRow) -> Rect {
+    commission_hover_rect(ROW_HIT_LEFT, ROW_HIT_RIGHT, slot, row)
+}
+
+fn commission_hover_rect(left: i32, right: i32, slot: usize, row: CommissionRow) -> Rect {
+    let top = commission_label_y(slot, row) - ROW_HALF;
+    Rect {
+        x: left,
+        y: top,
+        width: (right - left) as u32,
+        height: (ROW_HALF * 2) as u32,
+    }
+}
+
+/// A row label's top edge: the row centre less 20, and less another 16 when the
+/// row draws its DAY and fee lines (`0x41ab23`–`0x41ab6a` and
+/// `0x41abb1`–`0x41abfb`).
+fn commission_label_y(slot: usize, row: CommissionRow) -> i32 {
+    let centre = ROW_HIT_Y + ROW_STEP * slot as i32;
+    if row.deadline == 0 && row.segment == 0 {
+        centre - ROW_BOX_HALF
+    } else {
+        centre - ROW_DAY_STEP - ROW_BOX_HALF
+    }
+}
+
+/// Read one board text by pool id: the rebuilt pool first, then the executable
+/// run in place. The empty marker and the four format literals are one- or
+/// two-unit runs that the pool's two-unit admission leaves out, and the native
+/// body dereferences the pointer either way.
+fn commission_text<'a>(
+    table: &'a TextTable,
+    image: &[u8],
+    id: u32,
+    what: &str,
+) -> Result<std::borrow::Cow<'a, str>> {
+    if let Some(segment) = table.get(id) {
+        return Ok(std::borrow::Cow::Borrowed(segment.text()));
+    }
+    let text = crate::story::read_text_by_id(image, id)
+        .with_context(|| format!("Pasture commission {what} run {id:#010x}"))?;
+    Ok(std::borrow::Cow::Owned(text))
 }

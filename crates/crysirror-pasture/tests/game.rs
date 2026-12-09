@@ -28,8 +28,9 @@ use crysirror_pasture::{
     adapter::{Screen, Screens},
     data::{self, SystemTable},
     game::{
-        self, CommandDispatch, CommandItem, CommandBar, GameScreen, ItemScreen, ItemSlot,
-        HIGHLIGHT_SEGMENT, ICON_SEGMENT, ITEMS, SITE,
+        self, CommandBar, CommandDispatch, CommandItem, CommissionAction, CommissionRow,
+        CommissionScreen, GameScreen, HIGHLIGHT_SEGMENT, ICON_SEGMENT, ITEMS, ItemScreen,
+        ItemSlot, SITE,
     },
     render::{NATIVE_FACE, PicTable, Scene},
     rules::{self, CountingHook, GameState},
@@ -73,6 +74,38 @@ const ITEM_POOL_IDS: [u32; 12] = [
     0x4CF94, 0x4D014, 0x4D088, 0x4D0E0, 0x4D144, 0x4D1E0, 0x4D25C, 0x4D2C0, 0x4D328, 0x4D378,
     0x4D3F4,
 ];
+
+/// The commission board's own text ids: the title, the empty marker, the DAY
+/// template, the fee label, the fee template and the execute label. Every id
+/// is the RVA of the run the native body pushes; the fixture fills them with
+/// placeholder units, never game text.
+const COMMISSION_TITLE_RVA: u32 = 0x75170;
+const COMMISSION_EMPTY_RVA: u32 = 0x75224;
+const COMMISSION_DAY_RVA: u32 = 0x75230;
+const COMMISSION_FEE_LABEL_RVA: u32 = 0x75248;
+const COMMISSION_EXECUTE_RVA: u32 = 0x75250;
+const COMMISSION_FEE_FORMAT_RVA: u32 = 0x50880;
+
+/// The board title placeholder: two kana so the pool admits the run.
+fn commission_title() -> String {
+    "\u{3042}\u{3044}T".to_owned()
+}
+
+/// The empty-board marker placeholder; one unit, so the draw reads it in place.
+fn commission_empty() -> String {
+    "\u{25cb}".to_owned()
+}
+
+/// One row-label placeholder, by 0-based commission-table row.
+fn commission_label(index: usize) -> String {
+    format!("\u{3042}\u{3044}L{index}")
+}
+
+/// The DAY template placeholder: the test proves the `%d` substitution without
+/// carrying the native template.
+fn commission_day_template() -> String {
+    "D%dZ".to_owned()
+}
 
 /// One fixture placeholder for `ITEM_POOL_IDS`; the units are escapes, never
 /// game text.
@@ -173,6 +206,23 @@ fn pe_with_labels() -> Vec<u8> {
     image
 }
 
+/// [`pe_with_labels`] plus the commission board's text ids: the title and the
+/// seven row labels as pooled runs, and the empty marker, DAY template, fee
+/// label, fee template and execute label as short runs the pool leaves out.
+fn pe_with_commission_labels() -> Vec<u8> {
+    let mut image = pe_with_labels();
+    put_segment(&mut image, COMMISSION_TITLE_RVA, &commission_title());
+    put_segment(&mut image, COMMISSION_EMPTY_RVA, &commission_empty());
+    put_segment(&mut image, COMMISSION_DAY_RVA, &commission_day_template());
+    put_segment(&mut image, COMMISSION_FEE_LABEL_RVA, "FEE");
+    put_segment(&mut image, COMMISSION_EXECUTE_RVA, "GO");
+    put_segment(&mut image, COMMISSION_FEE_FORMAT_RVA, "%d P");
+    for (index, id) in game::COMMISSION_LABEL_IDS.iter().enumerate() {
+        put_segment(&mut image, *id, &commission_label(index));
+    }
+    image
+}
+
 fn surface(width: u32, height: u32, seed: u8) -> ImageSurface {
     let rgba = (0..width * height)
         .flat_map(|step| {
@@ -266,8 +316,9 @@ impl Host {
         let mut files = BTreeMap::new();
         files.insert("pic/menu/map.tad".to_owned(), tad(5, 13));
         // `pic\menu\item.tad` (literal RVA `0x763bc`): the panel plus the two
-        // cell frames the item body draws.
-        files.insert("pic/menu/item.tad".to_owned(), tad(7, 3));
+        // cell frames the item body draws, and the board's row band, hover
+        // pair and close-button art (segments through `0xf`).
+        files.insert("pic/menu/item.tad".to_owned(), tad(7, 16));
         Self {
             files,
             ..Self::default()
@@ -671,17 +722,27 @@ fn pasture_game_menu_unknown_item_fails_by_name() {
         assert_eq!(CommandItem::from_index(index).unwrap().index(), index);
     }
 
-    // Slots 0, 2 and 3 open screens whose objects are unrecovered: a named
-    // `Open` with the state they store and the dispatch address range.
-    for index in [0, 2, 3] {
+    // Slot 0 opens the recovered commission board (`0x42a19f` stores state 4);
+    // slots 2 and 3 remain named `Open` with their label, the state they store
+    // and their own arm.
+    assert_eq!(
+        CommandItem::from_index(0).unwrap().dispatch().unwrap(),
+        Some(CommandDispatch::Commission)
+    );
+    for (index, segment, state, arm) in [
+        (2, "0x75180", 6, "0x42a227"),
+        (3, "0x75188", 7, "0x42a256"),
+    ] {
         let error = CommandItem::from_index(index)
             .unwrap()
             .dispatch()
             .expect_err("an unrecovered screen fails by name");
         let text = format!("{error:#}");
-        assert!(text.contains("Open"), "{text}");
-        assert!(text.contains("0x42a0d0"), "{text}");
-        assert!(text.contains(&format!("state {}", index + 4)), "{text}");
+        assert!(text.starts_with("Open"), "{text}");
+        assert!(text.contains(segment), "the label segment: {text}");
+        assert!(text.contains(&format!("state {state}")), "{text}");
+        assert!(text.contains(arm), "the arm: {text}");
+        assert!(!text.contains("item records"), "slot 1 owns the item records");
     }
     // Slot 5 opens the settings screen (design 08.19: the sixth arm after the
     // six-slot loop stores state 0x15 @ 0x42a3aa); slot 4 is the DATA entry.
@@ -1515,4 +1576,296 @@ fn pasture_settings_unknown_word_fails_by_name() {
     // three-volume block, not the whole blob.
     assert!(table.word(VOLUME_SLOT + 3).is_ok());
     assert!(settings::gain_word(&table, 3).is_err());
+}
+
+#[test]
+fn pasture_commission_board_opens_and_closes() {
+    // Slot 0's arm: `0x42a18c` tests hover word 1 and `0x42a19f` stores game
+    // screen state 4; the label table's entry 0 is the title (`0x475170`).
+    assert_eq!(GameScreen::Commission.native(), 4);
+    assert_eq!(GameScreen::Commission.name(), "commission");
+    assert_eq!(
+        CommandItem::from_index(0).unwrap().dispatch().unwrap(),
+        Some(CommandDispatch::Commission)
+    );
+    assert_eq!((game::ROW_HIT_LEFT, game::ROW_HIT_RIGHT), (962, 1052));
+    assert_eq!(
+        (game::ROW_HIT_Y, game::ROW_STEP, game::ROW_HALF),
+        (193, 81, 21)
+    );
+    assert_eq!(game::COMMISSION_ROWS, 4);
+    assert_eq!(game::COMMISSION_RECORD_BYTES, 0x10);
+    assert_eq!(game::EMPTY_BOX, Rect { x: 440, y: 305, width: 400, height: 40 });
+    assert_eq!(game::EMBLEM, Rect { x: 197, y: 97, width: 50, height: 50 });
+
+    // The four row bands, both inclusive edges and the 4-px gaps between them.
+    for slot in 0..game::COMMISSION_ROWS {
+        let centre = 193 + 81 * slot as i32;
+        for (x, y) in [(1007, centre), (962, centre - 21), (1052, centre + 21)] {
+            assert!(game::commission_row_hit(slot, x, y), "({x},{y})");
+        }
+        for (x, y) in [
+            (961, centre),
+            (1053, centre),
+            (1007, centre - 22),
+            (1007, centre + 22),
+        ] {
+            assert!(!game::commission_row_hit(slot, x, y), "({x},{y})");
+        }
+    }
+    assert!(!game::commission_row_hit(game::COMMISSION_ROWS, 1007, 193));
+
+    // The empty board: the frame carries the `item.tad` panel, the `map.tad`
+    // slot-0 emblem, the title, the in-place empty marker and the close art.
+    let image = pe_with_commission_labels();
+    let table = crysirror_pasture::text::scan_pool(&image).unwrap();
+    let mut host = Host::with_assets();
+    let screen = CommissionScreen::new();
+    assert!(screen.is_empty());
+    let mut scene = Scene::new(CLIENT, PicTable::scan(&image).unwrap());
+    screen
+        .draw(&mut scene, &mut host, &table, &image)
+        .expect("the board frame queues");
+    scene.finish(&mut host).unwrap();
+    let batch = host.batches.last().unwrap().clone();
+    assert_eq!(batch.len(), 5, "panel, emblem, title, empty marker, close art");
+    assert_eq!(sprite(&batch[0]).2, game::PANEL, "the shared panel quad");
+    assert_eq!(sprite(&batch[1]).2, game::EMBLEM, "the slot-0 icon quad");
+    assert_eq!(
+        text_runs(&batch),
+        vec![commission_title(), commission_empty()]
+    );
+    let (_, title) = text_visual(&batch[2]);
+    assert_eq!(
+        title.bounds,
+        Rect { x: game::TITLE_BOX.x, y: game::TITLE_BOX.y, width: 200, height: 30 },
+        "the 24 px title box"
+    );
+    let (_, empty) = text_visual(&batch[3]);
+    assert_eq!(
+        empty.bounds,
+        Rect { x: 440, y: 305, width: 400, height: 30 }
+    );
+    assert_eq!(sprite(&batch[4]).2, game::CLOSE_BOX, "the close-button art");
+
+    // Entry and exit words: `0x42a19f` stores state 4, `0x41a6fe`/`0x41a708`
+    // store state 0 and clear the bar hover.
+    let mut screens = Screens::new();
+    screens.enter_game();
+    screens.bar_mut().pointer(1207, 135);
+    assert_eq!(screens.bar().hover(), 1, "slot 0 is hovered");
+    screens.open_commission(CommissionScreen::new());
+    assert_eq!(screens.game_screen(), GameScreen::Commission);
+    assert_eq!(screens.game_screen().native(), 4);
+    assert!(screens.commission().is_some());
+    assert!(screens.close_commission());
+    assert_eq!(screens.game_screen(), GameScreen::Map);
+    assert_eq!(screens.bar().hover(), 0, "the close clears the bar hover");
+    assert!(screens.commission().is_none());
+    // Both game entries drop the board.
+    screens.open_commission(CommissionScreen::new());
+    screens.enter_title();
+    assert!(screens.commission().is_none());
+    screens.enter_game();
+    screens.open_commission(CommissionScreen::new());
+    screens.enter_game();
+    assert!(screens.commission().is_none());
+
+    // Close paths: a right press anywhere (`0x41a6f5`) and a left press inside
+    // the box (`0x41a6e2`–`0x41a6f3`); a left press on the empty table does
+    // nothing (`testl (%edi); jle` @ `0x41a394`).
+    let mut board = CommissionScreen::new();
+    let update = board.update(
+        &DataPointer {
+            x: 640,
+            y: 360,
+            right_pressed: true,
+            ..DataPointer::default()
+        },
+        1,
+    );
+    assert!(!board.close_hover(), "the pointer is outside the box");
+    assert!(update.close && update.hit, "any right press leaves");
+    let update = board.update(&press(1048, 121), 1);
+    assert!(board.close_hover());
+    assert!(update.close && update.hit, "the close box leaves");
+    let update = board.update(&press(1007, 193), 1);
+    assert_eq!(board.hover(), 0, "the empty table has no row to hover");
+    assert!(!update.hit && !update.close, "the empty table consumes nothing");
+    assert_eq!(update.action, None);
+}
+
+#[test]
+fn pasture_commission_rows_draw_and_expire() {
+    // Record ids are the ones the click table dispatches: 1..5, 6 and 7.
+    for id in 0..=8 {
+        let outcome = CommissionRow::new(id, 5, 1, 2);
+        match id {
+            1..=7 => assert_eq!(outcome.unwrap().id(), id),
+            _ => {
+                let text = format!("{:#}", outcome.unwrap_err());
+                assert!(text.contains("0x47bcf0"), "{text}");
+            }
+        }
+    }
+    assert_eq!(game::commission_label_id(1).unwrap(), 0x4C990);
+    assert_eq!(game::commission_label_id(7).unwrap(), 0x4CA88);
+    assert!(game::commission_label_id(0).is_err());
+    assert!(game::commission_label_id(8).is_err());
+    assert_eq!(game::EXECUTION_FEE, 3000, "push $0xbb8 @ 0x41ad69");
+
+    let image = pe_with_commission_labels();
+    let table = crysirror_pasture::text::scan_pool(&image).unwrap();
+
+    // A dated row draws its pooled label, the DAY template's `%d`, the fee
+    // label plus the formatted constant, and the execute label.
+    let row = CommissionRow::new(1, 5, 1, 2).unwrap();
+    let mut board = CommissionScreen::new();
+    let slot = board.insert(row).unwrap();
+    assert_eq!(slot, 0);
+    let update = board.update(&pointer(1007, 193), 4);
+    assert!(!update.hit && update.action.is_none(), "hover alone dispatches nothing");
+    assert_eq!(board.hover(), 1, "0x41a408 stores the 1-based row");
+    let mut host = Host::with_assets();
+    let mut scene = Scene::new(CLIENT, PicTable::scan(&image).unwrap());
+    board.draw(&mut scene, &mut host, &table, &image).unwrap();
+    scene.finish(&mut host).unwrap();
+    let batch = host.batches.last().unwrap().clone();
+    assert_eq!(
+        text_runs(&batch),
+        vec![
+            commission_title(),
+            commission_label(0),
+            "D5Z".to_owned(),
+            "FEE".to_owned(),
+            "3000 P".to_owned(),
+            "GO".to_owned(),
+        ]
+    );
+    assert_eq!(
+        game::commission_row_band(0),
+        Rect { x: 207, y: 232, width: 866, height: 5 }
+    );
+    assert_eq!(
+        game::commission_label_box(0, row),
+        Rect { x: 265, y: 157, width: 800, height: 40 }
+    );
+    assert_eq!(
+        game::commission_day_box(0),
+        Rect { x: 265, y: 209, width: 800, height: 40 }
+    );
+    assert_eq!(
+        game::commission_fee_label_box(0),
+        Rect { x: 150, y: 189, width: 800, height: 40 }
+    );
+    assert_eq!(
+        game::commission_fee_box(0),
+        Rect { x: 260, y: 189, width: 400, height: 40 }
+    );
+    assert_eq!(
+        game::commission_execute_box(0),
+        Rect { x: 907, y: 172, width: 200, height: 40 }
+    );
+    assert_eq!(
+        game::commission_hover_band(0, row),
+        Rect { x: 207, y: 136, width: 866, height: 42 }
+    );
+    assert_eq!(
+        game::commission_hover_chip(0, row),
+        Rect { x: 962, y: 136, width: 90, height: 42 }
+    );
+    // The sprites in draw order: panel, emblem, row band, the two hover
+    // quads, the close art.
+    let rects: Vec<Rect> = batch
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) => Some(sprite.bounds),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        rects,
+        vec![
+            game::PANEL,
+            game::EMBLEM,
+            game::commission_row_band(0),
+            game::commission_hover_band(0, row),
+            game::commission_hover_chip(0, row),
+            game::CLOSE_BOX,
+        ]
+    );
+
+    // The click table: 1..5 store destination 3 and target id+1 (`0x41a4ac`),
+    // 6 stores state 7 (`0x41a537`), 7 keeps both outcomes of the item-array
+    // guard (`0x41a593`, `0x41a60d`).
+    let update = board.update(&press(1007, 193), 4);
+    assert!(update.hit && !update.close);
+    assert_eq!(
+        update.action,
+        Some(CommissionAction::Assign { destination: 3, target: 2 })
+    );
+    for (id, action) in [
+        (6, CommissionAction::Skills { state: 7 }),
+        (
+            7,
+            CommissionAction::Special {
+                page: 0x487c80,
+                state: 0xa,
+            },
+        ),
+    ] {
+        let mut board = CommissionScreen::new();
+        board.insert(CommissionRow::new(id, 9, 0, 2).unwrap()).unwrap();
+        let update = board.update(&press(1007, 193), 1);
+        assert_eq!(update.action, Some(action), "commission {id}");
+    }
+
+    // A record with neither deadline nor art segment draws its label only
+    // (`0x41aba7` jumps past the DAY/fee/execute block) at the other anchor.
+    let plain = CommissionRow::new(2, 0, 0, 0).unwrap();
+    let mut board = CommissionScreen::new();
+    board.insert(plain).unwrap();
+    let mut host = Host::with_assets();
+    let mut scene = Scene::new(CLIENT, PicTable::scan(&image).unwrap());
+    board.draw(&mut scene, &mut host, &table, &image).unwrap();
+    scene.finish(&mut host).unwrap();
+    let batch = host.batches.last().unwrap().clone();
+    assert_eq!(
+        text_runs(&batch),
+        vec![commission_title(), commission_label(1)]
+    );
+    assert_eq!(
+        game::commission_label_box(0, plain),
+        Rect { x: 265, y: 173, width: 800, height: 40 }
+    );
+
+    // Expiry (`0x426e19`): a record leaves once the live day is not before its
+    // deadline; the native shift skips the record it moves into the vacated
+    // slot, so two consecutive expired rows take two passes.
+    let mut board = CommissionScreen::new();
+    for id in 1..=3 {
+        board.insert(CommissionRow::new(id, if id == 3 { 9 } else { 3 }, 1, 2).unwrap()).unwrap();
+    }
+    assert_eq!(board.expire(2), 0, "day 2 is before both deadlines");
+    assert_eq!(board.rows()[0].unwrap().id(), 1);
+    assert_eq!(board.expire(3), 1, "the first expired row shifts the rest up");
+    assert_eq!(board.rows()[0].unwrap().id(), 2);
+    assert_eq!(board.expire(3), 1, "the shifted row is tested next tick");
+    assert_eq!(board.rows()[0].unwrap().id(), 3);
+    assert_eq!(board.expire(9), 1);
+    assert!(board.is_empty());
+    // The four slots are the whole array: a fifth insert fails by name.
+    let mut full = CommissionScreen::new();
+    for _ in 0..game::COMMISSION_ROWS {
+        full.insert(CommissionRow::new(1, 9, 0, 0).unwrap()).unwrap();
+    }
+    let error = format!(
+        "{:#}",
+        full.insert(CommissionRow::new(1, 9, 0, 0).unwrap())
+            .unwrap_err()
+    );
+    assert!(error.contains("0xc4bcef0"), "{error}");
 }
