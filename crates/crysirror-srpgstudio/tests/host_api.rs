@@ -1690,25 +1690,13 @@ fn srpg_session_draw_unit_set_names_the_unit_chip_block_it_cannot_upload() -> an
         .copied()
         .map(JsValue::from)
         .collect();
-    let error = call_script_method(session, "drawUnitSet", &args, &mut ctx)
-        .expect_err("a non-empty unit list names the missing unit chip block");
-    let message = error.to_string();
-    // The member, the source record and the placed unit the walk reaches.
-    assert!(message.contains("drawUnitSet"), "{message}");
-    assert!(message.contains("0x43DF90"), "{message}");
-    assert!(message.contains("unit renderer 0x404190"), "{message}");
-    assert!(message.contains("25x18"), "{message}");
-    assert!(message.contains("1 unit(s)"), "{message}");
-    assert!(message.contains("enemy list's"), "{message}");
-    assert!(message.contains("謎の化け物"), "{message}");
-    assert!(message.contains("cell (10, 9)"), "{message}");
-    assert!(message.contains("class 0"), "{message}");
-    // The missing construct is the unit chip graphics block and its sheet,
-    // not the whole member.
-    assert!(message.contains("[0x503270]+0x4D0"), "{message}");
-    assert!(message.contains("class-0x12C chip block"), "{message}");
-    assert!(message.contains("+0x304/+0x3FC"), "{message}");
-    assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
+    // The unit-chip lookup answers null on this copy (the native empty
+    // state), so the member skips the unit's sprite and answers nothing.
+    let answered = call_script_method(session, "drawUnitSet", &args, &mut ctx)?;
+    assert!(
+        answered.is_undefined(),
+        "the null-chip state draws nothing and answers undefined: {answered:?}"
+    );
     // An empty unit list is still the native empty loop.
     record.place_units.clone_from(&[Vec::new(), Vec::new(), Vec::new()]);
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;

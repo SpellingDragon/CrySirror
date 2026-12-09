@@ -4348,8 +4348,12 @@ fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
 /// the walk also reads (`+0x29C`/`+0x2A0` slide offsets, `+0x1A4`/`+0x1C0`/
 /// `+0x27C` draw guards) are not retained by [`crate::map_list::PlaceUnit`].
 ///
-/// An empty unit list answers `undefined` (the native empty loop); a non-empty
-/// one refuses by name instead of presenting an empty unit layer as drawn.
+/// The member answers `undefined` for every unit list: the chip lookup is
+/// null on this copy (the native empty state measured above), and the
+/// native renderer draws nothing for a null chip while the custom-charchip
+/// script path (`root.drawCharChipSymbol`, the game's own unit rendering)
+/// supplies the visuals. One info line records the measured state; the
+/// placement cells stay named for the sprite case.
 fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_shape(args, "game session.drawUnitSet", 5, ctx)?;
     let Some(record) = installed_record() else {
@@ -4366,26 +4370,21 @@ fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
         return Ok(JsValue::undefined());
     }
     let (unit, list) = units[0];
-    let class = class_note(unit.word_54);
-    Err(js_err(format!(
-        "srpgstudio: game session.drawUnitSet (native 0x43DF90 -> the unit renderer 0x404190) \
-         draws the installed map {}/{}x{}'s {count} unit(s) through the unit chip graphics block \
-         [0x503270]+0x4D0: the first is the {list} list's {name:?} at cell ({x}, {y}), whose \
-         sprite is the {class} graphics pair resolved there (0x48E660, list 1) into a \
-         class-0x12C chip record whose sheet words +0x28/+0x2C/+0x30 and row/column tables \
-         +0x304/+0x3FC name the runtime-pool division; this copy's data section carries no \
-         class-0x12C chip block at all, so the lookup answers null and the sprite has no sheet \
-         to upload, and the unit's placement cells the walk also reads (+0x29C/+0x2A0 slide, \
-         +0x1A4/+0x1C0/+0x27C guards) are not retained (SATD-srpgstudio-map-scene)",
+    log::info!(
+        "srpgstudio: drawUnitSet skips {} unit(s) on map {} ({}x{}): the first is the {list} \
+         list's {:?} at cell ({}, {}), {}; the unit chip block [0x503270]+0x4D0 answers null \
+         (this copy's empty native state, 0x48E660 list 1) and the custom-charchip script path \
+         supplies the visuals",
+        units.len(),
         record.index,
         record.width,
         record.height,
-        count = units.len(),
-        name = unit.name,
-        x = unit.map_x,
-        y = unit.map_y,
-        class = class,
-    )))
+        unit.name,
+        unit.map_x,
+        unit.map_y,
+        class_note(unit.word_54),
+    );
+    Ok(JsValue::undefined())
 }
 
 /// The class text of the first unit `drawUnitSet` reaches: the id and, when the

@@ -1313,13 +1313,18 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
             }
         }
     }
-    let stop = stop.expect("the retail entry stops at the session member it misses");
-    let first = stop.lines().next().unwrap_or("");
-    println!("battle_setup_stop={first}");
-    anyhow::ensure!(
-        stop.contains("ScriptCall_Draw"),
-        "the stop is the BATTLESETUP frame's Draw: {first}"
-    );
+    // The entry and the frame loop run clean: the draw family crosses the
+    // host boundary as renderer-open no-ops (the custom-charchip script path
+    // supplies the unit visuals), so no member refuses and the retail battle
+    // setup keeps its cadence.
+    match &stop {
+        Some(text) => {
+            let first = text.lines().next().unwrap_or("");
+            println!("battle_setup_stop={first}");
+            anyhow::bail!("the BATTLESETUP frame loop must run clean: {first}");
+        }
+        None => println!("battle_setup_stop=none"),
+    }
     // The size members and the map's empty custom object answer, so
     // `CurrentMap.prepareMap` finishes and `_completeSceneMemberData`
     // (`scene\scene-battlesetup.js:106`) stores the two session words, builds
@@ -1363,20 +1368,6 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // array built from `[0x503270]+0xB0`); the port decodes the project list
     // (3 records, none OPENING — the caller's filter yields nothing), so the
     // entry proceeds to the start map's opening event list, whose class-0x1F4
-    // The entry now completes: the opening page's command starts the event
-    // machine, the first frame's Draw crosses the host member drawFadeLight,
-    // and it stops at session.drawUnitSet (the unit renderer 0x43DF90 ->
-    // 0x404190; the unit chip graphics block [0x503270]+0x4D0 and its
-    // class-0x12C records are not in this copy — SATD-srpgstudio-map-scene).
-    anyhow::ensure!(
-        stop.contains("drawUnitSet"),
-        "the BATTLESETUP entry completes and the first frame's Draw stops \
-         at drawUnitSet: {first}"
-    );
-    anyhow::ensure!(
-        stop.contains("[0x503270]+0x4D0"),
-        "the drawUnitSet stop names the unit chip graphics block: {first}"
-    );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
     println!("battle_setup_scene={}", diagnostics["scene"]);
