@@ -2341,8 +2341,11 @@ const UNIT_LIST_MEMBERS: [&str; 3] = ["getEnemyList", "getAllyList", "getGuestLi
 /// trap: `FusionControl`'s `getFusionParent` and the sortie panel reach members
 /// over the `0xB0`/`0x134`/`0x144` blocks this port prices and discards, and a
 /// zero answer there would claim a unit state the record never carried. The
-/// class object behind `getClass` is its own refusal because the class record's
-/// parameter table is not decoded.
+/// `custom` property is the `+0x134` text's object: empty text answers the empty
+/// object the native's empty-text parse produces, non-empty text names the
+/// unmodelled evaluation (see the member's own comment). The class object behind
+/// `getClass` is its own refusal because the class record's parameter table is
+/// not decoded.
 fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResult<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let words: [(&str, u32); 11] = [
@@ -2513,7 +2516,72 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
     object
         .set(JsString::from("getUnitStyle"), style, false, ctx)
         .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.getUnitStyle: {error}")))?;
+    // `custom` is a data property, not a member function: `0x42D0B0` answers
+    // the element's `+0x1E8` object AddRef'd, which the class-0 constructor
+    // `0x4767C0` filled by passing the record's `+0x134` text to
+    // `sys_getObjectFromString` (`0x476964..0x47696D`) and storing the answer
+    // (`0x476975`). The helper's empty-text branch (`0x46F913`, a
+    // `lstrcmpW(text, L"")`) parses the empty string, so a record with no text
+    // gets the empty object. This copy's place units carry a non-empty object
+    // literal (`stateGuardNo`, `OT_EP`, `ML_growth_exp_0..7`,
+    // `UnitCommandNoWait`), and the port does not run a record's custom-data
+    // text — the same rule `IScriptMapInfo.custom` follows for `+0x290` — so
+    // the read fails by name. A witness on the property (not a function value)
+    // is required because the caller writes through it: `OT_SetNowEP`
+    // (`OT_AddStatus\UnitEP.js`) does `unit.custom.tmpNowEp = …`, and a
+    // function-valued property would swallow that write.
+    if unit.custom_script.is_empty() {
+        let custom = JsObject::with_object_proto(ctx.intrinsics());
+        object
+            .set(JsString::from("custom"), JsValue::from(custom), false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.custom: {error}")))?;
+    } else {
+        let facts = JsValue::from(JsString::from(format!(
+            "place unit {:?} at ({}, {}) carries a {} UTF-16 unit custom-data text",
+            unit.name,
+            unit.map_x,
+            unit.map_y,
+            unit.custom_script.encode_utf16().count()
+        )));
+        let witness = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(unit_custom_witness, facts),
+        )
+        .name(JsString::from("custom"))
+        .length(0)
+        .build();
+        object
+            .define_property_or_throw(
+                JsString::from("custom"),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .get(witness)
+                    .enumerable(true)
+                    .configurable(false),
+                ctx,
+            )
+            .map_err(|error| js_err(format!("srpgstudio: IScriptUnit.custom: {error}")))?;
+    }
     Ok(declared_object(object, session_unit_get, ctx))
+}
+
+/// The `custom` property of a unit whose `+0x134` text is not empty: the native
+/// would evaluate that text into the element's `+0x1E8` object; this port does
+/// not run it, so the read names the unit and the evaluation instead of
+/// answering an empty object the record does not describe.
+fn unit_custom_witness(
+    _this: &JsValue,
+    _args: &[JsValue],
+    facts: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let facts = facts.to_string(ctx)?.to_std_string_escaped();
+    Err(js_err(format!(
+        "srpgstudio: IScriptUnit.custom is Open on the {facts}: the class-0 constructor \
+         evaluates the record's +0x134 text through sys_getObjectFromString (0x46F8C0) at \
+         0x47696D into the +0x1E8 cache (0x476975), the member (0x42D0B0) answers that cache, \
+         and this port does not run a record's custom-data text ({})",
+        crate::map_list::SATD_UNIT_CUSTOM
+    )))
 }
 
 /// The `IScriptClass` object `unit.getClass()` answers.

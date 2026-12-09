@@ -114,6 +114,13 @@ pub const SATD_MAP_INFO: &str = "SATD-srpgstudio-map-info";
 /// the `+0x1A8` script object its `getTypeData` answers.
 pub const SATD_SKILL_REFERENCE_LIST: &str = "SATD-srpgstudio-skill-reference-list";
 
+/// Debt id: the class-0 record's `+0x134` custom-data text, which the native
+/// evaluates through `sys_getObjectFromString` (`0x46F8C0`) into the element's
+/// `+0x1E8` object. This port does not run a record's custom-data text, so
+/// `IScriptUnit.custom` fails by name instead of answering an empty object the
+/// record does not describe.
+pub const SATD_UNIT_CUSTOM: &str = "SATD-srpgstudio-unit-custom";
+
 /// The class of the map list (`0x494CF8`).
 pub const MAP_CLASS: u32 = 0x190;
 /// The class of the two one-text sub-lists (`0x47FD05..0x47FD24`).
@@ -294,6 +301,17 @@ pub struct PlaceUnit {
     /// chain needs before the element resolution; the ids themselves are priced
     /// by the walk and not retained (`SATD-srpgstudio-skill-reference-list`).
     pub skill_reference_count: u32,
+    /// `+0x134`: the custom-data script text.
+    ///
+    /// The class-0 constructor `0x4767C0` passes this text to
+    /// `sys_getObjectFromString` (`0x46F8C0`) at `0x476964..0x47696D` and
+    /// stores the returned object at `+0x1E8` (`0x476975`). `IScriptUnit.custom`
+    /// (`0x42D0B0`) answers that cache, AddRef'd. The helper short-circuits a
+    /// null or empty text (`lstrcmpW(text, L"")` at `0x46F913`) onto the same
+    /// parse of an empty string, so an empty text answers an empty object. The
+    /// port does not evaluate record text (see `script_js::session_unit`), so
+    /// this copy's place units keep the raw text for the refusal to name.
+    pub custom_script: String,
 }
 
 /// One decoded map record.
@@ -1199,7 +1217,7 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
     if flag == 0 {
         cursor.take(0x2C, "place 0x483B50 block")?;
     }
-    cursor.text("place script +0x134")?;
+    let custom_script = cursor.text("place script +0x134")?;
     let skill_reference_count = cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x144")?;
     // `0x4760C0`, player path.
     if cursor.tag >= 0x3EF {
@@ -1257,6 +1275,7 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
         item_ids,
         parameters,
         skill_reference_count,
+        custom_script: custom_script.trim_end_matches('\0').to_string(),
     })
 }
 

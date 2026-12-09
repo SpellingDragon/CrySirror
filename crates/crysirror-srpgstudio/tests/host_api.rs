@@ -1868,6 +1868,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         item_ids: [0xFFFF_FFFF; 20],
         parameters: [21, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
         skill_reference_count: 3,
+        custom_script: String::new(),
     };
     let mut ctx = Context::default();
     let record = crysirror_srpgstudio::map_list::MapRecord {
@@ -2025,6 +2026,48 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
             "{member} answers the initializer's sentinel as null: {answer:?}"
         );
     }
+    // `custom` is the `IScriptUnit` data property `0x42D0B0` answers from the
+    // element's `+0x1E8` cache: the class-0 constructor `0x4767C0` passed the
+    // record's `+0x134` text to `sys_getObjectFromString` (`0x476964..0x47696D`)
+    // and stored the result (`0x476975`). The helper parses the empty string on
+    // its null/empty branch (`0x46F913`), so this fixture's empty text answers
+    // the empty object.
+    let custom = element
+        .get(boa_engine::JsString::from("custom"), &mut ctx)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    let custom = custom.as_object().expect("the empty custom object");
+    let keys = custom
+        .own_property_keys(&mut ctx)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
+    assert!(
+        keys.is_empty(),
+        "an empty +0x134 text answers an object with no keys: {keys:?}"
+    );
+    // A text that is not empty keeps a named refusal: this port does not run a
+    // record's custom-data text, and the refusal sits on the property itself so
+    // that `OT_SetNowEP`'s `unit.custom.tmpNowEp = …` cannot land on a throwaway
+    // object and be lost.
+    let mut scripted = unit.clone();
+    scripted.custom_script = "({\"OT_EP\":{\"Use\":50}})".to_string();
+    let mut scripted_record = record.clone();
+    scripted_record.place_units = [vec![scripted], Vec::new(), Vec::new()];
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&scripted_record), &mut ctx)?;
+    let scripted_session = value.as_object().expect("the session object");
+    let scripted_list = call_script_method(scripted_session, "getEnemyList", &[], &mut ctx)?;
+    let scripted_list = scripted_list.as_object().expect("a list object");
+    let scripted_element =
+        call_script_method(scripted_list, "getData", &[JsValue::from(0.0)], &mut ctx)?;
+    let scripted_element = scripted_element.as_object().expect("a unit object");
+    let error = scripted_element
+        .get(boa_engine::JsString::from("custom"), &mut ctx)
+        .expect_err("a non-empty +0x134 text is not evaluated by this port");
+    let message = error.to_string();
+    assert!(
+        message.contains("IScriptUnit.custom")
+            && message.contains("0x46F8C0")
+            && message.contains("SATD-srpgstudio-unit-custom"),
+        "{message}"
+    );
     // The class object reads the element's `+0x54` id through the class list
     // at `[0x503270]+0x1FC`, which `root.getBaseData()` publishes. This
     // fixture builds a session over a map record only, so no base data was

@@ -4035,3 +4035,66 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x48C8B0 12
 
 The vtable dump that fixes the slot is the same `0x4DE2A0` walk the previous
 section records; slot 18 reads `0x434D20`.
+
+## The unit's `custom` property behind `IScriptUnit.custom` (2026-12-09)
+
+Appended by the probe for the battle-setup stop that followed
+`getMetamorphozeData`. Same copy (`game.exe` 1.316), same read-only static
+rule; addresses are virtual (image base `0x400000`).
+
+### The member, its cache and its text
+
+`IScriptUnit.custom` (`0x42D0B0`) is a data property, not a method: the body
+reads the element's `+0x1E8` object and answers it AddRef'd.
+
+```
+0042D0B0  push ebp
+0042D0B3  mov  eax, [ebp + 8]
+0042D0B6  mov  eax, [eax + 4]        ; the element
+0042D0BA  mov  esi, [eax + 0x1E8]    ; the custom-data object
+0042D0C2  je   0x42D0CA              ; null stays null
+0042D0C7  call [eax + 4]             ; AddRef
+0042D0CD  mov  [out], esi
+```
+
+The class-0 constructor `0x4767C0` fills that cache from the record's `+0x134`
+text:
+
+```
+00476964  push dword ptr [ebx + 0x134]
+0047696D  call 0x46F8C0              ; sys_getObjectFromString
+00476975  mov  [ebx + 0x1E8], eax
+```
+
+`sys_getObjectFromString` (`0x46F8C0`) is a `ParseScriptText` of the text: a
+null text takes the same arm as an empty one (`test esi, esi` / `lstrcmpW(text,
+L"")` at `0x46F913`), so an empty `+0x134` parses the empty string.
+
+Measured on this copy's map list: the `OP` start map's enemy (`謎の化け物`,
+25x18, record `+8` index 1) carries a **zero-length** `+0x134`, while 2645 of
+the list's 3347 place units carry text — `{stateGuardNo:11\r\n}` on map 99,
+`{ OT_EP : { Value:4}\r\n}` on maps 106..112, and other extension blocks. The
+port therefore answers the empty object for an empty text and refuses by name
+(`SATD-srpgstudio-unit-custom`) for a text it does not evaluate; the native
+would run the text in the engine that built the record, the same rule the map's
+`+0x290` custom text follows.
+
+### The caller
+
+`OT_AddStatus\UnitEP.js` is this copy's EP extension. `OT_SetNowEP` writes
+`unit.custom.tmpNowEp`/`tmpEpChange` and `OT_SetMaxEP` writes
+`unit.custom.tmpMaxEp`; `OT_isEPCustom` (`:126`) reads `obj.custom.OT_EP`. The
+battle-setup entry's `_checkUnitParameter` override (`:916`) runs the EP pass
+right after the parameter read, and its writes go through the property.
+
+### Reproducing the excerpts
+
+```
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x42D0B0 20
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x476940 25
+python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x46F8C0 40
+```
+
+The place-unit census comes from the crate's own reader
+(`PlaceUnit::custom_script`), pinned by
+`tests/project.rs::srpg_map_list_real_copy_walks_all_records`.

@@ -1192,20 +1192,23 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // `MetamorphozeControl.getLastValue` asks `getMetamorphozeData()`
             // (null from the `+0x280` sentinel), and the custom script's
             // `_checkUnitParameter` override (`OT_AddStatus\UnitEP.js`,
-            // `OT_SetNowEP`) then reads `unit.custom`, which the unit object
-            // does not declare. A run that stopped anywhere else did not reach
-            // the scene the newGame branch selects.
+            // `OT_SetNowEP`/`OT_SetMaxEP`) writes through `unit.custom` (the
+            // record's empty `+0x134` text, so the empty object answers), and
+            // the EP pass's `OT_isEPCustom` then reads `unit.getClass().custom`,
+            // which the class object does not declare. A run that stopped
+            // anywhere else did not reach the scene the newGame branch selects.
             anyhow::ensure!(
                 stop.contains("ScriptCall_Enter"),
                 "the stop is the BATTLESETUP entry, not a later frame: {first}"
             );
             // The fusion and metamorphoze getters answer the initializer's
-            // sentinels, so the parameter read finishes and the EP pass asks
-            // the unit's custom-data member.
+            // sentinels and the unit's custom object is the empty one its
+            // empty record text builds, so the EP pass advances to the class
+            // object's un-modelled custom member.
             anyhow::ensure!(
-                stop.contains(r#"unit does not declare "custom""#),
-                "the BATTLESETUP entry answers the sentinel getters and stops at the next \
-                 un-modelled member: {first}"
+                stop.contains(r#"IScriptClass does not declare "custom""#),
+                "the BATTLESETUP entry answers the sentinel getters and the unit's custom \
+                 object, then stops at the class custom member: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1333,13 +1336,15 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `+0x1BC` sentinel), `MetamorphozeControl.getLastValue` asks
     // `getMetamorphozeData()` (null from the `+0x280` sentinel), and the custom
     // script's `_checkUnitParameter` override (`OT_AddStatus\UnitEP.js`) runs
-    // its EP pass, whose `OT_SetNowEP` reads `unit.custom`, the next un-modelled
-    // member of the same retail sequence. The record the stop belongs to is
-    // pinned by the diagnostics below.
+    // its EP pass: `OT_SetMaxEP`/`OT_SetNowEP` write through `unit.custom` (the
+    // empty object the record's empty `+0x134` text builds), and `OT_isEPCustom`
+    // then reads `unit.getClass().custom`, the next un-modelled member of the
+    // same retail sequence. The record the stop belongs to is pinned by the
+    // diagnostics below.
     anyhow::ensure!(
-        stop.contains(r#"unit does not declare "custom""#),
-        "the BATTLESETUP entry answers the sentinel getters and stops at the next un-modelled \
-         member: {first}"
+        stop.contains(r#"IScriptClass does not declare "custom""#),
+        "the BATTLESETUP entry answers the sentinel getters and the unit's custom object, \
+         then stops at the class custom member: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;

@@ -590,6 +590,33 @@ fn srpg_map_list_real_copy_walks_all_records() -> anyhow::Result<()> {
         "the enemy unit's +0x144 skill-id list is empty: {}",
         enemy.skill_reference_count
     );
+    // The record's `+0x134` custom-data text is the object `IScriptUnit.custom`
+    // (`0x42D0B0`) answers: the class-0 constructor `0x4767C0` evaluates it
+    // through `sys_getObjectFromString` (`0x46F8C0`, called at `0x47696D`) and
+    // stores the answer at `+0x1E8` (`0x476975`). This enemy's text is empty —
+    // the helper's empty-text branch (`0x46F913`) — so its custom object is the
+    // empty one. The walk keeps 2645 non-empty texts over its 3347 place units
+    // (`{ OT_EP : { Value:4}\r\n}`, `{stateGuardNo:11\r\n}`), and those answer
+    // the named refusal instead of an object the port did not evaluate.
+    anyhow::ensure!(
+        enemy.custom_script.is_empty(),
+        "the OP enemy's +0x134 text is empty: {:?}",
+        enemy.custom_script
+    );
+    let mut place_units = 0usize;
+    let mut with_text = 0usize;
+    for map in &list.records {
+        for units in map.place_units.iter() {
+            for unit in units.iter() {
+                place_units += 1;
+                with_text += usize::from(!unit.custom_script.is_empty());
+            }
+        }
+    }
+    anyhow::ensure!(
+        (place_units, with_text) == (3347, 2645),
+        "the place records carry {with_text} custom texts over {place_units} units"
+    );
     // The two cell arrays are the record's `width * height` words; the start map
     // keeps an ascending low-half id (`0x2002_0001`, `0x2002_0002`, ...) and the
     // second array the same word with the high half `0x3002`, so the two arrays
