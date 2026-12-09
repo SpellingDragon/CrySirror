@@ -2180,6 +2180,10 @@ pub fn game_session(
             "isMapState",
             NativeFunction::from_copy_closure(session_is_map_state),
         ),
+        (
+            "getMapCommonEventList",
+            NativeFunction::from_copy_closure(session_map_common_event_list),
+        ),
     ] {
         let method = FunctionObjectBuilder::new(ctx.realm(), function)
             .name(JsString::from(name))
@@ -2540,6 +2544,79 @@ fn session_list(
         .set(JsString::from("getData"), data, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: session list .getData: {error}"))?;
     Ok(declared_object(object, game_session_list_get, ctx))
+}
+
+/// `session.getMapCommonEventList()`: `IScriptGameSession` slot 17.
+///
+/// `0x43D5B0` reads the session (`[0x502FB4]`, `0x43D5B3`), `session+0x56F88`
+/// (`0x43D5B9`), `[+0]` (`0x43D5BF`) and `[+0x1C]` (`0x43D5C1`); only the
+/// answer carries a null test (`0x43D5C4`). Both cells are live on the player
+/// path, so the stock caller `EventCommonArray.createArray`
+/// (`utility\utility-event.js`) reaches a real list:
+///
+/// - `session+0x56F88` is written by the session-setup block `0x45ED90` from
+///   `[0x5102E0]+0xC` (`0x45EDBA..0x45EDCC`), the 0x108-byte data object the
+///   engine singleton's `0x45E240` allocates.
+/// - `[manager+0]` is the 0x274-byte slot array `0x45A960` builds: it runs
+///   from the game-data load's runtime-table builder `0x4595F0` (called at
+///   `0x45DCD8` with `ecx = [0x5102E0]+0xC`, tail call at `0x45A675`),
+///   allocates the array (`0x45A98A..0x45A9B2`) and fills slot `+0x1C` from
+///   `[0x503270]+0xB0` through the script-list wrapper `0x459550`
+///   (`0x45AA4C..0x45AA5D`).
+///
+/// The answer is therefore the project block's map-common-event list, not a
+/// map-record cell. The port's project decode ([`crate::project`]) starts at
+/// the config block (`+0x2D8`); the `+0xB0` list has no measured count, so the
+/// list object's `getCount`/`getData` refuse by name instead of answering a
+/// fabricated empty list (the stock caller would otherwise walk it).
+fn session_map_common_event_list(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for member in ["getCount", "getData"] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                session_project_list_member,
+                JsValue::from(JsString::from(member)),
+            ),
+        )
+        .name(JsString::from(member))
+        .length(if member == "getData" { 1 } else { 0 })
+        .build();
+        object
+            .set(JsString::from(member), method, false, ctx)
+            .map_err(|error| {
+                js_err(format!(
+                    "srpgstudio: game session.getMapCommonEventList.{member}: {error}"
+                ))
+            })?;
+    }
+    Ok(object.into())
+}
+
+/// The `getCount`/`getData` refusal of the map-common-event list.
+///
+/// The list is the project block's `+0xB0` list wrapper (`0x459550` over the
+/// `[0x503270]+0xB0` native list, slot `+0x1C` of the `0x45A960` array). The
+/// port does not decode that table, and an empty answer would let
+/// `EventCommonArray.createArray` continue as if this copy defined no map
+/// common events.
+fn session_project_list_member(
+    _this: &JsValue,
+    _args: &[JsValue],
+    member: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let member = member.to_string(ctx)?.to_std_string_escaped();
+    Err(js_err(format!(
+        "srpgstudio: game session.getMapCommonEventList: the project block's map-common-event \
+         list ([0x503270]+0xB0, wrapped at slot +0x1C of the 0x45A960 array) is not in this \
+         port's project decode, so {member} refuses instead of fabricating an empty list \
+         (SATD-srpgstudio-map-list)"
+    )))
 }
 
 /// The three `IScriptGameSession` members whose elements are class-0 units.

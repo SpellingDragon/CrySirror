@@ -401,11 +401,13 @@ pub struct MapRecord {
 impl MapRecord {
     /// The element count of the list one `IScriptGameSession` member answers.
     ///
-    /// `None` for `getMapCommonEventList`, which reads `session+0x56F88`'s
-    /// `[+0] -> +0x1C` cell rather than a record list and is not modelled.
-    /// The offsets are the ones the loader writes (`0x47FD05..0x47FF9E`) and
-    /// the ones each getter reads, so the answer is the engine's own count, not
-    /// a guess.
+    /// `None` for `getMapCommonEventList`: its native answer is the project
+    /// block's `+0xB0` list, not a record cell — `0x43D5B0` reads
+    /// `session+0x56F88`'s `[+0] -> +0x1C` slot of the array `0x45A960` builds
+    /// from `[0x503270]+0xB0` (see `script_js::session_map_common_event_list`),
+    /// and that project table is not decoded. The record offsets below are the
+    /// ones the loader writes (`0x47FD05..0x47FF9E`) and the ones each getter
+    /// reads, so the answer is the engine's own count, not a guess.
     pub fn script_list_count(&self, member: &str) -> Option<(&'static str, u32)> {
         let (offset, count) = match member {
             "getEnemyList" => ("+0x228", self.sub_lists[3]),

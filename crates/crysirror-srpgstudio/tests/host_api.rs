@@ -1837,6 +1837,41 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
 }
 
 #[test]
+fn srpg_session_map_common_event_list_declares_the_project_cell_and_refuses_its_count() -> anyhow::Result<()> {
+    // `getMapCommonEventList` (`0x43D5B0`, `IScriptGameSession` slot 17) reads
+    // the session's `+0x56F88` cell (written only by the session-setup block
+    // `0x45ED90` from `[0x5102E0]+0xC`, `0x45EDBA..0x45EDCC`), then `[+0]` and
+    // `[+0x1C]`. The chain is live on the player path: the game-data load's
+    // runtime-table builder `0x4595F0` (called at `0x45DCD8` with
+    // `ecx = [0x5102E0]+0xC`) tail-calls `0x45A960`, which allocates the
+    // 0x274-byte slot array at `[manager+0]` (`0x45A98A..0x45A9B2`) and fills
+    // slot `+0x1C` from `[0x503270]+0xB0` via the wrapper `0x459550`
+    // (`0x45AA4C..0x45AA5D`). The answer is the project block's
+    // map-common-event list; the port does not decode that table, so the
+    // member's `getCount` refuses by name instead of answering an empty list
+    // that would let `EventCommonArray.createArray` continue.
+    crysirror_srpgstudio::script_js::reset_session_scalars();
+    let mut ctx = Context::default();
+    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let list = call_script_method(session, "getMapCommonEventList", &[], &mut ctx)?;
+    let list = list
+        .as_object()
+        .expect("the member answers a list object, not null");
+    let error = call_script_method(list, "getCount", &[], &mut ctx)
+        .expect_err("the project table has no measured count");
+    let message = error.to_string();
+    assert!(
+        message.contains("game session.getMapCommonEventList"),
+        "{message}"
+    );
+    assert!(message.contains("[0x503270]+0xB0"), "{message}");
+    assert!(message.contains("0x45A960"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
+    Ok(())
+}
+
+#[test]
 fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow::Result<()> {
     // The three class-0 unit lists answer elements, not a refusal. The answer is
     // the `IScriptUnit` wrapper (typelib table `0x14E044`, vtable `0x4DFB04`,

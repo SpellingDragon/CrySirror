@@ -1208,13 +1208,21 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // sentinels, the unit's and class objects' custom properties, the
             // save manager's `setTemporaryInterruptionData` answers (this
             // copy's `ScriptErrorTerminate=0` closes the native gate — a no-op
-            // either way), and the walk advances to the session object's next
-            // member, `getMapCommonEventList`, which it does not declare.
+            // either way), and the walk advances into
+            // `EventCommonArray.createArray`, whose second arm reads
+            // `session.getMapCommonEventList()`. That member is live natively
+            // (`0x43D5B0` -> slot `+0x1C` of the `0x45A960` array built from
+            // `[0x503270]+0xB0`); the port declares it and the returned list
+            // refuses its `getCount` by name because the project table is not
+            // decoded.
             anyhow::ensure!(
-                stop.contains("game session does not declare \"getMapCommonEventList\""),
+                stop.contains(
+                    "game session.getMapCommonEventList: the project block's map-common-event \
+                     list"
+                ),
                 "the BATTLESETUP entry answers the sentinel getters, both custom \
-                 properties and the save manager's checkpoint member, then stops at \
-                 the map-common-event list: {first}"
+                 properties and the save manager's checkpoint member, then reaches \
+                 the map-common-event list's measured-count read: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1346,14 +1354,22 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // empty object the record's empty `+0x134` text builds), both custom
     // properties answer, the save manager's `setTemporaryInterruptionData`
     // answers (this copy's `ScriptErrorTerminate=0` closes the native gate, a
-    // no-op either way), and the walk advances to the session object's next
-    // member, `getMapCommonEventList`, which it does not declare. The record
-    // the stop belongs to is pinned by the diagnostics below.
+    // no-op either way), and the walk advances into
+    // `EventCommonArray.createArray`'s second arm: `root.getBaseScene()` is 3
+    // (the newGame reset), so `session.getMapCommonEventList()` runs. The
+    // member is live natively (`0x43D5B0` answers slot `+0x1C` of the 0x45A960
+    // array built from `[0x503270]+0xB0`); the port declares it and the
+    // returned list's `getCount` refuses by name because the project table is
+    // not decoded. The record the stop belongs to is pinned by the diagnostics
+    // below.
     anyhow::ensure!(
-        stop.contains("game session does not declare \"getMapCommonEventList\""),
+        stop.contains(
+            "game session.getMapCommonEventList: the project block's map-common-event \
+             list"
+        ),
         "the BATTLESETUP entry answers the sentinel getters, both custom \
-         properties and the save manager's checkpoint member, then stops at the \
-         map-common-event list: {first}"
+         properties and the save manager's checkpoint member, then reaches the \
+         map-common-event list's measured-count read: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
