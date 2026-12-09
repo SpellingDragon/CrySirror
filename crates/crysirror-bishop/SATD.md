@@ -7,8 +7,9 @@ directions, so the inventory and this file cannot drift apart. The named keys
 (`SATD-bishop-save-body`, `SATD-bishop-dispatch-seam`, and the 02.10b
 `SATD-bishop-subset-arrival`, `SATD-bishop-variable-store`,
 `SATD-bishop-unit-bindings`, plus the 02.10c `SATD-bishop-unit-entries`,
-`SATD-bishop-unit-parameters`, `SATD-bishop-unit-input` and the 02.10e
-`SATD-bishop-bsx-semantics`) cover module seams and the six-unit subset that
+`SATD-bishop-unit-parameters`, `SATD-bishop-unit-input`, the 02.10e
+`SATD-bishop-bsx-semantics` and the 02.1c `SATD-bishop-lua-native`) cover
+module seams and the six-unit subset that
 no single row owns; the
 pack/opcodes/native-calls/script-registry/save sections below are the VM-side
 registrations from 02.4.
@@ -156,6 +157,29 @@ appear only as `bsxx.dat` expression fragments (`random #w,5`,
 
 **Retire when.** A licensed run or a decoded evaluator fixes the returns and
 operator semantics.
+
+## SATD-bishop-lua-native — Lua-bound native bodies outside the three subset rows
+
+**Scope.** The 47 `Open` rows of the Lua-bound native API denominator in
+[`docs/native-api/bishop.md`](../../docs/native-api/bishop.md#native-api-denominator):
+23 native API bodies, the 17 drawing bodies plus `print`, the two module tables
+(`DIB`, `DIBText`) and their four member functions. The three subset rows
+`lua:03e8a0` (LoadExScript), `lua:03e510` (OutputData) and `lua:03e680`
+(InputData) are covered by the subset, not here.
+
+**Evidence.** Measured in the private runtime dump only: name pool RVAs
+0x177FF8–0x1788E0, `{name, impl}` arrays at RVAs 0x1782E0–0x1784A0, the
+registration loop at RVA 0x3EB10 with the `lua_pushcclosure`/`lua_setglobal`
+call sites 0x3EB16/0x3EB25 and the drawing loop at 0x4448F4. The static unpack
+is zero across the whole pool and ciphertext at every body RVA (绑定表经虚拟化
+in `docs/native-api/bishop.md`), so the dump is the only readable source and
+must be reproduced by the 02-10 procedure. No body is decoded: argument shapes,
+return values and arrival from the six `LoadExScript` units are unobserved, and
+the unit bodies are absent (`SATD-bishop-script-registry`).
+
+**Retire when.** A reproduced dump still shows the 50 entries, at least one
+unit call arrives at a `lua:` row through `Machine`/`call_native`, and that
+row's body contract is decoded and served by a host implementation.
 
 ## SATD-bishop-save-body — native save body layout
 

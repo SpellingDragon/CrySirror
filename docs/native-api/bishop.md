@@ -18,9 +18,9 @@ meaning is unobserved; the engine itself is title-independent.
 Scripts arrive in two unrelated containers. `data/embed.bsa` holds `boot.lua`
 as UTF-8 **Lua source text**; `data/bsxx.dat` is a compiled `BSXScript 3.3`
 container whose payload is not a Lua chunk (no `\x1bLua` / `\x1bLJ` signature
-anywhere in the 4,573,162-byte file). Native host names are reachable only
-through the script call sites, because the engine binary is packed (see
-`bishop-packed` below).
+anywhere in the 4,573,162-byte file). In the packed binary the native host
+names are reachable only through the script call sites; the measured names and
+bodies come from the runtime dump (02.1c, §Native API denominator).
 
 | Native area | CrySirror service / implementation | Return / completion |
 | --- | --- | --- |
@@ -149,6 +149,162 @@ Canvas and encoding facts used by the mapping:
 
 ### Native API denominator
 
+Denominator: 分母完整 — two measured surfaces; each is fully counted below or
+in code, and neither counts the other's rows.
+
+| Surface | Rows | Where the rows live |
+| --- | ---: | --- |
+| Lua-bound native API (engine → script host surface) | 50 | this section, table below |
+| System-script record program (`op 0x60` call surface) | 638 | [`API`](../../crates/crysirror-bishop/src/system.rs), the single truth |
+
+#### Lua-bound native API (02.1c)
+
+The engine builds one Lua state, opens the bundled standard libraries and
+registers its own host functions, all inside the state builder at RVA 0x3EAF0
+(one caller, RVA 0x44D1EC). The registry is table-driven: each entry is a
+`{name, impl}` pair and the loop walks until the impl dword is zero.
+
+```
+03eb0f  90                nop
+03eb10  6a 00             push 0                    ; nup = 0
+03eb12  50                push eax                  ; entry.impl
+03eb13  8b 07             mov eax,[edi]             ; L
+03eb15  50                push eax
+03eb16  e8 a5 1b 0f 00    call 0x5306c0             ; lua_pushcclosure(L, impl, 0)
+03eb1b  8b 8e d0 83 57 00 mov ecx,[esi+0x5783d0]   ; entry.name
+03eb21  8b 17             mov edx,[edi]
+03eb23  51                push ecx
+03eb24  52                push edx
+03eb25  e8 56 1f 0f 00    call 0x530a80             ; lua_setglobal(L, name)
+03eb2a  43                inc ebx
+03eb2b  8d 34 dd 00 00 00 00  lea esi,[ebx*8]
+03eb32  8b 86 d4 83 57 00 mov eax,[esi+0x5783d4]   ; next impl
+03eb38  83 c4 14          add esp,0x14
+03eb3b  85 c0             test eax,eax
+03eb3d  75 d1             jne 0x43eb10             ; until impl == 0
+```
+
+The helper shapes are the Lua 5.2 ABI measured in the same dump: the setter
+0x530A80 indexes pseudo-index 2 (`push 2` → `LUA_RIDX_GLOBALS`) before the
+table write, the getter 0x5307C0 mirrors it, and 0x5306C0 stores an 8-byte
+value with tag `0x7FF7A516` (light C function) at `L->top` and advances it by
+8 for the `nup = 0` path. The runtime carries
+`$LuaVersion: Lua 5.2.0  Copyright (C) 1994-2011 Lua.org, PUC-Rio $` at RVA
+0x16524D and opens the 5.2 library list (`_G`, `package`, `coroutine`, `table`,
+`io`, `os`, `string`, `bit32`, `math`, `debug`; openers at RVA 0x165578).
+
+**Completeness anchor.** A `{name, impl}` pair binds nothing by itself, so the
+enumeration is anchored on the registration code: the engine reaches the global
+namespace only through the five `lua_setglobal` call sites (RVAs 0x3EB25,
+0x3EB56, 0x4479D, 0x4484D, 0x44905) and the four `luaL_Reg` arrays handed to
+the register helper (call site 0x444792 with array 0x1782F8, 0x4447D5 with
+0x1782E0, 0x444842 with 0x178330, 0x444885 with 0x178318). Every set site lies
+in the 0x3EAF0 tree; the remaining `luaL_Reg` call sites are the bundled Lua
+library openers (RVA ≥ 0x13B8B0). A read-only scan of every name/code pair in
+the image (`bishop_lua_bindings.py`, private) returns no other engine array.
+
+**Denominator.** 50 named entries: 44 global functions (26 native API + 1
+`print` + 17 drawing), 2 global module tables (`DIB`, `DIBText`) and 4 module
+member functions. The two module tables also carry the object protocol
+(`__gc`/`__tostring` bodies at RVAs 0x444640/0x4446A0 and 0x4446D0/0x444750,
+`__index`/`__metatable` names at RVAs 0x17894C/0x178954); those are
+metamethods, not named script entries, and are not counted.
+
+The purpose column restates the verbatim name, which is the surface the script
+sees; no argument or return semantics are claimed for a body that is recorded
+but not decoded.
+
+**Native API table.** 26 entries at RVA 0x1783D0, terminator at RVA 0x1784A0,
+registered by the loop above.
+
+| id | 名称 | 用途（名字直述） | 转储证据（名称 RVA / 实现 RVA / 首指令） | 状态 |
+| --- | --- | --- | --- | --- |
+| `lua:03d850` | GetCFGKey | config key lookup | 0x17819C / 0x03D850 `sub esp,0x20c; mov eax,[0x598384]` | Open（SATD-bishop-lua-native） |
+| `lua:03d8f0` | GetCFGString | config string read | 0x17818C / 0x03D8F0 `push -1; push 0x55e69b` | Open（SATD-bishop-lua-native） |
+| `lua:03da40` | GetScenarioValue | scenario value read | 0x178178 / 0x03DA40 `push -1; push 0x55e6db` | Open（SATD-bishop-lua-native） |
+| `lua:03db70` | SetScenarioValue | scenario value write | 0x178164 / 0x03DB70 `push -1; push 0x55e6db` | Open（SATD-bishop-lua-native） |
+| `lua:03dc80` | ScenarioLabelJump | scenario label jump | 0x178150 / 0x03DC80 `push -1; push 0x55e69b` | Open（SATD-bishop-lua-native） |
+| `lua:03dd80` | ScenarioLabelCall | scenario label call | 0x17813C / 0x03DD80 `push -1; push 0x55e69b` | Open（SATD-bishop-lua-native） |
+| `lua:03de80` | ScenarioLabelReturn | scenario label return | 0x178128 / 0x03DE80 `call 0x44cf80; mov ecx,[eax+0xcc]` | Open（SATD-bishop-lua-native） |
+| `lua:03dee0` | GetDB | game database read | 0x178120 / 0x03DEE0 `push esi; mov esi,[esp+8]` | Open（SATD-bishop-lua-native） |
+| `lua:03df10` | SetDB | game database write | 0x178118 / 0x03DF10 `sub esp,8; push esi` | Open（SATD-bishop-lua-native） |
+| `lua:03dfc0` | AddDB | database accumulate | 0x178110 / 0x03DFC0 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+| `lua:03e070` | GetDBItemName | database item name | 0x178100 / 0x03E070 `push ebx; mov ebx,[esp+8]` | Open（SATD-bishop-lua-native） |
+| `lua:03e0f0` | GetAchievementID | achievement id | 0x1780EC / 0x03E0F0 `push esi; push edi` | Open（SATD-bishop-lua-native） |
+| `lua:03e130` | GetAchievementInfo | achievement info | 0x1780D8 / 0x03E130 `push esi; mov esi,[esp+8]` | Open（SATD-bishop-lua-native） |
+| `lua:03e180` | CheckAchievement | achievement check | 0x1780C4 / 0x03E180 `push esi; mov esi,[esp+8]` | Open（SATD-bishop-lua-native） |
+| `lua:03e1f0` | UnlockAchievement | achievement unlock | 0x1780B0 / 0x03E1F0 `mov eax,[esp+4]; push 0` | Open（SATD-bishop-lua-native） |
+| `lua:03e210` | GetMuseumAchievementRate | museum completion rate | 0x178094 / 0x03E210 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+| `lua:03e330` | OpenCSVDB | open a CSV database | 0x178088 / 0x03E330 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+| `lua:03e510` | OutputData | save write | 0x17807C / 0x03E510 `push ebp; mov ebp,esp` | 待实现（子集 16；重写存档已实现） |
+| `lua:03e680` | InputData | save read | 0x178070 / 0x03E680 `push -1; push 0x55e668` | 待实现（子集 16；重写存档已实现） |
+| `lua:03e820` | PlaySystemSE | system sound effect | 0x178060 / 0x03E820 `sub esp,0x20c; mov eax,[0x598384]` | Open（SATD-bishop-lua-native） |
+| `lua:03e8a0` | LoadExScript | load a script unit | 0x178050 / 0x03E8A0 `sub esp,0x20c; mov eax,[0x598384]` | 已实现（子集 1 绑定；原生体未解码） |
+| `lua:03e930` | IsHitDecisionKey | decision-key hit test | 0x17803C / 0x03E930 `call 0x48f620; call 0x430f60` | Open（SATD-bishop-lua-native） |
+| `lua:03e960` | PushKey | key push | 0x178034 / 0x03E960 `mov eax,[esp+4]; push 0` | Open（SATD-bishop-lua-native） |
+| `lua:03ea00` | SetSysButtonShortcut | system button shortcut set | 0x17801C / 0x03EA00 `mov eax,[esp+4]; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:03ea30` | GetSysButtonShortcut | system button shortcut read | 0x178004 / 0x03EA30 `call 0x44cf80; mov edx,[esp+4]` | Open（SATD-bishop-lua-native） |
+| `lua:03ea60` | RecReplay | replay recording | 0x177FF8 / 0x03EA60 `sub esp,0x204; mov eax,[0x598384]` | Open（SATD-bishop-lua-native） |
+
+**Drawing and `print`.** 17 entries at RVA 0x178340, terminator at RVA
+0x1783C8, registered by the loop at RVA 0x4448F4; `print` (name RVA 0x1784A8)
+is pushed and set directly at RVAs 0x3EB49/0x3EB56, and the same body
+0x43CFD0 is also installed as the state panic hook through RVA 0x52FD00 at
+0x3EB63.
+
+| id | 名称 | 用途（名字直述） | 转储证据（名称 RVA / 实现 RVA / 首指令） | 状态 |
+| --- | --- | --- | --- | --- |
+| `lua:043980` | DIBInit | DIB initialise | 0x178868 / 0x043980 `sub esp,8; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:043a20` | DIBCopy | DIB copy | 0x178860 / 0x043A20 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+| `lua:043b90` | DIBFill | DIB fill | 0x178858 / 0x043B90 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+| `lua:043c60` | DIBReverseColor | DIB colour inversion | 0x178848 / 0x043C60 `sub esp,0x14; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:043db0` | DIBGradationRect | DIB gradient rectangle | 0x178834 / 0x043DB0 `sub esp,0x1c; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:043ec0` | DIBGetWidth | DIB width | 0x178828 / 0x043EC0 `push esi; mov esi,[esp+8]` | Open（SATD-bishop-lua-native） |
+| `lua:043ef0` | DIBGetHeight | DIB height | 0x178818 / 0x043EF0 `push esi; mov esi,[esp+8]` | Open（SATD-bishop-lua-native） |
+| `lua:043f20` | DIBIsHit | DIB hit test | 0x17880C / 0x043F20 `push ebx; push esi` | Open（SATD-bishop-lua-native） |
+| `lua:043f80` | DIBSetState | DIB state set | 0x178800 / 0x043F80 `push esi; push edi` | Open（SATD-bishop-lua-native） |
+| `lua:043fd0` | DIBSetView | DIB view set | 0x1787F4 / 0x043FD0 `push ecx; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:044040` | DIBIfHitThenSetState | conditional DIB state | 0x1787DC / 0x044040 `push ebx; push ebp` | Open（SATD-bishop-lua-native） |
+| `lua:0440d0` | RGBA | colour pack | 0x1787D4 / 0x0440D0 `sub esp,8; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:044150` | DrawLine | line draw | 0x1787C8 / 0x044150 `sub esp,0x30; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:0443d0` | DrawText | text draw | 0x1787BC / 0x0443D0 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+| `lua:044520` | DrawAsciiText | ASCII text draw | 0x1787AC / 0x044520 `sub esp,8; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:0445c0` | UpdateObject | object update | 0x17879C / 0x0445C0 `push ecx; call 0x44cf80` | Open（SATD-bishop-lua-native） |
+| `lua:044600` | DrawObject | object draw | 0x178790 / 0x044600 `mov eax,[esp+4]; push esi` | Open（SATD-bishop-lua-native） |
+| `lua:03cfd0` | print | engine print | 0x1784A8 / 0x03CFD0 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
+
+**Module members.** `DIB` (name RVA 0x1788AC) and `DIBText` (0x1788CC) are
+created and set as globals at RVAs 0x4479D and 0x4484D; both tables are
+`Open` under the same key, and their members come from the `luaL_Reg` arrays
+at RVAs 0x1782F8 and 0x178330.
+
+| id | 名称 | 用途（名字直述） | 转储证据（名称 RVA / 实现 RVA / 首指令） | 状态 |
+| --- | --- | --- | --- | --- |
+| `lua:0436e0` | New | DIB object constructor | 0x178890 / 0x0436E0 `mov ecx,[esp+4]; call 0x443570` | Open（SATD-bishop-lua-native） |
+| `lua:0436f0` | Create | DIB object create | 0x178888 / 0x0436F0 `sub esp,0xc; push ebx` | Open（SATD-bishop-lua-native） |
+| `lua:0437a0` | CreatePlane | DIB plane create | 0x17887C / 0x0437A0 `push ebx; push ebp` | Open（SATD-bishop-lua-native） |
+| `lua:043810` | CreateFont | font object create | 0x178870 / 0x043810 `sub esp,0x210; mov eax,[0x598384]` | Open（SATD-bishop-lua-native） |
+
+**Status.** 1 已实现（子集 1 的绑定；`lua:03e8a0` LoadExScript 的原生体未解码）, 2
+待实现（原生容器；重写存档已实现）(`lua:03e510` OutputData, `lua:03e680`
+InputData, subset row 16), 47 `Open` under `SATD-bishop-lua-native`;
+1 + 2 + 47 = 50. The `global:` rows of `API` are the same three names at the
+record program's call sites; the rows above are their native bodies.
+
+**Address space.** Every number in this subsection is a module RVA
+(VA − 0x400000). Both dumps are flat images from base 0x400000, so the same
+number is also the file offset in either file; these rows cite
+`image.run1.bin` (runtime dump). The static unpack `kkmp.unpacked.bin` is zero
+across the whole name pool (RVAs 0x177FF8–0x1788E0, checked as one all-zero
+range) and ciphertext at every implementation RVA in the tables: 绑定表经虚拟化
+— neither the names nor the bodies exist in the packed image, both are readable
+only in the runtime dump, so a static-only analysis cannot name this surface.
+The runtime dump (dump1, Wine 11.0, one attach) is the only readable source and
+stays outside every repository; `bishop_lua_bindings.py` (private) reproduces
+the census and `disasm_at.py <va> <len>` reproduces any excerpt above.
+
+#### System-script record program (02.1d)
+
 Denominator: 分母完整 — 638 rows, enumerated in
 [`crates/crysirror-bishop/src/system.rs`](../../crates/crysirror-bishop/src/system.rs)
 (`API`), which is the single truth; this reference does not repeat the rows.
@@ -174,14 +330,15 @@ bodies (4), `-007` `ForceDirectories` (1), `-008` unmapped targets (182), `-009`
 variable targets (53) and `-010` named host entries (5). They are registered in
 [`SATD.md`](../../crates/crysirror-bishop/SATD.md).
 
-**Provenance.** The table is static. It comes from the unpacked engine image —
-the private analysis output of 02.1b/02.1c, which stays outside every
-repository — not from a run: the copy carries no licence file, so the packer's
-self-check ends the emulated process at 491.1 M instructions with its
-"Internal Protection Error" and `ExitProcess`, before any `.bsa` open or Lua
-probe. The loader that would register the Lua surface therefore never executes,
-which is why the classes are code signatures rather than symbol names: two of
-the two rows labelled `rtl-string-hash` are `FillChar` and the `Random` LCG.
+**Provenance.** The record-program table is static. It comes from the unpacked
+engine image (the private output of 02.1b and 02.1d, outside every repository),
+not from a run: the copy carries no licence file, so the packer's self-check
+ends the emulated process at 491.1 M instructions with its "Internal Protection
+Error" and `ExitProcess`, before any `.bsa` open or Lua probe. The classes are
+code signatures rather than symbol names: two of the two rows labelled
+`rtl-string-hash` are `FillChar` and the `Random` LCG. This surface is
+independent of the Lua binding tables above; neither count moves with the
+other.
 
 ### 六单元原生 API 子集 (02.10b)
 
@@ -349,13 +506,17 @@ native rows keep their status and the gaps stay registered.
 
 ### Lua dialect and library surface
 
-`boot.lua` is UTF-8 source in the Lua 5.1 dialect: `#result + 1`, `..`,
+`boot.lua` is UTF-8 source in the Lua 5.1 source dialect: `#result + 1`, `..`,
 `string.gmatch`, `string.sub`, `math.randomseed`, `os.time`, `--` comments, and
 no `goto`, `//`, bitwise or `\x` escapes. `data/COPYING_lua` reads
-"Copyright (c) 1994-2011 Lua.org, PUC-Rio.", which is the Lua 5.1 era. The
-shared `crysirror-lua` `compile` front end covers this text, and the Lua 5.1
-number/`arg`/`__len` rules (`Dialect::Lua51`) are the dialect the adapter must
-select.
+"Copyright (c) 1994-2011 Lua.org, PUC-Rio.", a notice shared by Lua 5.1 and
+5.2.0; the measured runtime is Lua 5.2.0 (the `$LuaVersion` resource at RVA
+0x16524D, the 5.2 library list at RVA 0x165578 with `bit32`, and the
+`LUA_RIDX_GLOBALS` = 2 pseudo-index in the binding setter, 02.1c). The
+shared `crysirror-lua` `compile` front end covers this text, and
+`Dialect::Lua51` stays the selected front end because `boot.lua` uses no
+5.2-only construct; a unit that does would have to revisit the dialect, and
+the unit bodies are absent (`SATD-bishop-script-registry`).
 
 ### BSXScript program (02.10d/02.10e)
 
@@ -928,7 +1089,12 @@ Probe methods: PE header/section/import-data-directory walk, per-section and
 per-64 KiB Shannon entropy, ASCII and UTF-16LE string census, NUL-terminated
 UTF-16LE string extraction per declared region, BSA index walk over the name
 area, and byte-diff between the two engine images. No original binary was
-executed, and no emulator, debugger or Wine layer was involved.
+executed by these static probes, and no emulator, debugger or Wine layer was
+involved in them. The exception is the Lua-bound native API table (02.1c): it
+is measured from the private runtime memory dump recorded by 02-10 on
+2026-12-09 (Wine 11.0, one lldb attach to a clone of the installed tree; no
+game file was modified), because the static unpack carries no materialised
+binding table (绑定表经虚拟化).
 
 Two earlier readings are corrected here by the byte evidence: the container
 payload is **not** opaque (it decodes as UTF-16LE names and text), and the
@@ -944,10 +1110,12 @@ to a command. The shared crates the mapping depends on were not modified.
 
 ### Behaviour
 
-No gameplay observation exists for this engine, and the original engine was
-never executed: the packer's self-check stops even the emulated runtime (see
-Provenance above). Every `Open` row is a contract to be implemented, not a claim
-about runtime behaviour. What has been run is the read-only census over one
+No gameplay observation exists for this engine. The emulated unpack never
+reaches the engine: the packer's self-check stops it (see Provenance above).
+The private 02-10 runtime dump started a cracked copy under Wine and reached
+the title screen only — no scene was entered — and it is the source of the
+binding names and bodies alone, not of any behaviour. Every `Open` row is a
+contract to be implemented, not a claim about runtime behaviour. What has been run is the read-only census over one
 installed copy, recorded with its command and date in
 [`docs/validation/bishop.md`](../validation/bishop.md) §行为; this file stays a
 reference.
