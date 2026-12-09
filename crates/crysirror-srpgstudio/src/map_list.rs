@@ -355,7 +355,7 @@ pub struct MapEvent {
 }
 
 /// One `0x1F5` page of a [`MapEvent`]: the condition word `0x48A760` reads and
-/// the `0x1F6` command type words.
+/// the `0x1F6` command records.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapEventPage {
     /// The list index `0x48F120` writes to the page's `+8`.
@@ -363,8 +363,31 @@ pub struct MapEventPage {
     /// The condition word. Non-zero selects the `0x48A800` condition block,
     /// which the walk prices but the port does not evaluate.
     pub condition: u32,
-    /// The command type words (`0x4856D0`'s `+0xC`) in stored order.
-    pub commands: Vec<u32>,
+    /// The `0x1F6` command records in stored order.
+    pub commands: Vec<MapEventCommand>,
+    /// Offset of the page's first byte inside the section.
+    pub offset: usize,
+}
+
+/// One `0x1F6` command record of a page: the list index, the type word the
+/// command factory (`0x4857E0`) keys the class by, and, for the classes whose
+/// scalar body this port decodes, the class's own words.
+///
+/// The body words are what the command class's `load` writes (`+0xC`, `+0x10`,
+/// `+0x14` for the `0x486B80` body the `VICTORYMAP` command `0x579` shares);
+/// they are the cells `startEvent` hands the command machine. A class whose
+/// body is only priced (texts, nested lists) keeps `words: None`, so a caller
+/// cannot mistake a priced extent for decoded parameters.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapEventCommand {
+    /// The list index `loadDataList` writes to the record's `+8`.
+    pub index: u32,
+    /// The command type word at `+0xC`.
+    pub type_id: u32,
+    /// The class's own words in read order when the body is decoded.
+    pub words: Option<Vec<u32>>,
+    /// Offset of the record's first byte inside the section.
+    pub offset: usize,
 }
 
 /// One decoded map record.
@@ -1230,7 +1253,7 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
                 condition(cursor, depth)?;
             }
             cursor.word("command object word +8")?;
-            command(cursor, kind)?;
+            command(cursor, kind, &mut None)?;
         }
         R_1FA => {
             for _ in 0..5 {
@@ -1493,6 +1516,7 @@ fn event_pages(cursor: &mut Reader, depth: usize) -> Result<Vec<MapEventPage>> {
     }
     let mut pages = Vec::with_capacity(count as usize);
     for _ in 0..count {
+        let page_at = cursor.at;
         let index = cursor.word("event page index")?;
         let condition_word = cursor.word("0x1F5 condition word")?;
         if condition_word != 0 {
@@ -1503,13 +1527,15 @@ fn event_pages(cursor: &mut Reader, depth: usize) -> Result<Vec<MapEventPage>> {
             index,
             condition: condition_word,
             commands,
+            offset: page_at,
         });
     }
     Ok(pages)
 }
 
-/// One `0x1F6` command list inside a page, keeping each record's type word.
-fn event_command_list(cursor: &mut Reader, depth: usize) -> Result<Vec<u32>> {
+/// One `0x1F6` command list inside a page, keeping each record's type word and
+/// the class words the walk decodes.
+fn event_command_list(cursor: &mut Reader, depth: usize) -> Result<Vec<MapEventCommand>> {
     let at = cursor.at;
     let count = cursor.word("0x1F5 command list count")?;
     if count > MAX_RECORDS {
@@ -1518,8 +1544,9 @@ fn event_command_list(cursor: &mut Reader, depth: usize) -> Result<Vec<u32>> {
              {MAX_RECORDS})"
         );
     }
-    let mut types = Vec::with_capacity(count as usize);
+    let mut commands = Vec::with_capacity(count as usize);
     for ordinal in 0..count {
+        let record_at = cursor.at;
         let index = cursor.word("command record index")?;
         let kind = cursor.word("command type")?;
         let word = cursor.word("command word +0x10")?;
@@ -1531,15 +1558,21 @@ fn event_command_list(cursor: &mut Reader, depth: usize) -> Result<Vec<u32>> {
             condition(cursor, depth)?;
         }
         cursor.word("command object word +8")?;
-        command(cursor, kind).with_context(|| {
+        let mut capture = None;
+        command(cursor, kind, &mut capture).with_context(|| {
             format!(
                 "the command list at {at:#x} record {} of {count} (index {index})",
                 ordinal + 1
             )
         })?;
-        types.push(kind);
+        commands.push(MapEventCommand {
+            index,
+            type_id: kind,
+            words: capture,
+            offset: record_at,
+        });
     }
-    Ok(types)
+    Ok(commands)
 }
 
 /// One tail event list (`0x47FF3C..0x47FF9E`), keeping each element's measured
@@ -1714,7 +1747,7 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
 ///
 /// Every arm is a measured body: the type word, then the words the class reads.
 /// A type this port has no body for stops the walk by name.
-fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
+fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Result<()> {
     match kind {
         0 | 0x64 => {
             for _ in 0..4 {
@@ -1723,9 +1756,16 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             cursor.text("command text +0xC")?;
         }
         1 | 0x579 | 0x57C | 0x191 | 0x44C | 0x640 => {
-            // `0x486B80`: three words. Five factory cases share it.
+            // `0x486B80`: three words. Five factory cases share it. The words
+            // are kept when the caller asks: `0x579` is the `VICTORYMAP`
+            // command, whose driver arm (`0x40F1A9`) stores exactly these
+            // three cells (`+0xC`/`+0x10`/`+0x14`).
+            let mut words = Vec::with_capacity(3);
             for _ in 0..3 {
-                cursor.word("command word")?;
+                words.push(cursor.word("command word")?);
+            }
+            if capture.is_none() {
+                *capture = Some(words);
             }
         }
         2 => {
@@ -2138,7 +2178,7 @@ fn command(cursor: &mut Reader, kind: u32) -> Result<()> {
             }
             let nested = cursor.word("command 0x649 nested type +0x1C")?;
             if nested != u32::MAX {
-                command(cursor, nested)?;
+                command(cursor, nested, &mut None)?;
             }
             let gate = cursor.word("command 0x649 gate word")?;
             cursor.list(R_9C6, 0, "command 0x649 0x9C6 list")?;
@@ -2932,7 +2972,12 @@ mod tests {
         assert_eq!((event.recollection_gate, event.recollection_id), (0, 0));
         assert_eq!(event.pages.len(), 1);
         assert_eq!((event.pages[0].index, event.pages[0].condition), (0, 0));
-        assert_eq!(event.pages[0].commands, vec![0x579]);
+        assert_eq!(event.pages[0].commands.len(), 1);
+        let command = &event.pages[0].commands[0];
+        assert_eq!((command.index, command.type_id), (0, 0x579));
+        // The `0x486B80` body's three words are kept: the cells the
+        // `VICTORYMAP` driver arm stores.
+        assert_eq!(command.words.as_deref(), Some(&[0, 0, 0][..]));
         // The other five lists keep their counts only.
         assert!(record.script_list_events("getPlaceEventList").is_none());
     }

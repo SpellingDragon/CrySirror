@@ -1892,7 +1892,13 @@ fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Resu
             pages: vec![crysirror_srpgstudio::map_list::MapEventPage {
                 index: 0,
                 condition: 0,
-                commands: vec![0x579],
+                commands: vec![crysirror_srpgstudio::map_list::MapEventCommand {
+                    index: 0,
+                    type_id: 0x579,
+                    words: Some(vec![0, 0, 0]),
+                    offset: 0,
+                }],
+                offset: 0,
             }],
         }],
         end: 0x4587AC,
@@ -1919,14 +1925,21 @@ fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Resu
     let mark = call_script_method(event, "getExecutedMark", &[], &mut ctx)?;
     assert_eq!(mark.as_number(), Some(1.0), "setExecutedMark stores EXECUTED");
     call_script_method(event, "useCachedEventPage", &[JsValue::from(true)], &mut ctx)?;
-    // `startEvent` selects the measured page and names the unread command
-    // class instead of claiming the page ran.
-    let error = call_script_method(event, "startEvent", &[], &mut ctx)
-        .expect_err("the page's command class is unread");
-    let message = error.to_string();
-    assert!(message.contains("startEvent"), "{message}");
-    assert!(message.contains("0x579"), "{message}");
-    assert!(message.contains("SATD-srpgstudio-event-params"), "{message}");
+    // `startEvent` selects the measured page and queues it for the frame
+    // driver (the native pushes the page's list to the machine inside the
+    // call; a JS native cannot re-enter the hook runner).
+    let started = call_script_method(event, "startEvent", &[], &mut ctx)?;
+    assert!(started.is_undefined(), "startEvent answers nothing: {started:?}");
+    let queued = crysirror_srpgstudio::script_js::take_opening_event_start();
+    assert_eq!(queued.len(), 1, "the selected page is queued for the driver");
+    assert_eq!(queued[0].index, 0, "the measured page index");
+    assert_eq!(queued[0].commands.len(), 1, "the measured command");
+    assert_eq!(queued[0].commands[0].type_id, 0x579, "the opening command class");
+    assert_eq!(
+        queued[0].commands[0].words.as_deref(),
+        Some(&[0, 0, 0][..]),
+        "the 0x486B80 three-word body rides with the page"
+    );
     // An index past the count is the native `getData` miss (`0x438AC0`).
     let miss = call_script_method(list, "getData", &[JsValue::from(1.0)], &mut ctx)?;
     assert!(miss.is_null(), "an index past the count answers null");

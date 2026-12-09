@@ -2951,19 +2951,17 @@ fn session_opening_event(index: i64, ctx: &mut Context) -> JsResult<JsValue> {
                     // as `0x443ABD`'s null test, nothing starts.
                     return Ok(JsValue::undefined());
                 };
-                let command = page.commands.first().copied();
-                let carries = match command {
-                    Some(kind) => {
-                        format!("carries command type {kind} (0x{kind:X}), whose class/cycle")
-                    }
-                    None => "carries no command".to_string(),
-                };
-                Err(js_err(format!(
-                    "srpgstudio: session.getOpeningEventList.getData({index}).startEvent: the \
-                     measured page {} {carries} this port has not read, so the event command \
-                     machine is not started (SATD-srpgstudio-event-params)",
-                    page.index
-                )))
+                // `0x443AAC`: `startEvent` zeroes the exit code
+                // (`EventResult.OK`) before it selects the page, then pushes
+                // `[page+0xC]`'s first command to the machine (`0x412350`).
+                // The frame driver owns the machine, and a JS native cannot
+                // re-enter the hook runner (`SceneController.newGame` has the
+                // same shape), so the selected page is queued and the driver
+                // runs it after this hook returns. The page is kept whole:
+                // its command records carry the parameter words this port
+                // decodes, so the driver never reads a type without its cells.
+                OPENING_EVENT_START.with(|slot| slot.borrow_mut().push(page.clone()));
+                Ok(JsValue::undefined())
             }),
         ),
     ] {
@@ -3076,12 +3074,26 @@ impl OpeningEventState {
 thread_local! {
     static OPENING_EVENT_STATE: RefCell<std::collections::BTreeMap<u32, OpeningEventState>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
+    /// The pages `startEvent` queued for the frame driver, in call order.
+    ///
+    /// The native pushes each selected page's command list to the event
+    /// machine (`0x412350`) inside the `startEvent` call; the port cannot
+    /// re-enter the hook runner from a JS native, so the driver drains this
+    /// queue after the hook returns and runs the pages there.
+    static OPENING_EVENT_START: RefCell<Vec<crate::map_list::MapEventPage>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// Take the pages `startEvent` queued since the last drain.
+pub fn take_opening_event_start() -> Vec<crate::map_list::MapEventPage> {
+    OPENING_EVENT_START.with(|slot| std::mem::take(&mut *slot.borrow_mut()))
 }
 
 /// Drop the opening events' marks and cached-page flags for a new map install
-/// or a new host.
+/// or a new host, and any page a previous host queued.
 pub fn reset_opening_event_state() {
     OPENING_EVENT_STATE.with(|state| state.borrow_mut().clear());
+    OPENING_EVENT_START.with(|slot| slot.borrow_mut().clear());
 }
 
 /// The three `IScriptGameSession` members whose elements are class-0 units.

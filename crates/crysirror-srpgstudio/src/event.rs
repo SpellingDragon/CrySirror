@@ -427,12 +427,83 @@ pub struct CommandClass {
     /// Fields in read order; the `u32 index` of `loadDataList` precedes them.
     pub fields: &'static [Field],
     /// The store class that implements this command's cycle. `None` means the 32
-    /// classes this copy ships carry no class of this command's name, so neither
-    /// its cycle nor whether `game.exe` implements it alone is established.
+    /// classes this copy ships carry no class of this command's name; the native
+    /// side is then either [`CommandClass::native`] or still unread.
     pub cycle: Option<&'static str>,
+    /// The cycle of a command whose script container is `null` in
+    /// `EventCommandManager._getEventCommandContainer`, measured in the native
+    /// event driver. `None` when the class is a script class or its native
+    /// cycle is not read.
+    pub native: Option<NativeCycle>,
     /// Set when only a prefix of the `load` was read: a record of this class then
     /// fails by name instead of being decoded half-way.
     pub unread: Option<&'static str>,
+}
+
+/// The EXE-side cycle of a command the store ships no class for.
+///
+/// `EventCommandManager._getEventCommandContainer` maps these types to `null`
+/// — "the event is not supported at the script level in a current version. The
+/// implementation of the event is done at the EXE side" — so their enter/move
+/// runs in `game.exe`, not in the `eventcommand\*.js` classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCycle {
+    /// `EventCommandType.VICTORYMAP` (`1401`, `0x579`), the class of `load`
+    /// `0x486B80` (three words at `+0xC`/`+0x10`/`+0x14`).
+    ///
+    /// The driver's enter arm (`0x40F19D..0x40F2B6`) stores the three words into
+    /// the session cells `+0x56FA4`/`+0x56FA8`/`+0x56FAC`, resets the event
+    /// message/scene state (`0x412600`), clears the map-object list's `+0xDC`
+    /// cells, sets `+0x4F1E0 = 0` and `+0x2B8 = 1`, and continues to the next
+    /// command in the same pass — the command takes no per-frame move and its
+    /// enter does not set the event's `PENDING` exit code (`0x411130` does not
+    /// list `0x579`), so `EventCommandManager.returnEnterCode` answers
+    /// `NOTENTER` after it.
+    VictoryMap,
+}
+
+/// What one native command did when it ran.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeEffect {
+    /// [`NativeCycle::VictoryMap`]: the three cells the command's record wrote.
+    VictoryMap {
+        /// The next map id (`+0x56FA4`).
+        next_map_id: u32,
+        /// The rest-save type (`+0x56FA8`).
+        rest_save_type: u32,
+        /// The map-victory display flag (`+0x56FAC`).
+        map_victory_displayable: u32,
+    },
+}
+
+impl NativeCycle {
+    /// What this command does when its one enter call runs.
+    ///
+    /// The record must carry the class's decoded words exactly; a record whose
+    /// word count differs cannot be one of this class's records and fails by
+    /// name instead of reading neighbouring fields.
+    pub fn effect(self, record: &CommandRecord) -> Result<NativeEffect> {
+        match self {
+            NativeCycle::VictoryMap => {
+                let words = record.words();
+                if words.len() != 3 {
+                    bail!(
+                        "srpgstudio event: the {} record at {:#x} carries {} word(s); the \
+                         class's `load` (0x486B80) reads three (+0xC/+0x10/+0x14), so the \
+                         record is not decoded and the command cannot run",
+                        record.class.class,
+                        record.offset,
+                        words.len()
+                    );
+                }
+                Ok(NativeEffect::VictoryMap {
+                    next_map_id: words[0],
+                    rest_save_type: words[1],
+                    map_victory_displayable: words[2],
+                })
+            }
+        }
+    }
 }
 
 /// The command classes whose `load` was read, in type order.
@@ -449,6 +520,7 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
         load: 0x486A60,
         fields: &[Field::Word, Field::Word, Field::Word, Field::Word, Field::Text],
         cycle: Some("MessageShowEventCommand"),
+        native: None,
         unread: None,
     },
     // Three words, no text (`0x486B80`). The store ships no `MessageErase`
@@ -459,6 +531,7 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
         load: 0x486B80,
         fields: &[Field::Word, Field::Word, Field::Word],
         cycle: None,
+        native: None,
         unread: None,
     },
     // Two words, three more when the tag reaches 0x40F (`+0x1C`, `+0x20`,
@@ -476,6 +549,7 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
             Field::Text,
         ],
         cycle: Some("MessageTeropEventCommand"),
+        native: None,
         unread: None,
     },
     // Two words, one more word when the tag reaches 0x40F, then one text
@@ -486,6 +560,7 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
         load: 0x486C50,
         fields: &[Field::Word, Field::Word, Field::GatedWord, Field::Text],
         cycle: Some("StillMessageEventCommand"),
+        native: None,
         unread: None,
     },
     // Four words, then one text (`0x486A60`).
@@ -495,6 +570,7 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
         load: 0x486A60,
         fields: &[Field::Word, Field::Word, Field::Word, Field::Word, Field::Text],
         cycle: Some("MessageScrollEventCommand"),
+        native: None,
         unread: None,
     },
     // Two words, then one text (`0x486AF0`).
@@ -504,6 +580,7 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
         load: 0x486AF0,
         fields: &[Field::Word, Field::Word, Field::Text],
         cycle: Some("MessageTitleEventCommand"),
+        native: None,
         unread: None,
     },
     // `0x486DC0` reads two words and then continues into the accessor set the
@@ -515,11 +592,26 @@ pub const COMMAND_CLASSES: &[CommandClass] = &[
         load: 0x486DC0,
         fields: &[Field::Word, Field::Word],
         cycle: Some("ChoiceShowEventCommand"),
+        native: None,
         unread: Some(
             "its `load` was read through two `u32` only; the accessor set of the unit body \
              (`isTwoLines`, `getMessage(i)`, `getIconResourceHandle(i)`, `getSelfSwitchId(i)`) \
              does not fix the remaining field order",
         ),
+    },
+    // Three words, no text (`0x486B80`, vtable `0x4E1DCC` of factory case
+    // `0x48642F`). `EventCommandType.VICTORYMAP` is `1401` (`0x579`) in
+    // `executive\executive-eventcommandmanager.js`, whose
+    // `_getEventCommandContainer` maps the type to `null`; the enter arm at
+    // `0x40F19D` runs the command in `game.exe` (see [`NativeCycle`]).
+    CommandClass {
+        id: 0x579,
+        class: "VictoryMap",
+        load: 0x486B80,
+        fields: &[Field::Word, Field::Word, Field::Word],
+        cycle: None,
+        native: Some(NativeCycle::VictoryMap),
+        unread: None,
     },
 ];
 
@@ -1404,52 +1496,91 @@ pub enum Frame {
         /// Move calls the command has taken so far.
         moves: u32,
     },
+    /// The current command is EXE-side (its script container is `null`) and ran
+    /// its native enter in this frame; the effect is the caller's to apply.
+    ///
+    /// The native driver runs such a command in the enter pass and continues to
+    /// the next command in the same pass, so the machine has already advanced
+    /// (or ended) when this frame is returned.
+    Native {
+        /// Record index of the command inside its list.
+        record: usize,
+        /// Command type the list was keyed by.
+        type_id: u32,
+        /// What the native body did.
+        effect: NativeEffect,
+    },
     /// No command is left: the list ended and the session has no event work.
     End,
 }
 
-/// The event machine: a decoded command list run one cycle call per frame.
-///
 /// The engine's frame order is one enter or one move call per command
 /// (`ScriptCall_Enter`/`ScriptCall_Move` are the engine's own hooks for it),
 /// with the command's class body answering and the next command starting at the
 /// boundary. The machine holds no clock and no randomness, so one list and one
 /// answer sequence always produce one frame trace.
+///
+/// A command the store ships no class for but whose native cycle was read
+/// ([`NativeCycle`]) runs in one [`Frame::Native`] step: its enter executes and
+/// the machine continues, because the native driver runs those commands in its
+/// own enter pass and gives them no per-frame move.
 #[derive(Debug)]
 pub struct Machine {
     commands: Vec<CommandRecord>,
     program: usize,
-    cycle: Option<Cycle>,
+    cycle: Option<Running>,
     frames: u64,
-    /// The record the machine stopped on because its class has no script cycle.
+    /// The record the machine stopped on because its class has no cycle.
     halted: Option<usize>,
+}
+
+/// The cycle behind the current command.
+#[derive(Debug)]
+enum Running {
+    /// A script class of the store, driven one call per frame.
+    Script(Cycle),
+    /// The EXE-side implementation, which executes in one enter step.
+    Native(NativeCycle),
+}
+
+/// The running cycle of one record, or `None` when neither side is read.
+fn running_of(record: &CommandRecord) -> Result<Option<Running>> {
+    match (record.class.cycle, record.class.native) {
+        (Some(name), _) => Ok(Some(Running::Script(Cycle::start(name)?))),
+        (None, Some(native)) => Ok(Some(Running::Native(native))),
+        (None, None) => Ok(None),
+    }
 }
 
 impl Machine {
     /// Start the machine on `list`, entering its first command.
     ///
-    /// Fails by name when the store ships no class for the command's cycle, so a
-    /// list of such commands never pretends to run.
+    /// Fails by name when neither the store ships a class for the command's
+    /// cycle nor the native cycle was read, so a list of such commands never
+    /// pretends to run.
     pub fn new(list: RecordList) -> Result<Machine> {
-        let Some(cycle_name) = list.class.cycle else {
+        if list.records.is_empty() {
+            return Ok(Machine {
+                commands: list.records,
+                program: 0,
+                cycle: None,
+                frames: 0,
+                halted: None,
+            });
+        }
+        let Some(running) = running_of(&list.records[0])? else {
             bail!(
-                "srpgstudio event: {} has no class among the {} event commands this copy ships, \
-                 so its cycle is not established (type {}); whether `game.exe` implements it \
-                 alone was not read",
+                "srpgstudio event: {} has no class among the {} event commands this copy ships \
+                 and no read native cycle, so its cycle is not established (type {})",
                 list.class.class,
                 EVENT_COMMANDS.len(),
                 list.type_id
             );
         };
-        let cycle = if list.records.is_empty() {
-            None
-        } else {
-            Some(Cycle::start(cycle_name)?)
-        };
         Ok(Machine {
             commands: list.records,
             program: 0,
-            cycle,
+            cycle: Some(running),
             frames: 0,
             halted: None,
         })
@@ -1458,11 +1589,10 @@ impl Machine {
     /// Start the machine on one page's tagged command list.
     ///
     /// Each record's class comes from its own type tag. A record whose class has
-    /// no script cycle does not stop the page from starting: the machine runs up
-    /// to it and reports it through [`Machine::halted`], because the engine
-    /// implements such a command alone and the port has no body for it. That
-    /// also holds for the first record, which then leaves the page with no
-    /// cycle and an immediate halt.
+    /// no cycle at all does not stop the page from starting: the machine runs up
+    /// to it and reports it through [`Machine::halted`]. That also holds for the
+    /// first record, which then leaves the page with no cycle and an immediate
+    /// halt.
     pub fn new_page(page: Page) -> Result<Machine> {
         let mut machine = Machine {
             commands: page.commands,
@@ -1471,12 +1601,11 @@ impl Machine {
             frames: 0,
             halted: None,
         };
-        match machine.commands.first() {
-            None => {}
-            Some(first) => match first.class.cycle {
-                Some(name) => machine.cycle = Some(Cycle::start(name)?),
+        if let Some(first) = machine.commands.first() {
+            match running_of(first)? {
+                Some(running) => machine.cycle = Some(running),
                 None => machine.halted = Some(0),
-            },
+            }
         }
         Ok(machine)
     }
@@ -1498,7 +1627,12 @@ impl Machine {
 
     /// The cycle method the current command is in.
     pub fn phase(&self) -> Phase {
-        self.cycle.as_ref().map_or(Phase::Done, Cycle::phase)
+        match self.cycle.as_ref() {
+            Some(Running::Script(cycle)) => cycle.phase(),
+            // The native body runs whole in its enter pass.
+            Some(Running::Native(_)) => Phase::Enter,
+            None => Phase::Done,
+        }
     }
 
     /// Whether the list ended.
@@ -1527,17 +1661,55 @@ impl Machine {
     ///   (`message_text` answers `None`), so the answer invents no effect.
     ///
     /// A finished machine keeps answering [`Frame::End`].
+    ///
+    /// A command whose script container is `null` but whose native cycle was read
+    /// ([`NativeCycle`]) runs in one [`Frame::Native`] step instead: its body
+    /// executes, the effect is returned, and the machine advances to the next
+    /// command in the same step, because the native driver gives such a command
+    /// no per-frame move.
     pub fn step(&mut self) -> Result<Frame> {
         let Some(record) = self.current() else {
             return Ok(Frame::End);
         };
-        let answer = match self.phase() {
-            Phase::Enter => Answer::Enter(true),
-            Phase::Move if record.type_id == MESSAGE_SHOW => Answer::Move(MOVE_CONTINUE),
-            Phase::Move => Answer::Move(MOVE_END),
-            Phase::Done => return Ok(Frame::End),
+        let native = match self.cycle.as_ref() {
+            Some(Running::Native(native)) => *native,
+            _ => {
+                let answer = match self.phase() {
+                    Phase::Enter => Answer::Enter(true),
+                    Phase::Move if record.type_id == MESSAGE_SHOW => Answer::Move(MOVE_CONTINUE),
+                    Phase::Move => Answer::Move(MOVE_END),
+                    Phase::Done => return Ok(Frame::End),
+                };
+                return self.frame(answer);
+            }
         };
-        self.frame(answer)
+        let record_index = self.program;
+        let effect = native.effect(&self.commands[record_index])?;
+        let type_id = self.commands[record_index].type_id;
+        self.frames += 1;
+        self.advance()?;
+        Ok(Frame::Native {
+            record: record_index,
+            type_id,
+            effect,
+        })
+    }
+
+    /// Move past the current command once its cycle ended or its native body
+    /// ran, and start the next record's cycle.
+    fn advance(&mut self) -> Result<()> {
+        self.program += 1;
+        self.cycle = match self.commands.get(self.program) {
+            None => None,
+            Some(next) => match running_of(next)? {
+                Some(running) => Some(running),
+                None => {
+                    self.halted = Some(self.program);
+                    None
+                }
+            },
+        };
+        Ok(())
     }
 
     /// The record whose view the event layer draws this frame.
@@ -1566,7 +1738,13 @@ impl Machine {
         let record = self.program;
         let type_id = self.commands[record].type_id;
         let (phase, moves) = {
-            let cycle = self.cycle.as_mut().expect("checked above");
+            let Some(Running::Script(cycle)) = self.cycle.as_mut() else {
+                bail!(
+                    "srpgstudio event: record {record} of the {}-command list is EXE-side and \
+                     takes no ScriptCall answer ({answer:?})",
+                    self.commands.len()
+                );
+            };
             let phase = cycle.phase();
             match (phase, answer) {
                 (Phase::Enter, Answer::Enter(entered)) => cycle.entered(entered)?,
@@ -1580,18 +1758,12 @@ impl Machine {
             (phase, cycle.moves())
         };
         self.frames += 1;
-        if self.cycle.as_ref().is_some_and(|cycle| cycle.phase() == Phase::Done) {
-            self.program += 1;
-            self.cycle = match self.commands.get(self.program) {
-                None => None,
-                Some(next) => match next.class.cycle {
-                    Some(name) => Some(Cycle::start(name)?),
-                    None => {
-                        self.halted = Some(self.program);
-                        None
-                    }
-                },
-            };
+        if self
+            .cycle
+            .as_ref()
+            .is_some_and(|cycle| matches!(cycle, Running::Script(cycle) if cycle.phase() == Phase::Done))
+        {
+            self.advance()?;
         }
         Ok(Frame::Ran {
             record,

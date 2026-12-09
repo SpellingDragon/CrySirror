@@ -345,9 +345,11 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
         "the walk lands on the section end"
     );
 
-    // The seven read classes are the ones with a declared field order.
+    // The eight read classes are the ones with a declared field order; the
+    // last one is the opening page's command class (0x579), read with the
+    // 0x486B80 three-word body.
     let ids: Vec<u32> = COMMAND_CLASSES.iter().map(|class| class.id).collect();
-    assert_eq!(ids, vec![0, 1, 2, 3, 100, 101, 103]);
+    assert_eq!(ids, vec![0, 1, 2, 3, 100, 101, 103, 1401]);
     assert_eq!(
         command_class(0)?.fields,
         &[Field::Word, Field::Word, Field::Word, Field::Word, Field::Text]
@@ -670,6 +672,7 @@ fn srpg_list_container_maps_class_before_execution() -> anyhow::Result<()> {
         .iter()
         .filter_map(|frame| match frame {
             Frame::Ran { type_id, .. } => Some(*type_id),
+            Frame::Native { type_id, .. } => Some(*type_id),
             Frame::End => None,
         })
         .collect();

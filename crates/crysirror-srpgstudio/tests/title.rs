@@ -1201,31 +1201,22 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // which the class object does not declare. A run that stopped
             // anywhere else did not reach the scene the newGame branch selects.
             anyhow::ensure!(
-                stop.contains("ScriptCall_Enter"),
-                "the stop is the BATTLESETUP entry, not a later frame: {first}"
+                stop.contains("ScriptCall_Draw"),
+                "the stop is the BATTLESETUP frame's Draw, not a later scene: {first}"
             );
-            // The fusion and metamorphoze getters answer the initializer's
-            // sentinels, the unit's and class objects' custom properties, the
-            // save manager's `setTemporaryInterruptionData` answers (this
-            // copy's `ScriptErrorTerminate=0` closes the native gate — a no-op
-            // either way), and the walk advances into
-            // `EventCommonArray.createArray`, whose second arm reads
-            // `session.getMapCommonEventList()`. That member is live natively
-            // (`0x43D5B0` -> slot `+0x1C` of the `0x45A960` array built from
-            // `[0x503270]+0xB0`); the port decodes the project block's list
-            // (3 records on this copy, none of the OPENING type the caller
-            // filters for), so the caller's loops run zero iterations and the
-            // entry proceeds to the start map's opening event list, whose
-            // class-0x1F4 elements the port prices and discards — its
-            // `getData` refuses by name instead of fabricating one.
+            // The walk answers every member on the entry chain — sentinel
+            // getters, custom properties, the save manager's checkpoint, the
+            // project block's measured map-common list and the opening event
+            // element/page — and the page's 0x579 (VICTORYMAP) command now
+            // starts the event machine, so `ScriptCall_Enter` COMPLETES. The
+            // scene then runs its first frame; its `ScriptCall_Draw` stops at
+            // the host member `root.drawFadeLight`, whose script argument has
+            // no VARIANT shape at the host boundary yet (a host_api surface,
+            // not an engine-semantics gap).
             anyhow::ensure!(
-                stop.contains(
-                    "session.getOpeningEventList.getData(0).startEvent"
-                ),
-                "the BATTLESETUP entry answers the sentinel getters, both custom \
-                 properties, the save manager's checkpoint member and the \
-                 map-common-event list's measured count, then answers the opening event list's element and page, and \
-                 stops at the page command class's cycle: {first}"
+                stop.contains("drawFadeLight"),
+                "the BATTLESETUP entry completes and the first frame's Draw \
+                 stops at the host member drawFadeLight: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1318,8 +1309,8 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     let first = stop.lines().next().unwrap_or("");
     println!("battle_setup_stop={first}");
     anyhow::ensure!(
-        stop.contains("ScriptCall_Enter"),
-        "the stop is the BATTLESETUP entry: {first}"
+        stop.contains("ScriptCall_Draw"),
+        "the stop is the BATTLESETUP frame's Draw: {first}"
     );
     // The size members and the map's empty custom object answer, so
     // `CurrentMap.prepareMap` finishes and `_completeSceneMemberData`
@@ -1364,30 +1355,34 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // array built from `[0x503270]+0xB0`); the port decodes the project list
     // (3 records, none OPENING — the caller's filter yields nothing), so the
     // entry proceeds to the start map's opening event list, whose class-0x1F4
-    // elements the port prices and discards; its `getData` refuses by name.
-    // The record the stop belongs to is pinned by the diagnostics below.
+    // The entry now completes: the opening page's command starts the event
+    // machine, and the first frame's Draw stops at the host member
+    // `root.drawFadeLight` (VARIANT-shaped arguments missing at the host
+    // boundary — a host_api surface, not an engine-semantics gap).
     anyhow::ensure!(
-        stop.contains(
-            "session.getOpeningEventList.getData(0).startEvent"
-        ),
-        "the BATTLESETUP entry answers the sentinel getters, both custom \
-         properties and the save manager's checkpoint member, then reaches the \
-         map-common-event list's measured-count read: {first}"
+        stop.contains("drawFadeLight"),
+        "the BATTLESETUP entry completes and the first frame's Draw stops \
+         at drawFadeLight: {first}"
     );
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
     println!("battle_setup_scene={}", diagnostics["scene"]);
     println!("battle_setup_installed_map={}", diagnostics["installed_map"]);
+    // The entry completes and the opening event starts, so the stack has
+    // advanced from BATTLESETUP into the event scene (0x0A).
+    println!("battle_setup_scene_command={}", diagnostics["scene_command"]);
     anyhow::ensure!(
         diagnostics["scene"].as_i64() == Some(i64::from(
-            crysirror_srpgstudio::scene::BATTLE_SETUP_SCENE
+            crysirror_srpgstudio::scene::EVENT_SCENE
         )),
-        "the driver left the scene stack on BATTLESETUP: {}",
+        "the driver left the scene stack on the opening event scene: {}",
         diagnostics["scene"]
     );
+    // The event scene's running command is the measured opening page command
+    // (type 0 on this copy's start event).
     anyhow::ensure!(
-        diagnostics["scene_command"].as_i64() == Some(-1),
-        "the pushed record runs no command (`ScriptCall_Enter`'s -1): {}",
+        diagnostics["scene_command"].as_i64() == Some(0),
+        "the pushed event record runs its measured opening command (type 0): {}",
         diagnostics["scene_command"]
     );
     let map = &diagnostics["installed_map"];
