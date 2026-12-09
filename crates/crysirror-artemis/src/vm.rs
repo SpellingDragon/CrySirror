@@ -1020,15 +1020,6 @@ struct DeferredText {
     container: String,
 }
 
-/// The uploaded sheet one layer draws, if any.
-fn layer_sprite_asset(layer: &Layer) -> Option<VfsPath> {
-    let node = layer.node.as_ref()?;
-    match &node.visual {
-        Visual::Sprite(sprite) => Some(sprite.asset.clone()),
-        _ => None,
-    }
-}
-
 /// One `var system="unixtime"` answer still on the host clock worker.
 ///
 /// The native body (0x17a88f) reads the CRT clock and writes the decimal
@@ -1663,6 +1654,12 @@ impl Machine {
     /// Boot configuration in force.
     pub fn boot_config(&self) -> &Boot {
         &self.boot
+    }
+
+    /// The mounted pack, shared with the client asset provider the adapter
+    /// mounts beside this machine.
+    pub fn pack(&self) -> &Arc<Pack> {
+        &self.pack
     }
 
     /// A Lua global of the running machine, for evidence and diagnostics.
@@ -2983,7 +2980,7 @@ impl Machine {
         candidates
     }
 
-    /// Opens one layer image entry, if the pack publishes it.
+    /// Resolves one layer image entry to the pack-relative name it carries.
     ///
     /// A miss is not a script error. The native handler (RVA 0x166f90) hands
     /// the name to the image manager and inserts the layer tree node
@@ -2994,16 +2991,11 @@ impl Machine {
     /// (`system/ui.asb:357`) and no volume carries such an entry, so the
     /// retail build runs this miss and the stream continues. The caller keeps
     /// the node image-less and names the miss.
-    fn open_layer_image(&self, file: &str) -> Result<Option<(String, Vec<u8>)>> {
+    fn open_layer_image(&self, file: &str) -> Result<Option<String>> {
         for candidate in Self::layer_image_candidates(file) {
-            if self.pack.resolve(&candidate).is_none() {
-                continue;
+            if self.pack.resolve(&candidate).is_some() {
+                return Ok(Some(candidate));
             }
-            let bytes = self
-                .pack
-                .open(&candidate)
-                .with_context(|| format!("tag `lyc` image `{candidate}`"))?;
-            return Ok(Some((candidate, bytes)));
         }
         Ok(None)
     }
@@ -3028,7 +3020,6 @@ impl Machine {
             }
         }
         let id = tag.required_attr("id")?.into_owned();
-        let previous_asset = self.replaced_layer_asset(&id);
         let handle = self.layer_handle(tag, &id)?;
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
         // The delivery harness reads content edges from named lines: the
@@ -3040,7 +3031,7 @@ impl Machine {
             "P2ALyc id={id} file={file}"
         );
         let z = self.layer_z(&id);
-        let Some((file, bytes)) = self.open_layer_image(&file)? else {
+        let Some(file) = self.open_layer_image(&file)? else {
             // The native node exists with an empty sheet: nothing is drawn,
             // and later `lyprop`/`lydel` still address the id. The miss keeps
             // its name in `image_misses` and in the engine log.
@@ -3070,25 +3061,27 @@ impl Machine {
                     text: MessageText::default(),
                 },
             );
-            if let Some(asset) = previous_asset {
-                self.release_layer_image(host, &asset)?;
-            }
             return Ok(());
         };
-        let uploaded = host
-            .upload_encoded_image(self.client, handle, &file, &bytes)
+        // The native layer draws the entry at its decoded extent. The sheet is
+        // the pack entry the adapter mounted as the client asset provider, so
+        // the sprite names that path and no per-frame copy exists.
+        let [width, height] = host
+            .image_metadata(self.client)
+            .and_then(|metadata| metadata.size(&file))
             .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
-        let uploaded_relative = uploaded.path.relative().to_owned();
+        let asset = VfsPath::new(Mount::Asset, &file)
+            .with_context(|| format!("{}: tag `lyc` image `{file}`", tag.origin()))?;
         let bounds = Rect {
             x: 0,
             y: 0,
-            width: uploaded.size[0],
-            height: uploaded.size[1],
+            width,
+            height,
         };
         let node = VisualNode {
             z,
             visual: Visual::Sprite(Sprite {
-                asset: uploaded.path,
+                asset,
                 bounds,
                 tint: Color([255, 255, 255, 255]),
             }),
@@ -3106,34 +3099,6 @@ impl Machine {
         );
         host.submit(self.client, &[Command::PutVisual { id: handle, node }])
             .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
-        if let Some(asset) = previous_asset {
-            if asset.relative() != uploaded_relative {
-                self.release_layer_image(host, &asset)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The uploaded sheet the layer behind `id` currently draws.
-    fn replaced_layer_asset(&self, id: &str) -> Option<VfsPath> {
-        self.layers
-            .get(id)
-            .or_else(|| self.layers.get(&self.node_key(id)))
-            .and_then(layer_sprite_asset)
-    }
-
-    /// Drops one layer's uploaded sheet.
-    ///
-    /// The runtime mints an upload path per (scene handle, content), and two
-    /// live layers never share a handle (`layer_handle` guards the
-    /// collision), so the released path belongs to this layer alone. The
-    /// shared image store keeps a client's texture until the path is
-    /// released and the GPU cache is bounded (256 MiB), so a sheet a `lydel`
-    /// dropped — or a `lyc` replaced — must be released or a boot that
-    /// streams backgrounds exhausts the cache.
-    fn release_layer_image(&self, host: &mut dyn HostServices, asset: &VfsPath) -> Result<()> {
-        host.release_image_resource(self.client, asset.relative())
-            .with_context(|| format!("release image `{}`", asset.relative()))?;
         Ok(())
     }
 
@@ -4012,9 +3977,6 @@ impl Machine {
         self.layer_aliases.retain(|_, target| *target != key);
         host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
             .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
-        if let Some(asset) = layer_sprite_asset(&layer) {
-            self.release_layer_image(host, &asset)?;
-        }
         Ok(())
     }
 

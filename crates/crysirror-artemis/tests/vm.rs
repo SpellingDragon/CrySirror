@@ -23,7 +23,7 @@ use crysirror_core::service::{
     AudioPreparation, AudioPreparePhase, AudioRequest, AudioResourceHandle,
     AudioResourcePreparation, CivilTime, CivilTimeQuery, CivilTimeState, ClientStorage,
     EncodedAudio, FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSource,
-    FontLoadSpec, FontLoadState, HostServices, UploadedImage,
+    FontLoadSpec, FontLoadState, HostServices, ImageMetadata,
 };
 use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
@@ -197,6 +197,22 @@ impl ImageProcess for TestImage {
     }
 }
 
+/// The shared image metadata the `lyc` layer asks for its sheet size.
+///
+/// A pack entry is an ordinary asset once the adapter mounts the provider, so
+/// the adapter names it and the host answers the decoded extent; the fixture
+/// answers the same `64x32` every sheet previously uploaded with.
+struct TestMetadata {
+    log: Log,
+}
+
+impl ImageMetadata for TestMetadata {
+    fn size(&self, asset: &str) -> crysirror_core::Result<[u32; 2]> {
+        self.log.record(&format!("image_metadata.name:{asset}"));
+        Ok([64, 32])
+    }
+}
+
 /// The synthetic font worker's published faces.
 ///
 /// `begin` allocates one job id and remembers its binding name; `status`
@@ -345,6 +361,14 @@ impl HostServices for Host {
                     if let Command::PutVisual { node, .. } = command {
                         match &node.visual {
                             crysirror_core::state::Visual::Sprite(sprite) => {
+                                self.log.record(&format!(
+                                    "submit.PutVisual.asset:{}",
+                                    sprite.asset.relative()
+                                ));
+                                self.log.record(&format!(
+                                    "submit.PutVisual.size:{}x{}",
+                                    sprite.bounds.width, sprite.bounds.height
+                                ));
                                 self.log
                                     .record(&format!("submit.PutVisual.tint:{:?}", sprite.tint));
                             }
@@ -398,22 +422,15 @@ impl HostServices for Host {
         }))
     }
 
-    fn upload_encoded_image(
+    fn image_metadata(
         &mut self,
         client: ClientId,
-        id: u32,
-        name: &str,
-        bytes: &[u8],
-    ) -> crysirror_core::Result<UploadedImage> {
+    ) -> crysirror_core::Result<Arc<dyn ImageMetadata>> {
         assert_eq!(client, CLIENT);
-        self.log.record("upload_encoded_image");
-        self.log.record(&format!("upload_encoded_image.name:{name}"));
-        assert!(!bytes.is_empty());
-        Ok(UploadedImage {
-            path: VfsPath::new(Mount::Asset, &format!("artemis/upload/{id}"))?,
-            size: [64, 32],
-            opaque: false,
-        })
+        self.log.record("image_metadata");
+        Ok(Arc::new(TestMetadata {
+            log: self.log.clone(),
+        }))
     }
 
     fn begin_canvas_image(&mut self, _: ClientId, canvas: u32) -> crysirror_core::Result<ImageJob> {
@@ -523,11 +540,6 @@ impl HostServices for Host {
             }
             other => self.log.record(&format!("submit_audio.{other:?}")),
         }
-        Ok(())
-    }
-
-    fn release_image_resource(&mut self, _: ClientId, path: &str) -> crysirror_core::Result<()> {
-        self.log.record(&format!("release_image_resource.name:{path}"));
         Ok(())
     }
 
@@ -1727,7 +1739,7 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
 
     // Every handled capability family reached its shared service.
     for call in [
-        "upload_encoded_image",
+        "image_metadata",
         "submit.PutVisual",
         "begin_encoded_audio_resource",
         "audio_playing",
@@ -1743,9 +1755,16 @@ fn test_vm_handled_tags_dispatch_to_host_services() {
             host.log.calls()
         );
     }
+    // The layer names the pack entry itself, sized by the shared metadata:
+    // the explicit-extension name survived and no per-frame copy was made.
     assert!(
-        host.log.contains("upload_encoded_image.name:bg/sky.png"),
+        host.log.contains("submit.PutVisual.asset:bg/sky.png"),
         "the explicit-extension image kept its name: {:?}",
+        host.log.calls()
+    );
+    assert!(
+        host.log.contains("submit.PutVisual.size:64x32"),
+        "the sheet bounds came from the shared metadata: {:?}",
         host.log.calls()
     );
 
@@ -1939,13 +1958,15 @@ fn test_vm_audio_fade_before_the_voice_waits_for_the_play() {
     );
 }
 
-/// A dropped layer releases its uploaded sheet: the runtime mints one path
-/// per (handle, content), the shared store keeps it until release, and the
-/// GPU cache is bounded at 256 MiB — a streamed boot that never released
-/// would exhaust it (the device run failed exactly that way).
+/// A plain `lyc` publishes no image copy at all: the sheet is the mounted
+/// pack entry, so the layer names the pack path and submits its decoded size.
+///
+/// The device run exhausted the bounded image store because every transient
+/// tachie frame was uploaded (GPU texture, resident lease and encoded bytes);
+/// nothing here creates such a copy, so nothing exists to release on `lydel`.
 #[test]
-fn test_vm_layers_release_their_sheet_on_drop() {
-    // One layer: dropping it releases its sheet exactly once.
+fn test_vm_lyc_submits_the_pack_entry_without_an_upload() {
+    // One layer: the asset is the pack path, sized by the shared metadata.
     let (_dir, mut machine) = boot_image_machine(
         "*first\n\
          [lyc id=\"a\" file=\"bg/sky.png\"]\n\
@@ -1957,17 +1978,26 @@ fn test_vm_layers_release_their_sheet_on_drop() {
         machine.step(&mut host, Default::default(), 64).unwrap();
     }
     let calls = host.log.calls();
-    assert_eq!(
+    assert!(
         calls
             .iter()
-            .filter(|call| call.starts_with("release_image_resource"))
-            .count(),
-        1,
-        "one drop releases one sheet: {calls:?}"
+            .any(|call| call == "submit.PutVisual.asset:bg/sky.png"),
+        "the layer did not name the pack entry: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "submit.PutVisual.size:64x32"),
+        "the layer did not take its size from the shared metadata: {calls:?}"
+    );
+    // `lydel` removes the node; there is no copy to retire.
+    assert!(
+        calls.iter().any(|call| call == "submit.RemoveVisual"),
+        "the drop never reached the scene: {calls:?}"
     );
 
-    // Two layers over the same file keep distinct sheets (per-handle paths);
-    // each drop releases its own.
+    // Two layers over the same entry map to the same pack path; neither
+    // publishes its own copy.
     let (_dir, mut machine) = boot_image_machine(
         "*first\n\
          [lyc id=\"a\" file=\"bg/sky.png\"]\n\
@@ -1984,27 +2014,10 @@ fn test_vm_layers_release_their_sheet_on_drop() {
     assert_eq!(
         calls
             .iter()
-            .filter(|call| call.starts_with("release_image_resource"))
+            .filter(|call| *call == "submit.PutVisual.asset:bg/sky.png")
             .count(),
         2,
-        "each dropped layer releases its own sheet: {calls:?}"
-    );
-
-    // A same-content re-upload keeps the path; a different sheet releases the
-    // replaced one.
-    let (_dir, mut machine) = boot_image_machine(
-        "*first\n\
-         [lyc id=\"a\" file=\"bg/sky.png\"]\n\
-         [stop]\n",
-    );
-    let mut host = ticking_host(16);
-    for _ in 0..3 {
-        machine.step(&mut host, Default::default(), 64).unwrap();
-    }
-    let calls = host.log.calls();
-    assert!(
-        !calls.iter().any(|call| call.starts_with("release_image_resource")),
-        "a drawn sheet is not released: {calls:?}"
+        "each layer names the same pack entry: {calls:?}"
     );
 }
 
@@ -3746,10 +3759,10 @@ fn artemis_lyc_missing_image_keeps_the_native_empty_node() {
         "diagnostics lost the named miss: {diag}"
     );
 
-    // The platform extension still resolves (`rule_ext` `.png`), and the hit
-    // adds no miss.
+    // The platform extension still resolves (`rule_ext` `.png`), the hit
+    // names the pack entry as its asset, and the miss still adds no miss.
     assert!(
-        host.log.contains("upload_encoded_image.name:image/bg/bg99b.png"),
+        host.log.contains("submit.PutVisual.asset:image/bg/bg99b.png"),
         "{:?}",
         host.log.calls()
     );
@@ -7316,14 +7329,14 @@ fn test_real_boot_title_button_answers_a_pointer() {
         );
     }
 
-    // What the walk drew: every uploaded image the pack answered and every
-    // text run the message containers published. The ADV chain after
-    // `main:205` runs `tags.fg` -> `e:include` -> `lyc2`, so a sprite upload
-    // here is the content chain reaching a drawable layer.
+    // What the walk drew: every pack entry a sprite named and every text run
+    // the message containers published. The ADV chain after `main:205` runs
+    // `tags.fg` -> `e:include` -> `lyc2`, so a sprite here is the content
+    // chain reaching a drawable layer.
     let calls = host.log.calls();
     let uploads: Vec<&str> = calls
         .iter()
-        .filter_map(|call| call.strip_prefix("upload_encoded_image.name:"))
+        .filter_map(|call| call.strip_prefix("submit.PutVisual.asset:"))
         .collect();
     let texts: Vec<&str> = calls
         .iter()
@@ -7483,7 +7496,7 @@ fn scratch_real_boot_click2_enter() {
             .filter(|c| c.starts_with("submit.PutVisual.text:")).collect();
         let now_texts = text_count(&host.log);
         let uploads: Vec<&str> = calls[before_uploads..].iter()
-            .filter_map(|c| c.strip_prefix("upload_encoded_image.name:")).collect();
+            .filter_map(|c| c.strip_prefix("submit.PutVisual.asset:")).collect();
         let last_text = texts.last().map(|c| c.trim_start_matches("submit.PutVisual.text:").split('|').next().unwrap_or("")).unwrap_or("");
         let last_text: String = last_text.chars().take(24).collect();
         println!("scratch_enter={presses}:{label}:{items}:{stop}:texts={now_texts}(+{}):new_text={last_text:?}:uploads={uploads:?}",

@@ -101,9 +101,10 @@ fields are `SATD-artemis-tween-easing`.
 
 **Detail.** `lyc` reads exactly the six native literals of its handler (RVA
 0x166f90) — `file` 0x7d8a68, `width` 0x7d8014, `height` 0x7d801c, `color`
-0x7d8120, `mask` 0x7dea5c and `id` 0x7de38c — and publishes the pack image
-through `upload_encoded_image` before submitting a `PutVisual` at the image
-size; `lydel` submits `RemoveVisual`. `width`/`height`/`color`/`mask` fail by
+0x7d8120, `mask` 0x7dea5c and `id` 0x7de38c — and publishes the pack as the
+client asset provider at mount; each `lyc` submits a `PutVisual` naming the
+pack entry, sized by the shared image metadata; `lydel` submits `RemoveVisual`.
+`width`/`height`/`color`/`mask` fail by
 name until a shared solid-colour or masked layer mapping exists; `path` is not
 a `lyc` field (the framework composes `path..file` in Lua,
 `system/adv/image.lua:29,41`) and is refused like any unknown attribute; magic
@@ -1418,8 +1419,8 @@ adapter's model of a node that owns its record, not a separately observed
 field.
 
 **Remaining work.** Locate the sampler/draw path and publish the frame through
-the shared visual capabilities (`upload_encoded_image` plus a `PutVisual` per
-frame), with the `clip` rect applied as the layer's sheet. That also decides
+the shared visual capabilities (a `PutVisual` per frame naming the pack
+entry), with the `clip` rect applied as the layer's sheet. That also decides
 whether the timeline really belongs to the layer node.
 
 **Closure evidence.** A retail frame where a timeline id advances and the drawn

@@ -29,9 +29,9 @@ pub enum Route {
     /// `e:var`, `chgmsg`'s container selection); Lua execution goes through
     /// shared `crysirror-lua`.
     Control,
-    /// Retained layer state plus shared scene commands: encoded pack images
-    /// are published with `upload_encoded_image` and the layer is submitted
-    /// with `HostServices::submit`.
+    /// Retained layer state plus shared scene commands: the mounted pack is
+    /// published with `mount_asset_provider` and the layer is submitted with
+    /// `HostServices::submit`, naming the pack entry as its asset.
     Layer,
     /// The capture family: `begin_canvas_image` / `begin_canvas_region_image`
     /// / `begin_layer_prefix_image` / `begin_layer_prefix_image_over` /
@@ -105,7 +105,7 @@ impl Route {
     pub const fn capability(self) -> &'static str {
         match self {
             Route::Control => "adapter control flow over shared crysirror-lua",
-            Route::Layer => "upload_encoded_image + HostServices::submit scene commands",
+            Route::Layer => "mount_asset_provider (pack entries) + HostServices::submit scene commands",
             Route::Capture => "begin_canvas_image / begin_layer_prefix_image / begin_frame_capture family",
             Route::Audio => "begin_audio_resource / begin_encoded_audio_resource + audio_playing / audio_info + SetPan",
             Route::Text => "font_library / text_measurement",
