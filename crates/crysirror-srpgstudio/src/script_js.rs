@@ -2117,11 +2117,18 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
 /// They are the two session words the battle-setup entry stores by value
 /// (`scene\scene-battlesetup.js:111`, `singleton\singleton-currentmap.js:170`),
 /// so the values live in [`SESSION_SCALARS`] rather than in a guess.
+///
+/// `events` is the project block's map-common-event list
+/// ([`crate::map_list::decode_project_events`]); `getMapCommonEventList`
+/// answers its measured count and the type-9 block cells of each walked
+/// element. With no decode the member keeps its named refusal.
 pub fn game_session(
     installed: Option<&crate::map_list::MapRecord>,
+    events: Option<&crate::map_list::ProjectEvents>,
     ctx: &mut Context,
 ) -> Result<JsValue> {
     INSTALLED_MAP.with(|slot| *slot.borrow_mut() = installed.cloned());
+    PROJECT_EVENTS.with(|slot| *slot.borrow_mut() = events.cloned());
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let simulator = FunctionObjectBuilder::new(
         ctx.realm(),
@@ -2565,45 +2572,227 @@ fn session_list(
 ///   (`0x45AA4C..0x45AA5D`).
 ///
 /// The answer is therefore the project block's map-common-event list, not a
-/// map-record cell. The port's project decode ([`crate::project`]) starts at
-/// the config block (`+0x2D8`); the `+0xB0` list has no measured count, so the
-/// list object's `getCount`/`getData` refuse by name instead of answering a
-/// fabricated empty list (the stock caller would otherwise walk it).
+/// map-record cell. [`crate::map_list::decode_project_events`] follows the
+/// project loader's cursor from the map list's end through the two class-`0x384`
+/// name lists and the class-`0x385` list to the `+0xB0` count word, so this
+/// member answers the measured count and, per element, the type-9 block's
+/// `getEventType()`/`isFirst()` cells — the two fields `EventCommonArray.createArray`
+/// filters on (`utility\utility-event.js:21`/`:22`). Everything else on the
+/// element keeps a named refusal; a copy whose section was not decoded keeps
+/// the previous refusal naming the `+0xB0` source.
 fn session_map_common_event_list(
     _this: &JsValue,
     _args: &[JsValue],
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
+    let events = PROJECT_EVENTS.with(|slot| slot.borrow().clone());
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    for member in ["getCount", "getData"] {
-        let method = FunctionObjectBuilder::new(
+    let count = match &events {
+        Some(events) => FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                session_project_list_count,
+                JsValue::from(f64::from(events.count)),
+            ),
+        ),
+        None => FunctionObjectBuilder::new(
             ctx.realm(),
             NativeFunction::from_copy_closure_with_captures(
                 session_project_list_member,
-                JsValue::from(JsString::from(member)),
+                JsValue::from(JsString::from("getCount")),
+            ),
+        ),
+    }
+    .name(JsString::from("getCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCount"), count, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: game session.getMapCommonEventList.getCount: {error}"
+            ))
+        })?;
+    let data = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            session_project_list_data,
+            JsValue::from(events.is_some()),
+        ),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getData"), data, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: game session.getMapCommonEventList.getData: {error}"
+            ))
+        })?;
+    Ok(declared_object(object, game_session_list_get, ctx))
+}
+
+thread_local! {
+    /// The project block's map-common-event list, published by [`game_session`]
+    /// so the `getMapCommonEventList` members answer the decoded count and
+    /// elements.
+    static PROJECT_EVENTS: RefCell<Option<crate::map_list::ProjectEvents>> =
+        const { RefCell::new(None) };
+}
+
+/// `getMapCommonEventList().getCount()`: the list's measured count.
+fn session_project_list_count(
+    _this: &JsValue,
+    _args: &[JsValue],
+    count: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    Ok(JsValue::from(count.to_number(ctx)?))
+}
+
+/// `getMapCommonEventList().getData(i)`: one map-common event object.
+///
+/// The wrapper is the `0x14`-byte object the per-element binder `0x48A290`
+/// hangs on the record's `+0x68` (vtable `0x4DD930`); `[wrapper+4]` is the
+/// `0x1F4` record. The stock caller reads `getCommonEventInfo()` only, whose
+/// answer is the type-9 block wrapper (`0x4DF9D0` over the record's `+0x44`,
+/// `0x48A622..0x48A657`): `getEventType` reads `[block+0]` (`0x4317C0`) and
+/// `isFirst` tests `[block+4]` (`0x435A10`). Every other member refuses by name
+/// through the object's `get` trap. An index past the count is the native
+/// `getData` miss (`0x438AC0` writes a null out-parameter).
+fn session_project_list_data(
+    _this: &JsValue,
+    args: &[JsValue],
+    decoded: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let index = args
+        .first()
+        .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+    if decoded.to_boolean() {
+        let events = PROJECT_EVENTS.with(|slot| slot.borrow().clone());
+        let Some(events) = events else {
+            return Err(js_err(
+                "srpgstudio: game session.getMapCommonEventList.getData: the project list was \
+                 published without its decode (SATD-srpgstudio-map-list)"
+                    .to_string(),
+            ));
+        };
+        if index < 0 || index >= i64::from(events.count) {
+            return Ok(JsValue::null());
+        }
+        return project_event(events.record_at(index as usize), index, &events, ctx);
+    }
+    session_project_list_member(
+        &JsValue::undefined(),
+        args,
+        &JsValue::from(JsString::from("getData")),
+        ctx,
+    )
+}
+
+/// One map-common event of the project list: the event object the stock caller
+/// filters, or the element's named refusal.
+fn project_event(
+    record: Option<&crate::map_list::CommonEvent>,
+    index: i64,
+    events: &crate::map_list::ProjectEvents,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let Some(record) = record else {
+        return Err(js_err(format!(
+            "srpgstudio: game session.getMapCommonEventList.getData({index}): the list declares \
+             {} record(s) but the walk finished {}: {} (SATD-srpgstudio-map-list)",
+            events.count,
+            events.records.len(),
+            events
+                .stop
+                .as_deref()
+                .unwrap_or("the walk finished fewer records")
+        )));
+    };
+    let Some(info) = record.info else {
+        return Err(js_err(format!(
+            "srpgstudio: game session.getMapCommonEventList.getData({index}): the element (list \
+             index {}) carries event type {:#x}, which has no type-9 map-common block; \
+             getCommonEventInfo is not defined for it (SATD-srpgstudio-map-list)",
+            record.index, record.kind
+        )));
+    };
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let common = JsObject::with_object_proto(ctx.intrinsics());
+    for (name, value) in [
+        ("getEventType", JsValue::from(f64::from(info[0]))),
+        ("isFirst", JsValue::from(info[1] != 0)),
+    ] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, answer, _ctx| Ok(answer.clone()),
+                value,
             ),
         )
-        .name(JsString::from(member))
-        .length(if member == "getData" { 1 } else { 0 })
+        .name(JsString::from(name))
+        .length(0)
         .build();
-        object
-            .set(JsString::from(member), method, false, ctx)
+        common
+            .set(JsString::from(name), method, false, ctx)
             .map_err(|error| {
                 js_err(format!(
-                    "srpgstudio: game session.getMapCommonEventList.{member}: {error}"
+                    "srpgstudio: game session.getMapCommonEventList.getData({index})\
+                     .getCommonEventInfo().{name}: {error}"
                 ))
             })?;
     }
-    Ok(object.into())
+    let common = declared_object(common, session_common_event_info_get, ctx);
+    let info_member = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, answer, _ctx| Ok(answer.clone()),
+            common,
+        ),
+    )
+    .name(JsString::from("getCommonEventInfo"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getCommonEventInfo"), info_member, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: game session.getMapCommonEventList.getData({index})\
+                 .getCommonEventInfo: {error}"
+            ))
+        })?;
+    Ok(declared_object(object, session_project_event_get, ctx))
 }
 
-/// The `getCount`/`getData` refusal of the map-common-event list.
+/// The `get` trap of one map-common event object: only `getCommonEventInfo`
+/// answers; the rest of `IScriptEvent` is not decoded for these elements.
+fn session_project_event_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("map common event", args, ctx)
+}
+
+/// The `get` trap of `getCommonEventInfo()`'s answer.
+fn session_common_event_info_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptCommonEventInfo", args, ctx)
+}
+
+/// The `getCount`/`getData` refusal of the map-common-event list, for a copy
+/// whose data section was not decoded.
 ///
 /// The list is the project block's `+0xB0` list wrapper (`0x459550` over the
-/// `[0x503270]+0xB0` native list, slot `+0x1C` of the `0x45A960` array). The
-/// port does not decode that table, and an empty answer would let
-/// `EventCommonArray.createArray` continue as if this copy defined no map
-/// common events.
+/// `[0x503270]+0xB0` native list, slot `+0x1C` of the `0x45A960` array). An
+/// empty answer would let `EventCommonArray.createArray` continue as if this
+/// copy defined no map common events.
 fn session_project_list_member(
     _this: &JsValue,
     _args: &[JsValue],

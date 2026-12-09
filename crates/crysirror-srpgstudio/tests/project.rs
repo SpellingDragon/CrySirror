@@ -417,6 +417,100 @@ fn map_record_digest(records: &[crysirror_srpgstudio::map_list::MapRecord]) -> u
     hash
 }
 
+/// The project block's map-common-event list is addressed the way the project
+/// loader reads it: from the map list's end (`0xB91FEE`) through the two
+/// class-`0x384` name lists and the class-`0x385` list to the `+0xB0` count
+/// word. The count and each element's type-9 block are pinned; a stop would
+/// have to name the construct it stopped at and carry its debt id.
+#[test]
+fn srpg_map_common_events_real_copy_measure_the_project_list() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        println!("skipped: SRPG_CENSUS_GAME is not set (retail map-common events)");
+        return Ok(());
+    };
+    let section = retail_section(&PathBuf::from(dir))?;
+    let events = crysirror_srpgstudio::map_list::decode_project_events(&section, 0x524)?;
+    println!("events_start={:#x}", events.start);
+    println!("events_prefix_384={:?}", events.prefix_384);
+    println!("events_prefix_385={:?}", events.prefix_385);
+    println!("events_at={:#x}", events.at);
+    println!("events_count={}", events.count);
+    println!("events_walked={}", events.records.len());
+    for (ordinal, record) in events.records.iter().enumerate() {
+        println!(
+            "events_record={} index={} kind={} info={:?}",
+            ordinal + 1,
+            record.index,
+            record.kind,
+            record.info
+        );
+    }
+    println!("events_stop_at={:#x}", events.stop_at);
+    println!(
+        "events_stop={}",
+        events.stop.clone().unwrap_or_else(|| "-".to_string())
+    );
+    anyhow::ensure!(
+        events.start == 0xB91FEE,
+        "the list starts where the map list ends: {:#x}",
+        events.start
+    );
+    anyhow::ensure!(
+        events.prefix_384 == [17, 3],
+        "the two 0x384 lists carry 17 and 3 records: {:?}",
+        events.prefix_384
+    );
+    anyhow::ensure!(
+        events.prefix_385 == Some(3),
+        "the 0x385 list carries 3 records: {:?}",
+        events.prefix_385
+    );
+    anyhow::ensure!(
+        events.at == 0xB940FA,
+        "the count word sits at the measured offset: {:#x}",
+        events.at
+    );
+    anyhow::ensure!(events.count == 3, "the list declares 3 records");
+    anyhow::ensure!(
+        events.stop.is_none(),
+        "the walk stops at {:#x}: {}",
+        events.stop_at,
+        events.stop.as_deref().unwrap_or("-")
+    );
+    anyhow::ensure!(
+        events.records.len() == events.count as usize,
+        "the walk finishes {} of {} records",
+        events.records.len(),
+        events.count
+    );
+    // The three elements and the two cells `EventCommonArray.createArray`
+    // filters on: element 1 is an `AUTO` (1) event with `isFirst` clear, and
+    // elements 2/3 are `ENDING` (5) events with `isFirst` set — none is the
+    // `OPENING` (4) type the battle-setup caller passes, so the filter yields
+    // no event and the caller's loops run zero iterations.
+    let measured: [(u32, u32, bool); 3] = [(1, 1, false), (2, 5, true), (0, 5, true)];
+    for (record, (index, kind, first)) in events.records.iter().zip(measured) {
+        anyhow::ensure!(
+            record.index == index,
+            "the element's list index: {} vs {index}",
+            record.index
+        );
+        anyhow::ensure!(record.kind == 9, "the element is a type-9 event");
+        let info = record.info.expect("the type-9 block is read");
+        anyhow::ensure!(
+            info[0] == kind && (info[1] != 0) == first,
+            "the element's block: {:?} vs type {kind} first {first}",
+            info
+        );
+    }
+    anyhow::ensure!(
+        events.stop_at == 0xB965D2,
+        "the three records end at the measured offset: {:#x}",
+        events.stop_at
+    );
+    Ok(())
+}
+
 /// The retail map list is addressed at the section's hand-off cursor and walks
 /// all 169 records: every record's index, size, `+0x28` count, name and end
 /// offset is the one the independent Python walk measures, the first record

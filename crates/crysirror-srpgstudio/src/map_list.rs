@@ -95,6 +95,19 @@
 //! and the six sub-list counts. The bodies it walks — the placement records,
 //! events, pages and commands — are priced and discarded, so no sub-list
 //! element is addressable yet; that is what the remaining debt id covers.
+//!
+//! # The project's map-common-event list
+//!
+//! The same sub-loader `0x494CE0` reads the project block's `+0xB0` list right
+//! after the map list: two class-`0x384` name lists (`+0xA4`/`+0xA8`), one
+//! class-`0x385` list (`+0xAC`, tag `>= 0x4FE`) and the class-`0x1F4` list at
+//! `+0xB0` (tag `>= 0x3F9`, `0x494D5D`). That list is the one
+//! `session.getMapCommonEventList` answers (`[0x503270]+0xB0` through the
+//! `0x45A960` slot array's `+0x1C`, `0x45AA4C..0x45AA5D`).
+//! [`decode_project_events`] follows the loader's cursor from the map list's end
+//! through the three prefix lists ([`list_384`], [`list_385`]) and keeps each
+//! element's type word and type-9 block, whose word 0 is
+//! `getCommonEventInfo().getEventType()` and word 1 `isFirst()`.
 
 use anyhow::{Context, Result, bail};
 
@@ -609,6 +622,203 @@ pub fn decode(section: &DataSection, tag: u32) -> Result<MapList> {
     })
 }
 
+/// One element of the project block's map-common-event list (`project+0xB0`,
+/// class `0x1F4`), as the project loader's cursor reaches it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommonEvent {
+    /// The list index `0x48F120` writes to the record's `+8`.
+    pub index: u32,
+    /// The record's type word (`+0x20`, the first `u32` the loader reads).
+    pub kind: u32,
+    /// The seven-word type-9 block at `+0x44` for a map-common event: word 0
+    /// is `getCommonEventInfo().getEventType()` and word 1 `isFirst()`.
+    pub info: Option<[u32; 7]>,
+}
+
+/// The project block's map-common-event list (`project+0xB0`, class `0x1F4`).
+///
+/// The list is not the map block's: the project sub-loader `0x494CE0` reads it
+/// after the map list and three name lists, in cursor order
+/// (`0x494CF8..0x494D67`):
+///
+/// ```text
+/// [0x494D04] 0x384 list  → project +0xA4
+/// [0x494D13] 0x384 list  → project +0xA8
+/// [0x494D38] 0x385 list  → project +0xAC   (tag >= 0x4FE)
+/// [0x494D5D] 0x1F4 list  → project +0xB0   (tag >= 0x3F9)
+/// ```
+///
+/// `[0x503270]+0xB0` is the list `0x45A960` wraps at slot `+0x1C` of the
+/// `0x274`-byte array (`0x45AA4C..0x45AA5D`), which
+/// `session.getMapCommonEventList` answers (`[[session+0x56F88]+0]+0x1C`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectEvents {
+    /// Where the map list ends and the three prefix lists begin.
+    pub start: usize,
+    /// Record counts of the two class-`0x384` lists, in loader order.
+    pub prefix_384: [u32; 2],
+    /// The class-`0x385` list's record count; `None` below the `0x4FE` gate,
+    /// where the native builds an empty container and reads nothing.
+    pub prefix_385: Option<u32>,
+    /// Offset of the map-common-event list's count word (`0x494D5D`).
+    pub at: usize,
+    /// The declared record count.
+    pub count: u32,
+    /// The elements whose walk finished.
+    pub records: Vec<CommonEvent>,
+    /// Why the walk stopped before [`Self::count`], when it did.
+    pub stop: Option<String>,
+    /// The offset the walk stopped at.
+    pub stop_at: usize,
+}
+
+impl ProjectEvents {
+    /// The element at `index`, among the ones the walk finished.
+    pub fn record_at(&self, index: usize) -> Option<&CommonEvent> {
+        self.records.get(index)
+    }
+
+    /// Whether the walk reached every declared record.
+    pub fn complete(&self) -> bool {
+        self.stop.is_none() && self.records.len() == self.count as usize
+    }
+}
+
+/// Walk the project block from the map list's end to its map-common-event
+/// list (`0x494CE0`, `0x494D04..0x494D67`), keeping each element's head.
+///
+/// The project loader reads the section in one cursor order, so the list is
+/// addressed the same way: the map list walk must finish, then the three prefix
+/// lists are walked with their own grammars ([`list_384`], [`list_385`]) before
+/// the count word. A copy below the `0x3F9` gate builds the empty container
+/// (`0x45D7C0(0x1F4)`) and reads no count, which is the native empty list, not
+/// a fabricated one.
+pub fn decode_project_events(section: &DataSection, tag: u32) -> Result<ProjectEvents> {
+    let maps = decode(section, tag)?;
+    if !maps.complete() {
+        bail!(
+            "the project block's map-common-event list sits after the {} map records, but the \
+             map list walk stops at {:#x}: {} ({SATD_MAP_LIST})",
+            maps.count,
+            maps.stop_at,
+            maps.stop.as_deref().unwrap_or("the walk finished fewer records")
+        );
+    }
+    let start = maps.end();
+    let mut cursor = Reader {
+        bytes: section.bytes(),
+        at: start,
+        tag,
+    };
+    let first = list_384(&mut cursor, "project +0xA4 0x384 list")?;
+    let second = list_384(&mut cursor, "project +0xA8 0x384 list")?;
+    let third = if tag >= 0x4FE {
+        Some(list_385(&mut cursor, "project +0xAC 0x385 list")?)
+    } else {
+        None
+    };
+    if tag < 0x3F9 {
+        // `0x494D71..0x494D7B`: the closed gate builds the empty container and
+        // reads nothing, so the count is 0 by the loader's own construction.
+        return Ok(ProjectEvents {
+            start,
+            prefix_384: [first, second],
+            prefix_385: third,
+            at: cursor.at,
+            count: 0,
+            records: Vec::new(),
+            stop: None,
+            stop_at: cursor.at,
+        });
+    }
+    let at = cursor.at;
+    let count = cursor.word("project map-common-event list count")?;
+    if count > MAX_RECORDS {
+        bail!("the map-common-event list at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut records = Vec::new();
+    let mut stop = None;
+    let mut stop_at = cursor.at;
+    for ordinal in 0..count {
+        let record_start = cursor.at;
+        match common_event(&mut cursor) {
+            Ok(record) => {
+                records.push(record);
+                stop_at = cursor.at;
+            }
+            Err(error) => {
+                stop = Some(format!(
+                    "map-common event {} of {count} at {record_start:#x}: {error:#}",
+                    ordinal + 1
+                ));
+                stop_at = cursor.at;
+                break;
+            }
+        }
+    }
+    Ok(ProjectEvents {
+        start,
+        prefix_384: [first, second],
+        prefix_385: third,
+        at,
+        count,
+        records,
+        stop,
+        stop_at,
+    })
+}
+
+/// One record of the map-common-event list, after its list index.
+fn common_event(cursor: &mut Reader) -> Result<CommonEvent> {
+    let index = cursor.word("list record index")?;
+    let head = event(cursor, 0)?;
+    Ok(CommonEvent {
+        index,
+        kind: head.kind,
+        info: head.map_common,
+    })
+}
+
+/// One class-`0x384` list: the record is four words, the `0x180`-byte block
+/// copied to `+0x20`, then one text (`0x480EE0`, vtable `0x4E21A0` slot 2).
+fn list_384(cursor: &mut Reader, what: &str) -> Result<u32> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    for ordinal in 0..count {
+        cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        for _ in 0..4 {
+            cursor.word("0x384 record word")?;
+        }
+        cursor.take(0x180, "0x384 record block +0x20")?;
+        cursor.text("0x384 record text +0xC")?;
+    }
+    Ok(count)
+}
+
+/// One class-`0x385` list: the record is one word, two bytes and one text
+/// (`0x480F90`, vtable `0x4E1EA4` slot 2).
+fn list_385(cursor: &mut Reader, what: &str) -> Result<u32> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    for ordinal in 0..count {
+        cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        cursor.word("0x385 record word +0x10")?;
+        cursor.take(2, "0x385 record byte pair +0x14")?;
+        cursor.text("0x385 record text +0xC")?;
+    }
+    Ok(count)
+}
+
 /// Decode one map record: the loader `0x47FA80`, the six sub-lists and the tail
 /// `0x47FEDC`.
 fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
@@ -930,7 +1140,9 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
                 cursor.list(R_9CE, depth + 1, "0x194 0x9CE list")?;
             }
         }
-        R_1F4 => event(cursor, depth)?,
+        R_1F4 => {
+            event(cursor, depth)?;
+        }
         R_1F5 => {
             let condition_word = cursor.word("0x1F5 condition word")?;
             if condition_word != 0 {
@@ -1053,11 +1265,25 @@ fn class_one(cursor: &mut Reader, class_id: u32, depth: usize) -> Result<()> {
     class(cursor, class_id, depth)
 }
 
+/// The head cells of one `0x1F4` record: the type word `+0x20` and, for a
+/// map-common event, its type-9 block `+0x44`.
+struct EventHead {
+    /// The type word `+0x20` the loader reads first.
+    kind: u32,
+    /// The seven-word type-9 block, when the `0x455` gate read it.
+    map_common: Option<[u32; 7]>,
+}
+
 /// The `0x1F4` event: the type word, `+0x5C`, the type body, two words, the
 /// page list, a text, two words, the name and the description (`0x489A20`).
-fn event(cursor: &mut Reader, depth: usize) -> Result<()> {
+///
+/// Answers the type-9 block (`+0x44`, seven words, `0x489EF3..0x489F25`) when
+/// the record is a map-common event, whose script wrapper's
+/// `getCommonEventInfo()` reads that block ([`decode_project_events`]).
+fn event(cursor: &mut Reader, depth: usize) -> Result<EventHead> {
     let kind = cursor.word("event type")?;
     cursor.word("event word +0x5C")?;
+    let mut map_common = None;
     match kind {
         0 => {
             // `0x489B61..0x489BA3`: three words, then the `0x14`-byte block
@@ -1126,7 +1352,16 @@ fn event(cursor: &mut Reader, depth: usize) -> Result<()> {
         }
         9 => {
             if cursor.tag >= 0x455 {
-                cursor.take(0x1C, "event type-9 block")?;
+                // `0x489EF3..0x489F25`: 16 + 8 + 4 bytes into the `+0x44`
+                // block; word 0 is `getCommonEventInfo().getEventType()`
+                // (`0x4317C0` reads `[block+0]`) and word 1 `isFirst()`
+                // (`0x435A10` tests `[block+4]`). Below the gate the block is
+                // the uninitialised allocation, so no words are claimed.
+                let mut block = [0u32; 7];
+                for word in &mut block {
+                    *word = cursor.word("event type-9 block word")?;
+                }
+                map_common = Some(block);
             }
         }
         12 => {
@@ -1149,7 +1384,7 @@ fn event(cursor: &mut Reader, depth: usize) -> Result<()> {
     cursor.word("event word +0x14")?;
     cursor.text("event name")?;
     cursor.text("event description")?;
-    Ok(())
+    Ok(EventHead { kind, map_common })
 }
 
 /// The `0x475940` placement record on the player path: the prefix, then

@@ -1212,17 +1212,20 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
             // `EventCommonArray.createArray`, whose second arm reads
             // `session.getMapCommonEventList()`. That member is live natively
             // (`0x43D5B0` -> slot `+0x1C` of the `0x45A960` array built from
-            // `[0x503270]+0xB0`); the port declares it and the returned list
-            // refuses its `getCount` by name because the project table is not
-            // decoded.
+            // `[0x503270]+0xB0`); the port decodes the project block's list
+            // (3 records on this copy, none of the OPENING type the caller
+            // filters for), so the caller's loops run zero iterations and the
+            // entry proceeds to the start map's opening event list, whose
+            // class-0x1F4 elements the port prices and discards — its
+            // `getData` refuses by name instead of fabricating one.
             anyhow::ensure!(
                 stop.contains(
-                    "game session.getMapCommonEventList: the project block's map-common-event \
-                     list"
+                    "session.getOpeningEventList answered its element count"
                 ),
                 "the BATTLESETUP entry answers the sentinel getters, both custom \
-                 properties and the save manager's checkpoint member, then reaches \
-                 the map-common-event list's measured-count read: {first}"
+                 properties, the save manager's checkpoint member and the \
+                 map-common-event list's measured count, then reaches the opening \
+                 event list's element: {first}"
             );
         }
         None => println!("title_stop=none"),
@@ -1358,14 +1361,14 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     // `EventCommonArray.createArray`'s second arm: `root.getBaseScene()` is 3
     // (the newGame reset), so `session.getMapCommonEventList()` runs. The
     // member is live natively (`0x43D5B0` answers slot `+0x1C` of the 0x45A960
-    // array built from `[0x503270]+0xB0`); the port declares it and the
-    // returned list's `getCount` refuses by name because the project table is
-    // not decoded. The record the stop belongs to is pinned by the diagnostics
-    // below.
+    // array built from `[0x503270]+0xB0`); the port decodes the project list
+    // (3 records, none OPENING — the caller's filter yields nothing), so the
+    // entry proceeds to the start map's opening event list, whose class-0x1F4
+    // elements the port prices and discards; its `getData` refuses by name.
+    // The record the stop belongs to is pinned by the diagnostics below.
     anyhow::ensure!(
         stop.contains(
-            "game session.getMapCommonEventList: the project block's map-common-event \
-             list"
+            "session.getOpeningEventList answered its element count"
         ),
         "the BATTLESETUP entry answers the sentinel getters, both custom \
          properties and the save manager's checkpoint member, then reaches the \

@@ -295,6 +295,10 @@ struct Session {
     /// (project `+0x1FC`, data class 1), or the reason it was not found;
     /// `None` until the data section is read.
     class_list: Option<std::result::Result<crate::class_list::ClassList, String>>,
+    /// The project block's map-common-event list (project `+0xB0`, class
+    /// `0x1F4`) `session.getMapCommonEventList` answers from, or the reason it
+    /// was not decoded; `None` until the data section is read.
+    project_events: Option<std::result::Result<crate::map_list::ProjectEvents, String>>,
     /// `[0x502FB4]+0x264`: the map record `SceneController.newGame` found
     /// through `0x45A730` and `0x418E00` installed, `None` before that install.
     /// The install writes the same record pointer to `[0x502FB4]+0x250+0x14`
@@ -353,6 +357,7 @@ impl Session {
             project_graphics: None,
             map_list: None,
             class_list: None,
+            project_events: None,
             installed_map: None,
             exit_code: 0,
             background: 0,
@@ -719,6 +724,44 @@ impl SrpgVm {
             Err(_) => section.cursor(),
         };
         self.session.borrow_mut().map_list = Some(map_list);
+        // The project block's map-common-event list (`project+0xB0`, class
+        // `0x1F4`) `session.getMapCommonEventList` answers: the project
+        // sub-loader reads it after the map list, the two class-0x384 name
+        // lists and the class-0x385 list (`0x494CE0`, `0x494D04..0x494D67`).
+        // A copy whose walk stops still boots; the member fails with the
+        // decoder's named reason.
+        let project_events = match crate::map_list::decode_project_events(&section, header.tag) {
+            Ok(events) => {
+                match events.records.first() {
+                    Some(first) => log::info!(
+                        "srpgstudio: project map-common-event list at {:#x}: {} record(s); \
+                         prefix lists {}/{}/{:?}, first element index {} type {} first {}",
+                        events.at,
+                        events.count,
+                        events.prefix_384[0],
+                        events.prefix_384[1],
+                        events.prefix_385,
+                        first.index,
+                        first.info.map_or(u32::MAX, |block| block[0]),
+                        first.info.map_or(false, |block| block[1] != 0)
+                    ),
+                    None => log::warn!(
+                        "srpgstudio: project map-common-event list at {:#x} declares {} \
+                         record(s)",
+                        events.at,
+                        events.count
+                    ),
+                }
+                Ok(events)
+            }
+            Err(error) => {
+                log::warn!(
+                    "srpgstudio: the project map-common-event list is not decoded: {error:#}"
+                );
+                Err(format!("{error:#}"))
+            }
+        };
+        self.session.borrow_mut().project_events = Some(project_events);
         let class_list = match crate::class_list::decode(&section, header.tag, class_scan_from) {
             Ok(list) => {
                 match list.records.first() {
@@ -1730,7 +1773,11 @@ impl RootSurface {
             row.status
         );
         let installed = self.session.borrow().installed_map.clone();
-        crate::script_js::game_session(installed.as_ref(), ctx)
+        let events = match &self.session.borrow().project_events {
+            Some(Ok(events)) => Some(events.clone()),
+            _ => None,
+        };
+        crate::script_js::game_session(installed.as_ref(), events.as_ref(), ctx)
     }
 
     /// `root.getMaterialManager()`: the material manager object (`0x426620`).

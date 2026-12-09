@@ -1358,7 +1358,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
     // record: each member answers the record cell its native getter reads, and
     // a member whose cell or list is not decoded still fails by name.
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(None, None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
     assert!(map.is_null(), "no map is installed yet: {map:?}");
@@ -1386,7 +1386,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         tail_events: [0, 0, 0, 0, 0, 0],
         end: 0x136C,
     };
-    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
     let map = map.as_object().expect("the installed map answers an object");
@@ -1522,6 +1522,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         for installed in [false, true] {
             let value = crysirror_srpgstudio::script_js::game_session(
                 installed.then_some(&record),
+                None,
                 &mut ctx,
             )?;
             let session = value.as_object().expect("the session object");
@@ -1555,7 +1556,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
     // (`0x43E000` stores `value == -1`), and `isMapState` answers the word the
     // native writes (`0x43E030`: `-1` clear, `0` set).
     crysirror_srpgstudio::script_js::reset_session_scalars();
-    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let zero = [JsValue::from(0.0)];
     let state = |ctx: &mut Context| -> anyhow::Result<Option<f64>> {
@@ -1627,7 +1628,7 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
     let mut ctx = Context::default();
     let flags = JsValue::from(true);
     // No installed record: the helper's first guard.
-    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(None, None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let answer = call_script_method(
         session,
@@ -1661,7 +1662,7 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
         end: 0x136C,
     };
     record.cells_second[2 * 20 + 1] = 0x2002_0100;
-    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     // The native bounds: `x <= width - 1` and `y <= height - 1` after the
     // negative test, so both edges are the helper's null.
@@ -1730,7 +1731,7 @@ fn srpg_session_stores_the_two_words_the_battlesetup_entry_sets() -> anyhow::Res
     // (`StartEndType.NONE`) and `0x401251` writes `0`.
     crysirror_srpgstudio::script_js::reset_session_scalars();
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(None, None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     for (member, expected) in [("getStartEndType", 7.0), ("getMapBoundaryValue", 0.0)] {
         let answer = call_script_method(session, member, &[], &mut ctx)?;
@@ -1750,7 +1751,7 @@ fn srpg_session_stores_the_two_words_the_battlesetup_entry_sets() -> anyhow::Res
     // A fresh host re-seeds the constructor's values, so one playthrough cannot
     // inherit the previous one's words.
     crysirror_srpgstudio::script_js::reset_session_scalars();
-    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(None, None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let answer = call_script_method(session, "getStartEndType", &[], &mut ctx)?;
     assert_eq!(answer.as_number(), Some(7.0), "a new host starts at NONE");
@@ -1811,7 +1812,7 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         ("getCommunicationEventList", 8.0, "+0x24C"),
     ];
     for (member, count, offset) in expected {
-        let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+        let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
         let session = value.as_object().expect("the session object");
         let list = call_script_method(session, member, &[], &mut ctx)?;
         let list = list.as_object().expect("a list object");
@@ -1852,7 +1853,7 @@ fn srpg_session_map_common_event_list_declares_the_project_cell_and_refuses_its_
     // that would let `EventCommonArray.createArray` continue.
     crysirror_srpgstudio::script_js::reset_session_scalars();
     let mut ctx = Context::default();
-    let value = crysirror_srpgstudio::script_js::game_session(None, &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(None, None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let list = call_script_method(session, "getMapCommonEventList", &[], &mut ctx)?;
     let list = list
@@ -1929,7 +1930,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         tail_events: [0; 6],
         end: 0x4587AC,
     };
-    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
     let list = call_script_method(session, "getEnemyList", &[], &mut ctx)?;
     let list = list.as_object().expect("a list object");
@@ -2086,7 +2087,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
     scripted.custom_script = "({\"OT_EP\":{\"Use\":50}})".to_string();
     let mut scripted_record = record.clone();
     scripted_record.place_units = [vec![scripted], Vec::new(), Vec::new()];
-    let value = crysirror_srpgstudio::script_js::game_session(Some(&scripted_record), &mut ctx)?;
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&scripted_record), None, &mut ctx)?;
     let scripted_session = value.as_object().expect("the session object");
     let scripted_list = call_script_method(scripted_session, "getEnemyList", &[], &mut ctx)?;
     let scripted_list = scripted_list.as_object().expect("a list object");
