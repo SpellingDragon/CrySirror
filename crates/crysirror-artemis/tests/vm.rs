@@ -2029,6 +2029,36 @@ fn test_vm_lyc_submits_the_pack_entry_without_an_upload() {
     );
 }
 
+/// `lydel` erases the named path's subtree: `ui.asb` `game_start` deletes
+/// `id="500"` to clear the title's `500.*` button/logo layers before starting
+/// the game, while a dotted-prefix neighbour (`5000.*`) and a sibling
+/// (`600.*`) keep their nodes.
+#[test]
+fn artemis_lydel_erases_the_named_subtree() {
+    let (_dir, mut machine) = boot_image_machine(
+        "*first\n\
+         [lyc id=\"500.bt.2.0\" file=\"bg/sky.png\"]\n\
+         [lyc id=\"500.bt.3.0\" file=\"bg/sky.png\"]\n\
+         [lyc id=\"600.1\" file=\"bg/sky.png\"]\n\
+         [lyc id=\"5000.1\" file=\"bg/sky.png\"]\n\
+         [lydel id=\"500\"]\n\
+         [stop]\n",
+    );
+    let mut host = ticking_host(16);
+    for _ in 0..8 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| *call == "submit.RemoveVisual")
+            .count(),
+        2,
+        "exactly the two 500.* nodes are erased (not 600.*, not 5000.*): {calls:?}"
+    );
+}
+
 /// A published play releases its prepared resource handle: the shared table
 /// admits 256 per client and keeps each until released, so voice-heavy scenes
 /// would exhaust it (the 2026-12-09 device run hit exactly that).

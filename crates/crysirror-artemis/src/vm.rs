@@ -3994,31 +3994,53 @@ impl Machine {
         // The native `lydel` handler (RVA 0x167e80) does not parse `id` with
         // `atoi`: it hands the string to the layer-tree walker (0x1dc890),
         // which resolves the id path against the native layer tree and erases
-        // the nodes the walk collects. A path that names no node erases
-        // nothing. Whether the erase spans the named node's sibling range is
-        // not established (`SATD-artemis-layer-path`), so the adapter erases
-        // exactly the named key.
+        // the named node's subtree. The retail corpus measures that range:
+        // `ui.asb` `game_start` (items 236-240) deletes `1`, `500`, `600`,
+        // `ui` and `titlecache` to clear the whole per-name namespaces — the
+        // title's `500.*` buttons/logo and the scene's `1.*` layers — before
+        // `reset2` starts the game, and `title_page`
+        // (`system/ui/title.lua:96-107`) toggles the parent layers `500.bt`/
+        // `500.ex` that exist here only as dotted prefixes. A path that names
+        // no node erases nothing. Whether the erase also spans *siblings* of
+        // the named node (if the walker collects a chain) is still not
+        // established (`SATD-artemis-layer-path`).
         let key = self.node_key(&id);
-        let Some(layer) = self.layers.remove(&key) else {
-            // The native walk over an absent node removes nothing and never
-            // fails; keep the same tolerance.
-            return Ok(());
-        };
-        // The message-container record is not part of the layer tree. Its
-        // face marks a text container (`font` writes it,
-        // `system/init.lua:443`); park the sheet so a later `font`/`print` on
-        // the same id reads the record the framework's one-time `set_textfont`
-        // guard assumes is still there (`system/adv/system.lua:189-216`).
-        if layer.properties.values.contains_key("face") {
-            self.text_container_records.insert(id.clone(), layer.properties.clone());
+        let prefix = format!("{key}.");
+        let doomed: Vec<String> = self
+            .layers
+            .keys()
+            .filter(|candidate| *candidate == &key || candidate.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for doomed_key in doomed {
+            let layer = self
+                .layers
+                .remove(&doomed_key)
+                .expect("the key was collected from the layer map");
+            // The message-container record is not part of the layer tree. Its
+            // face marks a text container (`font` writes it,
+            // `system/init.lua:443`); park the sheet so a later `font`/`print`
+            // on the same id reads the record the framework's one-time
+            // `set_textfont` guard assumes is still there
+            // (`system/adv/system.lua:189-216`).
+            if layer.properties.values.contains_key("face") {
+                self.text_container_records
+                    .insert(doomed_key.clone(), layer.properties.clone());
+            }
+            // The node is gone, so every second key `lyrename` gave it names
+            // nothing any more; the adapter keeps the store consistent instead
+            // of leaving a dangling alias.
+            self.layer_aliases.retain(|_, target| *target != doomed_key);
+            host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
+                .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
         }
-        // The node is gone, so every second key `lyrename` gave it names
-        // nothing any more. How the native erase treats an aliased entry is
-        // not established (`SATD-artemis-layer-path`); the adapter keeps the
-        // store consistent instead of leaving a dangling alias.
-        self.layer_aliases.retain(|_, target| *target != key);
-        host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
-            .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
+        // The nodes carry their events and their parent property sheets; the
+        // subtree erase takes those too (the sheets feed the hit test's
+        // ancestor origins and `visible` inheritance).
+        self.detached_sheets
+            .retain(|candidate, _| candidate != &key && !candidate.starts_with(&prefix));
+        self.layer_events
+            .retain(|(_, candidate), _| candidate != &key && !candidate.starts_with(&prefix));
         Ok(())
     }
 
