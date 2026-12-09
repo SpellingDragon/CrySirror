@@ -987,6 +987,11 @@ struct PendingAudio {
     /// shared `FadeGain` needs a voice to ramp, so it is submitted once the
     /// publication lands, after the play.
     deferred_gain: Option<(f32, f32)>,
+    /// The prepared resource the play was handed off from. The shared table
+    /// admits 256 handles per client and keeps each until released; a live
+    /// playback keeps its own lease after the handle goes, so the handle is
+    /// dropped once the publication lands (the BGI precedent).
+    resource: Option<crysirror_core::service::AudioResourceHandle>,
 }
 
 /// One font job still on the shared font worker.
@@ -4200,6 +4205,7 @@ impl Machine {
             parameters,
             deferred_pan: None,
             deferred_gain: None,
+            resource: None,
         });
         Ok(())
     }
@@ -6030,6 +6036,7 @@ impl Machine {
                                 )
                             })?;
                             host.release_audio_resource_preparation(client, pending.ticket)?;
+                            let kept = resource;
                             let ticket = host.begin_audio(
                                 client,
                                 AudioRequest::PlayResource {
@@ -6045,6 +6052,7 @@ impl Machine {
                                 parameters: pending.parameters,
                                 deferred_pan: pending.deferred_pan,
                                 deferred_gain: pending.deferred_gain,
+                                resource: Some(kept),
                             };
                             index += 1;
                             continue;
@@ -6066,6 +6074,9 @@ impl Machine {
                             // first so failed and dropped receipts do not eat
                             // the shared preparation capacity.
                             host.release_audio(client, pending.ticket)?;
+                            if let Some(resource) = pending.resource {
+                                host.release_audio_resource(client, resource)?;
+                            }
                             // The same supersession receipt as the resource
                             // stage: the replaced play never starts.
                             if error.contains("superseded or stopped") {
@@ -6116,8 +6127,14 @@ impl Machine {
                             // The published play's receipt is retained until
                             // released; release it here so repeated plays do
                             // not exhaust the shared preparation capacity
-                            // (32 per owner).
+                            // (32 per owner). The prepared resource handle
+                            // goes the same way: the live voice keeps its own
+                            // lease, so the table (256 per client) only needs
+                            // it until the publication lands.
                             host.release_audio(client, pending.ticket)?;
+                            if let Some(resource) = pending.resource {
+                                host.release_audio_resource(client, resource)?;
+                            }
                             self.pending_audio.remove(index);
                         }
                     }

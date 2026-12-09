@@ -531,6 +531,15 @@ impl HostServices for Host {
         Ok(())
     }
 
+    fn release_audio_resource(
+        &mut self,
+        _: ClientId,
+        resource: crysirror_core::service::AudioResourceHandle,
+    ) -> crysirror_core::Result<()> {
+        self.log.record(&format!("release_audio_resource.{}", resource.id));
+        Ok(())
+    }
+
     fn release_audio(&mut self, _: ClientId, ticket: u64) -> crysirror_core::Result<()> {
         assert_eq!(ticket, 12);
         self.log.record("release_audio");
@@ -1996,6 +2005,32 @@ fn test_vm_layers_release_their_sheet_on_drop() {
     assert!(
         !calls.iter().any(|call| call.starts_with("release_image_resource")),
         "a drawn sheet is not released: {calls:?}"
+    );
+}
+
+/// A published play releases its prepared resource handle: the shared table
+/// admits 256 per client and keeps each until released, so voice-heavy scenes
+/// would exhaust it (the 2026-12-09 device run hit exactly that).
+#[test]
+fn test_vm_audio_published_play_releases_its_resource_handle() {
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\" gain=500]\n[stop]\n");
+    let mut host = host();
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    let published = calls
+        .iter()
+        .position(|call| call == "audio_preparation")
+        .unwrap_or_else(|| panic!("the preparation was polled: {calls:?}"));
+    let released = calls
+        .iter()
+        .position(|call| call.starts_with("release_audio_resource."))
+        .unwrap_or_else(|| panic!("the prepared handle never released: {calls:?}"));
+    assert!(
+        published < released,
+        "the release follows the ready publication: {calls:?}"
     );
 }
 
