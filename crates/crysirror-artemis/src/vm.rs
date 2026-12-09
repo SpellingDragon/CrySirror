@@ -2622,9 +2622,17 @@ impl Machine {
                 let layer = self.layers.get(&self.node_key(&id)).with_context(|| {
                     format!("{}: tag `lysave`: no layer `{id}` exists", tag.origin())
                 })?;
-                host.begin_layer_prefix_image(self.client, self.boot.canvas, [layer.z, layer.z + 1])
+                // The prefix capture is a full-frame lease like `takess`; the
+                // native bitmap's consumers are unmodelled
+                // (SATD-artemis-capture-consumer), so the job is polled by
+                // `poll_captures` and its product dropped instead of being
+                // abandoned (an animation calling `lysave` per frame otherwise
+                // pins one frame texture per call).
+                let job = host
+                    .begin_layer_prefix_image(self.client, self.boot.canvas, [layer.z, layer.z + 1])
                     .with_context(|| format!("{}: tag `lysave` layer `{id}`", tag.origin()))?;
-                Ok(None)
+                self.pending_captures.push(("lysave", job));
+                Ok(Some(VmYield::WaitUntil(self.now)))
             }
             "takess" => {
                 tag.only(&[])?;

@@ -1428,7 +1428,7 @@ disassembly of the sampling path that reads the map the handler fills.
 
 ## SATD-artemis-capture-consumer
 
-`takess`/`savess` start a shared frame capture; the adapter polls the job and
+`takess`/`savess`/`lysave` start shared frame or layer-prefix captures; the adapter polls each job and
 drops the product, releasing the renderer's frame lease
 (`Machine::poll_captures`). The native body stores the screenshot in an engine
 bitmap that later tags/scripts may read; no shared consumer for that bitmap is
