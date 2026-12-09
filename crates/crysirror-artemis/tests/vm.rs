@@ -508,6 +508,12 @@ impl HostServices for Host {
         Ok(())
     }
 
+    fn release_audio(&mut self, _: ClientId, ticket: u64) -> crysirror_core::Result<()> {
+        assert_eq!(ticket, 12);
+        self.log.record("release_audio");
+        Ok(())
+    }
+
     fn audio_preparation(
         &mut self,
         _: ClientId,
@@ -1877,6 +1883,32 @@ fn test_vm_audio_fade_before_the_voice_waits_for_the_play() {
     assert!(
         play < fade,
         "the ramp must follow the publication it ramps: {calls:?}"
+    );
+}
+
+/// A published play's receipt is released: the shared preparation table
+/// retains results until release and admits 32 per owner, so a play that
+/// never releases would exhaust it (the device run failed exactly that way).
+#[test]
+fn test_vm_audio_published_play_releases_its_receipt() {
+    let (_dir, mut machine) =
+        boot_sound_machine("*first\n[splay file=\"se/bgm01.ogg\" gain=500]\n[stop]\n");
+    let mut host = host();
+    for _ in 0..3 {
+        machine.step(&mut host, Default::default(), 64).unwrap();
+    }
+    let calls = host.log.calls();
+    let published = calls
+        .iter()
+        .position(|call| call == "audio_preparation")
+        .unwrap_or_else(|| panic!("the preparation was polled: {calls:?}"));
+    let released = calls
+        .iter()
+        .position(|call| call == "release_audio")
+        .unwrap_or_else(|| panic!("the published play never released its receipt: {calls:?}"));
+    assert!(
+        published < released,
+        "the release follows the ready receipt: {calls:?}"
     );
 }
 

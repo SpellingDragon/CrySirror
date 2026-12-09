@@ -5886,6 +5886,10 @@ impl Machine {
                             let error = receipt
                                 .error
                                 .unwrap_or_else(|| "no error recorded".into());
+                            // The cancelled receipt keeps its slot until
+                            // released; a cancelled preparation needs no
+                            // result.
+                            host.release_audio_resource_preparation(client, pending.ticket)?;
                             // A later request on this channel replaced the
                             // play's preparation; the shared engine reports
                             // the replaced intent as this receipt
@@ -5949,6 +5953,10 @@ impl Machine {
                             let error = receipt
                                 .error
                                 .unwrap_or_else(|| "no error recorded".into());
+                            // The result is retained until released; release
+                            // first so failed and dropped receipts do not eat
+                            // the shared preparation capacity.
+                            host.release_audio(client, pending.ticket)?;
                             // The same supersession receipt as the resource
                             // stage: the replaced play never starts.
                             if error.contains("superseded or stopped") {
@@ -5996,6 +6004,11 @@ impl Machine {
                                     },
                                 )?;
                             }
+                            // The published play's receipt is retained until
+                            // released; release it here so repeated plays do
+                            // not exhaust the shared preparation capacity
+                            // (32 per owner).
+                            host.release_audio(client, pending.ticket)?;
                             self.pending_audio.remove(index);
                         }
                     }
