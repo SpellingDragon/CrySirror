@@ -141,9 +141,19 @@ those bytes into the port's `GameState` is the residual scope.
   live block (controller target 2, `0x40856a`) and drops the presented script
   page (a record does not carry one), delete clears the slot and stores `-1`
   when the deleted record was the tracked one (`0x430b60`, `0x4310be`). All
-  writes stay on `Mount::Save`. Still `Open` or deferred: the screen's own
-  container art (`pic\menu\{sys,ward,item}.tad`), the two unnamed record
-  fields (`+0` `%d` at x 225 and `+0x18` `%d%%` at x 370, not interpreted).
+  writes stay on `Mount::Save`. The draw body `0x424270` also queues the
+  screen's container art before the texts: `sys.tad` segment 0 (window,
+  `187,91,906,530`), 1 (one four-pixel separator per row at `row + 38`), 2
+  (the hovered row's band), 3 (the selected row's marker), 4 (an occupied
+  row's delete strip), 5/6/7 (a confirmation button's resting, hovered and
+  frame layers), 8 (the track), 9 (the thumb) and `0xa`/`0xb` (the arrows);
+  `map.tad` `0xb` (the corner icon); `ward.tad` 1 and 3 (the row icons);
+  `item.tad` `8 + hover` (the action buttons) and `0xe`/`0xf` (the close
+  button). Still `Open` or deferred: the six per-row icon slots
+  (`pic\unit\<n>.tad` segment 0 at `828 + 25i` from the unmodelled record
+  words `0xc4bee78 + 0x30i`), the delete strip's hover texture coordinates
+  (`0x477760` against `0x4777b0`), and the two unnamed record fields (`+0`
+  `%d` at x 225 and `+0x18` `%d%%` at x 370, not interpreted).
 - The settings screen (`0x42ec50` update, `0x42f7a0` draw; `crate::settings`)
   edits the five `system.dat` words the body owns: the two-state radio word at
   slot 1 (`0xc4ceaa4`) and the three volume words at slots 2–4
