@@ -436,10 +436,13 @@ impl Machine {
         //Lua never re-enters the host's lua_call, so the outermost call
         //owns the queue; processes may call Lua again (and queue more).
         if self.lua_depth == 0 && result.is_ok() && std::mem::take(&mut self.state.log_redraw) {
-            self.lua_depth += 1;
-            let drawn = self.lua_call(host, "onLogDraw", vec![]);
-            self.lua_depth -= 1;
-            drawn?;
+            self.dirty = true;
+            if matches!(self.system.lua.global("onLogDraw"), crysirror_lua::Value::Function(_)) {
+                self.lua_depth += 1;
+                let drawn = self.lua_call(host, "onLogDraw", vec![]);
+                self.lua_depth -= 1;
+                drawn?;
+            }
         }
         if self.lua_depth == 0 && result.is_ok() && std::mem::take(&mut self.state.volume_update) {
             self.lua_depth += 1;
@@ -2793,5 +2796,33 @@ end
         vm.tick_tweens(10_000).unwrap();
         assert_eq!(vm.state.layers["bg01"].offset, [0.; 4], "replacing a layer must not inherit the old layer's running tween");
         assert!(vm.state.tweens.is_empty());
+    }
+
+    #[test]
+    fn log_redraw_skips_missing_optional_on_log_draw() {
+        let lua_without = r#"
+function checkInitVersion() end
+function initLegacyGame() end
+function initSystemScreen() end
+function openBackLog()
+  local l = cclass.lua_Layers:create()
+  l:add("messageLog")
+  l:insertLogLayer("messageLog", "LogText01", 800, 500, 10, 10, 10, 10, 0.2, 1)
+end
+"#;
+        let mut host = StubHost::new();
+        install_stub_lua(&host, lua_without);
+        let mut vm = Machine::new(ClientId(1), vec!["script".into()], "START");
+        vm.dirty = false;
+        vm.lua_call(&mut host, "openBackLog", vec![]).unwrap();
+        assert!(vm.dirty, "log redraw must mark scene dirty even without onLogDraw");
+
+        let lua_with = format!("{lua_without}\ndraw_count = 0\nfunction onLogDraw() draw_count = draw_count + 1 end\nfunction getDrawCount() return draw_count end\n");
+        let mut host = StubHost::new();
+        install_stub_lua(&host, &lua_with);
+        let mut vm = Machine::new(ClientId(1), vec!["script".into()], "START");
+        vm.lua_call(&mut host, "openBackLog", vec![]).unwrap();
+        let count = vm.lua_call(&mut host, "getDrawCount", vec![]).unwrap();
+        assert_eq!(count.first().and_then(|v| v.as_i64()), Some(1));
     }
 }
