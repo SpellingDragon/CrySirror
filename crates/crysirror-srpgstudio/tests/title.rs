@@ -1472,7 +1472,7 @@ fn srpg_session_draw_map_set_commits_the_chip_visuals() -> anyhow::Result<()> {
     use crysirror_core::state::Rect;
     use crysirror_srpgstudio::draw::{ChipPlacement, DrawState};
 
-    let sheets = vec![chip_sheet(0, "室外", [2, 2]), chip_sheet(30, "室内", [2, 1])];
+    let sheets = vec![chip_sheet(0, "室外", [2, 2]), chip_sheet(30, "室内", [2, 2])];
     let record = chip_map(
         3,
         2,
@@ -1540,7 +1540,7 @@ fn srpg_session_draw_map_set_commits_the_chip_visuals() -> anyhow::Result<()> {
         })
         .collect();
     rects.sort();
-    assert_eq!(rects, vec![(0, 0), (32, 0), (64, 0), (32, 32)]);
+    assert_eq!(rects, vec![(0, 0), (32, 0), (32, 32), (64, 0)]);
     let ids: Vec<_> = visuals.keys().copied().collect();
     let first_frame = visuals.clone();
 
