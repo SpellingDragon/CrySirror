@@ -79,6 +79,20 @@ command kinds' state machine and its page-special arms, and the per-scene
 bodies. Wire the script-state word `0xC4BDF58` and the bar gate `0xC4BDF78`
 as live state, then delete the 08.16 delivery bridge (README).
 
+**Picture surface (closed 2026-12-11).** The question the device acceptance
+raised — whether a story frame's black background hides a missing draw — is
+answered by the record census of the native inventory
+(§16): the pages the intro/prologue walk plays carry text, speaker, choice,
+marker and boundary records only (20 records on the four script pages, 15 on
+the rest screen's page and 20 across its two info pages), no arm of the state
+machine binds a `pic\*.tad` picture, the effect arm's object `0xc4bebac` is
+drawn with coloured quads and text (`0x42d2d0`), and a frame starts from the
+black clear `0x477780` = (0,0,0,1) at `0x425dce`/`0x425de3`. The port
+therefore draws no story background, and drawing one would invent a picture
+the copy does not carry. The arms themselves stay the named `Open` below;
+`story::KIND_ARMS` records each with its RVA so a record the rebuild refuses
+names the arm that consumes it.
+
 **Closure evidence.** The scheduler census in
 [`docs/native-api/pasture.md`](../../docs/native-api/pasture.md) §13 shows no
 row without either an applied operation list or a named failure; every
@@ -90,3 +104,4 @@ through the shared text service (the gated
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-10 | 08.22 batch: the row flips to `Implemented` with the 263-key scheduler census, the reveal/confirm/tick line loop and the choice capture; the residual is this entry. | The three groups above and the two gate words. |
+| 2026-12-11 | 08.23: the record census (4,041 records over the 263 page keys, native inventory §16) closes the picture surface: the played pages carry kinds `0`/`1`/`6..=9`/`0x0a`/`0x0c`/`0x10`/`0x16`, no arm binds a picture, and the story frame is the black clear plus quads and text. `story::KIND_ARMS` carries every arm RVA and the page rebuild names it; the gated `pasture_story_scene_draws_no_picture_on_the_played_pages` test pins the census. | The command/effect arms and the five scene bodies. |

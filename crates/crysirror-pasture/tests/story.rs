@@ -2350,3 +2350,258 @@ fn pasture_story_intro_gate_chain_rebuilds_from_the_installed_file() {
     assert_eq!(base_rva, story::PROLOGUE_TAIL_RVA);
     assert_eq!(effect.load_page(), Some(0x488ec8));
 }
+
+#[test]
+fn pasture_story_scene_draws_no_picture_on_the_played_pages() {
+    // Record census of the pages the intro/prologue walk plays
+    // (`docs/native-api/pasture.md` §16): every one carries text, speaker,
+    // choice and flow records only. No arm of the story body
+    // (`0x36bd0`-`0x390f7`, `story::KIND_ARMS`) binds a picture, and the
+    // effect arm 0x11 — the one that writes the effect object `0xc4bebac` —
+    // does not occur on a played page either, so the port draws no story
+    // background: the native screen composes the black clear `0x425dce`
+    // (colour `0x477780` = 0,0,0,1) with coloured quads and text.
+    let Some(dir) = std::env::var_os("PC2A_PASTURE_GAME")
+        .or_else(|| std::env::var_os("PRISON_GAME_DIR"))
+    else {
+        eprintln!(
+            "pasture_story_scene_draws_no_picture_on_the_played_pages: neither \
+             PC2A_PASTURE_GAME nor PRISON_GAME_DIR is set; not run"
+        );
+        return;
+    };
+    let path = std::path::PathBuf::from(&dir).join("game.exe");
+    let bytes = std::fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    text::verify_pool_identity(&bytes).expect("the installed game.exe is the implemented archive");
+
+    // Page base, its kind sequence and its boundary record, in walk order: the
+    // new-game intro (`0x4082b4`), the start controller's briefing page
+    // (`0x4088f6`), the transition-0x0f gate's page (`0x1b91b`) and the tail
+    // page its boundary row loads (`0x31bcf`).
+    let played: [(u32, &[u32], u32); 4] = [
+        (
+            story::INTRO_SCENE_RVA,
+            &[story::KIND_SPEAKER, story::KIND_TEXT, story::KIND_TEXT, story::KIND_PAGE_BREAK],
+            0x88ac0,
+        ),
+        (
+            story::PROLOGUE_BRIEFING_RVA,
+            &[
+                story::KIND_SPEAKER,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_PAGE_BREAK,
+            ],
+            0x883d0,
+        ),
+        (
+            story::PROLOGUE_PAGE_RVA,
+            &[story::KIND_SPEAKER, story::KIND_TEXT, story::KIND_PAGE_BREAK],
+            0x88b08,
+        ),
+        (
+            story::PROLOGUE_TAIL_RVA,
+            &[
+                story::KIND_SPEAKER,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_PAGE_BREAK,
+            ],
+            0x88f40,
+        ),
+    ];
+    let mut records = 0usize;
+    for (base, kinds, boundary) in played {
+        let page = ScriptPage::rebuild(&bytes, base)
+            .unwrap_or_else(|error| panic!("played page {base:#010x} rebuilds: {error:#}"));
+        let seen: Vec<u32> = page.steps().iter().map(PageStep::kind).collect();
+        assert_eq!(seen, kinds, "the record census of page {base:#010x}");
+        assert_eq!(
+            page.boundary_rva(),
+            boundary,
+            "the boundary record of page {base:#010x}"
+        );
+        records += seen.len();
+        // A picture record would have to be a command or an effect record: the
+        // four pages carry neither, and the only non-text arm they reach is the
+        // speaker record's (0x36ced, a stored UTF-16 name pointer).
+        for step in page.steps() {
+            assert!(
+                !matches!(step, PageStep::Command { .. }),
+                "page {base:#010x} carries no command record: {step:?}"
+            );
+            assert!(
+                matches!(step.kind(), story::KIND_TEXT | story::KIND_SPEAKER | story::KIND_PAGE_BREAK),
+                "page {base:#010x} carries kind {:#x}",
+                step.kind()
+            );
+        }
+    }
+    assert_eq!(records, 20, "four intro/prologue pages, twenty records");
+
+    // The rest screen's first page (`0x41745c`) belongs to the same walk: three
+    // speakers, eight text lines, one kind-7 group of three records and the
+    // boundary. Its second line carries `+0x14 = 0xc4f7140`, which lands in
+    // `.data`'s BSS block at run time (a buffer the program fills before
+    // presenting); the port's text sections are the two file-backed ones, so the
+    // word aliases the `.trstr` run at `+0x140` and the page rebuilds with that
+    // stored run. The record is a text line either way, never a picture.
+    let tutorial = ScriptPage::rebuild(&bytes, story::TUTORIAL_PAGE_RVA)
+        .expect("the rest screen's page rebuilds");
+    assert_eq!(tutorial.base_va(), 0x488100);
+    let seen: Vec<u32> = tutorial.steps().iter().map(PageStep::kind).collect();
+    assert_eq!(
+        seen,
+        vec![
+            story::KIND_SPEAKER,
+            story::KIND_TEXT,
+            story::KIND_SPEAKER,
+            story::KIND_TEXT,
+            story::KIND_TEXT,
+            story::KIND_TEXT,
+            story::KIND_SPEAKER,
+            story::KIND_TEXT,
+            story::KIND_TEXT,
+            7,
+            story::KIND_TEXT,
+            story::KIND_TEXT,
+            story::KIND_PAGE_BREAK,
+        ],
+        "the rest screen's page: 15 records, 13 steps"
+    );
+    assert_eq!(tutorial.boundary_rva(), 0x88250);
+    let choice = tutorial
+        .steps()
+        .iter()
+        .find_map(|step| match step {
+            PageStep::Choice { kind, labels } => Some((*kind, labels.len())),
+            _ => None,
+        })
+        .expect("the rest screen's page captures one choice");
+    assert_eq!(choice, (7, 3), "a kind-7 group carries three labels");
+    assert_eq!(
+        tutorial.steps()[1],
+        PageStep::TextLine {
+            segment: 0xc4f7140 - IMAGE_BASE,
+            voice: 0
+        },
+        "the runtime-buffer word reads as the text record it is, never a picture"
+    );
+
+    // Its two info pages carry the flow records the walk reaches: the kind-0x0a
+    // marker arm (`0x36d0d`, a script-state write and an effect-object reset),
+    // the kind-0x10 marker (`0x390e9`, script state 6) and the kind-0x0c command
+    // (`0x36f99`, script state 0x0c). Neither carries a picture or an effect
+    // record.
+    let info: [(u32, &[u32], u32); 2] = [
+        (
+            0x89318,
+            &[
+                story::KIND_TEXT,
+                story::KIND_MARKERS[0],
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_MARKERS[1],
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_COMMANDS[1],
+                story::KIND_PAGE_BREAK,
+            ],
+            0x89408,
+        ),
+        (
+            0x89420,
+            &[
+                story::KIND_MARKERS[0],
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_TEXT,
+                story::KIND_COMMANDS[1],
+                story::KIND_PAGE_BREAK,
+            ],
+            0x894e0,
+        ),
+    ];
+    for (base, kinds, boundary) in info {
+        let page = ScriptPage::rebuild(&bytes, base)
+            .unwrap_or_else(|error| panic!("info page {base:#010x} rebuilds: {error:#}"));
+        let seen: Vec<u32> = page.steps().iter().map(PageStep::kind).collect();
+        assert_eq!(seen, kinds, "the record census of page {base:#010x}");
+        assert_eq!(page.boundary_rva(), boundary);
+        assert!(
+            !page
+                .steps()
+                .iter()
+                .any(|step| step.kind() == story::KIND_EFFECT),
+            "page {base:#010x} carries no effect record"
+        );
+    }
+
+    // The effect arm exists in the body and stays a named `Open`: its record
+    // RVA is recorded even though no played page carries one.
+    let arm = story::kind_arm(story::KIND_EFFECT).expect("the effect arm is recorded");
+    assert_eq!(arm.arm_rva, 0x36fae, "the effect arm of the story body");
+}
+
+#[test]
+fn pasture_story_picture_kind_fails_by_name() {
+    // Every kind with an arm is carried by `story::KIND_ARMS`, so a page that
+    // does carry one fails by name with the record and the arm RVA instead of
+    // drawing nothing. The effect arm (kind 0x11, `0x36fae`) is the only arm
+    // that writes the effect object, and its draw body composes quads and text
+    // only; a kind the body never dispatches says exactly that.
+    let fixture = page_fixture();
+    let mut image = fixture.image.clone();
+    write_record(&mut image, 1, story::KIND_EFFECT, 0, 0, 0);
+    let error = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("kind 0x11"), "{text}");
+    assert!(text.contains("0x00088a90"), "the record RVA: {text}");
+    assert!(text.contains("0x36fae"), "the effect arm RVA: {text}");
+    assert!(text.contains("0xc4bebac"), "the effect object it writes: {text}");
+
+    // A kind no arm of the story body dispatches reports the missing arm.
+    write_record(&mut image, 1, 0x2a, 0, 0, 0);
+    let error = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("kind 0x2a"), "{text}");
+    assert!(
+        text.contains("no arm of the story body 0x36bd0 dispatches it"),
+        "{text}"
+    );
+
+    // The arm table is one entry per kind, ordered by kind, every target inside
+    // the story body.
+    let kinds: Vec<u32> = story::KIND_ARMS.iter().map(|arm| arm.kind).collect();
+    let mut sorted = kinds.clone();
+    sorted.sort_unstable();
+    assert_eq!(kinds, sorted, "the arms are ordered by record kind");
+    sorted.dedup();
+    assert_eq!(sorted.len(), kinds.len(), "one arm per record kind");
+    for arm in story::KIND_ARMS {
+        assert!(
+            (0x36bd0..=0x390f7).contains(&arm.arm_rva),
+            "arm {:#x} listed as {:#x} lies inside the story body",
+            arm.kind,
+            arm.arm_rva
+        );
+        assert_eq!(
+            story::kind_arm(arm.kind).map(|found| found.arm_rva),
+            Some(arm.arm_rva)
+        );
+        assert!(!arm.effect.is_empty(), "arm {:#x} names its effect", arm.kind);
+    }
+    // The two kinds the line loop consumes have no arm of their own.
+    assert_eq!(story::kind_arm(story::KIND_TEXT), None);
+    assert_eq!(story::kind_arm(story::KIND_PAGE_BREAK), None);
+}

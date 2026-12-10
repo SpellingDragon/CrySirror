@@ -1183,3 +1183,228 @@ transport order `0x43fac0`, the meaning of the draw's four-column reset
 against the click helper's five-column layout, the overlay reset
 `0xc4be030`, which of the two `0x477d50` blocks the original shows, and the
 writers of the skills page's two counters (`0xc4bc34c`, `0xc4bc318`).
+
+## 16. Story record census and the picture surface (08.23, 2026-12-11)
+
+The device acceptance of 2026-12-11 shows every in-game story frame as a black
+background under the dialogue line, the command bar and the `DAY   %d` HUD. This
+section answers what that frame asks: whether the copy's script records draw a
+background or a sprite on those pages. They do not, and the statement is a byte
+census rather than an inference from the port. Three reads establish it: the
+record census over every page key of the scheduler, the story body's
+per-record state machine, and the picture-load census of the draw bodies that
+compose a story frame. The program is never executed; every figure is a read of
+`game.exe` (`9c5f86d6…4bd5da67`), and every address is an RVA unless it carries
+the `0x4`-series VA of a mapped object.
+
+### 16.1 The record walk
+
+The page keys are the 263 `page_rva`s of `schedule::ROWS` (§11). A page is the
+24-byte record grid from its base to its `0x16` boundary (§11's table); a choice
+group of kind 6–9 spans `kind - 4` records. Walking all 263 keys to their
+boundaries yields **4,041 records**:
+
+| kind | records | arm / reader | what it does |
+| --- | --- | --- | --- |
+| `0x00` | 2259 | line loop `0x38d40` | text line: `+0x14` a stored UTF-16 run, `+0x0c` the voice word |
+| `0x01` | 973 | `0x36ce8` | speaker: `+0x10` a stored run, `0` the measured null |
+| `0x02` | 293 | `0x36be2` | command: `+0x04`→`obj+0x30`, `+0x08`→`obj+0x34`, page-special `±0x64` rewrites through the patient table `0xc4bc580` |
+| `0x03` | 5 | `0x36c9d` | command + script state 8 (resets the voice object `obj+0x1c8`) |
+| `0x04` | 13 | `0x36ccc` | script state `0x0e`, `obj+0x1e8 = 0xff` |
+| `0x05` | 87 | `0x38d1b` | calls the transition body `0x416210` (a `0x431120` page load and an se) |
+| `0x0a` | 23 | `0x36d0d` | script state `0x0a`, clears `obj+0x94/0x30/0x34`, resets the voice object |
+| `0x0b` | 1 | `0x36e7a` | script state `0x0b`, se from `+0x04` |
+| `0x0c` | 35 | `0x36f99` | script state `0x0c`, clears `obj+0x94` |
+| `0x0d` | 1 | `0x37620` | script state `0x0d`, `+0x04`→`obj+0xa8`, sound anchor (40, 180), se |
+| `0x0e` | 9 | `0x390cd` | script state 2 |
+| `0x0f` | 3 | `0x390db` | script state 4 |
+| `0x11` | 22 | `0x36fae` | the effect arm: writes the effect object `0xc4bebac` (§16.4) |
+| `0x12` | 3 | — | no arm inside `0x36bd0`–`0x390f7` |
+| `0x13` | 39 | — | no arm inside `0x36bd0`–`0x390f7` |
+| `0x14` | 12 | `0x36cfe` | script state 4 |
+| `0x16` | 263 | `0x38f6f` | page boundary |
+
+The arms are `story::KIND_ARMS`: one entry per kind the body dispatches, with
+the branch-target RVA, so a record the page rebuild does not admit fails by
+name with both the record and the arm (§16.6). The two kinds without an arm
+(`0x12`/`0x13`) appear only with `voice` words `0xd`/`0xe` and every other word
+zero, i.e. they are voice-cue records the body does not consume; they are
+outside the walked pages too.
+
+### 16.2 The pages the intro/prologue walk plays
+
+The chain is the measured one (§11, `story::PageScheduler`): the new-game arm
+loads `0x488a78`; its row plays se 7 and stores transition 1, and the closed
+page queues the start controller's briefing page `0x488340`; that row stores
+transition `0x0f`, the prologue gate (`0x1b909`/`0x1ba3f`) loads `0x488ad8`,
+whose row loads `0x488ec8`; that row stores transition `0x10` and queues the
+rest screen's first page `0x488100` (`0x41745c`), whose kind-7 group answers
+into `0x489318`/`0x489420` and returns through its kind-`0x0c` record
+(`0x43bfcd` → `0x43cb3e`).
+
+| page | base VA | records | kinds in order | boundary |
+| --- | --- | --- | --- | --- |
+| intro | `0x488a78` | 4 | `0x01, 0x00, 0x00, 0x16` | `0x088ac0` |
+| briefing | `0x488340` | 7 | `0x01, 0x00 ×5, 0x16` | `0x0883d0` |
+| prologue | `0x488ad8` | 3 | `0x01, 0x00, 0x16` | `0x088b08` |
+| prologue tail | `0x488ec8` | 6 | `0x01, 0x00 ×4, 0x16` | `0x088f40` |
+| rest screen | `0x488100` | 15 | `0x01, 0x00, 0x01, 0x00 ×3, 0x01, 0x00 ×2, 0x07 ×3, 0x00 ×2, 0x16` | `0x088250` |
+| info (pathogen) | `0x489318` | 11 | `0x00, 0x0a, 0x00 ×3, 0x10, 0x00 ×3, 0x0c, 0x16` | `0x089408` |
+| info (infected) | `0x489420` | 9 | `0x0a, 0x00 ×6, 0x0c, 0x16` | `0x0894e0` |
+
+The rest screen's `0x07 ×3` is one choice group of three records, so the page is
+15 records and 13 steps.
+
+So the intro/prologue pages carry **text, speaker and boundary records only**
+(20 records), and the rest-screen pages add the marker kinds `0x0a`/`0x10` and
+the command kind `0x0c`. No page of the walk carries kind `0x02`/`0x03`/`0x04`/
+`0x05`/`0x0b`/`0x0d`/`0x11`/`0x14` — the command, state and effect families.
+
+One word of the rest screen's page needs care, and it is still a text record.
+The kind-0 record at `0x088118` carries `+0x14 = 0xc4f7140`, which at run time
+lands inside `.data`'s BSS block (VA `0x47a000`–`0x100cf618`) — a buffer the
+program fills before presenting. The port's text sections are the two
+file-backed ones, so that value aliases the `.trstr` run at `+0x140` (a stored
+run that passes the repertoire predicate) and the page rebuilds, presenting the
+stored run instead of the runtime text. The record family is a text line either
+way; the aliasing is a text-resolution finding outside this section's picture
+question and is recorded here rather than fixed. The measured `0x088e38` word
+`0xc4f7150` (§11) is the same shape and is *rejected* because the units found at
+its alias fall outside the repertoire, which is why only this one page rebuilds.
+
+### 16.3 The picture-load census
+
+Every `pic\*.tad` literal of `.rdata` (the two literal ranges `0x45096c`–
+`0x4523f0` and `0x476348`–`0x4766c0`, §4.2) has exactly one immediate push as
+its load or select site. The 221 sites fall into three clusters, and no site
+lies anywhere else in `.text`:
+
+| cluster | sites | what it is |
+| --- | --- | --- |
+| `0x416502`..`0x4167b3` | 9 | the ward/patient screen bodies (`0x416210` onward) |
+| `0x43fa46`..`0x4410c8` | 169 | the index→path selectors: each maps an index word to a literal and calls the loader `0x4064c0` |
+| `0x445161`..`0x4453d7` | 43 | the title/menu loaders |
+
+None lies inside a story body. The bodies that compose a story frame, with
+their complete call sets, are:
+
+| body | role | calls |
+| --- | --- | --- |
+| `0x42d890` | HUD layer (`0xc4bdfb0`, `0xc4bdf5c`) | `0x406690` quads |
+| `0x42db80` | the mode-2 frame: the 12-cell grid `0xc4bce2c`, the object list `0xc4be9b0`, the screen dispatch | `0x42d890`, `0x406690`, `0x406a90`, `0x44c0dc`, `0x42c6b0`, `0x42cdc0`, and the screen draws (`0x419520`, `0x41a720`, `0x41f910`, `0x424270`, `0x42f7a0`, …) |
+| `0x42d2d0` | the effect object `0xc4bebac` (§16.4) | `0x406690` quads, `0x44c0dc` text, `0x406a90` |
+| `0x42e9a8`–`0x42ec46` | the story layer: overlay quad `0xc4be030/34/3c`, transition body `0x4180e0`, effect object, then `0x43f710` while the script state > 0 | `0x406690`, `0x4180e0`, `0x42d2d0`, `0x43f710` |
+| `0x43e510` | the script page draw (`0x43f710` state ≠ 2/3/5) | 15 × `0x406690`, `0x43d1a0`, `0x43de80` |
+| `0x41ed90` | the dialogue line and name draw | 4 × `0x406690` (boxes), 4 × `0x406770` (text runs) |
+| `0x41f210` | the choice draw | 2 × `0x406690`, `0x406770`, `0x44c0dc` |
+
+No `pic\*.tad` literal site and no call into the `0x43fa46`–`0x4410c8` selector
+cluster occurs in any of them: a story frame cannot bind a `.tad` picture. What
+it draws is coloured quads (`0x406690`, the quad draw that binds the global
+atlas `0x84bbdd0` and takes its colour from the vertex buffer) and text
+(`0x406770`/`0x44c0dc`). The frame begins from the clear at `0x425dce`/
+`0x425de3`, whose colour is the literal `0x477780` = `(0.0, 0.0, 0.0, 1.0)`.
+**The black background is the native frame**, not a port omission.
+
+### 16.4 The effect object and the two tables
+
+The one arm that writes an animation state is kind `0x11` (`0x36fae`). It
+clears `obj+0x30/0x34`, resets the voice object `obj+0xb0`, sets
+`obj+0xd0 = 0xff`, and then switches on the record's `+0x04` word (`-1` and `-5`
+leave the object alone; `>0` is a separate branch). For `+0x04 == 0` it reads
+`+0x08` into `obj+0xc8` and `+0x0c` into `obj+0xec`, then indexes two tables to
+fill `obj+0x14c` and `obj+0xd4`:
+
+* `obj+0x14c <- [0x47c290 + 36 * (obj+0xc8 + 4 * obj+0xa8)]`
+  (`0x436e2a`, `0x43707f`);
+* `obj+0xd4 <- [0x47c288 + 36 * (obj+0xc8 + 4 * obj+0xa8)]`
+  (`0x4370a9`), and in the `0x489ca8` arm `obj+0xd4 <- [0x47c2f4 + 144 * obj+0xa8]`
+  (`0x436de5`).
+
+The shape is one 36-byte record table, read three ways: `0x47c288 + 36k`,
+`0x47c290 + 36k` (`+8` from the first form) and `0x47c2f4 + 144k` (`0x47c290 +
+0x64`, a stride of four rows). Its rows hold small counters (`0`, `1`, `2`, `3`,
+`0x27`) and float pairs: `730.0`/`1022.0` at `0x47c308`/`0x47c30c` and
+`1280.0`/`720.0` at `0x47c398`/`0x47c39c` — effect parameters and client-pixel
+anchors (the client is 1280×720). The table holds no pointer, no `.tad` id and
+no segment index.
+
+The object `0xc4bebac` (`+0x14` is its live word, `+0x38` its type) is drawn by
+`0x42d2d0`: one quad at the object position, then a type dispatch whose arms
+draw quads and text (types `8` and `0x12` print a text run out of
+`0xc4beae0`/`0xc4beb14` or the item record table `0x47bb58`, the others draw
+coloured quads or nothing). Its complete call set is `0x406690`, `0x406a90`
+and the text dispatcher `0x44c0dc`: **the effect arm draws no picture either**.
+The 19-dword clear `0x407190` that every command arm calls on its voice or quad
+object is the same helper the scheduler rows carry as `Op::Reset` (§11).
+
+### 16.5 Verdict
+
+The pages the acceptance walk plays carry no picture, background, sprite or
+effect record, and no draw body of a story frame binds a `pic\*.tad` picture.
+The native story screen is the black clear plus coloured quads and text, so the
+port's black frame is the data and **no background draw is missing**. The port
+must not draw a substitute background: doing so would add a picture the copy
+does not carry. The picture-bearing surfaces of this title are the title/menu
+loaders (`0x445161`–`0x4453d7`), the ward/patient screen (`0x416502`–`0x4167b3`)
+and the index selectors (`0x43fa46`–`0x4410c8`); the first is ported
+(`title::Frame`), the other two are game screens whose rows stay named `Open`
+in §15/§4.4.
+
+The residual of §11 is unchanged: the command and effect arms are reproduced
+only as named failures with their arm RVA (`story::KIND_ARMS`), and the
+per-scene bodies `0x42c9f`/`0x10000a`/`0x1baa0`/`0xf1bd`/`0x421d5` stay `Open`
+(`SATD-pasture-dialogue-residual`).
+
+### 16.6 Rerun
+
+```
+EXE="$HOME/Downloads/cabi-被隔离的人们-解压/M/07/game.exe"
+# the record census over every scheduler page key (reads schedule.rs' keys)
+python3 - "$EXE" <<'PY'
+import re, struct, sys, collections
+src = open('crates/crysirror-pasture/src/schedule.rs').read()
+keys = sorted({int(m, 16) for m in re.findall(r'page_rva: 0x([0-9a-f]+)', src)})
+b = open(sys.argv[1], 'rb').read()
+e = struct.unpack_from('<I', b, 0x3c)[0]
+n = struct.unpack_from('<H', b, e + 6)[0]
+o = e + 24
+sz = struct.unpack_from('<H', b, e + 20)[0]
+base = struct.unpack_from('<I', b, o + 28)[0]
+secs = []
+o += sz
+for _ in range(n):
+    name = b[o:o + 8].rstrip(b'\0').decode()
+    vsz, va, rsz, raw = struct.unpack_from('<IIII', b, o + 8)
+    secs.append((va, rsz, raw))
+    o += 40
+def u32(va):
+    rva = va - base
+    for sva, rsz, raw in secs:
+        if sva <= rva < sva + rsz:
+            return struct.unpack_from('<I', b, raw + rva - sva)[0]
+tot = collections.Counter()
+for k in keys:
+    va, i = k, 0
+    while i < 512:
+        kind = u32(va)
+        tot[kind] += 1
+        if kind == 0x16:
+            break
+        step = (kind - 4) if 6 <= kind <= 9 else 1
+        i += step
+        va += 0x18 * step
+print(len(keys), 'pages', sum(tot.values()), 'records', dict(sorted(tot.items())))
+PY
+# the picture-literal push census: three clusters, none inside a story body
+objdump -d "$EXE" | grep -E 'push +\$0x4(509|523|52[0-3])|push +\$0x47(63|66)' | wc -l   # 221
+# the clear colour (0,0,0,1) and its read
+objdump -d --start-address=0x425dc0 --stop-address=0x425df0 "$EXE"
+cd /tmp/wt-prison-bg && cargo test -p crysirror-pasture --release --test story 2>&1 | tee /tmp/p2a-pasture-16.log | tail -1
+grep -q 'test result: ok' /tmp/p2a-pasture-16.log
+```
+
+The frames and the record streams above are established by these byte reads
+and by the synthetic fixtures of `tests/story.rs`; no frame of the original
+program was observed for this section (the black frame is the recorded device
+acceptance of 2026-12-11 plus the clear colour above).

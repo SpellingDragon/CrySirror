@@ -214,6 +214,13 @@ those bytes into the port's `GameState` is the residual scope.
   `0x488ad8` → `0x488ec8` run end to end; the intro-to-prologue handoff
   itself is the prologue body's transition-`0x0f` gate at `0x1b909`/`0x1ba3f`,
   not a scheduler row.
+- A story frame draws no background, and that is the copy's data, not an
+  omission: the record census (4,041 records over the 263 page keys) shows the
+  pages the intro/prologue walk plays carry text, speaker, choice, marker and
+  boundary records only, no arm of the story body's state machine binds a
+  `pic\*.tad` picture, the effect arm's object is drawn with quads and text, and
+  a frame starts from the black clear `0x477780` = (0,0,0,1). The arms are
+  `story::KIND_ARMS` (native inventory §16).
 - Choice groups (record kinds 6–9) are captured on the advance and wait
   (`0x3902e` stores the label pointers); the answer path — the hit loop and
   the per-page action table (`0x387de`/`0x38c31`) — is the `choice-menus`

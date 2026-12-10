@@ -66,7 +66,17 @@
 //!   and the story body's own per-record command state machine (`0x36bd0`,
 //!   kinds 2/3/4/`0x0a`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`), stay the named
 //!   `Open` [`open_scene`] / command-record failures, so reaching them
-//!   reports the RVA and behaviour name instead of skipping them.
+//!   reports the RVA and behaviour name instead of skipping them;
+//! * no record kind carries a picture, and the pages the intro/prologue walk
+//!   plays carry none of the command or effect kinds at all: the census in
+//!   `docs/native-api/pasture.md` §16 counts kinds `0x00`/`0x01`/`0x07`/
+//!   `0x0a`/`0x0c`/`0x10`/`0x16` on them, [`KIND_ARMS`] records every arm of
+//!   the state machine with its RVA, and the story frame's draws are the black
+//!   clear (`0x425dce`/`0x425de3`, colour `0x477780` = 0,0,0,1) plus coloured
+//!   quads (`0x406690`) and text (`0x44c0dc`/`0x406770`). The effect arm
+//!   [`KIND_EFFECT`] writes the effect object `0xc4bebac`, whose draw body
+//!   `0x42d2d0` composes the same quads and text — never a `pic\*.tad`
+//!   picture, so the port draws no background for a scripted page.
 //!
 //! The only presentation seam is [`TextService::layout`]: this module hands the
 //! shared shaper one [`TextRun`] and never shapes or rasterises a glyph itself.
@@ -369,6 +379,152 @@ pub const KIND_CHOICE_LAST: u32 = 9;
 /// Record kind at `+0x00`: the page boundary (`cmp …,0x16` at RVA `0x38f6f`).
 pub const KIND_PAGE_BREAK: u32 = 0x16;
 
+/// The effect arm's record kind (`0x36fae`): the one arm of the story body that
+/// writes the effect object `0xc4bebac`. Its draw body `0x42d2d0` composes
+/// coloured quads (`0x406690`) and text (`0x44c0dc`) from the type word
+/// `obj+0x38`; it binds no `pic\*.tad` picture, and no played page carries a
+/// record of this kind.
+pub const KIND_EFFECT: u32 = 0x11;
+
+/// One arm of the story body's per-record kind switch (`0x36bd0`–`0x390f7`).
+///
+/// The arm is the branch target the `cmp` on the record's `+0x00` word reaches;
+/// a record whose kind the page rebuild does not admit fails by name with this
+/// RVA (`docs/native-api/pasture.md` §16).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KindArm {
+    /// Record kind, the `+0x00` word.
+    pub kind: u32,
+    /// Branch target of the arm, an RVA inside the story body.
+    pub arm_rva: u32,
+    /// What the arm writes, in the measured words: the script-object word it
+    /// stores or the helper it calls. No arm binds a picture.
+    pub effect: &'static str,
+}
+
+/// Every record kind with a case arm inside the story body `0x36bd0`–`0x390f7`,
+/// ordered by kind.
+///
+/// Kinds [`KIND_TEXT`] and [`KIND_PAGE_BREAK`] have no arm here: the line loop
+/// `0x38d40`–`0x38ff7` consumes them. The census of the 263 page keys of
+/// [`crate::schedule::ROWS`] walks 4041 records and counts kinds `0x00` 2259,
+/// `0x01` 973, `0x02` 293, `0x03` 5, `0x04` 13, `0x05` 87, `0x0a` 23, `0x0b`
+/// 1, `0x0c` 35, `0x0d` 1, `0x0e` 9, `0x0f` 3, `0x11` 22, `0x12` 3, `0x13` 39,
+/// `0x14` 12 and `0x16` 263 (`docs/native-api/pasture.md` §16). The pages the
+/// intro/prologue walk plays carry kinds `0x00`/`0x01`/`0x06..=0x09`/`0x0a`/
+/// `0x0c`/`0x10`/`0x16` only. Kinds `0x12`/`0x13` have no arm in this body;
+/// they are consumed elsewhere.
+pub const KIND_ARMS: &[KindArm] = &[
+    KindArm {
+        kind: KIND_SPEAKER,
+        arm_rva: 0x36ce8,
+        effect: "stores +0x10 into obj+0x10 and advances (0x436ced)",
+    },
+    KindArm {
+        kind: 2,
+        arm_rva: 0x36be2,
+        effect: "stores +0x04 into obj+0x30 and +0x08 into obj+0x34, rewriting the \
+                 argument by ±0x64 through the patient table 0xc4bc580 on seven pages \
+                 (0x436be2)",
+    },
+    KindArm {
+        kind: 3,
+        arm_rva: 0x36c9d,
+        effect: "stores +0x04/+0x08 into obj+0x30/+0x34, resets the voice object \
+                 obj+0x1c8 and sets script state 8 (0x436c9d)",
+    },
+    KindArm {
+        kind: 4,
+        arm_rva: 0x36ccc,
+        effect: "sets script state 0x0e and obj+0x1e8 = 0xff (0x436ccc)",
+    },
+    KindArm {
+        kind: 5,
+        arm_rva: 0x38d1b,
+        effect: "calls the transition body 0x416210 (a 0x431120 page load and an se) \
+                 and advances (0x438d1b)",
+    },
+    KindArm {
+        kind: 6,
+        arm_rva: 0x37694,
+        effect: "stores the group's +0x14 label into obj+0x18 and runs the two-row hit \
+                 loop, storing the 1-based hover at obj+0x8c (0x437694)",
+    },
+    KindArm {
+        kind: 7,
+        arm_rva: 0x387de,
+        effect: "stores the group's +0x14/+0x2c/+0x44 labels into obj+0x18..0x20 and runs \
+                 the hit loop (0x4387de)",
+    },
+    KindArm {
+        kind: 8,
+        arm_rva: 0x3906b,
+        effect: "stores the group's +0x14/+0x2c/+0x44/+0x5c labels into obj+0x18..0x24 \
+                 (0x43906b)",
+    },
+    KindArm {
+        kind: 9,
+        arm_rva: 0x38c31,
+        effect: "stores the group's labels and runs the five-row hit loop (0x438c31)",
+    },
+    KindArm {
+        kind: 0x0a,
+        arm_rva: 0x36d0d,
+        effect: "sets script state 0x0a, clears obj+0x94/0x30/0x34 and resets the voice \
+                 object obj+0xb0; the page-special arms index the patient table 0xc4bc580 \
+                 and 0x47c2f4 (0x436d0d)",
+    },
+    KindArm {
+        kind: 0x0b,
+        arm_rva: 0x36e7a,
+        effect: "sets script state 0x0b, resets the voice object and plays the +0x04 word \
+                 as an se (0x436e7a)",
+    },
+    KindArm {
+        kind: 0x0c,
+        arm_rva: 0x36f99,
+        effect: "sets script state 0x0c and clears obj+0x94 (0x436f99)",
+    },
+    KindArm {
+        kind: 0x0d,
+        arm_rva: 0x37620,
+        effect: "sets script state 0x0d, stores +0x04 into obj+0xa8, anchors the sound \
+                 object at (40, 180) and plays the word as an se (0x437620)",
+    },
+    KindArm {
+        kind: 0x0e,
+        arm_rva: 0x390cd,
+        effect: "sets script state 2 (0x4390cd)",
+    },
+    KindArm {
+        kind: 0x0f,
+        arm_rva: 0x390db,
+        effect: "sets script state 4 (0x4390db)",
+    },
+    KindArm {
+        kind: 0x10,
+        arm_rva: 0x390e9,
+        effect: "sets script state 6 (0x4390e9)",
+    },
+    KindArm {
+        kind: KIND_EFFECT,
+        arm_rva: 0x36fae,
+        effect: "writes the effect object 0xc4bebac: obj+0x14c from the 0x47c290 table, \
+                 obj+0xd4 from 0x47c288 and the +0x04/+0x08/+0x0c words into \
+                 obj+0xd0/0xdc/0xe0/0xf0 (0x436fae)",
+    },
+    KindArm {
+        kind: 0x14,
+        arm_rva: 0x36cfe,
+        effect: "sets script state 4 (0x436cfe)",
+    },
+];
+
+/// The arm that consumes `kind`, if the story body carries one.
+pub fn kind_arm(kind: u32) -> Option<&'static KindArm> {
+    KIND_ARMS.iter().find(|arm| arm.kind == kind)
+}
+
 /// Records one page may carry before the boundary is declared missing. The
 /// reference's first page holds five; the limit keeps a corrupt stream from
 /// scanning the whole image.
@@ -427,6 +583,21 @@ pub enum PageStep {
     },
     /// Kind `0x16`: the page boundary that ends a page.
     PageBoundary,
+}
+
+impl PageStep {
+    /// The `+0x00` kind word of the record the step came from (a choice group
+    /// reports its group kind, so a census counts one group once).
+    pub const fn kind(&self) -> u32 {
+        match self {
+            Self::Speaker { .. } => KIND_SPEAKER,
+            Self::TextLine { .. } => KIND_TEXT,
+            Self::Command { kind, .. } => *kind,
+            Self::Choice { kind, .. } => *kind,
+            Self::Marker { kind } => *kind,
+            Self::PageBoundary => KIND_PAGE_BREAK,
+        }
+    }
 }
 
 /// The line a scripted page shows.
@@ -556,12 +727,26 @@ impl ScriptPage {
                         steps,
                     });
                 }
-                other => bail!(
-                    "script record {rva:#010x} carries kind {other:#x}: the page rebuild admits \
-                     only {KIND_TEXT} (text line), {KIND_SPEAKER} (speaker), {KIND_COMMANDS:#x?} \
-                     (commands), {KIND_MARKERS:#x?} (markers), {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} \
-                     (choices) and {KIND_PAGE_BREAK:#x} (page boundary)"
-                ),
+                other => {
+                    // A kind outside the admitted set fails by name. When the
+                    // story body carries an arm for it, the failure also names
+                    // that arm, so a record family the port has not reproduced
+                    // reports where the native consumes it (§16).
+                    let arm = match kind_arm(other) {
+                        Some(arm) => format!(
+                            "its story-body arm at {:#x} {}",
+                            arm.arm_rva, arm.effect
+                        ),
+                        None => "no arm of the story body 0x36bd0 dispatches it".to_owned(),
+                    };
+                    bail!(
+                        "script record {rva:#010x} carries kind {other:#x}: {arm}; the page \
+                         rebuild admits only {KIND_TEXT} (text line), {KIND_SPEAKER} (speaker), \
+                         {KIND_COMMANDS:#x?} (commands), {KIND_MARKERS:#x?} (markers), \
+                         {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} (choices) and \
+                         {KIND_PAGE_BREAK:#x} (page boundary)"
+                    )
+                }
             }
             rva += SCRIPT_RECORD_BYTES as u32;
         }
