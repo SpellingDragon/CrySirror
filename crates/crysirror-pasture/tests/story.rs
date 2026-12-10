@@ -2356,7 +2356,7 @@ fn pasture_story_scene_draws_no_picture_on_the_played_pages() {
     // Record census of the pages the intro/prologue walk plays
     // (`docs/native-api/pasture.md` §16): every one carries text, speaker,
     // choice and flow records only. No arm of the story body
-    // (`0x36bd0`-`0x390f7`, `story::KIND_ARMS`) binds a picture, and the
+    // (`0x36bd0`-`0x39130`, `story::KIND_ARMS`) binds a picture, and the
     // effect arm 0x11 — the one that writes the effect object `0xc4bebac` —
     // does not occur on a played page either, so the port draws no story
     // background: the native screen composes the black clear `0x425dce`
@@ -2590,7 +2590,7 @@ fn pasture_story_picture_kind_fails_by_name() {
     assert_eq!(sorted.len(), kinds.len(), "one arm per record kind");
     for arm in story::KIND_ARMS {
         assert!(
-            (0x36bd0..=0x390f7).contains(&arm.arm_rva),
+            (0x36bd0..=0x39130).contains(&arm.arm_rva),
             "arm {:#x} listed as {:#x} lies inside the story body",
             arm.kind,
             arm.arm_rva

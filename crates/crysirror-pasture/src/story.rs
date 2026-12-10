@@ -386,7 +386,7 @@ pub const KIND_PAGE_BREAK: u32 = 0x16;
 /// record of this kind.
 pub const KIND_EFFECT: u32 = 0x11;
 
-/// One arm of the story body's per-record kind switch (`0x36bd0`–`0x390f7`).
+/// One arm of the story body's per-record kind switch (`0x36bd0`–`0x39130`).
 ///
 /// The arm is the branch target the `cmp` on the record's `+0x00` word reaches;
 /// a record whose kind the page rebuild does not admit fails by name with this
@@ -402,7 +402,7 @@ pub struct KindArm {
     pub effect: &'static str,
 }
 
-/// Every record kind with a case arm inside the story body `0x36bd0`–`0x390f7`,
+/// Every record kind with a case arm inside the story body `0x36bd0`–`0x39130`,
 /// ordered by kind.
 ///
 /// Kinds [`KIND_TEXT`] and [`KIND_PAGE_BREAK`] have no arm here: the line loop

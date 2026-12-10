@@ -1194,8 +1194,10 @@ census rather than an inference from the port. Three reads establish it: the
 record census over every page key of the scheduler, the story body's
 per-record state machine, and the picture-load census of the draw bodies that
 compose a story frame. The program is never executed; every figure is a read of
-`game.exe` (`9c5f86d6…4bd5da67`), and every address is an RVA unless it carries
-the `0x4`-series VA of a mapped object.
+`game.exe` (`9c5f86d6…4bd5da67`). Code addresses are RVAs as in §11; an
+address that names a mapped object or a stored literal keeps the absolute VA
+the instruction encodes (`0xc4…` for the globals and the `.data` block,
+`0x47c2…` for the effect table, `0x45…`/`0x47…` for `.rdata` literals).
 
 ### 16.1 The record walk
 
@@ -1219,16 +1221,17 @@ boundaries yields **4,041 records**:
 | `0x0e` | 9 | `0x390cd` | script state 2 |
 | `0x0f` | 3 | `0x390db` | script state 4 |
 | `0x11` | 22 | `0x36fae` | the effect arm: writes the effect object `0xc4bebac` (§16.4) |
-| `0x12` | 3 | — | no arm inside `0x36bd0`–`0x390f7` |
-| `0x13` | 39 | — | no arm inside `0x36bd0`–`0x390f7` |
+| `0x12` | 3 | — | no arm inside `0x36bd0`–`0x39130` |
+| `0x13` | 39 | — | no arm inside `0x36bd0`–`0x39130` |
 | `0x14` | 12 | `0x36cfe` | script state 4 |
 | `0x16` | 263 | `0x38f6f` | page boundary |
 
 The arms are `story::KIND_ARMS`: one entry per kind the body dispatches, with
 the branch-target RVA, so a record the page rebuild does not admit fails by
 name with both the record and the arm (§16.6). The two kinds without an arm
-(`0x12`/`0x13`) appear only with `voice` words `0xd`/`0xe` and every other word
-zero, i.e. they are voice-cue records the body does not consume; they are
+(`0x12`/`0x13`) carry `0xd`/`0xe` in the `+0x0c` word every other arm reads as
+the voice word and leave `+0x00`-relative `+0x04`/`+0x08`/`+0x10`/`+0x14` at
+zero: they read as voice cues, and what consumes them is unrecovered. They are
 outside the walked pages too.
 
 ### 16.2 The pages the intro/prologue walk plays
@@ -1274,10 +1277,11 @@ its alias fall outside the repertoire, which is why only this one page rebuilds.
 
 ### 16.3 The picture-load census
 
-Every `pic\*.tad` literal of `.rdata` (the two literal ranges `0x45096c`–
-`0x4523f0` and `0x476348`–`0x4766c0`, §4.2) has exactly one immediate push as
-its load or select site. The 221 sites fall into three clusters, and no site
-lies anywhere else in `.text`:
+§4.2's literal census found every `pic\*.tad` path literal of the build inside
+two `.rdata` ranges (`0x45096c`–`0x4523f0` and `0x476348`–`0x4766c0`). A load or
+select site names a container by pushing an immediate from those ranges, so
+scanning `.text` for those immediates finds every such site: 221 pushes, all
+inside three clusters, with none anywhere else in the code section:
 
 | cluster | sites | what it is |
 | --- | --- | --- |
@@ -1291,9 +1295,8 @@ their complete call sets, are:
 | body | role | calls |
 | --- | --- | --- |
 | `0x42d890` | HUD layer (`0xc4bdfb0`, `0xc4bdf5c`) | `0x406690` quads |
-| `0x42db80` | the mode-2 frame: the 12-cell grid `0xc4bce2c`, the object list `0xc4be9b0`, the screen dispatch | `0x42d890`, `0x406690`, `0x406a90`, `0x44c0dc`, `0x42c6b0`, `0x42cdc0`, and the screen draws (`0x419520`, `0x41a720`, `0x41f910`, `0x424270`, `0x42f7a0`, …) |
+| `0x42db80` | the mode-2 game frame (`0x42db80`–`0x42ec46`): the 12-cell grid `0xc4bce2c`, the object list `0xc4be9b0`, the screen dispatch, then the story layer — the intro overlay quad `0xc4be030/34/3c` (gated on `0xc4bc338 == 1` and `0xc4be048 == 1` at `0x42e986`), the transition body `0x4180e0`, the effect object, and `0x43f710` while the script state > 0 | `0x42d890`, `0x406690`, `0x406a90`, `0x44c0dc`, `0x42c6b0`, `0x42cdc0`, the screen draws (`0x419520`, `0x41a720`, `0x41f910`, `0x424270`, `0x42f7a0`, …), `0x4180e0`, `0x42d2d0`, `0x43f710` |
 | `0x42d2d0` | the effect object `0xc4bebac` (§16.4) | `0x406690` quads, `0x44c0dc` text, `0x406a90` |
-| `0x42e9a8`–`0x42ec46` | the story layer: overlay quad `0xc4be030/34/3c`, transition body `0x4180e0`, effect object, then `0x43f710` while the script state > 0 | `0x406690`, `0x4180e0`, `0x42d2d0`, `0x43f710` |
 | `0x43e510` | the script page draw (`0x43f710` state ≠ 2/3/5) | 15 × `0x406690`, `0x43d1a0`, `0x43de80` |
 | `0x41ed90` | the dialogue line and name draw | 4 × `0x406690` (boxes), 4 × `0x406770` (text runs) |
 | `0x41f210` | the choice draw | 2 × `0x406690`, `0x406770`, `0x44c0dc` |
@@ -1326,8 +1329,9 @@ The shape is one 36-byte record table, read three ways: `0x47c288 + 36k`,
 0x64`, a stride of four rows). Its rows hold small counters (`0`, `1`, `2`, `3`,
 `0x27`) and float pairs: `730.0`/`1022.0` at `0x47c308`/`0x47c30c` and
 `1280.0`/`720.0` at `0x47c398`/`0x47c39c` — effect parameters and client-pixel
-anchors (the client is 1280×720). The table holds no pointer, no `.tad` id and
-no segment index.
+anchors (the client rectangle is the viewport literal `0x477e80` =
+`(0.0, 0.0, 1280.0, 720.0)`). The table holds no pointer, no `.tad` id and no
+segment index.
 
 The object `0xc4bebac` (`+0x14` is its live word, `+0x38` its type) is drawn by
 `0x42d2d0`: one quad at the object position, then a type dispatch whose arms
@@ -1346,10 +1350,10 @@ The native story screen is the black clear plus coloured quads and text, so the
 port's black frame is the data and **no background draw is missing**. The port
 must not draw a substitute background: doing so would add a picture the copy
 does not carry. The picture-bearing surfaces of this title are the title/menu
-loaders (`0x445161`–`0x4453d7`), the ward/patient screen (`0x416502`–`0x4167b3`)
-and the index selectors (`0x43fa46`–`0x4410c8`); the first is ported
-(`title::Frame`), the other two are game screens whose rows stay named `Open`
-in §15/§4.4.
+loaders (`0x445161`–`0x4453d7`, ported as `title::Frame`), the ward/patient
+screen bodies (`0x416502`–`0x4167b3`) and the index selectors
+(`0x43fa46`–`0x4410c8`); the latter two belong to game screens outside the story
+presentation and are not implemented here.
 
 The residual of §11 is unchanged: the command and effect arms are reproduced
 only as named failures with their arm RVA (`story::KIND_ARMS`), and the
