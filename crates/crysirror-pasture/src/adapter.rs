@@ -262,7 +262,14 @@ impl TickHooks for Stage {
         }
         if self.story.script().is_some() {
             if ctrl_released {
-                self.story.fill_line();
+                // The Ctrl key-up is in the native confirm mask itself
+                // (0x38f47 reads 0x4a3d8a/8b): an incomplete reveal is filled
+                // and consumed (0x38f21-0x38f3f), a fully revealed line is
+                // confirmed and advances.
+                if self.story.fill_line() {
+                    return Ok(());
+                }
+                self.story.confirm_line()?;
                 return Ok(());
             }
             if edge {
