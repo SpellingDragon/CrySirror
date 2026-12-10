@@ -4189,6 +4189,15 @@ fn text(machine: &Machine, name: &str) -> String {
     }
 }
 
+/// Reads a string Lua global by dotted table path (`scr.uifunc`), the cells
+/// the framework's UI table (`system/adv/var.lua:30-36`) names surfaces in.
+fn text_path(machine: &Machine, path: &str) -> String {
+    match machine.global_path(path) {
+        crysirror_lua::Value::Str(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        other => panic!("global `{path}` is not a string: {other:?}"),
+    }
+}
+
 /// Reads one variable-store value as text (the containers hold raw bytes; the
 /// probes store ASCII).
 fn variable(machine: &Machine, name: &str) -> String {
@@ -7172,10 +7181,9 @@ end\n\
             .expect("the step"),
         VmYield::WaitForInput
     );
-    // The surrogate fires the F7 record (the save handler runs). The
-    // handler's own key reads (`param.key`, isDown(118), isDownEdge(118))
-    // stay a named Open: the surrogate press does not yet ride the shared
-    // button the record's key state is read through (SATD-artemis-native-save).
+    // The surrogate fires the F7 record (the handler runs). The handler's own
+    // key reads (`param.key`, `isDown(118)`, `isDownEdge(118)`) are measured
+    // by `artemis_param_key_reaches_the_handler_with_the_surrogate_state`.
     assert!(truth(&machine, "pushes"), "TAB did not press the F7 record");
 
     // `SHIFT` pressed: the VK_F8 record fires with code 119.
@@ -7202,9 +7210,6 @@ end\n\
         VmYield::WaitForInput
     );
     assert!(truth(&machine, "pushes"), "F7 itself stopped pressing F7");
-    // `param.key` delivery to the handler is measured as absent for every
-    // path today (the canonical F7 included) — a named Open beside the
-    // surrogate reads, not a regression of this batch.
 }
 
 /// `save` → mutate → `load` round-trips through the client Save mount, and
@@ -7769,3 +7774,264 @@ fn scratch_real_boot_click2_enter() {
     }
 }
 
+
+
+/// `param.key` reaches a `setonpush` handler as the selector the record was
+/// registered with, and the handler's own `e:isDown` reads see the surrogate
+/// press on the code the record names.
+///
+/// `setonpush` (0x1708b0) stores the whole tag the framework's writer builds
+/// (`handler="calllua"`, `function="setonpush_calllua"`, `adv`/`ui`/`btn`,
+/// `system/adv/keyconfig.lua:23-31`) and the pump hands that sheet back to
+/// the dispatcher, whose `calllua` body (`0x158080`) passes the tag's own map
+/// as the call's table argument. `setonpush_calllua` reads exactly
+/// `tonumber(param.key)` (`keyconfig.lua:85`), so the key has to arrive.
+/// The state queries are the same handler's `e:isDown`: the surrogate press
+/// (`host_map::SURROGATE_KEYS`: TAB→F7 118, SHIFT→F8 119) rides the
+/// `key_press_mask` bit, and the surrogate's own VK code (`9`, `16`) stays
+/// unbound, so it reads false by name.
+#[test]
+fn artemis_param_key_reaches_the_handler_with_the_surrogate_state() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+pushes = 0\n\
+seen = \"\"\n\
+function on_push(e, param)\n\
+\tpushes = pushes + 1\n\
+\tseen = table.concat({type(param.key), tostring(tonumber(param.key)),\n\
+\t\ttostring(e:isDown(118)), tostring(e:isDownEdge(118)),\n\
+\t\ttostring(e:isDown(119)), tostring(e:isDownEdge(119)),\n\
+\t\ttostring(e:isDown(9)), tostring(e:isDown(16))}, \",\")\n\
+end\n\
+function go()\n\
+\te:tag{\"setonpush\", key=(118), handler=\"calllua\", [\"function\"]=\"on_push\"}\n\
+\te:tag{\"setonpush\", key=(119), handler=\"calllua\", [\"function\"]=\"on_push\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let press = |bit: u64| {
+        let mut frame = crysirror_core::service::InputFrame::default();
+        frame.buttons_down = bit;
+        frame.buttons_pressed = bit;
+        frame
+    };
+    // `TAB` presses VK_F7 (118): the record fires with its own key and the
+    // handler sees F7 down and its down edge; `VK_TAB` itself reads false.
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let _ = machine
+        .step(&mut host, press(crysirror_core::service::buttons::TAB), 64)
+        .expect("the surrogate step");
+    assert!(truth(&machine, "pushes"), "TAB did not fire the F7 record");
+    assert_eq!(
+        text(&machine, "seen"),
+        "string,118,true,true,false,false,false,false",
+        "the handler did not receive the registered key and its key state"
+    );
+
+    // `SHIFT` presses VK_F8 (119): the other record fires, and the F7 state
+    // is clear.
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let _ = machine
+        .step(&mut host, press(crysirror_core::service::buttons::SHIFT), 64)
+        .expect("the surrogate step");
+    assert!(truth(&machine, "pushes"), "SHIFT did not fire the F8 record");
+    assert_eq!(
+        text(&machine, "seen"),
+        "string,119,false,false,true,true,false,false"
+    );
+
+    // A real F7 still presses F7, with the same delivered key.
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let _ = machine
+        .step(&mut host, press(crysirror_core::service::buttons::F7), 64)
+        .expect("the F7 step");
+    assert_eq!(
+        text(&machine, "seen"),
+        "string,118,true,true,false,false,false,false"
+    );
+}
+
+/// An unregistered press delivers no key to anything, and a key code with no
+/// shared button answers false by name instead of defaulting to a press.
+///
+/// The pump fires only the records whose code the frame presses
+/// (`Machine::pump_input`), so `VK_SPACE` with records for 118/119 runs no
+/// handler and `param.key` is never read. `e:isDown` on a code outside
+/// `KEY_BINDINGS` and the surrogate table (`999`, the pad block `260`) has no
+/// shared bit to read: the answer is false and the code is logged
+/// (`SATD-artemis-input-keys`). A `setonpush` record that names no `function`
+/// fails by name when it fires, rather than dispatching nothing silently.
+#[test]
+fn artemis_param_key_unregistered_press_delivers_no_key() {
+    const PROBE: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+pushes = 0\n\
+unbound = nil\n\
+pad = nil\n\
+function on_push(e, param) pushes = pushes + 1 end\n\
+function probe()\n\
+\tunbound = e:isDown(999)\n\
+\tpad = e:isDown(260)\n\
+end\n\
+function go()\n\
+\te:tag{\"setonpush\", key=(118), handler=\"calllua\", [\"function\"]=\"on_push\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"probe\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(PROBE);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(
+        !truth(&machine, "unbound") && !truth(&machine, "pad"),
+        "a code with no shared button answered pressed"
+    );
+    let mut space = crysirror_core::service::InputFrame::default();
+    space.buttons_down = crysirror_core::service::buttons::SPACE;
+    space.buttons_pressed = crysirror_core::service::buttons::SPACE;
+    assert_eq!(
+        machine.step(&mut host, space, 64).expect("the step"),
+        VmYield::WaitForInput
+    );
+    assert!(
+        !truth(&machine, "pushes"),
+        "an unregistered key fired a handler"
+    );
+
+    // A record with no `function` fails by name when its key fires.
+    const NAMELESS: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go() e:tag{\"setonpush\", key=(118)} end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_machine(NAMELESS);
+    let mut host = fresh_host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let mut tab = crysirror_core::service::InputFrame::default();
+    tab.buttons_down = crysirror_core::service::buttons::TAB;
+    tab.buttons_pressed = crysirror_core::service::buttons::TAB;
+    let error = format!(
+        "{:#}",
+        machine
+            .step(&mut host, tab, 64)
+            .expect_err("a function-less record must fail when it fires")
+    );
+    assert!(
+        error.contains("setonpush key 118") && error.contains("function"),
+        "the function-less record did not fail by name: {error}"
+    );
+}
+
+/// Gated: the phone's `TAB`/`SHIFT` presses reach the retail action table
+/// through `param.key`, opening the save and load surfaces from the ADV.
+///
+/// The chain: `advkey.def` binds `118 → SAVE` and `119 → LOAD`
+/// (`system/csv_android.tbl`), `setonpush_init` registers one `setonpush`
+/// record per row with `handler="calllua"`, `["function"]="setonpush_calllua"`
+/// and the row's `adv`/`ui`/`btn` (`system/adv/keyconfig.lua:23-31`), and the
+/// handler reads `tonumber(param.key)` (`keyconfig.lua:85`) before dispatching
+/// `adv_save`/`adv_load` (`system/adv/adv.lua:159-161`). `open_ui` writes the
+/// surface name into `scr.uifunc` (`adv.lua:60-102`), so that cell is the
+/// product-visible proof that the key arrived.
+#[test]
+fn artemis_param_key_presses_the_save_action_on_the_retail_adv() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("artemis_param_key_presses_the_save_action_on_the_retail_adv: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+
+    // Boot to the title, press `bt_start` (339,628 136x66), and walk to the
+    // ADV's click wait; the probe measured the first stop there as
+    // `click2:141` with status 1.
+    fn ready_adv(root: &std::path::Path) -> (Machine, Host) {
+        let pack = mount(root).expect("the four volumes mount");
+        let mut machine =
+            Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+        let mut host = ticking_host(64);
+        for _ in 0..512 {
+            match machine.step(&mut host, Default::default(), 4096) {
+                Ok(VmYield::WaitUntil(_)) => {}
+                Ok(_) => break,
+                Err(error) => panic!("the retail boot failed: {error:#}"),
+            }
+        }
+        let mut hover = crysirror_core::service::InputFrame::default();
+        hover.pointer_x = 407;
+        hover.pointer_y = 661;
+        let _ = machine.step(&mut host, hover, 4096).expect("the hover step");
+        let mut press = hover;
+        press.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+        press.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+        let _ = machine
+            .step(&mut host, press, 4096)
+            .expect("the start press");
+        for _ in 0..600 {
+            match machine.step(&mut host, hover, 4096) {
+                Ok(VmYield::WaitUntil(_)) => {}
+                Ok(yielded) => {
+                    assert_eq!(
+                        stop_state(&machine, yielded),
+                        "input",
+                        "the ADV did not park at its click wait"
+                    );
+                    return (machine, host);
+                }
+                Err(error) => panic!("the title start failed: {error:#}"),
+            }
+        }
+        panic!("the ADV never reached its click wait");
+    }
+
+    let key = |bit: u64| {
+        let mut frame = crysirror_core::service::InputFrame::default();
+        frame.buttons_down = bit;
+        frame.buttons_pressed = bit;
+        frame
+    };
+
+    let (mut machine, mut host) = ready_adv(&root);
+    assert!(
+        matches!(machine.global_path("scr.uifunc"), crysirror_lua::Value::Nil),
+        "a surface was already open before the key press"
+    );
+    let tab = machine.step(&mut host, key(crysirror_core::service::buttons::TAB), 4096);
+    assert!(
+        tab.is_ok(),
+        "the TAB press failed: {:#}",
+        tab.err().map(|error| format!("{error:#}")).unwrap_or_default()
+    );
+    assert_eq!(
+        text_path(&machine, "scr.uifunc"),
+        "save",
+        "TAB did not press VK_F7's `adv SAVE` through `param.key`"
+    );
+
+    let (mut machine, mut host) = ready_adv(&root);
+    let shift = machine.step(&mut host, key(crysirror_core::service::buttons::SHIFT), 4096);
+    assert!(
+        shift.is_ok(),
+        "the SHIFT press failed: {:#}",
+        shift.err().map(|error| format!("{error:#}")).unwrap_or_default()
+    );
+    assert_eq!(
+        text_path(&machine, "scr.uifunc"),
+        "load",
+        "SHIFT did not press VK_F8's `adv LOAD` through `param.key`"
+    );
+}

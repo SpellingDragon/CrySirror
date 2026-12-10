@@ -1834,6 +1834,31 @@ impl Machine {
         (&self.label, self.item_index)
     }
 
+    /// One Lua global by dotted table path, e.g. `scr.uifunc`.
+    ///
+    /// The framework keeps its UI state in the `scr`/`flg`/`gscr` tables
+    /// (`system/adv/var.lua:30-36`), and the surface a button opened is named
+    /// by `scr.uifunc` (`system/adv/adv.lua:60-102`); the gated retail probes
+    /// read exactly those cells. A missing global or a non-table segment
+    /// answers `Nil`.
+    pub fn global_path(&self, path: &str) -> Value {
+        let mut parts = path.split('.');
+        let Some(first) = parts.next() else {
+            return Value::Nil;
+        };
+        let mut value = self.lua.global(first);
+        for part in parts {
+            let Value::Table(table) = value else {
+                return Value::Nil;
+            };
+            match self.lua.get_field(table, part) {
+                Ok(next) => value = next,
+                Err(_) => return Value::Nil,
+            }
+        }
+        value
+    }
+
     /// The yield a stream that is not advancing hands the host.
     ///
     /// The native tick (`0x14f510`) only leaves the engine on status 14
