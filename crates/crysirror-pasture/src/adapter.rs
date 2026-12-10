@@ -243,6 +243,23 @@ impl TickHooks for Stage {
         // 0x315a0 on the current page base, which either loads the row's next
         // page or records the row's effect and closes the page.
         let ctrl_released = input.released & buttons::CTRL != 0;
+        // A waiting choice group takes the delivery frame's D-pad and ENTER
+        // before the line confirm: UP/DOWN move the 1-based hover the native
+        // hit loop stores (`obj+0x8c`, 0x38881) and ENTER runs the measured
+        // per-page answer arm (0x438a0c/0x438a31/0x438a5a for the tutorial
+        // page).
+        if self.story.current_choice().is_some() {
+            if input.pressed & buttons::UP != 0 {
+                self.story.move_choice(-1);
+            }
+            if input.pressed & buttons::DOWN != 0 {
+                self.story.move_choice(1);
+            }
+            if input.pressed & buttons::ENTER != 0 {
+                self.story.answer_choice()?;
+            }
+            return Ok(());
+        }
         if self.story.script().is_some() {
             if ctrl_released {
                 self.story.fill_line();
@@ -277,6 +294,10 @@ impl TickHooks for Stage {
     /// same tick.
     fn advance_story(&mut self, _tick: &Tick) -> Result<()> {
         self.story.tick_line();
+        // A closed page queues the measured next scene step (the start
+        // controller's event page 0x4088f6 or the rest screen's first page
+        // 0x41745c); it opens on the tick after the page ended.
+        self.story.advance_scene()?;
         Ok(())
     }
 
@@ -1034,7 +1055,7 @@ fn start_or_continue(
             machine
                 .hooks_mut()
                 .story
-                .open_page(Arc::clone(image), page)?;
+                .open_intro(Arc::clone(image), page)?;
         }
     }
     screens.enter_game();

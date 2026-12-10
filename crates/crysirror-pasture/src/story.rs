@@ -293,6 +293,52 @@ impl Menu {
 /// page's native dispatch key.
 pub const INTRO_SCENE_RVA: u32 = 0x88a78;
 
+/// RVA of the start controller's first event page (VA `0x488340`).
+///
+/// The controller's destination-4 phase-1 arm (`0x4088f6`, `push 0x488340`;
+/// `0x408900`, `call 0x431120`) is the only static loader of this table. Its
+/// boundary row (`0x488340`, case `0x31ba9`) stores transition `0x0f` at
+/// `0x31bb1`, the value the prologue body's gate consumes.
+pub const PROLOGUE_BRIEFING_RVA: u32 = 0x88340;
+
+/// RVA of the prologue page the transition-`0x0f` gate loads (VA `0x488ad8`).
+///
+/// The gate is in the prologue body (`0x1b290`): `0x1b909` tests the intro
+/// flag `0xc4bc338 == 1` and transition `0xc4bdf6c == 0x0f`, `0x1b91b` pushes
+/// `0x488ad8`, `0x1b925` clears the transition and `0x1b92f` calls the loader
+/// `0x431120`; the second gate at `0x1ba3f`/`0x1ba48` tests the transition
+/// alone. Its boundary row (case `0x31bbd`) loads the next page `0x488ec8`
+/// (`0x31bc5`/`0x31bcf`).
+pub const PROLOGUE_PAGE_RVA: u32 = 0x88ad8;
+
+/// RVA of the prologue page whose boundary row stores transition `0x10`
+/// (VA `0x488ec8`, case `0x31bed`: store `0x31bf5`, overlay `0x31c09`-`0x31c2d`).
+pub const PROLOGUE_TAIL_RVA: u32 = 0x88ec8;
+
+/// The transition value the prologue gate consumes (`0x0f` at `0x1b912` and
+/// `0x1ba3f`).
+pub const PROLOGUE_GATE_TRANSITION: u32 = 0x0f;
+
+/// The two measured gate addresses, carried by their named failures.
+pub const PROLOGUE_GATE_RVAS: [u32; 2] = [0x1b909, 0x1ba3f];
+
+/// RVA of the prologue tutorial page (VA `0x488100`).
+///
+/// The first rest screen's sub-state 1 pushes it at RVA `0x1745c` (`0x41745c`),
+/// and the info pages the page's own choice loads return to it at record index
+/// 9 (`0x43bfcd`/`0x43bfdf` → `0x43cb2f`, index store `0x43cb3e`).
+pub const TUTORIAL_PAGE_RVA: u32 = 0x88100;
+
+/// The tutorial page's choice record index (the return arm stores `9` at
+/// `0x43cb3e`; the group's first record is the page's tenth).
+pub const TUTORIAL_CHOICE_INDEX: usize = 9;
+
+/// Record kinds the line bodies consume without presenting a line and whose
+/// state effect this leaf does not model: `0x0a` sets script state `0x0a` and
+/// resets the effect object (`0x436d0d`-`0x436d37`), `0x10` sets script state
+/// `6` (`0x4390e9`-`0x4390ee`).
+pub const KIND_MARKERS: [u32; 2] = [0x0a, 0x10];
+
 /// Bytes per script record: `lea ecx,[eax+eax*2]` then `[eax+ecx*8+…]`
 /// (RVA `0x438d9c`/`0x438da2`) scales the line index by `3 * 8 = 24`.
 pub const SCRIPT_RECORD_BYTES: usize = 0x18;
@@ -372,6 +418,12 @@ pub enum PageStep {
         kind: u32,
         /// `+0x14` label pointers, in option order.
         labels: Vec<u32>,
+    },
+    /// A record kind the line bodies consume in place without a line and
+    /// whose state effect stays unmodelled ([`KIND_MARKERS`]).
+    Marker {
+        /// Record kind (`0x0a` or `0x10`).
+        kind: u32,
     },
     /// Kind `0x16`: the page boundary that ends a page.
     PageBoundary,
@@ -464,6 +516,10 @@ impl ScriptPage {
                     steps.push(PageStep::Command { kind, arg });
                     records += 1;
                 }
+                kind if KIND_MARKERS.contains(&kind) => {
+                    steps.push(PageStep::Marker { kind });
+                    records += 1;
+                }
                 kind if (KIND_CHOICE_FIRST..=KIND_CHOICE_LAST).contains(&kind) => {
                     let count = usize::try_from(kind - KIND_CHOICE_FIRST + 2)
                         .context("choice option count")?;
@@ -503,8 +559,8 @@ impl ScriptPage {
                 other => bail!(
                     "script record {rva:#010x} carries kind {other:#x}: the page rebuild admits \
                      only {KIND_TEXT} (text line), {KIND_SPEAKER} (speaker), {KIND_COMMANDS:#x?} \
-                     (commands), {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} (choices) and \
-                     {KIND_PAGE_BREAK:#x} (page boundary)"
+                     (commands), {KIND_MARKERS:#x?} (markers), {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} \
+                     (choices) and {KIND_PAGE_BREAK:#x} (page boundary)"
                 ),
             }
             rva += SCRIPT_RECORD_BYTES as u32;
@@ -842,6 +898,60 @@ pub enum Advance {
     Ended,
 }
 
+/// The tutorial choice's measured answer table (page base VA `0x488100`).
+///
+/// The kind-7 hit loop (`0x387de`) dispatches each option through a hard-coded
+/// per-page action: option 0 at `0x438a0c` loads `0x489318` (`0x438a16`),
+/// option 1 at `0x438a31` loads `0x489420` (`0x438a3b`), option 2 at
+/// `0x438a5a` loads `0x488e38` (`0x438a64`). Other pages' action tables are
+/// not recovered and stay named `Open` (`choice-menus`).
+pub const TUTORIAL_ANSWERS: [u32; 3] = [0x489318, 0x489420, 0x488e38];
+
+/// The three measured answer arms of [`TUTORIAL_ANSWERS`], in option order.
+pub const TUTORIAL_ANSWER_SITES: [u32; 3] = [0x438a0c, 0x438a31, 0x438a5a];
+
+/// The info pages whose kind-`0x0c` record returns to the tutorial page at
+/// record index [`TUTORIAL_CHOICE_INDEX`] (`0x43bfcd`/`0x43bfdf` → `0x43cb2f`;
+/// index store `0x43cb3e`).
+pub const TUTORIAL_INFO_PAGES: [u32; 2] = [0x489318, 0x489420];
+
+/// The choice hit geometry: `x` in `[287.5, 992.5]` (`0x476d94`/`0x477010`),
+/// row `y = 160 + 90 i +/- 35` (`0x476c9c`/`0x476c14`/`0x476b64`).
+pub const CHOICE_HIT_LEFT: f32 = 287.5;
+/// Right edge of the measured hit band.
+pub const CHOICE_HIT_RIGHT: f32 = 992.5;
+/// First row's centre.
+pub const CHOICE_ROW_FIRST: f32 = 160.0;
+/// Row pitch.
+pub const CHOICE_ROW_STEP: f32 = 90.0;
+/// Half height of one hit band.
+pub const CHOICE_HALF_HEIGHT: f32 = 35.0;
+
+/// The hit rectangle of option `index` (0-based), as the native loop builds it.
+pub fn choice_rect(index: usize) -> Rect {
+    let centre = CHOICE_ROW_FIRST + CHOICE_ROW_STEP * index as f32;
+    Rect {
+        x: CHOICE_HIT_LEFT as i32,
+        y: (centre - CHOICE_HALF_HEIGHT) as i32,
+        width: (CHOICE_HIT_RIGHT - CHOICE_HIT_LEFT) as u32,
+        height: (CHOICE_HALF_HEIGHT * 2.0) as u32,
+    }
+}
+
+/// The measured choice answer table for a page base, if recovered.
+fn choice_answers(page_va: u32) -> Option<&'static [u32]> {
+    (page_va == 0x488100).then_some(&TUTORIAL_ANSWERS)
+}
+
+/// A measured scene-flow step the story queues after a closed page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SceneStep {
+    /// The start controller's event page (`0x4088f6`).
+    Briefing,
+    /// The rest screen's first page (`0x41745c`).
+    Tutorial,
+}
+
 /// The page scheduler (`0x315a0`) and the open page's cursor.
 ///
 /// The scheduler holds the page base, the record index and the reveal counter
@@ -864,6 +974,18 @@ pub struct PageScheduler {
     image: Option<Arc<[u8]>>,
     pending: Option<PageEffect>,
     choice: Option<ScriptChoice>,
+    /// The 1-based hover the kind-6..9 hit loop stores at `obj+0x8c`
+    /// (`0x38881`); 0 before the pointer enters a band.
+    choice_hover: u32,
+    /// The intro-run flag `0xc4bc338`: set by the new-game arm (`0x4082be`),
+    /// cleared by the day start (`0x4084bc`). The transition-`0x0f` gate reads
+    /// it (`0x1b909`).
+    intro: bool,
+    /// The live transition word `0xc4bdf6c`: the last value a boundary row
+    /// stored. The gate reads it (`0x1b912`/`0x1ba3f`).
+    transition: u32,
+    /// A measured scene step the closed page queued.
+    scene: Option<SceneStep>,
 }
 
 /// The behaviour row a page scheduler miss reports.
@@ -880,6 +1002,10 @@ impl PageScheduler {
             image: None,
             pending: None,
             choice: None,
+            choice_hover: 0,
+            intro: false,
+            transition: 0,
+            scene: None,
         }
     }
 
@@ -990,7 +1116,65 @@ impl PageScheduler {
         self.image = Some(image);
         self.pending = None;
         self.choice = None;
+        self.choice_hover = 0;
+        self.intro = false;
+        self.transition = 0;
+        self.scene = None;
         self.settle()
+    }
+
+    /// Present the page the new-game arm loads (`0x4082b4`) and set the
+    /// intro-run flag it stores right after (`0x4082be`, `0xc4bc338 = 1`).
+    ///
+    /// The flag is what makes the prologue body's transition-`0x0f` gate fire
+    /// (`0x1b909`); the day-start arm clears it (`0x4084bc`).
+    pub fn open_intro(&mut self, image: Arc<[u8]>, page: ScriptPage) -> Result<()> {
+        self.open(image, page)?;
+        self.intro = true;
+        Ok(())
+    }
+
+    /// Run the scene step a closed page queued.
+    ///
+    /// Both steps are measured loaders: the start controller's destination-4
+    /// phase-1 arm (`0x4088f6`, page `0x488340`) and the rest screen's first
+    /// page (`0x41745c`, page `0x488100`). The step that enters the rest
+    /// screen clears the intro flag the way the day-start arm does (`0x4084bc`).
+    pub fn advance_scene(&mut self) -> Result<Option<Advance>> {
+        let Some(step) = self.scene.take() else {
+            return Ok(None);
+        };
+        let image = self
+            .image
+            .clone()
+            .context("the page scheduler has no executable bytes: a scene opens from the user's game.exe .data")?;
+        let (base_rva, leaves_intro) = match step {
+            SceneStep::Briefing => (PROLOGUE_BRIEFING_RVA, false),
+            SceneStep::Tutorial => (TUTORIAL_PAGE_RVA, true),
+        };
+        let page = ScriptPage::rebuild(&image, base_rva).with_context(|| {
+            format!("scene step {step:?} rebuilds page {base_rva:#010x}")
+        })?;
+        self.cursor = Some(ScriptCursor {
+            page,
+            index: 0,
+            revealed: 0,
+            line_len: 0,
+        });
+        self.choice = None;
+        self.choice_hover = 0;
+        self.transition = 0;
+        if leaves_intro {
+            self.intro = false;
+        }
+        self.settle()?;
+        Ok(Some(match self.current_line() {
+            Some(line) => Advance::Line(line),
+            None => {
+                debug_assert!(self.choice.is_some());
+                Advance::Choice
+            }
+        }))
     }
 
     /// Consume the records the story body eats without presenting (speaker
@@ -1015,6 +1199,14 @@ impl PageScheduler {
                         .expect("the cursor was checked before the step was classified")
                         .index += 1;
                 }
+                Some(PageStep::Marker { .. }) => {
+                    // A marker record is consumed in place like a speaker; its
+                    // script-state effect is not modelled (KIND_MARKERS).
+                    self.cursor
+                        .as_mut()
+                        .expect("the cursor was checked before the step was classified")
+                        .index += 1;
+                }
                 Some(PageStep::Choice { kind, labels }) => {
                     let (kind, labels) = (*kind, labels.clone());
                     self.choice = Some(ScriptChoice {
@@ -1022,6 +1214,9 @@ impl PageScheduler {
                         kind,
                         labels,
                     });
+                    // The port's D-pad binding starts on the first option; the
+                    // native word stays 0 until the pointer enters a band.
+                    self.choice_hover = 1;
                     return Ok(());
                 }
                 Some(PageStep::Command { kind, arg }) => {
@@ -1085,6 +1280,110 @@ impl PageScheduler {
     /// The captured choice group waiting for an answer, if any.
     pub fn choice(&self) -> Option<&ScriptChoice> {
         self.choice.as_ref()
+    }
+
+    /// The 1-based hover of the waiting choice (0 when no choice waits).
+    pub fn choice_hover(&self) -> u32 {
+        if self.choice.is_some() {
+            self.choice_hover
+        } else {
+            0
+        }
+    }
+
+    /// Move the choice hover by `delta` options, wrapping.
+    ///
+    /// The native loop is pointer-driven (the 1-based word at `obj+0x8c`,
+    /// `0x38881`); the delivery frame's D-pad is the port's binding, declared
+    /// like the title menu's.
+    pub fn move_choice(&mut self, delta: i32) -> bool {
+        let Some(choice) = self.choice.as_ref() else {
+            return false;
+        };
+        let count = choice.labels.len() as i64;
+        if count == 0 {
+            return false;
+        }
+        let hover = i64::from(self.choice_hover.max(1));
+        self.choice_hover = ((hover - 1 + i64::from(delta)).rem_euclid(count) + 1) as u32;
+        true
+    }
+
+    /// Answer the waiting choice with its hovered option.
+    ///
+    /// The option's page is the measured per-page action (`0x438a0c` /
+    /// `0x438a31` / `0x438a5a` for the tutorial page); a page whose action
+    /// table is not recovered fails by name with its page base and the group's
+    /// record. The selected branch's page then presents its first line.
+    pub fn answer_choice(&mut self) -> Result<Advance> {
+        let index = self.choice_hover.max(1) as usize - 1;
+        self.answer_choice_at(index)
+    }
+
+    fn answer_choice_at(&mut self, index: usize) -> Result<Advance> {
+        let Some(choice) = self.choice.as_ref() else {
+            bail!("no choice group waits: nothing to answer");
+        };
+        let record_rva = choice.record_rva;
+        let kind = choice.kind;
+        let count = choice.labels.len();
+        if index >= count {
+            bail!(
+                "the choice group at {record_rva:#010x} has {count} options; option {} is out of \
+                 range",
+                index + 1
+            );
+        }
+        let base_va = self
+            .cursor
+            .as_ref()
+            .context("a choice group without a page cursor")?
+            .page
+            .base_va();
+        let Some(answers) = choice_answers(base_va) else {
+            let behaviour = crate::rules::behaviour("choice-menus")
+                .expect("the behaviour inventory carries the choice-menus row");
+            bail!(
+                "Open: behaviour `{}` at RVA {:#x} is not implemented: page base {base_va:#010x} \
+                 carries a kind {kind:#x} choice at {record_rva:#010x} with {count} options, and \
+                 its per-page action table (hit loop 0x387de/0x38c31) is unrecovered",
+                behaviour.name,
+                behaviour.rva
+            );
+        };
+        let target = answers[index];
+        let site = TUTORIAL_ANSWER_SITES[index];
+        let image_base = self.image_base()?;
+        let loaded = target.checked_sub(image_base).with_context(|| {
+            format!(
+                "the choice answer at {site:#010x} loads {target:#010x}, below the image base \
+                 {image_base:#010x}"
+            )
+        })?;
+        let image = self
+            .image
+            .clone()
+            .context("the choice answer needs the executable bytes the page opened from")?;
+        let page = ScriptPage::rebuild(&image, loaded).with_context(|| {
+            format!(
+                "the choice answer for page {base_va:#010x} option {} ({site:#010x}) loads page \
+                 {target:#010x}",
+                index + 1
+            )
+        })?;
+        self.choice = None;
+        self.choice_hover = 0;
+        self.cursor = Some(ScriptCursor {
+            page,
+            index: 0,
+            revealed: 0,
+            line_len: 0,
+        });
+        self.settle()?;
+        Ok(match self.current_line() {
+            Some(line) => Advance::Line(line),
+            None => Advance::Choice,
+        })
     }
 
     /// Units revealed of the current line.
@@ -1173,7 +1472,7 @@ impl PageScheduler {
         let mut at = index;
         let step = loop {
             match cursor.page.steps().get(at + 1) {
-                Some(PageStep::Speaker { .. }) => {
+                Some(PageStep::Speaker { .. }) | Some(PageStep::Marker { .. }) => {
                     at += 1;
                     continue;
                 }
@@ -1232,6 +1531,10 @@ impl PageScheduler {
                         });
                         self.pending = Some(effect);
                         self.choice = None;
+                        self.choice_hover = 0;
+                        // A row that wrote no transition leaves the live word
+                        // where the last writer put it.
+                        self.transition = effect.transition().unwrap_or(self.transition);
                         self.settle()?;
                         Ok(match self.current_line() {
                             Some(line) => Advance::Line(line),
@@ -1242,8 +1545,53 @@ impl PageScheduler {
                         })
                     }
                     PageDispatch::End { effect } => {
-                        self.cursor = None;
+                        self.transition = effect.transition().unwrap_or(self.transition);
                         self.pending = Some(effect);
+                        self.choice = None;
+                        self.choice_hover = 0;
+                        // The intro-to-prologue gate (0x1b909/0x1ba3f): the
+                        // flag `0xc4bc338` is set and the transition word is
+                        // `0x0f`, so the prologue page is loaded and the
+                        // transition cleared (0x1b91b-0x1b92f).
+                        if self.intro && self.transition == PROLOGUE_GATE_TRANSITION {
+                            let image = self.image.clone().with_context(|| {
+                                format!(
+                                    "the prologue gate {PROLOGUE_GATE_RVAS:#x?} has no \
+                                     executable bytes: its page opens from the user's game.exe"
+                                )
+                            })?;
+                            let page = ScriptPage::rebuild(&image, PROLOGUE_PAGE_RVA)
+                                .with_context(|| {
+                                    format!(
+                                        "the prologue gate {PROLOGUE_GATE_RVAS:#x?} loads page \
+                                         {PROLOGUE_PAGE_RVA:#010x}"
+                                    )
+                                })?;
+                            self.cursor = Some(ScriptCursor {
+                                page,
+                                index: 0,
+                                revealed: 0,
+                                line_len: 0,
+                            });
+                            self.transition = 0;
+                            self.settle()?;
+                            return Ok(match self.current_line() {
+                                Some(line) => Advance::Line(line),
+                                None => Advance::Choice,
+                            });
+                        }
+                        // The two measured scene loaders that continue the
+                        // prologue chain after a loadless row.
+                        self.scene = if self.intro {
+                            match base_rva {
+                                INTRO_SCENE_RVA => Some(SceneStep::Briefing),
+                                PROLOGUE_TAIL_RVA => Some(SceneStep::Tutorial),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        self.cursor = None;
                         Ok(Advance::Ended)
                     }
                 }
@@ -1262,10 +1610,52 @@ impl PageScheduler {
                     kind,
                     labels,
                 });
+                self.choice_hover = 1;
                 Ok(Advance::Choice)
             }
             Step::Command { kind, arg } => {
                 let record_rva = cursor.page.record_rva(next_index);
+                // The measured return arm: the info page's kind-0x0c record
+                // reopens the tutorial page at the choice record
+                // (0x43bfb2-0x43bfdf -> 0x43cb2f, index store 0x43cb3e).
+                if kind == 0x0c && TUTORIAL_INFO_PAGES.contains(&base_va) {
+                    let image = self.image.clone().with_context(|| {
+                        format!(
+                            "the info-page return arm at {record_rva:#010x} needs the executable \
+                             bytes the page opened from"
+                        )
+                    })?;
+                    let page = ScriptPage::rebuild(&image, TUTORIAL_PAGE_RVA).with_context(|| {
+                        format!(
+                            "the kind {kind:#x} record {record_rva:#010x} of page {base_va:#010x} \
+                             returns to page {TUTORIAL_PAGE_RVA:#010x} at record \
+                             {TUTORIAL_CHOICE_INDEX} (0x43bfcd/0x43cb3e)"
+                        )
+                    })?;
+                    let target = TUTORIAL_PAGE_RVA
+                        + TUTORIAL_CHOICE_INDEX as u32 * SCRIPT_RECORD_BYTES as u32;
+                    let index = (0..page.steps().len())
+                        .find(|index| page.record_rva(*index) == target)
+                        .with_context(|| {
+                            format!(
+                                "the tutorial page has no record {target:#010x} at index \
+                                 {TUTORIAL_CHOICE_INDEX}"
+                            )
+                        })?;
+                    self.cursor = Some(ScriptCursor {
+                        page,
+                        index,
+                        revealed: 0,
+                        line_len: 0,
+                    });
+                    self.choice = None;
+                    self.choice_hover = 0;
+                    self.settle()?;
+                    return Ok(match self.current_line() {
+                        Some(line) => Advance::Line(line),
+                        None => Advance::Choice,
+                    });
+                }
                 let behaviour = dialogue_behaviour();
                 bail!(
                     "Open: behaviour `{}` at RVA {:#x} is not implemented for script record \
@@ -1396,6 +1786,34 @@ impl Story {
     /// next page reopens it from the same file.
     pub fn open_page(&mut self, image: Arc<[u8]>, page: ScriptPage) -> Result<()> {
         self.scheduler.open(image, page)
+    }
+
+    /// Present the new-game intro page and set the intro-run flag the new-game
+    /// arm stores right after it (`0x4082b4`/`0x4082be`, word `0xc4bc338`).
+    pub fn open_intro(&mut self, image: Arc<[u8]>, page: ScriptPage) -> Result<()> {
+        self.scheduler.open_intro(image, page)
+    }
+
+    /// Run the measured scene step a closed page queued (`0x4088f6` or
+    /// `0x41745c`), presenting the new page's first line or choice.
+    pub fn advance_scene(&mut self) -> Result<Option<Advance>> {
+        self.scheduler.advance_scene()
+    }
+
+    /// The 1-based hover of the waiting choice (0 when no choice waits).
+    pub fn choice_hover(&self) -> u32 {
+        self.scheduler.choice_hover()
+    }
+
+    /// Move the choice hover by `delta` options, wrapping.
+    pub fn move_choice(&mut self, delta: i32) -> bool {
+        self.scheduler.move_choice(delta)
+    }
+
+    /// Answer the waiting choice with its hovered option and present the
+    /// selected branch's first line.
+    pub fn answer_choice(&mut self) -> Result<Advance> {
+        self.scheduler.answer_choice()
     }
 
     /// The scripted page on screen, if any.
