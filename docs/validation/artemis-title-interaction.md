@@ -1127,21 +1127,58 @@ open_ui('conf')`（`system/adv/adv.lua:159`）→ `open_ui` 写
 `conf_init` 置 `conf.dummy`、`config_page` 建 `csv.ui_config1`
 （`system/ui/config.lua:15-32,150-163`）。
 
-**命名 Open：跨文件 `jump` 之后 `[return]` 的恢复帧。** `fn.pop` 在栈空时
+**跨文件 `jump` 之后 `[return]` 的恢复帧（§20 关闭）。** `fn.pop` 在栈空时
 `tag{"return", eq=1}` 再 `stop2()`（`system/adv/system.lua:469-473`）；原生
 `return` 处理器 `0x157df0` 先调弹栈助手 `0x155c40`，栈计数
 `[engine+0xb78] == 0` 时回 al=1，处理器随即写状态 14（`0x157e3f`）并走
-`exit` 的停机路径。而本端口里 `fn.push` 的跨文件 `jump` 替换掉唯一脚本帧
-（`jump` 走 `0x144a30`，只做容器/标签定位），于是排队的 `return` 弹空栈：
-空栈臂与原生一致，结果为 `VmYield::Halted`。原生没有第三条路可补这一帧：
-`.text` 里对帧栈 `push_back`（`0x17eb20`）的调用点只有 `call` helper
-`0x144ba0`（`0x157d1f`）与 `0x1cf561`，`jump` 不 push。零售在 `fn.pop`
-之后要回到标题，说明引擎在标题执行期间仍持有一个可恢复的调用帧（启动时
-压入的基帧或 `[calllua]` 的保留帧，二者都未在本端口建立）。该帧缺失，
-所以 conf 面目前已"画出并注册"，会话在其出现后终止。未改写标题脚本；
-`SATD-artemis-script-stop-resume` 登记此 Open。
+`exit` 的停机路径。当时本端口把 `fn.push` 的跨文件 `jump` 实现成"弹掉再压入"，
+于是排队的 `return` 弹空栈，结果为 `VmYield::Halted`。`.text` 里对帧栈
+`push_back`（`0x17eb20`）的调用点只有 `call` helper `0x144ba0`（`0x157d1f`）
+与 `0x1cf561`——`jump` 不 push，所以这一帧来自 `0x1cf561` 的派发压栈（见 §20），
+不是 jump。未改写标题脚本；该帧的关闭记录见 §20，
+`SATD-artemis-script-stop-resume` 只余状态单元的 Open。
 
 **实现**：`Machine::global_path`（点路径读 `scr`/`flg`/`gscr` 单元，供
 gated 探针命名打开的面）。测试（均 gated）：
 `artemis_title_config_button_opens_the_conf_screen`、
 `artemis_title_config_press_outside_opens_no_conf`。
+
+## 20. 落地记录（frame 批，2026-12-10）
+
+**行为：config 面开合一个来回后回到标题，会话不终止。** 本批把 §19 命名 Open
+的帧语义按零售脚本的用法补上：派发器（Lua 侧 `e:tag`/`e:enqueueTag` 入队，
+`0x1c0691` 立即派发）在目标容器与当前帧不同的时候压一个保留帧，跳转在该帧里
+执行，发起的流保持为基帧。
+
+证据（均为零售原文与本 crate 记录）：
+
+| 事实 | 来源 |
+| --- | --- |
+| `fn.push(name,p)` 以 `e:tag{"jump", file="system/script.asb", label=("popfunc%02d")}` 打开面 | `system/adv/system.lua:442-458` |
+| `fn.pop` 组空时排队 `tag{"return", eq=1}` 再 `stop2()` | `system/adv/system.lua:460-476` |
+| `popfunc10`…`popfunc01` 各一条 `[calllua fn.pop]`，`popfunc01` 之后是 `[return]` | `system/script.asb`（条目段实测） |
+| `title_init` 以 `e:tag{"jump", file="system/ui.asb", label="title1_next"}` 进标题流 | `system/ui/title.lua:53-56` |
+| 框架要求基帧是 `first.iet`：`tags.reset2` 注释「スタックを空にしておく／[return]でfirst.iet*topに戻る」，并 `for i=2,#ss do e:tag{"return"} end` | `system/ui/title.lua:313-357` |
+| `releaseStack` 读 `ss[#ss-1].reservedCommands[#].parameter.handler`，命中就 `e:tag{"return"}` 释放上层帧 | `system/adv/func.lua:412-422` |
+| 帧栈 `push_back`（`0x17eb20`）调用点只有 `call` helper `0x144ba0`（`0x157d1f`）与 `0x1cf561`；`jump` 走 `0x144a30` 不 push；空栈 = 状态 14（`0x157e3f`） | `docs/native-api/artemis.md`、§19 |
+
+读法：`jump` 不压帧，`fn.push` 的跳转却必须让发起的流活下来，所以那一帧只能来自
+`0x1cf561` 的派发压栈；`reset2` 的「弹 `#ss-1` 帧回到 first.iet」与
+`releaseStack` 的 `reservedCommands.parameter.handler` 正是该帧的消费者。
+
+**实现**：`src/vm.rs` `run_native` 的 `jump` 臂。流内 `[jump]`（`Origin::Stream`）
+与同容器跳转把目标容器就地写回运行帧（`0x144a30`）；队列派发（`Origin::Queue`）
+且目标容器不同于运行帧时压入保留帧。`Machine::script_stack` 按 `getScriptStack`
+的形状（自底向上 `(source, cursor)`）对外报告帧栈，供探针区分基帧与保留帧。
+`return` 的空栈臂保持原生的状态 14（`VmYield::Halted`）。
+
+**测试**（fixture，无数据依赖）：`artemis_lua_jump_keeps_the_issuing_frame_as_the_base`
+—— 队列 `jump` 后 `getScriptStack` 深度 2、上层 `system/sub.iet`、下层
+`system/first.iet`，`[return]` 回到发起流并把它推到 `[stop]`；同一容器语义的
+反例（流内 `[jump]`）深度 1，`[return]` 走 `VmYield::Halted`。
+
+**测试**（gated，`ARTEMIS_CENSUS_GAME`）：`artemis_conf_round_trip_returns_to_the_title`
+—— 按下 (786,661) 后继续推进：`gscr.conf.page = 1`、`500.sy.1.0/2/9.0` 建成，
+任何一帧都不出现 `VmYield::Halted`，机器停在停靠态，且帧栈与按下前逐项相同
+（`system/first.iet` 基帧 + `system/ui.asb` 标题帧，游标未变）。
+

@@ -6686,6 +6686,103 @@ function title_button() reached = 1 end\n\
     assert_eq!(stop, "halted");
 }
 
+/// A jump the Lua dispatcher issues to another container runs in a reserved
+/// frame over the stream that issued it, and its `[return]` lands back there.
+///
+/// `fn.push` opens a screen with
+/// `e:tag{"jump", file="system/script.asb", label="popfunc%02d"}`
+/// (`system/adv/system.lua:442-458`) and `fn.pop` closes it with the
+/// `[return]` it queues once the group empties (`...:460-476`), so the screen
+/// has to run somewhere the caller's cursor survives. The dispatcher's push
+/// (`0x1cf561`; the `call` helper `0x144ba0` is the only other `0x17eb20` call
+/// site) does that, and `tags.reset2` relies on it: it pops `#ss - 1` frames
+/// with `[return]` to get "back to `first.iet` `*top`"
+/// (`system/ui/title.lua:313-357`).
+///
+/// The stream's own `[jump]` is the other case: `0x144a30` re-targets the
+/// running frame and pushes nothing, so a `[return]` there does empty the
+/// stack and takes the handler's status-14 exit arm.
+#[test]
+fn artemis_lua_jump_keeps_the_issuing_frame_as_the_base() {
+    const BOOT: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function open_screen()\n\
+\te:tag{\"jump\", file=\"system/sub.iet\", label=\"entry\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"open_screen\"]\n\
+[lua]\nboot_resumed = 1\n[/lua]\n\
+[stop]\n";
+    const SUB: &str = "*entry\n\
+[lua]\n\
+function watch(engine)\n\
+\te = engine\n\
+\tlocal ss = e:getScriptStack()\n\
+\treserved_depth = table.maxn(ss)\n\
+\treserved_top = ss[reserved_depth].file\n\
+\treserved_below = ss[reserved_depth - 1].file\n\
+end\n\
+[/lua]\n\
+[calllua function=\"watch\"]\n\
+[return]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", BOOT.as_bytes().to_vec()),
+        ("system/sub.iet", SUB.as_bytes().to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(
+        counter(&machine, "reserved_depth"),
+        2,
+        "the Lua jump did not run over the issuing frame: {:?}",
+        machine.script_stack()
+    );
+    assert_eq!(text(&machine, "reserved_top"), "system/sub.iet");
+    assert_eq!(
+        text(&machine, "reserved_below"),
+        "system/first.iet",
+        "the issuing stream is not the base frame"
+    );
+    assert!(
+        flag(&machine, "boot_resumed"),
+        "the `[return]` did not land back on the issuing stream"
+    );
+    let stack = machine.script_stack();
+    assert_eq!(stack.len(), 1, "the reserved frame was not popped: {stack:?}");
+    assert_eq!(stack[0].0, "system/first.iet");
+
+    // The stream's own cross-container `[jump]` re-targets the running frame
+    // instead: nothing is left below it, so the `[return]` is the exit arm.
+    const STREAM_BOOT: &str = "*top\n[jump file=\"system/sub.iet\" label=\"entry\"]\n[stop]\n";
+    const STREAM_SUB: &str = "*entry\n[return]\n";
+    let (dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", STREAM_BOOT.as_bytes().to_vec()),
+        ("system/sub.iet", STREAM_SUB.as_bytes().to_vec()),
+    ]);
+    let _keep = dir;
+    let mut machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+    let mut host = self::host();
+    let mut last = VmYield::WaitForInput;
+    for _ in 0..4 {
+        last = machine.step(&mut host, Default::default(), 64).expect("the stream passes");
+        if matches!(last, VmYield::Halted | VmYield::WaitForInput) {
+            break;
+        }
+    }
+    assert!(
+        matches!(last, VmYield::Halted),
+        "a stream jump opened a frame: {last:?} {:?}",
+        machine.script_stack()
+    );
+    assert!(machine.script_stack().is_empty(), "the exit left a frame behind");
+}
+
 /// `lyevent` stores one record per tag, keyed by the event `type` and the
 /// layer id.
 ///
@@ -8050,16 +8147,17 @@ fn artemis_param_key_presses_the_save_action_on_the_retail_adv() {
 /// through `csvbtn3("conf", "500", …)` and stores `gscr.conf.page = 1`
 /// (`system/ui/config.lua:15-32,150-163`).
 ///
-/// Named Open (measured 2026-12-10): the same `fn.pop` queues
-/// `[return]` + `[stop]` once the stack empties (`system/adv/system.lua:460-476`),
-/// and the cross-file `jump` that `fn.push` performs replaces the only script
-/// frame, so the `[return]` pops an empty stack — the native arm
-/// (`0x157df0` → `0x155c40`, count 0) that writes status 14 and stops the
-/// engine. The adapter mirrors that as `VmYield::Halted` at `popfunc01`, so
-/// the conf surface is drawn and its page-1 buttons registered, but the
-/// session ends where retail returns to the title. Native evidence that the
-/// jump cannot restore a frame: `jump` seeks through `0x144a30`, while the
-/// only frame push (`0x17eb20`) is called from the `call` helper `0x144ba0`.
+/// Named Open, corrected 2026-12-10: the same `fn.pop` queues
+/// `[return]` + `[stop]` once the stack empties (`system/adv/system.lua:460-476`).
+/// This probe used to record that the cross-file `jump` `fn.push` performs
+/// replaced the only script frame, so the `[return]` popped an empty stack and
+/// the session ended with `VmYield::Halted` at `popfunc01`. That was the
+/// adapter's frame model, not the engine's: the jump a Lua dispatcher issues
+/// runs in a reserved frame over the issuing stream (`0x1cf561`; `jump`
+/// `0x144a30` pushes nothing, the `call` helper `0x144ba0` is the only other
+/// `0x17eb20` call site), so the `[return]` pops back to the title. The round
+/// trip is pinned by `artemis_conf_round_trip_returns_to_the_title`; this probe
+/// keeps the surface assertion.
 #[test]
 fn artemis_title_config_button_opens_the_conf_screen() {
     let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
@@ -8165,6 +8263,100 @@ fn artemis_title_config_button_opens_the_conf_screen() {
             "the conf button `{id}` registered no click handler"
         );
     }
+}
+
+/// Gated retail round trip: opening the config screen and closing it again
+/// returns the stream to the title instead of ending the session.
+///
+/// The press runs `open_ui('conf')` → `fn.push("ui", …)`, i.e.
+/// `e:tag{"jump", file="system/script.asb", label="popfunc02"}`
+/// (`system/adv/system.lua:442-458`). `popfunc02` → `popfunc01` run one
+/// `[calllua fn.pop]` each and then `[return]`; the last `fn.pop` finds its
+/// group empty and queues `[return eq=1]` (`...:460-476`), so two frames have
+/// to come off a stack that the jump did not hollow out. The jump is a Lua
+/// dispatch, so it runs in a reserved frame over the title's stream
+/// (`0x1cf561`), and the `[return]` pops that frame: the title's own frame,
+/// cursor included, comes back on top and the queued `[stop]` parks it.
+///
+/// Before the frame fix the jump replaced the only frame and the same
+/// `[return]` emptied the stack, which is the native status-14 exit arm
+/// (0x155c40 → 0x157e3f) — `VmYield::Halted` here.
+#[test]
+fn artemis_conf_round_trip_returns_to_the_title() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("artemis_conf_round_trip_returns_to_the_title: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = ticking_host(64);
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(_) => break,
+            Err(error) => panic!("the retail boot failed: {error:#}"),
+        }
+    }
+    // `first.iet` is the base `tags.reset2` returns to
+    // (`system/ui/title.lua:313-357`); `title_init`'s jump put the title's
+    // `ui.asb` stream in the reserved frame above it.
+    let title = machine.script_stack();
+    assert_eq!(title.len(), 2, "the title stack is {title:?}");
+    assert_eq!(title[0].0, "system/first.iet", "the boot frame is not the base");
+    assert_eq!(title[1].0, "system/ui.asb", "the title stream is not the top frame");
+
+    let mut hover = crysirror_core::service::InputFrame::default();
+    hover.pointer_x = 786;
+    hover.pointer_y = 661;
+    machine.step(&mut host, hover, 4096).expect("the hover step");
+    let mut press = hover;
+    press.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    press.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    machine
+        .step(&mut host, press, 4096)
+        .expect("the config press");
+    assert_eq!(text_path(&machine, "scr.uifunc"), "conf", "the conf screen never opened");
+
+    // The conf tick builds page 1 and lands the queued `[return]`: the frame
+    // that has to come off is the reserved one, so the session parks on the
+    // title instead of yielding the terminal `Halted`.
+    let mut yields = Vec::new();
+    for _ in 0..8 {
+        let yielded = machine
+            .step(&mut host, hover, 4096)
+            .expect("the conf screen settles");
+        yields.push(format!("{yielded:?}"));
+        assert!(
+            !matches!(yielded, VmYield::Halted),
+            "the conf round trip ended the session: {yields:?} (stack {:?})",
+            machine.script_stack()
+        );
+        if machine.halted() {
+            break;
+        }
+    }
+    assert!(machine.halted(), "the conf screen never parked: {yields:?}");
+    assert!(
+        matches!(machine.global_path("gscr.conf.page"), crysirror_lua::Value::Num(page) if page == 1.0),
+        "`config_page` never stored the page: {:?}",
+        machine.global_path("gscr.conf.page")
+    );
+    for id in ["500.sy.1.0", "500.sy.2", "500.sy.9.0"] {
+        assert!(
+            machine.layer_properties(id).is_some(),
+            "the conf page row `{id}` was not built: {:?}",
+            diagnostics(&machine)
+        );
+    }
+    // The title's stream is back on top with the cursor the jump left it at:
+    // the reserved frame was popped, not the title.
+    assert_eq!(
+        machine.script_stack(),
+        title,
+        "the conf round trip did not restore the title's frame and cursor"
+    );
+    assert_eq!(text(&machine, "titlepage"), "bt_config");
 }
 
 /// Gated: a press outside the config button reaches no handler, so no conf

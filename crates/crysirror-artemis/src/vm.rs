@@ -1834,6 +1834,19 @@ impl Machine {
         (&self.label, self.item_index)
     }
 
+    /// The running script stack, bottom-up as `(source, item cursor)` pairs.
+    ///
+    /// This is the frame list the native `e:getScriptStack` (body `0x1c1b20`)
+    /// walks through `[engine+0xb78]`, without the reserved-command tables the
+    /// adapter does not model (`docs/native-api/artemis.md`). The probes read
+    /// it to tell the base frame from the frame a `call` or a Lua jump opened.
+    pub fn script_stack(&self) -> Vec<(String, usize)> {
+        self.frames
+            .iter()
+            .map(|frame| (frame.source.clone(), frame.at))
+            .collect()
+    }
+
     /// One Lua global by dotted table path, e.g. `scr.uifunc`.
     ///
     /// The framework keeps its UI state in the `scr`/`flg`/`gscr` tables
@@ -2396,7 +2409,7 @@ impl Machine {
                     return Ok(None);
                 }
                 if let Some(entry) = host_map::native_tag(&tag.name) {
-                    return self.run_native(host, tag, entry.route);
+                    return self.run_native(host, tag, entry.route, origin);
                 }
                 // The framework's own handler declined a name with no native
                 // row: the command is consumed with no capability effect.
@@ -2404,7 +2417,7 @@ impl Machine {
             }
         }
         if let Some(entry) = host_map::native_tag(&tag.name) {
-            return self.run_native(host, tag, entry.route);
+            return self.run_native(host, tag, entry.route, origin);
         }
         self.run_lua_tag(tag)
     }
@@ -2414,6 +2427,7 @@ impl Machine {
         host: &mut dyn HostServices,
         tag: Tag,
         route: Route,
+        origin: Origin,
     ) -> Result<Option<VmYield>> {
         match route.state() {
             State::Handled => {}
@@ -2461,8 +2475,36 @@ impl Machine {
                         })?;
                         let frame = Self::frame(&file, &bytes)
                             .with_context(|| format!("{}: `jump` target", tag.origin()))?;
-                        self.frames.pop();
-                        self.frames.push(frame);
+                        // `jump` (0x1577a0) resolves the container and the label
+                        // into the running frame (0x144a30) and never pushes a
+                        // frame (`0x17eb20` is reached only from the `call`
+                        // helper `0x144ba0` and from `0x1cf561`). A jump the
+                        // stream itself runs therefore re-targets the running
+                        // frame in place, exactly like a same-container jump.
+                        //
+                        // A jump the Lua dispatcher issued (the queue route,
+                        // `0x1c0691`) to *another* container is the guest move
+                        // `0x1cf561` covers: the dispatching frame's cursor has
+                        // to survive it, because `[return]` pops back to it. The
+                        // framework leans on that: `fn.push` jumps to
+                        // `system/script.asb`'s `popfunc%02d`
+                        // (`system/adv/system.lua:442-458`) and expects
+                        // `fn.pop`'s `[return]` (`...:460-476`) to land back on
+                        // the screen it was opened from, and `tags.reset2` pops
+                        // `#getScriptStack() - 1` frames with `[return]` to get
+                        // "back to `first.iet` `*top`"
+                        // (`system/ui/title.lua:313-357`). The reserved frame the
+                        // target runs in is the one `getScriptStack` reports with
+                        // its dispatching command.
+                        let reserved = origin == Origin::Queue
+                            && self.frames.last().is_some_and(|top| top.source != file);
+                        if reserved {
+                            self.frames.push(frame);
+                        } else if let Some(top) = self.frames.last_mut() {
+                            *top = frame;
+                        } else {
+                            self.frames.push(frame);
+                        }
                         self.seek(&label, &tag)?;
                     }
                     None => self.seek(&label, &tag)?,
@@ -2524,14 +2566,19 @@ impl Machine {
             }
             "return" => {
                 tag.only(&[])?;
+                // The framework's own record of the group it closed: `fn.pop`
+                // queues `[return eq=1]` when the function stack it just
+                // emptied carries `stop` (`system/adv/system.lua:469-473`).
+                // The native handler (0x157df0) pops one frame either way, so
+                // the attribute is accepted and not interpreted.
                 self.frames.pop();
                 if self.frames.is_empty() {
-                    // The `return` handler (0x157df0) only pops the script
-                    // stack; what the engine does with an emptied stack is not
-                    // established, so this keeps the terminal yield rather
-                    // than inventing a park. The retail streams refill the
-                    // stack from Lua (`reset2`, `system/ui/title.lua:313-357`),
-                    // not by returning off the bottom.
+                    // The pop helper (0x155c40) answers `[engine+0xb78] == 0`
+                    // to an emptied stack and the handler takes its status-14
+                    // exit arm (0x157e3f). Only frames the dispatcher opened
+                    // (`call`, and the reserved frame a Lua jump opens) can be
+                    // popped off the bottom, so reaching this is the engine's
+                    // own exit and stays terminal.
                     self.halted = true;
                     return Ok(Some(VmYield::Halted));
                 }

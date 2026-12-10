@@ -592,14 +592,14 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `exit` | 0x157f40 | Handled |
 | `flip` | 0x172810 | Handled (host frame boundary) |
 | `if` | 0x17d3f0 | Handled: `estimate` is substituted through the dispatcher `$` language (leading `$` runs the variable manager expression reader 0x1e47e0; `estimate="$t.load != 0"` becomes `1`/`0`) and read with C `atoi`; zero seeks the appender-written `index`. `elseif` shares the handler; `[else]`/`[/if]` are linked at load and not dispatched |
-| `jump` | 0x1577a0 | Handled |
+| `jump` | 0x1577a0 | Handled: resolves the container and the label into the running frame (0x144a30) and pushes nothing; a queue-dispatched jump to another container runs in a reserved frame over the issuing stream (`0x1cf561`) so its `[return]` lands back there (`docs/validation/artemis-title-interaction.md` §20) |
 | `load` | 0x15aa80 | Unsupported: native `BOWG`/`BOWX` container |
 | `lyc` | 0x166f90 | Handled: six native literals; a pack miss keeps the native empty node and is named in `image_misses`; `width`/`height`/`color`/`mask` refused by name |
 | `lydel` | 0x167e80 | Handled: integer ids remove the scene layer; dotted tree paths (`500.100`) and absent nodes remove nothing |
 | `lyprop` | 0x168e50 | Handled: property sheet stored, `alpha` reaches the sprite tint |
 | `lytweendel` | 0x16eb50 | Handled: removes the `lytween` records of one layer id; the property keeps its last sampled value |
 | `reset` | 0x15afe0 | Open: no attribute; three engine resets (0x14dcb0 reloads `ini.Boot`, `[engine+0x74]` 0x1cd3c0(0, 1), `[engine+0x64]` vtable +0x1c) whose ownership is not isolated |
-| `return` | 0x157df0 | Handled: pops one frame; a pop off an empty stack (`0x155c40`, `[engine+0xb78] == 0`) takes the handler's status-14 exit arm. Only `call` pushes a frame (`0x144ba0` → `0x17eb20`), `jump` (`0x144a30`) does not, so the title's config return halts here (SATD-artemis-script-stop-resume, `docs/validation/artemis-title-interaction.md` §19) |
+| `return` | 0x157df0 | Handled: pops one frame; a pop off an empty stack (`0x155c40`, `[engine+0xb78] == 0`) takes the handler's status-14 exit arm. `jump` (`0x144a30`) pushes nothing, so the frame a widget's `fn.push` jump leaves under its `[return]` is the dispatcher's reserved frame (`0x1cf561`, the second of the two `0x17eb20` call sites), not the jump's; `eq` is accepted and not interpreted (`docs/validation/artemis-title-interaction.md` §20) |
 | `seplay` | 0x175280 | Handled: `id`/`skippable` recorded (no shared SE registry); `file`/`loop`/`gain` reach the shared mixer |
 | `sestop` | 0x175fb0 | Handled: `id` recorded, `time` becomes the stop fade |
 | `sstop` | 0x174320 | Handled: `time` becomes the stop fade |

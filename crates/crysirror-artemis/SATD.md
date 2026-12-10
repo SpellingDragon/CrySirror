@@ -910,26 +910,36 @@ therefore resumes on the cursor move a jump performs
 (`docs/validation/artemis-title-interaction.md` §9 ❓1, §10.5): a `jump` that
 arrives while the stream is halted clears the halt and writes status 0.
 
-**Update 2026-12-10 (the title's config return).** The `[return]` a `fn.pop`
-queues when its Lua stack empties (`system/adv/system.lua:469-473`) has no
-frame to restore after `open_ui`'s cross-file `jump`: `jump` seeks through
-`0x144a30` (container/label resolution only), while the sole frame
+**Update 2026-12-10 (the title's config return): closed.** The `[return]` a
+`fn.pop` queues when its Lua stack empties (`system/adv/system.lua:469-473`)
+had no frame to restore after `open_ui`'s cross-file `jump`: `jump` seeks
+through `0x144a30` (container/label resolution only), while the sole frame
 `push_back` (`0x17eb20`) is called from the `call` helper `0x144ba0`
-(`0x157d1f`) and `0x1cf561` — so a jump never pushes. The native `return`
-handler `0x157df0` first calls the pop helper `0x155c40`, which answers al=1
-when `[engine+0xb78] == 0`; the handler then writes status 14 (`0x157e3f`)
-into the same engine-stop path as `exit` (`0x157f40`). The retail title still
-returns to itself after the config screen, so the engine holds a recoverable
-caller frame for the title span (a boot-time base frame or a `[calllua]`
-reserved frame); neither is established here. The adapter mirrors the native
-empty-stack arm with `VmYield::Halted`, so the conf surface is drawn and its
-page-1 buttons registered, then the session ends — named Open, evidence in
-`docs/validation/artemis-title-interaction.md` §19 and the gated
-`artemis_title_config_button_opens_the_conf_screen`.
+(`0x157d1f`) and `0x1cf561` — so a jump never pushes, and the adapter modelled
+the jump as a pop-and-push that left one frame. The retail title returns to
+itself after the config screen, so a frame survives the jump: `0x1cf561` is the
+dispatcher's push for a command the Lua side issued, which is why
+`tags.reset2` can pop `#getScriptStack() - 1` frames with `[return]` to get back
+to `first.iet` `*top` (`system/ui/title.lua:313-357`) and `releaseStack` reads
+the frame below the top's `reservedCommands[…]{"parameter"}{"handler"}`
+(`system/adv/func.lua:412-422`). The jump arm now re-targets the running frame
+for a stream `[jump]` (0x144a30) and runs a queue-dispatched jump to another
+container in a reserved frame on top of it, so `fn.pop`'s `[return]` pops that
+frame and the title's own stream resumes. Evidence:
+`docs/validation/artemis-title-interaction.md` §20, and the gated
+`artemis_conf_round_trip_returns_to_the_title`.
 
 **Remaining work.** Locate the native resume writer — the input pump that
 delivers a registered handler is the remaining candidate — and replace this
-model with its cell write and its ordering against the handler call.
+model with its cell write and its ordering against the handler call. The
+reserved-command tables of a frame are still not modelled
+(`docs/native-api/artemis.md`, `getScriptStack`), so `releaseStack` reads an
+empty list and releases nothing.
+
+**Closure evidence.** A call-site or cell-write trace showing status leaving 3,
+plus a boot whose click continues the stream without the jump-driven resume.
+The frame half is closed by the gated round trip above; the status cell remains
+this row's open part.
 
 **Closure evidence.** A call-site or cell-write trace showing status leaving 3,
 plus a boot whose click continues the stream without the jump-driven resume.
