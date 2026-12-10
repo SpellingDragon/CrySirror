@@ -28,8 +28,8 @@ use crysirror_bishop::script::{CODE_CHUNK, PROFILE, BsxEdge, BsxProgram, open_sc
 use crysirror_bishop::units::{EntryStatus, UNITS, Unit};
 use crysirror_bishop::vm::{
     BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, Config, DIALECT, DISPATCH, MESSAGE_VISUAL_ID, Machine,
-    OPCODE_CATALOG, OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, ScriptValue, TEXT_FACE,
-    UNDISPATCHED_GAPS,
+    OPCODE_CATALOG, OPCODE_RANGES, OpcodeGrade, SCRIPT_PACK, SELECT_VISUAL_ID, ScriptValue,
+    TEXT_FACE, UNDISPATCHED_GAPS,
 };
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::image_processing::ImageResource;
@@ -125,7 +125,7 @@ fn build_program_with_tables(
     put(1, &mut out, 0x1C);
     put(0xA8, &mut out, 0x20);
     put(0, &mut out, 0x24);
-    put(0xA, &mut out, 0x28);
+    put(0, &mut out, 0x28);
     put(code_offset as u32, &mut out, 0x2C);
     put(code.len() as u32, &mut out, 0x30);
     put(0, &mut out, 0x34);
@@ -3847,7 +3847,9 @@ fn bishop_bsx_title_reaches_the_single_byte_stop() {
 
 /// The `0x12` operand layout refuses every shape outside the measured set:
 /// unknown destination/source kinds, out-of-range ids, the `true` constant
-/// carrying anything but 1, and reading an unwritten variable.
+/// carrying anything but 1, and reading an unset temp cell. Reading a script
+/// variable is no longer a refusal: the variable file is initialized to the
+/// measured engine state (cell 0 `-1`, every other cell `0`).
 #[test]
 fn bishop_bsx_mov_operand_misuse_fails_by_name() {
     let labels = [("boot", 0)];
@@ -3868,10 +3870,6 @@ fn bishop_bsx_mov_operand_misuse_fails_by_name() {
     cases.push((
         mov18(3, 0, 5, 1),
         "before any executed instruction wrote it",
-    ));
-    cases.push((
-        mov18(3, 0, 3, 1),
-        "before any instruction wrote it",
     ));
     cases.push((mov18(4, 5, 0, 0), "argument register 5 is outside 1..=4"));
     for (instruction, expected) in cases {
@@ -3942,9 +3940,8 @@ fn bishop_bsx_symbol_tables_decode() {
 
 /// Anchor (α⁻): every unproven bytecode family is a named refusal — the
 /// remaining 18-byte operators, the compact engine-command family, the
-/// conditional jump forms, the payload forms with the `0x34` sentinel and the
-/// list form — naming the opcode, its code offset and the SATD key instead of
-/// guessing an effect.
+/// conditional jump forms, the select-end form and the list form — naming the
+/// opcode, its code offset and the SATD key instead of guessing an effect.
 #[test]
 fn bishop_bsx_unproven_operator_fails_by_name() {
     const SATD: &str = include_str!("../SATD.md");
@@ -3974,7 +3971,8 @@ fn bishop_bsx_unproven_operator_fails_by_name() {
 
     let text = refused_bytecode(program(&[marker(0), operand(0x34, 0xFFFF_FFFF)]));
     assert!(text.contains("opcode 0x34"), "{text}");
-    assert!(text.contains("0xffffffff sentinel"), "{text}");
+    assert!(text.contains("select-end form"), "{text}");
+    assert!(text.contains("Game-scene execution policy"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     let mut list = marker(0);
@@ -5863,8 +5861,9 @@ fn bishop_game_execution_division_edges_fail_by_name() {
 
 
 /// Anchor (α⁻, 02.10.9): the executed table is a closed set. The `0x00`
-/// control byte, a conditional jump over an unwritten `temp[0]`, the `0x33`
-/// payload and — with the policy off — the `0x1B` itself stay named refusals;
+/// control byte, a conditional jump over an unwritten `temp[0]`, a `0x33`
+/// site whose staged argument movs are absent and — with the policy off — the
+/// `0x1B` itself stay named refusals;
 /// the forms the 02.10.9 definition refused (`0x1C` step-down) execute now
 /// that the runtime table carries them.
 ///
@@ -5945,7 +5944,8 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
         machine.execution_notes()
     );
 
-    // The 0x33 payload stays outside the executed table.
+    // A 0x33 site without the staged argument movs the measured form carries
+    // is refused by the handler's own precondition instead of executing.
     let mut code = marker(0);
     code.push(0x33);
     code.extend([0u8; 12]);
@@ -5960,9 +5960,9 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 10)
-            .expect_err("the 0x33 payload stays refused"),
+            .expect_err("the zero-operand 0x33 site is refused"),
     );
-    assert!(text.contains("opcode 0x33"), "{text}");
+    assert!(text.contains("0x33 reads argument register 1"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     // Without the policy the 0x1B keeps the 02.10c named stop: the table is a
@@ -6042,15 +6042,37 @@ fn bishop_game_execution_true_jump_consumes_the_condition() {
     );
 }
 
-/// Anchor (α⁻, 02.10.9): an unwritten script variable is refused by name at
-/// both the comparison and the timer form — the rewrite never treats unset as
-/// zero (design §02.10.9.2).
+/// Anchor (α⁺, refrozen 2026-12-10): the script-variable file starts from
+/// the measured engine state — cell 0 (`#day`) `-1`, every other cell `0` —
+/// so a variable no executed instruction wrote reads as `0` and the branch
+/// over it runs. Evidence: the runtime dump of the 168-dword CScript variable
+/// array (0x3F82EA8) reads `-1, 0, 0, …`; the program's own `init_variable`
+/// leaves `#idea` untouched and `night` only ever steps it with `0x1B`, so
+/// the engine must define the cell before the first read. An unset temp cell
+/// keeps its refusal (the dump's temp file is not all-zero, so no initial
+/// value is claimed for it).
 #[test]
-fn bishop_game_execution_unset_variable_fails_by_name() {
-    // A comparison over a variable no executed instruction wrote.
+fn bishop_game_execution_variable_file_starts_from_the_measured_state() {
+    const SATD: &str = include_str!("../SATD.md");
+    assert!(SATD.contains("## SATD-bishop-variable-init"));
+    // boot marker; `#time == 1` (writes temp[0] = 0); false jump over the
+    // first `#day` comparison; `0x1b #idea` (0 -> 1); `#day == -1`.
     let mut code = marker(0);
-    code.extend(compare18(0x11, 1, 1)); // #time == 1, never written
-    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    code.extend(compare18(0x11, 1, 1));
+    let jump_at = code.len();
+    code.extend([0x06, 0, 0, 0, 0]);
+    code.extend(compare18(0x11, 0, -1)); // skipped by the taken branch
+    let step_at = code.len();
+    code.extend(unary12(0x1B, 3, 1, 2));
+    code.extend(compare18(0x11, 0, -1));
+    code[jump_at + 1..jump_at + 5].copy_from_slice(&(step_at as u32).to_le_bytes());
+    let pack = build_program_with_tables(
+        b"3.3",
+        &code,
+        &[("boot", 0)],
+        &[],
+        &["#day", "#time", "#idea"],
+    );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
     machine
         .step(&mut host, InputFrame::default(), 100_000)
@@ -6058,26 +6080,190 @@ fn bishop_game_execution_unset_variable_fails_by_name() {
     machine
         .begin_game_execution()
         .expect("the Game-scene execution policy starts after boot");
-    let text = error_text(
-        &machine
-            .step(&mut host, InputFrame::default(), 10)
-            .expect_err("the comparison over an unset variable is refused"),
-    );
-    assert!(text.contains("script variable 1 `#time`"), "{text}");
-    assert!(
-        text.contains("before any executed instruction wrote it"),
-        "{text}"
-    );
-    assert!(
-        text.contains("does not treat an unset variable as zero"),
-        "{text}"
-    );
-    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
 
-    // The timer form over the same unwritten variable.
+    // The measured initial file: #day = -1, #time = 0, #idea = 0.
+    assert_eq!(machine.script_variable(0), Some(ScriptValue::Integer(-1)));
+    assert_eq!(machine.script_variable(1), Some(ScriptValue::Integer(0)));
+    assert_eq!(machine.script_variable(2), Some(ScriptValue::Integer(0)));
+
+    machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect("the initialized file reaches the operators");
+    let notes = machine.execution_notes().join("\n");
+    assert!(
+        notes.contains("script variable 1 `#time` = 0 == integer 1 -> temp[0] = 0"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("timer advance: script variable 2 `#idea` 0 -> 1"),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("script variable 0 `#day` = -1 == integer -1 -> temp[0] = 1"),
+        "{notes}"
+    );
+    assert_eq!(machine.script_variable(2), Some(ScriptValue::Integer(1)));
+    assert_eq!(machine.pc(), code.len(), "the whole arm ran to its end");
+
+    // The taken branch skipped the first `#day` comparison: one note only.
+    assert_eq!(
+        notes
+            .lines()
+            .filter(|line| line.contains("script variable 0 `#day`"))
+            .count(),
+        1,
+        "{notes}"
+    );
+}
+
+/// One `0x33` select-option instruction (13 bytes: u32 slot at +1, value at
+/// +5, message at +9; the handler's measured record fields).
+fn select_option(slot: u32, value: u32, message: u32) -> Vec<u8> {
+    let mut bytes = vec![0x33];
+    bytes.extend_from_slice(&slot.to_le_bytes());
+    bytes.extend_from_slice(&value.to_le_bytes());
+    bytes.extend_from_slice(&message.to_le_bytes());
+    bytes
+}
+
+/// One `0x34` select-end instruction with the measured `-1` operand.
+fn select_end() -> Vec<u8> {
+    let mut bytes = vec![0x34];
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+    bytes
+}
+
+/// The select fixture: a two-option menu whose post-select comparison
+/// (`#select_type == 1`, the variable the container alias table maps API id
+/// 1000 to) takes one of two arms. The header alias table carries the entry
+/// the retail container carries at file+0xA8: id 1000, kind 0x0103, slot 4.
+fn select_program() -> Vec<u8> {
     let mut code = marker(0);
-    code.extend(unary12(0x1B, 3, 1, 1));
-    let pack = build_program_with_tables(b"3.3", &code, &[("boot", 0)], &[], &["#day", "#time"]);
+    code.extend(mov18(4, 1, 0, (-2i32) as u32)); // arg1 = -2 (the measured mode)
+    code.extend(mov18(4, 2, 0, 1)); // arg2 = 1
+    code.extend(select_option(0, 1, 0));
+    code.extend(mov18(4, 1, 0, (-2i32) as u32));
+    code.extend(mov18(4, 2, 0, 2));
+    code.extend(select_option(1, 2, 1));
+    code.extend(select_end());
+    code.extend(compare18(0x11, 4, 1)); // #select_type == 1
+    let jump_at = code.len();
+    code.extend([0x06, 0, 0, 0, 0]);
+    code.extend(mov18(3, 2, 0, 10)); // #result = 10 (option 1)
+    let goto_at = code.len();
+    code.extend([0x04, 0, 0, 0, 0]);
+    let second = code.len() as u32;
+    code.extend(mov18(3, 2, 0, 20)); // #result = 20 (option 2)
+    let done = code.len() as u32;
+    code.extend(marker(1)); // the shared arm tail; the jump lands on it
+    code[jump_at + 1..jump_at + 5].copy_from_slice(&second.to_le_bytes());
+    code[goto_at + 1..goto_at + 5].copy_from_slice(&done.to_le_bytes());
+    let mut pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &[("boot", 0), ("done", done)],
+        &[],
+        &["#day", "#time", "#result", "#select_value", "#select_type"],
+        &["選択肢A", "選択肢B"],
+    );
+    // The header alias table: offset 0xA8 (@0x20), one entry (@0x28).
+    pack[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
+    pack[0xA8..0xAA].copy_from_slice(&1000u16.to_le_bytes());
+    pack[0xAA..0xAC].copy_from_slice(&0x0103u16.to_le_bytes());
+    pack[0xAC..0xB0].copy_from_slice(&4u32.to_le_bytes());
+    pack
+}
+
+/// Anchor (α⁺, 2026-12-10): the select family executes. `0x33` registers the
+/// two options (slot, value, message text), `0x34` surfaces the menu and
+/// waits, and the pick is written into the API variable the container alias
+/// table maps id 1000 to (`#select_type`, slot 4) — so the caller's own
+/// `#select_type == 1` comparison selects its arm. The write-back is the
+/// engine's path (0x44B2F0 matches the record by value and stores the record
+/// value at 0x44B41D; the sample alias table resolves 1000 → 4).
+#[test]
+fn bishop_game_execution_select_menu_branches() {
+    const SATD: &str = include_str!("../SATD.md");
+    assert!(SATD.contains("## SATD-bishop-select-family"));
+    let pack = select_program();
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack.clone());
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 1_000)
+        .expect("the menu registers its options and waits");
+    assert_eq!(yielded, VmYield::WaitUntil(host.now + 16));
+    assert!(machine.choice_wait());
+    assert_eq!(machine.choice_focus(), 0);
+    let choices = machine.choices().to_vec();
+    assert_eq!(choices.len(), 2);
+    assert_eq!(
+        (choices[0].slot, choices[0].value, choices[0].message),
+        (0, 1, 0)
+    );
+    assert_eq!(choices[0].text, "選択肢A");
+    assert_eq!(choices[0].translation_key(), "bishop:bsxx.dat#msg:0");
+    assert_eq!(
+        (choices[1].slot, choices[1].value, choices[1].message),
+        (1, 2, 1)
+    );
+    assert_eq!(choices[1].text, "選択肢B");
+    let menu_visuals = host
+        .commands
+        .iter()
+        .filter(|command| {
+            matches!(
+                command,
+                Command::PutVisual { id, .. } if *id == SELECT_VISUAL_ID
+            )
+        })
+        .count();
+    assert_eq!(menu_visuals, 1, "the menu published one visual");
+    let notes = machine.execution_notes().join("\n");
+    assert!(notes.contains("select option: slot 0, value 1, message 0"), "{notes}");
+    assert!(notes.contains("select menu: 2 option(s)"), "{notes}");
+
+    // A save cannot be taken with the menu pending (the schema carries no
+    // options); the refusal names the reason instead of dropping the menu.
+    let text = error_text(&machine.session_state().expect_err("pending menu is not savable"));
+    assert!(text.contains("select menu waits"), "{text}");
+
+    // Confirm option 1: #select_type = 1, the == 1 comparison takes its arm.
+    machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+            1_000,
+        )
+        .expect("the pick executes and the arm runs");
+    assert!(!machine.choice_wait());
+    assert!(machine.choices().is_empty());
+    assert_eq!(machine.script_variable(4), Some(ScriptValue::Integer(1)));
+    assert_eq!(machine.script_variable(2), Some(ScriptValue::Integer(10)));
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("select: pick value 1 -> script variable 4 `#select_type`")),
+        "{:?}",
+        machine.execution_notes()
+    );
+    assert!(
+        host.commands
+            .iter()
+            .any(|command| matches!(command, Command::RemoveVisual { id } if *id == SELECT_VISUAL_ID)),
+        "the menu visual is removed after the pick"
+    );
+
+    // Focus movement and the other arm: DOWN highlights option 2, confirm
+    // writes value 2, the == 1 comparison falls to the false arm.
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
     machine
         .step(&mut host, InputFrame::default(), 100_000)
@@ -6085,17 +6271,33 @@ fn bishop_game_execution_unset_variable_fails_by_name() {
     machine
         .begin_game_execution()
         .expect("the Game-scene execution policy starts after boot");
-    let text = error_text(
-        &machine
-            .step(&mut host, InputFrame::default(), 10)
-            .expect_err("the timer form over an unset variable is refused"),
-    );
-    assert!(text.contains("script variable 1 `#time`"), "{text}");
-    assert!(
-        text.contains("before any executed instruction wrote it"),
-        "{text}"
-    );
-    assert!(text.contains("SATD-bishop-game-execution"), "{text}");
+    machine
+        .step(&mut host, InputFrame::default(), 1_000)
+        .expect("the menu waits");
+    machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::DOWN,
+                ..Default::default()
+            },
+            1_000,
+        )
+        .expect("the direction moves the cursor");
+    assert_eq!(machine.choice_focus(), 1);
+    assert!(machine.choice_wait(), "a direction key keeps the menu");
+    machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+            1_000,
+        )
+        .expect("the second pick executes");
+    assert_eq!(machine.script_variable(4), Some(ScriptValue::Integer(2)));
+    assert_eq!(machine.script_variable(2), Some(ScriptValue::Integer(20)));
 }
 
 /// Read-only retail evidence for the 02.10.9 arc: `BISHOP_CENSUS_GAME` names
@@ -6463,7 +6665,16 @@ fn bishop_rewritten_save_round_trip_restores_variables_and_position() {
     let mut host2 = FixtureHost::new_with_saves(&assets, saves.clone());
     let mut vm2 = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
     boot_to_title(&mut vm2, &mut host2);
-    assert_eq!(vm2.machine().script_variable(0), None, "a fresh boot writes nothing");
+    assert_eq!(
+        vm2.machine().script_variable(0),
+        Some(ScriptValue::Integer(-1)),
+        "the measured initial file: #day = -1"
+    );
+    assert_eq!(
+        vm2.machine().script_variable(1),
+        Some(ScriptValue::Integer(0)),
+        "the measured initial file: #time = 0"
+    );
     vm2.load_session(&mut host2, 0).expect("the slot loads");
     assert_eq!(vm2.scenes().scene(), &Scene::Game);
     assert_eq!(vm2.machine().pc(), pc);

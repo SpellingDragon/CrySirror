@@ -257,9 +257,12 @@ inventory) has no loader and no store. The `op 0x60` variable-operand form
 **Evidence.** The names (`#day`, `#time`, `#result`, `#select_value`,
 `#select_type`, `@museum_state`, …) and dotted suffixes (`#nanako.progres`)
 exist in the container, but the table's record layout and the object field
-layout are unassigned; nothing writes or reads a value yet. The six units'
+layout are unassigned; the native table route reads and writes no value yet.
+The machine's own script store is separate: it starts from the measured
+engine state (`SATD-bishop-variable-init`) and is written by the executed
+operators (`SATD-bishop-game-execution`). The six units'
 `territory`/`training`/`day_result` entries are variable-driven, so the
-rewrite needs the store before those entrances can be promised.
+rewrite needs the native store before those entrances can be promised.
 
 **Retire when.** The variable table decodes into named typed cells, an object
 field access resolves against a recorded layout, and the minimal-path records
@@ -698,15 +701,20 @@ effects are instruction-level:
 | `0x12` source kind 5 | mov handler 0x44A359 reading `[temp+id*4]` at 0x44A3FB | the temp file, **not** a boolean constant: all 215 sites read temp 1 right after the arithmetic site that writes it (the 02.10.9 "true" reading is superseded) |
 
 **What still yields to the declaration.** The compact commands
-(`0x1E`–`0x32`/`0x34`–`0x39`/`0x3F`–`0x41`) are recovered only at the
+(`0x1F`–`0x26`/`0x28`–`0x32`/`0x3F`–`0x41`) are recovered only at the
 opcode→vtable level (command dispatch 0x40F4E0 with the byte index 0x40F570;
 the runtime carries no per-command name table), so they stay recorded no-ops
 under the existing declaration. The `0x00`–`0x02`/`0x0B` control bytes, the
-payloads (`0x33`/`0x34`/`0x36`/`0x3E`) and `0x39` keep their named refusal.
+replay/list payloads (`0x36`/`0x3E`) and `0x39` keep their named refusal; the
+select family (`0x33`/`0x34`) moved out of this set on 2026-12-10
+(`SATD-bishop-select-family`).
 
 **Policy boundary.** The switch is booted-only and idempotent; Boot, Title and
 every strict VM test keep the `SATD-bishop-bsx-semantics` stop. Each executed
-definition records one note per site. An unset variable or temp cell and a
+definition records one note per site. The script-variable file starts from
+the measured engine state (cell 0 `#day` `-1`, every other cell `0`;
+`SATD-bishop-variable-init`), so a variable the program never writes reads as
+`0`; an unset temp cell, a null variable a restored session carries, and a
 non-integer variable are refused by name (⊘ unset read as zero), and the
 native `idiv` #DE cases are refused by name instead of inventing a value.
 The schema-1 save's `condition` field carries `temp[0]`'s predicate; every
@@ -714,12 +722,16 @@ stop a save can be taken at refuses before consuming an operand, so the exact
 cell value is not needed across a restore.
 
 **Evidence.** Read-only gate `bishop_retail_game_flow_crosses_a_scene`
-(`BISHOP_CENSUS_GAME`, 2026-12-09, re-run after the §02.10.9.6 landing): from
-the retail boot handoff the flow runs `main` → `morning` → `L07_001`'s seven
-pool lines (36939–36945) → `L02_000`'s first line (8808, 「——那么，去看看情况吧」),
-8 lines and 421 notes, then stops at
-`Bishop BSXScript pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 `#idea` before any executed instruction wrote it (SATD-bishop-game-execution)`
-— the named stop design §02.10.9.4 predicted. The 02.10.9 definition crossed
+(`BISHOP_CENSUS_GAME`, 2026-12-09, re-run 2026-12-10 after the select-family
+and variable-init landing): from the retail boot handoff the flow runs `main` →
+`morning` → `L07_001`'s seven pool lines (36939–36945) → `L02_000`'s first
+line (8808, 「——那么，去看看情况吧」), 8 lines and 441 notes
+(`retail_game_flow=lines:8 notes:441 stop:<none>`); the 6,000-step
+continuation reaches no named stop and no halt. The 2026-12-09 record stopped
+one step after the crossing at
+`pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 `#idea` before any executed instruction wrote it`;
+the measured variable-file start (`#idea = 0`) turns that comparison into
+`0 > 0 -> temp[0] = 0` and the flow continues. The 02.10.9 definition crossed
 to `L01_022` (6210) under its direction table (`0x0D` = `>`); the runtime
 `0x0D` = `<` selects a different branch, and the seven `L07_001` lines now
 lead to `L02_000`. Synthetic anchors:
@@ -731,15 +743,98 @@ lead to `L02_000`. Synthetic anchors:
 `bishop_game_execution_arithmetic_writes_the_temp_file`,
 `bishop_game_execution_unary_value_forms`,
 `bishop_game_execution_division_edges_fail_by_name`,
-`bishop_game_execution_unset_variable_fails_by_name`,
+`bishop_game_execution_variable_file_starts_from_the_measured_state`,
+`bishop_game_execution_select_menu_branches`,
 `bishop_game_execution_unknown_operator_fails_by_name`.
 
 **Open.** The compact command effects (beyond the opcode→vtable level) and the
-retail scene selection stay unrecovered; the farthest stop (`#idea` unset)
-names where the executed flow runs out.
+retail scene selection stay unrecovered; the executed flow now runs past the
+`L02_000` crossing until the 6,000-step probe ends without a named stop, so the
+next stop has to be measured, not predicted.
 
 **Retire when.** The command table's per-command names/effects (or a licensed
 run) close the remaining rows; the anchors do not change.
+
+## SATD-bishop-select-family — the 0x33/0x34 select family
+
+**Scope.** [`vm::Machine::exec_select_option`/`exec_select_end`/
+`advance_choice`/`write_selection`/`submit_choice_menu`](src/vm.rs), the
+`ChoiceOption`/`choices`/`choice_wait`/`choice_focus` surface and
+[`script::BsxVariableAlias`/`BsxProgram::alias`](src/script.rs).
+
+**The sample record (2026-12-10, linear decode of `[0x100, 0x169469)`).**
+128,338 instructions over 46 opcodes; `0x33` ×86 and `0x34` ×43. Every `0x33`
+is `op + three u32` (13 bytes: slot at +1, value at +5, message at +9) and is
+preceded by the two staged `0x12` movs — destination kind 4, ids 1 then 2,
+sources integer 0 — with `arg1 = -2` and `arg2 = the value operand` at 86/86
+sites; the values are `{1, 2}` and the slots run 0..85 in stream order. Every
+`0x34` carries the `0xFFFFFFFF` operand at 43/43 sites.
+
+**The runtime wiring.** `0x33` handler 0x44A680 reads the staged `arg1`/`arg2`
+beside the three operands into a 24-byte record and queues it at script+0x194.
+`0x34` handler 0x44A9FF stores its operand at script+0x1AC and runs the choice
+handler (host command 25, 0x40F21F), whose write-back (0x44B2F0 record match,
+store at 0x44B404/0x44B41D) writes the picked record's value through the
+container alias table to API variable id 1000; the sample's table resolves
+1000 → kind 0x103, script variable 4 (`#select_type`), which the caller
+compares right after the call.
+
+**What the machine does.** Under the Game-scene execution policy only, `0x33`
+records the option (the staged pair must match the measured shape; a site
+without it is refused by the handler precondition with
+`SATD-bishop-bsx-semantics`) and `0x34` surfaces the menu and waits
+(`WaitUntil` one frame). Directions move the highlight, a confirm writes the
+picked value into the aliased script variable, removes `SELECT_VISUAL_ID` and
+resumes after `0x34`; the caller's own comparison then selects its arm. The
+menu rows are the adapter's declared layout (stacked text above the message
+area), not the retail window. A save cannot be taken while the menu waits —
+the schema carries no options (`SATD-bishop-save`).
+
+**Evidence.** Synthetic anchor `bishop_game_execution_select_menu_branches`
+(option registration, the hold on `0x33` shape and `0x34` sentinel, focus
+movement, both picks, the `#select_type == 1` arms, the save refusal, the
+visual lifecycle). The retail flow (`bishop_retail_game_flow_crosses_a_scene`)
+runs past the `L02_000` crossing with the family in the executed table.
+
+**Open.** The native menu presentation (window, row geometry, captions inside
+the window) is not recovered; the option captions ride the message pool and
+the 09.4 key face (`bishop:bsxx.dat#msg:<index>`).
+
+**Retire when.** A licensed run or a dump of the menu window pins the
+presentation; the write-back path is already at the instruction level.
+
+## SATD-bishop-variable-init — the script-variable file's initial state
+
+**Scope.** [`vm::initial_variables`](src/vm.rs) and every
+`Machine::script` store creation.
+
+**Evidence.** The runtime dump of the title state (`image.run1.bin` companion
+regions, 02.10) reads the 168-dword CScript variable array (0x3F82EA8) as
+`-1, 0, 0, …`: cell 0 (`#day`) carries the new-game sentinel `-1`, every other
+cell `0`. The program corroborates the zero half: its `init_variable` body
+deliberately leaves eight variables untouched (including `#idea`, which only
+ever steps with `0x1B`), so the engine must define those cells before the
+first read. The dump does not say whether the `-1` attaches to cell 0 or to
+the name `#day`; the adapter starts cell 0 at `-1` (the descriptor 6/7 table
+carries 167 `#` names and one `@` name).
+
+**What the machine does.** `Machine::enter`/the boot path create the variable
+store from that file, so a variable no executed instruction wrote reads as `0`
+(cell 0 as `-1`) and a comparison over it runs. Temp cells and
+argument/engine registers keep their named refusals; a null variable a
+restored session carries and any non-integer value are refused by name rather
+than read as zero.
+
+**Anchor.** `bishop_game_execution_variable_file_starts_from_the_measured_state`
+(the initial `-1/0/0`, the `#time == 1` comparison, the `0x1B` step, the taken
+`#day == -1` branch, one note per site). The gated retail flow's 2026-12-09
+`#idea` unset stop disappears under this state (`SATD-bishop-game-execution`).
+
+**Open.** The `-1` owner (cell vs name) and any per-scene reinitialization are
+unpinned; a licensed run settles both.
+
+**Retire when.** A licensed run or a deeper dump pins the sentinel owner and
+the reinitialization points.
 
 ## SATD-bishop-native-calls
 

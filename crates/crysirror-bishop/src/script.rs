@@ -14,8 +14,9 @@
 //! | --- | --- |
 //! | 0x00 | `BSXScript 3.3\0` (NUL-padded to 0x10) |
 //! | 0x10 | `0x400`; meaning unassigned ❓ |
-//! | 0x14 `3`, 0x18 `0x56`, 0x1C `1`, 0x24 `0`, 0x28 `0xA` | measured; meaning unassigned |
-//! | 0x20 | `0xA8`: the fixed header's end |
+//! | 0x14 `3`, 0x18 `0x56`, 0x1C `1`, 0x24 `0` | measured; meaning unassigned |
+//! | 0x20 | API-variable alias table offset (`0xA8` in the sample, right after the descriptor block; the runtime CScript keeps the same table pointer at +0x50 — 0x57E00C8 in the dump) |
+//! | 0x28 | alias-table entry count (`0xA` = 10 in the sample; the runtime count at +0x54 is 10; entries are 8 bytes `{u16 id, u16 kind, u32 slot}`) |
 //! | 0x2C | code offset (`0x100` in the sample) |
 //! | 0x30 | code length (`0x169369` in the sample) |
 //! | 0x34 | `0x90DE` = 37,086; the text-string count (⚠️ by position) |
@@ -72,6 +73,18 @@ const HEADER_LEN: usize = 0x10;
 const SUPPORTED_VERSION: &str = "3.3";
 /// End of the fixed header, the 14 descriptors included (design §02.10.6).
 pub const HEADER_END: usize = 0xA8;
+/// The API-variable alias table: a `(offset, count)` header pair pointing at
+/// `count` 8-byte entries `{u16 id, u16 kind, u32 slot}`. The runtime CScript
+/// object keeps the table pointer and count at +0x50/+0x54 (dump: 0x57E00C8 /
+/// 10, i.e. file+0xA8 for this sample) and resolves an API id through it
+/// (`0x44B7A0`: kind 0x102 → the engine cell array at +0x38, kind 0x103 → the
+/// script-variable array at +0x40). The 0x34 selection write-back names API
+/// id 1000, which the sample maps to script-variable slot 4 (`#select_type`).
+const ALIAS_TABLE_OFFSET_FIELD: usize = 0x20;
+const ALIAS_COUNT_FIELD: usize = 0x28;
+const ALIAS_ENTRY_LEN: usize = 8;
+const ALIAS_KIND_ENGINE: u16 = 0x102;
+const ALIAS_KIND_VARIABLE: u16 = 0x103;
 const CODE_OFFSET_FIELD: usize = 0x2C;
 const CODE_LENGTH_FIELD: usize = 0x30;
 const DESCRIPTOR_START: usize = 0x38;
@@ -198,6 +211,24 @@ pub struct BsxEdge {
     pub target: u32,
 }
 
+/// One entry of the container's API-variable alias table (header @0x20/@0x28).
+///
+/// The engine resolves an API variable id through this table
+/// (`0x44B7A0`, 8-byte entries): kind 0x102 addresses the engine cell array,
+/// kind 0x103 the descriptor 6/7 script-variable array. The sample carries ten
+/// entries, all kind 0x103 (`0 → 0`, `1 → 1`, `2 → 2`, `10 → 3`, `1000 → 4`,
+/// `100 → 5` … `104 → 9`); the 0x34 select handler writes its result through
+/// id 1000 (record field write at 0x44B404/0x44B41D).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BsxVariableAlias {
+    /// The API variable id the native surface names.
+    pub id: u16,
+    /// 0x102 engine cell, 0x103 script variable.
+    pub kind: u16,
+    /// The cell/variable slot inside the kind's array.
+    pub slot: u32,
+}
+
 /// A decoded `bishop-bsx-3.3` program (design §02.10.6).
 ///
 /// Opening decodes the whole code block and validates the label mapping, so an
@@ -220,6 +251,8 @@ pub struct BsxProgram {
     names: Vec<String>,
     /// Descriptor 6/7 names, the operands the `0x12` variable form indexes.
     variables: Vec<String>,
+    /// The header's API-variable alias table (0x20/0x28), in file order.
+    aliases: Vec<BsxVariableAlias>,
     /// Descriptor 12 message offsets (UTF-16 code units).
     message_offsets: Vec<u32>,
     /// Descriptor 13 message block, sliced from its offset to the container
@@ -321,6 +354,43 @@ impl BsxProgram {
             "variable",
         )?;
 
+        // The API-variable alias table the engine resolves ids through
+        // (`0x44B7A0`): header @0x20 offset / @0x28 count, 8-byte entries.
+        let alias_offset = field(bytes, ALIAS_TABLE_OFFSET_FIELD) as usize;
+        let alias_count = field(bytes, ALIAS_COUNT_FIELD) as usize;
+        let alias_span = alias_count
+            .checked_mul(ALIAS_ENTRY_LEN)
+            .context("BSXScript alias table span overflows")?;
+        let alias_end = alias_offset
+            .checked_add(alias_span)
+            .context("BSXScript alias table span overflows")?;
+        ensure!(
+            alias_offset >= HEADER_END && alias_end <= code_start,
+            "BSXScript alias table 0x{alias_offset:x}..0x{alias_end:x} leaves the header \
+             (0x{HEADER_END:x}..0x{code_start:x})"
+        );
+        let mut aliases = Vec::with_capacity(alias_count);
+        for index in 0..alias_count {
+            let at = alias_offset + index * ALIAS_ENTRY_LEN;
+            let id = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+            let kind = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
+            let slot = field(bytes, at + 4);
+            ensure!(
+                kind == ALIAS_KIND_ENGINE || kind == ALIAS_KIND_VARIABLE,
+                "BSXScript alias {index} (id {id}) carries kind 0x{kind:04x}, not the measured \
+                 engine-cell 0x102 / script-variable 0x103 forms (SATD-bishop-variable-init)"
+            );
+            if kind == ALIAS_KIND_VARIABLE {
+                ensure!(
+                    (slot as usize) < variables.len(),
+                    "BSXScript alias {index} (id {id}) names script variable {slot}, outside the \
+                     {}-entry descriptor 6/7 table (SATD-bishop-variable-init)",
+                    variables.len()
+                );
+            }
+            aliases.push(BsxVariableAlias { id, kind, slot });
+        }
+
         let (message_index_offset, message_index_size) = descriptors[MESSAGE_INDEX_DESCRIPTOR];
         ensure!(
             message_index_size as usize % 4 == 0,
@@ -349,6 +419,7 @@ impl BsxProgram {
             edges_from,
             names,
             variables,
+            aliases,
             message_offsets,
             message_block,
         })
@@ -388,6 +459,17 @@ impl BsxProgram {
     /// name-reference form indexes (18,209 in the sample).
     pub fn names(&self) -> &[String] {
         &self.names
+    }
+
+    /// The header's API-variable alias table, in file order (0x20/0x28; ten
+    /// entries in the sample).
+    pub fn aliases(&self) -> &[BsxVariableAlias] {
+        &self.aliases
+    }
+
+    /// The alias carried for one API variable id, if the table maps it.
+    pub fn alias(&self, id: u32) -> Option<&BsxVariableAlias> {
+        self.aliases.iter().find(|alias| u32::from(alias.id) == id)
     }
 
     /// One descriptor 2/3 name by id.

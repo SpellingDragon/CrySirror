@@ -86,15 +86,16 @@ Execution model, recorded as far as the static data allows (02.10d/02.10e):
 | Aspect | Evidence | Level |
 | --- | --- | --- |
 | Script container | One file, 4,573,162 B, header `BSXScript 3.3\0`; `@0x2C` code offset `0x100`, `@0x30` code length `0x169369`; code block `[0x100, 0x169469)` | ✅ |
-| Header fields | +0x10 `0x400` ❓, +0x14 3, +0x18 `0x56`, +0x1C 1, +0x20 `0xA8`, +0x24 0, +0x28 `0xA`, +0x2C `0x100`, +0x30 `0x169369`, +0x34 `0x90DE` | ✅ values; `@0x10` and `@0x34` meanings ⚠️ |
+| Header fields | +0x10 `0x400` ❓, +0x14 3, +0x18 `0x56`, +0x1C 1, +0x20 alias-table offset `0xA8`, +0x24 0, +0x28 alias count `0xA`, +0x2C `0x100`, +0x30 `0x169369`, +0x34 `0x90DE` | ✅ values; `@0x10`/`@0x34` meanings ⚠️; `@0x20`/`@0x28` = the API-variable alias table (next row) |
+| API-variable aliases | `0xA8`: 10 × `(u16 id, u16 kind, u32 slot)`; kinds 0x102 engine cell / 0x103 script variable; `0 → 0`, `1 → 1`, `2 → 2`, `10 → 3`, `1000 → 4`, `100..104 → 5..9`; the runtime CScript keeps the table pointer/count at +0x50/+0x54 (dump 0x57E00C8 / 10) and resolves ids through it (0x44B7A0) | ✅ read from the copy's `data/bsxx.dat`; ✅ dump pointer/count |
 | Descriptors | 14 × (u32 offset, u32 size) at 0x38..0xA8; [0] label index `(0x169470, 0x3ED0 = 2,010×8)`, [1] label names `(0x16D340, 0xF934)`; descriptors 2–13 are the object/variable/message tables | ✅ measured; last size `0x2E73E6` leaves the file ❓ |
 | Label table | 2,010 × (u32 code offset, u32 name offset); name offsets count UTF-16 code units from 0x16D340; every entry is a `0x38 <id>` marker on an instruction boundary (2,010/2,010, identity) | ✅ |
 | Instruction stream | Linear decode of `[0x100, 0x169469)`: 128,338 instructions, 46 opcode values, 0 unknown, end exactly 0x169469 | ✅ |
 | Instruction lengths | `0x00/0x01/0x02/0x0A/0x0B` 1; `0x03–0x09` 5; `0x0C–0x19` 18; `0x1A–0x1C`/`0x3D` 12; `0x1D = 4×v2+v1+6`; `0x1E–0x32`/`0x3F–0x41` 1; `0x33` 13; `0x34/0x36/0x38` 5; `0x35/0x37/0x39` 1; `0x3A–0x3C` 18; `0x3E = 5 + 4×n` | ✅ lengths (tool cross-check); operand semantics mostly ❓ |
-| Operand shapes | `0x34`'s u32 is `0xFFFFFFFF` in 43/43 sample occurrences; `0x36`'s u32 is a label-range value (0x745–0x7D7, 82 occurrences) plus one `0xFFFFFFFF`; `0x33` is op + three u32; `0x1D` v2 ∈ {0,1,2} | ✅ measured; meanings ❓ |
+| Operand shapes | `0x34`'s u32 is `0xFFFFFFFF` in 43/43 sample occurrences; `0x36`'s u32 is a label-range value (0x745–0x7D7, 82 occurrences) plus one `0xFFFFFFFF`; `0x33` is op + three u32 (slot, value, message; 86 sites, values {1,2}, slots 0..85); `0x1D` v2 ∈ {0,1,2} | ✅ measured; the select-family meanings are recovered (§Rewritten game-scene execution), the rest ❓ |
 | Compression / encryption | Global entropy 5.7672, opening 64 KiB blocks 2.5–3.0, closing blocks ≈6.8; strings decode directly, so the payload is neither compressed nor encrypted | ✅ |
 | Bytecode dialect | `\x1bLua\x51`, `\x1bLua\x53`, `\x1bLJ` each ×0; ASCII `function`, `local `, `return` each ×0 | ✅ |
-| Wait and choice model | `#select_value` / `#select_type` variables and `#result` in `is animeted #result , 1` imply a choice/settle wait | ❓ |
+| Wait and choice model | the select family is recovered (§Rewritten game-scene execution): `0x33`/`0x34` raise the menu and the pick lands in `#select_type` through alias id 1000 | ✅ select family; the `#select_value` writer and the `#result` settle wait stay ❓ |
 
 ## Shared services
 
@@ -531,7 +532,7 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
 | Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand; the compact commands `0x1E` (start the named object's mounted keyframe track), `0x27`/`0x35` (wait their second argument in frames of the active track's clock) under the declared mapping below; `0x1D` display message (variant + message-pool index + speaker index, the pool's own UTF-16LE text through the shared text surface; see the game-text section) | 已落地 |
-| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D` (operand field measured — the `0x12` destination field — but the effect is not in the shipped data), the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), `0x33/0x34/0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D` (operand field measured — the `0x12` destination field — but the effect is not in the shipped data), the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), the select family `0x33`/`0x34` (executed only under the Game-scene policy — §Rewritten game-scene execution), the `0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
 | Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
 | Machine anchor | `bishop_bsx_boot_reaches=title:0xf47:0x37` (the retail `boot` body executes its five commands, falls through `boot_end` into the `title` body, and reaches the `0x37` handoff); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, `0x37` handoff). 02.10g refroze both assertions from "0x37 refused" to "0x37 handoff"; the strings are unchanged | ✅ tests |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`); the four entry-body `0x37` sites hand off by current label name (`entry::SceneManager`, design §02.10.8) | ❓ `SATD-bishop-subset-arrival`, `SATD-bishop-entry-rewrite` |
@@ -787,14 +788,19 @@ Outside it — Boot, Title, every strict VM test — the same operators keep the
 | `0x1A`/`0x3D` | 12-byte | `temp[d] = -a` / `~a` (0x44A451/0x44A5BE); no sample site |
 | `0x05`/`0x06` | 5-byte offset | branch on `temp[0] != 0` / `== 0` (0x44A10C/0x44A11A); an unwritten `temp[0]` fails by name |
 | `0x12` source kind 5 | 18-byte mov | reads `temp[id]` (mov handler 0x44A359 at 0x44A3FB) — the temp file, not a boolean constant |
+| `0x33`/`0x34` | 13-byte / 5-byte | select family: `0x33` stages one option (handler 0x44A680; 86 sites, the two preceding movs stage arg1 -2 / arg2 = the value operand), `0x34` surfaces the menu and waits (0x44A9FF → host command 25, 0x40F21F; operand -1 at 43/43); the pick is written through the container alias table, id 1000 → script variable 4 `#select_type` (0x44B2F0 → 0x44B404/0x44B41D) (`SATD-bishop-select-family`) |
 | compact commands `0x1F`–`0x32`/`0x3F`–`0x41` and non-entry `0x37` | 1 byte + staged argument writes | recorded no-op: one note with the measured arity, no resource starts (the command table is recovered only at the opcode→vtable level, 0x40F4E0/0x40F570) |
-| control bytes, payloads, `0x39` | — | the named refusal stays |
+| control bytes, replay/list payloads, `0x39` | — | the named refusal stays |
 
 The 18-byte operand layout is `u16 op | u32 destTemp | u16 kind1 | u32 v1 |
 u16 kind2 | u32 v2` (runtime kinds 0x100 integer, 0x103 script variable, 0x105
 temp at every operator site the corpus carries; the adapter models those three
-and refuses the rest by name). An unset variable or temp cell is refused — the
-rewrite does not read unset as zero. Each executed definition records one note
+and refuses the rest by name). The script-variable file starts from the
+measured engine state (cell 0 `#day` `-1`, every other cell `0`;
+`SATD-bishop-variable-init`), so a variable the program never writes reads as
+`0`; an unset temp cell, a null variable a restored session carries, and a
+non-integer variable are refused — the rewrite does not read unset as zero.
+Each executed definition records one note
 per site in `Machine::execution_notes`; the adapter publishes
 `game_execution` and `game_execution_notes` in `diagnostics`.
 
@@ -805,13 +811,14 @@ Anchors: `bishop_game_execution_advances_the_main_loop`,
 `bishop_game_execution_steps_up_and_down`,
 `bishop_game_execution_arithmetic_writes_the_temp_file`,
 `bishop_game_execution_unary_value_forms`,
-`bishop_game_execution_division_edges_fail_by_name`, the negative
-`bishop_game_execution_unset_variable_fails_by_name`/
+`bishop_game_execution_division_edges_fail_by_name`,
+`bishop_game_execution_variable_file_starts_from_the_measured_state`,
+`bishop_game_execution_select_menu_branches`, the negative
 `bishop_game_execution_unknown_operator_fails_by_name`, and the gated
 `bishop_retail_game_flow_crosses_a_scene`; the 02.10c `0x1B` stop becomes the
 recovered step inside the policy only.
 
-**Retail evidence (2026-12-09, read-only gate
+**Retail evidence (2026-12-09, re-run 2026-12-10, read-only gate
 `bishop_retail_game_flow_crosses_a_scene`).** Re-run:
 `BISHOP_CENSUS_GAME=~/Downloads/黑教室/解压/黒の教室 cargo test -p
 crysirror-bishop --test vm bishop_retail_game_flow_crosses_a_scene --
@@ -819,19 +826,23 @@ crysirror-bishop --test vm bishop_retail_game_flow_crosses_a_scene --
 `main` → `morning` → `L07_001`'s seven lines (pool entries 36939–36945,
 「…………嗯，嗯……」 to 「好，从今天开始就要彻底搞定那群家伙了，一定要干劲十足地去执行才行……！」)
 → the next story segment `L02_000`'s first line (pool 8808, 「——那么，去看看情况吧」):
-one scene crossing, 8 lines, 421 notes. The farthest stop is
+one scene crossing, 8 lines, 441 notes, and the 6,000-step continuation
+reaches no named stop (`retail_game_flow=lines:8 notes:441 stop:<none>`). The
+2026-12-09 record stopped one step after the crossing at
 
 ```text
 Bishop BSXScript pc 0x1b05: comparison 0x0c operand 1 reads script variable 163 `#idea` before any executed instruction wrote it (SATD-bishop-game-execution)
 ```
 
-— the named stop design §02.10.9.4 predicted (`#idea` is written by a night
-segment the flow does not reach). The 02.10.9 definition crossed to `L01_022`
-(6210) under its direction table (`0x0D` = `>`); the runtime `0x0D` = `<`
-selects a different branch, and the same seven `L07_001` lines now lead to
-`L02_000`. The anchor name is unchanged; the crossing evidence is the new
-first line (refrozen 2026-12-09, `docs/validation/bishop.md` carries the
-02.10.9-era note and is not rewritten here).
+— the stop the unset≠0 policy produced; the measured variable-file start
+(`SATD-bishop-variable-init`) reads `#idea = 0`, the `0 > 0` comparison
+evaluates false, and the flow continues past the former stop. The 02.10.9
+definition crossed to `L01_022` (6210) under its direction table (`0x0D` =
+`>`); the runtime `0x0D` = `<` selects a different branch, and the same seven
+`L07_001` lines now lead to `L02_000`. The anchor name is unchanged; the
+crossing evidence is the new first line (refrozen 2026-12-09, re-pinned
+2026-12-10; `docs/validation/bishop.md` carries the dated notes and is not
+rewritten here).
 
 ### Rewritten save (02.10.10)
 

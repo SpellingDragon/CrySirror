@@ -103,16 +103,32 @@
 //!   scene manager under the declared mapping of design §02.10.8
 //!   ([`crate::entry`], `SATD-bishop-entry-rewrite`); the other 22 sites stay
 //!   the named stop.
+//! - `0x33 <slot> <value> <message>` / `0x34 <-1>` are the **select family**
+//!   (86 / 43 sites, 43 menus of two options): `0x33` stages the option into
+//!   the script's menu queue (handler 0x44A680; every site stages
+//!   `arg1 = -2`, `arg2 = <value>` with the two preceding movs and names its
+//!   caption as a message-pool index), and `0x34` runs the choice handler
+//!   (0x40F21F) whose write-back (0x44B2F0) stores the picked option's value
+//!   into the API variable the container aliases to id 1000 — script variable
+//!   4 `#select_type` in the sample, which the caller compares right after
+//!   the call ([`Machine::exec_select_option`]/[`Machine::exec_select_end`]).
+//! - the script-variable file starts from the measured engine state: cell 0
+//!   (`#day`) `-1`, every other cell `0` ([`initial_variables`]; the runtime
+//!   dump of the CScript variable array at 0x3F82EA8 reads `-1, 0, 0, …`).
+//!   The program's own `init_variable` leaves `#idea` untouched and `night`
+//!   only ever steps it, so a variable the program never writes still reads
+//!   as `0`; unset temp cells keep their named refusal.
 //! - every other opcode is refused by name with its code offset and the
 //!   `SATD-bishop-bsx-semantics` key outside the Game-scene execution policy:
 //!   the comparison/arithmetic 18-byte operators
 //!   (`0x0C`–`0x11`/`0x13`–`0x19`/`0x3A`–`0x3C`), the 12-byte
-//!   `0x1A`–`0x1C`/`0x3D`, the `0x33`/`0x34`/`0x36`/`0x3E` payloads (`0x34`'s
-//!   operand is the `0xFFFFFFFF` sentinel in all 43 sample occurrences), the
-//!   `0x00`–`0x02`/`0x0B` control bytes and `0x07`. The runtime interpreter
-//!   recovers their effects (design §02.10.9.6: shared handler 0x44A166,
-//!   step handler 0x44A513, neg/not 0x44A451/0x44A5BE), and the Game-scene
-//!   execution policy runs them; the boot/title/strict faces keep this stop.
+//!   `0x1A`–`0x1C`/`0x3D`, the select family and the `0x36`/`0x3E` payloads
+//!   (`0x34`/`0x36`'s operand is the `0xFFFFFFFF` sentinel in all 43/83 sample
+//!   occurrences), the `0x00`–`0x02`/`0x0B` control bytes and `0x07`. The
+//!   runtime interpreter recovers their effects (design §02.10.9.6: shared
+//!   handler 0x44A166, step handler 0x44A513, neg/not 0x44A451/0x44A5BE), and
+//!   the Game-scene execution policy runs them; the boot/title/strict faces
+//!   keep this stop.
 //! - `0x07` has no sample site; it is the tool's second goto form, but the
 //!   only nearby form (`0x08`) is the entered guard, so its direction is not
 //!   claimed without a site. `0x39`/`0x40`/`0x41` have no sample site either
@@ -280,7 +296,9 @@ use crate::units::{UNITS, Unit, Units};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crysirror_core::{
     path::{Mount, VfsPath},
-    service::{AssetReader, HostServices, InputFrame, MemoryAssetReader, SIMPLE_TEXT_LAYOUT},
+    service::{
+        AssetReader, HostServices, InputFrame, MemoryAssetReader, SIMPLE_TEXT_LAYOUT, buttons,
+    },
     state::{ClientId, Color, Command, Rect, TextRun, Visual, VisualNode},
     vm::VmYield,
 };
@@ -410,14 +428,37 @@ pub enum ScriptValue {
 ///
 /// Destination kinds measured on the sample: 2 = the one engine register
 /// (`mov` sites: 0xd91 `-1`, 0x246d an integer), 3 = a descriptor 6/7 script
-/// variable (ids 0..=167), 4 = an argument register 1..=4. Unwritten cells are
-/// absent, never a fabricated zero: the script's own `init_variable` body is
-/// what writes the variables.
+/// variable (ids 0..=167), 4 = an argument register 1..=4. The script-variable
+/// file starts from the state the running engine was dumped with: cell 0
+/// (`#day` in the sample) is `-1` and every other cell is `0`
+/// ([`initial_variables`], runtime dump of the CScript variable array at
+/// 0x3F82EA8). Argument registers and the engine register stay unset until a
+/// mov writes them; an unset temp cell is likewise refused, never read as
+/// zero.
 #[derive(Clone, Debug, Default)]
 struct ScriptStore {
     variables: Vec<Option<ScriptValue>>,
     registers: [Option<ScriptValue>; SCRIPT_ARGUMENT_REGISTERS],
     engine: Option<ScriptValue>,
+}
+
+/// The script-variable file's measured initial state.
+///
+/// The runtime dump of the title state (02.10, `image.run1.bin` companion
+/// regions: the 168-dword array the CScript object points at, 0x3F82EA8)
+/// reads `-1, 0, 0, …`: `#day` carries the new-game sentinel `-1` and every
+/// other variable is zero. The program corroborates the zero half: its own
+/// `init_variable` body deliberately leaves 8 variables untouched (including
+/// `#idea`, which only ever steps with `0x1B`), so the engine must define
+/// those cells before the first read. The dump does not say whether the
+/// `-1` is attached to the first cell or to the name `#day`; the adapter
+/// starts cell 0 at `-1` (`SATD-bishop-variable-init`).
+fn initial_variables(count: usize) -> Vec<Option<ScriptValue>> {
+    let mut variables = vec![Some(ScriptValue::Integer(0)); count];
+    if let Some(first) = variables.first_mut() {
+        *first = Some(ScriptValue::Integer(-1));
+    }
+    variables
 }
 
 /// The argument-register count: `0x12` destination kind 4 ids span 1..=4.
@@ -618,6 +659,29 @@ const SCRIPT_MESSAGE: u8 = 0x1D;
 /// The shared visual id of the game message line (the title scene owns its own
 /// ids; the diagnostic line keeps [`crate::title_scene::DIAGNOSTIC_VISUAL_ID`]).
 pub const MESSAGE_VISUAL_ID: u32 = 0x7100;
+/// The shared visual id of the select menu this batch declares (option rows
+/// with a cursor; see [`Machine::exec_select_end`]).
+pub const SELECT_VISUAL_ID: u32 = 0x7101;
+/// `0x33 <slot> <value> <message>`: one option of the pending select menu.
+/// The handler (0x44A680) stages the current `arg1`/`arg2` beside the three
+/// operands into a 24-byte record (`0xFFFF 0xFFFF slot arg1 arg2 value
+/// message`) and queues it on the script object (`+0x194`); every sample site
+/// stages `arg1 = -2` and `arg2 = <value>` with the two `0x12` movs that
+/// precede it (86/86 sites, both operands 1/2).
+const SCRIPT_SELECT_OPTION: u8 = 0x33;
+/// `0x34 <u32>`: closes the option block and runs the choice handler
+/// (host command index 25, 0x40F21F). The operand is `-1` at all 43 sample
+/// sites and is stored at script+0x1AC (0x44A9FF). The handler resolves the
+/// picked option's record, writes the record's `value` into the API variable
+/// id [`SELECTION_RESULT_ID`] (0x44B2F0 → 0x44B404/0x44B41D through the
+/// container alias table entry `1000 → script variable 4`), and returns.
+const SCRIPT_SELECT_END: u8 = 0x34;
+/// The API variable id the select write-back targets; the container's alias
+/// table maps it to the script variable the post-select comparison reads
+/// (`#select_type`, slot 4 in the sample).
+pub const SELECTION_RESULT_ID: u32 = 1000;
+/// The unmeasured `arg1` of the select record: every sample site stages `-2`.
+const SELECT_OPTION_MODE_MESSAGE: i32 = -2;
 /// Safety valve on the return stack, not a claim about the engine: a script
 /// that recurses this deep is treated as a defect instead of exhausting memory.
 const RETURN_STACK_LIMIT: usize = 65_536;
@@ -645,6 +709,29 @@ impl MessageLine {
     /// The 09.4 translation key of this line.
     pub fn translation_key(&self) -> String {
         format!("{TRANSLATION_PREFIX}{}", self.index)
+    }
+}
+
+/// One option registered by a `0x33` instruction.
+///
+/// `slot` is the instruction's first operand (a global option counter, 0..=85
+/// across the sample), `value` the second operand (1 or 2 in every sampled
+/// menu; the number the post-select `#select_type` comparison names), and
+/// `message` the third operand — a message-pool index whose text is the
+/// option label (measured: the 86 operands pair up into the game's choice
+/// captions, e.g. `bishop:bsxx.dat#msg:271` = 「膣穴の中に吐き出す」).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChoiceOption {
+    pub slot: u32,
+    pub value: u32,
+    pub message: u32,
+    pub text: String,
+}
+
+impl ChoiceOption {
+    /// The 09.4 translation key of the option label.
+    pub fn translation_key(&self) -> String {
+        format!("{TRANSLATION_PREFIX}{}", self.message)
     }
 }
 
@@ -721,6 +808,14 @@ pub struct Machine {
     /// next instruction, and the machine executes nothing until a confirm,
     /// direction or cancel key arrives (`SATD-bishop-game-scene`).
     message_wait: bool,
+    /// The options the `0x33` sites registered for the pending `0x34` menu.
+    choices: Vec<ChoiceOption>,
+    /// The highlighted option row while [`Machine::choice_wait`] holds.
+    choice_focus: usize,
+    /// True while the select menu waits for the player's pick: the pc already
+    /// sits past the `0x34` instruction, and the machine executes nothing
+    /// until a confirm arrives (`SATD-bishop-select-family`).
+    choice_wait: bool,
     /// Whether the declared game text has started (`SATD-bishop-game-scene`).
     text_started: bool,
     /// The Game-scene execution policy (design §02.10.9): when on, the
@@ -785,6 +880,9 @@ impl Machine {
             suspended: false,
             message: None,
             message_wait: false,
+            choices: Vec::new(),
+            choice_focus: 0,
+            choice_wait: false,
             text_started: false,
             game_execution: false,
             temp: [None; TEMP_SLOTS],
@@ -879,6 +977,11 @@ impl Machine {
     /// all 1,410 jumps directly follow their writer in code order), so the
     /// restored session repeats the same refusal with the same outcome.
     pub fn session_state(&self) -> Result<MachineSession> {
+        ensure!(
+            !self.choice_wait,
+            "Bishop rewritten save cannot be taken while the select menu waits; the schema does \
+             not carry the pending options (SATD-bishop-save, SATD-bishop-select-family)"
+        );
         let program = self.program.as_deref().context(
             "Bishop machine has no BSXScript program to snapshot; the rewritten save needs the \
              booted session (SATD-bishop-save)",
@@ -1144,6 +1247,21 @@ impl Machine {
         self.message_wait
     }
 
+    /// The options the `0x33` sites registered for the pending menu.
+    pub fn choices(&self) -> &[ChoiceOption] {
+        &self.choices
+    }
+
+    /// The highlighted option row while [`Machine::choice_wait`] holds.
+    pub fn choice_focus(&self) -> usize {
+        self.choice_focus
+    }
+
+    /// Whether the select menu is waiting for the player's pick.
+    pub fn choice_wait(&self) -> bool {
+        self.choice_wait
+    }
+
     /// Whether the declared game text has started (`SATD-bishop-game-scene`).
     pub fn text_started(&self) -> bool {
         self.text_started
@@ -1361,6 +1479,11 @@ impl Machine {
             }
             self.message_wait = false;
         }
+        // A select menu waits for the player: directions move the highlighted
+        // row, a confirm writes the selection cell (`SATD-bishop-select-family`).
+        if self.choice_wait && !self.advance_choice(host, input)? {
+            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+        }
         // The rewritten units consume the owner tick: timed window expiry
         // first, then pointer input into a scroll-offset event. Before boot no
         // unit is loaded, so the call is a no-op.
@@ -1550,6 +1673,12 @@ impl Machine {
                     self.exec_message(program, host, instruction)?;
                     return Ok(VmYield::WaitUntil(now + FRAME_MS));
                 }
+                SCRIPT_SELECT_OPTION if self.game_execution => {
+                    self.exec_select_option(program, instruction)?;
+                }
+                SCRIPT_SELECT_END if self.game_execution => {
+                    return self.exec_select_end(program, host, instruction, now);
+                }
                 SCRIPT_TRUE_JUMP | SCRIPT_FALSE_JUMP if self.game_execution => {
                     self.exec_game_jump(program, instruction)?;
                 }
@@ -1593,9 +1722,11 @@ impl Machine {
     /// opcode byte is `0x1B` and −1 otherwise (`cmp byte [edi], 0x1b` /
     /// `add [cell], ecx` at 0x44A559), then mirrors the new cell into
     /// `temp[destTemp]` (`[edi+2]`). All 219 sample sites name a script
-    /// variable (kind 0x103) and step with 32-bit wrapping. An unset or
-    /// non-integer variable fails by name instead of being treated as zero,
-    /// and the note is recorded once per site
+    /// variable (kind 0x103) and step with 32-bit wrapping. The variable file
+    /// starts from the measured state ([`initial_variables`]), so a cell the
+    /// program never writes reads as `0` (cell 0 as `-1`); a variable a
+    /// restored session left absent, and any non-integer value, fails by
+    /// name instead, and the note is recorded once per site
     /// (`SATD-bishop-game-execution`).
     fn exec_game_step(&mut self, program: &BsxProgram, instruction: &BsxInstruction) -> Result<()> {
         let at = instruction.offset as usize;
@@ -1654,8 +1785,8 @@ impl Machine {
     /// (`[edi+2]`); the next `0x05`/`0x06` tests `temp[0]`
     /// (0x44A10C/0x44A11A). Operand kinds are the runtime kinds the corpus
     /// carries (0x100 integer, 0x103 script variable, 0x105 temp); anything
-    /// else fails by name, as does an unset variable or temp cell
-    /// (`SATD-bishop-game-execution`).
+    /// else fails by name, as does an unset temp cell (the variable file is
+    /// initialized, [`initial_variables`]) (`SATD-bishop-game-execution`).
     fn exec_game_compare(
         &mut self,
         program: &BsxProgram,
@@ -1812,7 +1943,7 @@ impl Machine {
         let kind = read_u16_at(code, kind_at);
         let value = read_u32_at(code, value_at);
         match kind {
-            OPERAND_IMMEDIATE => Ok((value as i32, format!("integer {value}"))),
+            OPERAND_IMMEDIATE => Ok((value as i32, format!("integer {}", value as i32))),
             OPERAND_VARIABLE => {
                 let id = value;
                 let name = program
@@ -1938,8 +2069,10 @@ impl Machine {
 
     /// Reads one script variable as an integer for the operator semantics.
     ///
-    /// An absent cell or a non-integer value fails by name: the rewrite does
-    /// not treat "never written" as zero (`SATD-bishop-game-execution`).
+    /// The boot-time variable file is initialized ([`initial_variables`]), so
+    /// the absent-cell path is reachable only through a restored session that
+    /// carries a null cell; it fails by name rather than reading zero, and a
+    /// non-integer value does the same (`SATD-bishop-game-execution`).
     fn script_integer(
         &self,
         id: usize,
@@ -2043,6 +2176,216 @@ impl Machine {
         self.message = Some(line);
         self.message_wait = true;
         Ok(())
+    }
+
+    /// `0x33 <slot> <value> <message>`: registers one select-menu option.
+    ///
+    /// Handler 0x44A680 reads the current `arg1`/`arg2` beside the three
+    /// `u32` operands (+1 slot, +5 value, +9 message) into a 24-byte record
+    /// and queues it on the script object (`this+0x194`). Every sample site
+    /// stages `arg1 = -2` and `arg2 = <value>` (86/86, both values 1/2), and
+    /// the third operand is a message-pool index: the 86 values pair up into
+    /// the game's choice captions. The machine records the option and refuses
+    /// a site whose staged operands differ from that measured shape.
+    fn exec_select_option(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let at = instruction.offset as usize;
+        ensure!(
+            instruction.length == 13,
+            "Bishop BSXScript pc 0x{at:x}: 0x33 carries length {}; the measured form is 13 bytes (SATD-bishop-select-family)",
+            instruction.length
+        );
+        let slot = read_u32_at(program.code(), at + 1);
+        let value = read_u32_at(program.code(), at + 5);
+        let message = read_u32_at(program.code(), at + 9);
+        let [arg1, arg2] = self.command_arguments(instruction)?;
+        let ScriptValue::Integer(mode) = arg1 else {
+            bail!(
+                "Bishop BSXScript pc 0x{at:x}: 0x33 argument 1 is {}, not the integer mode every sample site stages (SATD-bishop-select-family)",
+                argument_text(program, arg1)
+            );
+        };
+        ensure!(
+            mode == SELECT_OPTION_MODE_MESSAGE,
+            "Bishop BSXScript pc 0x{at:x}: 0x33 argument 1 is {mode}, not the measured option mode {SELECT_OPTION_MODE_MESSAGE} (SATD-bishop-select-family)"
+        );
+        let ScriptValue::Integer(staged) = arg2 else {
+            bail!(
+                "Bishop BSXScript pc 0x{at:x}: 0x33 argument 2 is {}, not the integer value every sample site stages (SATD-bishop-select-family)",
+                argument_text(program, arg2)
+            );
+        };
+        ensure!(
+            staged as u32 == value,
+            "Bishop BSXScript pc 0x{at:x}: 0x33 staged value {staged} differs from the instruction's value operand {value}; all 86 sample sites stage the operand verbatim (SATD-bishop-select-family)"
+        );
+        let text = program.message(message)?;
+        self.choices.push(ChoiceOption {
+            slot,
+            value,
+            message,
+            text: text.clone(),
+        });
+        self.note_once(
+            instruction,
+            format!(
+                "select option: slot {slot}, value {value}, message {message} `{text}` (record fields 0x44a680; the 0x34 handler writes the pick into alias id {SELECTION_RESULT_ID})"
+            ),
+        );
+        self.pc += instruction.length as usize;
+        Ok(())
+    }
+
+    /// `0x34 <u32>`: closes the option block and waits for the player.
+    ///
+    /// Handler 0x44A9FF stores the operand (the `-1` sentinel at all 43 sample
+    /// sites) at script+0x1AC and hands control to host command 25
+    /// (0x40F21F). The picked option's record is matched by its value
+    /// (0x44B2F0) and the record's value field is written into the API
+    /// variable the container alias table maps id [`SELECTION_RESULT_ID`] to
+    /// (0x44B404/0x44B41D; the sample resolves 1000 → script variable 4
+    /// `#select_type`). The machine surfaces the menu, waits for the pick, and
+    /// writes the same cell; the script's own comparison after the call then
+    /// takes its branch. The menu visual is the adapter's declared layout
+    /// (`SATD-bishop-select-family`).
+    fn exec_select_end(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        instruction: &BsxInstruction,
+        now: u64,
+    ) -> Result<VmYield> {
+        let at = instruction.offset as usize;
+        let operand = read_u32_at(program.code(), at + 1);
+        ensure!(
+            operand == u32::MAX,
+            "Bishop BSXScript pc 0x{at:x}: 0x34 operand is 0x{operand:08x}, not the -1 sentinel every sample site carries (SATD-bishop-select-family)"
+        );
+        ensure!(
+            !self.choices.is_empty(),
+            "Bishop BSXScript pc 0x{at:x}: 0x34 closes a menu with no registered 0x33 options; every sample site registers two, and the empty-menu handler path has no site (SATD-bishop-select-family)"
+        );
+        ensure!(
+            program.alias(SELECTION_RESULT_ID).is_some(),
+            "Bishop BSXScript pc 0x{at:x}: the container has no alias for API variable id {SELECTION_RESULT_ID}, so the selection write-back has no destination; the engine resolves it through the header alias table (0x44b2f0) (SATD-bishop-select-family)"
+        );
+        self.submit_choice_menu(host)?;
+        self.choice_focus = 0;
+        self.choice_wait = true;
+        self.pc += instruction.length as usize;
+        self.note_once(
+            instruction,
+            format!(
+                "select menu: {} option(s) surface and wait for the player's pick (host command 25, 0x40f21f) (SATD-bishop-select-family)",
+                self.choices.len()
+            ),
+        );
+        Ok(VmYield::WaitUntil(now + FRAME_MS))
+    }
+
+    /// One owner tick while the select menu waits: a direction key moves the
+    /// highlighted row, a confirm picks it and writes the selection cell.
+    fn advance_choice(&mut self, host: &mut dyn HostServices, input: InputFrame) -> Result<bool> {
+        let pressed = input.buttons_pressed;
+        let count = self.choices.len();
+        if pressed & (buttons::UP | buttons::LEFT) != 0 {
+            self.choice_focus = (self.choice_focus + count - 1) % count;
+            self.submit_choice_menu(host)?;
+            return Ok(false);
+        }
+        if pressed & (buttons::DOWN | buttons::RIGHT) != 0 {
+            self.choice_focus = (self.choice_focus + 1) % count;
+            self.submit_choice_menu(host)?;
+            return Ok(false);
+        }
+        if pressed & (buttons::ENTER | buttons::SPACE | buttons::MOUSE_LEFT) == 0 {
+            return Ok(false);
+        }
+        let pick = self.choices[self.choice_focus].clone();
+        self.write_selection(pick.value)?;
+        host.submit(self.client, &[Command::RemoveVisual { id: SELECT_VISUAL_ID }])?;
+        self.choices.clear();
+        self.choice_focus = 0;
+        self.choice_wait = false;
+        Ok(true)
+    }
+
+    /// Writes the picked value into the API variable the container aliases to
+    /// [`SELECTION_RESULT_ID`] (the engine's write path 0x44B2F0 matches the
+    /// record by value and stores its value field at 0x44B41D).
+    fn write_selection(&mut self, value: u32) -> Result<()> {
+        let program = self
+            .program
+            .as_deref()
+            .context("Bishop select menu waited without an open program")?;
+        let alias = program
+            .alias(SELECTION_RESULT_ID)
+            .with_context(|| {
+                format!(
+                    "Bishop select menu: no container alias maps API variable id {SELECTION_RESULT_ID} (SATD-bishop-select-family)"
+                )
+            })?
+            .clone();
+        ensure!(
+            alias.kind == 0x103,
+            "Bishop select menu: alias id {SELECTION_RESULT_ID} names kind 0x{:04x}, and only the script-variable kind 0x103 has a destination in this machine (SATD-bishop-select-family)",
+            alias.kind
+        );
+        let slot = alias.slot as usize;
+        ensure!(
+            slot < self.script.variables.len(),
+            "Bishop select menu: alias id {SELECTION_RESULT_ID} names script variable {slot}, outside the {}-entry file (SATD-bishop-select-family)",
+            self.script.variables.len()
+        );
+        self.script.variables[slot] = Some(ScriptValue::Integer(value as i32));
+        let name = program.variable(alias.slot).unwrap_or("?");
+        self.execution_notes.push(format!(
+            "select: pick value {value} -> script variable {slot} `{name}` (container alias id {SELECTION_RESULT_ID}; write path 0x44b2f0) (SATD-bishop-select-family)"
+        ));
+        Ok(())
+    }
+
+    /// Publishes the option rows with the cursor on the focused row.
+    ///
+    /// The engine draws the choices through its native window; the adapter's
+    /// layout here is a declared rewrite face (stacked rows above the message
+    /// area), recorded under `SATD-bishop-select-family`.
+    fn submit_choice_menu(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let mut text = String::new();
+        for (index, option) in self.choices.iter().enumerate() {
+            if index > 0 {
+                text.push('\n');
+            }
+            text.push_str(if index == self.choice_focus { "▶ " } else { "　 " });
+            text.push_str(&option.text);
+        }
+        let node = VisualNode {
+            z: 0x1f00,
+            visual: Visual::Text(TextRun {
+                text,
+                font: TEXT_FACE.to_owned(),
+                size_px: 26,
+                bounds: Rect {
+                    x: 64,
+                    y: 300,
+                    width: 896,
+                    height: 200,
+                },
+                color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+            }),
+        };
+        host.submit(
+            self.client,
+            &[Command::PutVisual {
+                id: SELECT_VISUAL_ID,
+                node,
+            }],
+        )
+        .context("Bishop select menu visual")
     }
 
     /// `0x1E(name, mode)`: starts the named object's animation track.
@@ -2548,7 +2891,7 @@ impl Machine {
             self.current_label = Some(start.id);
             self.return_stack.clear();
             self.script = ScriptStore {
-                variables: vec![None; program.variables().len()],
+                variables: initial_variables(program.variables().len()),
                 ..ScriptStore::default()
             };
             self.program = Some(Arc::new(program));
@@ -2754,16 +3097,21 @@ fn unproven_instruction(
             }
             None => "the compact engine-command form; it has no sample site, so even its argument-register count is unmeasured".to_string(),
         },
-        0x33 => "the 13-byte payload form; its fields are not decoded".to_string(),
-        0x34 | 0x36 => match operand {
+        0x33 => {
+            "the 13-byte select-option form; the runtime handler 0x44a680 reads the staged arg1/arg2 and the three operands into the menu queue, and the machine executes it only under the Game-scene execution policy".to_string()
+        }
+        0x34 => {
+            "the 5-byte select-end form; the runtime handler 0x44a9ff stores its operand and runs the choice handler (0x40f21f), and the machine executes it only under the Game-scene execution policy".to_string()
+        }
+        0x36 => match operand {
             Some(u32::MAX) => {
-                "the 5-byte payload form with the 0xffffffff sentinel; its meaning is not decoded"
+                "the 5-byte replay form with the 0xffffffff sentinel; its meaning is not decoded"
                     .to_string()
             }
             Some(value) => format!(
-                "the 5-byte payload form with operand 0x{value:x}; its meaning is not decoded"
+                "the 5-byte replay form with operand 0x{value:x}; its meaning is not decoded"
             ),
-            None => "the 5-byte payload form; its operand is not decoded".to_string(),
+            None => "the 5-byte replay form; its operand is not decoded".to_string(),
         },
         0x3E => format!(
             "the list payload form ({} items); its meaning is not decoded",
