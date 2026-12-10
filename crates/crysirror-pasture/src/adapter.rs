@@ -190,6 +190,8 @@ struct Stage {
     game: GameState<OpenRecordHook>,
     story: Story,
     sampled: SampledInput,
+    /// Set by the session step when a game sub-screen owns the frame.
+    ui_owns: bool,
 }
 
 impl Stage {
@@ -199,6 +201,7 @@ impl Stage {
             // the advance path fails by name instead of being passed through.
             game: GameState::new(system, OpenRecordHook),
             story: Story::new(story_style()),
+            ui_owns: false,
             sampled: SampledInput::default(),
         }
     }
@@ -228,6 +231,11 @@ impl Stage {
 impl TickHooks for Stage {
     fn poll_input(&mut self, input: &SampledInput) -> Result<()> {
         self.sampled = *input;
+        if self.ui_owns {
+            // A game sub-screen owns the frame; the native script loop is
+            // suspended while one is open.
+            return Ok(());
+        }
         // The native wait ends on the click the screen tests: a menu answer is
         // the `PtInRect` hit (`0x25bad`), a shown page is any left press. A
         // press outside the menu rectangles consumes nothing, and a press the
@@ -427,6 +435,17 @@ impl Screens {
     }
 
     /// The open DATA screen, if any.
+    /// Whether a game sub-screen owns the frame (`0x42a3aa` screen states):
+    /// the native script loop is suspended while one is open, so pointer
+    /// edges reach that screen only - never the dialogue behind it.
+    pub fn subscreen_open(&self) -> bool {
+        self.data().is_some()
+            || self.settings().is_some()
+            || self.item().is_some()
+            || self.commission().is_some()
+            || self.network().is_some()
+    }
+
     pub fn data(&self) -> Option<&DataScreen> {
         self.data.as_ref()
     }
@@ -876,6 +895,7 @@ impl PastureVm {
             }
             _ => {}
         }
+        machine.hooks_mut().ui_owns = screens.subscreen_open();
         let outcome = machine.step(host, input, budget)?;
         if outcome == VmYield::BudgetExhausted {
             return Ok(outcome);

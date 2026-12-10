@@ -2271,3 +2271,21 @@ fn pasture_skills_page_opens_and_closes() {
     assert!(screens.close_skills());
     assert_eq!(screens.bar().hover(), 0, "the close path clears the bar hover");
 }
+
+/// The screen-state gate: a game sub-screen owns the frame, so the adapter's
+/// story poll must not consume pointer edges while one is open (the native
+/// script loop is suspended in those states). The delivery modal chain's
+/// non-passthrough step is this gate's end-to-end evidence.
+#[test]
+fn pasture_subscreen_open_tracks_the_data_screen() {
+    let mut screens = Screens::new();
+    screens.enter_title();
+    screens.enter_game();
+    assert!(!screens.subscreen_open(), "no sub-screen at the map");
+    let mut host = Host::default();
+    let list = SlotList::scan(&mut host, CLIENT).unwrap();
+    screens.open_game_data(DataScreen::new(list, DataDirection::Save));
+    assert!(screens.subscreen_open(), "the DATA screen owns the frame");
+    screens.close_data();
+    assert!(!screens.subscreen_open(), "closing the DATA screen returns the frame");
+}
