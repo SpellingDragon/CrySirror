@@ -407,7 +407,11 @@ pub(crate) fn is_text_unit(unit: u16) -> bool {
         || (0x20..=0x7e).contains(&unit)
         || matches!(
             unit,
-            0x2015
+            // 0x2014 occurs twice in the retail Briefing page text run
+            // (record 0x883a0 -> pointer 0x4586cc); the 0x2015-only set
+            // refused that page by name.
+            0x2014
+                | 0x2015
                 | 0x2018
                 | 0x2019
                 | 0x201c
