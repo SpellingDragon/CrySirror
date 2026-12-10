@@ -639,35 +639,44 @@ Evidence:
   NUL-terminated UTF-16 run inside `.rdata`/`.trstr` whose units pass the pool
   repertoire predicate. The rebuilt step keeps kind, voice, argument, speaker
   pointer and text id only — no text enters the repository.
-- Page scheduler (`story::PageScheduler`, 08.18b): the dispatch key is the
-  current page base (`[obj+0x0c]`), never the record behind the boundary.
-  `story::PAGE_ROWS` holds the measured first-scene rows: `0x488a78` →
-  `SceneEnd` (plays se 7 through the registered site `0x315e9`, stores
-  transition 1 after the effect-object clear, and anchors the overlay at
-  440.0/510.0 with scale 1.0), `0x488ad8` → `NextPage(0x488ec8)` (the
-  `0x431120` load, then screen state 0 at `0xc4bdf5c` and hover 0 at
-  `0xc4bdf88`), and `0x488ec8` → `EffectOnly` (transition `0x10`, overlay
-  1207.0/299.0 with scale 1.0). `Story::advance_line` dispatches at the
-  boundary: a load reopens the page from the same `game.exe` bytes and
-  presents its first line, a scene-end or effect-only row clears the page and
-  records the effect for the adapter. A base outside the rows is the named
-  `Open` `dialogue-sequencing` (the behaviour row anchors at `0x315a0`; the
-  boundary test is `0x38f6f`) carrying the page base and the boundary record.
-- Presentation and input: the scripted page reads the `0x38f47` confirmation
-  mask (the left press byte `0x4a3ff1` or the Ctrl key-up bytes
-  `0x4a3d8a/8b`); the port presents whole lines, so the Ctrl release is a
-  plain confirm. The line and speaker name draw through the native dialogue
-  draw body `0x1ed90` (line boxes 122/544 and 120/542; name boxes 230/670 and
+- Page scheduler (`story::PageScheduler`, 08.18b; census 08.22 §13): the
+  dispatch key is the current page base (`[obj+0x0c]`), never the record
+  behind the boundary. `story::PageScheduler::dispatch` reads the decoded
+  table `schedule::ROWS` (263 keys: 196 presentation + 67 tail): a linear
+  row applies its measured ops in order — the intro `0x488a78` plays se 7
+  through the registered site `0x315e9`, stores transition 1 after the
+  effect-object clear and anchors the overlay at 440.0/510.0 with scale 1.0;
+  `0x488ad8` loads `0x488ec8` through `0x431120` and stores screen state 0 at
+  `0xc4bdf5c` and hover 0 at `0xc4bdf88`; `0x488ec8` stores transition
+  `0x10` with the 1207.0/299.0 anchor and loads nothing. A load reopens the
+  page from the same `game.exe` bytes and presents its first line; a
+  loadless row records its effect and closes the presented page (the native
+  script object stays at its boundary record; `0x3b14b` dispatches the
+  dialogue body only while `0xC4BDF58` ∈ {0,1} — recorded difference). A
+  guarded or computed-page row is a named `Open` carrying the case and body
+  RVA; a base in neither spine is a named miss carrying the page base VA and
+  the boundary record.
+- The line loop (`0x38d40`–`0x38ff7`, 08.22 §13): the reveal counter grows
+  one UTF-16 unit per tick (`0x38f07`), the Ctrl key-up fills it to the
+  stored length without advancing (`0x38f21`–`0x38f3f`), and the `0x38f47`
+  confirmation mask (left press `0x4a3ff1` or Ctrl key-up `0x4a3d8a/8b`) is
+  only read once the reveal is complete. The port presents whole lines
+  through the shared text service (the per-unit typewriter draw is the
+  recorded difference) and draws the native pair through the dialogue draw
+  body `0x1ed90` (line boxes 122/544 and 120/542; name boxes 230/670 and
   232/672); a name or line outside the pool is read in place with the same
   predicate. The command bar draws under the native gate `0xc4bdf78 == 1 ∧
   0xc4bdf58 == 0` (`0x42e230`/`0x42e23d`/`0x42e244`), with the 08.16
-  delivery bridge kept while a scripted page waits (README known difference).
+  delivery bridge kept while the two gate words are not live state (README).
 - Still open ❓: the argument meanings of kinds 2/`0x0c`/`0x0d`; kinds 3–5,
-  `0x0a`/`0x0b` and `0x0e`/`0x0f` occur in `.data` with no recovered handler
-  (named failure); the remaining ≈200 scheduler keys of the page chain; how
-  the prologue's `0x488ad8` load is reached from the intro row (the session
-  circuit is not fully proven); the meanings of the effect-object words
-  `0xc4bdffc`, `0xc4be048` and `0xc4be050` beyond their recording.
+  `0x0a`/`0x0b` and `0x0e`/`0x0f` occur in `.data` with the story body's
+  state machine at `0x36bd0` still unreproduced (named failure per record);
+  the 193 guarded/computed scheduler rows (§13); the per-scene bodies
+  `0x42c9f`/`0x10000a`/`0x1baa0`/`0xf1bd`/`0x421d5`; the intro-to-prologue
+  handoff is the prologue body's transition-`0x0f` gate at `0x1b909`/`0x1ba3f`
+  (now located, not part of a scheduler row); the meanings of the
+  effect-object words `0xc4bdffc`, `0xc4be048` and `0xc4be050` beyond their
+  recording.
 
 ## 12. Delivery item matrix (08.19, 2026-12-07)
 
@@ -687,7 +696,7 @@ the objdump addresses (VA = RVA + 0x400000); the design section quotes the RVAs.
 | 5 | config | **present, implemented** | Settings body update `0x42ec50`, draw `0x42f7a0`. Entries: command-bar slot 5 (`0x42a340` tests hover word 6; `0x42a3aa` stores screen state `0x15`; erratum to 08.16's "no dispatch") and title item 3 (menu state 4 @ `0x444095`). Words: `system.dat` slot 1 two-state (`0xc4ceaa4`), slots 2–4 volume 0..=100 (`0xc4ceaa8`); reset 80; geometry and `se` feedback sites pinned in `crate::settings`. The volumes are the gain words: every source-voice creation (`0x406fd0`) reads object 0/2/4's word from `0xc4ceaa8`/`0xc4ceaac`/`0xc4ceab0` (`0x4070a0`–`0x4070e2`) and applies `word / 100` (`0x476c30` = 100.0); the boot pass `0x440ed0` applies the same words to the six object pairs (`0x440f98`–`0x440fed`), and the change path applies them to the pairs (0,1)/(2,3)/(4,5) (RVA `0x2efff`, `0x2f02e`, track `0x2f231`/`0x2f257`, reset 0.8 at `0x2f40a`/`0x2f425`), each guarded by the object pointer (`0x42f004`/`0x42f02a`). The settings entry applies no gain — it only clears the object (`0x42a3aa`–`0x42a3e8`). The installed blob carries 0 in slots 0–4 (and 1 from slot 5), so a fresh session's gains are 0 until the sliders move. Persistence difference: the native rewrites `system\system.dat` (1,044 B @ RVA `0x2ed6f`); the port keeps the words in the live `SystemTable` (snapshots carry it) and never writes the asset mount. |
 | 6 | return_title | **present, implemented** | In-game settings: bottom-right button (arms @ `0x2f61c`, game mode only @ `0x2f2ee`) then the left button confirms (`0x2f4e1`–`0x2f4f9`: controller state 2, destination 0); the controller's post-fade switch stores screen mode 1 and clears the script state and title object (`0x40818f`–`0x408206`). A scripted end path exists too (game screen state `0x12`, fade `0x42b6dc`–`0x42b74c`), inside the unrecovered scene flow. The port runs the navigation through `Screens::enter_title`; the native fade is the deferred transition render. |
 | 7 | choice | **present, partially implemented** | Kinds 6–9 decode as 2–5 label records (08.18a). The hit loop (`0x4387de` kind 7; `0x438c31` kind 9) tests `x in [287.5, 992.5]` (`0x76d94`/`0x477010`), rows `y = 160 + 90 i +/- 35` (`0x76c9c`/`0x76c14`/`0x76b64`), stores the 1-based hover at `obj+0x8c`, and dispatches each option through a hard-coded per-page action (`0x4897b0`, `0x48ade8`, `0x48b2b0`, `0x488100`, `0x48fe70`, `0x48ff90`, `0x492348`, `0x494bc8`, `0x493f50`, `0x496380`, `0x49d010`, `0x49f788` — loading another script page or a controller destination). The per-page action table is unrecovered and the intro chain carries no 6–9 record, so a choice step stays the named `Open` of `dialogue-sequencing` (record RVA carried). |
-| 8 | page | **present, implemented** | The boundary test `0x438f6f` (`cmp …,0x16`) calls the page scheduler `0x4315a0` with the current page base; a loaded page reopens from the same bytes (08.18b). No page-back input exists: the story body reads no wheel or right press (row 2). The remaining ~200 page-base keys stay the named `Open` of `dialogue-sequencing`. |
+| 8 | page | **present, implemented** | The boundary test `0x438f6f` (`cmp …,0x16`) calls the page scheduler `0x4315a0` with the current page base; a loaded page reopens from the same bytes (08.18b). No page-back input exists: the story body reads no wheel or right press (row 2). The remaining ~200 page-base keys stay the named `Open` of `dialogue-sequencing`. **Erratum 2026-12-10 (08.22):** the scheduler is now decoded as `schedule::ROWS` (263 keys; 70 linear rows applied, 193 named per row, §13). |
 | 9 | transition | **present, partially implemented** | Page rows write `0xC4BDF6C` (measured values 1…0x12; intro 1 and 0x10) plus the overlay quad `0xC4BE030/0x34/0x3C/0x48/0x50`; the ward screens gate input on transition 3 (`0x415284`) and 0x0f/0x10 (`0x419211`, `0x4168fd`), and the transition render body (`0x425e80` region) reads its state word `0xC4BC300`. The port records the scheduler's effect words (08.18b); the transition renderer and its fade families stay named deferred. Transitions have no trigger input — they gate or dismiss clicks. |
 
 Rerun commands:

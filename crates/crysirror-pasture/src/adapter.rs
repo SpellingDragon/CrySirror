@@ -236,16 +236,22 @@ impl TickHooks for Stage {
         let edge = input.pressed & buttons::MOUSE_LEFT != 0;
         // The scripted page's confirmation mask (0x38f47-0x38f69): the left
         // press byte (0x4a3ff1) or the Ctrl key-up bytes (0x4a3d8a/8b). The
-        // port presents whole lines, so the Ctrl release has no typewriter to
-        // complete and acts as a plain confirm, like the native body after the
-        // whole line is revealed.
+        // Ctrl release completes the reveal without advancing (0x38f21-
+        // 0x38f3f), and a confirm before the reveal completes consumes nothing
+        // (the reveal check at 0x38f05 gates the mask). One confirm advances
+        // one line; crossing the page boundary runs the page scheduler
+        // 0x315a0 on the current page base, which either loads the row's next
+        // page or records the row's effect and closes the page.
         let ctrl_released = input.released & buttons::CTRL != 0;
-        // One edge advances one line; crossing the page boundary runs the page
-        // scheduler 0x315a0 on the current page base, which either loads the
-        // row's next page, ends the scene or records an effect-only row.
-        if (edge || ctrl_released) && self.story.script().is_some() {
-            self.story.advance_line()?;
-            return Ok(());
+        if self.story.script().is_some() {
+            if ctrl_released {
+                self.story.fill_line();
+                return Ok(());
+            }
+            if edge {
+                self.story.confirm_line()?;
+                return Ok(());
+            }
         }
         let menu = self.story.menu().is_some();
         let answered = menu
@@ -262,6 +268,16 @@ impl TickHooks for Stage {
     /// One admitted tick runs one measured record pass (`rules`).
     fn advance_rules(&mut self, tick: &Tick) -> Result<()> {
         TickHooks::advance_rules(&mut self.game, tick)
+    }
+
+    /// The story body's per-tick call: the game-mode frame at `0x3b161`
+    /// calls `0x436bd0` once per tick while the script state is 0/1, and the
+    /// body's line loop adds one revealed unit per call (`0x38f07`). The port
+    /// reproduces that ramp; the confirm edge itself is polled earlier in the
+    /// same tick.
+    fn advance_story(&mut self, _tick: &Tick) -> Result<()> {
+        self.story.tick_line();
+        Ok(())
     }
 
     /// The port section: the day counter, the pass count and the record block.
@@ -1043,11 +1059,15 @@ fn dialogue_style() -> TextStyle {
 /// Apply the effect a page-boundary dispatch recorded on the story.
 ///
 /// The native scheduler runs inside the boundary call and writes the same
-/// globals: the row's `se` trigger (`0x431120` loads the page first, the intro
-/// row plays se 7 at `0x315e9`), the game screen-state store (`0xc4bdf5c`) and
-/// the command-bar hover store (`0xc4bdf88`). The transition words themselves
-/// stay recorded on the story: transition rendering is the delivery table's
-/// deferred step, so the port does not draw them.
+/// globals, in case-body order: the rows' `se`/`bgm` loads (`0x431120` loads a
+/// page first where a row does both, the intro row plays se 7 at `0x315e9`),
+/// the game screen-state word (`0xc4bdf5c`) and the command-bar hover word
+/// (`0xc4bdf88`). Every other write on the effect stays recorded and is not
+/// applied: the transition words (`0xc4bdf6c`) and overlay quads are the
+/// delivery table's deferred render, the game screen words `1/2/3/5/8/0xc/
+/// 0x11/0x12/0x13` select screens this crate has not ported (ward/record
+/// screens of other rows), and the remaining words belong to those screens'
+/// own state. The screen word `0` is the map and is applied.
 fn apply_story_effect(
     host: &mut dyn HostServices,
     client: ClientId,
@@ -1057,15 +1077,18 @@ fn apply_story_effect(
     let Some(effect) = machine.hooks_mut().story.take_effect() else {
         return Ok(());
     };
-    if let Some(site) = effect.se_site {
+    for site in effect.se_sites() {
         let gain = trigger_gain(machine.hooks().game.system(), site)?;
         audio::trigger(host, client, site, false, gain)
             .with_context(|| format!("page scheduler se trigger {site:#06x}"))?;
     }
-    if let Some(word) = effect.screen_state {
-        screens.store_game_screen(word)?;
+    match effect.screen_state() {
+        Some(0) => screens.store_game_screen(0)?,
+        // The measured non-map words select unported screens; the effect keeps
+        // them so a later row can consume the same record.
+        Some(_) | None => {}
     }
-    if let Some(word) = effect.bar_hover {
+    if let Some(word) = effect.bar_hover() {
         ensure!(
             word == 0,
             "the measured page scheduler rows store command-bar hover 0 (0xc4bdf88); a row \

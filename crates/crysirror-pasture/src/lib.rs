@@ -11,6 +11,7 @@ pub mod image;
 pub mod input;
 pub mod render;
 pub mod rules;
+pub mod schedule;
 pub mod save;
 pub mod settings;
 pub mod story;

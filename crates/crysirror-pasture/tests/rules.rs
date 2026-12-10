@@ -382,8 +382,9 @@ fn test_open_behaviour_fails_with_rva() {
     // Implemented rows pass. Batch A owns the day/HUD and the slot rows; batch B
     // (08.8.2) adds the shop, the roll and the action/navigation rows; batch C
     // (08.8.3) adds the trust screen, the dark-web items, the outbreak counters
-    // and the gallery unlock. A batch that flips a row extends this list, so no
-    // row can turn `Implemented` without its leaf showing up here.
+    // and the gallery unlock; 08.22 adds the dialogue sequencing state machine
+    // and the decoded page scheduler. A batch that flips a row extends this
+    // list, so no row can turn `Implemented` without its leaf showing up here.
     let implemented: Vec<&str> = BEHAVIOURS
         .iter()
         .filter(|row| !row.is_open())
@@ -392,6 +393,7 @@ fn test_open_behaviour_fails_with_rva() {
     assert_eq!(
         implemented,
         vec![
+            "dialogue-sequencing",
             "day-progression-autosave-hud",
             "trust-screen",
             "shop-economy",

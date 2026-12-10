@@ -57,3 +57,36 @@ change (ADR 0105).
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | Recorded the row under ADR 0105 while landing batch C of the rules port, with the reference at the `examination-flow` row in [`src/rules.rs`](src/rules.rs). | All five anchors and the result branches listed above. |
+
+## SATD-pasture-dialogue-residual
+
+**Scope and current location.** The residual of the `dialogue-sequencing`
+behaviour row ([`src/rules.rs`](src/rules.rs), anchored at `0x315a0`), now that
+the row is `Status::Implemented` with the decoded scheduler table
+([`src/schedule.rs`](src/schedule.rs)) and the measured line loop
+([`src/story.rs`](src/story.rs)): the 193 scheduler rows whose case bodies
+branch on game state (122 guarded + 2 computed-page rows in the presentation
+spine, 54 guarded + 1 register-write row in the tail spine), the story body's
+per-record command state machine at `0x36bd0` (kinds
+2/3/4/`0x0a`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`, including its page-special
+argument rewrites and the `0x47c290`/`0x47c2f4` tables), and the per-scene
+bodies `0x42c9f`, `0x10000a`, `0x1baa0`, `0xf1bd` and `0x421d5`. Each fails by
+name with its case/body or record RVA; nothing is skipped or stood in.
+
+**Remaining work.** Decode the guarded case bodies (fixed-count loops over
+effect arrays and record-relative writes are the two measured shapes), the
+command kinds' state machine and its page-special arms, and the per-scene
+bodies. Wire the script-state word `0xC4BDF58` and the bar gate `0xC4BDF78`
+as live state, then delete the 08.16 delivery bridge (README).
+
+**Closure evidence.** The scheduler census in
+[`docs/native-api/pasture.md`](../../docs/native-api/pasture.md) §13 shows no
+row without either an applied operation list or a named failure; every
+command kind either consumes records with a decoded target word or fails by
+name at its record RVA; a full story playthrough walks consecutive scenes
+through the shared text service (the gated
+`prison_dialogue_sequencing_runs_a_real_story_sequence` test is the first).
+
+| Date | Change | Remaining scope |
+| --- | --- | --- |
+| 2026-12-10 | 08.22 batch: the row flips to `Implemented` with the 263-key scheduler census, the reveal/confirm/tick line loop and the choice capture; the residual is this entry. | The three groups above and the two gate words. |
