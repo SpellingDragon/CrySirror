@@ -1404,3 +1404,294 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
     );
     Ok(())
 }
+
+/// A hand-built chip sheet: `cells` cells of 32x32, each filled with one
+/// distinct RGBA colour so a committed crop proves which cell it is.
+fn chip_sheet(id: u32, name: &str, cells: [u32; 2]) -> crysirror_srpgstudio::draw::ChipSheet {
+    let width = cells[0] * 32;
+    let height = cells[1] * 32;
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for y in 0..height {
+        for x in 0..width {
+            let cell = (y / 32) * cells[0] + (x / 32);
+            let seed = id.wrapping_mul(31).wrapping_add(cell);
+            rgba.extend_from_slice(&[
+                (seed & 0xFF) as u8,
+                ((seed >> 8) & 0xFF) as u8,
+                ((seed >> 16) & 0xFF) as u8,
+                0xFF,
+            ]);
+        }
+    }
+    crysirror_srpgstudio::draw::ChipSheet {
+        id,
+        name: name.to_string(),
+        width,
+        height,
+        rgba,
+    }
+}
+
+/// One map record over hand-built cell words; every other field is the empty
+/// record's.
+fn chip_map(width: u32, height: u32, cells: Vec<u32>, cells_second: Vec<u32>) -> crysirror_srpgstudio::map_list::MapRecord {
+    crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width,
+        height,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 0,
+        battle_setup_displayable: 0,
+        map_type: 0,
+        map_scroll: 0,
+        cells,
+        cells_second,
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0,
+        name: "chip fixture".to_string(),
+        description: String::new(),
+        sub_lists: [0; 6],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
+        tail_events: [0; 6],
+        opening_events: Vec::new(),
+        end: 0,
+    }
+}
+
+/// `drawMapSet`'s committed visual set on a synthetic map: the measured slice
+/// arithmetic (`0x4068B0`: source cell column low byte, row next byte, times
+/// the 32-pixel chip), the selector routing (`2`/`3` to the map chip set, only
+/// the odd selectors skipped on the second pass, `4`/`5` drawing nothing, `0`/
+/// `1` naming the uninstalled unit set) and one sprite per placement over its
+/// cell rect — stable across two identical frames.
+#[test]
+fn srpg_session_draw_map_set_commits_the_chip_visuals() -> anyhow::Result<()> {
+    use crysirror_core::state::Rect;
+    use crysirror_srpgstudio::draw::{ChipPlacement, DrawState};
+
+    let sheets = vec![chip_sheet(0, "室外", [2, 2]), chip_sheet(30, "室内", [2, 1])];
+    let record = chip_map(
+        3,
+        2,
+        vec![
+            0x2000_0000, // (0,0) chip 0 family, source (0,0)
+            0x2000_0001, // (1,0) chip 0 family, source (1,0)
+            0x201E_0100, // (2,0) chip 30 family, source (0,1)
+            0x4000_0000, // (0,1) selector 4 draws nothing
+            0x3000_0000, // (1,1) selector 3 draws, second pass skips
+            0x1000_0000, // (2,1) selector 1 searches the uninstalled unit set
+        ],
+        vec![0x3000_0000; 6],
+    );
+    let mut draw = DrawState::new([96, 64]);
+    draw.set_map_chip_size(crysirror_srpgstudio::map_chip::DEFAULT_CHIP_SIZE);
+    draw.install_chip_sheets(Some(sheets));
+    draw.begin_frame();
+    let plan = draw.draw_map_chips(&record)?;
+    assert_eq!(
+        plan.placements,
+        vec![
+            ChipPlacement {
+                sheet: 0,
+                source: Rect { x: 0, y: 0, width: 32, height: 32 },
+                bounds: Rect { x: 0, y: 0, width: 32, height: 32 },
+            },
+            ChipPlacement {
+                sheet: 0,
+                source: Rect { x: 32, y: 0, width: 32, height: 32 },
+                bounds: Rect { x: 32, y: 0, width: 32, height: 32 },
+            },
+            ChipPlacement {
+                sheet: 30,
+                source: Rect { x: 0, y: 32, width: 32, height: 32 },
+                bounds: Rect { x: 64, y: 0, width: 32, height: 32 },
+            },
+            ChipPlacement {
+                sheet: 0,
+                source: Rect { x: 0, y: 0, width: 32, height: 32 },
+                bounds: Rect { x: 32, y: 32, width: 32, height: 32 },
+            },
+        ],
+        "the first pass draws in row-major order with the measured slices"
+    );
+    assert_eq!(plan.missing_sheets, vec![0], "selector 1 names the unit set");
+    assert_eq!(plan.second_pass_skipped, 6, "the second array's selector 3 skips");
+    assert_eq!(plan.undefined_selectors, 0);
+    assert_eq!(plan.out_of_sheet, 0);
+
+    let mut host = TitleHost::default().with_image_upload();
+    let mut draw = draw;
+    assert!(draw.commit(&mut host, ClientId(1))?);
+    assert_eq!(host.uploads.len(), 3, "one crop per distinct (sheet, source)");
+    let (visuals, puts) = host.visuals();
+    assert_eq!(puts, 4, "one sprite per placement");
+    let mut rects: Vec<(i32, i32)> = visuals
+        .values()
+        .map(|node| match &node.visual {
+            crysirror_core::state::Visual::Sprite(sprite) => {
+                assert_eq!(sprite.bounds.width, 32);
+                assert_eq!(sprite.bounds.height, 32);
+                (sprite.bounds.x, sprite.bounds.y)
+            }
+            other => panic!("a chip cell is a sprite, got {other:?}"),
+        })
+        .collect();
+    rects.sort();
+    assert_eq!(rects, vec![(0, 0), (32, 0), (64, 0), (32, 32)]);
+    let ids: Vec<_> = visuals.keys().copied().collect();
+    let first_frame = visuals.clone();
+
+    // A second identical frame commits no command: the visual set is stable.
+    draw.begin_frame();
+    draw.draw_map_chips(&record)?;
+    assert!(!draw.commit(&mut host, ClientId(1))?, "an identical frame is a no-op");
+    assert_eq!(host.uploads.len(), 3, "the crops are cached across frames");
+    let (again, _) = host.visuals();
+    assert_eq!(again, &first_frame, "the ids and nodes do not move");
+    assert_eq!(ids, again.keys().copied().collect::<Vec<_>>());
+    println!("map_set_placements=4 map_set_uploads=3");
+    Ok(())
+}
+
+/// The retail start map through the real `session.drawMapSet`: the runtime
+/// pool's seven sheets install, map state 0 gates the draw, and the OP record's
+/// 25x18 cells commit a non-empty sprite set that is stable on the next frame.
+#[test]
+fn srpg_session_draw_map_set_real_copy_start_map() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os("SRPG_CENSUS_GAME") else {
+        anyhow::bail!(
+            "SRPG_CENSUS_GAME is not set; the map draw needs the retail copy and this run must \
+             not report green without it"
+        );
+    };
+    let dir = PathBuf::from(dir);
+    let system = std::fs::read(dir.join("system.dat"))?;
+    let material = crysirror_srpgstudio::crypto::record_material(&system)?;
+    let mut file = std::fs::File::open(dir.join("data.dts"))?;
+    let header = crysirror_srpgstudio::archive::sdts::read_header(&mut file)?;
+    let plaintext = crysirror_srpgstudio::archive::sdts::read_data_section(
+        &mut file,
+        &header,
+        Some(&derive_data_schedule()),
+    )?;
+    let section = crysirror_srpgstudio::event::DataSection::open(plaintext, &material)?;
+    let list = crysirror_srpgstudio::map_list::decode(&section, 0x524)?;
+    let record = list
+        .record_with_index(1)
+        .ok_or_else(|| anyhow::anyhow!("the retail start map (index 1) walks"))?
+        .clone();
+
+    let pool = std::fs::read(dir.join("runtime.rts"))?;
+    let sheets = crysirror_srpgstudio::map_chip::decode(&pool)?;
+    let summary: Vec<(u32, String, u32, u32)> = sheets
+        .iter()
+        .map(|sheet| (sheet.id, sheet.name.clone(), sheet.width, sheet.height))
+        .collect();
+    println!("map_chip_sheets={summary:?}");
+    anyhow::ensure!(sheets.len() == 7, "the pool's set-A slot 0 carries seven sheets");
+    anyhow::ensure!(
+        summary
+            == vec![
+                (0, "室外".to_string(), 320, 1408),
+                (30, "室内".to_string(), 288, 832),
+                (60, "摆设".to_string(), 288, 512),
+                (100, "!3海".to_string(), 384, 288),
+                (101, "!3水路".to_string(), 160, 288),
+                (102, "!3#动画摆设".to_string(), 96, 96),
+                (103, "!3沙滩".to_string(), 288, 288),
+            ],
+        "the seven sheets carry the measured ids and sizes: {summary:?}"
+    );
+
+    struct StartMapSession {
+        record: crysirror_srpgstudio::map_list::MapRecord,
+    }
+    impl crysirror_srpgstudio::script_js::RootDispatch for StartMapSession {
+        fn call_root(
+            &mut self,
+            _host: &mut dyn HostServices,
+            member: &str,
+            _args: &[boa_engine::JsValue],
+        ) -> anyhow::Result<boa_engine::JsValue> {
+            anyhow::bail!("root.{member} is outside this fixture")
+        }
+        fn call_root_object(
+            &mut self,
+            _host: &mut dyn HostServices,
+            member: &str,
+            _args: &[boa_engine::JsValue],
+            ctx: &mut boa_engine::Context,
+        ) -> Option<anyhow::Result<boa_engine::JsValue>> {
+            (member == "getCurrentSession").then(|| {
+                crysirror_srpgstudio::script_js::game_session(Some(&self.record), None, ctx)
+            })
+        }
+    }
+
+    let mut js = crysirror_srpgstudio::script_js::Js::new(
+        &crysirror_srpgstudio::script_js::SRPG_STUDIO_JS,
+    )?;
+    js.set_dispatch(Box::new(StartMapSession { record }));
+    js.register_root("getCurrentSession")?;
+    let mut host = TitleHost::default().with_image_upload();
+    let draw = std::rc::Rc::new(std::cell::RefCell::new(
+        crysirror_srpgstudio::draw::DrawState::new([640, 480]),
+    ));
+    draw.borrow_mut()
+        .set_map_chip_size(crysirror_srpgstudio::map_chip::DEFAULT_CHIP_SIZE);
+    draw.borrow_mut().install_chip_sheets(Some(sheets));
+    // Map state 0 is the blitter's own gate (`0x403FCE`); set it the way the
+    // script member does, then draw the frame with a cleared op list.
+    {
+        let _lend = crysirror_srpgstudio::draw::lend(std::rc::Rc::clone(&draw));
+        let mut scope = js.host(&mut host);
+        scope.eval_code("root.getCurrentSession().setMapState(0, -1)")?;
+    }
+    draw.borrow_mut().begin_frame();
+    {
+        let _lend = crysirror_srpgstudio::draw::lend(std::rc::Rc::clone(&draw));
+        let mut scope = js.host(&mut host);
+        scope.eval_code("root.getCurrentSession().drawMapSet(0, 0)")?;
+    }
+    assert!(draw.borrow_mut().commit(&mut host, ClientId(1))?);
+    let (visuals, puts) = host.visuals();
+    println!("map_set_visuals={} map_set_puts={puts}", visuals.len());
+    anyhow::ensure!(
+        visuals.len() > 0 && visuals.len() == puts,
+        "the start map commits a non-empty sprite set: {}",
+        visuals.len()
+    );
+    let bounds: Vec<(i32, i32)> = visuals
+        .values()
+        .map(|node| match &node.visual {
+            crysirror_core::state::Visual::Sprite(sprite) => {
+                anyhow::ensure!(
+                    (sprite.bounds.width, sprite.bounds.height) == (32, 32),
+                    "every chip is one cell: {sprite:?}"
+                );
+                Ok((sprite.bounds.x, sprite.bounds.y))
+            }
+            other => anyhow::bail!("a chip cell is a sprite, got {other:?}"),
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    println!("map_set_bounds={bounds:?}");
+    let first_frame = visuals.clone();
+
+    // The next identical frame commits nothing: the cell set is stable.
+    draw.borrow_mut().begin_frame();
+    {
+        let _lend = crysirror_srpgstudio::draw::lend(std::rc::Rc::clone(&draw));
+        let mut scope = js.host(&mut host);
+        scope.eval_code("root.getCurrentSession().drawMapSet(0, 0)")?;
+    }
+    anyhow::ensure!(
+        !draw.borrow_mut().commit(&mut host, ClientId(1))?,
+        "an identical map frame is a no-op"
+    );
+    let (again, _) = host.visuals();
+    anyhow::ensure!(again == &first_frame, "the visual ids do not move");
+    Ok(())
+}

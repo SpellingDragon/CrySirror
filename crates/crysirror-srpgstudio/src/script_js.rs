@@ -4372,8 +4372,18 @@ fn installed_record() -> Option<crate::map_list::MapRecord> {
 /// map state 0 is set (`0x403FCE` tests `session+0x268`, the first of the nine
 /// words `setMapState` writes at `0x43E000`) and a record is installed
 /// (`0x403FD7`). Once both hold it draws the record's `+0x220`/`+0x224` cell
-/// arrays through the two chip lists at `[0x503270]+0x490`/`+0x4D0`
-/// (`0x4067A4`/`0x406793`), which are undecoded, so that state refuses by name.
+/// arrays through the two chip sets at `[0x503270]+0x490`/`+0x4D0`
+/// (`0x4067A4`/`0x406793`).
+///
+/// The port draws the map-chip set (`+0x490`) from the sheet records
+/// [`crate::map_chip`] decodes and the measured slice arithmetic of
+/// `0x4068B0` (source cell column `bits 0..8`, row `bits 8..16`, both times
+/// the 32-pixel runtime chip size); every visible cell becomes one sprite over
+/// its cell rect, in the native pass order (`+0x220` row-major first, then
+/// `+0x224` with the odd selectors skipped). The unit set (`+0x4D0`) is not
+/// installed, so selectors `0`/`1` stay counted as missing. The member
+/// answers `undefined` — the native draw returns nothing — and the cell set
+/// lands in the frame's draw list.
 fn session_draw_map_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_shape(args, "game session.drawMapSet", 2, ctx)?;
     if !map_state(0) {
@@ -4385,14 +4395,9 @@ fn session_draw_map_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) ->
     if record.cells.is_empty() {
         return Ok(JsValue::undefined());
     }
-    let first = record.cell(0, 0);
-    Err(js_err(format!(
-        "srpgstudio: game session.drawMapSet draws the installed map {}/{}x{} through the \
-         chip graphics sets at [session+0x490]/[session+0x4D0] (0x4067A4/0x406793); the cell \
-         words decode (cell 0,0 = {first:?}) but those lists are not decoded \
-         (SATD-srpgstudio-map-scene)",
-        record.index, record.width, record.height
-    )))
+    crate::draw::with_state(|state| state.draw_map_chips(&record))
+        .map_err(|error| js_err(format!("srpgstudio: {error:#}")))?;
+    Ok(JsValue::undefined())
 }
 
 /// `session.drawMapGrid(x, y)`: `0x43DDD0` draws the cell-boundary grid — one

@@ -8,6 +8,7 @@ pub mod crypto;
 pub mod draw;
 pub mod event;
 pub mod host_api;
+pub mod map_chip;
 pub mod map_list;
 pub mod media;
 pub mod project;

@@ -1596,8 +1596,10 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         &mut ctx,
     )?;
     assert_eq!(state(&mut ctx)?, Some(-1.0), "a zero argument clears word 0");
-    // With word 0 set, the record's cell arrays reach the chip lists, which the
-    // port names instead of presenting an empty map.
+    // With word 0 set, the record's cell arrays reach the chip drawing; the
+    // member now DRAWS through the lent frame state, so a direct call outside
+    // a frame refuses by name (the drawing itself is pinned by the title
+    // map-chip tests that lend a DrawState).
     call_script_method(
         session,
         "setMapState",
@@ -1610,11 +1612,9 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         &[JsValue::from(0.0), JsValue::from(0.0)],
         &mut ctx,
     )
-    .expect_err("a set map state over an installed record names the chip lists");
+    .expect_err("a direct draw call outside a frame refuses by name");
     let message = error.to_string();
-    assert!(message.contains("0x490"), "{message}");
-    assert!(message.contains("0x4D0"), "{message}");
-    assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
+    assert!(message.contains("draw state lent"), "{message}");
     Ok(())
 }
 

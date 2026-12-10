@@ -56,6 +56,18 @@ enum Op {
     Text(TextRun),
     Sprite(Sprite),
     Fill(Fill),
+    /// One source-clipped sheet cell (`0x4068B0`): the sheet is uploaded once
+    /// per `(sheet, source)` pair by [`DrawState::commit`] and the placement is
+    /// one sprite over the cell's screen rect.
+    Chip {
+        /// The sheet family's base id (`runtime.rts` pool record id; see
+        /// [`ChipSheet::id`]).
+        sheet: u32,
+        /// The source cell inside the sheet, in pixels.
+        source: Rect,
+        /// The destination cell on screen, in pixels.
+        bounds: Rect,
+    },
 }
 
 /// One solid range: the call's target rect and colour.
@@ -84,6 +96,18 @@ impl Op {
                 format!(
                     "{},{},{},{}",
                     fill.bounds.x, fill.bounds.y, fill.bounds.width, fill.bounds.height
+                ),
+            ),
+            Op::Chip {
+                sheet,
+                source,
+                bounds,
+            } => (
+                "chip",
+                format!(
+                    "{sheet}:{},{},{},{}:{},{},{},{}",
+                    source.x, source.y, source.width, source.height,
+                    bounds.x, bounds.y, bounds.width, bounds.height
                 ),
             ),
         }
@@ -117,6 +141,72 @@ pub struct DrawState {
     commits: u64,
     /// The uploaded fill asset, once the first fill committed.
     fill_asset: Option<VfsPath>,
+    /// The map chip sheets the session's `[+0x490]` list 0 answers
+    /// (`runtime.rts` pool set A slot 0; see [`crate::map_chip`]). `None` until
+    /// a caller installs them; `Some(empty)` is the native constructor-empty
+    /// list state.
+    chip_sheets: Option<Vec<ChipSheet>>,
+    /// The map chip size (`session+0xF08`/`+0xF0C`, the project record's
+    /// `+0x708`/`+0x70C`); zero until the adapter installs a size.
+    map_chip_size: [u32; 2],
+    /// Uploaded cell crops, keyed by `(sheet id, source rect)`.
+    chip_assets: BTreeMap<(u32, [i32; 4]), VfsPath>,
+    /// Upload slots handed to the host, from [`CHIP_IMAGE_BASE`] up.
+    next_chip_image: u32,
+}
+
+/// One decoded map chip sheet, straight from the pool division the native
+/// draws from (`0x48E660` list 0 of the `+0x490` block).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChipSheet {
+    /// The sheet family's base chip id: the record's own id word (the word at
+    /// the end of the record name, `0x47E947`). It is the largest id the map
+    /// cells reference for this sheet, not the record ordinal: the retail set
+    /// carries `0`, `30`, `60`, `100`, `101`, `102`, `103`.
+    pub id: u32,
+    /// The record name (the map-chip sheet's own name in the pool).
+    pub name: String,
+    /// Decoded width in pixels.
+    pub width: u32,
+    /// Decoded height in pixels.
+    pub height: u32,
+    /// Straight RGBA pixels, row-major.
+    pub rgba: Vec<u8>,
+}
+
+/// First upload slot for a chip cell crop; the fill slot is a separate one.
+pub const CHIP_IMAGE_BASE: u32 = 0x5346_4C01;
+
+/// One planned chip placement: the sheet cell and its screen rect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChipPlacement {
+    /// The sheet id (`ChipSheet::id`).
+    pub sheet: u32,
+    /// The source cell inside the sheet, in pixels.
+    pub source: Rect,
+    /// The destination cell on screen, in pixels.
+    pub bounds: Rect,
+}
+
+/// What one `drawMapSet` pass planned, with the measured skip counts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MapChipPlan {
+    /// The placements, in the native order: pass 0 (`+0x220`) row-major first,
+    /// then pass 1 (`+0x224`) row-major.
+    pub placements: Vec<ChipPlacement>,
+    /// Cells whose chip id has no installed sheet (set 0 is the map chip
+    /// sheet list; selectors `0`/`1` search the unit chip block, which this
+    /// port does not install yet, and an empty sheet list maps no family).
+    pub missing_sheets: Vec<u16>,
+    /// Cells whose source cell lies outside its sheet (the native reads the
+    /// picture unchecked; the port skips rather than fabricating pixels).
+    pub out_of_sheet: usize,
+    /// Cells whose selector is `6..=15` (the native leaves the set word on the
+    /// uninitialised stack byte at `0x48EDFF`; undefined there).
+    pub undefined_selectors: usize,
+    /// Cells the `+0x224` pass skipped because the selector's low bit is set
+    /// (`0x4064F9`/`0x40677E`).
+    pub second_pass_skipped: usize,
 }
 
 impl DrawState {
@@ -131,7 +221,56 @@ impl DrawState {
             committed: BTreeMap::new(),
             commits: 0,
             fill_asset: None,
+            chip_sheets: None,
+            map_chip_size: [0, 0],
+            chip_assets: BTreeMap::new(),
+            next_chip_image: 0,
         }
+    }
+
+    /// Install the map chip sheets the pool carries (`runtime.rts` set A slot
+    /// 0). One install per session; a second install replaces the set.
+    /// `None` records that the sheets are not decoded at all, which a draw
+    /// then refuses by name; `Some(empty)` is the native constructor-empty
+    /// list state.
+    pub fn install_chip_sheets(&mut self, sheets: Option<Vec<ChipSheet>>) {
+        self.chip_sheets = sheets;
+        self.chip_assets.clear();
+    }
+
+    /// Set the map chip size the session's `+0xF08`/`+0xF0C` hold.
+    pub fn set_map_chip_size(&mut self, size: [u32; 2]) {
+        self.map_chip_size = size;
+    }
+
+    /// Whether the map chip sheets were decoded.
+    pub fn chip_sheets_installed(&self) -> bool {
+        self.chip_sheets.is_some()
+    }
+
+    /// The installed sheets, in pool order.
+    pub fn chip_sheets(&self) -> Option<&[ChipSheet]> {
+        self.chip_sheets.as_deref()
+    }
+
+    /// The sheet a chip id selects: the sheet whose base id is the largest one
+    /// not above the chip (`SATD-srpgstudio-map-scene`).
+    ///
+    /// The measured cell words of all 169 retail map records carry only the
+    /// bases `0`/`30`/`60`/`100`/`103` and the sub-family `0..=16`, and the
+    /// found node's picture is sliced at the cell word's own column/row
+    /// (`0x4068B0`), so the id names a sheet family and the low half names the
+    /// cell inside it. The native's equality search (`0x48E660` compares
+    /// `[node+8]`) runs over a per-chip list whose source this port has not
+    /// decoded; the family-base rule is the port's declared mapping until that
+    /// list is read.
+    pub fn chip_sheet_for(&self, chip: u16) -> Option<&ChipSheet> {
+        let sheets = self.chip_sheets.as_deref()?;
+        let chip = u32::from(chip);
+        sheets
+            .iter()
+            .filter(|sheet| sheet.id <= chip)
+            .max_by_key(|sheet| sheet.id)
     }
 
     /// Start a frame: the previous frame's operations are not inherited.
@@ -148,6 +287,142 @@ impl DrawState {
     /// The visuals the last commit left on screen.
     pub fn visuals(&self) -> &BTreeMap<u32, VisualNode> {
         &self.committed
+    }
+
+    /// Plan the visible map chips of one installed record the way the native
+    /// draws them (`0x4062D0`).
+    ///
+    /// The visibility window is the first `screen / chip_size` columns and
+    /// rows; the port does not model the scroll origin yet, so the window
+    /// starts at cell `(0, 0)` (the native's `session+0x258`/`+0x25C` are
+    /// zero on the battle-setup entry). Each cell word decodes as the blitter
+    /// reads it: chip id `bits 16..28`, selector `bits 28..32`, source cell
+    /// column in the low byte and row in the next byte. Selector `2`/`3`
+    /// routes to the map chip set (`+0x490`), `0`/`1` to the unit chip set
+    /// (`+0x4D0`, not installed here), `4`/`5` draw nothing and `6..=15` are
+    /// the native's undefined stack byte. The cell's source rect is
+    /// `(column * chip_width, row * chip_height, chip_width, chip_height)`
+    /// (`0x4068B0`); a rect outside its sheet is counted and skipped because
+    /// the native picture draw reads unchecked (`SATD-srpgstudio-map-scene`).
+    pub fn plan_map_chips(&self, record: &crate::map_list::MapRecord) -> MapChipPlan {
+        let mut plan = MapChipPlan::default();
+        let [cell_w, cell_h] = self.map_chip_size;
+        if cell_w == 0 || cell_h == 0 || record.cells.is_empty() {
+            return plan;
+        }
+        let columns = (self.screen[0] / cell_w).min(record.width);
+        let rows = (self.screen[1] / cell_h).min(record.height);
+        for second in [false, true] {
+            let cells = if second {
+                &record.cells_second
+            } else {
+                &record.cells
+            };
+            for y in 0..rows {
+                for x in 0..columns {
+                    let index = match usize::try_from(y * record.width + x) {
+                        Ok(index) => index,
+                        Err(_) => continue,
+                    };
+                    let Some(word) = cells.get(index).copied() else {
+                        continue;
+                    };
+                    let chip = ((word >> 16) & 0x0FFF) as u16;
+                    let selector = ((word >> 28) & 0xF) as u8;
+                    let (set, skip_second) = match selector {
+                        0 => (Some(1u8), false),
+                        1 => (Some(1), true),
+                        2 => (Some(0), false),
+                        3 => (Some(0), true),
+                        4 | 5 => (None, false),
+                        _ => {
+                            plan.undefined_selectors += 1;
+                            continue;
+                        }
+                    };
+                    if second {
+                        if skip_second {
+                            plan.second_pass_skipped += 1;
+                            continue;
+                        }
+                    }
+                    if set != Some(0) {
+                        // Selectors 0/1 search the `+0x4D0` unit chip block,
+                        // which this port does not install; 4/5 draw nothing.
+                        if set.is_some() {
+                            if !plan.missing_sheets.contains(&chip) {
+                                plan.missing_sheets.push(chip);
+                            }
+                        }
+                        continue;
+                    }
+                    let Some(sheet) = self.chip_sheet_for(chip) else {
+                        if !plan.missing_sheets.contains(&chip) {
+                            plan.missing_sheets.push(chip);
+                        }
+                        continue;
+                    };
+                    let source = Rect {
+                        x: i32::from((word & 0xFF) as u8) * cell_w as i32,
+                        y: i32::from(((word >> 8) & 0xFF) as u8) * cell_h as i32,
+                        width: cell_w,
+                        height: cell_h,
+                    };
+                    if source.x < 0
+                        || source.y < 0
+                        || u64::from(source.x as u32) + u64::from(cell_w) > u64::from(sheet.width)
+                        || u64::from(source.y as u32) + u64::from(cell_h) > u64::from(sheet.height)
+                    {
+                        plan.out_of_sheet += 1;
+                        continue;
+                    }
+                    plan.placements.push(ChipPlacement {
+                        sheet: sheet.id,
+                        source,
+                        bounds: Rect {
+                            x: x as i32 * cell_w as i32,
+                            y: y as i32 * cell_h as i32,
+                            width: cell_w,
+                            height: cell_h,
+                        },
+                    });
+                }
+            }
+        }
+        plan
+    }
+
+    /// Plan and push one `drawMapSet` pass set onto the frame.
+    ///
+    /// Refuses by name when the session has no chip size or no decoded sheet
+    /// set: the native list state is not the empty state until the sheets are
+    /// installed, and a silent empty map would hide the undecoded block
+    /// (`SATD-srpgstudio-map-scene`).
+    pub fn draw_map_chips(
+        &mut self,
+        record: &crate::map_list::MapRecord,
+    ) -> Result<MapChipPlan> {
+        if self.map_chip_size == [0, 0] {
+            bail!(
+                "srpgstudio draw: the map chip size (session+0xF08/+0xF0C, project \
+                 +0x708/+0x70C) is not installed (SATD-srpgstudio-map-scene)"
+            );
+        }
+        if !self.chip_sheets_installed() {
+            bail!(
+                "srpgstudio draw: the map chip sheet set ([0x503270]+0x490 list 0) is not \
+                 decoded (SATD-srpgstudio-map-scene)"
+            );
+        }
+        let plan = self.plan_map_chips(record);
+        for placement in &plan.placements {
+            self.ops.push(Op::Chip {
+                sheet: placement.sheet,
+                source: placement.source,
+                bounds: placement.bounds,
+            });
+        }
+        Ok(plan)
     }
 
     /// Append one operation to the current render target.
@@ -203,6 +478,29 @@ impl DrawState {
         } else {
             None
         };
+        // Chip cell crops are uploaded before the ops loop: one upload per
+        // distinct `(sheet, source)` pair this frame uses, so the loop itself
+        // only reads the cache.
+        let mut chip_keys: Vec<(u32, [i32; 4])> = Vec::new();
+        for op in &self.ops {
+            if let Op::Chip { sheet, source, .. } = op {
+                let key = (
+                    *sheet,
+                    [
+                        source.x,
+                        source.y,
+                        source.width as i32,
+                        source.height as i32,
+                    ],
+                );
+                if !chip_keys.contains(&key) {
+                    chip_keys.push(key);
+                }
+            }
+        }
+        for key in chip_keys {
+            self.ensure_chip_asset(host, client, key)?;
+        }
         let mut next = BTreeMap::new();
         let mut occurrences: BTreeMap<(String, &'static str), u32> = BTreeMap::new();
         let mut faces: BTreeMap<String, String> = BTreeMap::new();
@@ -233,6 +531,36 @@ impl DrawState {
                     bounds: fill.bounds,
                     tint: fill.color,
                 }),
+                Op::Chip {
+                    sheet,
+                    source,
+                    bounds,
+                } => {
+                    let key = (
+                        *sheet,
+                        [
+                            source.x,
+                            source.y,
+                            source.width as i32,
+                            source.height as i32,
+                        ],
+                    );
+                    let asset = self
+                        .chip_assets
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "srpgstudio draw: chip sheet {sheet} cell {key:?} has no uploaded \
+                                 asset after the pre-pass"
+                            )
+                        })?;
+                    Visual::Sprite(Sprite {
+                        asset,
+                        bounds: *bounds,
+                        tint: Color([255; 4]),
+                    })
+                }
             };
             next.insert(id, VisualNode {
                 z: order as i32,
@@ -291,6 +619,78 @@ impl DrawState {
             uploaded.opaque
         );
         self.fill_asset = Some(uploaded.path.clone());
+        Ok(uploaded.path)
+    }
+
+    /// Upload one chip sheet cell as its own encoded image and answer the
+    /// asset path.
+    ///
+    /// The shared `Visual::Sprite` has no source rectangle, so the measured
+    /// source cell is cropped out of the decoded sheet, encoded through the
+    /// shared PNG encoder and uploaded once; every later frame over the same
+    /// `(sheet, source)` reuses the path. The crop is bounded by the sheet so
+    /// an out-of-picture cell is a named error here instead of a fabricated
+    /// pixel run (the native picture draw reads unchecked).
+    fn ensure_chip_asset(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        key: (u32, [i32; 4]),
+    ) -> Result<VfsPath> {
+        if let Some(path) = self.chip_assets.get(&key) {
+            return Ok(path.clone());
+        }
+        let (id, [x, y, width, height]) = key;
+        let sheet = self
+            .chip_sheets
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|sheet| sheet.id == id)
+            .ok_or_else(|| anyhow!("srpgstudio draw: chip sheet {id} is not installed"))?;
+        let width = u32::try_from(width).context("srpgstudio draw: a chip cell width")?;
+        let height = u32::try_from(height).context("srpgstudio draw: a chip cell height")?;
+        ensure!(
+            x >= 0 && y >= 0 && width > 0 && height > 0,
+            "srpgstudio draw: chip sheet {id} cell ({x}, {y}, {width}, {height}) is empty"
+        );
+        let (x, y) = (x as u32, y as u32);
+        ensure!(
+            u64::from(x) + u64::from(width) <= u64::from(sheet.width)
+                && u64::from(y) + u64::from(height) <= u64::from(sheet.height),
+            "srpgstudio draw: chip sheet {id} ({:?} {}x{}) does not carry the cell at ({x}, {y}) \
+             {width}x{height}",
+            sheet.name,
+            sheet.width,
+            sheet.height
+        );
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height {
+            let start = (((y + row) * sheet.width + x) * 4) as usize;
+            let row_len = (width * 4) as usize;
+            rgba.extend_from_slice(&sheet.rgba[start..start + row_len]);
+        }
+        let surface = crysirror_image::ImageSurface {
+            width,
+            height,
+            rgba,
+        };
+        let png = crysirror_image::encode_png(&surface)
+            .context("srpgstudio draw: the chip cell crop encode")?;
+        let slot = CHIP_IMAGE_BASE + self.next_chip_image;
+        let name = format!("chip-{id}-{x}-{y}-{width}x{height}.png");
+        let uploaded = host
+            .upload_encoded_image(client, slot, &name, &png)
+            .context("srpgstudio draw: the chip cell upload")?;
+        ensure!(
+            uploaded.size == [width, height],
+            "srpgstudio draw: chip sheet {id} cell decoded as {}x{}, not the {width}x{height} \
+             crop",
+            uploaded.size[0],
+            uploaded.size[1]
+        );
+        self.next_chip_image += 1;
+        self.chip_assets.insert(key, uploaded.path.clone());
         Ok(uploaded.path)
     }
 
@@ -388,6 +788,7 @@ impl Op {
             Op::Text(run) => run.bounds,
             Op::Sprite(sprite) => sprite.bounds,
             Op::Fill(fill) => fill.bounds,
+            Op::Chip { bounds, .. } => *bounds,
         };
         rect.x >= 0
             && rect.y >= 0
@@ -433,7 +834,7 @@ impl Drop for DrawScope {
     }
 }
 
-fn with_state<R>(f: impl FnOnce(&mut DrawState) -> Result<R>) -> Result<R> {
+pub(crate) fn with_state<R>(f: impl FnOnce(&mut DrawState) -> Result<R>) -> Result<R> {
     let Some(state) = DRAW.with(|slot| slot.borrow().clone()) else {
         bail!("srpgstudio draw: a drawing call ran with no draw state lent");
     };
@@ -952,6 +1353,19 @@ fn cache_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
                     fill.bounds.x += x;
                     fill.bounds.y += y;
                     Op::Fill(fill)
+                }
+                Op::Chip {
+                    sheet,
+                    source,
+                    mut bounds,
+                } => {
+                    bounds.x += x;
+                    bounds.y += y;
+                    Op::Chip {
+                        sheet,
+                        source,
+                        bounds,
+                    }
                 }
             };
             state.push(shifted)?;

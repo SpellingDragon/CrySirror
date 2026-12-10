@@ -842,6 +842,40 @@ impl SrpgVm {
                 crate::script_js::install_terrain(None);
             }
         }
+        // The map chip sheets `drawMapSet` slices: the runtime pool's set-A
+        // slot 0 (`0x48E660` list 0 of `[0x503270]+0x490`), the only decoded
+        // sheet source in this copy (`crate::map_chip`). The runtime chip size
+        // is the engine's own 32x32 (the runtime tree's fixed size; the pool
+        // page default `[0x4FD460]`/`[0x4FD464]` = 0x20), installed as the
+        // session's `+0xF08`/`+0xF0C` value.
+        self.draw
+            .borrow_mut()
+            .set_map_chip_size(crate::map_chip::DEFAULT_CHIP_SIZE);
+        match std::fs::read(self.config.game_dir.join("runtime.rts")) {
+            Ok(bytes) => match crate::map_chip::decode(&bytes) {
+                Ok(sheets) => {
+                    log::info!(
+                        "srpgstudio: map chip sheets: {} record(s) from the runtime pool's \
+                         set-A slot 0",
+                        sheets.len()
+                    );
+                    self.draw.borrow_mut().install_chip_sheets(Some(sheets));
+                }
+                Err(error) => {
+                    log::warn!(
+                        "srpgstudio: the map chip sheets are not decoded: {error:#}"
+                    );
+                    self.draw.borrow_mut().install_chip_sheets(None);
+                }
+            },
+            Err(error) => {
+                log::warn!(
+                    "srpgstudio: runtime.rts is not readable, so the map chip sheets are not \
+                     decoded: {error}"
+                );
+                self.draw.borrow_mut().install_chip_sheets(None);
+            }
+        }
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",
