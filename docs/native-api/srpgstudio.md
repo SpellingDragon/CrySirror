@@ -835,14 +835,15 @@ copy of the flag.
 | Port decision | Why |
 | --- | --- |
 | The event move is the machine's cycle call, not `ScriptCall_Move` | the script `EventCommandManager` container holds `MessageShowEventCommand` objects whose enter builds `FaceView` and reads `getDefaultMessageLayout` (`Open`); the machine is the port's container |
-| The `MessageShow` move answers `CONTINUE` | `MessageView.moveMessageView` waits for the player's confirm; the port has no confirm path yet, so the message stays (`SATD-srpgstudio-event-command-body`) |
+| The `MessageShow` move answers `CONTINUE` until the select edge | `MessageView.moveMessageView` waits for the player's confirm; the port answers `MOVE_END` on the frame whose action word carries BTN1 (`Machine::step_with_confirm`; superseded the 2026-12-08 "no confirm path" note) |
 | The line is drawn by the port, not `FaceView` | the message layout (`project+0x6CC`, `getDefaultMessageLayout` `0x4275E0`) is undecoded; only the placement band is a placeholder, the text is verbatim |
 | The event starts when the battle-setup entry returns | the native start is `EventChecker.moveEventChecker` → `event.startEvent()` → `0x46EF50(0x0A, command)`; the map event records are retained as counts only (`SATD-srpgstudio-map-list`) |
 
 What stays open from this layer: the message-stay second call and the windows
-of `MessageTerop`/`StillMessage`/`MessageScroll`/`ChoiceShow`, the
-`FaceView`/`MessageLayout` body, and the confirm/`moveMessageView` path — all
-registered under `SATD-srpgstudio-event-command-body`.
+of `MessageTerop`/`StillMessage`/`MessageScroll`/`ChoiceShow`, and the
+`FaceView`/`MessageLayout` body — all registered under
+`SATD-srpgstudio-event-command-body`. The confirm path (`moveMessageView`)
+landed with the 2026-12-10 title-menu leaf; see the last section.
 
 ### The retail title path (observed 2026-12-07, read only)
 
@@ -1431,12 +1432,12 @@ named mixed-content failure.
 ### The interactive title on the retail copy
 
 Observed through `tests/title.rs::srpg_title_real_copy_enter_draws_the_transition_fill`
-(read only). The first pressed `Enter` frame ends the demo straight flow
-(`DemoFlowEntry.moveBackFlowEntry` reads `InputControl.isSelectAction`); the
-following released frames carry the black-in (`SystemTransition`, screen-effect
-state the port stores but does not draw), after which the scrollbar is active. The second press
-opens the default entry — `NewGame` while no save exists (`_setFirstIndex`) —
-and its black-out runs `FadeTransition.drawTransition` →
+(read only). At the time of that test the demo entry was still expected to
+enter; it does not on this port: `root.openMap` answers false, so
+`DemoFlowEntry` is `NOTENTER` and the title goes straight to `BLACKIN` →
+`SELECT` with the scrollbar active (the 2026-12-10 section corrects this).
+One press then selects the default entry — `NewGame` while no save exists
+(`_setFirstIndex`) — and its black-out runs `FadeTransition.drawTransition` →
 `fillRange(0, 0, 640, 480, color, alpha)` every frame through the shared
 sprite path:
 
@@ -4465,3 +4466,119 @@ python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x443880 40
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x416200 60
 python3 ~/.pc2android/analysis/srpg-getclass/disasm.py 0x418D80 40
 ```
+
+## The title menu's command list and the boot-to-game flow (2026-12-10)
+
+Appended by the title-menu/story leaf. Same copy (`game.exe` 1.316), same
+read-only rule. Two questions drove it: what starts `newGame` after the title
+(the device round saw the first story line without a menu press), and whether
+the three-row menu the earlier notes describe is the list this copy runs.
+
+### Nothing auto-starts the game; the ENTER on the default row does
+
+The device round's step evidence is `/tmp/p2a-delivery-srpgstudio`: the title
+frame is `title.png` / `11-control-enter-before1.png` (four translated labels:
+从一开始开始, 从后续内容开始, 环境, 结束), and `11-control-enter-after.png`
+(first line 「住手——！！」) is the frame after the only press between them.
+The logcat translation counter is cumulative per record
+(`translation: matched <key>`), so `matched=4` at the title steps is the four
+menu labels and `matched=5` after the press is the first line — the press is
+what started the game, not a background auto-start.
+
+The stock unit's flow agrees. `TitleScene.setSceneData` prepares the scrollbar
+and the straight flow (`scene\scene-title.js:17-23, 82-104`) and enters
+`TitleSceneMode.FLOW`; `_moveFlow` ends the flow when `moveStraightFlow`
+answers END (`scene\scene-title.js:144-152`). The only pushed entries are the
+demo (`scene\scene-title.js:244-246`) and the plugin's first-startup entry
+(`nt_環境_初期値設定.js:116-121`). In the port `root.openMap` answers false
+(`host_api.rs` slot 26 row; `adapter.rs` `answer` arm `"openMap"`), so
+`DemoMapEvent.enterDemoMapEvent` returns `NOTENTER`,
+`DemoFlowEntry._completeMemberData` runs its end action and returns `NOTENTER`
+(`scene\scene-title.js:515-526`); the plugin entry returns `NOTENTER` when the
+copy is not on first startup (`nt_環境_初期値設定.js:118-121`). With no entry
+entered the straight flow ends, `_moveFlow` switches to `BLACKIN`
+(`scene\scene-title.js:154-158`), and the title settles in `SELECT` with the
+scrollbar active. No script calls `newGame` on that path.
+
+### The menu list is the project's TITLE layout, four rows on this copy
+
+`_configureTitleItem` pushes three commands (`Initially from the start`,
+`Continue`, `EndGame`; `scene\scene-title.js:234-242`), but
+`CommandMixer.mixCommand` iterates `root.getBaseData().getCommandLayoutList(0)`
+— the project's `CommandLayoutType.TITLE` list — and matches each record
+against the pushed action types (`utility\utility-commandlayout.js:18-67`).
+A layout record with no pushed command gets `_inheritBaseObject(baseObject)`
+plus its screen launcher (`utility\utility-commandlayout.js:30-47`). This
+copy's list carries four records, so the rows are:
+
+| Index | Label (`TitleMenu.names`) | Command | Action |
+| --- | --- | --- | --- |
+| 0 | 最初から始める | `TitleCommand.NewGame` (pushed) | NEWGAME |
+| 1 | 続きから始める | `TitleCommand.Continue` (pushed) | CONTINUE, `getSaveFileCount() > 0` (`scene-title.js:446-448`); this copy has no save, so it is Disabled |
+| 2 | 環境 | `BaseTitleCommand` + `ConfigScreenLauncher` (inherited, not pushed) | CONFIG |
+| 3 | 終了する | `TitleCommand.EndGame` (pushed) | ENDGAME (`root.endGame`, `host_api.rs` `endGame` row) |
+
+`tests/title.rs::srpg_menu_direction_moves_the_title_selection_index` reads the
+four names and moves the index with DOWN/UP. The earlier notes' three-label
+reading counted the pushed commands, not the list the mixer walks.
+
+### The input split the port already carries
+
+`BaseScrollbar.moveInput` turns the frame's BTN1 action into
+`ScrollbarInput.SELECT` (`base-scrollbar.js:31-37`) and otherwise runs
+`CommandCursor.moveCursor`, whose direction read is
+`InputControl.getDirectionState` → `root.isInputState`
+(`utility-cursor.js:33-57`, `singleton\singleton-inputcontrol.js:101-173`).
+The port answers the held word for `isInputState` and the transition/action
+word for `isInputAction` (`adapter.rs` `Session::answer` arms), so UP/DOWN move
+the scrollbar index and ENTER selects, with no new input surface.
+
+ENTER on row 0 runs `TitleCommand.NewGame.openCommand`, whose black-out flow
+ends in `root.getSceneController().newGame()` (`scene-title.js:413-418`); the
+port drains that request into the start-map install, `SceneType.BATTLESETUP`
+and the opening event (`adapter.rs::drain_new_game`). Measured:
+`srpg_menu_enter_on_the_default_item_starts_the_new_game` reaches the event
+scene 25 frames after the one press and installs map `OP` (+8 index 1,
+25x18). The disabled Continue row opens nothing: that test is
+`srpg_menu_enter_on_the_disabled_continue_item_keeps_the_title` (scene stays 0,
+no map installed, index stays 1).
+
+### The selection has no sprite; the published index is the surface
+
+`BaseScrollbar.drawScrollbar` draws the cursor with `this.drawCursor`
+(`base-scrollbar.js:117-121`), `CommandCursor.drawCursor` returns immediately
+when its picture is null (`utility-cursor.js:59-66`), and this copy's
+`root.queryUI('menu_selectCursor')` answers null (no class-`0x12E` graphics
+run; the project UI table section above). `TitleScene._drawSelect` is empty
+(`scene-title.js:197-198`). So UP/DOWN changes no pixel. The port publishes
+the script's own scrollbar state instead: `title_menu` in
+`VmAdapter::diagnostics` (`adapter.rs::observe_title_menu`, `script_js::title_menu`),
+with `mode`, `index`, `count`, `active`, `screens` and `names`, read only while
+the title is the top scene and cleared once it changes. A host judges the
+selection from that object; a drawn placeholder is not landed because the
+copy does not auto-start (the condition for one), and the honest engine state
+is the index.
+
+### The story line advances on the select edge
+
+`MessageShowEventCommand.moveEventCommandCycle` ends only when
+`this._messageView.moveMessageView()` answers non-CONTINUE
+(`eventcommand\eventcommand-messageshow.js:16-21`), and the view waits in
+`MessageViewControl`/the analyzer until the player confirms; the select edge is
+`InputControl.isSelectAction` → `root.isInputAction(BTN1)`
+(`singleton\singleton-inputcontrol.js:43-45`). The port now hands that edge to
+the machine (`Machine::step_with_confirm`, answered `MOVE_END` on a
+`MessageShow` in `Move`; `adapter.rs::event_layer` reads
+`session.frame_action & buttons::ENTER`). Measured on the retail page:
+`srpg_story_enter_advances_the_drawn_line` draws `やめて――ッ！！` (record 0,
+`0xB140`), one ENTER edge advances to
+`朱莉さん………！！\n私が助けますから\n逃げてください！！` (record 1);
+`srpg_story_held_enter_does_not_advance_the_next_line` keeps record 1 while
+ENTER stays down, because the action table has no second up→down transition.
+
+What stays open here: the cursor picture (class-`0x12E` graphics store);
+the menu's visible highlight; the title's demo map (`root.openMap`, the map
+scene) — the port's false answer removes the native pre-menu demo, which is
+why one press selects rather than one press ending a demo and a second one
+selecting; and the config row's `ConfigScreen` input routing (row 2 opens a
+screen the port does not step).

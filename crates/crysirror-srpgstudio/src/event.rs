@@ -1653,9 +1653,12 @@ impl Machine {
     ///
     /// * `enterEventCommandCycle` is answered `OK` — the port draws the record
     ///   itself;
-    /// * a `MessageShow` move is answered `CONTINUE`: the native view
-    ///   (`MessageView.moveMessageView`) waits for the player's confirm, and the
-    ///   port has no confirm path yet, so the message stays on screen;
+    /// * a `MessageShow` move is answered `CONTINUE` while the frame carries no
+    ///   confirm and `END` on the frame that does: the native view
+    ///   (`utility\utility-messageview.js` `moveMessageView` →
+    ///   `moveMessageAnalyzer`, whose `MessageAnalyzerState.READBLOCK` leaves on
+    ///   `InputControl.isSelectAction`) waits on screen until the player's
+    ///   select edge, and that edge is what advances the command;
     /// * every other class's move is answered `END`, the plain boundary the
     ///   machine ran before this layer existed. Such a command draws nothing
     ///   (`message_text` answers `None`), so the answer invents no effect.
@@ -1668,6 +1671,18 @@ impl Machine {
     /// command in the same step, because the native driver gives such a command
     /// no per-frame move.
     pub fn step(&mut self) -> Result<Frame> {
+        self.step_with_confirm(false)
+    }
+
+    /// [`Self::step`] with the frame's select edge.
+    ///
+    /// `confirmed` is the running frame's `InputControl.isSelectAction` — the
+    /// action word's BTN1 entry, which the engine sets only on the up→down
+    /// transition (`singleton\singleton-inputcontrol.js` `isSelectAction` →
+    /// `root.isInputAction(InputType.BTN1)`). It ends a `MessageShow` that has
+    /// been waiting; the enter pass of the next command ignores it because its
+    /// phase is [`Phase::Enter`].
+    pub fn step_with_confirm(&mut self, confirmed: bool) -> Result<Frame> {
         let Some(record) = self.current() else {
             return Ok(Frame::End);
         };
@@ -1676,6 +1691,9 @@ impl Machine {
             _ => {
                 let answer = match self.phase() {
                     Phase::Enter => Answer::Enter(true),
+                    Phase::Move if record.type_id == MESSAGE_SHOW && confirmed => {
+                        Answer::Move(MOVE_END)
+                    }
                     Phase::Move if record.type_id == MESSAGE_SHOW => Answer::Move(MOVE_CONTINUE),
                     Phase::Move => Answer::Move(MOVE_END),
                     Phase::Done => return Ok(Frame::End),

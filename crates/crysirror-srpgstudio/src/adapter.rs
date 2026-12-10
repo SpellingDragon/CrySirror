@@ -1125,6 +1125,9 @@ impl SrpgVm {
     /// machine's cycle call (the command's per-frame move, which the native
     /// takes in `ScriptCall_Move`'s event branch) and draws the record's line
     /// through the frame's draw state ([`draw::DrawState::draw_message_text`]).
+    /// The message's wait ends on the frame's select edge: the native
+    /// `moveMessageView` reads `isSelectAction` in the analyzer's wait state,
+    /// so that edge is the confirm this layer hands the machine.
     ///
     /// The running record is published where the native publishes it: the top
     /// scene record's command type and `root.getEventCommandObject()`'s
@@ -1145,8 +1148,19 @@ impl SrpgVm {
             return Ok(());
         }
         let (frame, record, drawn) = {
+            // The frame's select edge is `InputControl.isSelectAction`: the
+            // action word's BTN1 entry (`root.isInputAction(InputType.BTN1)`),
+            // which the engine sets only on the up→down transition. It is what
+            // ends a `MessageShow` that has been waiting
+            // (`MessageView.moveMessageView` → `moveMessageAnalyzer`).
+            let confirmed = {
+                let session = self.session.borrow();
+                session.frame_action & buttons::ENTER != 0
+            };
             let machine = self.events.as_mut().expect("checked above");
-            let frame = machine.step().context("srpgstudio: the event layer's cycle call")?;
+            let frame = machine
+                .step_with_confirm(confirmed)
+                .context("srpgstudio: the event layer's cycle call")?;
             let record = machine.current().cloned();
             let drawn = machine
                 .drawn()
