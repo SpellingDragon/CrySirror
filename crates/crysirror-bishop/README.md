@@ -55,13 +55,16 @@ record form and refuses every effect it has not recovered
 ## Rewritten title scene
 
 Since 02.10g/h (design §02.10.8) the four `0x37` engine-entry bodies hand off
-to an adapter-owned scene manager. The `title` handoff shows the
+to an adapter-owned scene manager, keyed by the staged name operand (command
+28, 0x40E489, reads `arg1`; 0x44AA64 only advances the pc). The `title`
+handoff shows the
 **rewritten title scene — not a restoration** ([`title_scene`](src/title_scene.rs)): the
 six readable `Graphics.bsa` `system/title/title_menu_*.bsg` entries name the
 items, the captions are the adapter's own string table (开始/读取/设置/博物馆/
 开场/退出), the background decodes from `system/title/title_base.bsg` and draws
-through the shared `Visual::Sprite`, and 开始 enters the Game scene at
-`prologue`. `opening` is a named skip; `staffroll`/`map_main` stay named `Open`
+through the shared `Visual::Sprite`, and 开始 resumes the script at the title
+handoff's recorded continuation (the `opening` body). `opening` is a named skip
+that continues at its own continuation; `staffroll`/`map_main` stay named `Open`
 (`SATD-bishop-entry-rewrite`, `SATD-bishop-title-scene`). The layout, order,
 wording, input and behaviour are the rewrite's own; nothing here reconstructs
 the retail title UI.

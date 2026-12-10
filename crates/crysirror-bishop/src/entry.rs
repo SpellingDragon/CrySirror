@@ -14,14 +14,31 @@
 //! inside `eyecatch_*` blocks and keep their named refusal in the VM
 //! (`SATD-bishop-bsx-semantics`).
 //!
-//! The handoff key is the **current label name**, the same label-name seam
-//! [`Machine::enter`] uses for engine entries; the staged name operand is
-//! copied into the record as evidence but does not drive the transition.
+//! The handoff key is the **staged name operand**, which is what the runtime
+//! command reads: Fetch handler 0x44AA64 increments the pc by one and returns
+//! opcode `0x37`; command 28 (0x40E489) takes the staged `arg1` (a descriptor
+//! 2/3 name id), resolves the name string through 0x403EA0, and either
+//! activates a loaded scene through 0x418C10 or hands the name and the
+//! post-site pc to the `CBSXCoreBasic` named dispatcher at vtable+0xEC
+//! (0x40F8F0; the readable table registers `title`, `staffroll` and
+//! `custom map`, and the `title` entry runs 0x417680). The measured four sites
+//! stage name ids 2/3/9/68 = `title`/`op`/`staffroll`/`custom map`.
+//!
+//! The scene key is therefore the staged name. The label word
+//! (`CScript+0x1B0`) never reaches command 28: it is the last executed `0x38`
+//! marker, the callee's while a callee runs and the caller's again after the
+//! `0x0A` return that restores it from the call frame, and a `0x37` keys its
+//! scene from the operand either way. The containing label (the label index
+//! entry at the site) is used
+//! only to refuse a mis-staged name inside one of the four measured entry
+//! bodies; the other 22 `0x37` sites stage expression strings and keep their
+//! named stop (strict) or recorded no-op (Game policy). A staged name outside
+//! the four measured scene names fails by name inside an entry body.
 //!
 //! | Entry body | Site shape | Scene-manager action |
 //! |---|---|---|
-//! | `title` | last instruction of the body | machine suspended at the site → [`Scene::Title`] |
-//! | `opening` | followed by `0x03 goto prologue(17)` | named skip, [`Machine::advance_past_handoff`], the machine continues |
+//! | `title` | last instruction of the body | machine suspended at the site → [`Scene::Title`]; the measured continuation (the `opening` body) is recorded |
+//! | `opening` | `0x37` names the `op` movie, followed by `0x03 goto prologue(17)` | the movie is not played by the rewrite; the machine resumes at its measured continuation and the diagnostic names `data/movie/op.mpg` |
 //! | `staffroll` | last instruction of the body | named `Open` (the staff-roll scene is not in the minimal rewrite); the machine stays suspended |
 //! | `map_main` | followed by an 18-byte operator and a branch | named `Open`; the machine stays suspended |
 //!
@@ -49,7 +66,8 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    /// The entry kind a current label name belongs to, if any.
+    /// The entry kind a current label name belongs to, if any. This gates
+    /// which `0x37` sites are entry bodies; the scene key is the staged name.
     pub fn from_label(label: &str) -> Option<Self> {
         match label {
             "title" => Some(Self::Title),
@@ -59,12 +77,44 @@ impl EntryKind {
             _ => None,
         }
     }
+
+    /// The scene kind a staged `0x37` name operand belongs to.
+    ///
+    /// This is the measured four-name table: the entry-body sites stage name
+    /// ids 2/3/9/68 of the retail descriptor 2/3 table, whose strings are
+    /// exactly `title`, `op`, `staffroll` and `custom map` (the `title`,
+    /// `staffroll` and `custom map` entries are also in the readable named
+    /// dispatcher 0x40F8F0). `op` is the opening movie (`data/movie/op.mpg`);
+    /// the rewrite does not play it. Any other staged name -- including the
+    /// expression strings of the 22 non-entry sites -- is not a scene.
+    pub fn from_scene_name(name: &str) -> Option<Self> {
+        match name {
+            "title" => Some(Self::Title),
+            "op" => Some(Self::Opening),
+            "staffroll" => Some(Self::Staffroll),
+            "custom map" => Some(Self::MapMain),
+            _ => None,
+        }
+    }
+
+    /// The scene name this kind is keyed by, for diagnostics and tests.
+    pub fn scene_name(self) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Opening => "op",
+            Self::Staffroll => "staffroll",
+            Self::MapMain => "custom map",
+        }
+    }
 }
 
 /// One recorded entry-body handoff.
 ///
 /// `pc` is the `0x37` site the machine suspended at; `name_id`/`name` are the
-/// staged operand copied verbatim (evidence, not the entry key).
+/// staged operand copied verbatim, and they are the scene key. `continuation`
+/// is the post-site pc the engine hands to the scene (`site + 1`): the Fetch
+/// handler 0x44AA64 increments `[script+8]` before returning `0x37`, and
+/// command 28 passes that value (`[esp+0x20]`) to the named dispatcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EntryHandoff {
     pub label: String,
@@ -72,6 +122,7 @@ pub struct EntryHandoff {
     pub name_id: u32,
     pub name: String,
     pub pc: usize,
+    pub continuation: u32,
 }
 
 /// The scene manager's state (design §02.10.8.2).
@@ -104,31 +155,47 @@ impl SceneManager {
     /// Applies one entry-body handoff to the machine and the scene state.
     ///
     /// `title` moves the scene to [`Scene::Title`] and leaves the machine
-    /// suspended (`take_entry_handoff` only consumed the record). `opening`
-    /// records the named skip and resumes the machine past the one-byte site.
-    /// `staffroll`/`map_main` record the named `Open` and leave the machine
-    /// suspended: those scenes are not in the minimal rewrite, and resuming
-    /// would fall into an unrelated label body.
+    /// suspended at the site; the handoff carries the measured continuation
+    /// (the `opening` body) that 开始 resumes. `opening` names the `op` movie:
+    /// the rewrite does not play it, so the machine resumes at the measured
+    /// continuation after the site. `staffroll`/`map_main` record the named
+    /// `Open` and leave the machine suspended: those scenes are not in the
+    /// minimal rewrite, and resuming would run an unrelated label body.
     pub fn on_handoff(&mut self, machine: &mut Machine, handoff: EntryHandoff) -> Result<()> {
         match handoff.kind {
             EntryKind::Title => {
                 self.scene = Scene::Title;
+                self.diagnostics.push(format!(
+                    "entry handoff `title`@0x{:x} stages scene name {name_id} `{name}`: the \
+                     title scene starts and the script stays suspended at the site; it resumes at \
+                     its measured continuation 0x{:x} when 开始 is confirmed \
+                     (SATD-bishop-entry-rewrite)",
+                    handoff.pc,
+                    handoff.continuation,
+                    name_id = handoff.name_id,
+                    name = handoff.name,
+                ));
             }
             EntryKind::Opening => {
                 self.diagnostics.push(format!(
-                    "entry handoff `opening`@0x{:x}: named skip, the machine resumes after the \
-                     site (SATD-bishop-entry-rewrite)",
-                    handoff.pc
+                    "entry handoff `opening`@0x{:x} stages scene name {name_id} `{name}`: the \
+                     opening movie `data/movie/op.mpg` is not played by the rewrite; the machine \
+                     resumes at its measured continuation 0x{:x} after the site \
+                     (SATD-bishop-entry-rewrite)",
+                    handoff.pc,
+                    handoff.continuation,
+                    name_id = handoff.name_id,
+                    name = handoff.name,
                 ));
                 machine.advance_past_handoff()?;
             }
             EntryKind::Staffroll | EntryKind::MapMain => {
                 let label = handoff.label.clone();
                 self.diagnostics.push(format!(
-                    "entry handoff `{label}`@0x{:x}: the {label} scene stays Open in the minimal \
-                     rewrite; the machine stays suspended at the site \
+                    "entry handoff `{label}`@0x{:x} stages scene name {} `{}`: the {label} scene \
+                     stays Open in the minimal rewrite; the machine stays suspended at the site \
                      (SATD-bishop-entry-rewrite)",
-                    handoff.pc
+                    handoff.pc, handoff.name_id, handoff.name
                 ));
             }
         }
@@ -136,16 +203,17 @@ impl SceneManager {
         Ok(())
     }
 
-    /// Confirms 开始 on the title menu: enters the Game scene at `prologue`
-    /// and turns on the Game-scene execution policy (design §02.10.9).
+    /// Confirms 开始 on the title menu: resumes the script at the title
+    /// handoff's measured continuation (the `opening` body) and turns on the
+    /// Game-scene execution policy (design §02.10.9).
     ///
-    /// The start label is the label-name seam: `opening` ends in
-    /// `0x03 goto prologue(17)`, and `prologue` runs implemented operations up
-    /// to `0x03 goto main(18)`, so `prologue` is the minimal game entry
-    /// (`SATD-bishop-entry-rewrite`). From there the operators of the game
-    /// flow run their recovered runtime semantics
-    /// (`SATD-bishop-game-execution`) — the execution layer is a rewrite, not
-    /// a restoration.
+    /// This is the measured path, not the earlier `enter("prologue")` seam:
+    /// Fetch handler 0x44AA64 advances the pc past the one-byte `0x37`, and
+    /// command 28 hands that post-site pc (`0xf48` = the `opening` marker in
+    /// the retail program) to the title scene. The `opening` body then stages
+    /// `black`, reaches its own `0x37 op` movie switch (a named skip in the
+    /// rewrite) and `0x03 goto prologue(17)`, so 开始 continues into the game
+    /// flow through the measured commands (`SATD-bishop-entry-rewrite`).
     pub fn start_game(&mut self, machine: &mut Machine) -> Result<()> {
         ensure!(
             matches!(self.scene, Scene::Title),
@@ -153,7 +221,12 @@ impl SceneManager {
              Title scene (SATD-bishop-entry-rewrite)",
             self.scene
         );
-        machine.enter("prologue")?;
+        ensure!(
+            machine.suspended(),
+            "Bishop scene manager cannot start the game: the machine is not suspended at the \
+             title handoff, so no measured continuation is recorded (SATD-bishop-entry-rewrite)"
+        );
+        machine.advance_past_handoff()?;
         machine.begin_game_execution()?;
         self.scene = Scene::Game;
         Ok(())

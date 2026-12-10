@@ -54,9 +54,13 @@
 //!   <label>` is a subroutine call and `0x0A` a return (all 5,208 call sites
 //!   target label entries; 1,835 of the 1,924 `0x0A` sites end a label block,
 //!   and `init_variable` — the first label `opening` calls — ends exactly on
-//!   the next label's marker). `0x04 <offset>` is an unconditional jump to a
+//!   the next label's marker). The call frame carries the post-call pc **and**
+//!   the caller's label word: 0x44A139 → 0x44BD30 stores both on the script
+//!   stack (`+0x18` base, `+0xC` sp) and 0x44A14F → 0x44B230 restores the
+//!   label into `+0x1B0` before the pc, so the label word follows the caller
+//!   across a call. `0x04 <offset>` is an unconditional jump to a
 //!   decoder-validated instruction boundary (all 778 sites); [`Machine`] keeps
-//!   the return addresses on a bounded stack and refuses an empty return.
+//!   the call frames on a bounded stack and refuses an empty return.
 //! - the conditional jumps `0x05`/`0x06` (`true jump`/`false jump` in the
 //!   tool, 0/1,410 sample sites) test `temp[0]`: the runtime handlers
 //!   0x44A10C/0x44A11A branch on `temp[0] != 0` / `== 0`. Outside the
@@ -98,11 +102,16 @@
 //! - `0x37` (26 sites) carries one name argument: the engine-entry bodies end
 //!   on it (`title` → `title`, `opening` → `op`, `staffroll` → `staffroll`,
 //!   `map_main` → `custom map`) and the `eyecatch_*` blocks use expression
-//!   strings (`is animeted #result , 1`, `random bg`, `ActionType1`). No
-//!   effect is decoded. The four entry-body sites hand off to the adapter
-//!   scene manager under the declared mapping of design §02.10.8
-//!   ([`crate::entry`], `SATD-bishop-entry-rewrite`); the other 22 sites stay
-//!   the named stop.
+//!   strings (`is animeted #result , 1`, `random bg`, `ActionType1`). Fetch
+//!   handler 0x44AA64 advances the pc by one and returns `0x37`; command 28
+//!   (0x40E489) resolves the staged name id through 0x403EA0 and either
+//!   activates a loaded scene (0x418C10) or calls the `CBSXCoreBasic` named
+//!   dispatcher (0x40F8F0, vtable+0xEC), whose readable table registers
+//!   `title`/`staffroll`/`custom map` (`title` → 0x417680). The four entry-body
+//!   sites hand off to the adapter scene manager under the declared rewrite of
+//!   design §02.10.8 ([`crate::entry`], `SATD-bishop-entry-rewrite`) and record
+//!   the post-site pc as the scene's continuation; the other 22 sites stay the
+//!   named stop.
 //! - `0x33 <slot> <value> <message>` / `0x34 <-1>` are the **select family**
 //!   (86 / 43 sites, 43 menus of two options): `0x33` stages the option into
 //!   the script's menu queue (handler 0x44A680; every site stages
@@ -693,11 +702,13 @@ const SCRIPT_NOT: u8 = 0x3D;
 /// `setg`/`setl`/`setge`/`setle`/`setne`/`sete` (0x44A264..0x44A2CB), so the
 /// directions are observed, not declared (design §02.10.9.6).
 const SCRIPT_COMPARISONS: [u8; 6] = [0x0C, 0x0D, 0x0E, 0x0F, 0x10, 0x11];
-/// `0x37 <name>`: the entry-body tail. The four engine-entry bodies hand off
-/// to the adapter scene manager (design §02.10.8, `crate::entry`); every
-/// other site is a recorded no-op inside the Game-scene execution policy
-/// (design §02.10.9.6 keeps the compact-command declaration) and the named
-/// stop outside it.
+/// `0x37 <name>`: the entry-body tail. Fetch handler 0x44AA64 advances one
+/// byte; command 28 (0x40E489) resolves the staged name and hands it plus the
+/// post-site pc to the scene dispatcher. The four engine-entry bodies hand off
+/// to the adapter scene manager (design §02.10.8, `crate::entry`); every other
+/// site is a recorded no-op inside the Game-scene execution policy (design
+/// §02.10.9.6 keeps the compact-command declaration) and the named stop outside
+/// it.
 const SCRIPT_ENTRY_COMMAND: u8 = 0x37;
 /// `0x1D`: display message. Its operands are measured (variant, message-table
 /// index and, for a variant `>= 1` site, the speaker-name index), and the text
@@ -803,6 +814,23 @@ pub struct ScriptEnd {
     pub pc: u32,
 }
 
+/// One `0x09` call frame: the return pc and the caller's label word.
+///
+/// Fetch handler 0x44A139 reads the target id operand and calls 0x44BD30 with
+/// the post-call pc; that helper stores the pc at `[stack+sp]`, then stores
+/// `CScript+0x1B0` (the caller's label word) at `[stack+sp+1]`, then sets the
+/// pc to the target label entry. The `0x0A` return (0x44A14F → 0x44B230) pops
+/// the label word back into `+0x1B0` **before** it pops the pc, so the label
+/// word follows the caller across every call and return.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CallFrame {
+    /// The pc the return resumes at (`site + 5`).
+    pc: usize,
+    /// The caller's `CScript+0x1B0` at the call. `None` when the frame was
+    /// restored from a rewritten save: schema 1 carries return addresses only.
+    label: Option<u32>,
+}
+
 /// The Bishop machine over the shared Lua VM: `boot.lua` first, then the
 /// `BSXScript 3.3` bytecode program (production) or the Enigma record program
 /// (the [`Machine::with_record_program`] seam).
@@ -832,15 +860,16 @@ pub struct Machine {
     booted: bool,
     halted: bool,
     core: Core,
-    /// The label of the last executed `0x38` marker (or the entry selected by
-    /// [`Machine::enter`]).
+    /// The label word `CScript+0x1B0`: the operand of the last executed `0x38`
+    /// marker (or the entry selected by [`Machine::enter`]), restored from the
+    /// call frame by `0x0A` and cleared by the `0x00` reset.
     current_label: Option<u32>,
     /// The `0x12` mov destination file: the 168 script variables of the
     /// descriptor 6/7 table, the argument registers 1–4 and the one engine
     /// register. Sized from the program when it opens.
     script: ScriptStore,
-    /// Return addresses pushed by `0x09` calls, popped by `0x0A` returns.
-    return_stack: Vec<usize>,
+    /// Call frames pushed by `0x09` calls, popped by `0x0A` returns.
+    return_stack: Vec<CallFrame>,
     /// A REP-prefixed string record stopped between iterations (budget or
     /// frame boundary); the cursors, the count and the condition live in the
     /// record machine, so the same record continues at the same pc.
@@ -1007,7 +1036,8 @@ impl Machine {
     }
 
     /// The label of the last executed `0x38` marker (or the entry selected by
-    /// [`Machine::enter`]).
+    /// [`Machine::enter`]); `0x0A` restores the caller's value from the call
+    /// frame.
     pub fn current_label(&self) -> Option<u32> {
         self.current_label
     }
@@ -1069,7 +1099,7 @@ impl Machine {
             return_stack: self
                 .return_stack
                 .iter()
-                .map(|address| *address as u64)
+                .map(|frame| frame.pc as u64)
                 .collect(),
             condition: self.temp[0].map(|value| value != 0),
             game_execution: self.game_execution,
@@ -1171,7 +1201,14 @@ impl Machine {
         self.return_stack = session
             .return_stack
             .iter()
-            .map(|address| *address as usize)
+            .map(|address| CallFrame {
+                pc: *address as usize,
+                // Schema 1 carries the return addresses and nothing else, so a
+                // restored frame's caller label is unknown rather than the
+                // callee's: the next `0x0A` clears the word to `None`, which
+                // the next `0x38` marker fills in again.
+                label: None,
+            })
             .collect();
         self.temp = [
             session.condition.map(|nonzero| if nonzero { 1 } else { 0 }),
@@ -1478,12 +1515,14 @@ impl Machine {
     }
 
     /// Resumes after a recorded handoff: clears the suspension and moves the
-    /// pc past the one-byte `0x37` command.
+    /// pc to the handoff's measured continuation (`site + 1`).
     ///
-    /// Only the `opening` entry continues (design §02.10.8.1: its body is
-    /// followed by `0x03 goto prologue(17)`); `title`/`staffroll`/`map_main`
-    /// leave the machine suspended, because resuming would execute an
-    /// unrelated body.
+    /// Fetch handler 0x44AA64 increments `[script+8]` by one and returns the
+    /// `0x37` opcode, and command 28 hands the resulting pc to the named scene
+    /// dispatcher; a scene resumes the script there when it returns. Every
+    /// entry body records that value, so any of the four may resume; the
+    /// adapter decides when (开始 for `title`, immediately for the `op` movie,
+    /// never for the two `Open` scenes).
     pub fn advance_past_handoff(&mut self) -> Result<()> {
         let Some(pc) = self.handoff_pc else {
             bail!(
@@ -1503,7 +1542,8 @@ impl Machine {
             "Bishop BSXScript handoff site 0x{pc:x} holds opcode 0x{:02x}, not the 0x37 entry command (SATD-bishop-entry-rewrite)",
             instruction.op
         );
-        self.pc = pc + instruction.length as usize;
+        let continuation = pc as u32 + u32::from(instruction.length);
+        self.pc = continuation as usize;
         self.suspended = false;
         self.handoff = None;
         self.handoff_pc = None;
@@ -1672,7 +1712,8 @@ impl Machine {
     /// measured, so the line reaches the shared text surface and waits for
     /// input), and
     /// `0x37` inside the four engine-entry bodies as a recorded handoff that
-    /// suspends the machine (`crate::entry`, `SATD-bishop-entry-rewrite`).
+    /// suspends the machine and records the scene name and its continuation
+    /// (`crate::entry`, `SATD-bishop-entry-rewrite`).
     /// The remaining commands are refused by name with their measured argument
     /// registers. Every other opcode stops here by name with its code offset
     /// and `SATD-bishop-bsx-semantics`; a refused instruction does not advance
@@ -1787,8 +1828,10 @@ impl Machine {
                     self.exec_game_binary(program, instruction)?;
                 }
                 SCRIPT_ENTRY_COMMAND => {
-                    if self.entry_body_site(program, instruction.offset as usize) {
-                        self.exec_entry_handoff(program, instruction)?;
+                    if let Some((kind, name_id, name)) =
+                        self.staged_scene(program, instruction)?
+                    {
+                        self.exec_entry_handoff(program, instruction, kind, name_id, name)?;
                         return Ok(VmYield::WaitUntil(now + FRAME_MS));
                     }
                     if self.game_execution {
@@ -2733,53 +2776,36 @@ impl Machine {
         Ok(VmYield::WaitUntil(until_ms))
     }
 
-    /// Whether this instruction sits inside an engine-entry label's body: the
-    /// current label names one of the four entry bodies (`title`, `opening`,
-    /// `staffroll`, `map_main`) and the site lies between that label's marker
-    /// and the next label entry. A `0x37` anywhere else keeps the named
-    /// refusal of the compact engine-command family.
-    fn entry_body_site(&self, program: &BsxProgram, pc: usize) -> bool {
-        let Some(label) = self.current_label.and_then(|id| program.label(id)) else {
-            return false;
-        };
-        if EntryKind::from_label(&label.name).is_none() {
-            return false;
-        }
-        let start = label.code_offset as usize;
-        let end = program
-            .labels()
-            .iter()
-            .map(|candidate| candidate.code_offset as usize)
-            .filter(|offset| *offset > start)
-            .min()
-            .unwrap_or_else(|| program.code().len());
-        (start..end).contains(&pc)
-    }
-
-    /// Records the entry-body handoff and suspends the machine at the site
-    /// (design §02.10.8.1).
+    /// The scene a `0x37` site stages, if its staged name is one of the four
+    /// measured scene names.
     ///
-    /// The handoff key is the current label name. The staged name operand is
-    /// measured at all 26 sites (a descriptor 2/3 name) and is copied into the
-    /// record as evidence; it does not drive the transition — `0x37`'s engine
-    /// effect stays unreadable (`SATD-bishop-entry-rewrite`).
-    fn exec_entry_handoff(
-        &mut self,
+    /// The engine key is the name operand, not the label word: command 28
+    /// (0x40E489) reads `arg1` and hands it to the scene dispatcher, and
+    /// `CScript+0x1B0` is not an input of that path at all (0x44AA64 only
+    /// advances the pc by one before returning `0x37`). A `0x37` inside a
+    /// callee therefore still names its own scene, and one after a `0x0A`
+    /// return sees whatever the caller's label word is. The containing
+    /// label is read from the label index (`label_at`) and is used only to
+    /// refuse a mis-staged name inside an engine-entry body: such a site fails
+    /// by name instead of silently becoming a recorded no-op.
+    fn staged_scene(
+        &self,
         program: &BsxProgram,
         instruction: &BsxInstruction,
-    ) -> Result<()> {
-        let label = self
-            .current_label
-            .and_then(|id| program.label(id))
-            .expect("the caller resolved the entry-body label");
-        let kind = EntryKind::from_label(&label.name).expect("the caller resolved the entry kind");
+    ) -> Result<Option<(EntryKind, u32, String)>> {
+        let in_entry_body = program
+            .label_at(instruction.offset)
+            .is_some_and(|label| EntryKind::from_label(&label.name).is_some());
         let argument = self.argument_register(instruction, 1)?;
         let ScriptValue::Name(name_id) = argument else {
-            bail!(
-                "Bishop BSXScript pc 0x{:x}: 0x37 stages {}, not the descriptor 2/3 name every site stages; the handoff records the staged name (SATD-bishop-entry-rewrite)",
-                instruction.offset,
-                argument_text(program, argument)
-            );
+            if in_entry_body {
+                bail!(
+                    "Bishop BSXScript pc 0x{:x}: 0x37 stages {}, not the descriptor 2/3 name every site stages; the handoff records the staged name (SATD-bishop-entry-rewrite)",
+                    instruction.offset,
+                    argument_text(program, argument)
+                );
+            }
+            return Ok(None);
         };
         let Some(name) = program.name(name_id) else {
             bail!(
@@ -2788,13 +2814,52 @@ impl Machine {
                 program.names().len()
             );
         };
+        match EntryKind::from_scene_name(name) {
+            Some(kind) => Ok(Some((kind, name_id, name.to_string()))),
+            None if in_entry_body => bail!(
+                "Bishop BSXScript pc 0x{:x}: 0x37 stages name {name_id} `{name}`, not one of the four measured scene names `title`, `op`, `staffroll` or `custom map` that the entry bodies stage (SATD-bishop-entry-rewrite)",
+                instruction.offset
+            ),
+            None => Ok(None),
+        }
+    }
+
+    /// Records the entry-body handoff and suspends the machine at the site
+    /// (design §02.10.8.1).
+    ///
+    /// The scene key is the staged name operand: command 28 (0x40E489) reads
+    /// `arg1`, resolves it through the descriptor 2/3 name table (0x403EA0) and
+    /// hands that string plus the post-site pc to the `CBSXCoreBasic` named
+    /// dispatcher (0x40F8F0, vtable+0xEC). The four measured sites stage
+    /// `title` (id 2), `op` (3), `staffroll` (9) and `custom map` (68). The
+    /// recorded `continuation` is the pc after the one-byte command, which
+    /// Fetch handler 0x44AA64 already advanced.
+    fn exec_entry_handoff(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+        kind: EntryKind,
+        name_id: u32,
+        name: String,
+    ) -> Result<()> {
+        ensure!(
+            instruction.length == 1,
+            "Bishop BSXScript pc 0x{:x}: 0x37 carries length {}; Fetch handler 0x44aa64 advances exactly one byte before returning the opcode (SATD-bishop-entry-rewrite)",
+            instruction.offset,
+            instruction.length
+        );
         let pc = instruction.offset as usize;
+        let continuation = instruction.offset + u32::from(instruction.length);
         self.handoff = Some(EntryHandoff {
-            label: label.name.clone(),
+            label: program
+                .label_at(instruction.offset)
+                .map(|label| label.name.clone())
+                .unwrap_or_default(),
             kind,
             name_id,
-            name: name.to_string(),
+            name,
             pc,
+            continuation,
         });
         self.handoff_pc = Some(pc);
         self.suspended = true;
@@ -2840,13 +2905,19 @@ impl Machine {
         Ok(())
     }
 
-    /// `0x09 <label>`: push the return address, then enter the label's marker.
+    /// `0x09 <label>`: push the call frame, then enter the label's marker.
     ///
     /// Measured over the whole sample: all 5,208 call sites name a label whose
     /// entry is a marker, and 1,835 of the 1,924 `0x0A` returns end a label
     /// block — `init_variable`, the first label `opening` calls, ends exactly
     /// before the next label's marker. The stack is bounded as a defect guard,
     /// not as a semantic claim about the engine.
+    ///
+    /// The frame carries the caller's label word, not just the pc: 0x44A139
+    /// reads the target id and calls 0x44BD30, which pushes the post-call pc
+    /// and then `CScript+0x1B0`, and 0x44B230 restores `+0x1B0` from the same
+    /// frame on `0x0A`. The callee's own `0x38` marker overwrites the word
+    /// while the callee runs; the return is what brings the caller's back.
     fn exec_call(&mut self, program: &BsxProgram, instruction: &BsxInstruction) -> Result<()> {
         let target = instruction_operand(program, instruction, "0x09 call")?;
         let label = program.label(target).with_context(|| {
@@ -2861,21 +2932,29 @@ impl Machine {
             "Bishop BSXScript pc 0x{:x}: 0x09 call nests beyond the {RETURN_STACK_LIMIT}-entry return stack (SATD-bishop-bsx-semantics)",
             instruction.offset
         );
-        self.return_stack
-            .push(instruction.offset as usize + instruction.length as usize);
+        self.return_stack.push(CallFrame {
+            pc: instruction.offset as usize + instruction.length as usize,
+            label: self.current_label,
+        });
         self.pc = label.code_offset as usize;
         Ok(())
     }
 
-    /// `0x0A`: return to the address pushed by the matching `0x09` call.
+    /// `0x0A`: restore the pc and the label word from the matching `0x09`
+    /// frame.
+    ///
+    /// 0x44B230 pops the caller's label word into `CScript+0x1B0` and then the
+    /// return pc into `+8`, so a `0x37` (or any other command) after a
+    /// returned call sees the caller's label, not the callee's.
     fn exec_return(&mut self, instruction: &BsxInstruction) -> Result<()> {
-        let Some(address) = self.return_stack.pop() else {
+        let Some(frame) = self.return_stack.pop() else {
             bail!(
                 "Bishop BSXScript pc 0x{:x}: 0x0A return has no matching 0x09 call frame (SATD-bishop-bsx-semantics)",
                 instruction.offset
             );
         };
-        self.pc = address;
+        self.current_label = frame.label;
+        self.pc = frame.pc;
         Ok(())
     }
 

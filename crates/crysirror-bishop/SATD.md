@@ -459,6 +459,13 @@ first label `opening` calls, ends at 0xb45 exactly before the next label's
 marker at 0xb46), and `0x09 0` / `0x09 1` from `opening` (0xf97) return
 through those blocks; all 778 `0x04` operands are instruction boundaries (the
 opening body's `0x06 0xff0; 0x09 8; 0x04 0xff5` pair is the skip shape). The
+call frame's contents are measured: 0x44BD30 (from fetch handler 0x44A139)
+stores the post-call pc at `[stack+sp]` and then `CScript+0x1B0` at
+`[stack+sp+1]`, and 0x44B230 (from 0x44A14F) pops the label word back into
+`+0x1B0` **before** the pc, so the label word follows the caller across every
+call; the `0x38` handler 0x44AA76 is the only writer of `+0x1B0` inside a
+body, which is why `opening`'s `0x37` at 0x108f sees `opening` after its
+0xf97 calls return. The
 external BSXScript_Tool names the same forms (`0x03 goto label`, `0x04 jump`,
 `0x09 call`, `0x0A return`) for the same 3.0–3.3 signatures. The conditional
 `0x05`/`0x06` jumps stay refused: 1,410/1,410 `0x06` sites are immediately
@@ -537,38 +544,43 @@ fixture anchor.
 (`exec_entry_handoff`, `take_entry_handoff`, `suspended`,
 `advance_past_handoff`).
 
-**Evidence and the declared mapping.** `0x37`'s engine effect is unreadable:
-the command table and name registry behind it are not in the readable image
-(§02.10.7: 2.9 MB all-zero dark zone, 210 dumps with zero hits; the
-title/opening engine start functions are not locatable in readable code
-sections). Four of the 26 sites are the last instruction of an engine-entry
+**Evidence and the declared mapping.** The `0x37` effect is readable at the
+dispatch level: fetch handler 0x44AA64 increments `[script+8]` by one and
+returns `0x37`, and the host command 28 (0x40E489) reads the staged `arg1`
+(the descriptor 2/3 name id), tries to activate a loaded scene through
+0x418C10, and otherwise resolves the name string through 0x403EA0 and calls
+the `CBSXCoreBasic` named dispatcher (vtable+0xEC, 0x40F8F0), whose readable
+table registers `title`, `staffroll` and `custom map` (`title` →
+0x417680). Four of the 26 sites are the last instruction of an engine-entry
 body (`title`@0xf47, `opening`@0x118f, `staffroll`@0x2555, `map_main`@0x514a,
 §02.10.7 site table), and they hand off to the adapter-owned scene manager
-under an owner ruling (2026-12-08, design §02.10.8). **This is a declared
-rewrite, not an observed effect**: the handoff key is the current label name
-(the same label-name seam `Machine::enter` uses), the staged name operand is
-copied into the record as evidence but does not drive the transition, and
-nothing here claims the retail engine would route these labels this way.
+under an owner ruling (2026-12-08, design §02.10.8). **The scene manager is a
+declared rewrite, not a restoration**: the scene key is the *staged name
+operand* (the same value command 28 reads), the containing label is used only
+to refuse a mis-staged name inside one of the four entry bodies, and nothing
+here claims the retail engine would route these labels this way.
 `title` suspends the machine at the site (the next instruction belongs to the
-`opening` body); `opening` records a named skip and resumes past the one-byte
-command (its body continues with `0x03 goto prologue(17)`); `staffroll` and
-`map_main` record a named `Open` and never resume (their scenes are not in the
-minimal rewrite). The other 22 sites keep the `SATD-bishop-bsx-semantics`
-named refusal. The 02.10f negative anchor's fixture moves to a non-entry site
+`opening` body); `opening` records a named skip of `data/movie/op.mpg` and
+resumes at its own measured continuation (its body continues with `0x03 goto
+prologue(17)`); `staffroll` and `map_main` record a named `Open` and never
+resume (their scenes are not in the minimal rewrite). The other 22 sites keep
+the `SATD-bishop-bsx-semantics` named refusal. The 02.10f negative anchor's fixture moves to a non-entry site
 in the 02.10g anchor (`bishop_entry_bodies_hand_off_by_label` pins both
 sides); the two historical evidence tests keep their strings
 (`title:0xf47:0x37`) and only their assertion moved from "0x37 refused" to
 "0x37 handoff".
 
-**Open.** The retail engine's own entry selection and the `0x37` effect stay
-undecoded; the scene state machine (Boot→Title→Game/Blocked) is the adapter's
-own and no cross-scene behaviour is claimed. When a licensed run or a PlayDRM
-unpack makes the entry functions readable, the rewrite gives way to the
-original bodies (design §02.10.4 priority unchanged).
+**Open.** The retail engine's own entry selection at boot (which code path
+picks `title`/`opening`) stays undecoded, the named dispatcher's scene bodies
+beyond its table are unread, and the scene state machine
+(Boot→Title→Game/Blocked) is the adapter's own: no cross-scene behaviour is
+claimed. When a licensed run or a PlayDRM unpack makes the entry functions
+readable, the rewrite gives way to the original bodies (design §02.10.4
+priority unchanged).
 
-**Retire when.** The engine-entry start functions or the `0x37` command table
-are recovered, the handoff becomes an observed mapping, and the entry bodies
-execute natively.
+**Retire when.** The engine-entry start functions or the named dispatcher's
+scene bodies are recovered, the handoff becomes an observed mapping, and the
+entry bodies execute natively.
 
 ## SATD-bishop-title-scene — rewritten title menu and game entry
 
@@ -592,10 +604,12 @@ established ⚠️, so the pointer is not consumed and the button bitmaps are
 item-set evidence only. The native key table beyond `boot.lua`'s
 `KEY_A=0x41`/`KEY_B=0x42`/`KEY_WU=0x3c`/`KEY_WD=0x3e` is unreadable, so the
 input mapping (`buttons::{UP, DOWN, ENTER, ESCAPE}`) is the adapter's own.
-The Game scene starts at `prologue` per the label-flow inference (`opening`
-ends in `0x03 goto prologue`; `prologue` = two `0x09` calls to blocks of
-`0x12`+`0x0A` and `0x03 goto main`) — a declared choice, not an observed
-engine entry. A VM stop in `Game` becomes `Scene::Blocked { message }` (drawn
+The Game scene starts by resuming the script at the `title` handoff's recorded
+continuation (0xf48, the `opening` body) — the pc the engine's own command 28
+receives — and that body then runs `black`/its `0x37 op` movie skip and
+`0x03 goto prologue`; `prologue` = two `0x09` calls to blocks of `0x12`+`0x0A`
+and `0x03 goto main`, so 开始 reaches the game flow through the measured
+commands. A VM stop in `Game` becomes `Scene::Blocked { message }` (drawn
 through the shared text surface, recorded in `diagnostics`; the session stays
 alive, ⊘ kill and ⊘ silence); missing/undecodable title assets are decorative
 diagnostics and the text menu continues (⊘ silent empty panel). `Graphics.bsa`

@@ -3440,6 +3440,44 @@ fn bishop_bsx_boot_path_reaches_title_entries() {
     assert_eq!(program.label_closure(5).unwrap(), BTreeSet::from([5, 6]));
 }
 
+/// Anchor: `0x0A` restores the caller's label word from the call frame.
+///
+/// Fetch 0x44A139 reads the target id and calls 0x44BD30, which stores the
+/// post-call pc and then `CScript+0x1B0` on the script stack before setting
+/// the pc to the target entry; the return 0x44A14F → 0x44B230 pops the label
+/// word back into `+0x1B0` before the pc. The callee's own `0x38` marker is
+/// what makes the word the callee's while it runs, so a command after the
+/// return sees the caller's label, not the callee's.
+#[test]
+fn bishop_bsx_return_restores_the_caller_label() {
+    let mut code = marker(0);
+    code.extend(operand(0x09, 1));
+    let tail = code.len();
+    code.push(0x39); // the named stop after the return
+    let helper = code.len();
+    code.extend(marker(1));
+    code.push(0x0A);
+    let labels = [("boot", 0), ("helper", helper as u32)];
+    let pack = build_program(b"3.3", &code, &labels);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("boot").expect("enter boot");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect_err("the 0x39 after the return keeps its named stop"),
+    );
+    assert!(text.contains("opcode 0x39"), "{text}");
+    assert_eq!(
+        machine.current_label(),
+        Some(0),
+        "the 0x0A restored the caller's label (`boot`), not the callee's (`helper`)"
+    );
+    assert_eq!(machine.pc(), tail, "the return resumed after the call");
+}
+
 /// The retail `boot` body at its measured code offsets (0xd8c..0xf48): the
 /// marker, `mov engine,-1`, the `0x08 boot_end` guard, and then
 /// `0x1e(black,1) 0x27(1,5) 0x1e(warning,1) 0x27(26,20) 0x35(0,150)
@@ -4233,7 +4271,8 @@ fn bishop_entry_bodies_hand_off_by_label() {
         .on_handoff(&mut machine, opening)
         .expect("opening handoff applies");
     let diagnostic = scenes.diagnostics().join("\n");
-    assert!(diagnostic.contains("named skip"), "{diagnostic}");
+    assert!(diagnostic.contains("op.mpg"), "{diagnostic}");
+    assert!(diagnostic.contains("measured continuation"), "{diagnostic}");
     assert!(diagnostic.contains("SATD-bishop-entry-rewrite"), "{diagnostic}");
     assert!(!machine.suspended(), "the opening handoff resumes the machine");
     assert_eq!(machine.pc(), 0x3a, "the pc advanced past the one-byte site");
@@ -4280,6 +4319,214 @@ fn bishop_entry_bodies_hand_off_by_label() {
     assert!(text.contains("engine-command"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
     assert!(!machine.suspended());
+}
+
+/// Anchor: the `title` handoff's measured continuation starts the scene body.
+///
+/// The staged name is the scene key (`title`, id 0 in this fixture); the
+/// handoff records the post-site pc. Confirming 开始 on the title menu resumes
+/// there, runs the `opening` body's first command, meets its own `op` movie
+/// handoff (a named skip in the rewrite), follows `0x03 goto prologue`, and
+/// reaches the first `0x1d` line and its input wait
+/// (`SATD-bishop-entry-rewrite`).
+#[test]
+fn bishop_bsxx_title_handoff_starts_the_scene_body() {
+    let mut code = marker(0);
+    code.extend([0x03, 0, 0, 0, 0]);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let title_site = code.len() - 1;
+    let opening = code.len();
+    code.extend(marker(2));
+    code.extend(mov18(4, 1, 1, 1));
+    code.push(0x37);
+    let op_site = code.len() - 1;
+    let goto = code.len();
+    code.extend([0x03, 0, 0, 0, 0]);
+    let prologue = code.len();
+    code.extend(marker(3));
+    let line = code.len();
+    code.extend(message_line(0));
+    code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
+    code[goto + 1..goto + 5].copy_from_slice(&3u32.to_le_bytes());
+    let labels = [
+        ("boot", 0),
+        ("title", title as u32),
+        ("opening", opening as u32),
+        ("prologue", prologue as u32),
+    ];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title", "op"],
+        &[],
+        &["the first measured line"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot body reaches the title handoff");
+    assert!(machine.suspended());
+    assert_eq!(machine.pc(), title_site);
+    let handoff = machine
+        .take_entry_handoff()
+        .expect("the title handoff is recorded");
+    assert_eq!(
+        (
+            handoff.kind,
+            handoff.name_id,
+            handoff.name.as_str(),
+            handoff.pc,
+            handoff.continuation,
+        ),
+        (
+            EntryKind::Title,
+            0,
+            "title",
+            title_site,
+            title_site as u32 + 1
+        ),
+        "the staged name keys the scene and the post-site pc is its continuation"
+    );
+    let mut scenes = SceneManager::new();
+    scenes
+        .on_handoff(&mut machine, handoff)
+        .expect("title handoff applies");
+    assert_eq!(scenes.scene(), &Scene::Title);
+    assert!(machine.suspended(), "the title scene keeps the machine suspended");
+
+    // 开始: the measured continuation is the opening body, not a label seam.
+    scenes
+        .start_game(&mut machine)
+        .expect("开始 resumes the measured continuation");
+    assert_eq!(scenes.scene(), &Scene::Game);
+    assert_eq!(
+        machine.pc(),
+        title_site + 1,
+        "the continuation is the opening marker"
+    );
+    assert!(!machine.suspended());
+
+    // The opening body's first commands run into its own `op` handoff.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the opening body runs to its op handoff"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    assert!(machine.suspended());
+    assert_eq!(machine.pc(), op_site);
+    let op = machine
+        .take_entry_handoff()
+        .expect("the op handoff is recorded");
+    assert_eq!(
+        (
+            op.kind,
+            op.label.as_str(),
+            op.name_id,
+            op.name.as_str(),
+            op.pc,
+            op.continuation,
+        ),
+        (
+            EntryKind::Opening,
+            "opening",
+            1,
+            "op",
+            op_site,
+            op_site as u32 + 1
+        )
+    );
+    scenes
+        .on_handoff(&mut machine, op)
+        .expect("the op movie handoff is a named skip");
+    assert!(!machine.suspended(), "the op skip resumes the machine");
+    assert_eq!(machine.pc(), op_site + 1);
+    let diagnostic = scenes.diagnostics().join("\n");
+    assert!(diagnostic.contains("op.mpg"), "{diagnostic}");
+    assert!(diagnostic.contains("measured continuation"), "{diagnostic}");
+
+    // goto prologue, the marker, then the first 0x1d line and its wait.
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("prologue displays the first line"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    assert!(machine.message_wait());
+    let message = machine.message().expect("the first measured line").clone();
+    assert_eq!(
+        (message.index, message.text.as_str(), message.pc),
+        (0, "the first measured line", line as u32),
+        "the first line is the measured continuation's own 0x1d site"
+    );
+    assert_eq!(scenes.scene(), &Scene::Game);
+}
+
+/// Negative: a `0x37` entry-body site whose staged name is unknown fails by
+/// name and records no handoff (`SATD-bishop-entry-rewrite`). A name id
+/// outside the descriptor 2/3 table is already refused by the `0x12` mov that
+/// stages it; a valid descriptor name outside the four measured scene names is
+/// refused by the handoff itself.
+#[test]
+fn bishop_bsxx_title_handoff_rejects_an_unknown_scene_name() {
+    // A name id outside the descriptor 2/3 table.
+    let mut code = marker(0);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 7));
+    code.push(0x37);
+    let labels = [("boot", 0), ("title", title as u32)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("title").expect("enter title");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect_err("an unknown name id fails by name"),
+    );
+    assert!(text.contains("0x12 mov source names object 7"), "{text}");
+    assert!(text.contains("outside the 1-entry descriptor 2/3 table"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert!(!machine.suspended(), "no handoff is recorded");
+    assert!(machine.take_entry_handoff().is_none());
+
+    // A valid name that is not one of the four measured scene names.
+    let mut code = marker(0);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 1));
+    code.push(0x37);
+    let labels = [("boot", 0), ("title", title as u32)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title", "black"], &[]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("title").expect("enter title");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect_err("a non-scene name fails by name"),
+    );
+    assert!(text.contains("stages name 1 `black`"), "{text}");
+    assert!(
+        text.contains("not one of the four measured scene names"),
+        "{text}"
+    );
+    assert!(text.contains("`title`, `op`, `staffroll` or `custom map`"), "{text}");
+    assert!(text.contains("SATD-bishop-entry-rewrite"), "{text}");
+    assert!(!machine.suspended(), "no handoff is recorded");
+    assert!(machine.take_entry_handoff().is_none());
 }
 
 /// Anchor (negative): `map_main`'s entry body is `Open` in the minimal
@@ -4766,7 +5013,15 @@ fn bishop_title_start_enters_game_scene() {
     )
     .expect("开始 enters the game");
     assert_eq!(vm.scenes().scene(), &Scene::Game);
-    assert_eq!(vm.machine().current_label(), Some(2), "the prologue marker");
+    // 开始 resumes the script at the title handoff's measured continuation:
+    // the pc already points at the prologue marker, and the marker executes on
+    // the next Game tick (the old `enter("prologue")` seam set the label
+    // immediately; the measured path does not).
+    assert_eq!(
+        vm.machine().pc(),
+        title + 5 + 18 + 1,
+        "the measured continuation is the prologue marker"
+    );
     assert!(!vm.machine().suspended());
     assert!(
         host.commands[before..].iter().any(|command| matches!(
@@ -5099,9 +5354,30 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     )
     .expect("开始 enters the game");
     assert_eq!(vm.scenes().scene(), &Scene::Game);
-    assert_eq!(vm.machine().current_label(), Some(2));
+    // Correction (measured): 开始 resumes the pc at the title handoff's
+    // recorded continuation (the `prologue` marker) and does not execute it,
+    // so the label word `CScript+0x1B0` still holds the last `0x38` marker
+    // that ran, `title` (id 1). The earlier `enter("prologue")` seam set id 2
+    // before any instruction ran; the native marker handler 0x44AA76 writes
+    // the word only when the marker executes, and the `0x0A` return
+    // 0x44A14F → 0x44B230 restores it from the call frame.
+    assert_eq!(
+        vm.machine().pc(),
+        prologue,
+        "the continuation is the prologue marker"
+    );
+    assert_eq!(
+        vm.machine().current_label(),
+        Some(1),
+        "title is still the last marker that ran; the prologue marker is next"
+    );
     vm.step(&mut host, InputFrame::default(), 100_000)
         .expect("the prologue path runs to its named stop");
+    assert_eq!(
+        vm.machine().current_label(),
+        Some(5),
+        "the prologue's calls returned to it and the goto then ran main's marker"
+    );
     assert!(
         matches!(vm.scenes().scene(), Scene::Blocked { message } if message.contains("opcode 0x39")),
         "{:?}",
@@ -6525,7 +6801,11 @@ fn instruction_context(program: &BsxProgram, offset: u32) -> String {
 
 /// 02.12 probe: walk the retail scenario from `prologue` under the Game-scene
 /// execution policy across the first `0x00` script end, then print the reset
-/// target and the entry handoff the walk reaches. Read-only:
+/// target and the entry handoff the walk reaches. The walk records the
+/// `map_main` `custom map` scene switch at 0x504a and resumes at its measured
+/// continuation under a declared scene return (the map scene is not
+/// implemented); the natural title path stops there and is measured by
+/// `bishop_bsxx_retail_probe_title_path_reaches_the_first_message`. Read-only:
 /// `PC2A_BISHOP_GAME` (or the older `BISHOP_CENSUS_GAME` name) points at the
 /// installed copy and the copy is never written. The walk proves the measured
 /// continuation (0x449F80 resumes at label `boot`); a later refusal is printed
@@ -6565,6 +6845,8 @@ fn bishop_bsxx_retail_probe_crosses_the_script_end() {
     let mut menus = 0usize;
     let mut in_menu = false;
     let mut steps = 0usize;
+    let mut handoff = None;
+    let mut map_scene = None;
     for step in 0..limit {
         steps = step + 1;
         let input = if machine.message_wait() || machine.choice_wait() {
@@ -6580,8 +6862,27 @@ fn bishop_bsxx_retail_probe_crosses_the_script_end() {
             break;
         }
         host.now += 16;
-        if machine.halted() || machine.suspended() {
+        if machine.halted() {
             break;
+        }
+        if let Some(scene) = machine.take_entry_handoff() {
+            if scene.kind == EntryKind::Title {
+                handoff = Some(scene);
+                break;
+            }
+            // Declared scene return: the map scene is not implemented, so the
+            // walk resumes at the measured continuation as if it had ended.
+            map_scene = Some((
+                scene.kind,
+                scene.label.clone(),
+                scene.name.clone(),
+                scene.name_id,
+                scene.pc,
+                scene.continuation,
+            ));
+            machine
+                .advance_past_handoff()
+                .expect("the declared scene return resumes at the continuation");
         }
         if let Some(line) = machine.message() {
             if last_line != Some(line.pc) {
@@ -6595,8 +6896,6 @@ fn bishop_bsxx_retail_probe_crosses_the_script_end() {
         in_menu = machine.choice_wait();
     }
 
-    // Taken before the program borrow: `take_entry_handoff` needs `&mut`.
-    let handoff = machine.take_entry_handoff();
     let end_record = machine.script_end().cloned();
     let program = machine.program().expect("the retail program is open");
     let pc = machine.pc() as u32;
@@ -6724,6 +7023,23 @@ fn bishop_bsxx_retail_probe_crosses_the_script_end() {
         ("title", 0xf47, 2),
         "boot → boot_end → title handoff, staged name 2"
     );
+    let (scene_kind, scene_label, scene_name, scene_id, scene_pc, scene_continuation) =
+        map_scene.expect("the walk meets the map_main scene switch");
+    assert_eq!(
+        (
+            scene_kind,
+            scene_label.as_str(),
+            scene_name.as_str(),
+            scene_id,
+            scene_pc,
+            scene_continuation,
+        ),
+        (EntryKind::MapMain, "map_main", "custom map", 68, 0x504a, 0x504b),
+        "the map_main body's 0x37 names the custom map scene"
+    );
+    println!(
+        "probe_scene_switch={scene_label}:{scene_name} id:{scene_id} pc:0x{scene_pc:x} continuation:0x{scene_continuation:x}"
+    );
     assert_eq!(
         machine.pc(),
         0xf47,
@@ -6740,7 +7056,10 @@ fn bishop_bsxx_retail_probe_crosses_the_script_end() {
         "probe_after_end=boot:0x{:x} title_handoff:0x{:x} name:{} stopped_at:{}",
         boot.code_offset, handoff.pc, handoff.name, end.pc
     );
-    assert!(steps > 1_000, "the walk crossed the whole story flow: {steps} steps");
+    assert!(
+        steps > 1_000,
+        "the walk crossed the whole story flow: {steps} steps"
+    );
     assert_eq!(lines, 10_931, "the walk crossed {lines} displayed lines");
     assert_eq!(
         sites[&0x00], 12,
@@ -6770,6 +7089,181 @@ fn bishop_bsxx_retail_probe_crosses_the_script_end() {
             .all(|value| program.label(*value).is_some()),
         "every replay label id resolves in the 2,010-entry label table"
     );
+}
+
+/// 02.12 probe: the measured title path. Boot to the `title` handoff, confirm
+/// 开始 (which resumes the recorded continuation 0xf48 = the `opening` body),
+/// meet the `op` movie handoff at 0x108f (a named skip), and walk the game flow
+/// until the first `0x1d` message state and the next scene handoff. Read-only:
+/// `PC2A_BISHOP_GAME` (or `BISHOP_CENSUS_GAME`) points at the installed copy;
+/// the copy is never written. A refusal is printed and fails the anchor.
+#[test]
+fn bishop_bsxx_retail_probe_title_path_reaches_the_first_message() {
+    let Some(game) = retail_game_root() else {
+        eprintln!(
+            "skip bishop_bsxx_retail_probe_title_path_reaches_the_first_message: PC2A_BISHOP_GAME is unset (read-only retail run)"
+        );
+        return;
+    };
+    let boot = std::fs::read(game.join(BOOT_ARCHIVE)).expect("the retail boot volume reads");
+    let pack = std::fs::read(game.join(SCRIPT_PACK)).expect("the retail script pack reads");
+    let mut host = FixtureHost::new(&[(BOOT_ARCHIVE, boot), (SCRIPT_PACK, pack)]);
+    let mut machine = Machine::new(CLIENT, config()).expect("the synthetic config validates");
+
+    let mut boot_steps = 0;
+    while !machine.suspended() {
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the retail boot chain runs");
+        host.now += 16;
+        boot_steps += 1;
+        assert!(boot_steps < 2_000, "the retail boot did not reach the title handoff");
+    }
+    let title = machine
+        .take_entry_handoff()
+        .expect("the retail boot reaches the title handoff");
+    assert_eq!(
+        (
+            title.kind,
+            title.label.as_str(),
+            title.pc,
+            title.name_id,
+            title.name.as_str(),
+            title.continuation,
+        ),
+        (EntryKind::Title, "title", 0xf47, 2, "title", 0xf48),
+        "the title entry names scene id 2 and records the post-site pc"
+    );
+    let mut scenes = SceneManager::new();
+    scenes
+        .on_handoff(&mut machine, title)
+        .expect("the title handoff shows the title scene");
+    assert_eq!(scenes.scene(), &Scene::Title);
+    assert!(machine.suspended(), "the title scene holds the script");
+    scenes
+        .start_game(&mut machine)
+        .expect("开始 resumes the measured continuation");
+    assert_eq!(scenes.scene(), &Scene::Game);
+    assert_eq!(machine.pc(), 0xf48, "the opening marker");
+    assert!(!machine.suspended());
+
+    let limit = 120_000;
+    let mut stop: Option<String> = None;
+    let mut steps = 0usize;
+    let mut lines = 0usize;
+    let mut last_line = None;
+    let mut menus = 0usize;
+    let mut in_menu = false;
+    let mut first_message = None;
+    let mut op_handoff = None;
+    let mut next_handoff = None;
+    for step in 0..limit {
+        steps = step + 1;
+        let input = if machine.message_wait() || machine.choice_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        if let Err(error) = machine.step(&mut host, input, 100_000) {
+            stop = Some(format!("{error:#}"));
+            break;
+        }
+        host.now += 16;
+        if machine.halted() {
+            break;
+        }
+        if let Some(handoff) = machine.take_entry_handoff() {
+            let entry = (
+                handoff.kind,
+                handoff.label.clone(),
+                handoff.name.clone(),
+                handoff.name_id,
+                handoff.pc,
+                handoff.continuation,
+            );
+            if entry.0 == EntryKind::Opening && op_handoff.is_none() {
+                op_handoff = Some(entry);
+            } else {
+                next_handoff = Some(entry);
+            }
+            scenes
+                .on_handoff(&mut machine, handoff)
+                .expect("the scene manager applies the handoff");
+            if machine.suspended() {
+                break;
+            }
+        }
+        if let Some(line) = machine.message() {
+            if first_message.is_none() {
+                first_message = Some(line.clone());
+            }
+            if last_line != Some(line.pc) {
+                last_line = Some(line.pc);
+                lines += 1;
+            }
+        }
+        if machine.choice_wait() && !in_menu {
+            menus += 1;
+        }
+        in_menu = machine.choice_wait();
+    }
+
+    println!(
+        "probe_title_path=boot_steps:{boot_steps} steps:{steps} lines:{lines} menus:{menus} stop:{}",
+        stop.as_deref().unwrap_or("<none>")
+    );
+    let (op_kind, op_label, op_name, op_id, op_pc, op_continuation) =
+        op_handoff.expect("the measured continuation reaches the op movie handoff");
+    println!(
+        "probe_title_op={op_label}:{op_name} id:{op_id} pc:0x{op_pc:x} continuation:0x{op_continuation:x} kind:{op_kind:?}"
+    );
+    let message = first_message.expect("the measured path reaches a message");
+    println!(
+        "probe_title_first_message=pc:0x{:x} index:{} variant:{} key:{} text:{}",
+        message.pc,
+        message.index,
+        message.variant,
+        message.translation_key(),
+        message.text
+    );
+    if let Some((kind, label, name, id, pc, continuation)) = &next_handoff {
+        println!(
+            "probe_title_next_handoff={label}:{name} id:{id} pc:0x{pc:x} continuation:0x{continuation:x} kind:{kind:?}"
+        );
+    }
+    assert!(stop.is_none(), "the walk reached a refusal: {}", stop.unwrap_or_default());
+    assert_eq!(
+        (op_kind, op_label.as_str(), op_name.as_str(), op_id, op_pc, op_continuation),
+        (EntryKind::Opening, "opening", "op", 3, 0x108f, 0x1090),
+        "the opening body's own 0x37 names the op movie and records 0x1090"
+    );
+    assert_eq!(
+        (message.pc, message.index, message.variant),
+        (0x37b35, 0, 2),
+        "the measured title path reaches the program's first 0x1d site"
+    );
+    assert_eq!(
+        message.translation_key(),
+        "bishop:bsxx.dat#msg:0",
+        "the first line is message-pool entry 0"
+    );
+    assert!(!message.text.is_empty(), "the pool carries the line text");
+    let (kind, label, name, id, pc, continuation) =
+        next_handoff.expect("the flow reaches the next scene switch");
+    assert_eq!(
+        (kind, label.as_str(), name.as_str(), id, pc, continuation),
+        (EntryKind::MapMain, "map_main", "custom map", 68, 0x504a, 0x504b),
+        "the next stop is the map_main custom map scene switch"
+    );
+    assert!(machine.suspended(), "the map scene stays Open in the rewrite");
+    assert_eq!(machine.pc(), 0x504a);
+    assert_eq!(scenes.scene(), &Scene::Game, "the map switch stays in Game");
+    assert_eq!(lines, 1_941, "the measured path displayed {lines} lines");
+    assert_eq!(menus, 2, "the measured path crossed {menus} select menus");
+    assert!(steps > 100, "the walk crossed the opening body: {steps} steps");
 }
 
 /// The `0x00` script-end form: the runtime handler 0x44A7CB re-initialises
