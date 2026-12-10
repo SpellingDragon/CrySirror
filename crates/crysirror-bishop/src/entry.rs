@@ -37,7 +37,7 @@
 //!
 //! | Entry body | Site shape | Scene-manager action |
 //! |---|---|---|
-//! | `title` | last instruction of the body | machine suspended at the site → [`Scene::Title`]; the measured continuation (the `opening` body) is recorded |
+//! | `title` | last instruction of the body | the body is measured first ([`BsxProgram::label_body`](crate::script::BsxProgram::label_body)): a `0x33`/`0x1d` site inside it stops the handoff by name, otherwise the machine is suspended at the site → [`Scene::Title`] and the measured continuation (the `opening` body) is recorded |
 //! | `opening` | `0x37` names the `op` movie, followed by `0x03 goto prologue(17)` | the movie is not played by the rewrite; the machine resumes at its measured continuation and the diagnostic names `data/movie/op.mpg` |
 //! | `staffroll` | last instruction of the body | named `Open` (the staff-roll scene is not in the minimal rewrite); the machine stays suspended |
 //! | `map_main` | followed by an 18-byte operator and a branch | named `Open`; the machine stays suspended |
@@ -52,9 +52,10 @@
 //! registry entry and changes neither `boot_chain` nor `units()`.
 
 use crate::save::{SNAPSHOT_SCHEMA, SavedScene, SessionSnapshot};
+use crate::script::LabelBody;
 use crate::title_scene::TitleMenu;
 use crate::vm::Machine;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 
 /// The four engine-entry bodies `0x37` may hand off, by current label name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +144,9 @@ pub struct SceneManager {
     scene: Scene,
     /// The rewritten title menu (design §02.10.8.2): the `Title` scene's UI.
     menu: TitleMenu,
+    /// The title body as the decode tables measure it, recorded at the title
+    /// handoff. Its absence means no title handoff ran.
+    title_body: Option<LabelBody>,
     handoffs: Vec<EntryHandoff>,
     diagnostics: Vec<String>,
 }
@@ -154,26 +158,60 @@ impl SceneManager {
 
     /// Applies one entry-body handoff to the machine and the scene state.
     ///
-    /// `title` moves the scene to [`Scene::Title`] and leaves the machine
-    /// suspended at the site; the handoff carries the measured continuation
-    /// (the `opening` body) that 开始 resumes. `opening` names the `op` movie:
-    /// the rewrite does not play it, so the machine resumes at the measured
-    /// continuation after the site. `staffroll`/`map_main` record the named
-    /// `Open` and leave the machine suspended: those scenes are not in the
-    /// minimal rewrite, and resuming would run an unrelated label body.
+    /// `title` measures the title body it hands off from before it moves the
+    /// scene to [`Scene::Title`]: a body carrying a player surface of its own
+    /// (the `0x33` select family or a `0x1d` line) stops the handoff by name,
+    /// because the adapter's rewritten menu would draw over the script's
+    /// surface and the copy's title face would be masked. The retail body
+    /// carries neither, which is what makes the rewritten menu the delivery's
+    /// documented fallback (`SATD-bishop-title-scene`).
+    ///
+    /// `opening` names the `op` movie: the rewrite does not play it, so the
+    /// machine resumes at the measured continuation after the site.
+    /// `staffroll`/`map_main` record the named `Open` and leave the machine
+    /// suspended: those scenes are not in the minimal rewrite, and resuming
+    /// would run an unrelated label body.
     pub fn on_handoff(&mut self, machine: &mut Machine, handoff: EntryHandoff) -> Result<()> {
         match handoff.kind {
             EntryKind::Title => {
+                let program = machine.program().context(
+                    "Bishop title handoff without a decoded BSXScript program; the title body \
+                     cannot be measured (SATD-bishop-title-scene)",
+                )?;
+                let body = program.label_body(&handoff.label)?;
+                self.title_body = Some(body);
+                ensure!(
+                    body.options == 0 && body.messages == 0,
+                    "Bishop title body label {} 0x{:x}..0x{:x} carries {} 0x33 select-option \
+                     site(s) and {} 0x1d display-message site(s): the script provides a title \
+                     surface of its own, and the adapter's rewritten menu would mask it, so the \
+                     handoff stops by name instead of drawing the fallback over the script's \
+                     (SATD-bishop-title-scene)",
+                    body.label,
+                    body.entry,
+                    body.end,
+                    body.options,
+                    body.messages,
+                );
                 self.scene = Scene::Title;
                 self.diagnostics.push(format!(
-                    "entry handoff `title`@0x{:x} stages scene name {name_id} `{name}`: the \
-                     title scene starts and the script stays suspended at the site; it resumes at \
-                     its measured continuation 0x{:x} when 开始 is confirmed \
-                     (SATD-bishop-entry-rewrite)",
-                    handoff.pc,
-                    handoff.continuation,
+                    "entry handoff `title`@0x{pc:x} stages scene name {name_id} `{name}`: the \
+                     title body is label {label} 0x{entry:x}..0x{end:x} with {instructions} \
+                     instruction(s), {options} 0x33 option site(s) and {messages} 0x1d line(s), \
+                     so no title menu is script-provided and the delivery runs the adapter's \
+                     rewritten title menu as the documented fallback; the script stays suspended \
+                     at the site and resumes at its measured continuation 0x{continuation:x} when \
+                     開始 is confirmed (SATD-bishop-title-scene, SATD-bishop-entry-rewrite)",
+                    pc = handoff.pc,
                     name_id = handoff.name_id,
                     name = handoff.name,
+                    label = body.label,
+                    entry = body.entry,
+                    end = body.end,
+                    instructions = body.instructions,
+                    options = body.options,
+                    messages = body.messages,
+                    continuation = handoff.continuation,
                 ));
             }
             EntryKind::Opening => {
@@ -329,6 +367,17 @@ impl SceneManager {
 
     pub fn scene(&self) -> &Scene {
         &self.scene
+    }
+
+    /// The title body the handoff measured, once a title handoff ran.
+    ///
+    /// This is the evidence the title menu rests on: the retail `title` body
+    /// (label 4, 0xefa–0xf48) carries one marker, three variable resets, the
+    /// `title` name stage and the `0x37`, and no `0x33`/`0x1d` site, so the
+    /// title menu cannot be script-provided and the rewritten menu is the
+    /// delivery's fallback (`SATD-bishop-title-scene`).
+    pub fn title_body(&self) -> Option<LabelBody> {
+        self.title_body
     }
 
     /// The rewritten title menu's state.

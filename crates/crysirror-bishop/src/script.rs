@@ -121,6 +121,8 @@ pub const MARKER: u8 = 0x38;
 pub const LABEL_EDGE_OPS: [u8; 4] = [0x03, 0x07, 0x08, 0x09];
 /// Code-offset opcodes: the `u32` operand is a code-block offset.
 pub const OFFSET_OPS: [u8; 3] = [0x04, 0x05, 0x06];
+/// The select-option opcode (`0x33`, 13 bytes): one option of a pending menu.
+pub const SELECT_OPTION: u8 = 0x33;
 /// Message opcode (`0x1D`), the nested variable-length form.
 pub const MESSAGE: u8 = 0x1D;
 /// List opcode (`0x3E`), `5 + 4 × n`.
@@ -198,6 +200,30 @@ pub struct UnaryOperand {
     pub width: u8,
     /// Destination id at +8 (inside descriptor 6/7 at every sample site).
     pub id: u32,
+}
+
+/// One label's own body: the span the label entry opens and the instructions
+/// it carries.
+///
+/// `options`/`messages` are the two opcode families that put something in
+/// front of the player ([`SELECT_OPTION`] `0x33`, [`MESSAGE`] `0x1D`), counted
+/// inside the span. The adapter reads them to decide whether a body carries a
+/// menu of its own; a body with neither is measured, not assumed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelBody {
+    /// The label id the entry's `0x38` marker carries.
+    pub label: u32,
+    /// The entry instruction's byte offset (the marker).
+    pub entry: u32,
+    /// One past the body's last instruction: the next label entry in code
+    /// order, or the code-block end.
+    pub end: u32,
+    /// Instructions inside the span.
+    pub instructions: usize,
+    /// `0x33` select-option sites inside the span.
+    pub options: usize,
+    /// `0x1D` display-message sites inside the span.
+    pub messages: usize,
 }
 
 /// One label-graph edge planted by `0x03`/`0x07`/`0x08`/`0x09`.
@@ -467,6 +493,53 @@ impl BsxProgram {
             .iter()
             .filter(|label| label.code_offset <= offset)
             .max_by_key(|label| label.code_offset)
+    }
+
+    /// One label's own body, measured from the decode tables.
+    ///
+    /// The span is the label entry up to the next label entry in code order
+    /// (the last body ends at the code-block end), so the counts describe the
+    /// instructions the body carries before control reaches another marker.
+    /// A label the table does not carry fails by name: the caller asked for a
+    /// body the container does not define.
+    pub fn label_body(&self, name: &str) -> Result<LabelBody> {
+        let label = self.label_named(name).with_context(|| {
+            format!(
+                "Bishop BSXScript program has no label `{name}`; the {}-entry label table defines the bodies the adapter may run (SATD-bishop-title-scene)",
+                self.labels.len()
+            )
+        })?;
+        let end = self
+            .labels
+            .iter()
+            .filter(|other| other.code_offset > label.code_offset)
+            .map(|other| other.code_offset)
+            .min()
+            .unwrap_or(self.code.len() as u32);
+        let mut instructions = 0usize;
+        let mut options = 0usize;
+        let mut messages = 0usize;
+        let mut at = label.code_offset;
+        while at < end {
+            let Some(instruction) = self.instruction_at(at) else {
+                break;
+            };
+            instructions += 1;
+            match instruction.op {
+                SELECT_OPTION => options += 1,
+                MESSAGE => messages += 1,
+                _ => {}
+            }
+            at += instruction.length;
+        }
+        Ok(LabelBody {
+            label: label.id,
+            entry: label.code_offset,
+            end,
+            instructions,
+            options,
+            messages,
+        })
     }
 
     /// Descriptor 2/3 names, in id order: the operands the `0x12`

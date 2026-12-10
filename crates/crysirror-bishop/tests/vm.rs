@@ -4588,6 +4588,422 @@ fn bishop_map_main_entry_is_open() {
     assert_eq!(machine.pc(), site, "the machine never resumes into the branch");
 }
 
+// ---- the measured title body and the delivery's title mode ----------------
+
+/// Walks one label body and returns its opcode bytes in stream order.
+fn body_opcodes(program: &BsxProgram, body: crysirror_bishop::script::LabelBody) -> Vec<u8> {
+    let mut ops = Vec::new();
+    let mut at = body.entry;
+    while at < body.end {
+        let instruction = program
+            .instruction_at(at)
+            .unwrap_or_else(|| panic!("0x{at:x} is not an instruction boundary"));
+        ops.push(instruction.op);
+        at += instruction.length;
+    }
+    ops
+}
+
+/// Anchor (retail census, read-only): the script's `title` body carries no
+/// menu, so no title item is script-provided and the delivery's title face is
+/// the adapter's rewritten menu.
+///
+/// Measured on `data/bsxx.dat` (4,573,162 B): label 4 `title` at code 0xefa
+/// (file 0xffa) holds the marker, `#museum_cg_rate`/`#museum_st_rate` ← 0,
+/// `#day` ← -1, argument register 1 ← name 2 `title` and the `0x37` — six
+/// instructions, no `0x33` select option and no `0x1d` line. The 86 `0x33`
+/// sites of the whole program sit in 43 story `*_select` bodies, and the
+/// 2,010-entry table names no `config`/`save`/`backlog`/`auto`/`skip`/`menu`
+/// label. The three resets run through the machine on the way to the handoff,
+/// which is the true-VM half of the title (`SATD-bishop-title-scene`).
+#[test]
+fn bishop_bsxx_title_menu_is_not_script_provided() {
+    let Some(root) = retail_game_root() else {
+        eprintln!(
+            "skip bishop_bsxx_title_menu_is_not_script_provided: PC2A_BISHOP_GAME is unset \
+             (read-only retail run)"
+        );
+        return;
+    };
+    let pack = std::fs::read(root.join(SCRIPT_PACK)).expect("the retail script pack reads");
+    let program = BsxProgram::open(&pack).expect("the retail script decodes");
+    let body = program
+        .label_body("title")
+        .expect("the title body is in the label table");
+    assert_eq!(
+        (body.label, body.entry, body.end),
+        (4, 0xefa, 0xf48),
+        "the title body is label 4 at code 0xefa, up to the opening marker"
+    );
+    assert_eq!(
+        (body.instructions, body.options, body.messages),
+        (6, 0, 0),
+        "the title body carries no select option and no display-message"
+    );
+    assert_eq!(
+        body_opcodes(&program, body),
+        vec![0x38, 0x12, 0x12, 0x12, 0x12, 0x37],
+        "marker, three variable resets, the name stage and the entry command"
+    );
+    assert_eq!(
+        instruction_bytes(&program, 0xf23),
+        "12 00 00 00 00 00 03 01 00 00 00 00 00 01 ff ff ff ff",
+        "0xf23 is the `0x12` that resets `#day` (variable 0) to -1"
+    );
+    assert_eq!(
+        instruction_bytes(&program, 0xf35),
+        "12 00 00 00 00 00 04 01 01 00 00 00 01 01 02 00 00 00",
+        "0xf35 stages argument register 1 with name 2 `title`"
+    );
+    assert_eq!(
+        instruction_bytes(&program, 0xf47),
+        "37",
+        "the body's last instruction is the one-byte entry command"
+    );
+
+    // Every `0x33` site of the program is a story `*_select` body.
+    let mut options = 0usize;
+    let mut select_bodies = BTreeSet::new();
+    for instruction in program.instructions() {
+        if instruction.op != 0x33 {
+            continue;
+        }
+        options += 1;
+        let label = program
+            .label_at(instruction.offset)
+            .expect("every site sits in a label body");
+        assert!(
+            label.name.ends_with("_select"),
+            "0x33 at 0x{:x} sits in `{}`, not a `*_select` story body",
+            instruction.offset,
+            label.name
+        );
+        select_bodies.insert(label.id);
+    }
+    assert_eq!(options, 86, "the program carries 86 select-option sites");
+    assert_eq!(select_bodies.len(), 43, "in 43 two-option story menus");
+    assert!(
+        !select_bodies.contains(&body.label),
+        "the title body is not one of them"
+    );
+
+    // No label the rewritten menu would need to jump to exists in the copy.
+    assert_eq!(program.labels().len(), 2_010, "the label table size");
+    for absent in ["config", "save", "backlog", "auto", "skip", "menu"] {
+        assert!(
+            program.label_named(absent).is_none(),
+            "the copy names no `{absent}` label"
+        );
+        let text = error_text(
+            &program
+                .label_body(absent)
+                .expect_err("an absent label has no body"),
+        );
+        assert!(text.contains(&format!("has no label `{absent}`")), "{text}");
+    }
+
+    // The true-VM half: the boot chain runs the title body's own resets before
+    // the handoff, and the scene manager then names the delivery's mode.
+    let boot = std::fs::read(root.join(BOOT_ARCHIVE)).expect("the retail boot volume reads");
+    let mut host = FixtureHost::new(&[(BOOT_ARCHIVE, boot), (SCRIPT_PACK, pack)]);
+    let mut machine = Machine::new(CLIENT, config()).expect("the synthetic config validates");
+    let mut steps = 0;
+    while !machine.suspended() {
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the retail boot chain runs");
+        host.now += 16;
+        steps += 1;
+        assert!(steps < 2_000, "the boot did not reach the title handoff");
+    }
+    assert_eq!(
+        machine.script_variable(161),
+        Some(ScriptValue::Integer(0)),
+        "the title body reset `#museum_cg_rate`"
+    );
+    assert_eq!(
+        machine.script_variable(162),
+        Some(ScriptValue::Integer(0)),
+        "the title body reset `#museum_st_rate`"
+    );
+    assert_eq!(
+        machine.script_variable(0),
+        Some(ScriptValue::Integer(-1)),
+        "the title body reset `#day` to the new-game sentinel"
+    );
+    let title = machine
+        .take_entry_handoff()
+        .expect("the title body hands off");
+    assert_eq!(
+        (title.kind, title.pc, title.continuation),
+        (EntryKind::Title, 0xf47, 0xf48)
+    );
+    let mut scenes = SceneManager::new();
+    scenes
+        .on_handoff(&mut machine, title)
+        .expect("the title handoff applies");
+    assert_eq!(scenes.scene(), &Scene::Title);
+    assert_eq!(scenes.title_body(), Some(body), "the measured body is recorded");
+    let diagnostic = scenes.diagnostics().join("\n");
+    assert!(
+        diagnostic.contains("label 4 0xefa..0xf48 with 6 instruction(s), 0 0x33 option site(s)"),
+        "{diagnostic}"
+    );
+    assert!(
+        diagnostic.contains("rewritten title menu as the documented fallback"),
+        "{diagnostic}"
+    );
+    // 開始 still resumes the measured continuation, not a label seam.
+    scenes
+        .start_game(&mut machine)
+        .expect("開始 resumes the measured continuation");
+    assert_eq!(machine.pc(), 0xf48, "the opening marker");
+}
+
+/// Anchor (negative): a title body that carries a player surface of its own is
+/// never silently covered by the rewritten menu. A `0x1d` line in the body
+/// stops the handoff by name; a `0x33` option site stops the machine earlier,
+/// at the site, because the select family needs the Game-scene execution
+/// policy the title scene does not turn on (`SATD-bishop-title-scene`).
+#[test]
+fn bishop_bsxx_title_menu_script_surface_stops_by_name() {
+    // A `0x1d` line inside the title body: the handoff refuses the body.
+    let mut code = marker(0);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(message_line(0));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let labels = [("boot", 0), ("title", title as u32)];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title"],
+        &[],
+        &["the title line"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("title").expect("enter title");
+    let mut steps = 0;
+    while !machine.suspended() {
+        machine
+            .step(
+                &mut host,
+                InputFrame {
+                    buttons_pressed: buttons::ENTER,
+                    ..Default::default()
+                },
+                100_000,
+            )
+            .expect("the title body's line advances");
+        steps += 1;
+        assert!(steps < 10, "the title body reaches its entry command");
+    }
+    let handoff = machine
+        .take_entry_handoff()
+        .expect("the title handoff is recorded");
+    let mut scenes = SceneManager::new();
+    let error = scenes
+        .on_handoff(&mut machine, handoff)
+        .expect_err("a title body with a line stops by name");
+    let text = error_text(&error);
+    assert!(text.contains("title body label 1"), "{text}");
+    assert!(text.contains("0 0x33 select-option site(s)"), "{text}");
+    assert!(text.contains("1 0x1d display-message site(s)"), "{text}");
+    assert!(text.contains("would mask it"), "{text}");
+    assert!(text.contains("SATD-bishop-title-scene"), "{text}");
+    assert_eq!(
+        scenes.scene(),
+        &Scene::Boot,
+        "the refused handoff changes no scene"
+    );
+
+    // A `0x33` option site: the machine refuses it at the site, before any
+    // handoff exists, with the select-family evidence.
+    let mut code = marker(0);
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 0, (-2i32) as u32));
+    code.extend(mov18(4, 2, 0, 1));
+    code.extend(select_option(0, 1, 0));
+    code.extend(select_end());
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let option_site = title + 5 + 18 + 18;
+    let labels = [("boot", 0), ("title", title as u32)];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title"],
+        &[],
+        &["option caption"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("title").expect("enter title");
+    let text = error_text(
+        &machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect_err("0x33 outside the Game policy keeps the named stop"),
+    );
+    assert!(text.contains(&format!("pc 0x{option_site:x}")), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    assert!(
+        machine.take_entry_handoff().is_none(),
+        "no handoff is recorded for a refused body"
+    );
+}
+
+/// Anchor: consecutive `0x1d` lines advance one per confirm.
+///
+/// The display-message form waits for input (handler 0x44A825 → host command
+/// 3, 0x40F428); a confirm clears the wait and the next instruction executes in
+/// the same tick, which is the next line when the program carries a run of
+/// them. A frame with no input keeps the line and the pc
+/// (`SATD-bishop-game-scene`).
+#[test]
+fn bishop_bsxx_message_advance_steps_one_line_per_confirm() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    code.extend(message_line(0));
+    code.extend(message_line(1));
+    code.extend(message_line_with_speaker(2, 1));
+    let done = code.len();
+    code.extend(marker(2));
+    let labels = [
+        ("boot", 0),
+        ("scene", scene as u32),
+        ("done", done as u32),
+    ];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title", "speaker"],
+        &[],
+        &["line one", "line two", "line three"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("scene").expect("enter the message run");
+
+    // Line 1.
+    machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect("the first line displays");
+    assert!(machine.message_wait());
+    assert_eq!(machine.message().map(|line| line.index), Some(0));
+
+    // A held frame does not advance.
+    let pc = machine.pc();
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("a held line is a frame wait"),
+        VmYield::WaitUntil(host.now + 16)
+    );
+    assert_eq!(machine.pc(), pc);
+    assert!(machine.message_wait());
+
+    // One confirm per line, exactly one new line each.
+    for (expected, speaker) in [(1u32, None), (2, Some(1))] {
+        let before = host.commands.len();
+        machine
+            .step(
+                &mut host,
+                InputFrame {
+                    buttons_pressed: buttons::ENTER,
+                    ..Default::default()
+                },
+                100,
+            )
+            .expect("the confirm advances one line");
+        assert!(machine.message_wait(), "the next line waits again");
+        let line = machine.message().expect("a displayed line").clone();
+        assert_eq!(line.index, expected, "one confirm, one line");
+        assert_eq!(line.character, speaker);
+        if expected == 2 {
+            assert_eq!(
+                line.character_name.as_deref(),
+                Some("speaker"),
+                "the variant-1 line names its speaker from the descriptor 2/3 table"
+            );
+        }
+        assert_eq!(
+            line.translation_key(),
+            format!("bishop:bsxx.dat#msg:{expected}")
+        );
+        let drawn = host.commands[before..]
+            .iter()
+            .filter(|command| {
+                matches!(command, Command::PutVisual { id, .. } if *id == MESSAGE_VISUAL_ID)
+            })
+            .count();
+        assert_eq!(drawn, 1, "the advance publishes one line, not a batch");
+    }
+
+    // The confirm after the last line runs the following instruction.
+    machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+            100,
+        )
+        .expect("the run leaves the message family");
+    assert!(!machine.message_wait());
+    assert_eq!(machine.current_label(), Some(2), "the run reaches `done`");
+    assert!(machine.halted(), "the body ends at the code-block end");
+}
+
+/// The named negatives the title menu rests on: a body the label table does
+/// not carry has no measurement, and the machine's named entry seam names the
+/// same absence. `SATD-bishop-title-scene` on the body side,
+/// `SATD-bishop-subset-arrival` on the entry side.
+#[test]
+fn bishop_bsxx_absent_title_labels_fail_by_name() {
+    let mut code = marker(0);
+    code.push(0x0A);
+    let labels = [("boot", 0)];
+    let pack = build_program(b"3.3", &code, &labels);
+    let program = BsxProgram::open(&pack).expect("the fixture decodes");
+    for absent in ["config", "save", "backlog", "auto", "skip", "menu", "opening"] {
+        assert!(program.label_named(absent).is_none());
+        let text = error_text(
+            &program
+                .label_body(absent)
+                .expect_err("an absent label has no body"),
+        );
+        assert!(text.contains(&format!("has no label `{absent}`")), "{text}");
+        assert!(text.contains("SATD-bishop-title-scene"), "{text}");
+    }
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    for absent in ["config", "save", "backlog", "auto", "skip"] {
+        let text = error_text(
+            &machine
+                .enter(absent)
+                .expect_err("an absent label is not an entry"),
+        );
+        assert!(text.contains(&format!("has no entry label `{absent}`")), "{text}");
+        assert!(text.contains("SATD-bishop-subset-arrival"), "{text}");
+    }
+}
+
 // ---- 02.10h: the rewritten title menu --------------------------------------
 
 /// An uncompressed 32-bit `BSS-Graphics` frame filled with one pixel (stored
@@ -7264,6 +7680,111 @@ fn bishop_bsxx_retail_probe_title_path_reaches_the_first_message() {
     assert_eq!(lines, 1_941, "the measured path displayed {lines} lines");
     assert_eq!(menus, 2, "the measured path crossed {menus} select menus");
     assert!(steps > 100, "the walk crossed the opening body: {steps} steps");
+}
+
+/// Anchor (retail, read-only): confirming advances the measured message run one
+/// line per confirm.
+///
+/// The first `0x1d` in code order (0x37b35, message pool entry 0) opens a run of
+/// nine consecutive display-message sites — 0x37b35, 0x37b47, 0x37b4d,
+/// 0x37b53, 0x37b59, 0x37b6b, 0x37b7d, 0x37b8f, 0x37ba1 (pool entries 0–8) —
+/// then two `0x12` stages and `0x2c`. Each confirm clears the wait (handler
+/// 0x44A825 → host command 3, 0x40F428) and the next instruction executes in
+/// the same tick, so exactly one new line appears per confirm; the run then
+/// crosses the recorded no-ops and the frame waits to the next line at 0x37ca4
+/// (pool entry 9) (`SATD-bishop-game-scene`).
+#[test]
+fn bishop_bsxx_message_advance_walks_the_measured_run() {
+    let Some(root) = retail_game_root() else {
+        eprintln!(
+            "skip bishop_bsxx_message_advance_walks_the_measured_run: PC2A_BISHOP_GAME is unset \
+             (read-only retail run)"
+        );
+        return;
+    };
+    let boot = std::fs::read(root.join(BOOT_ARCHIVE)).expect("the retail boot volume reads");
+    let pack = std::fs::read(root.join(SCRIPT_PACK)).expect("the retail script pack reads");
+    let mut host = FixtureHost::new(&[(BOOT_ARCHIVE, boot), (SCRIPT_PACK, pack)]);
+    let mut machine = Machine::new(CLIENT, config()).expect("the synthetic config validates");
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the retail boot script runs");
+    let site = machine
+        .begin_declared_game_text()
+        .expect("the declared game text starts at the first 0x1d");
+    assert_eq!(site, 0x37b35, "the first display-message site in code order");
+
+    // The first line draws without input and waits.
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the first line displays");
+    assert!(machine.message_wait());
+    let measured = [
+        (0x37b35u32, 0u32),
+        (0x37b47, 1),
+        (0x37b4d, 2),
+        (0x37b53, 3),
+        (0x37b59, 4),
+        (0x37b6b, 5),
+        (0x37b7d, 6),
+        (0x37b8f, 7),
+        (0x37ba1, 8),
+    ];
+    for (step, (pc, index)) in measured.iter().enumerate() {
+        let line = machine.message().expect("a displayed line").clone();
+        assert_eq!(
+            (line.pc, line.index),
+            (*pc, *index),
+            "line {step} is the measured site and pool entry"
+        );
+        assert_eq!(line.translation_key(), format!("bishop:bsxx.dat#msg:{index}"));
+        assert!(!line.text.is_empty(), "the pool carries the line text");
+        assert!(machine.message_wait(), "each line waits for the player");
+        let before = host.commands.len();
+        machine
+            .step(
+                &mut host,
+                InputFrame {
+                    buttons_pressed: buttons::ENTER,
+                    ..Default::default()
+                },
+                100_000,
+            )
+            .expect("the confirm advances the run");
+        let drawn = host.commands[before..]
+            .iter()
+            .filter(|command| {
+                matches!(command, Command::PutVisual { id, .. } if *id == MESSAGE_VISUAL_ID)
+            })
+            .count();
+        assert_eq!(drawn, 1, "one confirm publishes exactly one line");
+    }
+
+    // The run leaves the message family: two `0x12` stages, the recorded `0x2c`
+    // no-op and the frame waits carry the flow to the next line at 0x37ca4.
+    let mut frames = 0usize;
+    while machine.message().map(|line| line.pc) != Some(0x37ca4) {
+        let input = if machine.message_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        machine
+            .step(&mut host, input, 100_000)
+            .expect("the flow continues to the next measured line");
+        host.now += 16;
+        frames += 1;
+        assert!(frames < 10_000, "the flow reaches the next display-message");
+    }
+    let line = machine.message().expect("the tenth line").clone();
+    assert_eq!(
+        (line.pc, line.index),
+        (0x37ca4, 9),
+        "the next line is pool entry 9 at 0x37ca4"
+    );
 }
 
 /// The `0x00` script-end form: the runtime handler 0x44A7CB re-initialises

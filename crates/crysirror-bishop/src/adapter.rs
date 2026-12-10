@@ -452,6 +452,18 @@ impl VmAdapter for BishopVm {
             },
             "scene_handoffs": scenes.handoffs().len(),
             "scene_diagnostics": scenes.diagnostics(),
+            // The delivery's title face, named with the body it was measured
+            // from: the retail `title` body carries no player surface, so the
+            // mode is the rewritten fallback (`SATD-bishop-title-scene`).
+            "title_menu": scenes.title_body().map(|body| serde_json::json!({
+                "mode": "rewritten-fallback",
+                "label": body.label,
+                "entry": body.entry,
+                "end": body.end,
+                "instructions": body.instructions,
+                "options": body.options,
+                "messages": body.messages,
+            })),
             "text_started": machine.text_started(),
             "game_execution": machine.game_execution(),
             "game_execution_notes": machine.execution_notes(),

@@ -627,7 +627,8 @@ The retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`; the
 `0x08 boot_end` guard; `0x1e(name[0] black, 1); 0x27(1, 5);
 0x1e(name[1] warning, 1); 0x27(26, 20); 0x35(0, 150); 0x1e(name[0], 1);
 0x27(1, 10)`. `boot_end` (0xeab) repeats `0x1e(black, 1); 0x27(0, 0)`, and
-`title` (0xefa) is three movs plus `0x37(name[2] title)`. Cross-reference: the
+`title` (0xefa) resets three script variables, stages name 2 `title` and ends on
+`0x37` (§The title body census). Cross-reference: the
 `black` argument resolves to the `eyecatch_black.txt` timeline in `define.bsa`
 (fps 29.97, frames 0–150, opacity 0 → 100), which is where the boot body's
 `150` also appears — the declared mapping acts on that pointer: `0x35(0,150)`
@@ -637,13 +638,14 @@ waits the same 150 frames on the mounted track's clock.
 
 The `0x37` engine effect is unreadable, so the four entry-body sites hand off
 to the adapter-owned scene manager under a **declared rewrite**
-(`SATD-bishop-entry-rewrite`): the handoff key is the machine's current label
-name, the staged name operand is recorded but does not drive the transition,
-and nothing here is an observed engine behaviour.
+(`SATD-bishop-entry-rewrite`): the handoff key is the **staged name operand**
+(command 28 at 0x40E489 reads `arg1`; Fetch handler 0x44AA64 only advances the
+pc by one), the containing label gates which sites are entry bodies, and nothing
+here is an observed engine behaviour.
 
 | Entry-body site | Site shape | Scene-manager action |
 | --- | --- | --- |
-| `title`@0xf47 | last instruction of the body; next is the `opening` marker | the machine suspends at the site (pc does not advance, suspended steps are frame waits) and the scene becomes `title` |
+| `title`@0xf47 | last instruction of the body; next is the `opening` marker | the body is measured first (its `0x33`/`0x1d` counts, §The title body census); a body carrying either stops the handoff by name, otherwise the machine suspends at the site (pc does not advance, suspended steps are frame waits) and the scene becomes `title` |
 | `opening`@0x118f | followed by `0x03 goto prologue(17)` | named skip; the machine advances past the one-byte command and continues |
 | `staffroll`@0x2555 | last instruction of the body | named `Open`; the machine stays suspended |
 | `map_main`@0x514a | followed by an 18-byte operator and a branch | named `Open`; the machine stays suspended |
@@ -652,30 +654,83 @@ The other 22 `0x37` sites (expression strings in `eyecatch_*` blocks) keep
 the named stop. The seams are `entry::{EntryKind, EntryHandoff, Scene,
 SceneManager}` and `Machine::{take_entry_handoff, suspended,
 advance_past_handoff}`; the scene state machine is `Boot → Title → Game →
-Blocked { message }`. 开始 (the title menu's start item) enters the game at
-`Machine::enter("prologue")`: `opening` ends in `0x03 goto prologue(17)` and
-`prologue` runs implemented operations up to `0x03 goto main(18)`, whose first
-`0x1B` runs the declared timer inside the Game-scene execution policy
-(§Rewritten game-scene execution below) and keeps the
-`SATD-bishop-bsx-semantics` named stop outside it. The entry-rewrite state
-machine is an engine-entry controller, not a script unit: it adds no
-`LoadExScript` registry entry and changes neither the boot chain nor
+Blocked { message }`. 开始 (the title menu's start item) resumes the recorded
+continuation 0xf48 — the `opening` body — which stages `black`, waits twice,
+calls `init_variable`/`init_position`, reaches its own `0x37 op` movie site (a
+named skip) and ends in `0x03 goto prologue(17)`. `prologue` runs implemented
+operations up to `0x03 goto main(18)`, whose first `0x1B` runs the declared
+timer inside the Game-scene execution policy (§Rewritten game-scene execution
+below) and keeps the `SATD-bishop-bsx-semantics` named stop outside it. The
+entry-rewrite state machine is an engine-entry controller, not a script unit: it
+adds no `LoadExScript` registry entry and changes neither the boot chain nor
 `units()`.
+
+### The title body census (02.10i)
+
+Read-only census of the retail `data/bsxx.dat` (4,573,162 B, SHA-256
+`2693ce50…`) through the crate's decoder; `code` offsets index the code block
+(`@0x2C` = 0x100, so file offset = code + 0x100).
+
+**The `title` body.** Label id 4, name `title`, entry code 0xefa (file 0xffa);
+the body runs to the next label entry, `opening` (id 5) at 0xf48, so it is six
+instructions and 78 bytes:
+
+| Code | File | Instruction | Operand |
+| --- | --- | --- | --- |
+| 0xefa | 0xffa | `0x38` marker | label 4 |
+| 0xeff | 0xfff | `0x12` mov | script variable 161 `#museum_cg_rate` ← 0 |
+| 0xf11 | 0x1011 | `0x12` mov | script variable 162 `#museum_st_rate` ← 0 |
+| 0xf23 | 0x1023 | `0x12` mov | script variable 0 `#day` ← −1 (the new-game sentinel) |
+| 0xf35 | 0x1035 | `0x12` mov | argument register 1 ← descriptor 2/3 name 2 `title` |
+| 0xf47 | 0x1047 | `0x37` | one byte; the entry command |
+
+**The body draws nothing and presents no menu.** It carries zero `0x33`
+select-option sites, zero `0x34` select-end sites and zero `0x1d`
+display-message sites, so no title item, caption or line is script-provided.
+The title UI is the engine's: command 28 (0x40E489) hands the staged name
+`title` and the post-site pc 0xf48 to the named dispatcher, and the `title`
+entry runs 0x417680, which is inside the packed image and not readable. The
+same census over the whole program: 86 `0x33` sites and 43 `0x34` sites, and
+every one of the 86 sits inside one of 43 story `*_select` bodies (two options
+each; the first is `L00_001_select`, id 7 at 0x39bed, sites 0x39c16/0x39c47,
+slots 0/1, values 1/2, message-pool entries 271/272) — none in `title`. The
+2,010-entry label table names no `config`, `save`, `backlog`, `auto`, `skip` or
+`menu` label, so no title item could `0x03` into one.
+
+**What that settles.** The delivery runs the adapter's rewritten title menu
+(§next) **as the documented fallback**, and that mode is recorded, not assumed:
+[`entry::SceneManager::on_handoff`](../../crates/crysirror-bishop/src/entry.rs)
+measures the body through
+[`script::BsxProgram::label_body`](../../crates/crysirror-bishop/src/script.rs)
+first and refuses a body that carries a `0x33`/`0x1d` site of its own by name,
+so a copy whose title had a script surface is never drawn over. The true-VM
+half of the title is the body itself: the three resets and the `0x37` run
+through the machine on the boot chain (`boot` → `boot_end` 0xeab–0xefa falls
+through into the `title` marker), and 開始 resumes the measured continuation
+0xf48 (`opening`). Re-run: `PC2A_BISHOP_GAME=<installed copy> cargo test -p
+crysirror-bishop --release --test vm bishop_bsxx_title_menu` re-derives every
+row above, and
+`bishop_bsxx_title_menu_script_surface_stops_by_name` pins the refusal.
 
 ### Rewritten title scene (02.10h)
 
-**rewritten title scene — not a restoration.** The retail title UI's layout,
-order, wording, input and behaviour all sit in the unreadable engine (the
-title/opening start functions are not locatable in readable code sections), so
-the title scene below is defined by this adapter, not reconstructed
-(`SATD-bishop-title-scene`). What the shipped data supports:
+**rewritten title scene — not a restoration, and the delivery's documented
+fallback.** The retail `title` body carries no player surface (§The title body
+census: zero `0x33`/`0x34`/`0x1d` sites), so no title menu can come from the
+script, and the retail title UI's layout, order, wording, input and behaviour
+all sit in the unreadable engine (the title/opening start functions are not
+locatable in readable code sections), so the title scene below is defined by
+this adapter, not reconstructed (`SATD-bishop-title-scene`). The delivery's
+mode is recorded beside the body it was measured from
+(`adapter::diagnostics().title_menu = {"mode": "rewritten-fallback", …}`). What
+the shipped data supports:
 
 | Item | Asset (`Graphics.bsa`) | Caption (adapter string table) | Behaviour | State |
 | --- | --- | --- | --- | --- |
-| 1 | `system/title/title_menu_start.bsg` | 开始 | `SceneManager::start_game` → Game scene at `prologue` | implemented |
+| 1 | `system/title/title_menu_start.bsg` | 开始 | `SceneManager::start_game` resumes the measured continuation 0xf48 (`opening`) and switches to the Game scene | implemented |
 | 2 | `system/title/title_menu_load.bsg` | 读取 | lists the first rewritten save slot, a second confirm loads it into the Game scene; no save is a named diagnostic. **rewritten save — not a restoration** (§Rewritten save, `SATD-bishop-save`) | implemented |
-| 3 | `system/title/title_menu_config.bsg` | 设置 | named diagnostic (engine config UI unreadable) | disabled |
-| 4 | `system/title/title_menu_museum.bsg` | 博物馆 | named diagnostic (museum engine undecoded) | disabled |
+| 3 | `system/title/title_menu_config.bsg` | 设置 | named diagnostic: the body has no option site and the label table names no `config` label | disabled |
+| 4 | `system/title/title_menu_museum.bsg` | 博物馆 | named diagnostic: the script keeps museum counters only (`#museum_cg_rate`/`#museum_st_rate`) and the museum engine is undecoded | disabled |
 | 5 | `system/title/title_menu_opening.bsg` | 开场 | named diagnostic (`data/movie/op.mpg` exists, the playback mapping is not landed) | disabled |
 | 6 | `system/title/title_menu_quit.bsg` | 退出 | named diagnostic (session close belongs to the host) | disabled |
 
@@ -693,7 +748,8 @@ unreadable, so the mapping is the adapter's own: directions move the cursor
 cyclically, confirm activates, cancel resets the cursor and clears the
 diagnostic line. `title_hit.bsg` hit semantics are not established ⚠️, so the
 pointer is not consumed and the button bitmaps are item-set evidence only. 开始
-switches to the Game scene: the machine runs `prologue` under the Game-scene
+switches to the Game scene: the machine resumes the `opening` body, follows its
+`0x03 goto prologue(17)` and runs `prologue`/`main` under the Game-scene
 execution policy (below), and an operator outside the execution table becomes a
 visible `Blocked` diagnostic drawn through the shared text surface and kept in
 `diagnostics` — the session stays alive, and confirming a stop opens the

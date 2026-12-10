@@ -586,12 +586,24 @@ entry bodies execute natively.
 
 **Scope.** [`title_scene`](src/title_scene.rs): the six-item title menu, its
 drawing/input, and the Game-scene start (`SceneManager::start_game`,
-`note_game_stop` in [`entry`](src/entry.rs)).
+`note_game_stop` in [`entry`](src/entry.rs)), plus the title-body measurement
+that decides the delivery's mode
+([`script::BsxProgram::label_body`](src/script.rs),
+[`entry::SceneManager::title_body`](src/entry.rs)).
 
 **Evidence and the declared rewrite.** The retail title UI's layout, order,
 wording, input and behaviour are in the unreadable engine (design §02.10.8:
 the title/opening start functions are not locatable in readable code
-sections), so **the title scene is rewritten — not a restoration**. What the
+sections), so **the title scene is rewritten — not a restoration**. The `title`
+body is measured (label 4, code 0xefa–0xf48: the marker, the three variable
+resets `#museum_cg_rate`/`#museum_st_rate` ← 0 and `#day` ← −1, the `title` name
+stage and the `0x37`) and carries no `0x33` select option, no `0x34` select end
+and no `0x1d` line, so no title item is script-provided; the 86 `0x33` sites of
+the program all sit in 43 story `*_select` bodies and the 2,010-entry label
+table names no `config`/`save`/`backlog`/`auto`/`skip`/`menu` label. That
+measurement is what makes this menu the **documented fallback**, and a title
+body that did carry a `0x33`/`0x1d` site stops by name at the handoff instead of
+being drawn over (⊘ silent mask). What the
 shipped data supports: the six `system/title/title_menu_*.bsg` entries are in
 the `Graphics.bsa` index in the menu's order (10,894–14,923 B each; the
 `define.bsa` 37 entries are layout/anim/eyecatch text with no images, so the
@@ -620,7 +632,9 @@ exposes no ranged reader to adapters) once per title prepare.
 screenshot comparison is a valid restoration measure (owner ruling
 2026-12-08, option (b)). 读取 is implemented against the adapter's rewritten
 save store (design §02.10.10, `SATD-bishop-save`); configuration, museum,
-opening movie and quit stay named unreachable in the menu. Cross-scene
+opening movie and quit stay named unreachable in the menu, each naming the
+measured absence (no `config` label, museum counters only, `op.mpg` unmapped,
+host-owned close). Cross-scene
 gameplay is not claimed: `main`'s `0x1B`@0x121c is the Game scene's first named
 stop (`SATD-bishop-bsx-semantics`), and the first display line is the declared
 game-text start of `SATD-bishop-game-scene`, not a flow the retail engine was
