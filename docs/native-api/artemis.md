@@ -599,7 +599,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `lyprop` | 0x168e50 | Handled: property sheet stored, `alpha` reaches the sprite tint |
 | `lytweendel` | 0x16eb50 | Handled: removes the `lytween` records of one layer id; the property keeps its last sampled value |
 | `reset` | 0x15afe0 | Open: no attribute; three engine resets (0x14dcb0 reloads `ini.Boot`, `[engine+0x74]` 0x1cd3c0(0, 1), `[engine+0x64]` vtable +0x1c) whose ownership is not isolated |
-| `return` | 0x157df0 | Handled |
+| `return` | 0x157df0 | Handled: pops one frame; a pop off an empty stack (`0x155c40`, `[engine+0xb78] == 0`) takes the handler's status-14 exit arm. Only `call` pushes a frame (`0x144ba0` → `0x17eb20`), `jump` (`0x144a30`) does not, so the title's config return halts here (SATD-artemis-script-stop-resume, `docs/validation/artemis-title-interaction.md` §19) |
 | `seplay` | 0x175280 | Handled: `id`/`skippable` recorded (no shared SE registry); `file`/`loop`/`gain` reach the shared mixer |
 | `sestop` | 0x175fb0 | Handled: `id` recorded, `time` becomes the stop fade |
 | `sstop` | 0x174320 | Handled: `time` becomes the stop fade |

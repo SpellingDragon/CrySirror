@@ -8035,3 +8035,181 @@ fn artemis_param_key_presses_the_save_action_on_the_retail_adv() {
         "SHIFT did not press VK_F8's `adv LOAD` through `param.key`"
     );
 }
+
+/// Gated: the title's config button opens the retail configuration surface.
+///
+/// `bt_config` is `706,628 160x67` (`system/csv_android.tbl:589`, layer
+/// `500.bt.4.0`); (786,661) sits inside it and inside no other registered
+/// button. The wrapper's `lyevent` records reach `btn_clickex`/`btn_click`
+/// (`system/ui/button.lua:155-198`) and `title_click`'s switch runs
+/// `se_ok(); adv_config()` (`system/ui/title.lua:136`), i.e. `open_ui('conf')`
+/// (`system/adv/adv.lua:159`): it writes `scr.uifunc = "conf"`
+/// (`adv.lua:60-102`), pushes the `ui` function stack and jumps to
+/// `system/script.asb` `popfunc02`, whose `fn.pop` calls run `conf_init`.
+/// `conf_init` sets `conf.dummy = 100`, `config_page` builds `csv.ui_config1`
+/// through `csvbtn3("conf", "500", …)` and stores `gscr.conf.page = 1`
+/// (`system/ui/config.lua:15-32,150-163`).
+///
+/// Named Open (measured 2026-12-10): the same `fn.pop` queues
+/// `[return]` + `[stop]` once the stack empties (`system/adv/system.lua:460-476`),
+/// and the cross-file `jump` that `fn.push` performs replaces the only script
+/// frame, so the `[return]` pops an empty stack — the native arm
+/// (`0x157df0` → `0x155c40`, count 0) that writes status 14 and stops the
+/// engine. The adapter mirrors that as `VmYield::Halted` at `popfunc01`, so
+/// the conf surface is drawn and its page-1 buttons registered, but the
+/// session ends where retail returns to the title. Native evidence that the
+/// jump cannot restore a frame: `jump` seeks through `0x144a30`, while the
+/// only frame push (`0x17eb20`) is called from the `call` helper `0x144ba0`.
+#[test]
+fn artemis_title_config_button_opens_the_conf_screen() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("artemis_title_config_button_opens_the_conf_screen: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = ticking_host(64);
+    let mut stop = String::new();
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(yielded) => {
+                stop = stop_state(&machine, yielded).to_string();
+                break;
+            }
+            Err(error) => {
+                stop = format!("error:{}", format!("{error:#}").lines().next().unwrap_or(""));
+                break;
+            }
+        }
+    }
+    let (label, _) = machine.position();
+    assert_eq!((label, stop.as_str()), ("title1_next2", "halted"));
+    assert_eq!(text_path(&machine, "scr.uifunc"), "ttl1");
+    assert!(
+        matches!(machine.global_path("titlepage"), crysirror_lua::Value::Nil),
+        "the title entered with a page already chosen"
+    );
+    assert!(
+        machine.layer_properties("500.sy.2").is_none(),
+        "the conf page existed before the config button was pressed"
+    );
+
+    let mut hover = crysirror_core::service::InputFrame::default();
+    hover.pointer_x = 786;
+    hover.pointer_y = 661;
+    machine
+        .step(&mut host, hover, 4096)
+        .expect("the hover step");
+    assert_eq!(
+        machine.hovered_layer(),
+        Some("500.bt.4.0"),
+        "the config hover did not land on the `bt_config` layer"
+    );
+
+    let mut press = hover;
+    press.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    press.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    let clicked = machine.step(&mut host, press, 4096);
+    assert!(
+        clicked.is_ok(),
+        "the config press failed: {:#}",
+        clicked.err().map(|error| format!("{error:#}")).unwrap_or_default()
+    );
+    assert_eq!(text(&machine, "titlepage"), "bt_config");
+    assert_eq!(
+        text_path(&machine, "scr.uifunc"),
+        "conf",
+        "the press did not run `adv_config` -> `open_ui('conf')`"
+    );
+    assert!(
+        matches!(machine.global_path("flg.ui"), crysirror_lua::Value::Table(_)),
+        "`open_ui` left the ui flag unset"
+    );
+    let (label, _) = machine.position();
+    assert!(
+        label.starts_with("popfunc"),
+        "the press did not enter the `fn.push` jump: {label}"
+    );
+
+    // The queued `fn.pop` calls run `conf_init`/`config_page` on the next
+    // tick; that tick is also where the Open's `[return]` lands (see the doc
+    // comment), so the surface is read after it rather than asserting its
+    // yield.
+    let _ = machine.step(&mut host, hover, 4096);
+    assert!(
+        matches!(machine.global_path("gscr.conf.page"), crysirror_lua::Value::Num(page) if page == 1.0),
+        "`config_page` never stored the page: {:?}",
+        machine.global_path("gscr.conf.page")
+    );
+    assert!(
+        matches!(machine.global_path("conf.dummy"), crysirror_lua::Value::Num(dummy) if dummy == 100.0),
+        "`conf_init` never ran: {:?}",
+        machine.global_path("conf.dummy")
+    );
+    // `csv.ui_config1` page-1 rows: `sy.1`..`sy.9` on the `500` group; the
+    // `obj` row `page1` has no slices, the `btn` rows have their `.0` child.
+    for id in ["500.sy.1.0", "500.sy.2", "500.sy.9.0"] {
+        assert!(
+            machine.layer_properties(id).is_some(),
+            "the conf page row `{id}` was not built: {:?}",
+            diagnostics(&machine)
+        );
+    }
+    for id in ["500.sy.1.0", "500.sy.3.0", "500.sy.9.0"] {
+        assert!(
+            machine
+                .layer_events()
+                .contains_key(&(host_map::NativeEvent::Click, id.to_string())),
+            "the conf button `{id}` registered no click handler"
+        );
+    }
+}
+
+/// Gated: a press outside the config button reaches no handler, so no conf
+/// surface is built and the title page stays unset.
+#[test]
+fn artemis_title_config_press_outside_opens_no_conf() {
+    let Ok(root) = std::env::var("ARTEMIS_CENSUS_GAME") else {
+        eprintln!("artemis_title_config_press_outside_opens_no_conf: ARTEMIS_CENSUS_GAME is unset");
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let pack = mount(&root).expect("the four volumes mount");
+    let mut machine = Machine::boot(CLIENT, pack).expect("`system.ini` selects the boot script");
+    let mut host = ticking_host(64);
+    for _ in 0..512 {
+        match machine.step(&mut host, Default::default(), 4096) {
+            Ok(VmYield::WaitUntil(_)) => {}
+            Ok(_) => break,
+            Err(error) => panic!("the retail boot failed: {error:#}"),
+        }
+    }
+    let (label, _) = machine.position();
+    assert_eq!(label, "title1_next2");
+
+    let mut outside = crysirror_core::service::InputFrame::default();
+    outside.pointer_x = 100;
+    outside.pointer_y = 300;
+    outside.buttons_down = crysirror_core::service::buttons::MOUSE_LEFT;
+    outside.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    let missed = machine.step(&mut host, outside, 4096).expect("the outside press");
+    assert_eq!(missed, VmYield::WaitForInput);
+    assert!(
+        matches!(machine.global_path("titlepage"), crysirror_lua::Value::Nil),
+        "a press outside every title button chose a page"
+    );
+    assert_eq!(text_path(&machine, "scr.uifunc"), "ttl1");
+    assert!(
+        machine.layer_properties("500.sy.2").is_none(),
+        "a press outside every title button built the conf page"
+    );
+    assert!(
+        !machine
+            .layer_events()
+            .keys()
+            .any(|(_, id)| id.starts_with("500.sy")),
+        "a press outside every title button registered a conf button"
+    );
+}

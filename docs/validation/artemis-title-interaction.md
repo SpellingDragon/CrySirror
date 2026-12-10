@@ -1098,3 +1098,50 @@ title_click_sprites=86
 **剩余**：`overrideKey` 的其它 status 值（`0x21` 之外的位组合）与
 `flg.exclick` 的完整生命周期未逐一钉；`SATD-artemis-input-keys` 仍为该面的
 登记项。
+
+## 19. 落地记录（config 批，2026-12-10）
+
+**行为：标题的 config 按钮打开 conf 面。** `bt_config` 行
+`706,628 160x67`（`system/csv_android.tbl:589`，层 `500.bt.4.0`），
+(786,661) 在其内且不在其它已注册按钮内。这条链是本批在零售数据上测得的：
+
+| 步 | 观测 |
+| --- | --- |
+| 悬停 (786,661) | `hovered_layer = 500.bt.4.0` |
+| 按下 | `titlepage = "bt_config"`；`scr.uifunc = "conf"`；`flg.ui` 为表；位置离开 `title1_next2` 进入 `script.asb` 的 `popfunc02` |
+| 下一 tick | `conf_init` 跑完：`conf.dummy = 100`、`gscr.conf.page = 1`，`csv.ui_config1` 第 1 页行建成（`500.sy.1.0`、`500.sy.2`、`500.sy.9.0`），`click/rollover/rollout` 事件注册；`sysvo("open_config")` 的 SE 挂起 |
+| 同一 tick 末 | 位置 `popfunc01:94`，`VmYield::Halted`（空帧栈的 `[return]`，见下） |
+
+数据是否在本 copy：是。`system/ui/config.lua` 在包内（27 KB），
+`csv.ui_config1` 第 1 页 25 行齐全（`conf/bg01`、`conf/back`、`conf/sys`、
+`conf/effect`、`conf/btn01`…），`pa/ui/title/config.png` 也在包内；第 1 页
+九个 `500.sy.*` 层与各自的 `lyevent` 记录是本批的锚点。
+
+脚本链：`title_click` 的 `bt_config` 分支 `se_ok() adv_config()`
+（`system/ui/title.lua:136`）→ `adv_config` 是 `sysvo("open_config")
+open_ui('conf')`（`system/adv/adv.lua:159`）→ `open_ui` 写
+`scr.uifunc`、`setonpush_ui()`、`fn.push("ui", exec)`
+（`system/adv/adv.lua:60-102`）→ `fn.push` 跳到
+`system/script.asb` 的 `popfunc02`（`system/adv/system.lua:442-458`）→
+`fn.pop` 依次跑 `msg_hide` 与 `conf_init`（`:460-476`）→
+`conf_init` 置 `conf.dummy`、`config_page` 建 `csv.ui_config1`
+（`system/ui/config.lua:15-32,150-163`）。
+
+**命名 Open：跨文件 `jump` 之后 `[return]` 的恢复帧。** `fn.pop` 在栈空时
+`tag{"return", eq=1}` 再 `stop2()`（`system/adv/system.lua:469-473`）；原生
+`return` 处理器 `0x157df0` 先调弹栈助手 `0x155c40`，栈计数
+`[engine+0xb78] == 0` 时回 al=1，处理器随即写状态 14（`0x157e3f`）并走
+`exit` 的停机路径。而本端口里 `fn.push` 的跨文件 `jump` 替换掉唯一脚本帧
+（`jump` 走 `0x144a30`，只做容器/标签定位），于是排队的 `return` 弹空栈：
+空栈臂与原生一致，结果为 `VmYield::Halted`。原生没有第三条路可补这一帧：
+`.text` 里对帧栈 `push_back`（`0x17eb20`）的调用点只有 `call` helper
+`0x144ba0`（`0x157d1f`）与 `0x1cf561`，`jump` 不 push。零售在 `fn.pop`
+之后要回到标题，说明引擎在标题执行期间仍持有一个可恢复的调用帧（启动时
+压入的基帧或 `[calllua]` 的保留帧，二者都未在本端口建立）。该帧缺失，
+所以 conf 面目前已"画出并注册"，会话在其出现后终止。未改写标题脚本；
+`SATD-artemis-script-stop-resume` 登记此 Open。
+
+**实现**：`Machine::global_path`（点路径读 `scr`/`flg`/`gscr` 单元，供
+gated 探针命名打开的面）。测试（均 gated）：
+`artemis_title_config_button_opens_the_conf_screen`、
+`artemis_title_config_press_outside_opens_no_conf`。

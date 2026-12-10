@@ -910,6 +910,23 @@ therefore resumes on the cursor move a jump performs
 (`docs/validation/artemis-title-interaction.md` §9 ❓1, §10.5): a `jump` that
 arrives while the stream is halted clears the halt and writes status 0.
 
+**Update 2026-12-10 (the title's config return).** The `[return]` a `fn.pop`
+queues when its Lua stack empties (`system/adv/system.lua:469-473`) has no
+frame to restore after `open_ui`'s cross-file `jump`: `jump` seeks through
+`0x144a30` (container/label resolution only), while the sole frame
+`push_back` (`0x17eb20`) is called from the `call` helper `0x144ba0`
+(`0x157d1f`) and `0x1cf561` — so a jump never pushes. The native `return`
+handler `0x157df0` first calls the pop helper `0x155c40`, which answers al=1
+when `[engine+0xb78] == 0`; the handler then writes status 14 (`0x157e3f`)
+into the same engine-stop path as `exit` (`0x157f40`). The retail title still
+returns to itself after the config screen, so the engine holds a recoverable
+caller frame for the title span (a boot-time base frame or a `[calllua]`
+reserved frame); neither is established here. The adapter mirrors the native
+empty-stack arm with `VmYield::Halted`, so the conf surface is drawn and its
+page-1 buttons registered, then the session ends — named Open, evidence in
+`docs/validation/artemis-title-interaction.md` §19 and the gated
+`artemis_title_config_button_opens_the_conf_screen`.
+
 **Remaining work.** Locate the native resume writer — the input pump that
 delivers a registered handler is the remaining candidate — and replace this
 model with its cell write and its ordering against the handler call.
