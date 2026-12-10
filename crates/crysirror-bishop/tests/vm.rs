@@ -4858,8 +4858,8 @@ fn bishop_message_line_reaches_shared_text() {
     let first = code.len();
     code.extend(message_line(0));
     code.extend(message_line_with_speaker(1, 1));
-    // 02.10.9: #time = 1 written, the timer form advances it, then the
-    // outside-table control byte 0x00 keeps the named stop.
+    // 02.10.9: #time = 1 written, the timer form advances it; 02.12: the 0x00
+    // script-end form records the end of the `scene` body and halts.
     code.extend(mov18(3, 1, 0, 1));
     code.extend(unary12(0x1B, 3, 1, 1));
     code.push(0x00);
@@ -4972,9 +4972,11 @@ fn bishop_message_line_reaches_shared_text() {
     assert_eq!(line.translation_key(), "bishop:bsxx.dat#msg:1");
 
     // A direction advances too; the next instructions are the timer form
-    // (which advances #time to 2 under the execution policy) and the
-    // outside-table control byte 0x00, which keeps its named stop.
-    let error = machine
+    // (which advances #time to 2 under the execution policy) and the 0x00
+    // script-end form. Refrozen by 02.12: the runtime handler 0x44A7CB /
+    // 0x449F80 / 0x40E4E3 decodes 0x00, so the assertion moves from "0x00
+    // refused" to "0x00 records the end and halts".
+    let yielded = machine
         .step(
             &mut host,
             InputFrame {
@@ -4983,8 +4985,8 @@ fn bishop_message_line_reaches_shared_text() {
             },
             100,
         )
-        .expect_err("the outside-table control byte keeps its named stop");
-    let text = format!("{error:#}");
+        .expect("the script-end form executes");
+    assert_eq!(yielded, VmYield::Halted);
     assert_eq!(
         machine.script_variable(1),
         Some(ScriptValue::Integer(2)),
@@ -4998,9 +5000,24 @@ fn bishop_message_line_reaches_shared_text() {
         "{:?}",
         machine.execution_notes()
     );
-    assert!(text.contains("opcode 0x00"), "{text}");
-    assert!(text.contains("control form"), "{text}");
-    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    let end = machine.script_end().expect("the script end is recorded");
+    assert_eq!(end.label, "scene");
+    assert_eq!(end.pc as usize, machine.pc(), "the end leaves the pc on its byte");
+    assert!(machine.halted());
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("script end") && note.contains("0x44a7cb")),
+        "{:?}",
+        machine.execution_notes()
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("a halted stream stays halted"),
+        VmYield::Halted
+    );
 }
 
 /// Anchor: the Game scene's first line reaches the shared text surface.
@@ -5860,8 +5877,8 @@ fn bishop_game_execution_division_edges_fail_by_name() {
 }
 
 
-/// Anchor (α⁻, 02.10.9): the executed table is a closed set. The `0x00`
-/// control byte, a conditional jump over an unwritten `temp[0]`, a `0x33`
+/// Anchor (α⁻, 02.10.9): the executed table is a closed set. The `0x39` stub
+/// host command, a conditional jump over an unwritten `temp[0]`, a `0x33`
 /// site whose staged argument movs are absent and — with the policy off — the
 /// `0x1B` itself stay named refusals;
 /// the forms the 02.10.9 definition refused (`0x1C` step-down) execute now
@@ -5873,11 +5890,17 @@ fn bishop_game_execution_division_edges_fail_by_name() {
 /// the jump as a read of `temp[0]` (0x44A10C/0x44A11A), so the refusal set
 /// shrank to the forms the runtime table does not cover, and the jump's
 /// refusal now names the unwritten cell.
+///
+/// Refrozen 2026-12-10 (02.12): `0x00` left the refusal set. Its handler is
+/// decoded (0x44A7CB → 0x449F80 re-initialisation → host command 0 / 0x40E4E3
+/// scene callback), so the first case now pins a form that is still outside
+/// the table in both policies — the `0x39` stub host command.
 #[test]
 fn bishop_game_execution_unknown_operator_fails_by_name() {
-    // The control byte 0x00 is outside the table even inside the policy.
+    // The 0x39 stub host command is outside the executed table inside the
+    // policy too (it has no sample site, so the rewrite keeps the refusal).
     let mut code = marker(0);
-    code.push(0x00);
+    code.push(0x39);
     let pack = build_program(b"3.3", &code, &[("boot", 0)]);
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
     machine
@@ -5889,9 +5912,10 @@ fn bishop_game_execution_unknown_operator_fails_by_name() {
     let text = error_text(
         &machine
             .step(&mut host, InputFrame::default(), 10)
-            .expect_err("0x00 stays refused"),
+            .expect_err("0x39 stays refused"),
     );
-    assert!(text.contains("opcode 0x00"), "{text}");
+    assert!(text.contains("opcode 0x39"), "{text}");
+    assert!(text.contains("stub host command"), "{text}");
     assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
 
     // A conditional jump reads temp[0]; with no executed writer the cell is
@@ -6452,6 +6476,483 @@ fn bishop_retail_game_flow_crosses_a_scene() {
         machine.execution_notes().len(),
         stop.as_deref().unwrap_or("<none>")
     );
+}
+
+/// The installed copy the read-only retail probes may read.
+///
+/// `PC2A_BISHOP_GAME` is the gate the OpenSpec 02.12 leaf names; the earlier
+/// validation notes carry `BISHOP_CENSUS_GAME` for the same directory, so both
+/// names reach the same copy and neither is guessed. A probe skips (named in
+/// its skip line) when neither is set; the game root is never written.
+fn retail_game_root() -> Option<std::path::PathBuf> {
+    ["PC2A_BISHOP_GAME", "BISHOP_CENSUS_GAME"]
+        .iter()
+        .find_map(|name| std::env::var_os(name))
+        .map(std::path::PathBuf::from)
+}
+
+/// The instruction bytes of one decoded instruction, hex, as the file carries
+/// them (`pc` is a code-block offset and `code_offset()` the block's file
+/// offset).
+fn instruction_bytes(program: &BsxProgram, offset: u32) -> String {
+    let instruction = program
+        .instruction_at(offset)
+        .unwrap_or_else(|| panic!("0x{offset:x} is not an instruction boundary"));
+    let start = offset as usize;
+    let end = (start + instruction.length as usize).min(program.code().len());
+    program.code()[start..end]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The label whose body contains `offset`, as `name(entry=0x..)` for the
+/// probe record.
+fn label_around(program: &BsxProgram, offset: u32) -> String {
+    program
+        .label_at(offset)
+        .map(|label| format!("{}(entry=0x{:x})", label.name, label.code_offset))
+        .unwrap_or_else(|| "<no label>".to_string())
+}
+
+/// The command context around one site: the four instructions before it and
+/// the two after, as `0xoffset:0xop`. The compact commands are the ones that
+/// consume the `0x12` argument-register run, so the run shows up here.
+fn instruction_context(program: &BsxProgram, offset: u32) -> String {
+    let instructions = program.instructions();
+    let index = instructions.partition_point(|candidate| candidate.offset < offset);
+    let start = index.saturating_sub(4);
+    let end = (index + 2).min(instructions.len());
+    instructions[start..end]
+        .iter()
+        .map(|candidate| {
+            format!(
+                "{}{}",
+                if candidate.offset == offset { "*" } else { "" },
+                format_args!("0x{:x}:0x{:02x}", candidate.offset, candidate.op)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 02.12 probe: walk the retail scenario from `prologue` under the Game-scene
+/// execution policy until the first refused instruction, then print that site
+/// with its exact code-block offset, file offset, opcode byte, operand bytes,
+/// label and the command context around it. Read-only: `PC2A_BISHOP_GAME`
+/// (or the older `BISHOP_CENSUS_GAME` name) points at the installed copy and
+/// the copy is never written. A stop the probe cannot cross is the evidence
+/// this test lands; the asserted stop is the one the leaf pins by name.
+#[test]
+fn bishop_bsxx_retail_probe_names_the_next_stop() {
+    let Some(game) = retail_game_root() else {
+        eprintln!(
+            "skip bishop_bsxx_retail_probe_names_the_next_stop: PC2A_BISHOP_GAME is unset (read-only retail run)"
+        );
+        return;
+    };
+    let boot = std::fs::read(game.join(BOOT_ARCHIVE)).expect("the retail boot volume reads");
+    let pack = std::fs::read(game.join(SCRIPT_PACK)).expect("the retail script pack reads");
+    let mut host = FixtureHost::new(&[(BOOT_ARCHIVE, boot), (SCRIPT_PACK, pack)]);
+    let mut machine = Machine::new(CLIENT, config()).expect("the synthetic config validates");
+
+    let mut boot_steps = 0;
+    while !machine.suspended() {
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the retail boot chain runs");
+        host.now += 16;
+        boot_steps += 1;
+        assert!(boot_steps < 2_000, "the retail boot did not reach the title handoff");
+    }
+    let _ = machine.take_entry_handoff();
+    machine.enter("prologue").expect("prologue resolves by name");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+
+    let limit = 120_000;
+    let mut stop: Option<String> = None;
+    let mut lines = 0usize;
+    let mut last_line = None;
+    let mut menus = 0usize;
+    let mut in_menu = false;
+    let mut steps = 0usize;
+    for step in 0..limit {
+        steps = step + 1;
+        let input = if machine.message_wait() || machine.choice_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        if let Err(error) = machine.step(&mut host, input, 100_000) {
+            stop = Some(format!("{error:#}"));
+            break;
+        }
+        host.now += 16;
+        if machine.halted() {
+            break;
+        }
+        if let Some(line) = machine.message() {
+            if last_line != Some(line.pc) {
+                last_line = Some(line.pc);
+                lines += 1;
+            }
+        }
+        if machine.choice_wait() && !in_menu {
+            menus += 1;
+        }
+        in_menu = machine.choice_wait();
+    }
+
+    let program = machine.program().expect("the retail program is open");
+    let pc = machine.pc() as u32;
+    let op = program.code().get(pc as usize).copied().unwrap_or_default();
+    println!(
+        "probe_progress=boot_steps:{boot_steps} steps:{steps} lines:{lines} menus:{menus} notes:{}",
+        machine.execution_notes().len()
+    );
+    println!(
+        "probe_site=pc:0x{pc:x} file:0x{:x} label:{} end:0x{:x}",
+        program.code_offset() + pc,
+        label_around(program, pc),
+        program.code_offset() + program.code().len() as u32
+    );
+    println!("probe_opcode=0x{op:02x} len:{}", program.instruction_at(pc).map_or(0, |i| i.length));
+    println!("probe_bytes={}", instruction_bytes(program, pc));
+    println!("probe_context={}", instruction_context(program, pc));
+    let mut sites = BTreeMap::new();
+    for instruction in program.instructions() {
+        *sites.entry(instruction.op).or_insert(0usize) += 1;
+    }
+    println!(
+        "probe_control_sites={}",
+        [0x00u8, 0x01, 0x02, 0x07, 0x0B, 0x36, 0x39, 0x3E]
+            .iter()
+            .map(|op| format!("0x{op:02x}:{}", sites.get(op).copied().unwrap_or(0)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    println!(
+        "probe_top_sites={}",
+        {
+            let mut ranked = sites.iter().collect::<Vec<_>>();
+            ranked.sort_by(|a, b| b.1.cmp(a.1));
+            ranked
+                .iter()
+                .take(8)
+                .map(|(op, count)| format!("0x{op:02x}:{count}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+    );
+    println!(
+        "probe_script_end_sites={}",
+        program
+            .instructions()
+            .iter()
+            .filter(|instruction| instruction.op == 0x00)
+            .map(|instruction| format!(
+                "0x{:x}[{}]",
+                instruction.offset,
+                label_around(program, instruction.offset)
+            ))
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    let replay: Vec<u32> = program
+        .instructions()
+        .iter()
+        .filter(|instruction| instruction.op == 0x36)
+        .map(|instruction| instruction.offset)
+        .collect();
+    println!(
+        "probe_replay_sites=count:{} first:0x{:x}[{}] last:0x{:x}[{}]",
+        replay.len(),
+        replay.first().copied().unwrap_or_default(),
+        replay
+            .first()
+            .map(|offset| label_around(program, *offset))
+            .unwrap_or_default(),
+        replay.last().copied().unwrap_or_default(),
+        replay
+            .last()
+            .map(|offset| label_around(program, *offset))
+            .unwrap_or_default(),
+    );
+    let operands: Vec<u32> = replay
+        .iter()
+        .map(|offset| {
+            let at = *offset as usize + 1;
+            u32::from_le_bytes(program.code()[at..at + 4].try_into().unwrap())
+        })
+        .collect();
+    println!(
+        "probe_replay_operands=sentinel:{} other:{} lowest:0x{:x} highest:0x{:x}",
+        operands.iter().filter(|value| **value == u32::MAX).count(),
+        operands.iter().filter(|value| **value != u32::MAX).count(),
+        operands.iter().copied().min().unwrap_or_default(),
+        operands.iter().copied().max().unwrap_or_default(),
+    );
+    for note in machine.execution_notes().iter().rev().take(3).rev() {
+        println!("probe_note={note}");
+    }
+    println!("probe_stop={}", stop.as_deref().unwrap_or("<none>"));
+    assert!(
+        stop.is_none(),
+        "the retail walk reached a refused instruction again: {}",
+        stop.unwrap_or_default()
+    );
+    // The pinned crossing: the walk executes the 0x00 script end at
+    // 0x3d34 (label `map_begin`, entry 0x3b0c) instead of stopping there, and
+    // the stream halts with the site visible. Before 02.12 this was the
+    // refusal `opcode 0x00 is not executed: the single-byte control form`.
+    assert!(machine.halted(), "the script end halts the retail stream");
+    let end = machine.script_end().expect("the script end is recorded");
+    assert_eq!(end.pc, 0x3d34, "the measured script-end site");
+    assert_eq!(end.label, "map_begin");
+    assert_eq!(end.pc as usize, machine.pc(), "the end leaves the pc on its byte");
+    assert_eq!(
+        program
+            .label_named("map_begin")
+            .map(|label| label.code_offset),
+        Some(0x3b0c)
+    );
+    assert!(steps > 1_000, "the walk crossed the whole story flow: {steps} steps");
+    assert_eq!(lines, 10_931, "the walk crossed {lines} displayed lines");
+    assert_eq!(
+        sites[&0x00], 12,
+        "the script-end form: 12 sites, one per scene body"
+    );
+    assert_eq!(
+        sites[&0x36], 83,
+        "the replay host command: 83 sites, one per replay body"
+    );
+    assert_eq!(
+        operands.iter().filter(|value| **value == u32::MAX).count(),
+        1,
+        "one sentinel site (`scene_replay_end`)"
+    );
+    assert_eq!(
+        operands
+            .iter()
+            .filter(|value| **value != u32::MAX)
+            .all(|value| (0x745..=0x7D7).contains(value)),
+        true,
+        "the other 82 sites name a label id in 0x745..=0x7D7"
+    );
+    assert!(
+        operands
+            .iter()
+            .filter(|value| **value != u32::MAX)
+            .all(|value| program.label(*value).is_some()),
+        "every replay label id resolves in the 2,010-entry label table"
+    );
+}
+
+/// The `0x00` script-end form: the runtime handler 0x44A7CB re-initialises
+/// the script object (0x449F80) and runs the scene's `vtable+0x114` callback
+/// (host command index 0, 0x40E4E3). The rewrite records the end at the site
+/// and halts; the pc stays on the `0x00` byte, the note carries the handler
+/// addresses, and `enter` clears the record for a fresh body.
+#[test]
+fn bishop_bsxx_script_end_records_and_halts() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(3, 1, 0, 7));
+    let end = code.len();
+    code.push(0x00);
+    let labels = [("boot", 0x00), ("scene", scene as u32)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("scene").expect("scene resolves by name");
+
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 16)
+            .expect("the marker, the mov and the script end run"),
+        VmYield::Halted
+    );
+    let record = machine.script_end().expect("the script end is recorded");
+    assert_eq!(record.pc as usize, end);
+    assert_eq!(record.label, "scene");
+    assert_eq!(machine.pc(), end, "the end leaves the pc on its byte");
+    assert!(machine.halted());
+    assert!(
+        machine.execution_notes().iter().any(|note| {
+            note.contains(&format!("pc 0x{end:x}: script end"))
+                && note.contains("0x44a7cb")
+                && note.contains("0x449f80")
+                && note.contains("0x40e4e3")
+                && note.contains("SATD-bishop-bsx-semantics")
+        }),
+        "{:?}",
+        machine.execution_notes()
+    );
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 16)
+            .expect("a halted stream stays halted"),
+        VmYield::Halted
+    );
+
+    machine.enter("scene").expect("re-entry is allowed");
+    assert!(machine.script_end().is_none(), "enter clears the end record");
+    assert!(!machine.halted());
+}
+
+/// The `0x07` guard alias: dispatch table 0x44AB14 maps `0x07` and `0x08` to
+/// the same handler 0x44A0D8; the two differ only in the byte the handler
+/// stores at `CScript+0x1B8`, which nothing inside the interpreter reads, so
+/// both advance 5 and the machine executes `0x07` instead of refusing it.
+#[test]
+fn bishop_bsxx_guard_alias_advances_like_the_guard() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    let alias = code.len();
+    code.extend(operand(0x07, 2));
+    let after = code.len();
+    code.extend(marker(2));
+    code.push(0x00);
+    let labels = [
+        ("boot", 0x00),
+        ("scene", scene as u32),
+        ("after", after as u32),
+    ];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("scene").expect("scene resolves by name");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 2)
+            .expect("the marker and the 0x07 alias run"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), after, "the 0x07 form advances its 5 bytes");
+    assert!(machine.script_end().is_none());
+    assert!(
+        machine
+            .program()
+            .expect("the program is open")
+            .instruction_at(alias as u32)
+            .is_some_and(|instruction| instruction.op == 0x07 && instruction.length == 5)
+    );
+}
+
+/// The `0x36` replay host command: Fetch handler 0x44AA2D advances 5 and host
+/// command 27 (0x40F354) reads the `u32` operand. A non-negative operand is a
+/// label id that resolver 0x403EC0 turns into the label's name for
+/// `(scene+0x558)`'s `vtable+0x10` (the 82 sample sites carry ids 0x745–0x7D7);
+/// `0xFFFFFFFF` calls the scene's `vtable+0x34` (0x40F35E; one sample site,
+/// `scene_replay_end`). Under the Game-scene policy the machine records the
+/// operand and the resolved label and advances; the strict face keeps the
+/// named refusal.
+#[test]
+fn bishop_bsxx_replay_command_records_operand_and_advances() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    let replay = code.len();
+    code.extend(operand(0x36, 2));
+    let after = code.len();
+    code.extend(marker(2));
+    let sentinel = code.len();
+    code.extend(operand(0x36, 0xFFFF_FFFF));
+    let after_sentinel = code.len();
+    code.extend(marker(3));
+    code.push(0x00);
+    let labels = [
+        ("boot", 0x00),
+        ("scene", scene as u32),
+        ("after", after as u32),
+        ("done", after_sentinel as u32),
+    ];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day"]);
+
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack.clone());
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene policy starts after boot");
+    machine.enter("scene").expect("scene resolves by name");
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 2)
+            .expect("the marker and the replay command run"),
+        VmYield::BudgetExhausted
+    );
+    assert_eq!(machine.pc(), after, "the replay form advances its 5 bytes");
+    assert!(
+        machine.execution_notes().iter().any(|note| {
+            note.contains(&format!("pc 0x{replay:x}:"))
+                && note.contains("replay host command with operand 0x00000002")
+                && note.contains("label id 2 `after`")
+                && note.contains("0x44aa2d")
+                && note.contains("0x40f354")
+                && note.contains("0x403ec0")
+        }),
+        "{:?}",
+        machine.execution_notes()
+    );
+
+    // The sentinel site takes the scene's vtable+0x34 path (0x40F35E).
+    machine
+        .step(&mut host, InputFrame::default(), 2)
+        .expect("the after marker and the sentinel replay command run");
+    assert_eq!(machine.pc(), after_sentinel);
+    assert!(
+        machine.execution_notes().iter().any(|note| {
+            note.contains(&format!("pc 0x{sentinel:x}:"))
+                && note.contains("operand 0xffffffff")
+                && note.contains("vtable+0x34")
+        }),
+        "{:?}",
+        machine.execution_notes()
+    );
+
+    let (mut strict, mut host) = machine_with_pack(BOOT, pack);
+    strict
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    strict.enter("scene").expect("scene resolves by name");
+    let error = strict
+        .step(&mut host, InputFrame::default(), 2)
+        .expect_err("outside the Game-scene policy the form keeps its named stop");
+    let text = error_text(&error);
+    assert!(text.contains("opcode 0x36"), "{text}");
+    assert!(text.contains("replay host command"), "{text}");
+    assert!(text.contains(&format!("pc 0x{replay:x}")), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+}
+
+/// The runtime Fetch bounds its dispatch table at 0x41 (`cmp ecx, 0x41; ja`
+/// at 0x44A0C8, the unknown-instruction error at 0x44AAE5 with the format
+/// string at 0x578F44). The container decoder refuses the first value above
+/// that bound by name, with its code offset and no execution.
+#[test]
+fn bishop_bsxx_unknown_opcode_fails_by_name_with_offset() {
+    let mut code = marker(0);
+    code.push(0x42);
+    let error = BsxProgram::open(&build_program(b"3.3", &code, &[("boot", 0)]))
+        .expect_err("0x42 is outside the runtime dispatch table");
+    let text = error_text(&error);
+    assert!(text.contains("opcode 0x42"), "{text}");
+    assert!(text.contains("code offset 0x5"), "{text}");
+    assert!(text.contains("length table"), "{text}");
 }
 
 /// The label id of one program label, for evidence assertions.

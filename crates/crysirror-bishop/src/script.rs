@@ -455,6 +455,20 @@ impl BsxProgram {
         self.labels.iter().find(|label| label.name == name)
     }
 
+    /// The label whose body contains `offset`: the greatest label entry at or
+    /// before it (`None` before the first entry).
+    ///
+    /// The engine tracks only the last `0x38` marker it executed
+    /// (`CScript+0x1B0`), so a site reached by a direct `0x04` jump can sit
+    /// inside a body whose marker never ran; this lookup answers "which body
+    /// is the site in", not "which marker ran last".
+    pub fn label_at(&self, offset: u32) -> Option<&BsxLabel> {
+        self.labels
+            .iter()
+            .filter(|label| label.code_offset <= offset)
+            .max_by_key(|label| label.code_offset)
+    }
+
     /// Descriptor 2/3 names, in id order: the operands the `0x12`
     /// name-reference form indexes (18,209 in the sample).
     pub fn names(&self) -> &[String] {

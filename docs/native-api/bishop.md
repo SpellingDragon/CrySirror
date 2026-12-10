@@ -451,6 +451,12 @@ units as rewritten native modules in
 are in no shipped `data/` file, so this is a rewrite with its own minimal
 entry contract, not a recovery (`SATD-bishop-script-registry`).
 
+**Status: the six rewritten units are pending replacement (待替换).** They are
+adapter-owned rewrites, not the retail bodies; each row below stays listed as a
+rewrite that the native-API subset extraction replaces when the original unit
+bodies or their entry interface are recovered. Nothing here counts as a
+restoration, and the `已实现` column describes the rewrite's own entries only.
+
 **Registry.** The six names are matched verbatim, in `boot.lua` order
 (`ScrollBar` with capital `B`, `CHInfoWindow`, `territory`, `training`,
 `day_result`, `check_achievement`). Each call returns the unit's entry table:
@@ -843,6 +849,84 @@ definition crossed to `L01_022` (6210) under its direction table (`0x0D` =
 crossing evidence is the new first line (refrozen 2026-12-09, re-pinned
 2026-12-10; `docs/validation/bishop.md` carries the dated notes and is not
 rewritten here).
+
+### BSXScript opcode table and the 02.12 control batch
+
+**Source.** The unpacked engine's runtime dump (design §02.10.9.6, private
+analysis output; evidence tables `bsx-runtime-opcodes.tsv` and
+`bsx-runtime-commands.tsv`): `CScript::Fetch` at VA 0x44A090, the dispatch
+table at 0x44AB14 (0x42 entries, `cmp ecx,0x41; ja` at 0x44A0C8 → the
+unknown-instruction error at 0x44AAE5, format string 0x578F44), and the host
+command loop 0x40E400 with its byte index table 0x40F570 and 36-entry handler
+table 0x40F4E0. A Fetch handler that returns the opcode ends the inner loop;
+the host loop maps that opcode through 0x40F570 to a command handler. The
+handler addresses below are the original program's VAs, not adapter code.
+
+| Opcode | Length | Rewrite execution | Evidence (Fetch handler → command handler) |
+|---|---|---|---|
+| `0x00` | 1 | **script end**: records `ScriptEnd { label, pc }`, halts; the adapter's Game scene turns it into the visible "confirm opens the declared text" state | 0x44A7CB (calls 0x449F80: pc 0, label -1, pending 0, guard 0, frame base 0, variable array zeroed, 200×`0xFF` at +0xCC) → command 0, 0x40E4E3 = scene `vtable+0x114` |
+| `0x01` | 1 | refused: debug print, no site | 0x44A7DE (pc += 1) → command 1, 0x40E4F1 (`[0x562380]`) |
+| `0x02` | 1 | refused: debug print, pc does not advance, no site | 0x44A7F0 (returns 2) → command 2, 0x40E507 |
+| `0x03` | 5 | goto label (operand = label id) | 0x44A0F8 |
+| `0x04` | 5 | jump to a code offset | 0x44A105 |
+| `0x05`/`0x06` | 5 | `temp[0] != 0` / `== 0` branch (Game policy) | 0x44A10C / 0x44A11A |
+| `0x07`/`0x08` | 5 | guard: advance 5; no skip modelled | 0x44A0D8 for both; writes the target to +0x1B4 and `op == 8` to +0x1B8, 0x38 clears both (0x44AA89), nothing in 0x44A000–0x44AC00 reads +0x1B8 |
+| `0x09`/`0x0A` | 5 / 1 | call label / return | 0x44A139 / 0x44A14F |
+| `0x0B` | 1 | refused: frame-base clear, no site | 0x44A15B writes 0 to `script+0xC` (kind 0x104 indexes it) |
+| `0x0C`–`0x11` | 18 | compare `>` `<` `>=` `<=` `!=` `==` into `temp[d]` (Game policy) | 0x44A166 |
+| `0x12` | 18 | typed mov (`u16 kind`/`u32` at +6/+8 and +0xC/+0xE) | 0x44A359 (temp read 0x44A3FB) |
+| `0x13`–`0x19` | 18 | or/and/add/sub/imul/idiv quotient/idiv remainder (Game policy) | 0x44A166 |
+| `0x1A` | 12 | neg into `temp[d]` (Game policy) | 0x44A451 |
+| `0x1B`/`0x1C` | 12 | step the script variable ±1 into `temp[d]` (Game policy) | 0x44A513 (`add [cell], ecx` at 0x44A559) |
+| `0x1D` | 6+4·v2+v1 | display message; waits for input | 0x44A825 → command 3, 0x40F428 |
+| `0x1E`–`0x32` | 1 + staged `0x12` arg run | compact commands: recorded no-op (Game policy) except the declared `0x1E`/`0x27`/`0x35` mapping | 0x44A873…0x44A9ED → commands 4–24 (0x40E561…0x40F16E) |
+| `0x33` | 13 | stage one select option | 0x44A680 (not a host command) |
+| `0x34` | 5 | surface the menu and wait; the pick writes the alias variable | 0x44A9FF → command 25, 0x40F21F |
+| `0x35` | 1 | declared frame wait | 0x44AA1B → command 26, 0x40F2CA |
+| `0x36` | 5 | **replay host command**: records the operand and the resolved label, advances 5 (Game policy) | 0x44AA2D → command 27, 0x40F354; operand ≥ 0 is a label id resolved by 0x403EC0 and passed to `(scene+0x558)`'s `vtable+0x10` (0x40F36C), operand < 0 calls the scene's `vtable+0x34` (0x40F35E) |
+| `0x37` | 1 | entry-body handoff (`SATD-bishop-entry-rewrite`) or recorded no-op (Game policy) | 0x44AA64 → command 28, 0x40E489 (name id → 0x418C10) |
+| `0x38` | 5 | label marker: sets the current label; clears the pending target and guard byte when the marker is that target | 0x44AA76 → command 29, 0x40E4C3 (label log) |
+| `0x39` | 1 | refused: stub host command, no site | 0x44AAD3 (pc += 1) → command 30, 0x40E5F4 |
+| `0x3A`–`0x3C` | 18 | xor/shl/sar (Game policy) | 0x44A166 |
+| `0x3D` | 12 | not into `temp[d]` (Game policy) | 0x44A5BE |
+| `0x3E` | 5+4·n | refused: list payload, no site | 0x44A858 → command 31, 0x40F1A7 |
+| `0x3F`–`0x41` | 1 | compact commands: recorded no-op (Game policy) | 0x44A8F1 / 0x44AA40 / 0x44AA52 → commands 32–34, 0x40E8BA / 0x40F38F / 0x40F3B2 |
+| `0x42`+ | — | decoder refusal (`not in the length table`) | Fetch bounds the table at 0x41 (`ja 0x44AAE5`) |
+
+**The practical set of this copy.** The code block decodes 128,338
+instructions over 46 opcode values. Of the forms the 02.10.9 table left
+refused, exactly two occur: `0x00` (12 sites) and `0x36` (83 sites). The
+`0x00` sites are the last instruction of a scene body — `morning` ×4
+(0x175c, 0x17f5, 0x188e, 0x1927) and one each in `map_begin` 0x3d34,
+`map_nanako` 0x5abe, `map_kazuha` 0x63c7, `map_mahiru` 0x6df8, `map_yume`
+0x7865, `map_saeka` 0x7d98, `map_harem` 0x7e1e, `map_home` 0x854a. The `0x36`
+sites sit one per `*_replay_*`/`*_03` body; 82 carry a label id in
+0x745–0x7D7 (all inside the 2,010-entry label table) and one,
+`scene_replay_end`@0x36cb4, carries `0xFFFFFFFF`. `0x01`, `0x02`, `0x07`,
+`0x0B`, `0x39` and `0x3E` have **zero** sites in this copy; they keep their
+named refusals with the handler evidence above, and `0x07` executes because
+the dispatch table names the same handler as `0x08`.
+
+**The script end and the scene seam.** `0x00` is not a control byte: the
+handler re-initialises the script object and the host loop runs the scene
+object's `vtable+0x114` callback. The rewrite has no scene object and never
+re-enters a cleared script, so `Machine::exec_script_end` records the end
+(label body by offset, site) and halts the stream, leaving the pc on the
+byte. In the Game scene `VmAdapter` turns that record into the same visible
+"machine stopped, confirm opens the declared text" state a VM stop produces —
+the message names the site, the label and the unreconstructed callback
+(`SATD-bishop-bsx-semantics`); the scene transition the callback would make is
+**not** reconstructed.
+
+**Anchors.** `bishop_bsxx_retail_probe_names_the_next_stop` (retail gate:
+walks the copy past the former `0x00` refusal, 10,931 lines, to the script
+end at 0x3d34 in `map_begin`, 12/83 site census), `bishop_bsxx_script_end_records_and_halts`,
+`bishop_bsxx_guard_alias_advances_like_the_guard`,
+`bishop_bsxx_replay_command_records_operand_and_advances`,
+`bishop_bsxx_unknown_opcode_fails_by_name_with_offset`, and the refrozen
+`bishop_message_line_reaches_shared_text` / `bishop_game_execution_unknown_operator_fails_by_name`
+(the `0x00` refusal moved to `0x39`). Re-run:
+`PC2A_BISHOP_GAME=<installed copy> cargo test -p crysirror-bishop --release --test vm bishop_bsxx -- --nocapture`.
 
 ### Rewritten save (02.10.10)
 
