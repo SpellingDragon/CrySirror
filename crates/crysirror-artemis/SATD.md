@@ -941,9 +941,6 @@ plus a boot whose click continues the stream without the jump-driven resume.
 The frame half is closed by the gated round trip above; the status cell remains
 this row's open part.
 
-**Closure evidence.** A call-site or cell-write trace showing status leaving 3,
-plus a boot whose click continues the stream without the jump-driven resume.
-
 ## SATD-artemis-explicit-unsupported
 
 **Scope and current location.** Rows marked `Unsupported` in `src/host_map.rs`.
