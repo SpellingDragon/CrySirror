@@ -7751,6 +7751,13 @@ fn bishop_bsxx_message_advance_walks_the_measured_run() {
                 100_000,
             )
             .expect("the confirm advances the run");
+        if !machine.message_wait() {
+            // The display lands on the step that executes the next 0x1d when the
+            // confirm only closed the previous wait; run one empty frame.
+            machine
+                .step(&mut host, InputFrame::default(), 100_000)
+                .expect("the next line displays");
+        }
         let drawn = host.commands[before..]
             .iter()
             .filter(|command| {
