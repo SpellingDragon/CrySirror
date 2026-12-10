@@ -1107,8 +1107,9 @@ fn aoi_title_layers_leave_the_scene_on_hand_over() {
         7,
         "the territory, the background pair, the assembly backdrop and four buttons: {layers:?}"
     );
-    // Schema `AOIVMS10` carries the ids, so a restored title removes the same
-    // layers a live one does; the reader consumes exactly what the writer wrote.
+    // Schema `AOIVMS11` carries the ids (`AOIVMS10`) and the panel's key
+    // selection, so a restored title removes the same layers a live one does;
+    // the reader consumes exactly what the writer wrote.
     let bytes = vm.snapshot().expect("snapshot the title machine");
     let mut restored = Machine::load(vm.machine().script().clone()).expect("load the same script");
     restored
@@ -1295,6 +1296,365 @@ fn aoi_title_load_entry_opens_gamesave_0() {
     assert_eq!(vm.last_error(), None);
     fs::remove_dir_all(&dir).ok();
 }
+
+/// One frame the title's port-declared keys are read from.
+///
+/// The pointer stays off every fixture entry (`native::TitleTask` reads the
+/// pointer row first, so a parked pointer would take the engine path).
+fn title_key(buttons: u64) -> InputFrame {
+    InputFrame {
+        buttons_down: 0,
+        buttons_pressed: buttons,
+        pointer_x: 600,
+        pointer_y: 400,
+    }
+}
+
+/// Port extension (`native::PORT_TITLE_FORWARD`/`PORT_TITLE_BACK`): the
+/// delivery frame's D-pad steps the title panel's bound rows.
+///
+/// The engine's title poll reads only the pointer and `_AgsKeyTrg & 0x1403`,
+/// and the script census finds no direction consumer in any of the 352
+/// `AOIEV8` bodies, so before this the phone's D-pad had no consumer on the
+/// title at all. The port declares the AGS direction rows itself: the first
+/// edge selects the first (forward) or last (backward) row, every later edge
+/// moves exactly one row and wraps.
+#[test]
+fn aoi_title_arrows_move_the_menu_selection() {
+    let dir = title_menu_fixture("title-arrows");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    let actions = vm
+        .machine()
+        .title()
+        .expect("the title task runs")
+        .panel()
+        .actions();
+    assert_eq!(
+        actions,
+        vec![
+            MenuAction::GameStart,
+            MenuAction::GameSave,
+            MenuAction::SystemWnd,
+            MenuAction::SystemEnd
+        ],
+        "the fixture binds tit_a01..tit_a04; tit_a05 waits for the omake flag"
+    );
+    assert_eq!(
+        vm.machine()
+            .title()
+            .and_then(crysirror_aoi::native::TitleTask::selection),
+        None,
+        "no row is selected until a direction edge arrives"
+    );
+    let steps: &[(u64, Option<MenuAction>)] = &[
+        (buttons::DOWN, Some(MenuAction::GameStart)),
+        (buttons::RIGHT, Some(MenuAction::GameSave)),
+        (buttons::DOWN, Some(MenuAction::SystemWnd)),
+        (buttons::DOWN, Some(MenuAction::SystemEnd)),
+        (buttons::DOWN, Some(MenuAction::GameStart)),
+        (buttons::UP, Some(MenuAction::SystemEnd)),
+        (buttons::LEFT, Some(MenuAction::SystemWnd)),
+        (buttons::UP, Some(MenuAction::GameSave)),
+    ];
+    for &(key, wanted) in steps {
+        assert_eq!(
+            vm.step(&mut host, title_key(key), 8)
+                .expect("a direction frame on the poll segment"),
+            VmYield::WaitForInput,
+            "a direction edge alone dispatches nothing"
+        );
+        assert_eq!(
+            vm.machine()
+                .title()
+                .and_then(crysirror_aoi::native::TitleTask::selection),
+            wanted,
+            "host {key:#x} steps the selection"
+        );
+    }
+    // The selection is script state: a restored title dispatches the same row
+    // (`AOIVMS11`), instead of silently dropping back to no selection.
+    let bytes = vm.machine().snapshot();
+    let mut restored = Machine::load(vm.machine().script().clone()).expect("load the same script");
+    restored.restore(&bytes).expect("restore the title snapshot");
+    assert_eq!(
+        restored
+            .title()
+            .and_then(crysirror_aoi::native::TitleTask::selection),
+        Some(MenuAction::GameSave),
+        "a restored title keeps the row the direction edges selected"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Port extension (`native::PORT_TITLE_CONFIRM`): Enter or a left press runs
+/// the row a direction edge selected, through the same panel action a pointer
+/// hit dispatches.
+#[test]
+fn aoi_title_enter_runs_the_selected_entry() {
+    let dir = office_save_fixture("title-selected-dispatch", &[], false, false);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = SaveHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    // One direction edge lands on `tit_a02` (`GameSave`, the load window).
+    vm.step(&mut host, title_key(buttons::DOWN), 8)
+        .expect("the first direction edge selects tit_a01");
+    vm.step(&mut host, title_key(buttons::DOWN), 8)
+        .expect("the second direction edge selects tit_a02");
+    assert_eq!(
+        vm.machine()
+            .title()
+            .and_then(crysirror_aoi::native::TitleTask::selection),
+        Some(MenuAction::GameSave)
+    );
+    assert_eq!(
+        vm.step(&mut host, title_key(buttons::ENTER), 8)
+            .expect("Enter dispatches the selected row"),
+        VmYield::WaitForInput
+    );
+    let save = vm
+        .machine()
+        .title()
+        .and_then(crysirror_aoi::native::TitleTask::save)
+        .expect("the selected GameSave row opened 0x421b10(0)");
+    assert_eq!(save.mode(), SaveMode::Load);
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Port extension (`native::PORT_TITLE_CANCEL`): the phone's back key leaves
+/// the title through the panel's own `SystemEnd` entry (`+0x10`,
+/// `_AgsexSystemEnd`), which the engine reaches only by pointer.
+#[test]
+fn aoi_title_escape_dispatches_the_exit_entry() {
+    let dir = title_menu_fixture("title-escape");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    assert_eq!(
+        vm.step(&mut host, title_key(buttons::ESCAPE), 8)
+            .expect("the cancel row dispatches the exit entry"),
+        VmYield::Halted,
+        "_AgsexSystemEnd ends the session"
+    );
+    assert_eq!(
+        vm.machine()
+            .title()
+            .and_then(crysirror_aoi::native::TitleTask::dispatched),
+        Some(MenuAction::SystemEnd),
+        "the dispatched row is the panel's own exit entry"
+    );
+    assert_eq!(
+        vm.step(&mut host, title_key(0), 8)
+            .expect("the ended session stays ended"),
+        VmYield::Halted
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// The engine row on top of [`aoi_title_escape_dispatches_the_exit_entry`]:
+/// an open `GameSave(0)` window reads `_AgsKeyTrg & 0x1002` (`0x42275f`), and
+/// the host's ESCAPE bit is AGS bit 12, so ESC closes the window before the
+/// port's title ladder ever sees it.
+#[test]
+fn aoi_escape_closes_the_save_window() {
+    let dir = office_save_fixture("title-escape-save", &[], false, false);
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = SaveHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    vm.step(&mut host, title_key(buttons::DOWN), 8)
+        .expect("select tit_a01");
+    vm.step(&mut host, title_key(buttons::DOWN), 8)
+        .expect("select tit_a02");
+    vm.step(&mut host, title_key(buttons::ENTER), 8)
+        .expect("open the load window");
+    assert!(
+        vm.machine()
+            .title()
+            .is_some_and(|title| title.save().is_some()),
+        "the load window owns the frame"
+    );
+    assert_eq!(
+        vm.step(&mut host, title_key(buttons::ESCAPE), 8)
+            .expect("ESC returns the window"),
+        VmYield::WaitForInput,
+        "the window closes and the title stays up"
+    );
+    let title = vm.machine().title().expect("the title task still runs");
+    assert!(title.save().is_none(), "0x1002 closed the window");
+    assert_eq!(title.phase(), TitlePhase::Poll);
+    assert_eq!(
+        title.selection(),
+        Some(MenuAction::GameSave),
+        "the port's selection survives the window"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Negative: a direction edge only moves the selection. Without a confirm the
+/// poll dispatches nothing, so a phone D-pad cannot start the game by
+/// scrolling past the first row.
+#[test]
+fn aoi_title_selection_needs_a_confirm() {
+    let dir = title_menu_fixture("title-selection-no-confirm");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    // No selection yet: the confirm row is the engine's own no-hit path.
+    assert_eq!(
+        vm.step(&mut host, title_key(buttons::ENTER), 8)
+            .expect("an Enter frame without a selection"),
+        VmYield::WaitForInput
+    );
+    assert!(vm.machine().title().is_some(), "the title still runs");
+    for key in [buttons::DOWN, buttons::RIGHT, buttons::LEFT, buttons::UP] {
+        assert_eq!(
+            vm.step(&mut host, title_key(key), 8)
+                .expect("a direction frame"),
+            VmYield::WaitForInput
+        );
+        assert_eq!(
+            vm.machine()
+                .title()
+                .and_then(crysirror_aoi::native::TitleTask::dispatched),
+            None,
+            "host {key:#x} selected a row but must not dispatch it"
+        );
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Negative: the engine's pointer row keeps priority. ESC over a hovered
+/// entry still dispatches that entry (`_AgsKeyTrg & 0x1403` under the pointer,
+/// measured), so it must not be stolen by the port's exit ladder.
+#[test]
+fn aoi_title_hovered_escape_keeps_the_engine_dispatch() {
+    let dir = title_menu_fixture("title-hovered-escape");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    let first = vm
+        .machine()
+        .title()
+        .map(|title| title.panel().entries()[0].extent)
+        .expect("the title task runs");
+    let (x, y) = rect_center(&first);
+    let escape_on_hover = InputFrame {
+        buttons_down: 0,
+        buttons_pressed: buttons::ESCAPE,
+        pointer_x: x,
+        pointer_y: y,
+    };
+    assert_eq!(
+        vm.step(&mut host, escape_on_hover, 8)
+            .expect("the hovered entry dispatches through 0x1403"),
+        VmYield::WaitForInput,
+        "GameStart keeps the session; the exit ladder would have halted it"
+    );
+    assert!(
+        vm.machine().title().is_none(),
+        "the title task left at the GameStart hand-over"
+    );
+    assert_eq!(vm.last_error(), None);
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Negative: the port's keys are poll-segment rows. Before the panel is
+/// assembled there is no row to select, and a direction edge must not invent
+/// one.
+#[test]
+fn aoi_title_arrows_before_the_poll_segment_do_not_select() {
+    let dir = title_menu_fixture("title-arrows-early");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    let mut pressed = Vec::new();
+    while vm
+        .machine()
+        .title()
+        .map(crysirror_aoi::native::TitleTask::phase)
+        != Some(TitlePhase::Poll)
+    {
+        let key = [buttons::DOWN, buttons::UP, buttons::LEFT, buttons::RIGHT]
+            [pressed.len() % 4];
+        pressed.push(key);
+        assert!(
+            pressed.len() < 80,
+            "the title chain did not reach its poll segment"
+        );
+        assert_eq!(
+            vm.step(&mut host, title_key(key), 8)
+                .expect("a title frame"),
+            VmYield::WaitForInput
+        );
+        assert_eq!(
+            vm.machine()
+                .title()
+                .and_then(crysirror_aoi::native::TitleTask::selection),
+            None,
+            "{} direction frames before the poll must not select",
+            pressed.len()
+        );
+    }
+    assert!(
+        pressed.len() >= 48,
+        "the scroll segment is 48 frames, so the early keys were exercised"
+    );
+    fs::remove_dir_all(&dir).ok();
+}
+
 
 /// The native startup chains the `Title` task without running a script
 /// (`0x9d32` -> `0x409d47` -> `0x409d51`); `0x422d72` opens
@@ -5156,4 +5516,175 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
         rows[0], saved_history[0],
         "the first page starts at the restored save-time line"
     );
+}
+
+/// Boot the retail copy and open `0x401217` from the OP prompt's log button,
+/// advancing the intro until the session history holds `want` rows.
+///
+/// The route is the delivery round's without its step-order fault: boot →
+/// title poll → `GameStart` → the `pro00` intro → the `mes_a05` log button.
+/// The intro is advanced the way a player does it (a confirm while a
+/// `MessageWnd` owns the frame) and pumped with an empty frame while a `0x07`
+/// wait or a script run owns it, so every `0x31` that opens appends its rows to
+/// `ground+0x3f5ec` through `0x408859`.
+fn retail_open_log_window(
+    vm: &mut crysirror_aoi::AoiVm,
+    host: &mut SaveHost,
+    want: usize,
+) -> Vec<String> {
+    vm.step(host, NO_INPUT, 8).expect("the boot frame");
+    drive_title_to_poll(vm, host);
+    // `enter`: the `tit_a01` item, device (560, 170) -> canvas (36, 76).
+    vm.step(host, press(36, 76), 64)
+        .expect("the title poll dispatches GameStart");
+    let mut frames = 0;
+    while vm.machine().message().is_none() && frames < 60 {
+        frames += 1;
+        vm.step(host, NO_INPUT, 64).expect("an in-game frame");
+    }
+    assert!(
+        vm.machine().message().is_some(),
+        "pro00 opened the OP prompt window"
+    );
+    let mut rounds = 0;
+    while vm.machine().ground().log().len() < want && rounds < 80 {
+        rounds += 1;
+        let frame = if vm.machine().message().is_some() {
+            press(320, 240)
+        } else {
+            NO_INPUT
+        };
+        vm.step(host, frame, 64).expect("an intro frame");
+    }
+    let mut guard = 0;
+    while vm.machine().message().is_none() && guard < 200 {
+        guard += 1;
+        vm.step(host, NO_INPUT, 64).expect("a settling frame");
+    }
+    assert!(
+        vm.machine().message().is_some(),
+        "no message window carries the 0x401217 log button after {rounds} intro frames"
+    );
+    let (bx, by) = rect_center(&crysirror_aoi::native::MESSAGE_LOG_BUTTON);
+    host.take();
+    vm.step(host, press(bx, by), 16).expect("the log key");
+    assert!(
+        vm.machine().log_window().is_some(),
+        "0x401217 opened over the session history"
+    );
+    vm.machine().ground().log().to_vec()
+}
+
+/// The retail scripts' own history window takes the direction rows
+/// (`0x401bed`/`0x401c11`: `_AgsKeyTrg & 0x10`/`0x20`, one line each) and the
+/// port maps the host D-pad onto those AGS rows (`vm::ags_button_bits`).
+///
+/// This is the engine consumer the direction census found: no script body
+/// reads a key at all, the `LogWnd` poll is what turns `VK_UP`/`VK_DOWN`.
+#[test]
+fn aoi_log_window_arrows_scroll_on_the_retail_scripts() {
+    let Ok(dir) = crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME"))
+    else {
+        eprintln!("skip: AOI_CENSUS_GAME is not set");
+        return;
+    };
+    let config = Config {
+        root: dir.display().to_string(),
+        container: crysirror_aoi::native::BOOT_CONTAINER.to_string(),
+        entry: crysirror_aoi::native::BOOT_ENTRY.to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail game");
+    let mut host = SaveHost::new();
+    let history = retail_open_log_window(&mut vm, &mut host, 24);
+    let max_top = history
+        .len()
+        .saturating_sub(crysirror_aoi::native::LOG_VISIBLE_LINES);
+    eprintln!(
+        "aoi retail: 0x401217 paged {} history rows over {} visible",
+        history.len(),
+        crysirror_aoi::native::LOG_VISIBLE_LINES
+    );
+    assert!(
+        max_top >= 2,
+        "the retail intro history holds {} rows, so the top line can only reach {}; \
+         two arrow steps need {}",
+        history.len(),
+        max_top,
+        crysirror_aoi::native::LOG_VISIBLE_LINES + 2
+    );
+    let arrow = |bit: u64| InputFrame {
+        buttons_down: 0,
+        buttons_pressed: bit,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let top = |vm: &crysirror_aoi::AoiVm| vm.machine().log_window().expect("open").top();
+    assert_eq!(top(&vm), 0);
+    vm.step(&mut host, arrow(buttons::DOWN), 16)
+        .expect("the down arrow");
+    assert_eq!(top(&vm), 1, "0x401c11 steps one line down");
+    vm.step(&mut host, arrow(buttons::DOWN), 16)
+        .expect("the down arrow again");
+    assert_eq!(top(&vm), 2);
+    vm.step(&mut host, arrow(buttons::UP), 16)
+        .expect("the up arrow");
+    assert_eq!(top(&vm), 1, "0x401bed steps one line up");
+    assert_eq!(vm.last_error(), None);
+}
+
+/// The `log_a03` page keys (`0x401d7e`/`0x401dbf`: `sub`/`add 0x14`) turn the
+/// open retail history window by a page.
+///
+/// The adapter maps the host `PAGE_UP`/`PAGE_DOWN` onto those two buttons
+/// (the AGS table has no page bit); the delivery round pressed them after the
+/// window had closed, so this anchor presses them while `0x401217` owns the
+/// frame.
+#[test]
+fn aoi_page_keys_turn_the_open_log_window() {
+    let Ok(dir) = crysirror_aoi::census::require_game_dir(std::env::var_os("AOI_CENSUS_GAME"))
+    else {
+        eprintln!("skip: AOI_CENSUS_GAME is not set");
+        return;
+    };
+    let config = Config {
+        root: dir.display().to_string(),
+        container: crysirror_aoi::native::BOOT_CONTAINER.to_string(),
+        entry: crysirror_aoi::native::BOOT_ENTRY.to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the retail game");
+    let mut host = SaveHost::new();
+    let step = crysirror_aoi::native::LOG_PAGE_STEP;
+    let history = retail_open_log_window(&mut vm, &mut host, crysirror_aoi::native::LOG_VISIBLE_LINES + step + 1);
+    let max_top = history.len().saturating_sub(crysirror_aoi::native::LOG_VISIBLE_LINES);
+    // `_AgsexScroolBarPoint` clamps to `0..=total-visible`, so a page step lands
+    // on `min(0x14, max_top)`; the whole page needs `max_top >= 0x14`.
+    let landed = step.min(max_top);
+    eprintln!(
+        "aoi retail: 0x401d7e turns {step} rows of {} (max top {max_top}, lands {landed})",
+        history.len()
+    );
+    assert!(
+        landed >= 1,
+        "the retail intro history holds {} rows, so the top line cannot move and the \
+         page key would be unobservable",
+        history.len()
+    );
+    let key = |bit: u64| InputFrame {
+        buttons_down: 0,
+        buttons_pressed: bit,
+        pointer_x: 0,
+        pointer_y: 0,
+    };
+    let top = |vm: &crysirror_aoi::AoiVm| vm.machine().log_window().expect("open").top();
+    vm.step(&mut host, key(buttons::PAGE_DOWN), 16)
+        .expect("one page down");
+    assert_eq!(top(&vm), landed, "0x401dbf adds 0x14, clamped by 0x10002f50");
+    assert_eq!(
+        vm.machine().log_window().expect("open").visible().len(),
+        crysirror_aoi::native::LOG_VISIBLE_LINES
+    );
+    vm.step(&mut host, key(buttons::PAGE_UP), 16)
+        .expect("one page up");
+    assert_eq!(top(&vm), 0, "0x401d7e subtracts 0x14");
+    assert_eq!(vm.last_error(), None);
 }

@@ -1028,17 +1028,19 @@ static fact):
   button press. The native `0x1002` return is the only return; the host maps
   ESC (bit19→12) and the touch back gesture `MOUSE_RIGHT` (bit17→1) onto it
   (§Input bit table).
-- The snapshot schema is `AOIVMS10`: it adds the title's published scene ids
-  (so a restored title still removes its own layers when a later hand-over
-  frees it) to the `AOIVMS9` title `GameSave(0)` window state (the `+0x08` load
+- The snapshot schema is `AOIVMS11`: it adds the title panel's port-declared
+  key selection (`native::TitleTask::selection`, the row a direction edge
+  stepped onto) to the `AOIVMS10` published scene ids (so a restored title
+  still removes its own layers when a later hand-over frees it) and to the
+  `AOIVMS9` title `GameSave(0)` window state (the `+0x08` load
   window; the same `0x421b10` field set the Office window carries), the
   `AOIVMS8` `MessageWnd` producing script frame (`0x403006`'s `interp`), the
   `AOIVMS7` session history lines (`0x4010de`, outside the `0x44450` save
   block) and open `LogWnd` (top line, visual ids), the `AOIVMS6` hundred-slot
   `GameSave` page state (page, occupancy, ten row bands, ten page tabs), the
-  `SystemWnd` mode/volumes/exits and `ground+0x34`; `AOIVMS9` and older are
+  `SystemWnd` mode/volumes/exits and `ground+0x34`; `AOIVMS10` and older are
   refused by name.
-  `AoiVm::snapshot_schema` reports 10.
+  `AoiVm::snapshot_schema` reports 11.
 
 ### Input bit table (`_AgsKeyRun`, static)
 
@@ -1057,22 +1059,120 @@ for instead of passing the word through:
 | --- | --- | --- | --- |
 | `MOUSE_LEFT` (touch press) | 16 | 0 (`VK_LBUTTON`) | `0x1403` confirm; option-row/text hits |
 | `MOUSE_RIGHT` (back gesture) | 17 | 1 (`VK_RBUTTON`) | `0x1403`; `0x1002` return; `Cnt & 0x2` skip |
-| `UP` / `DOWN` | 4 / 5 | 4 / 5 | `LogWnd` one-line keys (`0x10`/`0x20`) |
-| `LEFT` / `RIGHT` | 2 / 3 | 6 / 7 | none decoded (title/office polls are pointer-driven) |
+| `UP` / `DOWN` | 4 / 5 | 4 / 5 | `LogWnd` one-line keys (`0x10`/`0x20`); the port's title selection (`PORT_TITLE_BACK`/`PORT_TITLE_FORWARD`) |
+| `LEFT` / `RIGHT` | 2 / 3 | 6 / 7 | no engine row (title/office polls are pointer-driven); the port's title selection |
 | `SHIFT` | 11 | 9 | none |
 | `ENTER` | 0 | 10 (`VK_RETURN`) | `0x1403`/`0x401` confirm |
 | `SPACE` | 1 | 11 | none |
-| `ESCAPE` | 19 | 12 (`VK_ESCAPE`) | `0x1403`; `0x1002` return |
+| `ESCAPE` | 19 | 12 (`VK_ESCAPE`) | script `0x07` waits, `0x1403` confirm and `0x1002` return; the port's title exit row (`PORT_TITLE_CANCEL`) |
 | `CTRL` | 12 | 12 + 13 | Esc cancel alias + `Cnt & 0x2000` held skip |
 | `ALT` | 54 | 14 | none |
 | `F1`..`F12` | 35..46 | 16..27 | table rows only |
 
 Unmapped host keys have no AGS row: letters, the editing keys (`TAB`,
-`BACKSPACE`, `HOME`/`END`, `INSERT`/`DELETE`) and `PAGE_UP`/`PAGE_DOWN` (the
-page keys exist only as the adapter's `LogWnd` `log_a03` model and stay in
-the raw host word). The template's `CTRL` is the phone's cancel key and
+`BACKSPACE`, `HOME`/`END`, `INSERT`/`DELETE`) and `PAGE_UP`/`PAGE_DOWN`. The
+page keys exist only as the adapter's `LogWnd` `log_a03` model: they stay in
+the raw host word, which `Machine::step` passes beside the translated block, so
+they turn that window's page only while `0x401217` owns the frame
+(`aoi_page_keys_turn_the_open_log_window`).
+The script census (§Script key-code census) fixes which rows have a script
+consumer: `0x07` waits wake on `0x1403`/`0x2000` only, and no script reads any
+other key. The template's `CTRL` is the phone's cancel key and
 carries both table bits: the `GameSave`/`SystemWnd` return is `Trg & 0x1002`,
 which has no Ctrl row, so a Ctrl-only mapping could never close them.
+
+### Script key-code census: who consumes a key (read-only, 2026-12-11)
+
+The delivery round left three control gaps open because it was never established
+whether the *scripts* consume the keys. The census walks the whole retail copy,
+reading only: every `*.vfs` → `AOIBOX8` → `AOIEV8` body, decoded instruction by
+instruction with the table `vm::layout` holds (so the census and the machine
+cannot drift apart), plus every string-heap entry of every body.
+
+| denominator | count |
+| --- | --- |
+| `AOIEV8` scripts | 352 |
+| instruction units | 81,548 |
+| distinct opcodes used | 47 |
+| string-heap entries | 41,386 |
+| heap entries naming a key API (`_AgsKeyTrg`, `_AgsKeyCnt`, `IsKeyPressed`, `GetAsyncKeyState`, `VK_`, `SetDefaultTextSLot`) | 0 |
+| opcodes whose handler reads the AGS key block | 2 (`0x07` wait, `0x31` `MessageWnd`) |
+| `0x75` sites | 4 (`ev1803`), all named or absent — see below |
+| `0x07` wait sites | 244, in 90 scripts |
+
+`0x07` is the script-level key surface. Its handler `0x403338` evaluates one
+value and calls `_CTaskWait@16(v, 0x1403, 0x2000, 2)`, so a script wait wakes on
+`_AgsKeyTrg & 0x1403` (left press bit 0, right press bit 1, `VK_RETURN` bit 10,
+`VK_ESCAPE` bit 12) or `_AgsKeyCnt & 0x2000` (`VK_CONTROL` bit 13), and on
+nothing else. The other reader is the window itself: `0x31` allocates the
+`MessageWnd`, whose `0x407dd0` poll reads the same `0x1403`/`0x1002` words.
+Opcode `0x75` also sits in the syscall inventory's `_AgsKeyTrg` row, but only
+through its shared call site `0x41ed84` (the export family
+`_AgsTaskDiscipleFree`/`_DTaskSpriteDirectionA`/`_DTaskSpriteDirectionB`/
+`_MTaskAgsexButtonRun`); its four retail sites are `ev1803[0x193]` and
+`[0x1b4]` with an absent operand and `[0x1f0]`/`[0x229]` with the character
+names 布拉德/菲, the named task/sprite form, and the handler stays `Open`. Under
+either reading the only masks a script can reach are `0x1403`/`0x2000`/`0x1002`,
+so the direction rows 4..7, `VK_SPACE` (11), the modifier rows 9/14, the
+function rows 16..27 and the page keys have **no script consumer**: no site
+tests one and no mask contains one. Wait budgets (the `v` operand): 118 sites
+wait 8 ticks, 118 wait 20, 3 wait 10, 2 wait 2, 1 waits 12 and 2 wait 300.
+
+The 229 numeric operands that equal a candidate VK value were then read in
+place. None is a key code; each one is a script variable slot, a comparison
+value or a branch target:
+
+| value | hits | where they are |
+| --- | --- | --- |
+| `0x0D` | 177 | 138 `0x40` BGM track numbers (`ev1300[0x0c]`); 19 `0x0a` (18 comparison values + 1 counter index); 10 `0x20` (7 value stores + 3 `counter 0x000d` indices); 4 `0x50` territory operands (`ev0002[0x1ec]`); 2 `0x38` numeric slot names (`ev0000[0x4b2]`); 2 `0x26`/`0x27` flag **indices**; 1 `0x23`; 1 `0x4a` |
+| `0x1B` | 10 | 4 `0x0a` comparisons against `counter 0x4000` (`ho1001[0x16a5]`); 3 `0x20` counter-slot indices `0x1b` (`pro01[0xaf]`); 3 `0x26` flag-slot indices `0x1b` (`pro01[0x324]`) |
+| `0x20` | 3 | `0x0a` comparisons only (`qize[0xa65]`) |
+| `0x21` | 8 | 7 `0x0a` comparisons (`ev0000[0x29b]`: `counter 0x0a == 33`); 1 branch target address |
+| `0x22` | 2 | `0x0a` comparisons (`ev1401[0x4f92]`), the second one a target address |
+| `0x25` | 8 | 6 `0x20` counter stores of 37 (`pro01[0x224]`, the `0x28` random branch); 1 branch target address |
+| `0x26` | 3 | branch target addresses 38 (`ev1100[0x0c]`), 1 comparison |
+| `0x27` | 2 | `0x0a` comparisons (`qize[0xc27]`) |
+| `0x28` | 16 | 10 `0x0a` comparisons, 3 `0x20` counter stores, 1 `0x0b` jump target, 1 comparison |
+
+So the census splits the three gaps by owner:
+
+* **ENTER / ESC** — an engine row *and* a script row: `0x07` waits wake on bits
+  10/12, `MessageWnd` confirms on `0x1403`, and `GameSave`/`SystemWnd`/`LogWnd`
+  return on `0x1002` (which carries bit 12). The host's `ESCAPE` already lands
+  on bit 12, so the window consumers are engine behaviour, exercised by
+  `aoi_escape_closes_the_save_window`.
+* **arrows (bits 4..7)** — one engine consumer only: the `LogWnd` poll
+  (`0x401bed`/`0x401c11`, one line each). The title and Office polls are
+  pointer-driven, so on the title the delivery frame's D-pad had no consumer at
+  all. Port-declared, below.
+* **page keys** — no AGS row and no script row; the `log_a03` buttons
+  (`0x401d7e`/`0x401dbf`, ±`0x14`) are built by the adapter from the raw host
+  word and only while `0x401217` owns the frame. The delivery round pressed them
+  after the window had closed (a step-order fault, not a consumer gap).
+
+### Port-declared title keys (`native::PORT_TITLE_*`)
+
+The title poll `0x40a1a9` reads the pointer and `_AgsKeyTrg & 0x1403`, and the
+census above finds no script or window row for the direction keys, so the
+delivery frame's D-pad and back key reached nothing on the title. The port
+declares them beside the measured rows rather than inside them:
+
+| Row | AGS bits | Consumer |
+| --- | --- | --- |
+| `PORT_TITLE_BACK` | `0x50` (`VK_UP`+`VK_LEFT`, 4/6) | `native::TitleTask::navigate(false)` steps the panel selection back one bound row |
+| `PORT_TITLE_FORWARD` | `0xA0` (`VK_DOWN`+`VK_RIGHT`, 5/7) | `TitleTask::navigate(true)`, one row forward |
+| `PORT_TITLE_CONFIRM` | `0x401` (left press + `VK_RETURN`) | dispatches the selected row through the same `MenuAction` a pointer hit would |
+| `PORT_TITLE_CANCEL` | `0x1000` (`VK_ESCAPE` bit 12) | dispatches the panel's own `SystemEnd` entry (`+0x10`, `_AgsexSystemEnd`) |
+
+The engine's pointer row keeps priority: a hovered entry plus any `0x1403` row
+(ESC included) still dispatches that entry, so nothing measured changes. The
+selection starts empty and only a direction edge fills it, so a tap that misses
+every entry still dispatches nothing, and the panel's `DataDefault`/unbound
+slots (`UiPanel::actions`) are never selectable. `navigate` wraps, so every
+press is one visible move. The state is carried by `AOIVMS11`.
+
+None of these four rows is engine behaviour; the engine reaches every one of
+those dispatch entries through a pointer hit only.
 
 ### SystemWnd is sound settings, not a save window (static)
 

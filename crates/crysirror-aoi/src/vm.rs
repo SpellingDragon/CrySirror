@@ -344,7 +344,7 @@ pub struct Machine {
     /// with no shared decoder (SATD #1), so the task completes at once, the
     /// script continues and each name is warned about once.
     ///
-    /// Diagnostic state, not script state: deliberately outside the `AOIVMS10`
+    /// Diagnostic state, not script state: deliberately outside the `AOIVMS11`
     /// snapshot so the save format does not grow for a per-process log record.
     degraded: BTreeSet<String>,
     /// Instructions executed across every frame, for evidence prints.
@@ -2207,10 +2207,13 @@ impl Machine {
     /// needs. Resource identities are never serialized; the title territory's
     /// capability path is kept as its relative spelling and rebuilt on restore.
     ///
-    /// Schema `AOIVMS10` adds the title's published scene ids, so a restored
-    /// title still removes its own layers when a later hand-over frees it.
+    /// Schema `AOIVMS11` adds the title panel's port-declared key selection
+    /// (`native::TitleTask::selection`), so a restored title still dispatches
+    /// the row the delivery frame had stepped onto; `AOIVMS10` added the
+    /// title's published scene ids, so a restored title still removes its own
+    /// layers when a later hand-over frees it.
     /// The magic field is eight bytes, so the two-digit schema spells
-    /// `AOIVMS10` without the NUL the one-digit schemas carry.
+    /// `AOIVMS11` without the NUL the one-digit schemas carry.
     /// `AOIVMS9` added the title's `GameSave(0)` window state (the
     /// `+0x08` load window; the same `0x421b10` field set the Office window
     /// already carried), so a snapshot taken on the title restores the open
@@ -2226,7 +2229,7 @@ impl Machine {
     /// predates the per-tick `_CTaskWait` predicate; all are refused for the
     /// same reason: a snapshot is never reinterpreted.
     pub fn snapshot(&self) -> Vec<u8> {
-        let mut out = b"AOIVMS10".to_vec();
+        let mut out = b"AOIVMS11".to_vec();
         out.extend_from_slice(&(self.frames.len() as u32).to_le_bytes());
         for frame in &self.frames {
             out.extend_from_slice(&(frame.pc as u32).to_le_bytes());
@@ -2316,6 +2319,13 @@ impl Machine {
                     out.extend_from_slice(&entry.extent.y.to_le_bytes());
                     out.extend_from_slice(&entry.extent.width.to_le_bytes());
                     out.extend_from_slice(&entry.extent.height.to_le_bytes());
+                }
+                match title.selection_index() {
+                    None => out.push(0),
+                    Some(index) => {
+                        out.push(1);
+                        out.extend_from_slice(&(index as u32).to_le_bytes());
+                    }
                 }
                 out.push(title.dispatched().map_or(0, MenuAction::code));
                 push_save(&mut out, title.save());
@@ -2440,9 +2450,10 @@ impl Machine {
     pub fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         let mut cursor = Reader::new(bytes);
         ensure!(
-            cursor.take(8)? == b"AOIVMS10",
-            "not an aoi machine snapshot (schema AOIVMS10); an AOIVMS9 snapshot carried the \
-             title's GameSave window but not its published scene ids, an AOIVMS8 snapshot \
+            cursor.take(8)? == b"AOIVMS11",
+            "not an aoi machine snapshot (schema AOIVMS11); an AOIVMS10 snapshot carried the \
+             title's scene ids but not the panel's key selection, an AOIVMS9 snapshot carried \
+             the title's GameSave window but not those ids, an AOIVMS8 snapshot \
              carried the MessageWnd's producing script frame but not the title's GameSave \
              window, an AOIVMS7 snapshot carried the LogWnd history but not that frame, an \
              AOIVMS6 snapshot carried the hundred-slot GameSave page model but not that \
@@ -2601,6 +2612,20 @@ impl Machine {
                         extent,
                     });
                 }
+                let panel = crate::ui::UiPanel::from_parts(entries, assembled);
+                let selection = match cursor.byte()? {
+                    0 => None,
+                    _ => {
+                        let index = cursor.u32()? as usize;
+                        ensure!(
+                            index < panel.actions().len(),
+                            "snapshot holds title selection {index}; the stored panel binds {} \
+                             rows",
+                            panel.actions().len()
+                        );
+                        Some(index)
+                    }
+                };
                 let dispatched = match cursor.byte()? {
                     0 => None,
                     code => Some(
@@ -2631,7 +2656,8 @@ impl Machine {
                         height,
                         offset,
                     },
-                    crate::ui::UiPanel::from_parts(entries, assembled),
+                    panel,
+                    selection,
                     dispatched,
                     save,
                     visuals,
