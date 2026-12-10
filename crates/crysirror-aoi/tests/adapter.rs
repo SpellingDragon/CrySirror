@@ -5688,3 +5688,75 @@ fn aoi_page_keys_turn_the_open_log_window() {
     assert_eq!(top(&vm), 0, "0x401d7e subtracts 0x14");
     assert_eq!(vm.last_error(), None);
 }
+
+/// Port-declared selection marker: the keyboard selection has a visible
+/// outlet on the title panel. The marker is port chrome rendered through the
+/// shared text surface, drawn over the selected bound entry and moved with
+/// the direction edges.
+#[test]
+fn aoi_title_selection_marker_follows_the_arrows() {
+    fn marker_bounds(host: &RecordingHost) -> Option<crysirror_core::state::Rect> {
+        host.commands().iter().rev().find_map(|command| match command {
+            Command::PutVisual { id, node }
+                if *id == crysirror_aoi::native::TITLE_MARKER_VISUAL_ID =>
+            {
+                match &node.visual {
+                    Visual::Text(run) if run.text == "> SELECT" => Some(run.bounds),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+    }
+    let dir = title_menu_fixture("title-marker");
+    let config = Config {
+        root: dir.display().to_string(),
+        container: "t.box".to_string(),
+        entry: "t0.txt".to_string(),
+    };
+    let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
+    let mut host = RecordingHost::new();
+    vm.step(&mut host, title_key(0), 8)
+        .expect("the halting entry script hands over to the title task");
+    drive_title_to_poll(&mut vm, &mut host);
+    assert!(marker_bounds(&host).is_none(), "no marker before a selection");
+    vm.step(&mut host, title_key(buttons::DOWN), 8)
+        .expect("the first direction edge selects row 0");
+    vm.step(&mut host, InputFrame::default(), 8)
+        .expect("the marker draws on the following poll tick");
+    let first = vm
+        .machine()
+        .title()
+        .expect("the title task runs")
+        .panel()
+        .action_extent(0)
+        .expect("row 0's extent");
+    let drawn = marker_bounds(&host).expect("the marker visual is submitted");
+    assert_eq!(drawn.x, first.x.saturating_add(4));
+    assert_eq!(
+        drawn.y,
+        first
+            .y
+            .saturating_add((first.height as i32 - 24).max(0) / 2),
+        "the marker sits inside row 0's extent"
+    );
+    vm.step(&mut host, title_key(buttons::RIGHT), 8)
+        .expect("the second edge moves to row 1");
+    vm.step(&mut host, InputFrame::default(), 8)
+        .expect("the marker redraws");
+    let second = vm
+        .machine()
+        .title()
+        .expect("the title task still runs")
+        .panel()
+        .action_extent(1)
+        .expect("row 1's extent");
+    let moved = marker_bounds(&host).expect("the marker visual follows");
+    assert_eq!(
+        moved.y,
+        second
+            .y
+            .saturating_add((second.height as i32 - 24).max(0) / 2),
+        "the marker moved to row 1"
+    );
+}

@@ -268,6 +268,7 @@ pub struct TitleTask {
     /// so a tap outside every entry still dispatches nothing (the engine's
     /// pointer-only poll is unchanged).
     selection: Option<usize>,
+    marker_shown: bool,
     dispatched: Option<MenuAction>,
     /// `0x421b10(0)`: the load window the poll's `+0x08` entry opened, the
     /// same task the Office `ofc_c03` key opens. While one is open it owns
@@ -316,6 +317,7 @@ impl TitleTask {
             },
             scroll_frames: 0,
             selection: None,
+            marker_shown: false,
             dispatched: None,
             save: None,
             transition,
@@ -373,6 +375,43 @@ impl TitleTask {
             (Some(index), true) => (index + 1) % rows,
             (Some(index), false) => (index + rows - 1) % rows,
         });
+    }
+
+    /// Draw (or clear) the port-declared selection marker over the selected
+    /// entry. Idempotent: the Poll tick re-submits the same visual id.
+    fn present_marker(&mut self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        let Some(index) = self.selection else {
+            if self.marker_shown {
+                host.submit(client, &[Command::RemoveVisual { id: TITLE_MARKER_VISUAL_ID }])?;
+                self.marker_shown = false;
+            }
+            return Ok(());
+        };
+        let Some(extent) = self.panel.action_extent(index) else {
+            return Ok(());
+        };
+        let face = resolve_message_face(host, client)?;
+        let node = VisualNode {
+            z: 5,
+            visual: Visual::Text(TextRun {
+                text: "> SELECT".to_string(),
+                font: face,
+                size_px: 20,
+                bounds: Rect {
+                    x: extent.x.saturating_add(4),
+                    y: extent
+                        .y
+                        .saturating_add((extent.height as i32 - 24).max(0) / 2),
+                    width: extent.width.saturating_sub(8),
+                    height: 24,
+                },
+                color: Color([255, 0xE0, 0x40, 255]),
+                layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+            }),
+        };
+        host.submit(client, &[Command::PutVisual { id: TITLE_MARKER_VISUAL_ID, node }])?;
+        self.marker_shown = true;
+        Ok(())
     }
 
     /// The load window while one is open (`0x421b10(0)`).
@@ -436,6 +475,7 @@ impl TitleTask {
             territory,
             scroll_frames,
             selection,
+            marker_shown: false,
             dispatched,
             save,
             transition: Transition::from_progress(scroll_frames),
@@ -541,6 +581,7 @@ impl TitleTask {
                 Ok(TitleTick::Waiting)
             }
             TitlePhase::Poll => {
+                self.present_marker(host, client)?;
                 // `_MTaskAgsexButtonRun(panel, &out)`: the entry under the
                 // pointer. The confirm trigger is the wait predicate's trigger
                 // mask; which key bit that is stays open (design gate §7).
@@ -585,6 +626,13 @@ impl TitleTask {
         }
     }
 }
+
+/// Port-declared selection marker drawn over the selected title entry.
+/// The engine's own cursor graphics are part of the panel buttons' art; the
+/// delivery frame needs a visible outlet for the keyboard selection, so the
+/// marker is port chrome (not engine behaviour) rendered through the shared
+/// text surface.
+pub const TITLE_MARKER_VISUAL_ID: u32 = 0x7E01;
 
 /// The `Office` task: the in-game main screen `0x41f175` allocates.
 ///

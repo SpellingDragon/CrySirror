@@ -818,6 +818,19 @@ impl UiPanel {
             .collect()
     }
 
+    /// The extent of the `index`-th bound entry, in [`Self::actions`] order.
+    ///
+    /// The port-declared selection marker draws over it; the same filter keeps
+    /// one index space for navigation and drawing.
+    pub fn action_extent(&self, index: usize) -> Option<Rect> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.display)
+            .filter(|entry| entry.action.is_some())
+            .nth(index)
+            .map(|entry| entry.extent)
+    }
+
     /// `_MTaskAgsexButtonRun`: the action of the entry under the pointer.
     ///
     /// The native rectangle comparison was not located (design gate §7), so
