@@ -6306,12 +6306,34 @@ impl Machine {
                             );
                         }
                         AudioPreparePhase::Ready => {
-                            let resource = receipt.resource.with_context(|| {
-                                format!(
+                            let Some(resource) = receipt.resource else {
+                                // A later request on the same channel replaced
+                                // this preparation; the shared engine reports
+                                // the replaced voice as a Ready receipt with no
+                                // handle. The native lets the newest request win
+                                // and the replaced voice never starts.
+                                let superseded = self
+                                    .pending_audio
+                                    .iter()
+                                    .enumerate()
+                                    .any(|(other, queued)| {
+                                        other > index && queued.channel == pending.channel
+                                    });
+                                if superseded {
+                                    log::debug!(
+                                        target: "crysirror_artemis",
+                                        "audio preparation on channel {} was replaced by a \
+                                         later request; the stale receipt is dropped",
+                                        pending.channel
+                                    );
+                                    self.pending_audio.remove(index);
+                                    continue;
+                                }
+                                bail!(
                                     "audio resource ready without a handle on channel {}",
                                     pending.channel
-                                )
-                            })?;
+                                );
+                            };
                             host.release_audio_resource_preparation(client, pending.ticket)?;
                             let kept = resource;
                             let ticket = host.begin_audio(
