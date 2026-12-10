@@ -434,7 +434,6 @@ impl Screens {
         &self.title
     }
 
-    /// The open DATA screen, if any.
     /// Whether a game sub-screen owns the frame (`0x42a3aa` screen states):
     /// the native script loop is suspended while one is open, so pointer
     /// edges reach that screen only - never the dialogue behind it.
@@ -446,6 +445,7 @@ impl Screens {
             || self.network().is_some()
     }
 
+    /// The open DATA screen, if any.
     pub fn data(&self) -> Option<&DataScreen> {
         self.data.as_ref()
     }
