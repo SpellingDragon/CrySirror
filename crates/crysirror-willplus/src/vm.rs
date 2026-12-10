@@ -197,6 +197,7 @@ pub struct State {
     /// `cclass.lua_Layers` sets (Lua system layer).
     pub ui: crate::layers::Layers,
     /// Nesting depth of `NeedProcess(LUA_PROCESS_GAME_PAUSED)` minus `..._UNPAUSED`.
+    #[serde(default)]
     pub pause_depth: u32,
     /// Pointer in canvas pixels.
     pub cursor: [f64; 2],
@@ -557,11 +558,12 @@ impl Machine {
         if !self.uploads.contains_key(&key) {
             let upload = self.next_upload;
             self.next_upload += 1;
-            // AdvHD PNA embedded PNGs store sRGB-premultiplied RGB; unpremultiply
-            // before uploading as straight-alpha textures to prevent dark seams.
+            // AdvHD PNA embedded PNGs store sRGB-premultiplied RGB with zeroed
+            // transparent pixels; unpremultiply and bleed adjacent opaque RGB
+            // into border transparent texels so linear sampling adds no seams.
             let mut surface = crysirror_image::decode_standard(&pna.1[part.png.clone()])
                 .with_context(|| format!("decode AdvHD PNA part {file}#{id}.png"))?;
-            unpremultiply_rgba(&mut surface.rgba);
+            unpremultiply_and_bleed_rgba(&mut surface.rgba, surface.width, surface.height);
             let path = host.upload_rgba(self.client, upload, surface.width, surface.height, &surface.rgba)?;
             self.uploads.insert(key.clone(), (path.relative().to_owned(), [surface.width, surface.height]));
         }
@@ -1466,9 +1468,11 @@ impl Machine {
                 if pattern == "*" {
                     self.state.layers.clear();
                     self.state.tweens.clear();
+                    self.state.queued.clear();
                 } else {
                     self.state.layers.remove(&pattern);
                     self.state.tweens.retain(|tween| tween.layer != pattern);
+                    self.state.queued.retain(|(layer, _), _| layer != &pattern);
                 }
                 self.dirty = true;
             }
@@ -1979,11 +1983,7 @@ impl Bridge<'_> {
     }
 }
 
-/// Menu click delivery: `MenuLButtonDown`/`MenuLButtonUp` hand
-/// `mouseLdown`/`mouseLup` the event's `(key, record, x, y, flag)` (the set
-/// name is consumed by the dispatcher) and then run the selected button's
-/// command through `MenuButtonJobPos(ret, "LD"/"LU", x, y)`. Both gate on
-fn unpremultiply_rgba(rgba: &mut [u8]) {
+fn unpremultiply_and_bleed_rgba(rgba: &mut [u8], width: u32, height: u32) {
     for p in rgba.chunks_exact_mut(4) {
         let a = u32::from(p[3]);
         if a == 0 {
@@ -1993,6 +1993,41 @@ fn unpremultiply_rgba(rgba: &mut [u8]) {
         } else if a < 255 {
             for c in &mut p[..3] {
                 *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    }
+    let (w, h) = (width as usize, height as usize);
+    if w == 0 || h == 0 || rgba.len() < w * h * 4 {
+        return;
+    }
+    let src = rgba.to_vec();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            if src[idx + 3] != 0 {
+                continue;
+            }
+            let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
+            let y0 = y.saturating_sub(1);
+            let y1 = (y + 1).min(h - 1);
+            let x0 = x.saturating_sub(1);
+            let x1 = (x + 1).min(w - 1);
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    let nidx = (ny * w + nx) * 4;
+                    let na = u32::from(src[nidx + 3]);
+                    if na > 0 {
+                        sr += u32::from(src[nidx]) * na;
+                        sg += u32::from(src[nidx + 1]) * na;
+                        sb += u32::from(src[nidx + 2]) * na;
+                        sa += na;
+                    }
+                }
+            }
+            if sa > 0 {
+                rgba[idx] = ((sr + sa / 2) / sa) as u8;
+                rgba[idx + 1] = ((sg + sa / 2) / sa) as u8;
+                rgba[idx + 2] = ((sb + sa / 2) / sa) as u8;
             }
         }
     }
@@ -2549,12 +2584,12 @@ mod tests {
         host.put_asset("script/LegacyGame.lua", legacy_lua.as_bytes());
     }
 
-    fn make_single_part_pna(id: i32, png: &[u8]) -> Vec<u8> {
+    fn make_single_part_pna(id: i32, width: u32, height: u32, png: &[u8]) -> Vec<u8> {
         let mut buf = b"PNAP".to_vec();
-        for v in [804u32, 3, 1, 1] {
+        for v in [804u32, width, height, 1] {
             buf.extend(v.to_le_bytes());
         }
-        for v in [0i32, id, 10, 20, 3, 1, 0] {
+        for v in [0i32, id, 10, 20, width as i32, height as i32, 0] {
             buf.extend(v.to_le_bytes());
         }
         buf.extend(1.0f64.to_le_bytes());
@@ -2564,22 +2599,44 @@ mod tests {
     }
 
     #[test]
-    fn pna_part_upload_unpremultiplies_alpha() {
+    fn pna_part_upload_unpremultiplies_and_bleeds_transparent_edges() {
         let png = crysirror_image::encode_png(&crysirror_image::ImageSurface {
-            width: 3,
-            height: 1,
-            // Premultiplied semi-transparent pixel, transparent pixel, opaque pixel.
-            rgba: vec![71, 60, 59, 137, 0, 0, 0, 0, 200, 150, 100, 255],
+            width: 5,
+            height: 2,
+            rgba: vec![
+                // Row 0: opaque, edge-adj, far transparent, edge-adj, premultiplied semi
+                255, 241, 218, 255,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  71, 60, 59, 137,
+                // Row 1: edge-adj, diag-adj, far transparent, diag-adj, edge-adj
+                0, 0, 0, 0,          0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,  0, 0, 0, 0,
+            ],
         }).unwrap();
-        let pna = make_single_part_pna(14, &png);
+        let pna = make_single_part_pna(14, 5, 2, &png);
         let mut host = StubHost::new();
         host.put_asset("graphic/char.pna", &pna);
         let mut vm = Machine::new(ClientId(1), vec!["graphic".into()], "START");
         let _ = vm.part_image(&mut host, "char.pna", 14).unwrap().unwrap();
         let (_, _, rgba) = host.uploaded_rgba.values().next().unwrap();
-        assert_eq!(&rgba[0..4], &[132, 112, 110, 137], "premultiplied PNA seam pixel must be unpremultiplied");
-        assert_eq!(&rgba[4..8], &[0, 0, 0, 0]);
-        assert_eq!(&rgba[8..12], &[200, 150, 100, 255]);
+        let px = |x: usize, y: usize| -> &[u8] { let i = (y * 5 + x) * 4; &rgba[i..i + 4] };
+        assert_eq!(px(0, 0), &[255, 241, 218, 255]);
+        assert_eq!(px(1, 0), &[255, 241, 218, 0], "transparent edge next to opaque must inherit RGB");
+        assert_eq!(px(0, 1), &[255, 241, 218, 0]);
+        assert_eq!(px(1, 1), &[255, 241, 218, 0], "diagonal corner transparent pixel must inherit RGB");
+        assert_eq!(px(2, 0), &[0, 0, 0, 0], "distant transparent pixel stays zero");
+        assert_eq!(px(2, 1), &[0, 0, 0, 0]);
+        assert_eq!(px(4, 0), &[132, 112, 110, 137], "premultiplied PNA seam pixel must be unpremultiplied");
+        assert_eq!(px(3, 0), &[132, 112, 110, 0]);
+        assert_eq!(px(3, 1), &[132, 112, 110, 0]);
+        assert_eq!(px(4, 1), &[132, 112, 110, 0]);
+    }
+
+    #[test]
+    fn legacy_save_without_pause_depth_deserializes() {
+        let mut value = serde_json::to_value(State::default()).unwrap();
+        value.as_object_mut().unwrap().remove("pause_depth");
+        value.as_object_mut().unwrap().insert("paused".into(), serde_json::Value::Bool(false));
+        let restored: State = serde_json::from_value(value).unwrap();
+        assert_eq!(restored.pause_depth, 0);
+        assert!(!restored.is_paused());
     }
 
     #[test]

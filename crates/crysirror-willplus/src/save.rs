@@ -285,12 +285,6 @@ impl Machine {
             let (process, argument) = self.state.processes.remove(0);
             let name = crate::system::constants().into_iter().find(|(k, v)| *v == process && k.starts_with("LUA_PROCESS_")).map_or("?", |(k, _)| k);
             match name {
-                "LUA_PROCESS_SAVEGAME" => self.save_to(host, MODE_NORMAL, argument)?,
-                "LUA_PROCESS_QUICKSAVEGAME" => {
-                    let next = self.newest(host, MODE_QUICK) % 5 + 1;
-                    self.save_to(host, MODE_QUICK, next)?;
-                }
-                "LUA_PROCESS_SELECTSAVEGAME" => self.save_to(host, MODE_SELECT, 0)?,
                 "LUA_PROCESS_LOADGAME" => self.load_from(host, MODE_NORMAL, argument)?,
                 "LUA_PROCESS_QUICKLOADGAME" => {
                     let slot = if argument > 0 { argument } else { self.newest(host, MODE_QUICK) };
@@ -327,9 +321,6 @@ impl Machine {
                         let channel = crate::vm::sound_channel(&slot);
                         self.play(host, channel, &slot, &file, false, false, 10)?;
                     }
-                }
-                "LUA_PROCESS_MOUSEMOVE" => {
-                    self.state.cursor = [f64::NAN; 2];
                 }
                 //Settings the scripts already hold (re-read where used),
                 //data list refreshes, and window-system requests a
