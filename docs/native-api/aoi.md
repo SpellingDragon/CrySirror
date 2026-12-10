@@ -730,7 +730,9 @@ id the task published (`native::TitleTask::close`).
 - `vm::Machine` pumps `InputFrame` once per `step` (`buttons_pressed` → Trg,
   `buttons_down` → Cnt, pointer → MouseX/Y). `InputFrame` has no
   `_AgsKeyTrgEx` channel, so the third wait mask (`2`) never fires from a host
-  frame; the key → bit table of `_AgsKeyRun` is 未知 (tests use synthetic bits).
+  frame; the key → bit table of `_AgsKeyRun` is frozen in
+  [§Input bit table](#input-bit-table-_agskeyrun-static) and
+  `vm.rs::ags_button_bits` performs the host translation.
 - `0x07` is `_CTaskWait@16(v,0x1403,0x2000,2)`; see
   [the tick section](#0x07-wait-unit-tick-0311). The adapter re-evaluates the
   predicate at the top of every `step` and yields `VmYield::WaitForInput` on a
@@ -1023,9 +1025,9 @@ static fact):
   decoded); the tab and exit rectangles are the adapter's stacked-extent
   model (the native `EntrySp` placement is unknown); the two yes/no message
   boxes (`0x420630`, texts `0x44958c`/`0x4495a4`) are collapsed to the
-  button press. Touch has no right button or Esc, so the native `0x1002`
-  return is the only return and a window opened on a touch-only host names
-  that gap in the host log.
+  button press. The native `0x1002` return is the only return; the host maps
+  ESC (bit19→12) and the touch back gesture `MOUSE_RIGHT` (bit17→1) onto it
+  (§Input bit table).
 - The snapshot schema is `AOIVMS10`: it adds the title's published scene ids
   (so a restored title still removes its own layers when a later hand-over
   frees it) to the `AOIVMS9` title `GameSave(0)` window state (the `+0x08` load
@@ -1043,11 +1045,34 @@ static fact):
 `_AgsKeyRun` (`0x100077ca`) polls `GetAsyncKeyState` (`0x10023310`) into
 `Trg`/`Cnt`: bit0 = `VK_LBUTTON`, bit1 = `VK_RBUTTON`, bits 4..7 =
 `VK_UP/DOWN/LEFT/RIGHT`, bit8 = Apps, bit9 = Shift, bit10 = Enter, bit11 =
-Space, bit12 = Esc, bit13 = Ctrl, bit14 = Alt, bit16.. = F1... The host
-reports the touch press as `MOUSE_LEFT` (bit16); `vm.rs::ags_button_bits`
-moves it to bit0. Masks: `0x1403` = left/right/Enter/Esc (MessageWnd
-confirm), `0x1002` = right/Esc (window return), `0x2000` = Ctrl (`0x07`
-wait mask).
+Space, bit12 = Esc, bit13 = Ctrl, bit14 = Alt, bit16.. = F1... Masks: `0x1403`
+= left/right/Enter/Esc (MessageWnd confirm), `0x1002` = right/Esc (window
+return), `0x2000` = Ctrl (`0x07` wait mask).
+
+The host word (`crysirror_core::service::buttons`) has its own layout, so
+`vm.rs::ags_button_bits` translates every key onto the table row it stands
+for instead of passing the word through:
+
+| Host key | Host bit | AGS bit | Engine consumer in this title |
+| --- | --- | --- | --- |
+| `MOUSE_LEFT` (touch press) | 16 | 0 (`VK_LBUTTON`) | `0x1403` confirm; option-row/text hits |
+| `MOUSE_RIGHT` (back gesture) | 17 | 1 (`VK_RBUTTON`) | `0x1403`; `0x1002` return; `Cnt & 0x2` skip |
+| `UP` / `DOWN` | 4 / 5 | 4 / 5 | `LogWnd` one-line keys (`0x10`/`0x20`) |
+| `LEFT` / `RIGHT` | 2 / 3 | 6 / 7 | none decoded (title/office polls are pointer-driven) |
+| `SHIFT` | 11 | 9 | none |
+| `ENTER` | 0 | 10 (`VK_RETURN`) | `0x1403`/`0x401` confirm |
+| `SPACE` | 1 | 11 | none |
+| `ESCAPE` | 19 | 12 (`VK_ESCAPE`) | `0x1403`; `0x1002` return |
+| `CTRL` | 12 | 12 + 13 | Esc cancel alias + `Cnt & 0x2000` held skip |
+| `ALT` | 54 | 14 | none |
+| `F1`..`F12` | 35..46 | 16..27 | table rows only |
+
+Unmapped host keys have no AGS row: letters, the editing keys (`TAB`,
+`BACKSPACE`, `HOME`/`END`, `INSERT`/`DELETE`) and `PAGE_UP`/`PAGE_DOWN` (the
+page keys exist only as the adapter's `LogWnd` `log_a03` model and stay in
+the raw host word). The template's `CTRL` is the phone's cancel key and
+carries both table bits: the `GameSave`/`SystemWnd` return is `Trg & 0x1002`,
+which has no Ctrl row, so a Ctrl-only mapping could never close them.
 
 ### SystemWnd is sound settings, not a save window (static)
 
@@ -1086,9 +1111,9 @@ hotspot rectangle source and the four-item comparison semantics around
 "`0x409a5c` stores 0 at startup and no script writes it" 未知; the container
 sub-code bodies and the 13-byte header's second/third field meaning beyond
 length/block-size 未知; `dragon.dat`/`dragon.red` field tables 未知.
-Touch has no right button or Esc: the `GameSave`/`SystemWnd` return is the
-native `_AgsKeyTrg & 0x1002` only, so a touch-only host cannot leave the
-windows until a host mapping exists (named at window open; delivery risk).
+The `GameSave`/`SystemWnd` return is the native `_AgsKeyTrg & 0x1002` only;
+the host maps ESC (bit19→12) and the touch back gesture `MOUSE_RIGHT`
+(bit17→1) onto those bits, so a touch-only session can leave the windows.
 The slot confirm/cancel key ids (`0x14`/`0x15`/`0x16`) are not decoded: the
 adapter model is select-then-confirm over the ten page tabs and the
 hundred-slot table above. Both `sav_*` and `sys_*` entry spellings are

@@ -96,7 +96,8 @@ pub struct InputState {
 }
 
 impl InputState {
-    /// Per-frame pump (`_AgsKeyRun`): the host frame lands in the block.
+    /// Per-frame pump (`_AgsKeyRun`): the host frame's key word lands in the
+    /// block through [`ags_button_bits`].
     ///
     /// `_AgsKeyTrgEx` (`+0x34`) has no `InputFrame` channel, so the third
     /// reading stays 0; the wait predicate's third mask (`2`) therefore never
@@ -1207,7 +1208,13 @@ impl Machine {
                     .log_window
                     .as_mut()
                     .expect("the log window was just checked");
-                window.tick(&self.input, host, client, &mut self.next_visual)?
+                window.tick(
+                    &self.input,
+                    input.buttons_pressed,
+                    host,
+                    client,
+                    &mut self.next_visual,
+                )?
             };
             match tick {
                 crate::native::LogTick::Stay => return Ok(VmYield::WaitForInput),
@@ -3171,12 +3178,50 @@ impl<'a> Reader<'a> {
 
 /// Map the host frame's button word into the AGS key word.
 ///
-/// The host reports the touch pointer's press as `MOUSE_LEFT` (`1 << 16`), but
-/// AGS reads the pointer's press as `MK_LBUTTON` (`1`), the bit the title wait
-/// predicate (`0x1403`) and the button runner test. The host bit is not an
-/// AGS key, so it is moved down instead of being passed through; every other
-/// bit keeps its meaning.
+/// `_AgsKeyRun` (`0x100077ca`) fills `Trg`/`Cnt` from its own table
+/// (`docs/native-api/aoi.md` §Input bit table): bit0 = `VK_LBUTTON`, bit1 =
+/// `VK_RBUTTON`, bits 4..7 = `VK_UP/DOWN/LEFT/RIGHT`, bit9 = Shift, bit10 =
+/// Enter, bit11 = Space, bit12 = Esc, bit13 = Ctrl, bit14 = Alt, bits 16..27
+/// = F1..F12. The host word (`crysirror_core::service::buttons`) has its own
+/// layout, so every key is moved onto the AGS bit it stands for instead of
+/// being passed through; keys with no AGS row (letters, Tab, the page keys)
+/// set nothing. The pointer press is `MOUSE_LEFT`→`MK_LBUTTON` (bit0), the
+/// bit the title wait predicate (`0x1403`) and the button runner test.
+///
+/// The template's CTRL is the phone's cancel key and drives both the Esc bit
+/// — the `GameSave`/`SystemWnd` return is `Trg & 0x1002`, which has no Ctrl
+/// row — and the Ctrl bit, whose only engine reader is the held skip
+/// `Cnt & 0x2000`.
 pub(crate) fn ags_button_bits(bits: u64) -> u64 {
-    let mouse_left = (bits & crysirror_core::service::buttons::MOUSE_LEFT) >> 16;
-    (bits & !crysirror_core::service::buttons::MOUSE_LEFT) | mouse_left
+    use crysirror_core::service::buttons as host;
+    /// (host bit, AGS bit) rows of the measured key table.
+    const ROWS: &[(u64, u64)] = &[
+        (host::MOUSE_LEFT, 1 << 0),
+        (host::MOUSE_RIGHT, 1 << 1),
+        (host::UP, 1 << 4),
+        (host::DOWN, 1 << 5),
+        (host::LEFT, 1 << 6),
+        (host::RIGHT, 1 << 7),
+        (host::SHIFT, 1 << 9),
+        (host::ENTER, 1 << 10),
+        (host::SPACE, 1 << 11),
+        (host::ESCAPE, 1 << 12),
+        (host::ALT, 1 << 14),
+    ];
+    let mut ags = 0;
+    for &(host_bit, ags_bit) in ROWS {
+        if bits & host_bit != 0 {
+            ags |= ags_bit;
+        }
+    }
+    if bits & host::CTRL != 0 {
+        ags |= (1 << 12) | (1 << 13);
+    }
+    // F1..F12 sit at host bits 35..=46 and AGS bits 16..=27.
+    for step in 0..12 {
+        if bits & (host::F1 << step) != 0 {
+            ags |= 1 << (16 + step);
+        }
+    }
+    ags
 }

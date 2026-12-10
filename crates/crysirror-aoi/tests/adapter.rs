@@ -16,10 +16,11 @@ use crysirror_aoi::native::{OfficeKey, SaveMode, TitlePhase};
 use crysirror_aoi::save::{GROUND_BLOCK_LEN, SLOT_XOR_KEY, SlotContainer};
 use crysirror_aoi::syscalls::{INVENTORY, Status};
 use crysirror_aoi::ui::{Ground, MenuAction};
-use crysirror_aoi::vm::{Machine, WAIT_CNT_MASK, WAIT_TRG_MASK};
+use crysirror_aoi::vm::Machine;
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
-    ClientStorage, FileSystem, FontLibrary, HostServices, InputFrame, LogReceipt, SIMPLE_TEXT_LAYOUT,
+    ClientStorage, FileSystem, FontLibrary, HostServices, InputFrame, LogReceipt,
+    SIMPLE_TEXT_LAYOUT, buttons,
 };
 use crysirror_core::state::{ClientId, Command, Limits, SceneState, Sprite, Visual};
 use crysirror_core::vm::{VmAdapter, VmYield};
@@ -1005,7 +1006,7 @@ fn aoi_title_menu_opens_after_scroll_and_dispatches_game_start() {
     // The pointer lands on the first entry; the confirm trigger dispatches.
     let press = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -1123,7 +1124,7 @@ fn aoi_title_layers_leave_the_scene_on_hand_over() {
     );
     let press = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -1352,7 +1353,7 @@ fn aoi_game_start_script_waits_for_the_title_dispatch() {
     );
     let press = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -1414,12 +1415,12 @@ fn aoi_halted_input_consumes_pointer_and_key_masks() {
     };
     let press = InputFrame {
         buttons_down: 0,
-        buttons_pressed: WAIT_TRG_MASK & 0x0002,
+        buttons_pressed: buttons::ESCAPE,
         pointer_x: 40,
         pointer_y: 30,
     };
     let hold = InputFrame {
-        buttons_down: WAIT_CNT_MASK,
+        buttons_down: buttons::CTRL,
         buttons_pressed: 0,
         pointer_x: 0,
         pointer_y: 0,
@@ -1531,7 +1532,7 @@ fn aoi_halted_input_consumes_pointer_and_key_masks() {
     assert!(vm.machine().title().expect("title").dispatched().is_none());
     let away = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 100,
         pointer_y: 100,
     };
@@ -1545,7 +1546,7 @@ fn aoi_halted_input_consumes_pointer_and_key_masks() {
     vm.machine_mut().input_mut().set_lock(true);
     let click = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -1693,7 +1694,7 @@ fn aoi_game_start_hands_over_to_office_and_first_scene() {
 
     let click = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -1832,7 +1833,7 @@ fn aoi_game_start_missing_office_entry_fails_by_name() {
 
     let click = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -2604,7 +2605,7 @@ fn aoi_held_skip_keys_close_the_message_window() {
     // Ctrl held: `_AgsKeyCnt & 0x2000`.
     let (dir, _code, mount, mut machine, mut host) = open_choice_window("skip-ctrl");
     let ctrl = InputFrame {
-        buttons_down: crysirror_aoi::native::MESSAGE_SKIP_CNT_MASK,
+        buttons_down: buttons::CTRL,
         buttons_pressed: 0,
         pointer_x: 0,
         pointer_y: 0,
@@ -2641,7 +2642,7 @@ fn aoi_held_skip_keys_close_the_message_window() {
     // Right button held: `_AgsKeyCnt & 0x2`.
     let (dir, _code, mount, mut machine, mut host) = open_choice_window("skip-right");
     let right = InputFrame {
-        buttons_down: crysirror_aoi::native::MESSAGE_SKIP_RIGHT_MASK as u64,
+        buttons_down: buttons::MOUSE_RIGHT,
         buttons_pressed: 0,
         pointer_x: 0,
         pointer_y: 0,
@@ -2664,7 +2665,7 @@ fn aoi_held_skip_keys_close_the_message_window() {
 fn aoi_held_shift_does_not_close_the_message() {
     let (dir, _code, mount, mut machine, mut host) = open_choice_window("skip-shift");
     let shift = InputFrame {
-        buttons_down: 1 << 9,
+        buttons_down: buttons::SHIFT,
         buttons_pressed: 0,
         pointer_x: 0,
         pointer_y: 0,
@@ -2793,7 +2794,7 @@ fn aoi_backlog_window_pages_the_session_history() {
     host.take();
     let close = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::MOUSE_RIGHT,
         pointer_x: 0,
         pointer_y: 0,
     };
@@ -2960,13 +2961,13 @@ fn aoi_backlog_page_keys_scroll_by_the_native_step() {
     };
     let line_down = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0020,
+        buttons_pressed: buttons::DOWN,
         pointer_x: 0,
         pointer_y: 0,
     };
     let line_up = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0010,
+        buttons_pressed: buttons::UP,
         pointer_x: 0,
         pointer_y: 0,
     };
@@ -3244,7 +3245,7 @@ fn aoi_real_game_start_reaches_the_op_prompt() {
     drive_title_to_poll(&mut vm, &mut host);
     let click = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -3351,7 +3352,7 @@ fn aoi_retail_boot_config_starts_at_the_title() {
 
     let click = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -3777,7 +3778,7 @@ fn office_save_fixture(tag: &str, omit: &[&str], bar_iph: bool, window_iph: bool
 fn press(x: i32, y: i32) -> InputFrame {
     InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0001,
+        buttons_pressed: buttons::MOUSE_LEFT,
         pointer_x: x,
         pointer_y: y,
     }
@@ -3786,7 +3787,7 @@ fn press(x: i32, y: i32) -> InputFrame {
 fn right_click() -> InputFrame {
     InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::MOUSE_RIGHT,
         pointer_x: 0,
         pointer_y: 0,
     }
@@ -3823,7 +3824,7 @@ fn boot_to_office(
     drive_title_to_poll(&mut vm, &mut host);
     let click = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x0002,
+        buttons_pressed: buttons::ENTER,
         pointer_x: 1,
         pointer_y: 1,
     };
@@ -4939,13 +4940,13 @@ fn aoi_load_restores_the_save_time_history() {
         .expect("the first press selects the slot");
     vm.step(&mut host, press(sx, sy), 8)
         .expect("the second press writes the slot");
-    let ctrl = InputFrame {
+    let esc = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x1000,
+        buttons_pressed: buttons::ESCAPE,
         pointer_x: 0,
         pointer_y: 0,
     };
-    vm.step(&mut host, ctrl, 8)
+    vm.step(&mut host, esc, 8)
         .expect("_AgsKeyTrg & 0x1002 returns the window");
     let saved = vm.machine().ground().log().to_vec();
     assert_eq!(saved.len(), 2, "the save block carries the two lines");
@@ -5093,7 +5094,7 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
     // `load`: Ctrl returns the window, ofc_c03 -> slot 0 twice.
     let ctrl = InputFrame {
         buttons_down: 0,
-        buttons_pressed: 0x1000,
+        buttons_pressed: buttons::CTRL,
         pointer_x: 0,
         pointer_y: 0,
     };

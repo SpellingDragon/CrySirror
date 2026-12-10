@@ -120,7 +120,12 @@ matched case-insensitively after `\` → `/` normalisation.
   `(Trg&0x1403)||(Cnt&0x2000)||(TrgEx&2)` hit and keeps the budget, masks and
   counter in the `AOIVMS5` snapshot. The `+0x14` input gate lock swallows the
   whole block (keys 0, pointer -1) and `InputFrame` has no `_AgsKeyTrgEx`
-  channel, so the third mask never fires.
+  channel, so the third mask never fires. Host keys reach the block through
+  `vm::ags_button_bits`, which translates each host key onto its measured
+  `_AgsKeyRun` row (`docs/native-api/aoi.md` §Input bit table): arrows at AGS
+  bits 4..7, Enter/Space/Esc/Ctrl at bits 10..13, the touch press and back
+  gesture as `MK_LBUTTON`/`MK_RBUTTON` (bits 0/1); `TAB`, letters and the
+  page keys have no AGS row.
 * The `MessageWnd` row geometry, the `0x33` option hit test and the
   `0x408816` dispatch targets are not decoded: rows are published as a
   documented bottom-strip model, and a confirmation continues at the `0x31`

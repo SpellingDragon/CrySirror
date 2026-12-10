@@ -370,3 +370,19 @@ Every entry below names the command that produced it. Measurements are from
   and every captured or refused `Open` syscall are **not** observed either.
 - 2026-12-05 — not observed: no window, GPU or audio device ever ran this
   adapter; all behavior evidence comes from the headless `RecordingHost`.
+- 2026-12-10 — host input mapping (delivery control plane), headless
+  synthetic: `cargo test -p crysirror-aoi --release` → the new
+  `aoi_left_right_reach_the_ags_direction_bits`,
+  `aoi_escape_reaches_the_ags_cancel_bit`,
+  `aoi_ctrl_carries_the_cancel_and_skip_bits` and
+  `aoi_template_keys_follow_the_measured_ags_table` pin the host→AGS rows of
+  `docs/native-api/aoi.md` §Input bit table (`vm::ags_button_bits`): LEFT/
+  RIGHT move from host bits 2/3 onto the table's bits 6/7 (UP/DOWN stay on
+  4/5), ESC (host bit19) sets the Esc bit12 instead of the F4 bit19, the
+  template's CTRL carries bits 12+13, and TAB/letters/page keys set nothing.
+  The adapter suites now press host keys (`ENTER`, `MOUSE_LEFT`,
+  `MOUSE_RIGHT`, `ESCAPE`, `CTRL`, `SHIFT`, `UP`/`DOWN`) through the
+  translation. No device run was made for this change; whether the title
+  itself consumes an arrow bit is engine behavior — its polls are
+  pointer-driven and the only decoded arrow readers are `LogWnd`'s one-line
+  keys — so the delivery control plane's arrow steps are 未观察 on device.

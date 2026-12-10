@@ -1335,8 +1335,8 @@ impl SaveTask {
         }
         host.append_log(
             client,
-            "aoi save: the window returns on _AgsKeyTrg & 0x1002 (right button/Esc); touch \
-             devices deliver neither key, so no touch return exists until the host maps one",
+            "aoi save: the window returns on _AgsKeyTrg & 0x1002 (right button/Esc); the host \
+             maps ESC and the touch back gesture (MOUSE_RIGHT) onto those AGS bits",
         )?;
         Ok(Self {
             mode,
@@ -2385,9 +2385,10 @@ pub enum LogTick {
 /// `log_a05`/`log_a06` keys scroll one line, the `log_a03` keys scroll
 /// [`LOG_PAGE_STEP`] lines, `log_a04` is the scrollbar handle, `log_a01`
 /// closes and a right/Esc trigger forces that close (`0x401bc7`). The
-/// `InputFrame` has no wheel channel, so the adapter maps the arrow keys to
-/// the one-line keys and the host page keys to `log_a03`; every step is
-/// clamped by `_AgsexScroolBarPoint` (`0x10002f50`: `0..=total-visible`).
+/// `InputFrame` has no wheel channel, so the adapter maps the arrow bits to
+/// the one-line keys (UP/DOWN reach them through `vm::ags_button_bits`) and
+/// the host page keys to `log_a03`; every step is clamped by
+/// `_AgsexScroolBarPoint` (`0x10002f50`: `0..=total-visible`).
 pub struct LogWnd {
     lines: Vec<String>,
     top: usize,
@@ -2471,9 +2472,16 @@ impl LogWnd {
     }
 
     /// One poll frame (`0x401b19`).
+    ///
+    /// The native poll reads only the AGS key word: the arrows at `0x10`/
+    /// `0x20` are its one-line keys. The page keys are the adapter's mapping
+    /// onto the `log_a03` buttons (`InputFrame` has no wheel channel and the
+    /// AGS table has no page bits), so `host_pressed` carries the raw host
+    /// press word beside the translated block.
     pub fn tick(
         &mut self,
         input: &InputState,
+        host_pressed: u64,
         host: &mut dyn HostServices,
         client: ClientId,
         next_visual: &mut u32,
@@ -2488,10 +2496,10 @@ impl LogWnd {
         if input.trg() & 0x20 != 0 {
             delta += 1;
         }
-        if input.trg() & crysirror_core::service::buttons::PAGE_UP != 0 {
+        if host_pressed & crysirror_core::service::buttons::PAGE_UP != 0 {
             delta -= LOG_PAGE_STEP as isize;
         }
-        if input.trg() & crysirror_core::service::buttons::PAGE_DOWN != 0 {
+        if host_pressed & crysirror_core::service::buttons::PAGE_DOWN != 0 {
             delta += LOG_PAGE_STEP as isize;
         }
         if delta != 0 {
