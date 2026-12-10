@@ -238,28 +238,6 @@ impl BishopVm {
                         return Err(self.fail(error));
                     }
                 }
-                // A `0x00` script end halts the stream. The retail engine's own
-                // continuation is the scene callback (vtable+0x114) that the
-                // rewrite does not reconstruct, so the Game scene presents the
-                // same "machine stopped, confirm opens the declared text"
-                // state a VM stop produces — with the end's own evidence
-                // (`SATD-bishop-bsx-semantics`).
-                if game && matches!(self.scenes.scene(), Scene::Game) {
-                    if let Some(end) = self.machine.script_end() {
-                        let message = format!(
-                            "Bishop script end: opcode 0x00 at pc 0x{:x} (label `{}`) halts the \
-                             retail stream; the engine's scene callback (vtable+0x114, 0x40e4e3) \
-                             is not reconstructed, so confirm opens the declared game text \
-                             (SATD-bishop-bsx-semantics)",
-                            end.pc, end.label
-                        );
-                        if let Err(note) = self.scenes.note_game_stop(message) {
-                            return Err(self.fail(note));
-                        }
-                        self.draw_blocked(host)?;
-                        return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
-                    }
-                }
                 Ok(yielded)
             }
             Err(error) => {

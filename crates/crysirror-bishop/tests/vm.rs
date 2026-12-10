@@ -4712,9 +4712,10 @@ fn bishop_title_start_enters_game_scene() {
     code.extend(marker(5));
     // 02.10.9: the Game-scene execution policy runs the 0x1b timer form
     // (`init_position` wrote #time = 1, so it advances to 2), then the
-    // outside-table control byte 0x00 keeps its named stop.
+    // no-site control byte 0x39 keeps its named stop (0x00 is the reset form
+    // and no longer stops the Game flow).
     code.extend(unary12(0x1B, 3, 1, 1));
-    code.push(0x00);
+    code.push(0x39);
     code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
     let labels = [
         ("boot", 0x00),
@@ -4776,9 +4777,9 @@ fn bishop_title_start_enters_game_scene() {
     );
 
     // The Game tick runs prologue → main: the 02.10.9 policy executes the
-    // 0x1b timer form (#time 1 → 2), then the outside-table control byte 0x00
-    // keeps its named stop and becomes a visible Blocked diagnostic; the
-    // session survives.
+    // 0x1b timer form (#time 1 → 2), then the no-site control byte 0x39 keeps
+    // its named stop and becomes a visible Blocked diagnostic; the session
+    // survives.
     let before = host.commands.len();
     let yielded = vm
         .step(&mut host, InputFrame::default(), 100_000)
@@ -4791,7 +4792,7 @@ fn bishop_title_start_enters_game_scene() {
     );
     match vm.scenes().scene() {
         Scene::Blocked { message } => {
-            assert!(message.contains("opcode 0x00"), "{message}");
+            assert!(message.contains("opcode 0x39"), "{message}");
             assert!(message.contains("pc 0x"), "{message}");
             assert!(message.contains("SATD-bishop-bsx-semantics"), "{message}");
         }
@@ -4808,7 +4809,7 @@ fn bishop_title_start_enters_game_scene() {
         })
         .collect();
     assert_eq!(drawn.len(), 1, "the Blocked message is drawn once");
-    assert!(drawn[0].contains("opcode 0x00"));
+    assert!(drawn[0].contains("opcode 0x39"));
     assert!(
         host.commands[before..].iter().all(|command| match command {
             Command::PutVisual { node, .. } => match &node.visual {
@@ -4838,7 +4839,7 @@ fn bishop_title_start_enters_game_scene() {
     assert!(
         diagnostics["scene_diagnostics"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("opcode 0x00")))),
+            .is_some_and(|rows| rows.iter().any(|row| row.as_str().is_some_and(|text| text.contains("opcode 0x39")))),
         "the stop is kept in diagnostics"
     );
 }
@@ -4858,11 +4859,11 @@ fn bishop_message_line_reaches_shared_text() {
     let first = code.len();
     code.extend(message_line(0));
     code.extend(message_line_with_speaker(1, 1));
-    // 02.10.9: #time = 1 written, the timer form advances it; 02.12: the 0x00
-    // script-end form records the end of the `scene` body and halts.
+    // 02.10.9: #time = 1 written, the timer form advances it; the no-site
+    // 0x39 control byte then keeps the named stop (0x00 is the reset form).
     code.extend(mov18(3, 1, 0, 1));
     code.extend(unary12(0x1B, 3, 1, 1));
-    code.push(0x00);
+    code.push(0x39);
     let labels = [("boot", 0x00), ("scene", scene as u32)];
     let pack = build_program_with_messages(
         b"3.3",
@@ -4972,11 +4973,11 @@ fn bishop_message_line_reaches_shared_text() {
     assert_eq!(line.translation_key(), "bishop:bsxx.dat#msg:1");
 
     // A direction advances too; the next instructions are the timer form
-    // (which advances #time to 2 under the execution policy) and the 0x00
-    // script-end form. Refrozen by 02.12: the runtime handler 0x44A7CB /
-    // 0x449F80 / 0x40E4E3 decodes 0x00, so the assertion moves from "0x00
-    // refused" to "0x00 records the end and halts".
-    let yielded = machine
+    // (which advances #time to 2 under the execution policy) and the
+    // no-sample-site 0x39 control byte, which keeps the named stop in both
+    // policies (0x00 is the reset-to-`boot` form and no longer stops the Game
+    // flow; the reset has its own anchor).
+    let error = machine
         .step(
             &mut host,
             InputFrame {
@@ -4985,8 +4986,10 @@ fn bishop_message_line_reaches_shared_text() {
             },
             100,
         )
-        .expect("the script-end form executes");
-    assert_eq!(yielded, VmYield::Halted);
+        .expect_err("the 0x39 form keeps the named stop");
+    let text = format!("{error:#}");
+    assert!(text.contains("opcode 0x39"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
     assert_eq!(
         machine.script_variable(1),
         Some(ScriptValue::Integer(2)),
@@ -5000,24 +5003,7 @@ fn bishop_message_line_reaches_shared_text() {
         "{:?}",
         machine.execution_notes()
     );
-    let end = machine.script_end().expect("the script end is recorded");
-    assert_eq!(end.label, "scene");
-    assert_eq!(end.pc as usize, machine.pc(), "the end leaves the pc on its byte");
-    assert!(machine.halted());
-    assert!(
-        machine
-            .execution_notes()
-            .iter()
-            .any(|note| note.contains("script end") && note.contains("0x44a7cb")),
-        "{:?}",
-        machine.execution_notes()
-    );
-    assert_eq!(
-        machine
-            .step(&mut host, InputFrame::default(), 100)
-            .expect("a halted stream stays halted"),
-        VmYield::Halted
-    );
+    assert!(!machine.halted(), "a named refusal does not halt silently");
 }
 
 /// Anchor: the Game scene's first line reaches the shared text surface.
@@ -5054,17 +5040,18 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     let main = code.len();
     code.extend(marker(5));
     // 02.10.9: #time = 1 is written, the timer form advances it to 2, and the
-    // outside-table control byte 0x00 keeps its named stop (the Blocked leg).
+    // no-site control byte 0x39 keeps its named stop (the Blocked leg; 0x00 is
+    // the reset-to-`boot` form).
     code.extend(mov18(3, 1, 0, 1));
     code.extend(unary12(0x1B, 3, 1, 1));
-    code.push(0x00);
+    code.push(0x39);
     let scene = code.len();
     code.extend(marker(6));
     let first = code.len();
     code.extend(message_line(0));
     code.extend(message_line_with_speaker(1, 1));
     code.extend(unary12(0x1B, 3, 1, 1));
-    code.push(0x00);
+    code.push(0x39);
     code[0x06..0x0a].copy_from_slice(&1u32.to_le_bytes());
     let labels = [
         ("boot", 0x00),
@@ -5101,8 +5088,7 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     assert_eq!(vm.scenes().scene(), &Scene::Title);
 
     // 开始 → Game; the 02.10.9 policy runs the prologue path, advances #time
-    // through the 0x1b timer form, and stops on the outside-table control
-    // byte 0x00.
+    // through the 0x1b timer form, and stops on the no-site control byte 0x39.
     vm.step(
         &mut host,
         InputFrame {
@@ -5117,7 +5103,7 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     vm.step(&mut host, InputFrame::default(), 100_000)
         .expect("the prologue path runs to its named stop");
     assert!(
-        matches!(vm.scenes().scene(), Scene::Blocked { message } if message.contains("opcode 0x00")),
+        matches!(vm.scenes().scene(), Scene::Blocked { message } if message.contains("opcode 0x39")),
         "{:?}",
         vm.scenes().scene()
     );
@@ -5182,8 +5168,8 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
     );
 
     // Cancel advances as well; the program's next instruction is the timer
-    // form (it advances #time), then the outside-table 0x00 returns the scene
-    // to the visible Blocked state instead of dying.
+    // form (it advances #time), then the no-site 0x39 returns the scene to the
+    // visible Blocked state instead of dying.
     vm.step(
         &mut host,
         InputFrame {
@@ -6538,17 +6524,17 @@ fn instruction_context(program: &BsxProgram, offset: u32) -> String {
 }
 
 /// 02.12 probe: walk the retail scenario from `prologue` under the Game-scene
-/// execution policy until the first refused instruction, then print that site
-/// with its exact code-block offset, file offset, opcode byte, operand bytes,
-/// label and the command context around it. Read-only: `PC2A_BISHOP_GAME`
-/// (or the older `BISHOP_CENSUS_GAME` name) points at the installed copy and
-/// the copy is never written. A stop the probe cannot cross is the evidence
-/// this test lands; the asserted stop is the one the leaf pins by name.
+/// execution policy across the first `0x00` script end, then print the reset
+/// target and the entry handoff the walk reaches. Read-only:
+/// `PC2A_BISHOP_GAME` (or the older `BISHOP_CENSUS_GAME` name) points at the
+/// installed copy and the copy is never written. The walk proves the measured
+/// continuation (0x449F80 resumes at label `boot`); a later refusal is printed
+/// and fails the anchor.
 #[test]
-fn bishop_bsxx_retail_probe_names_the_next_stop() {
+fn bishop_bsxx_retail_probe_crosses_the_script_end() {
     let Some(game) = retail_game_root() else {
         eprintln!(
-            "skip bishop_bsxx_retail_probe_names_the_next_stop: PC2A_BISHOP_GAME is unset (read-only retail run)"
+            "skip bishop_bsxx_retail_probe_crosses_the_script_end: PC2A_BISHOP_GAME is unset (read-only retail run)"
         );
         return;
     };
@@ -6594,7 +6580,7 @@ fn bishop_bsxx_retail_probe_names_the_next_stop() {
             break;
         }
         host.now += 16;
-        if machine.halted() {
+        if machine.halted() || machine.suspended() {
             break;
         }
         if let Some(line) = machine.message() {
@@ -6609,6 +6595,9 @@ fn bishop_bsxx_retail_probe_names_the_next_stop() {
         in_menu = machine.choice_wait();
     }
 
+    // Taken before the program borrow: `take_entry_handoff` needs `&mut`.
+    let handoff = machine.take_entry_handoff();
+    let end_record = machine.script_end().cloned();
     let program = machine.program().expect("the retail program is open");
     let pc = machine.pc() as u32;
     let op = program.code().get(pc as usize).copied().unwrap_or_default();
@@ -6708,19 +6697,48 @@ fn bishop_bsxx_retail_probe_names_the_next_stop() {
         stop.unwrap_or_default()
     );
     // The pinned crossing: the walk executes the 0x00 script end at
-    // 0x3d34 (label `map_begin`, entry 0x3b0c) instead of stopping there, and
-    // the stream halts with the site visible. Before 02.12 this was the
-    // refusal `opcode 0x00 is not executed: the single-byte control form`.
-    assert!(machine.halted(), "the script end halts the retail stream");
-    let end = machine.script_end().expect("the script end is recorded");
+    // 0x3d34 (label `map_begin`, entry 0x3b0c), runs the measured reset
+    // (0x449F80 → 0x44B280 with the UTF-16 constant `boot`), and advances
+    // through `boot`/`boot_end` into `title`'s 0x37 handoff at 0xf47 instead
+    // of halting at the end site. Before 02.12 the 0x00 site was a refusal;
+    // the previous 02.12 batch recorded it and halted.
+    assert!(
+        !machine.halted(),
+        "the Game policy crosses the script end instead of halting"
+    );
+    let end = end_record.expect("the script end is recorded");
     assert_eq!(end.pc, 0x3d34, "the measured script-end site");
     assert_eq!(end.label, "map_begin");
-    assert_eq!(end.pc as usize, machine.pc(), "the end leaves the pc on its byte");
     assert_eq!(
         program
             .label_named("map_begin")
             .map(|label| label.code_offset),
         Some(0x3b0c)
+    );
+    let boot = program
+        .label_named("boot")
+        .expect("the reset target exists");
+    let handoff = handoff.expect("the reset run reaches the title handoff");
+    assert_eq!(
+        (handoff.label.as_str(), handoff.pc, handoff.name_id),
+        ("title", 0xf47, 2),
+        "boot → boot_end → title handoff, staged name 2"
+    );
+    assert_eq!(
+        machine.pc(),
+        0xf47,
+        "the machine suspends on the title 0x37 site"
+    );
+    assert!(machine.suspended());
+    assert_eq!(
+        program.code().get(0xf47).copied(),
+        Some(0x37),
+        "the site holds the 0x37 entry command"
+    );
+    assert_eq!(boot.code_offset, 0xd8c, "the measured `boot` entry");
+    println!(
+        "probe_after_end=boot:0x{:x} title_handoff:0x{:x} name:{} stopped_at:{}",
+        boot.code_offset, handoff.pc, handoff.name, end.pc
     );
     assert!(steps > 1_000, "the walk crossed the whole story flow: {steps} steps");
     assert_eq!(lines, 10_931, "the walk crossed {lines} displayed lines");
@@ -6791,7 +6809,8 @@ fn bishop_bsxx_script_end_records_and_halts() {
             note.contains(&format!("pc 0x{end:x}: script end"))
                 && note.contains("0x44a7cb")
                 && note.contains("0x449f80")
-                && note.contains("0x40e4e3")
+                && note.contains("0x44b280")
+                && note.contains("strict face")
                 && note.contains("SATD-bishop-bsx-semantics")
         }),
         "{:?}",
@@ -6807,6 +6826,126 @@ fn bishop_bsxx_script_end_records_and_halts() {
     machine.enter("scene").expect("re-entry is allowed");
     assert!(machine.script_end().is_none(), "enter clears the end record");
     assert!(!machine.halted());
+}
+
+/// Anchor: under the Game-scene execution policy the `0x00` script end runs the
+/// measured reset — 0x449F80 zeroes the variable array and the stack pointer,
+/// clears the label/pending/guard fields and resumes the pc at the label named
+/// by the UTF-16 constant `boot` (0x574604, lookup 0x44B280) — instead of
+/// halting. The fixture proves the reset: the ended body wrote `#day = 9` /
+/// `#time = 7`, the reset zeroes both, and the `boot` body that runs next
+/// rewrites `#day = 42` while `#time` stays 0.
+#[test]
+fn bishop_bsxx_game_script_end_restarts_at_boot() {
+    let mut code = Vec::new();
+    let scene = code.len();
+    code.extend(marker(0));
+    code.extend(mov18(3, 0, 0, 9)); // #day = 9
+    code.extend(mov18(3, 1, 0, 7)); // #time = 7
+    let end = code.len();
+    code.push(0x00);
+    let boot = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(3, 0, 0, 42)); // #day = 42, after the reset
+    code.extend(mov18(4, 1, 0, 0));
+    code.extend(mov18(4, 2, 0, 0));
+    code.push(0x27); // zero-frame wait: the reset tick yields here
+    let after_wait = code.len();
+    let labels = [("scene", scene as u32), ("boot", boot as u32)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day", "#time"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    assert_eq!(
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the boot script runs"),
+        VmYield::WaitUntil(NOW + 16)
+    );
+    host.now = NOW + 16;
+    machine.enter("scene").expect("scene resolves by name");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    assert_eq!(
+        machine.script_variable(0),
+        Some(ScriptValue::Integer(-1)),
+        "the measured variable file starts #day at -1"
+    );
+
+    let yielded = machine
+        .step(&mut host, InputFrame::default(), 1_000)
+        .expect("the script end resets and the boot body runs");
+    assert_eq!(
+        yielded,
+        VmYield::WaitUntil(host.now),
+        "the boot body's zero-frame wait ends the tick"
+    );
+    let record = machine.script_end().expect("the end site is recorded");
+    assert_eq!(record.label, "scene");
+    assert_eq!(record.pc as usize, end);
+    assert!(!machine.halted(), "the reset resumes the stream");
+    assert_eq!(
+        machine.pc(),
+        after_wait,
+        "the tick ran through the boot wait"
+    );
+    assert_eq!(machine.current_label(), Some(1), "the boot marker ran");
+    assert_eq!(
+        machine.script_variable(0),
+        Some(ScriptValue::Integer(42)),
+        "the boot body rewrote #day after the reset"
+    );
+    assert_eq!(
+        machine.script_variable(1),
+        Some(ScriptValue::Integer(0)),
+        "the reset zeroed the #time the ended body had written"
+    );
+    assert!(
+        machine
+            .execution_notes()
+            .iter()
+            .any(|note| note.contains("resumes at label `boot`")
+                && note.contains("0x449f80")
+                && note.contains("0x44b280")
+                && note.contains("SATD-bishop-bsx-semantics")),
+        "{:?}",
+        machine.execution_notes()
+    );
+}
+
+/// The negative anchor of the reset: after `0x00` the machine really resumes
+/// in the `boot` body, so the body's next unproven opcode fails by name at its
+/// own site (not at the ended body). The fixture's `boot` body starts with a
+/// marker and then the zero-site `0x39` stub, which no policy executes.
+#[test]
+fn bishop_bsxx_game_script_end_resumes_into_named_refusal() {
+    let mut code = marker(0);
+    let scene = code.len() - 5;
+    let end = code.len();
+    code.push(0x00);
+    let boot = code.len();
+    code.extend(marker(1));
+    let stub = code.len();
+    code.push(0x39);
+    let labels = [("scene", scene as u32), ("boot", boot as u32)];
+    let pack = build_program_with_tables(b"3.3", &code, &labels, &["title"], &["#day"]);
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine.enter("scene").expect("scene resolves by name");
+    machine
+        .begin_game_execution()
+        .expect("the Game-scene execution policy starts after boot");
+    let error = machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect_err("the boot body's unproven form fails by name");
+    let text = format!("{error:#}");
+    assert!(text.contains(&format!("pc 0x{stub:x}")), "{text}");
+    assert!(text.contains("opcode 0x39"), "{text}");
+    assert!(text.contains("SATD-bishop-bsx-semantics"), "{text}");
+    let record = machine.script_end().expect("the end site stays recorded");
+    assert_eq!(record.pc as usize, end);
+    assert!(!machine.halted(), "a named refusal does not halt silently");
 }
 
 /// The `0x07` guard alias: dispatch table 0x44AB14 maps `0x07` and `0x08` to
@@ -7185,13 +7324,17 @@ fn bishop_rewritten_save_round_trip_restores_variables_and_position() {
     assert_eq!(vm2.machine().script_argument(2), Some(ScriptValue::Integer(5)));
     assert!(vm2.machine().game_execution(), "the Game policy travels with the save");
     // The restored point is live: the next step executes `end`'s marker and
-    // stops at the 0x00 control byte by name, exactly like the saved machine.
+    // the 0x00 reset, resumes at `boot` and reaches `title`'s 0x37 handoff —
+    // the same continuation the saved machine runs (`SATD-bishop-bsx-semantics`).
     vm2.step(&mut host2, InputFrame::default(), 100)
-        .expect("a Game-scene stop becomes the visible Blocked state");
-    match vm2.scenes().scene() {
-        Scene::Blocked { message } => assert!(message.contains("0x00"), "{message}"),
-        other => panic!("the restored point must reach the 0x00 stop, got {other:?}"),
-    }
+        .expect("the restored point crosses the script end");
+    assert_eq!(vm2.scenes().scene(), &Scene::Title);
+    assert!(vm2.machine().suspended(), "the title handoff suspends the machine");
+    assert_eq!(
+        vm2.machine().program().and_then(|program| program.code().get(vm2.machine().pc())),
+        Some(&0x37),
+        "the restored point resumed at `boot` and suspended on the title command"
+    );
 }
 
 /// Anchor (design §02.10.10.3): the title 读取 item is reachable. With a save

@@ -131,11 +131,15 @@
 //!   keep this stop.
 //! - the 02.12 batch decodes the control forms from the runtime handler bytes
 //!   (dispatch table 0x44AB14, `bsx-runtime-opcodes.tsv`). `0x00` is the
-//!   script-end form: handler 0x44A7CB re-initialises the script object
-//!   (0x449F80) and the host loop 0x40E400 runs the scene's `vtable+0x114`
-//!   callback (0x40E4E3); all 12 sample sites end a scene body (`morning` ×4,
-//!   the eight `map_*` bodies), so the machine records [`ScriptEnd`] and halts
-//!   at the site. `0x36` is the 5-byte replay host command (handler 0x44AA2D,
+//!   script-end form: handler 0x44A7CB calls 0x449F80, which zeroes the
+//!   variable array/stack pointer, clears the label/pending/guard fields,
+//!   destroys the queued select records and resumes the pc at label `boot`
+//!   (0x44B280 lookup of the UTF-16 constant 0x574604). All 12 sample sites
+//!   end a scene body (`morning` ×4, the eight `map_*` bodies); the Game policy
+//!   runs that reset and the strict face records [`ScriptEnd`] and halts at the
+//!   site. The host loop's command 0 calls `vtable+0x114`, which resolves to
+//!   `CFreeSightControl`'s system-key handler 0x40E1B0 (a no-op for the
+//!   post-message state), not a scene continuation. `0x36` is the 5-byte replay
 //!   command 27 at 0x40F354): a non-negative operand is a label id that the
 //!   resolver 0x403EC0 turns into the label's name (82 sample sites, ids
 //!   0x745–0x7D7), and `0xFFFFFFFF` takes the scene's `vtable+0x34` path (one
@@ -633,13 +637,16 @@ const SCRIPT_GUARD: u8 = 0x08;
 /// interpreter path reads `+0x1B8` (the only other references serialise it),
 /// so the two forms have the same control effect: advance 5.
 const SCRIPT_GUARD_ALIAS: u8 = 0x07;
-/// `0x00`: the script-end form. Fetch handler 0x44A7CB re-initialises the
-/// script object through 0x449F80 (pc 0, label `-1`, pending target 0, guard
-/// byte 0, frame base 0, variable array zeroed, 200 bytes of `0xFF` at
-/// `+0xCC`) and returns 0, which the host loop 0x40E400 dispatches to command
-/// index 0 — the scene object's `vtable+0x114` callback (0x40E4E3). All 12
-/// sample sites are the last instruction of a scene body (`morning` ×4 and the
-/// eight `map_*` bodies).
+/// `0x00`: the script-end form. Fetch handler 0x44A7CB calls 0x449F80, which
+/// zeroes the variable array/stack pointer, clears the label/pending/guard
+/// fields, destroys the queued select records and resumes the pc at the
+/// label named by the UTF-16 constant `boot` (0x574604, lookup 0x44B280).
+/// Handler 0x44A7CB returns 0, which the host loop 0x40E400 dispatches to
+/// command index 0 (`vtable+0x114` = `CFreeSightControl`'s system-key handler
+/// 0x40E1B0, a no-op for the post-message state). All 12 sample sites are the
+/// last instruction of a scene body (`morning` ×4 and the eight `map_*`
+/// bodies). Under the Game-scene policy the machine runs the measured reset;
+/// outside it the form keeps the recorded halt.
 const SCRIPT_END: u8 = 0x00;
 /// `0x36`: the 5-byte replay host command. Fetch handler 0x44AA2D advances the
 /// pc by 5 and returns 0x36, which the host loop dispatches to command index
@@ -782,10 +789,10 @@ pub const TRANSLATION_PREFIX: &str = "bishop:bsxx.dat#msg:";
 
 /// One `0x00` script-end site: the code offset and the label whose body ended.
 ///
-/// The `0x00` handler re-initialises the script object and calls the scene's
-/// `vtable+0x114`; the rewrite has no scene object, so it records the end here,
-/// leaves the site visible and halts the stream. The pc does not advance, so
-/// the evidence keeps the exact byte (`SATD-bishop-bsx-semantics`).
+/// The `0x00` handler resets the script object and resumes at the `boot` label
+/// (0x449F80 → 0x44B280 with the UTF-16 constant 0x574604). The record keeps
+/// the site that ended; the strict face also leaves the pc on the byte and
+/// halts, while the Game policy resumes at `boot` (`SATD-bishop-bsx-semantics`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptEnd {
     /// The label body the site belongs to (the greatest label entry at or
@@ -1656,7 +1663,8 @@ impl Machine {
     /// [`Machine::current_label`]), the `0x12` mov (writes the typed
     /// destination file, see [`ScriptStore`]), the `0x08` guard and its `0x07`
     /// alias (both advance; see [`Machine::exec_guard`]), the `0x00` script end
-    /// (records [`ScriptEnd`] and halts; see [`Machine::exec_script_end`]), the
+    /// (resets to label `boot` under the Game policy; records [`ScriptEnd`] and
+    /// halts on the strict face; see [`Machine::exec_script_end`]), the
     /// transfers `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump), the
     /// compact commands `0x1E` (start the named object's animation track) and
     /// `0x27`/`0x35` (frame waits) under the module's declared mapping,
@@ -1710,8 +1718,13 @@ impl Machine {
             };
             match instruction.op {
                 SCRIPT_END => {
-                    self.exec_script_end(program, instruction);
-                    return Ok(VmYield::Halted);
+                    self.exec_script_end(program, instruction)?;
+                    if self.halted {
+                        return Ok(VmYield::Halted);
+                    }
+                    // The Game policy resumed the pc at `boot`; keep steps
+                    // moving this tick, exactly as the host loop re-enters
+                    // Fetch after command 0.
                 }
                 MARKER => {
                     let Some(id) = program.instruction_operand(instruction) else {
@@ -2194,36 +2207,100 @@ impl Machine {
         }
     }
 
-    /// `0x00`: the script-end form — record the site and halt the stream.
+    /// `0x00`: the script-end form — reset the script to label `boot`.
     ///
-    /// The Fetch handler 0x44A7CB runs [`ScriptEnd`]'s measured sequence: it
-    /// re-initialises the script object through 0x449F80 (pc 0, label `-1`,
-    /// pending target 0, guard byte 0, frame base 0, the variable array zeroed
-    /// and 200 bytes of `0xFF` at `+0xCC`) and returns 0, which the host loop
-    /// 0x40E400 dispatches to command index 0 — the scene object's
-    /// `vtable+0x114` callback (0x40E4E3). The rewrite has no scene object and
-    /// never re-enters a cleared script object, so it does not fabricate the
-    /// re-initialisation: it records the end at the site, leaves the pc on the
-    /// `0x00` byte and halts. All 12 sample sites are the last instruction of a
-    /// scene body (`morning` ×4, the eight `map_*` bodies), which is the
-    /// measured shape of "the script finished" (`SATD-bishop-bsx-semantics`).
-    fn exec_script_end(&mut self, program: &BsxProgram, instruction: &BsxInstruction) {
+    /// Fetch handler 0x44A7CB calls 0x449F80 and returns 0. 0x449F80 is not a
+    /// bare re-initialisation: it zeroes the 168-cell variable array
+    /// (`memset([script+0x40], 0, [script+0x44]*4)`), the stack pointer
+    /// (`+0xC`), `+0xC0..+0xC8` and the 200-byte `+0xCC` block, sets the label
+    /// (`+0x1B0`) to `-1`, the pending target (`+0x1B4`) and guard byte
+    /// (`+0x1B8`) to 0, destroys the `+0x194` record vector through 0x44C0C0,
+    /// then resolves the UTF-16 string `boot` at 0x574604 through 0x44B280
+    /// (label-name lookup) and writes `[script+8] = label_table[index].entry`
+    /// — the program counter resumes at the `boot` label. The host loop then
+    /// dispatches command index 0 to `vtable+0x114`; that slot belongs to
+    /// `CFreeSightControl` (RTTI 0x57636C → 0x59A26C) and 0x40E1B0 is its
+    /// system-key handler, whose state gate (`[0x5A1900] & 0xF0`, game state
+    /// in {1,3,4,9,8}) returns for the post-message state 0/2 the same
+    /// command 3 set — the call carries no argument and is not the
+    /// continuation.
+    ///
+    /// Under the Game-scene execution policy the rewrite runs the measured
+    /// reset and resumes at `boot` (`SATD-bishop-bsx-semantics`); a program
+    /// without that label fails by name. Outside the policy (Boot/Title and
+    /// every strict VM path) the form keeps the recorded halt, so a synthetic
+    /// fixture still stops at its site instead of re-entering `boot`. All 12
+    /// sample sites are the last instruction of a scene body (`morning` ×4,
+    /// the eight `map_*` bodies).
+    fn exec_script_end(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
         let label = program
             .label_at(instruction.offset)
             .map(|label| label.name.clone())
             .unwrap_or_default();
-        self.note_once_keyed(
-            instruction,
-            "SATD-bishop-bsx-semantics",
+        if !self.game_execution {
+            self.note_once_keyed(
+                instruction,
+                "SATD-bishop-bsx-semantics",
+                format!(
+                    "script end: handler 0x44a7cb calls 0x449f80, which zeroes the variable array and stack pointer, clears the label/pending/guard fields and resumes the pc at label `boot` (0x44b280 lookup of the UTF-16 constant 0x574604); the strict face records the end of label `{label}` and halts at the site"
+                ),
+            );
+            self.script_end = Some(ScriptEnd {
+                label,
+                pc: instruction.offset,
+            });
+            self.halted = true;
+            return Ok(());
+        }
+        let boot = program.label_named("boot").with_context(|| {
             format!(
-                "script end: handler 0x44a7cb re-initialises the script object (0x449f80: pc 0, label -1, pending target 0, guard 0, frame base 0, variable array zeroed) and the host loop runs the scene's vtable+0x114 callback (0x40e4e3); the rewrite records the end of label `{label}` and halts at the site"
-            ),
-        );
+                "Bishop BSXScript pc 0x{:x}: 0x00 resets the script to label `boot` (0x449f80 resolves the UTF-16 constant 0x574604 through 0x44b280), but the program's {} labels carry no `boot` entry (SATD-bishop-bsx-semantics)",
+                instruction.offset,
+                program.labels().len()
+            )
+        })?;
+        let boot_pc = boot.code_offset;
+        // The measured reset: 0x449F80 zeroes the variable array, the stack
+        // pointer, +0xC0..+0xC8 and +0xCC..(200 bytes), sets the label to -1
+        // and clears the pending target/guard byte; 0x44C0C0 destroys the
+        // queued select records. The argument array itself is not memset; the
+        // stack pointer reset makes it unreachable and the program writes a
+        // slot before every read, so the rewrite clears its register file
+        // rather than carrying stale values.
+        for cell in &mut self.script.variables {
+            *cell = Some(ScriptValue::Integer(0));
+        }
+        self.script.registers = [None; SCRIPT_ARGUMENT_REGISTERS];
+        self.current_label = None;
+        self.return_stack.clear();
+        self.choices.clear();
+        self.choice_focus = 0;
+        self.choice_wait = false;
+        self.message = None;
+        self.message_wait = false;
+        self.rep_pending = false;
+        self.suspended = false;
+        self.halted = false;
+        // The declared-text bookkeeping re-arms with the reset: the session is
+        // a fresh script run, not a continuation of the declared start.
+        self.text_started = false;
+        self.pc = boot_pc as usize;
         self.script_end = Some(ScriptEnd {
             label,
             pc: instruction.offset,
         });
-        self.halted = true;
+        self.note_once_keyed(
+            instruction,
+            "SATD-bishop-bsx-semantics",
+            format!(
+                "script end: handler 0x44a7cb calls 0x449f80 (variable array zeroed, stack pointer 0, label -1, pending/guard 0, select records destroyed) and resumes at label `boot` pc 0x{boot_pc:x} (0x44b280 lookup of the UTF-16 constant 0x574604); the host-loop vtable+0x114 call is CFreeSightControl's system-key handler 0x40e1b0, not the continuation"
+            ),
+        );
+        Ok(())
     }
 
     /// `0x36`: the 5-byte replay host command under the Game-scene policy.

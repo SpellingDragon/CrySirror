@@ -538,7 +538,7 @@ and executed by [`vm::Machine`](../../crates/crysirror-bishop/src/vm.rs):
 | Instruction decode | length table per the execution table above; 128,338 instructions, 46 values, 0 unknown, end 0x169469 exact | ✅ |
 | Label graph | `boot`(2)→`boot_end`(3) only edge out of boot; `title`(4)/`opening`(5) zero in-edges; `opening`(5)→`L00_001`(6); `prologue`(17)→`main`(18) self-loop | ✅ |
 | Executed | `0x38` marker (identity, one per label); `0x12` mov (typed destination 2 engine / 3 variable / 4 argument register, source 0 integer / 1 name / 3 variable / 5 true; ids range-checked against the symbol tables); `0x08` guard (enters the block it precedes); `0x03` goto, `0x09` call and `0x0A` return (bounded return stack), `0x04` jump to the validated offset operand; the compact commands `0x1E` (start the named object's mounted keyframe track), `0x27`/`0x35` (wait their second argument in frames of the active track's clock) under the declared mapping below; `0x1D` display message (variant + message-pool index + speaker index, the pool's own UTF-16LE text through the shared text surface; see the game-text section) | 已落地 |
-| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D` (operand field measured — the `0x12` destination field — but the effect is not in the shipped data), the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), the select family `0x33`/`0x34` (executed only under the Game-scene policy — §Rewritten game-scene execution), the `0x36/0x3E` payloads, `0x00–0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site) | ❓ `SATD-bishop-bsx-semantics` |
+| Refused | the other 18-byte operators (`0x0C–0x11`/`0x13–0x19`/`0x3A–0x3C`), `0x1A–0x1C`/`0x3D` (operand field measured — the `0x12` destination field — but the effect is not in the shipped data), the compact engine commands `0x1F–0x32`/`0x37`/`0x3F–0x41` (named with their measured argument registers; the four `0x37` engine-entry-body sites hand off to the scene manager instead — next section), the select family `0x33`/`0x34` (executed only under the Game-scene policy — §Rewritten game-scene execution), the `0x36/0x3E` payloads, `0x01/0x02/0x0B`, `0x05/0x06` conditional jumps, `0x07/0x39` (no sample site); `0x00` runs the measured reset to label `boot` under the Game policy and keeps the recorded halt on the strict face (§BSXScript opcode table) | ❓ `SATD-bishop-bsx-semantics` |
 | Symbol tables | descriptors 2/3 = 18,209 object names (`black`, `warning`, `title`, …); 6/7 = 168 script variables (`#day` … `#x_count`); `0x12` operand ranges match both counts exactly | ✅ |
 | Machine anchor | `bishop_bsx_boot_reaches=title:0xf47:0x37` (the retail `boot` body executes its five commands, falls through `boot_end` into the `title` body, and reaches the `0x37` handoff); `bishop_bsx_title_reaches=title:0xf47:0x37` (four title movs, `0x37` handoff). 02.10g refroze both assertions from "0x37 refused" to "0x37 handoff"; the strings are unchanged | ✅ tests |
 | Engine entries | `title`/`opening` are selected by the engine (rule ❓); the adapter exposes them, and the start label, by exact name (`Machine::entry`/`enter`); the four entry-body `0x37` sites hand off by current label name (`entry::SceneManager`, design §02.10.8) | ❓ `SATD-bishop-subset-arrival`, `SATD-bishop-entry-rewrite` |
@@ -864,7 +864,7 @@ handler addresses below are the original program's VAs, not adapter code.
 
 | Opcode | Length | Rewrite execution | Evidence (Fetch handler → command handler) |
 |---|---|---|---|
-| `0x00` | 1 | **script end**: records `ScriptEnd { label, pc }`, halts; the adapter's Game scene turns it into the visible "confirm opens the declared text" state | 0x44A7CB (calls 0x449F80: pc 0, label -1, pending 0, guard 0, frame base 0, variable array zeroed, 200×`0xFF` at +0xCC) → command 0, 0x40E4E3 = scene `vtable+0x114` |
+| `0x00` | 1 | **script end**: the Game policy runs the measured reset (variable array zeroed, stack pointer 0, label `-1`, pending/guard 0, select records destroyed) and resumes the pc at label `boot`; the strict face records `ScriptEnd { label, pc }` and halts | 0x44A7CB → 0x449F80 (memset `+0x40`/`+0x44`, `+0xC` = 0, `+0xC0..+0xC8`, 200×`0xFF` at `+0xCC`, `+0x1B0` = `-1`, `+0x1B4`/`+0x1B8` = 0, 0x44C0C0 destroys `+0x194`) → 0x44B280(0x574604 = UTF-16 `boot`) → `[script+8]` = label entry; command 0, 0x40E4E3 calls `CFreeSightControl` slot +0x114 = 0x40E1B0 (system-key handler, no continuation) |
 | `0x01` | 1 | refused: debug print, no site | 0x44A7DE (pc += 1) → command 1, 0x40E4F1 (`[0x562380]`) |
 | `0x02` | 1 | refused: debug print, pc does not advance, no site | 0x44A7F0 (returns 2) → command 2, 0x40E507 |
 | `0x03` | 5 | goto label (operand = label id) | 0x44A0F8 |
@@ -907,20 +907,32 @@ sites sit one per `*_replay_*`/`*_03` body; 82 carry a label id in
 named refusals with the handler evidence above, and `0x07` executes because
 the dispatch table names the same handler as `0x08`.
 
-**The script end and the scene seam.** `0x00` is not a control byte: the
-handler re-initialises the script object and the host loop runs the scene
-object's `vtable+0x114` callback. The rewrite has no scene object and never
-re-enters a cleared script, so `Machine::exec_script_end` records the end
-(label body by offset, site) and halts the stream, leaving the pc on the
-byte. In the Game scene `VmAdapter` turns that record into the same visible
-"machine stopped, confirm opens the declared text" state a VM stop produces —
-the message names the site, the label and the unreconstructed callback
-(`SATD-bishop-bsx-semantics`); the scene transition the callback would make is
-**not** reconstructed.
+**The script end and the scene seam.** `0x00` is not a control byte: Fetch
+handler 0x44A7CB calls 0x449F80, which resets the script object and **resumes**
+it. 0x449F80 zeroes the 168-cell variable array (`[script+0x40]`, count
+`[script+0x44]`), the stack pointer (`+0xC`), `+0xC0..+0xC8` and 200 bytes at
+`+0xCC`, sets the label field (`+0x1B0`) to `-1` and the pending target/guard
+(`+0x1B4`/`+0x1B8`) to 0, destroys the `+0x194` record vector through 0x44C0C0,
+then calls 0x44B280 with the UTF-16 constant `boot` (0x574604; the lookup
+compares against the `[script+0x60]` label entries and their `[script+0x64]`
+names) and writes the resolved entry to `[script+8]`. The host loop's command 0
+(0x40E4E3) calls `[esi vtable+0x114]`; that vtable is `CFreeSightControl`
+(RTTI 0x57636C → 0x59A26C `.?AVCFreeSightControl@@`) and the slot is its
+system-key handler 0x40E1B0, whose state gate (`[0x5A1900] & 0xF0`, game state
+in {1,3,4,9,8}) returns for the post-message state 0/2 — the call passes no
+argument and is **not** the continuation. Under the Game policy
+`Machine::exec_script_end` runs the measured reset and resumes at `boot`; the
+boot open path already requires that label, so the strict face (outside the
+policy) keeps the recorded halt instead. The retail walk executes 0x3d34
+(`map_begin`) → `boot` 0xd8c → `boot_end` → `title`'s 0x37 at 0xf47 (staged
+name 2 = `title`) and suspends there (`SATD-bishop-bsx-semantics`).
 
-**Anchors.** `bishop_bsxx_retail_probe_names_the_next_stop` (retail gate:
+**Anchors.** `bishop_bsxx_retail_probe_crosses_the_script_end` (retail gate:
 walks the copy past the former `0x00` refusal, 10,931 lines, to the script
-end at 0x3d34 in `map_begin`, 12/83 site census), `bishop_bsxx_script_end_records_and_halts`,
+end at 0x3d34 in `map_begin`, then `boot` 0xd8c → `title` handoff 0xf47, 12/83
+site census), `bishop_bsxx_game_script_end_restarts_at_boot`,
+`bishop_bsxx_game_script_end_resumes_into_named_refusal`,
+`bishop_bsxx_script_end_records_and_halts` (strict face),
 `bishop_bsxx_guard_alias_advances_like_the_guard`,
 `bishop_bsxx_replay_command_records_operand_and_advances`,
 `bishop_bsxx_unknown_opcode_fails_by_name_with_offset`, and the refrozen

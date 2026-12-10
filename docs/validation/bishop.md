@@ -204,6 +204,25 @@ runs are read-only.
   `0 > 0` false); the 2026-12-09 entries stay as recorded — they describe the
   unset≠0 policy. New anchors appear in `SATD-bishop-game-execution`;
   `SATD-bishop-select-family`/`SATD-bishop-variable-init` record the evidence.
+- 2026-12-10 — 0x00 脚本结束的实测续跑（BSXX 机器批次）。运行时取证纠正上一批的
+  「记录并停机」：0x44A7CB 调 0x449F80，后者并非单纯重置——清零 168 格变量数组
+  （+0x40/+0x44）、栈指针 +0xC、+0xC0..+0xC8 与 +0xCC 的 200 字节，置标签 +0x1B0=-1、
+  挂起目标/守卫 +0x1B4/+0x1B8=0，经 0x44C0C0 销毁 +0x194 的记录队列，再用 0x44B280 以
+  UTF-16 常量 `boot`（0x574604）查标签表并把入口写回 [script+8]；pc 因此回到 `boot`。
+  宿主命令 0（0x40E4E3）调用的 vtable+0x114 属 `CFreeSightControl`（RTTI 0x57636C →
+  0x59A26C），该槽是系统键处理 0x40E1B0，状态门（[0x5A1900]&0xF0、状态∈{1,3,4,9,8}）
+  在消息后的状态 0/2 直接返回，且调用不带参数——它不是续跑点。Game 执行策略下
+  `exec_script_end` 跑上述重置并续于 `boot`；严格面保留记录+停机。合成锚
+  `bishop_bsxx_game_script_end_restarts_at_boot`（场景体写的 #day=9/#time=7 被清零，
+  boot 重写 #day=42、#time 保持 0，0x27 处让出）与负向
+  `bishop_bsxx_game_script_end_resumes_into_named_refusal`（重置后 boot 体的 0x39 按名
+  失败于自身 pc）。真机只读门 `bishop_bsxx_retail_probe_crosses_the_script_end` 同副本
+  复跑：10,931 行至 0x3d34（`map_begin`）的 0x00，随后 `boot` 0xd8c → `boot_end` →
+  `title` 的 0x37 @0xf47（暂存名 2 = `title`）挂起，输出
+  `probe_after_end=boot:0xd8c title_handoff:0xf47 name:title`；全量 `115 passed`
+  （lib 14, adapter 5, archive 9, image 10, system 7, vm 70）。上一批「the restored
+  point still executes into its 0x00 stop」的存档锚随之改为「恢复点跨过 0x00 并到
+  title 交接」；2026-12-10 的更早条目保持原样。
 - 未观察 (not observed): any frame, screen, sound, movie or save produced from
   the original program. The engine image is never executed — the copy carries no
   licence file, and the packer's self-check ends even an emulated run before any
