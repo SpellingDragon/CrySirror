@@ -75,16 +75,17 @@ of every member, so each row states the class its `FUNCDESC` declares; 06.11b
 answered the last two object getters from the decoded project block, 06.10
 answered the title setup surface (`getCurrentSession` and the material and
 decoration factories) from the session objects the stock `SetupControl.setup`
-reaches, and the input-action leaf answered the three device-table queries from
-the admitted input frame. 63 of the 98 rows now answer. The 35 that stay `Open`
-have a complete shape and a handler step the port has no service for; each row
-names its own handler address and the reason, and the reasons group into five
-kinds:
+reaches, the input-action leaf answered the three device-table queries from
+the admitted input frame, and the 2026-12-10 title-menu leaf answered `endGame`
+as the adapter's terminal yield. 64 of the 98 rows now answer. The 34 that stay
+`Open` have a complete shape and a handler step the port has no service for;
+each row names its own handler address and the reason, and the reasons group
+into five kinds:
 
 * **Renderer** — `drawCharChipHpGauge`,
   `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawMapAll`,
   `drawWavePanel`.
-* **Scene and map driver** — `changeScene`, `closeMap`, `endGame`,
+* **Scene and map driver** — `changeScene`, `closeMap`,
   `resetGame`, `resetVisualEventObject`, `startBackgroundChange`,
   `endEventCommand`, `msg`.
 * **Object graph** — the interface getters and the decoration/query lookups:
@@ -109,7 +110,7 @@ verifiable without reading this list:
 ```
     changeScene, closeMap, createEmptyHandle, createResourceHandle, drawCharChipHpGauge,
     drawCharChipStateIcon, drawCharChipSymbol, drawFadeLight, drawMapAll, drawWavePanel,
-    duplicateItem, endEventCommand, endGame, getAnimePreference, getBacklogCommand,
+    duplicateItem, endEventCommand, getAnimePreference, getBacklogCommand,
     getBacklogCommandCount, getChainEvent, getDataEditor, getDefaultMessageLayout,
     getEventGenerator, getGlobalCustomRenderer, getObjectGenerator, getResourceProfiler,
     getRestPreference, getStoryPreference, getVideoManager, msg, queryAnime, queryCommand,
@@ -133,6 +134,7 @@ name from this list without a row change would leave a recorded gap uncovered.
 | 2026-12-07 | 06.10 answered `getCurrentSession` and the material/decoration factories from the session objects the title setup reaches; the list above is re-derived (57 answered, 41 open). `queryUI`/`queryTextUI` stay Open because the project UI/text UI tables are not decoded; they are the title draw layer's next named stop. | The 41 names above and their five service families. |
 | 2026-12-07 | The title-draw leaf decoded the project UI table (class 0x2BF, loader 0x481620) and text-UI table (class 0x2C0, loader 0x4816C0), answered `queryUI` (null on the resolver's selector-2 branch), `queryTextUI` (getColor from the loader-swapped record colour) and `drawAsyncEventData` (no-op: no renderer); the list above is re-derived (60 answered, 38 open). The retail title frame commits (`title_draws=4`). | The 38 names above; the title tables' picture/font mapping is recorded as `SATD-srpgstudio-project-ui`. |
 | 2026-12-08 | The input-action leaf answered `isInputAction`/`isMouseAction`/`isMouseState` from the admitted input frame (pressed word, held word, pointer delta, wheel latches; handlers `0x425CE0`/`0x425600`/`0x4255D0`, tables `0x458600`/`0x4586e0`/`0x4586a0`, polls `0x458060`/`0x458ae0`); the list above is re-derived (63 answered, 35 open). The engine ids with no host surface are recorded as `SATD-srpgstudio-input-buttons`. | The 35 names above; `setMousePos` and its cursor service. |
+| 2026-12-10 | The title-menu leaf answered `endGame`: the handler `0x426F90` posts a window-close message through `[0x4C5390]`, and the port records the request in its session and answers `VmYield::Halted` after the calling frame commits — the shared adapter port's terminal yield, so the title's 終了する item closes the game cleanly (the desktop host closes when every session halted). The list above is re-derived (64 answered, 34 open). | The 34 names above; `setMousePos` and its cursor service. |
 
 ## SATD-srpgstudio-input-buttons
 

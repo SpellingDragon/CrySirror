@@ -2091,6 +2091,107 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
     Ok(value)
 }
 
+/// The title's scrollbar state, read from the stock `TitleScene` the port runs.
+///
+/// `TitleScene._scrollbar` (`scene\scene-title.js`) owns the menu: its object
+/// array is the visible `#cmd:0` set and its `CommandCursor` index is what the
+/// direction keys move and `InputControl.isSelectAction` selects. The native
+/// player sees the index only through `BaseScrollbar.drawScrollbar`'s cursor,
+/// whose picture is `root.queryUI('menu_selectCursor')`; a copy without the
+/// class-`0x12E` graphics store answers null there and the cursor draws nothing
+/// (`utility\utility-cursor.js` `CommandCursor.drawCursor` returns on null).
+/// Publishing the script's own state therefore gives a host the one honest
+/// channel the copy carries for judging which item a key moved to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TitleMenu {
+    /// `TitleScene.getCycleMode()`: `TitleSceneMode` (FLOW 0, BLACKIN 1,
+    /// SELECT 2, OPEN 3).
+    pub mode: i32,
+    /// `BaseScrollbar.getIndex()`: the selected object's index.
+    pub index: i32,
+    /// `BaseScrollbar.getObjectCount()`: the visible command count.
+    pub count: i32,
+    /// `BaseScrollbar._isActive`: the scrollbar accepts input.
+    pub active: bool,
+    /// `SceneManager.getScreenCount()`: the open screens (a command that opens
+    /// a screen leaves the title in OPEN mode behind it).
+    pub screens: i32,
+    /// Every object's `getCommandName()`, in scrollbar order.
+    pub names: Vec<String>,
+}
+
+impl TitleMenu {
+    /// The state as the `title_menu` diagnostics object.
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "mode": self.mode,
+            "index": self.index,
+            "count": self.count,
+            "active": self.active,
+            "screens": self.screens,
+            "names": self.names,
+        })
+    }
+}
+
+/// The probe [`title_menu`] evaluates: reads the stock scene's own fields and
+/// answers a JSON string (empty when the scene object is not addressable, so a
+/// synthetic store without `SceneManager` reads as absent rather than failing).
+const TITLE_MENU_PROBE: &str = r#"(function () {
+  if (typeof SceneManager === 'undefined' || typeof TitleScene === 'undefined') { return ''; }
+  var scene = SceneManager.getActiveScene();
+  if (!scene || !scene._scrollbar) { return ''; }
+  var bar = scene._scrollbar;
+  var count = bar.getObjectCount();
+  var names = [];
+  for (var i = 0; i < count; i++) {
+    var object = bar.getObjectFromIndex(i);
+    names.push(object ? object.getCommandName() : '');
+  }
+  return JSON.stringify({
+    mode: scene.getCycleMode(),
+    index: bar.getIndex(),
+    count: count,
+    active: bar._isActive === true,
+    screens: SceneManager.getScreenCount(),
+    names: names
+  });
+})()"#;
+
+/// Read the running title's scrollbar state ([`TitleMenu`]).
+///
+/// `Ok(None)` means the stock title scene is not the active scene (a synthetic
+/// store, a scene that already changed); an evaluation error is returned so
+/// the caller can log it instead of publishing a stale snapshot as current.
+pub fn title_menu(js: &mut Js) -> Result<Option<TitleMenu>> {
+    let value = js.eval_code(TITLE_MENU_PROBE)?;
+    let Some(text) = value.as_string().map(|text| text.to_std_string_escaped()) else {
+        return Ok(None);
+    };
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| anyhow!("srpgstudio: title menu probe: {error}"))?;
+    let names = value["names"]
+        .as_array()
+        .map(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().unwrap_or_default().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some(TitleMenu {
+        mode: value["mode"].as_i64().unwrap_or(0) as i32,
+        index: value["index"].as_i64().unwrap_or(0) as i32,
+        count: value["count"].as_i64().unwrap_or(0) as i32,
+        active: value["active"].as_bool().unwrap_or(false),
+        screens: value["screens"].as_i64().unwrap_or(0) as i32,
+        names,
+    }))
+}
+
 /// `root.getCurrentSession()`: the game session object (`0x426660`).
 ///
 /// The handler answers the session interface built at start-up (`0x409F3F`,

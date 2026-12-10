@@ -322,6 +322,15 @@ struct Session {
     /// The command object `root.getEventCommandObject()` answers, set while the
     /// event machine runs a command record.
     command: Option<CommandObject>,
+    /// The end-game request `root.endGame` (`0x426F90`) records: the native
+    /// handler posts a window-close message through `[0x4C5390]`, so the port
+    /// answers the shared port's terminal yield ([`VmYield::Halted`]) at the
+    /// frame boundary instead of owning a window. Sticky once set.
+    end_game: bool,
+    /// The last read of the running title's scrollbar state
+    /// ([`crate::script_js::title_menu`]); `None` outside the title or when the
+    /// stock scene object is not addressable yet.
+    title_menu: Option<crate::script_js::TitleMenu>,
 }
 
 impl Session {
@@ -364,6 +373,8 @@ impl Session {
             chain_slots: 0,
             scenes: Vec::new(),
             command: None,
+            end_game: false,
+            title_menu: None,
         }
     }
 
@@ -1349,6 +1360,9 @@ impl VmAdapter for SrpgVm {
         input: InputFrame,
         instruction_budget: u32,
     ) -> crysirror_core::Result<VmYield> {
+        if self.session.borrow().end_game {
+            return Ok(VmYield::Halted);
+        }
         {
             let mut session = self.session.borrow_mut();
             let pointer = [input.pointer_x, input.pointer_y];
@@ -1364,9 +1378,28 @@ impl VmAdapter for SrpgVm {
         }
         match self.boot(host, instruction_budget).map_err(port)? {
             Some(yielded) => Ok(yielded),
-            None => self.present(host).map_err(port),
+            None => {
+                let yielded = self.present(host).map_err(port)?;
+                self.observe_title_menu();
+                // The native `root.endGame` posts the window-close message
+                // during the frame; the frame still commits, then the game
+                // loop ends. The shared port answers with its terminal yield.
+                if self.session.borrow().end_game {
+                    return Ok(VmYield::Halted);
+                }
+                Ok(yielded)
+            }
         }
     }
+
+    /// Publish the running title's scrollbar state ([`TitleMenu`]).
+    ///
+    /// The stock `TitleScene` owns the selection index; the draw path marks it
+    /// only through `root.queryUI('menu_selectCursor')`, which this copy's
+    /// section leaves null (no class-`0x12E` graphics run), so the index is not
+    /// on screen. The snapshot is read only while the scene stack's top is the
+    /// title and cleared once the scene changes, so no consumer reads a stale
+    /// menu as current.
 
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
         Err(Error::Unsupported("SRPG Studio session snapshot"))
@@ -1480,6 +1513,19 @@ impl VmAdapter for SrpgVm {
                 })
             }),
             "scene_entered": self.scene_entered,
+            // The end-game request `root.endGame` recorded: the session has
+            // answered `VmYield::Halted` since it was set.
+            "end_game": self.session.borrow().end_game,
+            // The running title's scrollbar state (only while scene 0 is on
+            // top): the visible command names and the selected index. The
+            // copy carries no `menu_selectCursor` graphics record, so this is
+            // the channel that shows which item a key moved to.
+            "title_menu": self
+                .session
+                .borrow()
+                .title_menu
+                .as_ref()
+                .map(crate::script_js::TitleMenu::to_json),
             "draw_commits": self.draw.borrow().commits(),
             "draw_visuals": self.draw.borrow().visuals().len(),
             "frame_due": self.frame_due,
@@ -2075,6 +2121,16 @@ impl Session {
         let number = |value: i32| Ok(Variant::Number(f64::from(value)));
         let flag = |value: bool| Ok(Variant::Boolean(value));
         match member {
+            // `0x426F90`: the handler posts a window-close message through
+            // `[0x4C5390]`. The port owns no window; it records the request and
+            // [`SrpgVm::step`] answers `VmYield::Halted` after the calling
+            // frame commits, which is the shared adapter port's terminal yield
+            // (the runtime skips a halted session and the desktop host closes
+            // when every session halted).
+            "endGame" => {
+                self.end_game = true;
+                Ok(Variant::Undefined)
+            }
             // `[0x503108]` / `[0x503110]`: the game area the host presents.
             "getGameAreaWidth" => number(self.screen[0] as i32),
             "getGameAreaHeight" => number(self.screen[1] as i32),
@@ -2471,6 +2527,29 @@ mod tests {
                 voice_category_name: "Voice".to_string(),
                 words,
             },
+        }
+    }
+}
+
+impl SrpgVm {
+    fn observe_title_menu(&mut self) {
+        let on_title = self
+            .session
+            .borrow()
+            .top()
+            .is_some_and(|scene| scene.scene_type == scene::TITLE_SCENE);
+        if !on_title {
+            self.session.borrow_mut().title_menu = None;
+            return;
+        }
+        let Some(js) = self.js.as_mut() else {
+            return;
+        };
+        match crate::script_js::title_menu(js) {
+            Ok(menu) => self.session.borrow_mut().title_menu = menu,
+            Err(error) => {
+                log::debug!("srpgstudio: the title menu probe did not read: {error:#}");
+            }
         }
     }
 }
