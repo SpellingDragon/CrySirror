@@ -389,9 +389,6 @@ impl Layers {
                 let name = s(0)?;
                 if a.len() > 1 {
                     let key = s(1)?;
-                    if key.contains("ConfigPage") {
-                        log::info!("AdvHD removeLayer {name}/{key}");
-                    }
                     if let Ok(set) = self.set_mut(&name) {
                         set.items.retain(|i| i.key != key);
                     }
@@ -427,9 +424,6 @@ impl Layers {
                         target.items.retain(|i| i.key != key);
                     }
                     return Ok(vec![Value::Bool(false)]);
-                }
-                if key.contains("ConfigPage") {
-                    log::info!("AdvHD insertLayer {set}/{key} ok ({source})");
                 }
                 let target = self.set_mut(&set)?;
                 target.items.retain(|i| i.key != key);
@@ -667,7 +661,7 @@ impl Layers {
                     delta: [num(a, at + 1)?, num(a, at + 2)?, num(a, at + 3)?, num(a, at + 4)?],
                     ease: int(a, at + 5)?,
                     duration: num(a, at + 6)?,
-                    delay: num(a, at + 7)?,
+                    delay: if a.len() > at + 8 { num(a, at + 8)? } else { num(a, at + 7)? },
                 };
                 let effects = if sub { &mut self.sub_mut(&set, &key, int(a, 3)?)?.effects } else { &mut self.item_mut(&set, &key)?.effects };
                 let effect = effects.entry(name).or_default();
@@ -683,9 +677,6 @@ impl Layers {
                 let loops = int(a, if sub { 4 } else { 3 })?;
                 let effects = if sub { &mut self.sub_mut(&set, &key, int(a, 3)?)?.effects } else { &mut self.item_mut(&set, &key)?.effects };
                 if let Some(effect) = effects.get_mut(&name) {
-                    if name == "ConfigPage" {
-                        log::info!("AdvHD startEffect ConfigPage set={set} key={key} restart={} now={now}", effect.start.is_some());
-                    }
                     effect.start = Some(now);
                     effect.loops = loops;
                     effect.applied.clear();
@@ -713,9 +704,6 @@ impl Layers {
                 let running = self.sets.iter().filter(|s| s.name == set).flat_map(|s| &s.items).any(|item| {
                     item.effects.get(&name).is_some_and(|e| e.start.is_some()) || item.subs.values().any(|sub| sub.effects.get(&name).is_some_and(|e| e.start.is_some()))
                 });
-                if set == "configBase" {
-                    log::info!("AdvHD isEffect({set:?}, {name:?}) = {running}");
-                }
                 vec![Value::Bool(running)]
             }
             "startTransition" => {
