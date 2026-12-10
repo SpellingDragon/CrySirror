@@ -2743,8 +2743,8 @@ layer 1 per frame. For scene 3 the first frame's whole drawing is:
 
 | Layer | Call | What it draws natively | Port state |
 | --- | --- | --- | --- |
-| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state; the grid body `0x43DDD0` draws one line per visible cell row/column with the call's colour/alpha | `drawMapSet` consumes the native argument shape and answers `undefined` while map state 0 is clear (`0x403FCE`); with the state set it refuses by name because the sixteen class-`0x12C` chip lists at `[0x503270]+0x490` are undecoded. `drawMapGrid` refuses for any installed record (its line positions need the project chip size and the scroll origin), and the cell word itself is decoded (`MapCell`: chip id `bits 16..27`, selector `bits 28..31`) |
-| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light; the unit renderer body `0x43DF90` → `0x404190` places each unit's chip at `cell * chip-size - scroll + unit+0x29C/+0x2A0` and looks it up in `[0x503270]+0x4D0` | `drawUnitSet` walks the record's unit lists and names the unit chip graphics block; an empty unit list is the native empty state, and this copy's section carries no class-`0x12C` chip record for the lookup |
+| 0 | `MapLayer.drawMapLayer` → `session.drawMapSet(0, 0)` (+ `drawMapGrid(0, 64)` when the system setting is on) | the visible map chips through the layer's scroll/cursor state; the grid body `0x43DDD0` draws one line per visible cell row/column with the call's colour/alpha | `drawMapSet` consumes the native argument shape and answers `undefined` while map state 0 is clear (`0x403FCE`); with the state set it draws the chip sheets decoded from `runtime.rts` set-A slot 0 through the shared draw state (32x32 cells, the cell word's column in `bits 0..8` and row in `bits 8..16`). `drawMapGrid` refuses for any installed record (its line positions need the project chip size and the scroll origin), and the cell word itself is decoded (`MapCell`: chip id `bits 16..27`, selector `bits 28..31`) |
+| 1 | `SceneManager.drawSceneManagerCycle` → `BattleSetupScene.drawSceneCycle` (mode `BEFORESETUP`) → `MapLayer.drawUnitLayer` → `session.drawUnitSet(true, true, true, i, i2)` | the units, marking panel, range panel and chip light; the unit renderer body `0x43DF90` → `0x404190` places each unit's chip at `cell * chip-size - scroll + unit+0x29C/+0x2A0` and looks it up in the unit chip set the class pair's selector names | `drawUnitSet` walks the record's enemy/ally/guest lists through the shared draw state: the decoded class list resolves each unit, the class pair's low half selects the original char-chip record decoded from `data.dts` bulk group 0, the unit-type colour index selects the division and the 3x5 grid selects the 64-pixel cell centred on the map cell. An empty unit list is the native empty state; an unresolved class, graphics set 1 (`[0x503270]+0x4D0`, which no loader fills in this image) or an unsliceable grid fails by name |
 | 1 | `root.drawAsyncEventData` (`0x426810`) | the screen effect and the async event list | `Handled` with no output (ADR 0105: the fade has no `Visual` variant) |
 
 `BattleSetupScene.setSceneData` calls `SceneManager.setEffectAllRange(true)`
@@ -2962,9 +2962,10 @@ Unchanged in kind, and now named at its two inputs:
 
 `drawUnitSet` is the unit renderer behind the five-argument member (see
 "### The unit draw member" below): `_checkUnitParameter` runs before any unit
-exists, and `MapLayer.drawUnitLayer` draws the marking/range/light panels from
-unit and cursor state the port does not carry, so no unit sprite reaches the
-frame until the unit chip graphics block is addressed.
+exists; the units' char-chip cells draw from the original char-chip block
+(`data.dts` bulk group 0, `crate::unit_chip`), while `MapLayer.drawUnitLayer`
+also draws the marking/range/light panels from unit and cursor state the port
+does not carry, so those panels stay unbuilt.
 
 ### Corrections to the earlier sections
 
@@ -3245,20 +3246,22 @@ synthetic element.
   `srpg_session_draw_members_take_the_native_argument_shapes` — the three draw
   entries answer `undefined` without a record; with one installed `drawMapGrid`
   refuses and `drawMapSet` stays `undefined` until `setMapState(0, -1)` sets the
-  gate, after which it refuses naming `0x490`/`0x4D0`; `isMapState` answers
-  `-1`/`0` and ignores index `9`.
+  gate, after which a direct call outside a frame names the lent frame state it
+  lacks; `isMapState` answers `-1`/`0` and ignores index `9`.
 
 ### What stays open
 
 The item-id resolution the player-mode loader does not perform,
 `getMapCommonEventList`'s `session+0x56F88` object, `joinGuestUnit`, the
-class-`0x12C` chip record's picture layout behind the sixteen lists at
-`[0x503270]+0x490` (the cell word, the selector route, the list lookup and the
-map-state gate are decoded above; the `+0x4D0` block has no loader in this
-image), and the async event object `session+0x56F68` behind `0x426810` — all
-under `SATD-srpgstudio-battle-setup`. The `IScriptClass` wrapper itself is now
-located: the binder `0x4778D0` creates it at `+0x144` (see the class record
-section below).
+in-memory class-`0x12C` chip node graph behind the sixteen lists at
+`[0x503270]+0x490` (the cell word, the selector route, the map-state gate, the
+runtime map-chip sheets and the original char-chip block are decoded; which
+loader places the unit chip nodes, the project's chip-size override and the
+per-unit direction/animation cells stay Open, and the `+0x4D0` block has no
+loader in this image), and the async event object `session+0x56F68` behind
+`0x426810` — all under `SATD-srpgstudio-battle-setup`. The `IScriptClass`
+wrapper itself is now located: the binder `0x4778D0` creates it at `+0x144`
+(see the class record section below).
 
 ## The class record behind `IScriptUnit.getClass` (2026-12-09)
 

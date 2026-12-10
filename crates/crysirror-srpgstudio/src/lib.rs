@@ -16,3 +16,4 @@ pub mod save;
 pub mod scene;
 pub mod script_js;
 pub mod terrain;
+pub mod unit_chip;

@@ -1619,7 +1619,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
 }
 
 #[test]
-fn srpg_session_draw_unit_set_names_the_unit_chip_block_it_cannot_upload() -> anyhow::Result<()> {
+fn srpg_session_draw_unit_set_names_the_state_it_cannot_draw_from() -> anyhow::Result<()> {
     // `session.drawUnitSet(flag, flag, flag, index, index2)` is the unit
     // renderer body `0x43DF90` (five declared arguments; the dispatch pushes
     // `argc` plus the arguments and the body pops `argc + 5`). It publishes the
@@ -1628,10 +1628,9 @@ fn srpg_session_draw_unit_set_names_the_unit_chip_block_it_cannot_upload() -> an
     // `[session+0xF08] * map_x - scroll_x + +0x29C`, and whose chip lookup
     // `0x48E660` reads the class record's `+0x10`/`+0x14` graphics pair (with
     // the unit's `+0xE8` keyword substituted by `0x405D10`) against the unit
-    // chip block `[0x503270]+0x4D0` list 1. The class-`0x12C` record that block
-    // would carry is the sprite sheet; this copy's section carries no such
-    // block, so a non-empty unit list names exactly that construct instead of
-    // drawing a unit layer from nothing.
+    // chip block `[0x503270]+0x490` list 1. A call with no lent frame state, an
+    // undecoded sheet set or a class list that cannot resolve the unit names
+    // exactly that construct instead of drawing a unit layer from nothing.
     use crysirror_srpgstudio::map_list::PlaceUnit;
     let unit = PlaceUnit {
         name: "謎の化け物".to_string(),
@@ -1691,14 +1690,47 @@ fn srpg_session_draw_unit_set_names_the_unit_chip_block_it_cannot_upload() -> an
         .copied()
         .map(JsValue::from)
         .collect();
-    // The unit-chip lookup answers null on this copy (the native empty
-    // state), so the member skips the unit's sprite and answers nothing.
-    let answered = call_script_method(session, "drawUnitSet", &args, &mut ctx)?;
-    assert!(
-        answered.is_undefined(),
-        "the null-chip state draws nothing and answers undefined: {answered:?}"
-    );
-    // An empty unit list is still the native empty loop.
+    // A direct call outside a frame refuses by name: the chip cells are pushed
+    // into the lent frame state, not into a private one.
+    let error = call_script_method(session, "drawUnitSet", &args, &mut ctx)
+        .expect_err("a direct draw call outside a frame refuses by name");
+    let message = error.to_string();
+    assert!(message.contains("draw state lent"), "{message}");
+    // With a lent frame state but no decoded unit chip sheets, the member names
+    // the sheet set it cannot slice.
+    let draw = std::rc::Rc::new(std::cell::RefCell::new(
+        crysirror_srpgstudio::draw::DrawState::new([640, 480]),
+    ));
+    draw.borrow_mut()
+        .set_map_chip_size(crysirror_srpgstudio::map_chip::DEFAULT_CHIP_SIZE);
+    let error = {
+        let _lend = crysirror_srpgstudio::draw::lend(std::rc::Rc::clone(&draw));
+        let value =
+            crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
+        let session = value.as_object().expect("the session object");
+        call_script_method(session, "drawUnitSet", &args, &mut ctx)
+            .expect_err("an undecoded sheet set fails by name")
+    };
+    let message = error.to_string();
+    assert!(message.contains("unit char-chip sheets"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-unit-chip"), "{message}");
+    // The unit's class resolves through the class list; with none loaded the
+    // member names that list, the way the native head-node fallback cannot be
+    // reconstructed.
+    let error = {
+        draw.borrow_mut().install_unit_chip_sheets(Some(Vec::new()));
+        let _lend = crysirror_srpgstudio::draw::lend(std::rc::Rc::clone(&draw));
+        let value =
+            crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
+        let session = value.as_object().expect("the session object");
+        call_script_method(session, "drawUnitSet", &args, &mut ctx)
+            .expect_err("an unresolved class fails by name")
+    };
+    let message = error.to_string();
+    assert!(message.contains("class id 0"), "{message}");
+    assert!(message.contains("SATD-srpgstudio-class-list"), "{message}");
+    // An empty unit list is still the native empty loop and draws nothing,
+    // whatever the sheet state is.
     record.place_units.clone_from(&[Vec::new(), Vec::new(), Vec::new()]);
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");

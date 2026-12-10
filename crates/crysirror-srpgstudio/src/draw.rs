@@ -68,6 +68,20 @@ enum Op {
         /// The destination cell on screen, in pixels.
         bounds: Rect,
     },
+    /// One unit char-chip cell (`0x404190` → `0x405FA0`): the unit's class
+    /// selects a [`UnitChipSheet`], the unit-type colour index selects one of
+    /// its frame divisions, and the 3×5 grid selects the cell.
+    UnitChip {
+        /// The unit chip sheet's id (the class record's `+0x14` low half).
+        sheet: u32,
+        /// The frame division (unit-type colour index `0..=3`).
+        frame: usize,
+        /// The source cell inside the frame, in pixels.
+        source: Rect,
+        /// The destination rect on screen (the 64-pixel chip centred on the
+        /// 32-pixel map cell), in pixels.
+        bounds: Rect,
+    },
 }
 
 /// One solid range: the call's target rect and colour.
@@ -106,6 +120,19 @@ impl Op {
                 "chip",
                 format!(
                     "{sheet}:{},{},{},{}:{},{},{},{}",
+                    source.x, source.y, source.width, source.height,
+                    bounds.x, bounds.y, bounds.width, bounds.height
+                ),
+            ),
+            Op::UnitChip {
+                sheet,
+                frame,
+                source,
+                bounds,
+            } => (
+                "unit-chip",
+                format!(
+                    "{sheet}:{frame}:{},{},{},{}:{},{},{},{}",
                     source.x, source.y, source.width, source.height,
                     bounds.x, bounds.y, bounds.width, bounds.height
                 ),
@@ -153,6 +180,15 @@ pub struct DrawState {
     chip_assets: BTreeMap<(u32, [i32; 4]), VfsPath>,
     /// Upload slots handed to the host, from [`CHIP_IMAGE_BASE`] up.
     next_chip_image: u32,
+    /// The unit char-chip sheets the unit chip set answers (the project's
+    /// original char-chip block; see [`crate::unit_chip`]). `None` until a
+    /// caller installs them; `Some(empty)` is the native constructor-empty
+    /// list state.
+    unit_chip_sheets: Option<Vec<UnitChipSheet>>,
+    /// Uploaded unit chip crops, keyed by `(sheet id, frame, source rect)`.
+    unit_chip_assets: BTreeMap<(u32, usize, [i32; 4]), VfsPath>,
+    /// Upload slots handed to the host, from [`UNIT_CHIP_IMAGE_BASE`] up.
+    next_unit_chip_image: u32,
 }
 
 /// One decoded map chip sheet, straight from the pool division the native
@@ -176,6 +212,45 @@ pub struct ChipSheet {
 
 /// First upload slot for a chip cell crop; the fill slot is a separate one.
 pub const CHIP_IMAGE_BASE: u32 = 0x5346_4C01;
+
+/// First upload slot for a unit chip cell crop; distinct from the map chip
+/// slots so the two sheet families never share a namespace.
+pub const UNIT_CHIP_IMAGE_BASE: u32 = 0x5346_4C02;
+
+/// One decoded unit char-chip sheet, straight from the project's original
+/// char-chip block (see [`crate::unit_chip`]).
+///
+/// A sheet is a whole 3×5 grid of `64`-pixel char-chip cells per frame; the
+/// four frame divisions are the unit-type colour variants the native frame
+/// list answers (`0x48E660`'s `+0x18` slot). The divisions stay encoded: only
+/// the frame a drawn unit selects is decoded, at its first upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitChipSheet {
+    /// The sheet id: the class record's `+0x14` low half.
+    pub id: u32,
+    /// The record name in the data section (the project's art name).
+    pub name: String,
+    /// Decoded width of every frame division, in pixels.
+    pub width: u32,
+    /// Decoded height of every frame division, in pixels.
+    pub height: u32,
+    /// PNG frame divisions in stored order; a zero-length division is `None`
+    /// (the native frame list has no picture there).
+    pub frames: Vec<Option<Vec<u8>>>,
+}
+
+/// One planned unit chip placement: the sheet frame cell and its screen rect.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnitChipPlacement {
+    /// The sheet id (`UnitChipSheet::id`).
+    pub sheet: u32,
+    /// The frame division index (`0..=3`).
+    pub frame: usize,
+    /// The source cell inside the frame, in pixels.
+    pub source: Rect,
+    /// The destination rect on screen, in pixels.
+    pub bounds: Rect,
+}
 
 /// One planned chip placement: the sheet cell and its screen rect.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,6 +300,9 @@ impl DrawState {
             map_chip_size: [0, 0],
             chip_assets: BTreeMap::new(),
             next_chip_image: 0,
+            unit_chip_sheets: None,
+            unit_chip_assets: BTreeMap::new(),
+            next_unit_chip_image: 0,
         }
     }
 
@@ -241,6 +319,26 @@ impl DrawState {
     /// Set the map chip size the session's `+0xF08`/`+0xF0C` hold.
     pub fn set_map_chip_size(&mut self, size: [u32; 2]) {
         self.map_chip_size = size;
+    }
+
+    /// Install the unit char-chip sheets the project's original block carries
+    /// (`[0x503270]+0x490` list 1; see [`crate::unit_chip`]). One install per
+    /// session; a second install replaces the set. `None` records that the
+    /// sheets are not decoded at all, which a draw then refuses by name;
+    /// `Some(empty)` is the native constructor-empty list state.
+    pub fn install_unit_chip_sheets(&mut self, sheets: Option<Vec<UnitChipSheet>>) {
+        self.unit_chip_sheets = sheets;
+        self.unit_chip_assets.clear();
+    }
+
+    /// Whether the unit char-chip sheets were decoded.
+    pub fn unit_chip_sheets_installed(&self) -> bool {
+        self.unit_chip_sheets.is_some()
+    }
+
+    /// The installed unit chip sheets, in data-section order.
+    pub fn unit_chip_sheets(&self) -> Option<&[UnitChipSheet]> {
+        self.unit_chip_sheets.as_deref()
     }
 
     /// Whether the map chip sheets were decoded.
@@ -425,6 +523,181 @@ impl DrawState {
         Ok(plan)
     }
 
+    /// Plan and push the unit chips of the installed map record the way
+    /// `0x404190` draws them, resolving each unit's class through `graphics`.
+    ///
+    /// `graphics(class_id)` is the decoded class record's `+0x10`/`+0x14`
+    /// pair (the native reads it from the class node it found through
+    /// `0x42C4C0`; a miss falls back to the list's head node). The pair packs
+    /// the 3×5 cell block in the first word (`low byte` column, next byte row)
+    /// and `(set << 16) | id` in the second word. Set `0` is the project's
+    /// original char-chip block this port decodes; set `1`
+    /// (`[0x503270]+0x4D0`) has no loader in this image and fails by name.
+    ///
+    /// The 64-pixel chip is centred on the 32-pixel map cell the way
+    /// `0x405FA0` does: `x - (cell - 32) / 2`, with the unit's slide and the
+    /// scroll origin both zero (the port models neither). Row `4` is the
+    /// constructor's `DirectionType.NULL` cell (`0x474E0C`) and column `0` is
+    /// the `UnitCounter`'s first animation phase; both are named in
+    /// `SATD-srpgstudio-unit-chip`.
+    ///
+    /// Every layout this port cannot slice — an undecoded sheet set, a class
+    /// list that is not loaded, a class id with no sheet, set `1`, a division
+    /// that is not a whole 3×5 grid, an empty frame or a cell outside the
+    /// frame — fails by name instead of drawing a blank unit layer.
+    pub fn draw_unit_chips(
+        &mut self,
+        record: &crate::map_list::MapRecord,
+        graphics: impl Fn(u32) -> Option<(u32, u32)>,
+    ) -> Result<Vec<UnitChipPlacement>> {
+        let [cell_w, cell_h] = self.map_chip_size;
+        if cell_w == 0 || cell_h == 0 {
+            bail!(
+                "srpgstudio draw: the map cell size (session+0xF08/+0xF0C) is not installed, so \
+                 the unit chip placement has no origin"
+            );
+        }
+        if !self.unit_chip_sheets_installed() {
+            bail!(
+                "srpgstudio draw: the unit char-chip sheets ([0x503270]+0x490 list 1) are not \
+                 decoded ({})",
+                crate::unit_chip::SATD_UNIT_CHIP
+            );
+        }
+        let mut placements = Vec::new();
+        for units in &record.place_units {
+            for unit in units {
+                let (block, pair) = graphics(unit.word_54).ok_or_else(|| {
+                    anyhow!(
+                        "srpgstudio draw: unit {:?} carries class id {}, which the base-data class \
+                         list does not resolve; the native falls back to the head node, but the \
+                         port has no class record to read the chip pair from ({})",
+                        unit.name,
+                        unit.word_54,
+                        crate::class_list::SATD_CLASS_LIST
+                    )
+                })?;
+                let selector = pair >> 16;
+                if selector != 0 {
+                    bail!(
+                        "srpgstudio draw: unit {:?} class {} selects graphics set {selector} \
+                         ([0x503270]+0x4D0 list 1); no loader in this image fills that array (the \
+                         constructor 0x492020 clears it and only +0x490 is loaded) ({})",
+                        unit.name,
+                        unit.word_54,
+                        crate::unit_chip::SATD_UNIT_CHIP
+                    );
+                }
+                let chip_id = pair & 0xFFFF;
+                let sheets = self.unit_chip_sheets.as_deref().unwrap_or_default();
+                let sheet = sheets.iter().find(|sheet| sheet.id == chip_id).ok_or_else(|| {
+                    anyhow!(
+                        "srpgstudio draw: unit {:?} class {} selects char-chip record {chip_id}, \
+                         which the decoded original block does not carry ({})",
+                        unit.name,
+                        unit.word_54,
+                        crate::unit_chip::SATD_UNIT_CHIP
+                    )
+                })?;
+                if sheet.width == 0 || sheet.height == 0 || sheet.width % 3 != 0 || sheet.height % 5 != 0
+                {
+                    bail!(
+                        "srpgstudio draw: unit char-chip sheet {chip_id} ({:?}) is {}x{}, not a \
+                         whole 3x5 grid of cells ({})",
+                        sheet.name,
+                        sheet.width,
+                        sheet.height,
+                        crate::unit_chip::SATD_UNIT_CHIP
+                    );
+                }
+                let unit_cell_w = (sheet.width / 3) as i32;
+                let unit_cell_h = (sheet.height / 5) as i32;
+                // The native colour index (`0x43A6`): a waiting unit and unit
+                // type 3 take frame 3; types 0 and 1 take frames 0 and 1; every
+                // other type takes frame 2.
+                let frame = if unit.wait != 0 || unit.unit_type == 3 {
+                    3
+                } else {
+                    match unit.unit_type {
+                        0 => 0,
+                        1 => 1,
+                        _ => 2,
+                    }
+                };
+                if sheet.frames.get(frame).and_then(Option::as_ref).is_none() {
+                    bail!(
+                        "srpgstudio draw: unit char-chip sheet {chip_id} ({:?}) carries no \
+                         division {frame} (the unit type {}/waiting {} frame) ({})",
+                        sheet.name,
+                        unit.unit_type,
+                        unit.wait,
+                        crate::unit_chip::SATD_UNIT_CHIP
+                    );
+                }
+                let block_column = i32::from((block & 0xFF) as u8);
+                let block_row = i32::from(((block >> 8) & 0xFF) as u8);
+                // Direction `4` (`DirectionType.NULL`, the constructor value)
+                // indexes the measured row table `[4, 1, 2, 3, 4]`, i.e. row 4.
+                let direction_row = 4i32;
+                let source = Rect {
+                    x: (block_column * 3 + 0) * unit_cell_w,
+                    y: (block_row * 5 + direction_row) * unit_cell_h,
+                    width: unit_cell_w as u32,
+                    height: unit_cell_h as u32,
+                };
+                if source.x < 0
+                    || source.y < 0
+                    || u64::from(source.x as u32) + u64::from(source.width) > u64::from(sheet.width)
+                    || u64::from(source.y as u32) + u64::from(source.height) > u64::from(sheet.height)
+                {
+                    bail!(
+                        "srpgstudio draw: unit {:?} class {} selects char-chip sheet {chip_id} \
+                         cell ({}, {}) {}x{}, which lies outside the {}x{} frame ({})",
+                        unit.name,
+                        unit.word_54,
+                        source.x,
+                        source.y,
+                        source.width,
+                        source.height,
+                        sheet.width,
+                        sheet.height,
+                        crate::unit_chip::SATD_UNIT_CHIP
+                    );
+                }
+                let x = i64::from(unit.map_x) * i64::from(cell_w)
+                    - (i64::from(unit_cell_w) - i64::from(cell_w)) / 2;
+                let y = i64::from(unit.map_y) * i64::from(cell_h)
+                    - (i64::from(unit_cell_h) - i64::from(cell_h)) / 2;
+                let (Ok(x), Ok(y)) = (i32::try_from(x), i32::try_from(y)) else {
+                    bail!(
+                        "srpgstudio draw: unit {:?} placement ({x}, {y}) does not fit the screen \
+                         rect",
+                        unit.name
+                    );
+                };
+                let placement = UnitChipPlacement {
+                    sheet: chip_id,
+                    frame,
+                    source,
+                    bounds: Rect {
+                        x,
+                        y,
+                        width: unit_cell_w as u32,
+                        height: unit_cell_h as u32,
+                    },
+                };
+                self.ops.push(Op::UnitChip {
+                    sheet: placement.sheet,
+                    frame: placement.frame,
+                    source: placement.source,
+                    bounds: placement.bounds,
+                });
+                placements.push(placement);
+            }
+        }
+        Ok(placements)
+    }
+
     /// Append one operation to the current render target.
     fn push(&mut self, op: Op) -> Result<()> {
         match self.target.last() {
@@ -501,6 +774,35 @@ impl DrawState {
         for key in chip_keys {
             self.ensure_chip_asset(host, client, key)?;
         }
+        // Unit chip crops, same rule: one upload per distinct
+        // `(sheet, frame, source)` pair this frame uses.
+        let mut unit_chip_keys: Vec<(u32, usize, [i32; 4])> = Vec::new();
+        for op in &self.ops {
+            if let Op::UnitChip {
+                sheet,
+                frame,
+                source,
+                ..
+            } = op
+            {
+                let key = (
+                    *sheet,
+                    *frame,
+                    [
+                        source.x,
+                        source.y,
+                        source.width as i32,
+                        source.height as i32,
+                    ],
+                );
+                if !unit_chip_keys.contains(&key) {
+                    unit_chip_keys.push(key);
+                }
+            }
+        }
+        for key in unit_chip_keys {
+            self.ensure_unit_chip_asset(host, client, key)?;
+        }
         let mut next = BTreeMap::new();
         let mut occurrences: BTreeMap<(String, &'static str), u32> = BTreeMap::new();
         let mut faces: BTreeMap<String, String> = BTreeMap::new();
@@ -553,6 +855,38 @@ impl DrawState {
                             anyhow!(
                                 "srpgstudio draw: chip sheet {sheet} cell {key:?} has no uploaded \
                                  asset after the pre-pass"
+                            )
+                        })?;
+                    Visual::Sprite(Sprite {
+                        asset,
+                        bounds: *bounds,
+                        tint: Color([255; 4]),
+                    })
+                }
+                Op::UnitChip {
+                    sheet,
+                    frame,
+                    source,
+                    bounds,
+                } => {
+                    let key = (
+                        *sheet,
+                        *frame,
+                        [
+                            source.x,
+                            source.y,
+                            source.width as i32,
+                            source.height as i32,
+                        ],
+                    );
+                    let asset = self
+                        .unit_chip_assets
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "srpgstudio draw: unit chip sheet {sheet} frame {frame} cell \
+                                 {key:?} has no uploaded asset after the pre-pass"
                             )
                         })?;
                     Visual::Sprite(Sprite {
@@ -648,50 +982,105 @@ impl DrawState {
             .iter()
             .find(|sheet| sheet.id == id)
             .ok_or_else(|| anyhow!("srpgstudio draw: chip sheet {id} is not installed"))?;
-        let width = u32::try_from(width).context("srpgstudio draw: a chip cell width")?;
-        let height = u32::try_from(height).context("srpgstudio draw: a chip cell height")?;
+        let uw = u32::try_from(width).context("srpgstudio draw: a chip cell width")?;
+        let uh = u32::try_from(height).context("srpgstudio draw: a chip cell height")?;
         ensure!(
-            x >= 0 && y >= 0 && width > 0 && height > 0,
-            "srpgstudio draw: chip sheet {id} cell ({x}, {y}, {width}, {height}) is empty"
+            x >= 0 && y >= 0 && uw > 0 && uh > 0,
+            "srpgstudio draw: chip sheet {id} cell ({x}, {y}, {uw}, {uh}) is empty"
         );
-        let (x, y) = (x as u32, y as u32);
+        let (ux, uy) = (x as u32, y as u32);
         ensure!(
-            u64::from(x) + u64::from(width) <= u64::from(sheet.width)
-                && u64::from(y) + u64::from(height) <= u64::from(sheet.height),
-            "srpgstudio draw: chip sheet {id} ({:?} {}x{}) does not carry the cell at ({x}, {y}) \
-             {width}x{height}",
+            u64::from(ux) + u64::from(uw) <= u64::from(sheet.width)
+                && u64::from(uy) + u64::from(uh) <= u64::from(sheet.height),
+            "srpgstudio draw: chip sheet {id} ({:?} {}x{}) does not carry the cell at ({ux}, {uy}) \
+             {uw}x{uh}",
             sheet.name,
             sheet.width,
             sheet.height
         );
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for row in 0..height {
-            let start = (((y + row) * sheet.width + x) * 4) as usize;
-            let row_len = (width * 4) as usize;
-            rgba.extend_from_slice(&sheet.rgba[start..start + row_len]);
-        }
-        let surface = crysirror_image::ImageSurface {
-            width,
-            height,
-            rgba,
-        };
-        let png = crysirror_image::encode_png(&surface)
-            .context("srpgstudio draw: the chip cell crop encode")?;
         let slot = CHIP_IMAGE_BASE + self.next_chip_image;
-        let name = format!("chip-{id}-{x}-{y}-{width}x{height}.png");
-        let uploaded = host
-            .upload_encoded_image(client, slot, &name, &png)
-            .context("srpgstudio draw: the chip cell upload")?;
-        ensure!(
-            uploaded.size == [width, height],
-            "srpgstudio draw: chip sheet {id} cell decoded as {}x{}, not the {width}x{height} \
-             crop",
-            uploaded.size[0],
-            uploaded.size[1]
-        );
+        let name = format!("chip-{id}-{ux}-{uy}-{uw}x{uh}.png");
+        let path = upload_cell(
+            host,
+            client,
+            slot,
+            &name,
+            &format!("chip sheet {id}"),
+            sheet.width,
+            sheet.height,
+            &sheet.rgba,
+            [x, y, width, height],
+        )?;
         self.next_chip_image += 1;
-        self.chip_assets.insert(key, uploaded.path.clone());
-        Ok(uploaded.path)
+        self.chip_assets.insert(key, path.clone());
+        Ok(path)
+    }
+
+    /// Upload one unit char-chip cell as its own encoded image and answer the
+    /// asset path.
+    ///
+    /// The sheet's divisions stay encoded until first use: the selected frame
+    /// decodes through the shared picture decoder, the measured source cell is
+    /// cropped out and encoded as one PNG ([`upload_cell`]), and every later
+    /// frame over the same `(sheet, frame, source)` reuses the path.
+    fn ensure_unit_chip_asset(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        key: (u32, usize, [i32; 4]),
+    ) -> Result<VfsPath> {
+        if let Some(path) = self.unit_chip_assets.get(&key) {
+            return Ok(path.clone());
+        }
+        let (id, frame, [x, y, width, height]) = key;
+        let sheet = self
+            .unit_chip_sheets
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .find(|sheet| sheet.id == id)
+            .ok_or_else(|| anyhow!("srpgstudio draw: unit chip sheet {id} is not installed"))?;
+        let bytes = sheet
+            .frames
+            .get(frame)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| {
+                anyhow!(
+                    "srpgstudio draw: unit chip sheet {id} ({:?}) carries no division {frame}",
+                    sheet.name
+                )
+            })?;
+        let surface = crysirror_image::decode_standard(bytes).with_context(|| {
+            format!(
+                "srpgstudio draw: unit chip sheet {id} ({:?}) division {frame} does not decode",
+                sheet.name
+            )
+        })?;
+        ensure!(
+            surface.width == sheet.width && surface.height == sheet.height,
+            "srpgstudio draw: unit chip sheet {id} division {frame} decoded as {}x{}, the sheet \
+             declares {}x{}",
+            surface.width,
+            surface.height,
+            sheet.width,
+            sheet.height
+        );
+        let slot = UNIT_CHIP_IMAGE_BASE + self.next_unit_chip_image;
+        let name = format!("unit-chip-{id}-{frame}-{x}-{y}-{width}x{height}.png");
+        let path = upload_cell(
+            host,
+            client,
+            slot,
+            &name,
+            &format!("unit chip sheet {id} frame {frame}"),
+            sheet.width,
+            sheet.height,
+            &surface.rgba,
+            [x, y, width, height],
+        )?;
+        self.next_unit_chip_image += 1;
+        self.unit_chip_assets.insert(key, path.clone());
+        Ok(path)
     }
 
     /// The event layer's message line: one `MessageShow` text in the game
@@ -726,6 +1115,66 @@ impl DrawState {
         };
         self.push(Op::Text(run))
     }
+}
+
+/// Crop one cell out of a decoded sheet, encode it as a PNG and upload it.
+///
+/// Both chip families use this: the map chip sheet's straight RGBA and a unit
+/// chip sheet's decoded frame division. The crop is bounded by the sheet so an
+/// out-of-picture cell is a named error instead of a fabricated pixel run (the
+/// native picture draw reads unchecked).
+fn upload_cell(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    slot: u32,
+    name: &str,
+    what: &str,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    rect: [i32; 4],
+) -> Result<VfsPath> {
+    let [x, y, cell_w, cell_h] = rect;
+    ensure!(
+        x >= 0 && y >= 0 && cell_w > 0 && cell_h > 0,
+        "srpgstudio draw: {what} cell ({x}, {y}, {cell_w}, {cell_h}) is empty"
+    );
+    let (x, y) = (x as u32, y as u32);
+    let (cell_w, cell_h) = (cell_w as u32, cell_h as u32);
+    ensure!(
+        u64::from(x) + u64::from(cell_w) <= u64::from(width)
+            && u64::from(y) + u64::from(cell_h) <= u64::from(height),
+        "srpgstudio draw: {what} ({width}x{height}) does not carry the cell at ({x}, {y}) \
+         {cell_w}x{cell_h}"
+    );
+    ensure!(
+        rgba.len() == (width as usize) * (height as usize) * 4,
+        "srpgstudio draw: {what} carries {} byte(s), not the {width}x{height} RGBA surface",
+        rgba.len()
+    );
+    let mut pixels = Vec::with_capacity((cell_w * cell_h * 4) as usize);
+    for row in 0..cell_h {
+        let start = (((y + row) * width + x) * 4) as usize;
+        let row_len = (cell_w * 4) as usize;
+        pixels.extend_from_slice(&rgba[start..start + row_len]);
+    }
+    let surface = crysirror_image::ImageSurface {
+        width: cell_w,
+        height: cell_h,
+        rgba: pixels,
+    };
+    let png = crysirror_image::encode_png(&surface)
+        .with_context(|| format!("srpgstudio draw: {what} crop encode"))?;
+    let uploaded = host
+        .upload_encoded_image(client, slot, name, &png)
+        .with_context(|| format!("srpgstudio draw: {what} upload"))?;
+    ensure!(
+        uploaded.size == [cell_w, cell_h],
+        "srpgstudio draw: {what} cell decoded as {}x{}, not the {cell_w}x{cell_h} crop",
+        uploaded.size[0],
+        uploaded.size[1]
+    );
+    Ok(uploaded.path)
 }
 
 /// Slot id of the fill asset in the host's generated-image namespace.
@@ -789,6 +1238,7 @@ impl Op {
             Op::Sprite(sprite) => sprite.bounds,
             Op::Fill(fill) => fill.bounds,
             Op::Chip { bounds, .. } => *bounds,
+            Op::UnitChip { bounds, .. } => *bounds,
         };
         rect.x >= 0
             && rect.y >= 0
@@ -1363,6 +1813,21 @@ fn cache_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
                     bounds.y += y;
                     Op::Chip {
                         sheet,
+                        source,
+                        bounds,
+                    }
+                }
+                Op::UnitChip {
+                    sheet,
+                    frame,
+                    source,
+                    mut bounds,
+                } => {
+                    bounds.x += x;
+                    bounds.y += y;
+                    Op::UnitChip {
+                        sheet,
+                        frame,
                         source,
                         bounds,
                     }

@@ -4435,31 +4435,25 @@ fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
 /// visible unit's chip at
 ///
 /// ```text
-/// x = [session+0xF08] * unit+0x48 - [session+0x258] + unit+0x29C + [0x5102C8] - 8
-/// y = [session+0xF0C] * unit+0x4C - [session+0x25C] + unit+0x2A0 + [0x5102CC] - 8
+/// x = [session+0xF08] * unit+0x48 - [session+0x258] + unit+0x29C
+/// y = [session+0xF0C] * unit+0x4C - [session+0x25C] + unit+0x2A0
 /// ```
 ///
-/// (`0x4044F5..0x404558`, then `0x405D70`'s cull/offset block). The chip itself
-/// resolves through the class record's `+0x10`/`+0x14` graphics pair, with the
-/// unit's `+0xE8` keyword substituted into the low word by `0x405D10`, against
-/// the unit chip graphics block `[0x503270]+0x4D0`'s list `1` (`0x48E660`);
-/// the class-`0x12C` record it would carry holds the sheet words
-/// (`+0x28`/`+0x2C`/`+0x30`), the row/column frame tables (`+0x304`/`+0x3FC`)
-/// and the frame list (`+0x1C`) the blitter `0x4068B0` slices. **This copy's
-/// data section carries no class-`0x12C` chip block at all** (the header
-/// `+0x10` bit-0 arm `0x45CF2F` routes the retail chain around it, and a scan
-/// of the section between the map list and the base-data block finds none), so
-/// the lookup answers null — the native empty state for every unit here, and
-/// the reason no sprite sheet exists for the port to upload. The unit cells
-/// the walk also reads (`+0x29C`/`+0x2A0` slide offsets, `+0x1A4`/`+0x1C0`/
-/// `+0x27C` draw guards) are not retained by [`crate::map_list::PlaceUnit`].
+/// (`0x404190`, then `0x405D70`'s slide/scroll block), centred on the cell by
+/// `0x405FA0` (`x - (charW - 32) / 2`). The sprite resolves through the class
+/// record's `+0x10`/`+0x14` pair (with the unit's `+0xE8` keyword substituted
+/// by `0x405D10`) against the unit chip block `[0x503270]+0x490` list `1`; the
+/// class graphics pair's low half names the project char-chip record and its
+/// high half selects the graphics set. Set `0` is the project's original
+/// char-chip block this port decodes from `data.dts` bulk group 0
+/// ([`crate::unit_chip`]); set `1` (`+0x4D0`) never receives a loader in this
+/// image and fails by name.
 ///
-/// The member answers `undefined` for every unit list: the chip lookup is
-/// null on this copy (the native empty state measured above), and the
-/// native renderer draws nothing for a null chip while the custom-charchip
-/// script path (`root.drawCharChipSymbol`, the game's own unit rendering)
-/// supplies the visuals. One info line records the measured state; the
-/// placement cells stay named for the sprite case.
+/// A record whose unit lists are all empty answers `undefined`, which is the
+/// native empty state. A non-empty list draws every unit through the shared
+/// [`crate::draw::DrawState`] chip path and answers `undefined` (the native
+/// draw returns nothing); a unit whose class, sheet, set or grid cannot be
+/// resolved fails by name instead of presenting an empty unit layer.
 fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     session_draw_shape(args, "game session.drawUnitSet", 5, ctx)?;
     let Some(record) = installed_record() else {
@@ -4475,13 +4469,30 @@ fn session_draw_unit_set(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
     if units.is_empty() {
         return Ok(JsValue::undefined());
     }
+    // The unit chip cells: each unit's class resolves through the decoded
+    // base-data class list (`0x42C4C0`, head node on a miss), the class
+    // record's `+0x10`/`+0x14` pair selects the sheet and the unit-type frame,
+    // and the sheet's 3x5 grid selects the cell (`crate::draw::
+    // draw_unit_chips`, evidence in `crate::unit_chip`). An undecoded sheet
+    // set, a class list that is not loaded, a set-1 selector or an unsliceable
+    // grid fails by name instead of drawing a blank unit layer.
+    let plan = crate::draw::with_state(|state| {
+        state.draw_unit_chips(&record, |class_id| {
+            CLASS_LIST.with(|slot| {
+                let slot = slot.borrow();
+                match slot.as_ref() {
+                    Some(Ok(list)) => list.resolve(class_id).map(|record| record.graphics),
+                    _ => None,
+                }
+            })
+        })
+    })
+    .map_err(|error| js_err(format!("srpgstudio: {error:#}")))?;
     let (unit, list) = units[0];
     log::info!(
-        "srpgstudio: drawUnitSet skips {} unit(s) on map {} ({}x{}): the first is the {list} \
-         list's {:?} at cell ({}, {}), {}; the unit chip block [0x503270]+0x4D0 answers null \
-         (this copy's empty native state, 0x48E660 list 1) and the custom-charchip script path \
-         supplies the visuals",
-        units.len(),
+        "srpgstudio: drawUnitSet plans {} unit chip(s) on map {} ({}x{}); the first is the \
+         {list} list's {:?} at cell ({}, {}), {} (SATD-srpgstudio-unit-chip)",
+        plan.len(),
         record.index,
         record.width,
         record.height,

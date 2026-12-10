@@ -876,6 +876,30 @@ impl SrpgVm {
                 self.draw.borrow_mut().install_chip_sheets(None);
             }
         }
+        // The unit char-chip sheets `drawUnitSet` draws (`0x404190` →
+        // `0x405FA0`): the project's original char-chip block, bulk group 0 of
+        // this container's group table (`crate::unit_chip`). The map cell size
+        // above is the unit chip's placement grid; the chip itself is the
+        // 3x5-grid cell the class record's `+0x10`/`+0x14` pair selects.
+        match crate::unit_chip::decode(
+            &mut file,
+            &header,
+            &crate::crypto::derive_record_schedule(&material),
+        ) {
+            Ok(sheets) => {
+                log::info!(
+                    "srpgstudio: unit char-chip sheets: {} record(s) from data.dts bulk group 0",
+                    sheets.len()
+                );
+                self.draw.borrow_mut().install_unit_chip_sheets(Some(sheets));
+            }
+            Err(error) => {
+                log::warn!(
+                    "srpgstudio: the unit char-chip sheets are not decoded: {error:#}"
+                );
+                self.draw.borrow_mut().install_unit_chip_sheets(None);
+            }
+        }
         log::info!(
             "srpgstudio: {} data section bytes decrypted from {:#x}, leading word {}, per-class \
              loaders at {:#x}",

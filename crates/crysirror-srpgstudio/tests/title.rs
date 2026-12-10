@@ -1150,9 +1150,14 @@ fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> 
         !fill_alphas.is_empty(),
         "the held Enter never drew the transition fill (frames={frames}, stop={stop:?})"
     );
+    let fill_uploads = host
+        .uploads
+        .iter()
+        .filter(|upload| Some(&upload.3.relative().to_string()) == fill_asset.as_ref())
+        .count();
     anyhow::ensure!(
-        host.uploads.len() == 1,
-        "the retail transition fill re-uploaded its asset {} time(s)",
+        fill_uploads == 1,
+        "the retail transition fill re-uploaded its asset {fill_uploads} time(s) (all uploads: {})",
         host.uploads.len()
     );
     fill_alphas.sort_unstable();
@@ -1313,10 +1318,10 @@ fn srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup() -
             }
         }
     }
-    // The entry and the frame loop run clean: the draw family crosses the
-    // host boundary as renderer-open no-ops (the custom-charchip script path
-    // supplies the unit visuals), so no member refuses and the retail battle
-    // setup keeps its cadence.
+    // The entry and the frame loop run clean: the draw family resolves through
+    // the port's shared draw state (the battle map's chips and the units'
+    // char-chip cells both commit through it), so no member refuses and the
+    // retail battle setup keeps its cadence.
     match &stop {
         Some(text) => {
             let first = text.lines().next().unwrap_or("");
@@ -1693,5 +1698,197 @@ fn srpg_session_draw_map_set_real_copy_start_map() -> anyhow::Result<()> {
     );
     let (again, _) = host.visuals();
     anyhow::ensure!(again == &first_frame, "the visual ids do not move");
+    Ok(())
+}
+
+/// One unit char-chip sheet: a 3x5 grid of 64-pixel cells per colour frame.
+/// `empty` marks the division the retail layout leaves empty (record 1 `鳥型`
+/// carries an empty division 2; record 3 `警官` carries all four), and every
+/// non-empty division is a whole encoded PNG so the draw decodes it with the
+/// shared picture decoder.
+fn unit_chip_sheet(
+    id: u32,
+    name: &str,
+    empty: Option<u32>,
+) -> crysirror_srpgstudio::draw::UnitChipSheet {
+    let (width, height) = (192u32, 320u32);
+    let mut frames = Vec::new();
+    for frame in 0..4u32 {
+        if empty == Some(frame) {
+            frames.push(None);
+            continue;
+        }
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                let cell = (y / 64) * 3 + (x / 64);
+                let seed = id
+                    .wrapping_mul(31)
+                    .wrapping_add(frame * 7)
+                    .wrapping_add(cell);
+                rgba.extend_from_slice(&[
+                    (seed & 0xFF) as u8,
+                    ((seed >> 8) & 0xFF) as u8,
+                    ((seed >> 16) & 0xFF) as u8,
+                    0xFF,
+                ]);
+            }
+        }
+        let png = crysirror_image::encode_png_uncompressed(&crysirror_image::ImageSurface {
+            width,
+            height,
+            rgba,
+        })
+        .expect("encode a unit chip division");
+        frames.push(Some(png));
+    }
+    crysirror_srpgstudio::draw::UnitChipSheet {
+        id,
+        name: name.to_string(),
+        width,
+        height,
+        frames,
+    }
+}
+
+/// One placed unit with every field the fixture's record grammar carries.
+fn placed_unit(
+    name: &str,
+    class: u32,
+    map_x: u32,
+    map_y: u32,
+    unit_type: u32,
+    wait: u32,
+) -> crysirror_srpgstudio::map_list::PlaceUnit {
+    crysirror_srpgstudio::map_list::PlaceUnit {
+        name: name.to_string(),
+        description: String::new(),
+        map_x,
+        map_y,
+        level: 1,
+        word_54: class,
+        unit_type,
+        importance: 0,
+        import_src_id: 0xFFFF_FFFF,
+        original_motion_color: 0,
+        hp: 10,
+        exp: 0,
+        sortie_state: 0,
+        alive_state: 0,
+        wait,
+        invisible: 0,
+        immortal: 0,
+        injury: 0,
+        action_stop: 0,
+        class_up_count: 0,
+        item_ids: [0xFFFF_FFFF; 20],
+        parameters: [10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        skill_reference_count: 0,
+        custom_script: String::new(),
+    }
+}
+
+/// `drawUnitSet`'s chip cells on a synthetic map: the class pair's record id
+/// selects the sheet, the unit-type colour index selects the division
+/// (enemy `1`, ally `2`, waiting `3`), the 3x5 grid selects row 4 (the
+/// constructor's `DirectionType.NULL`) column 0 (`UnitCounter` frame 0), and
+/// the 64-pixel cell is centred on the 32-pixel map cell by
+/// `x - (64 - 32) / 2`.
+#[test]
+fn srpg_battle_map_units_draw_their_char_chip_cells() -> anyhow::Result<()> {
+    use crysirror_core::state::Rect;
+    use crysirror_srpgstudio::draw::{DrawState, UnitChipPlacement};
+
+    // The retail start map's measured shape: enemy units are type 1 and ally
+    // units type 2, and class 0 selects sheet 1 while class 3 selects sheet 3.
+    let mut record = chip_map(7, 5, vec![0; 35], vec![0; 35]);
+    record.place_units[0] = vec![placed_unit("鳥型", 0, 3, 2, 1, 0)];
+    record.place_units[1] = vec![placed_unit("警官", 3, 5, 4, 2, 0)];
+    record.place_units[2] = vec![placed_unit("待機", 3, 1, 1, 2, 1)];
+    let mut draw = DrawState::new([640, 480]);
+    draw.set_map_chip_size(crysirror_srpgstudio::map_chip::DEFAULT_CHIP_SIZE);
+    draw.install_unit_chip_sheets(Some(vec![
+        unit_chip_sheet(1, "鳥型", Some(2)),
+        unit_chip_sheet(3, "警官", None),
+    ]));
+    draw.begin_frame();
+    let graphics = |class_id: u32| match class_id {
+        0 => Some((0, 1)),
+        3 => Some((0, 3)),
+        _ => None,
+    };
+    let plan = draw.draw_unit_chips(&record, graphics)?;
+    let cell = Rect { x: 0, y: 256, width: 64, height: 64 };
+    assert_eq!(
+        plan,
+        vec![
+            UnitChipPlacement {
+                sheet: 1,
+                frame: 1,
+                source: cell,
+                bounds: Rect { x: 80, y: 48, width: 64, height: 64 },
+            },
+            UnitChipPlacement {
+                sheet: 3,
+                frame: 2,
+                source: cell,
+                bounds: Rect { x: 144, y: 112, width: 64, height: 64 },
+            },
+            UnitChipPlacement {
+                sheet: 3,
+                frame: 3,
+                source: cell,
+                bounds: Rect { x: 16, y: 16, width: 64, height: 64 },
+            },
+        ],
+        "one 64-pixel chip per unit, centred on its map cell"
+    );
+
+    let mut host = TitleHost::default().with_image_upload();
+    assert!(draw.commit(&mut host, ClientId(1))?);
+    assert_eq!(
+        host.uploads.len(),
+        3,
+        "one crop per distinct (sheet, division, cell)"
+    );
+    let (visuals, puts) = host.visuals();
+    assert_eq!(puts, 3, "one sprite per unit");
+    let mut rects: Vec<(i32, i32, u32, u32)> = visuals
+        .values()
+        .map(|node| match &node.visual {
+            crysirror_core::state::Visual::Sprite(sprite) => {
+                (sprite.bounds.x, sprite.bounds.y, sprite.bounds.width, sprite.bounds.height)
+            }
+            other => panic!("a unit chip is a sprite, got {other:?}"),
+        })
+        .collect();
+    rects.sort();
+    assert_eq!(rects, vec![(16, 16, 64, 64), (80, 48, 64, 64), (144, 112, 64, 64)]);
+    println!("battle_map_units=3 unit_chip_uploads=3");
+    Ok(())
+}
+
+/// A class whose graphics pair selects set `1` names the array that never
+/// receives a loader in this image instead of drawing a blank unit layer.
+#[test]
+fn srpg_battle_map_units_name_an_unloaded_graphics_set() -> anyhow::Result<()> {
+    use crysirror_srpgstudio::draw::DrawState;
+
+    let mut record = chip_map(7, 5, vec![0; 35], vec![0; 35]);
+    record.place_units[0] = vec![placed_unit("謎", 9, 2, 2, 1, 0)];
+    let mut draw = DrawState::new([640, 480]);
+    draw.set_map_chip_size(crysirror_srpgstudio::map_chip::DEFAULT_CHIP_SIZE);
+    draw.install_unit_chip_sheets(Some(vec![unit_chip_sheet(1, "鳥型", Some(2))]));
+    draw.begin_frame();
+    // `0x405D10`'s second word packs the graphics set in its high half; set 1
+    // lives at `[0x503270]+0x4D0`, which no loader fills in this image.
+    let error = draw
+        .draw_unit_chips(&record, |_| Some((0, 1 << 16)))
+        .expect_err("an unloaded graphics set must fail by name")
+        .to_string();
+    println!("battle_map_units_set_error={error}");
+    assert!(error.contains("graphics set 1"), "{error}");
+    assert!(error.contains("+0x4D0"), "{error}");
+    assert!(error.contains("SATD-srpgstudio-unit-chip"), "{error}");
     Ok(())
 }
