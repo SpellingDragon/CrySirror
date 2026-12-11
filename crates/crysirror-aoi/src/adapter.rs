@@ -157,7 +157,8 @@ impl AoiVm {
     /// forwards the level here. Codes are
     /// [`crate::native::SYSTEM_VOLUME_ITEMS`] (0 = BGM, 1 = SE); the level
     /// clamps to the native `0..=0xf` (`0x42498a`) and the window emits
-    /// `Command::SetAudioGain` on the item's shared channel. An unknown code
+    /// `Command::SetAudioGain` on the item's shared channel. The BGM level also
+    /// stays on the machine, so the next `0x40` starts at it. An unknown code
     /// fails by name.
     pub fn set_system_sound_option(
         &mut self,
@@ -174,7 +175,12 @@ impl AoiVm {
             system.set_sound_option(host, self.client, code, value)
         })();
         match result {
-            Ok(gain) => Ok(gain),
+            Ok(gain) => {
+                if code == crate::native::SYSTEM_VOLUME_ITEMS[0].0 {
+                    self.machine.set_bgm_level(value.min(0x0f) as u8);
+                }
+                Ok(gain)
+            }
             Err(error) => {
                 let text = format!("{error:#}");
                 self.last_error = Some(text);

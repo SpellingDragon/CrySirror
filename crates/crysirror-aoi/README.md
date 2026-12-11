@@ -79,14 +79,24 @@ node. The frozen first line is `pro00`'s OP question on a new save (options
 
 ## Writable namespace
 
-The only native writer is the save pair `dragon.sav/dragon.dat` +
-`dragon.sav/dragon.red`. `dragon.dat` carries an `ARead8` magic in the
-`dragon.red` companion; the field layout is **not** established, so:
+The only native writer is `dragon.sav`: the slot files and the session pair
+`dragon.dat` + `dragon.red`. All three share the 13-byte container
+(`save::SlotContainer` / `save::RecordContainer`): slots XOR every byte with
+`0x94`, the session pair does not, and `dragon.red` prefixes the container with
+the `ARead8\0\0` version marker and two opaque u32 words. Writes go through
+`ClientStorage::write_atomic` (`0x408d60`), one artifact per commit, so a
+rejected export leaves the previous file intact.
 
-* no save file is written by this crate, and
-* `VmAdapter::export_original_save`/`import_original_save` stay unsupported
-  until the layout is read, rather than writing a guessed format into
-  `dragon.sav`.
+What is established and what is not:
+
+* the container, the `ARead8` marker, the block stream and the raw-copy form
+  are read and round-trip (`save::SessionSave`);
+* the retail `dragon.dat`/`dragon.red` payloads use block sub-codes 1/2, whose
+  bodies are the unported 03.15 gate, so importing them fails by name at the
+  block instead of yielding guessed bytes;
+* the payload *field* layout is still unread, so
+  `VmAdapter::export_original_save`/`import_original_save` stay unsupported:
+  they would have to synthesise those unread fields.
 
 ## Encoding policy
 

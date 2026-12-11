@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
+use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{AssetReader, MemoryAssetReader};
 use crysirror_image::{DecoderRegistry, ImageDecodeContext, ImageSurface};
 use crysirror_resource::{DecodeContext, FileRegistry, io::read_all};
@@ -111,4 +112,31 @@ pub fn open_audio(context: &DecodeContext, name: &str, bytes: &[u8]) -> Result<D
         codec,
         data: bytes.to_vec(),
     })
+}
+
+/// Entry name one BGM track number addresses.
+///
+/// `_AgsSoundBgmPlay@4` (`0x1000acd7`) only stores the track in `sound+0x38`;
+/// `_AgsSoundRun` turns the pending request into a file name from its
+/// extension table (`aog`/`ogg`) and the `wav\bgm%02d.wav` /
+/// `midi\bgm%02d.mid` formats, and `Dragon.exe` carries the literal
+/// `bgm%02d.ogg` at `0x46e08`. The retail `wav.vfs` holds `bgm02.ogg` ..
+/// `bgm13.ogg`, so the OGG form is the one this profile resolves.
+pub fn bgm_entry(track: u32) -> String {
+    format!("bgm{track:02}.ogg")
+}
+
+/// Resolve one BGM track through the mount.
+///
+/// `_AgsSoundRun` reports a failed open as `BGM(%s)[%d]` and keeps the session
+/// running. This adapter resolves the entry up front and fails by name instead,
+/// so a copy that carries no such track is visible rather than silently muted.
+pub fn bgm_asset(mount: &crate::archive::Mount, track: u32) -> Result<VfsPath> {
+    let entry = bgm_entry(track);
+    mount
+        .read(&entry)
+        .with_context(|| format!("BGM track {track} ({entry}) is not in the mount"))?;
+    mount
+        .audio_path(&entry)
+        .with_context(|| format!("BGM track {track} ({entry})"))
 }

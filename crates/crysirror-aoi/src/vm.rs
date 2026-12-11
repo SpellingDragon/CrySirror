@@ -378,6 +378,14 @@ pub struct Machine {
     log_window: Option<crate::native::LogWnd>,
     /// Scene id of the `0x81` status node, re-published under one id.
     status_visual: Option<u32>,
+    /// The track `0x40` asked for (`_AgsSoundBgmPlay@4` stores it in
+    /// `sound+0x38`); `None` after `0x41` (`_AgsSoundBgmStop@0` stores
+    /// `0xffffffff`). Runtime state, deliberately outside the `AOIVMS11`
+    /// snapshot: a load replaces the script state, not the mixer.
+    bgm_track: Option<u32>,
+    /// The session's `0..=0xf` BGM mixer level (`_AgsSoundBgmVolumeGet(-1)`),
+    /// applied by the `SystemWnd` slider and carried into the next `0x40`.
+    bgm_level: u8,
     /// The ground work block: the record table and the scalars `GameStart`
     /// frame 1 resets (the `Title` task borrows it while it runs).
     ground: Ground,
@@ -539,6 +547,8 @@ impl Machine {
             message: None,
             log_window: None,
             status_visual: None,
+            bgm_track: None,
+            bgm_level: 0x0f,
             ground: Ground::default(),
             menu_ready: false,
             next_visual: 1,
@@ -697,6 +707,38 @@ impl Machine {
         &self.ground
     }
 
+    /// The BGM track `0x40` last started; `None` before the first play and
+    /// after `0x41` (`_AgsSoundBgmStop@0`).
+    pub fn bgm_track(&self) -> Option<u32> {
+        self.bgm_track
+    }
+
+    /// The `0..=0xf` BGM mixer level applied to the next `0x40`.
+    pub fn bgm_level(&self) -> u8 {
+        self.bgm_level
+    }
+
+    /// Apply `_AgsSoundBgmVolumeSet(-1, level)` (`0x42493c`): the value is
+    /// clamped to `0..=0xf` exactly like `0x42498a`, and the next `0x40`
+    /// carries it as its gain.
+    pub fn set_bgm_level(&mut self, level: u8) {
+        self.bgm_level = level.min(0x0f);
+    }
+
+    /// `0x4228af`: replace the live ground block with a staged `0x44450` one.
+    ///
+    /// The save page (`ground+0x34`) sits outside the copied block range, so
+    /// the live page survives, and `game_start_loaded` stores the
+    /// `+0x475fc`/`+0x47602` words the loaded session starts from.
+    pub fn restore_ground(&mut self, block: &[u8]) -> Result<()> {
+        let page = self.ground.save_page();
+        self.ground = crate::ui::Ground::from_block(block)
+            .context("0x4228af: the staged block is not a 0x44450 ground block")?;
+        self.ground.set_save_page(page);
+        self.ground.game_start_loaded();
+        Ok(())
+    }
+
     /// `0x409d51`: allocate the `Title` task.
     ///
     /// The native startup task chain reaches it without running a script, and
@@ -715,7 +757,7 @@ impl Machine {
             "the title task starts only when no script task owns the session"
         );
         ensure!(self.title.is_none(), "the title task already started");
-        let task = TitleTask::start(mount, host, client, self.next_visual)?;
+        let task = TitleTask::start(mount, host, client, self.next_visual, self.bgm_level)?;
         self.next_visual += 1;
         self.title = Some(task);
         Ok(())
@@ -1097,11 +1139,7 @@ impl Machine {
         // at `ground+0x3f5ec` (the `0x4010de`/`0x401217` base), inside the
         // `0x44450` image: the block carries it and `from_block` restores the
         // save-time lines, as `0x4228af` does natively.
-        let page = self.ground.save_page();
-        self.ground = crate::ui::Ground::from_block(&block)
-            .context("0x4228af: the staged block is not a 0x44450 ground block")?;
-        self.ground.set_save_page(page);
-        self.ground.game_start_loaded();
+        self.restore_ground(&block)?;
         let task = OfficeTask::start(
             host,
             client,
@@ -1521,7 +1559,12 @@ impl Machine {
                     let name = self.operand(opcode, unit, pc)?;
                     self.call_script(opcode, unit, pc, entry, name, mount)?;
                 }
-                0x41 => host.submit(client, &[Command::StopAudio { channel: 0 }])?,
+                0x41 => {
+                    // `0x4042be`: `_AgsSoundBgmStop@0` stores `0xffffffff` in
+                    // `sound+0x38`; the BGM channel is 0.
+                    self.bgm_track = None;
+                    host.submit(client, &[Command::StopAudio { channel: 0 }])?;
+                }
                 0x42 => {
                     let number = self.operand(opcode, unit, pc)?;
                     let track = match number {
@@ -1648,19 +1691,36 @@ impl Machine {
                     );
                 }
                 0x40 => {
-                    // `_AgsSoundBgmPlay@4` takes a track number, not a name; no
-                    // asset path can be derived from it.
+                    // `0x40428f`: `0x40562d` evaluates one value and only a
+                    // `0x10` immediate reaches the call; the tagged word is
+                    // dereferenced into `_AgsSoundBgmPlay@4`, which stores the
+                    // track in `sound+0x38`.
                     let track = self.operand(opcode, unit, pc)?;
                     let track = match track {
                         Operand::Absent => 0,
-                        other => other.number("the track", opcode, unit, pc)?.get(),
+                        other => other.number("the BGM track", opcode, unit, pc)?.get(),
                     };
-                    self.record(
-                        opcode,
-                        unit,
-                        pc,
-                        format!("bgm play: track {track} (asset resolution unknown)"),
-                    );
+                    let track = u32::try_from(track).with_context(|| {
+                        format!(
+                            "opcode 0x40 at unit {unit} (pc {pc:#06x}): BGM track {track} is not \
+                             a track number"
+                        )
+                    })?;
+                    let asset = crate::media::bgm_asset(mount, track).with_context(|| {
+                        format!("opcode 0x40 at unit {unit} (pc {pc:#06x}): BGM track {track}")
+                    })?;
+                    self.bgm_track = Some(track);
+                    host.submit(
+                        client,
+                        &[Command::PlayAudio {
+                            channel: 0,
+                            voice: crysirror_core::state::AudioVoice {
+                                asset,
+                                looping: true,
+                                gain_milli: crate::native::volume_gain_milli(self.bgm_level),
+                            },
+                        }],
+                    )?;
                 }
                 0x70 => {
                     // `0x4187c8`: create a ground record (name + three

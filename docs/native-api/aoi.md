@@ -18,10 +18,10 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | VFS archives (`*.vfs`, version `0x0101`) | `archive::mount_archives` over the shared `aoi/vfs` reader; 19 archives / 10,599 rows mounted on the retail copy | `open` returns the whole entry body, bounded by `ENTRY_LIMIT` |
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
 | Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
-| Syscall surface | `syscalls::draw_image` for `0x52` (shared `aoi/iph`), BGM/SE for `0x40`–`0x42`; territory `0x50`/`0x51` and the `0x53` slot/effect recorded as unmapped | draw returns a decoded `ImageSurface`; unmapped calls are listed, never dropped |
+| Syscall surface | `syscalls::draw_image` for `0x52` (shared `aoi/iph`), BGM `0x40`/stop `0x41`/SE `0x42`; territory `0x50`/`0x51` and the `0x53` slot/effect recorded as unmapped | draw returns a decoded `ImageSurface`; BGM plays channel 0 with the `bgm%02d.ogg` entry and the session level; unmapped calls are listed, never dropped |
 | Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd` open their windows (03.15), `OmkMain` fails by name |
 | Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel + the `ofc_c00/c02/c03` keys, `0x41f74d` numeric slot script, `0x41fbf9`/`0x41fc80` poll | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0 and runs the `0x41f8ba` tail; the poll dispatches `+0x2c` SystemWnd, `+0x34` save window, `+0x38` load window; HUD and hotspot segments open |
-| Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | 未知 — only size and head bytes are recorded | 未知 |
+| Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | `save::RecordContainer` / `save::RedSave` / `save::SessionSave`: `dragon.dat` is the 13-byte container alone (retail 233 bytes, header declaring `0x339c`, block sub-code 1); `dragon.red` prefixes it with `ARead8\0\0` and two opaque u32 words (retail 1548 bytes, header declaring `0x1b80`, block sub-code 2); no `0x94` XOR | the container, magic and atomic per-file export are modelled; the retail payloads use unported sub-codes and fail by name, while the raw-copy form round-trips |
 | Slot files (`dragon.sav/dragon%02d.dat`) | `save::SlotContainer` (XOR `0x94`, 13-byte header, raw-copy blocks); `native::SaveTask` writes/reads through `HostServices::storage(client)` (`dragon.sav` namespace, read-only mount as fallback) | a save confirm writes the live `0x44450` ground block; a load stages the selected file and `0x4228af` copies it back and runs `GameStart(0)` |
 
 ### Denominators
@@ -75,8 +75,9 @@ about a playable title screen. Real-device evidence: 未知.
 - 未知: meaning of each opcode and its native wait/return contract.
 - 未知: `AGS.dll` export → CrySirror capability mapping and argument arity beyond
   the `@N` decorations.
-- 未知: `dragon.dat`/`dragon.red` field layout; the `ARead8\0\0` header is the
-  only recognized part.
+- 未知: the field layout *inside* `dragon.dat`/`dragon.red`; the container
+  (13-byte header, block stream, `ARead8\0\0` magic) is read, the payloads are
+  only imported when their blocks are stored or raw copies.
 - 未知: `iv50` (Indeo 5) frame decoding, a shared-capability gap (ADR 0105).
 - 未知: BOX variants other than `OX8\0` and VFS version `0x200`.
 
@@ -339,7 +340,7 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the address is an offset in this script's code; the label joins its own option buffer with `<u>` |
 | `0x38` | `0x4040dc` | handled | `0x402334(src, name, entry, 0)` opens a script frame |
 | `0x39` | `0x4041e8` | open | reopen the calling script (`0x401f90` → `0x402334`) |
-| `0x40` | `0x40428f` | open | `_AgsSoundBgmPlay@4` by track number; no asset path derivable |
+| `0x40` | `0x40428f` | handled | `_AgsSoundBgmPlay@4` → `Command::PlayAudio` channel 0, looping; the track resolves to `bgm%02d.ogg` (`Dragon.exe` `0x46e08`, `wav.vfs` `bgm02.ogg`..`bgm13.ogg`) and the gain is the session BGM level |
 | `0x41` | `0x4042be` | handled | `_AgsSoundBgmStop@0` → `Command::StopAudio` channel 0 |
 | `0x42` | `0x4042c9` | handled | `_AgsSoundWavePlayFile@8("se%03d.wav")` → `Command::PlayAudio` channel 1; the mount resolves the name to its owning `__aoi/<stem>` |
 | `0x4a` | `0x40422c` | handled | copy a record into script slot `op1` (native bound 30) |
@@ -633,7 +634,7 @@ observable (debug-only output).
 | `_AgsKeyCnt` | `_AgsKeyCnt@0` | `0x407af0` | Key hold count | Handled | `vm::Machine` input block `+0x2c`; the `0x407dd0` MessageWnd confirm and the `+0x14` gate lock read the same word | 0x31 |
 | `_AgsKeyTrg` | `_AgsKeyTrg@0` | `0x41ed84` | Key trigger state | Handled | `vm::Machine` input block `+0x28`; the `0x407dd0` MessageWnd confirm and the `+0x14` gate lock read the same word | 0x31 0x75 |
 | `_AgsKeyWheel` | `_AgsKeyWheel@0` | `0x407af0` | Wheel delta | Open | `InputFrame` carries no wheel channel; recorded | 0x31 |
-| `_AgsSoundBgmPlay` | `_AgsSoundBgmPlay@4` | `0x40428f` | Play a BGM track by number | Open | track number has no derivable asset path; recorded | 0x40 |
+| `_AgsSoundBgmPlay` | `_AgsSoundBgmPlay@4` | `0x40428f` | Play a BGM track by number | Handled | `Command::PlayAudio` channel 0, looping; the track resolves to `bgm%02d.ogg` and the gain is the session BGM level | 0x40 |
 | `_AgsSoundBgmSet` | `_AgsSoundBgmSet@4` | `0x423a1c` | Set the BGM track | Open | track number has no derivable asset path | 0x81 |
 | `_AgsSoundBgmStop` | `_AgsSoundBgmStop@0` | `0x4042be` | Stop BGM | Handled | `Command::StopAudio` channel 0 | 0x41 |
 | `_AgsSoundBgmVolumeGet` | `_AgsSoundBgmVolumeGet@4` | `0x423a1c` | Read BGM volume | Open | volume state not modelled | 0x81 |
@@ -699,7 +700,7 @@ Design gate: `03-aoi-adapter` leaf 03.11 (frozen 2026-12-06). Classes as above:
 
 | Segment | RVA | Static behaviour | Adapter |
 | --- | --- | --- | --- |
-| Scroll | `0x409d92` → `0x409e59` | `_AgsSoundBgmPlay(2)`; `_AgsTerritoryCreat(640,1440)` + `_AgsTerritoryActiveSet` + `_AgsTerritoryPaint("tit_a00.iph")`; `_AgsTerritoryChangeEffect(0xb,0xffff)`; `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)`; per frame `_AgsTerritoryPointAdjust(0,n*10)` until `_AgsTerritoryPointGetY >= 0x1e0` | one `PutVisual` id repainted with `y = -n*10`, 48 frames to 480 px; the transition, BGM track and the two panel sounds are recorded without a dispatch |
+| Scroll | `0x409d92` → `0x409e59` | `_AgsSoundBgmPlay(2)`; `_AgsTerritoryCreat(640,1440)` + `_AgsTerritoryActiveSet` + `_AgsTerritoryPaint("tit_a00.iph")`; `_AgsTerritoryChangeEffect(0xb,0xffff)`; `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)`; per frame `_AgsTerritoryPointAdjust(0,n*10)` until `_AgsTerritoryPointGetY >= 0x1e0` | one `PutVisual` id repainted with `y = -n*10`, 48 frames to 480 px; BGM track 2 plays `bgm02.ogg` on channel 0; the transition runs and the two panel sounds are recorded without a dispatch |
 | Background | `0x409eaf` | `tit_b00/b10/b20.iph` selected by `ground+0x58` (0/1/2), fade `0xa` | one `PutVisual` of `tit_b{scenery}0.iph` at (0,0) |
 | Assembly | `0x409f11` | `tit_b01/b11/b21.iph`; `tit_a01..a04` (only `ground+0x19e==0` creates `tit_a02`; only `ground+0x1a1!=0` creates `tit_a05`); seven `<k0s4>*` items only when `_AgsDebugIs()`; 12 × `_MTaskAgsexButtonEntrySp(panel, sprite)` + `0x4211c0(entry,i)` | backdrop node + one node per created button; `ui::UiPanel` materialises the twelve slots (`DataDefault` fills the rest) and binds the sprites in `+0x04`..`+0x14` order |
 | Poll | `0x40a1a9` | `_MTaskAgsexButtonRun(panel,&out)` → `out[0]` hit entry dispatches `+0x04` `GameStart` `0x422ce0`, `+0x08` `GameSave` `0x421b10(0)`, `+0x0c` `SystemWnd` `0x424013`, `+0x10` `_AgsexSystemEnd`, `+0x14` `OmkMain` `0x432cab` | pointer hit over the decoded extents plus a `0x1403` trigger dispatches; `GameStart` opens `pro.box/pro00.txt` in the same step, the `+0x08` hit opens the `GameSave(0)` load window (the same `SaveTask` the Office `ofc_c03` key opens; it owns the following frames and a load confirm hands over through `0x4228af`), `_AgsexSystemEnd` ends the session, the other two fail by name |

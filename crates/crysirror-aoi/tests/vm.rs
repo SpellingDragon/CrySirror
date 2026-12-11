@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use crysirror_aoi::RecordingHost;
 use crysirror_aoi::archive::{Mount, Script, mount_archives};
 use crysirror_aoi::census::SCRIPT_MAGIC;
+use crysirror_aoi::ui::Ground;
 use crysirror_aoi::vm::Machine;
 use crysirror_core::service::InputFrame;
 use crysirror_core::state::{ClientId, Command};
@@ -151,6 +152,147 @@ fn mount_with(tag: &str, code: &[u8], strings: &[&str]) -> (Mount, PathBuf) {
 
 fn synthetic(code: &[u8], strings: &[&str]) -> Script {
     Script::parse("synthetic", &script_body(code, strings)).expect("parse the synthetic script")
+}
+
+/// `0x40 <imm track>` and, when `stop`, `0x41`, then the wait that ends the
+/// frame. Both handlers are one value/dispatch each (`0x40428f`/`0x4042be`).
+fn bgm_script(track: u32, stop: bool) -> Vec<u8> {
+    let mut code = vec![0x05, 0x40, 0x10];
+    code.extend_from_slice(&track.to_le_bytes());
+    if stop {
+        code.push(0x41);
+    }
+    code.extend_from_slice(&[0x07, 0x10, 0x05, 0x00, 0x00, 0x00]);
+    code
+}
+
+/// One VFS holding the script plus the named `bgm%02d.ogg` entries.
+fn mount_audio(tag: &str, code: &[u8], tracks: &[u32]) -> (Mount, PathBuf) {
+    let dir = fixture_dir(tag);
+    let mut entries: Vec<(String, Vec<u8>)> =
+        vec![("t.box".to_string(), box_body("t0.txt", code, &[]))];
+    for track in tracks {
+        entries.push((format!("bgm{track:02}.ogg"), b"OggS synthetic".to_vec()));
+    }
+    let borrowed: Vec<(&str, Vec<u8>)> = entries
+        .iter()
+        .map(|(name, body)| (name.as_str(), body.clone()))
+        .collect();
+    fs::write(dir.join("test.vfs"), vfs_body(&borrowed)).expect("write fixture archive");
+    let mount = mount_archives(&dir, CLIENT).expect("mount the fixture");
+    (mount, dir)
+}
+
+/// `0x40` resolves the track to `bgm%02d.ogg` (`Dragon.exe` `0x46e08`) and
+/// plays it on the BGM channel 0, looping, at the session BGM level.
+#[test]
+fn test_bgm_track_plays_looping_on_channel_zero() {
+    let (mount, dir) = mount_audio("bgm-play", &bgm_script(2, false), &[2]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    machine.set_bgm_level(5);
+
+    let outcome = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect("0x40 resolves the synthetic track");
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(outcome, VmYield::WaitForInput);
+    assert_eq!(machine.bgm_track(), Some(2));
+    assert_eq!(machine.bgm_level(), 5);
+    let voice = host
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            Command::PlayAudio { channel, voice } => Some((*channel, voice)),
+            _ => None,
+        })
+        .expect("0x40 submits PlayAudio");
+    assert_eq!(voice.0, 0, "BGM is the shared channel 0");
+    assert!(voice.1.looping, "a BGM track loops");
+    assert_eq!(voice.1.gain_milli, 333, "5 of 0xf is 333 milli");
+    assert_eq!(
+        crysirror_aoi::media::bgm_entry(2),
+        "bgm02.ogg",
+        "the track number is the file stem"
+    );
+    assert!(
+        voice.1.asset.relative().ends_with("bgm02.ogg"),
+        "asset {} carries the entry",
+        voice.1.asset.relative()
+    );
+}
+
+/// `0x41` stops the BGM channel and clears the current track.
+#[test]
+fn test_bgm_stop_clears_the_track() {
+    let (mount, dir) = mount_audio("bgm-stop", &bgm_script(3, true), &[3]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+
+    machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect("0x40 then 0x41 run");
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(machine.bgm_track(), None, "0x41 stores 0xffffffff");
+    let stops = host
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::StopAudio { channel: 0 }))
+        .count();
+    assert_eq!(stops, 1, "one StopAudio on channel 0: {:?}", host.commands());
+}
+
+/// A copy that carries no such track fails by name instead of playing silently.
+#[test]
+fn test_bgm_track_missing_from_the_mount_fails_by_name() {
+    let (mount, dir) = mount("bgm-missing");
+    let mut machine = Machine::load(synthetic(&bgm_script(2, false), &[])).expect("load");
+    let mut host = RecordingHost::new();
+
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("bgm02.ogg is not in the fixture");
+    fs::remove_dir_all(&dir).ok();
+
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("BGM track 2") && text.contains("bgm02.ogg"),
+        "the failure names the track and its entry: {text}"
+    );
+    assert_eq!(machine.bgm_track(), None, "nothing started");
+}
+
+/// `0x4228af`: the staged `0x44450` block replaces the live session block, and
+/// anything else is refused before the ground work block is touched.
+#[test]
+fn test_restore_ground_accepts_only_a_ground_block() {
+    let mut machine = Machine::load(synthetic(&[0x06], &[])).expect("load");
+    let block = Ground::default()
+        .to_block()
+        .expect("serialise the default ground block");
+
+    let mut expected = Ground::default();
+    expected.game_start_loaded();
+    machine
+        .restore_ground(&block)
+        .expect("0x4228af accepts a 0x44450 block");
+    assert_eq!(
+        machine.ground().to_block().expect("reserialise"),
+        expected.to_block().expect("serialise expected ground block"),
+        "the session block round-trips through the native load with game_start_loaded set"
+    );
+
+    let error = machine
+        .restore_ground(&block[..16])
+        .expect_err("16 bytes are not a ground block");
+    assert!(
+        format!("{error:#}").contains("0x44450"),
+        "the failure names the block length: {error:#}"
+    );
 }
 
 #[test]
@@ -386,10 +528,9 @@ fn test_captured_instructions_publish_open_and_warn_once() {
     assert_eq!(Status::Handled.code(), "Handled");
     assert_eq!(Status::OriginalNoop.code(), "OriginalNoop");
 
-    // `0x40` with an absent operand records "bgm play: track 0" and advances;
-    // two occurrences must warn once and still be recorded twice.
-    // Each `0x40` takes one operand; tag `0x01` is the absent default (track 0).
-    let mut code = vec![0x40, 0x01, 0x40, 0x01];
+    // `0x65` (M2 defined-but-unused opcode) takes one operand; tag `0x01` is the absent default.
+    // Two occurrences must warn once and still be recorded twice.
+    let mut code = vec![0x65, 0x01, 0x65, 0x01];
     code.extend_from_slice(&[0x07, 0x10, 0x64, 0x00, 0x00, 0x00]);
     let script = synthetic(&code, &[]);
     let (mount, dir) = mount("open-once");
@@ -408,21 +549,21 @@ fn test_captured_instructions_publish_open_and_warn_once() {
     let captured: Vec<u8> = machine
         .unmapped()
         .iter()
-        .filter(|entry| entry.opcode == 0x40)
+        .filter(|entry| entry.opcode == 0x65)
         .map(|entry| entry.opcode)
         .collect();
-    assert_eq!(captured, vec![0x40, 0x40], "both occurrences stay recorded");
+    assert_eq!(captured, vec![0x65, 0x65], "both occurrences stay recorded");
     assert_eq!(
         machine
             .reported_unhandled()
             .iter()
             .copied()
             .collect::<Vec<u8>>(),
-        vec![0x40],
+        vec![0x65],
         "the open opcode is named once, not once per execution"
     );
     eprintln!(
-        "aoi vm: opcode 0x40 captured {} times, reported {} distinct opcode(s)",
+        "aoi vm: opcode 0x65 captured {} times, reported {} distinct opcode(s)",
         captured.len(),
         machine.reported_unhandled().len()
     );

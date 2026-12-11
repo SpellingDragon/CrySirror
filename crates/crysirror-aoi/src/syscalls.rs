@@ -232,8 +232,10 @@ pub const INVENTORY: &[Call] = &[
         "_AgsSoundBgmPlay@4",
         0x40428f,
         "Play a BGM track by number",
-        Recorded,
-        "track number has no derivable asset path; recorded",
+        Handled,
+        "`Command::PlayAudio` channel 0, looping, with the `bgm%02d.ogg` entry \
+         `crate::media::bgm_entry` derives (`Dragon.exe` `0x46e08`); the gain is the session \
+         BGM level (`SYSTEM_VOLUME_ITEMS[0]`)",
         "0x40",
     ),
     call(

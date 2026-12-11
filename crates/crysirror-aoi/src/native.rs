@@ -102,6 +102,12 @@ pub const TITLE_BUTTONS: [(&str, MenuAction); 5] = [
     ("tit_a05.iph", MenuAction::OmkMain),
 ];
 
+/// The BGM track the `Title` init frame starts.
+///
+/// `0x409d92` calls `_AgsSoundBgmPlay(2)`; [`crate::media::bgm_entry`] maps it
+/// to the `bgm02.ogg` entry `wav.vfs` carries.
+pub const TITLE_BGM_TRACK: u32 = 2;
+
 /// AGS bit rows the port reads on the title on top of the engine's own poll.
 ///
 /// The title poll `0x40a1a9` reads the pointer and `_AgsKeyTrg & 0x1403` and
@@ -285,23 +291,48 @@ pub struct TitleTask {
 impl TitleTask {
     /// `0x409d92`: BGM, territory, paint, transition and panel init, then the
     /// scroll segment is ready for its first adjustment.
+    ///
+    /// `bgm_level` is the session's `0..=0xf` BGM mixer level
+    /// (`_AgsSoundBgmVolumeGet(-1)`); the title starts from the level the
+    /// session already applied instead of resetting it.
     pub fn start(
         mount: &Mount,
         host: &mut dyn HostServices,
         client: ClientId,
         id: u32,
+        bgm_level: u8,
     ) -> Result<Self> {
         let frame = boot_title(mount, host, client, id)?;
-        // `_AgsSoundBgmPlay(2)`, `_AgsTerritoryChangeEffect(0xb,0xffff)` and
-        // `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)` are
-        // recorded; the transition runs as [`Transition`] over the scroll
-        // frames, a BGM track has no derivable asset path and which entry
-        // event plays which panel sound is not established.
+        // `0x409d92`: `_AgsSoundBgmPlay(2)` on the BGM channel (channel 0, the
+        // same channel `0x41` stops). `_AgsSoundRun` reports a missing track as
+        // `BGM(%s)[%d]` and keeps the session alive, so a copy without
+        // `bgm02.ogg` keeps the title running without music.
+        match crate::media::bgm_asset(mount, TITLE_BGM_TRACK) {
+            Ok(asset) => host.submit(
+                client,
+                &[Command::PlayAudio {
+                    channel: 0,
+                    voice: AudioVoice {
+                        asset,
+                        looping: true,
+                        gain_milli: volume_gain_milli(bgm_level),
+                    },
+                }],
+            )?,
+            Err(error) => log::warn!(
+                "aoi title: BGM track {TITLE_BGM_TRACK} does not resolve ({error:#}); the title \
+                 runs without music"
+            ),
+        }
+        // `_AgsTerritoryChangeEffect(0xb,0xffff)` runs as [`Transition`] over
+        // the scroll frames, and
+        // `_MTaskAgsexButtonInit("se003.wav","se004a.wav",0x80000002)` is
+        // recorded; which entry event plays which panel sound is not
+        // established.
         let transition = Transition::from_effect(0xb, 0xffff)
             .context("title init 0x409d92 territory change effect")?;
         log::warn!(
-            "aoi title: BGM track 2 and panel sounds se003.wav/se004a.wav are recorded \
-             without a dispatch"
+            "aoi title: panel sounds se003.wav/se004a.wav are recorded without a dispatch"
         );
         let asset = mount.asset_path(&frame.entry)?;
         Ok(Self {
@@ -1616,17 +1647,10 @@ impl SaveTask {
         let block = ground
             .to_block()
             .context("0x4228ec: serialise the 0x44450 ground block")?;
-        let file = crate::save::SlotContainer::encode(&block)
-            .context("0x408d60: encode the slot container")?;
         let storage = host.storage(client).map_err(|error| {
             anyhow::anyhow!("0x408d60 needs the client save namespace: {error}")
         })?;
-        // The native writes into `dragon.sav`; an existing directory is fine.
-        let _ = storage.create_directory(&crate::save::slot_directory()?);
-        let path = crate::save::slot_path(index)?;
-        storage
-            .write_atomic(&path, &file)
-            .with_context(|| format!("0x408d60: write slot {index} ({})", path.relative()))?;
+        crate::save::write_slot(storage.as_ref(), index, &block)?;
         self.occupancy[index] = true;
         Ok(SaveTick::Saved { slot: index as u8 })
     }
@@ -1640,24 +1664,8 @@ impl SaveTask {
         mount: &Mount,
         index: usize,
     ) -> Result<Vec<u8>> {
-        let path = crate::save::slot_path(index)?;
-        let stored = host
-            .storage(client)
-            .ok()
-            .and_then(|storage| storage.read(&path).ok());
-        let file = match stored {
-            Some(bytes) => bytes,
-            None => mount.read(path.relative()).with_context(|| {
-                format!(
-                    "0x408f3f: slot {index} ({}) is in neither the save namespace nor the \
-                     read-only mount",
-                    path.relative()
-                )
-            })?,
-        };
-        let slot = crate::save::SlotContainer::decode(&file)
-            .with_context(|| format!("0x408f3f: slot {index}"))?;
-        Ok(slot.ground().to_vec())
+        let storage = host.storage(client).ok();
+        crate::save::read_slot(storage.as_deref(), mount, index)
     }
 
     /// Teardown: the window's sprites leave the scene.
@@ -1853,6 +1861,14 @@ pub const SYSTEM_VOLUME_ITEMS: [(u32, &str, u32); 2] = [
     ),
 ];
 
+/// One `0..=0xf` mixer level as a shared gain: the linear mapping the
+/// `SystemWnd` sliders apply, reused by `0x40` so a BGM started after a slider
+/// move carries the same level. The native mixer curve is not decoded.
+pub const fn volume_gain_milli(level: u8) -> u16 {
+    let level = if level > 0x0f { 0x0f } else { level };
+    (level as u16) * 1000 / 0x0f
+}
+
 impl SystemWndTask {
     pub fn open(
         host: &mut dyn HostServices,
@@ -2025,7 +2041,7 @@ impl SystemWndTask {
             0 => self.bgm_volume = level,
             _ => self.se_volume = level,
         }
-        let gain_milli = u16::from(level) * 1000 / 0x0f;
+        let gain_milli = volume_gain_milli(level);
         host.submit(
             client,
             &[Command::SetAudioGain {
