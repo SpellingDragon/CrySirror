@@ -711,11 +711,16 @@ pub const CALLLUA_HANDLER: u32 = 0x158080;
 ///   *same* table with `function` replaced (`system/adv/system.lua:221-226`),
 ///   so the click's route (`btn_click` → `title_click`) carries all four.
 ///
+/// The title's `uitrans` carries `adv` through the same path: `ui.asb` item
+/// 2818 (`title1_next2`) is `uitrans adv="MWOFF"`, and the scenario executor
+/// folds the command's own parameter table into the `calllua` tag, so the
+/// attribute reaches this vocabulary as a caller key.
+///
 /// The queue selector `eq` rides along for every tag (`Tag::only`). No other
 /// name has a literal in the body and no other retail writer is established, so
 /// an unlisted key still fails by name.
 pub const CALLLUA_ATTRIBUTES: &[&str] =
-    &["function", "sys", "wait", "skip", "key", "name", "group", "btn"];
+    &["function", "sys", "wait", "skip", "key", "name", "group", "btn", "adv"];
 
 /// The prefix the scenario executor gives the function it re-dispatches.
 ///
