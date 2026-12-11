@@ -174,7 +174,7 @@ fn layers_add_applies_text_style() {
     let item = set.items.iter().find(|i| i.key == "Caption").expect("item");
     assert!(item.visible);
     let Kind::Text { text, font_size, color, edge, .. } = &item.kind else { panic!("text layer expected") };
-    assert_eq!(std::str::from_utf8(text).unwrap(), "synthetic line");
+    assert_eq!(text, "synthetic line");
     assert_eq!(*font_size, 32.);
     assert_eq!(*color, [0x2a, 0x19, 0x53, 0xff]);
     assert_eq!(*edge, Some(0x0010_2030));
