@@ -7691,8 +7691,10 @@ fn bishop_bsxx_retail_probe_title_path_reaches_the_first_message() {
 /// then two `0x12` stages and `0x2c`. Each confirm clears the wait (handler
 /// 0x44A825 → host command 3, 0x40F428) and the next instruction executes in
 /// the same tick, so exactly one new line appears per confirm; the run then
-/// crosses the recorded no-ops and the frame waits to the next line at 0x37ca4
-/// (pool entry 9) (`SATD-bishop-game-scene`).
+/// crosses the audio command (a visible miss on this fixture: no audio volume
+/// is declared, so it records and advances) and the frame waits to the next
+/// line at 0x37ca4 (pool entry 9) (`SATD-bishop-game-scene`,
+/// `SATD-bishop-audio`).
 #[test]
 fn bishop_bsxx_message_advance_walks_the_measured_run() {
     let Some(root) = retail_game_root() else {
@@ -7767,8 +7769,9 @@ fn bishop_bsxx_message_advance_walks_the_measured_run() {
         assert_eq!(drawn, 1, "one confirm publishes exactly one line");
     }
 
-    // The run leaves the message family: two `0x12` stages, the recorded `0x2c`
-    // no-op and the frame waits carry the flow to the next line at 0x37ca4.
+    // The run leaves the message family: two `0x12` stages, the `0x2c` BGM
+    // command (a recorded miss on this fixture, which declares no audio
+    // volume) and the frame waits carry the flow to the next line at 0x37ca4.
     let mut frames = 0usize;
     while machine.message().map(|line| line.pc) != Some(0x37ca4) {
         let input = if machine.message_wait() {

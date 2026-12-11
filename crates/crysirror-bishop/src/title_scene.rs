@@ -38,12 +38,23 @@
 //! `boot.lua`'s four key constants is unreadable, so this mapping is the
 //! adapter's own (`SATD-bishop-title-scene`).
 //!
+//! ## System SE (07.1, declared)
+//!
+//! The rewritten menu gives input feedback through the shipped `sesys.bsa`
+//! system sounds (`check.ogg`/`done.ogg`/`cancel.ogg`) as shared
+//! `Command::PlayAudio` on the SE channel. The four `sesys.bsa` entry names are
+//! measured; which one the retail title UI used for which event is not (the
+//! title UI is inside the packed image), so the move/confirm/cancel assignment
+//! is the adapter's decision, labelled as such. A missing sound records one
+//! decorative diagnostic and the menu continues (`SATD-bishop-audio`).
+//!
 //! Failure stays visible: a missing background/menu asset is a decorative
 //! diagnostic (the text menu continues, ⊘ silent empty panel), an unreachable
 //! item draws a named diagnostic with its SATD key, and the scene changes on
 //! 开始 only.
 
 use crate::archive::{BsaArchive, composition_parts};
+use crate::audio::{FULL_GAIN, SE_CHANNEL};
 use crate::image::{BSS_COMPOSITION_SIGNATURE, decode_bsg};
 use crate::vm::{CANVAS, TEXT_FACE};
 use anyhow::{Context, Result};
@@ -52,7 +63,9 @@ use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
     AssetReader, HostServices, InputFrame, MemoryAssetReader, SIMPLE_TEXT_LAYOUT, buttons,
 };
-use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode};
+use crysirror_core::state::{
+    AudioVoice, ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode,
+};
 use crysirror_resource::DecodeContext;
 use std::sync::Arc;
 
@@ -60,6 +73,15 @@ use std::sync::Arc;
 pub const GRAPHICS_ARCHIVE: &str = "data/Graphics.bsa";
 /// The title background entry (1,597,080 B in the retail index).
 pub const BACKGROUND_ASSET: &str = "system/title/title_base.bsg";
+/// The shipped `sesys.bsa` system sound the menu uses for a cursor move.
+///
+/// The entry names are measured; the event assignment is the adapter's own
+/// (see the module docs).
+pub const TITLE_MOVE_SE: &str = "check.ogg";
+/// The system sound the menu uses for a confirm.
+pub const TITLE_CONFIRM_SE: &str = "done.ogg";
+/// The system sound the menu uses for a cancel.
+pub const TITLE_CANCEL_SE: &str = "cancel.ogg";
 
 /// The shared visual slots the title menu occupies.
 pub const BACKGROUND_VISUAL_BASE: u32 = 0x00D1_0000;
@@ -268,8 +290,12 @@ impl TitleMenu {
         if pressed & buttons::DOWN != 0 {
             self.cursor = (self.cursor + 1) % MENU.len();
         }
+        if pressed & (buttons::UP | buttons::DOWN) != 0 {
+            self.play_title_se(client, host, TITLE_MOVE_SE)?;
+        }
         let mut event = TitleEvent::Idle;
         if pressed & buttons::ENTER != 0 {
+            self.play_title_se(client, host, TITLE_CONFIRM_SE)?;
             let item = MENU[self.cursor];
             match item.action {
                 MenuAction::Start => event = TitleEvent::Start,
@@ -289,12 +315,53 @@ impl TitleMenu {
             }
         }
         if pressed & buttons::ESCAPE != 0 {
+            self.play_title_se(client, host, TITLE_CANCEL_SE)?;
             self.cursor = 0;
             self.diagnostic = None;
             self.pending_load = None;
         }
         self.redraw(client, host)?;
         Ok(event)
+    }
+
+    /// Plays one shipped system sound on the shared SE channel.
+    ///
+    /// A sound the copy does not mount is a decorative miss: it is recorded
+    /// once in [`asset_diagnostics`](Self::asset_diagnostics) and the menu
+    /// keeps working. The four `sesys.bsa` names are measured; the event
+    /// assignment is the adapter's declared choice (`SATD-bishop-audio`).
+    fn play_title_se(
+        &mut self,
+        client: ClientId,
+        host: &mut dyn HostServices,
+        name: &'static str,
+    ) -> Result<()> {
+        let asset = VfsPath::new(Mount::Asset, name)?;
+        let exists = host.read(client, &asset).is_ok();
+        if !exists {
+            let note = format!(
+                "title SE `{name}` is not in the mounted audio volumes (`data/sesys.bsa` carries \
+                 achievement/cancel/check/done); the rewritten menu continues without it \
+                 (SATD-bishop-audio)"
+            );
+            if !self.asset_diagnostics.iter().any(|known| known == &note) {
+                self.asset_diagnostics.push(note);
+            }
+            return Ok(());
+        }
+        host.submit(
+            client,
+            &[Command::PlayAudio {
+                channel: SE_CHANNEL,
+                voice: AudioVoice {
+                    asset,
+                    looping: false,
+                    gain_milli: FULL_GAIN,
+                },
+            }],
+        )
+        .context("Bishop title menu SE")?;
+        Ok(())
     }
 
     /// The 读取 item: list the first rewritten save, or confirm the listed one.

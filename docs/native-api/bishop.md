@@ -108,7 +108,7 @@ implemented yet; every entry names the shared service the adapter must call.
 | `crysirror_image::{ImageDecoder, ImageSurface, DecoderRegistry}` | `.bsg` (colour × compression modes) and `.gsa` (`g01`–`g12`, `gs1`–`gs9`) | Pixel layout only; composition spans come from `BSS-Composition` and are layered by shared operations. |
 | `crysirror_text` / GlyphRun | Message windows and the panel fonts in `.layout` | `fontface = ＭＳ 明朝`, `eudcfontface = bsxx.ttf`, size 17 in `bsxx.cfg`; native EUDC glyph choice stays here. |
 | `crysirror_scene` retained layers and `animation::{FrameSequenceClock, sample_integer_line}` | `.layout` panels/buttons, the `*_anim_sc.txt` playlists, the `eyecatch_*.txt` sparse keyframe tracks | `max_state` button images, `hit_region`, `fps`/`begin`/`end`/`continue`/`count` and one `layer` index per frame; [`image::EyecatchTimeline`](../../crates/crysirror-bishop/src/image.rs) decodes the 15 sparse `opacity`/`pos` keyframe documents (fractional `fps` in thousandths) and samples them through the shared `sample_integer_line`; the `.layout` parser still refuses that family by name (`SATD-bishop-layout`). |
-| `crysirror_audio` (Ogg Vorbis) | `Voice*.bsa`, `bgm.bsa`, `sesys.bsa` | Native channel family per archive; `DSOUND.dll`/`WINMM.dll` are the reference output only. |
+| `crysirror_audio` (Ogg Vorbis) | `Voice*.bsa`, `bgm.bsa`, `sesys.bsa` | Implemented (07.1): [`audio::AudioCatalog`](../../crates/crysirror-bishop/src/audio.rs) mounts the declared audio volumes through `ArchiveMount` at the asset root, resolves `0x2C`/`0x2E`/`0x30` names case-insensitively to the mounted entries and submits `PlayAudio`/`StopAudio`/`SetAudioGain` on BGM/SE/voice channels 0/1/2. Native channel counts, fade ramps and the title event→sound assignment stay adapter policy; `DSOUND.dll`/`WINMM.dll` are the reference output only. |
 | `crysirror_video` (MPEG-1/2) | `data/movie/op.mpg`, `data/movie/staffroll.mpg` | Playback completion only. |
 | `crysirror_lua` | `boot.lua` and every later `LoadExScript` unit | Dialect and library surface come from the shared VM; see the opcode ownership note. |
 | Client Save mount | `save/common.dat`, `save/no000 … no026`; `bishop/rewrite/no000 … no026` | Native container kept read-only; the rewritten session save is the adapter's own schema-1 file (design §02.10.10). Game data stays read-only. |
@@ -401,13 +401,13 @@ reached (or arrival unproven), nothing implemented or promised.
 | 12 | Text and UI (message window, name, choices, info window, scroll bar) | ③ minimal path title/enter | 待实现 | crysirror_text binding (02.10c) | crysirror_text and crysirror_scene layers | SATD-bishop-unit-bindings |
 | 13 | Input consumption (click, wheel, key to script wait) | ③ minimal path title/enter | 待实现 | vm.rs (02.10c) | crysirror_core InputFrame | SATD-bishop-unit-bindings |
 | 14 | Image, composition and layers (backgrounds, panels, buttons) | ③ minimal path title/first scene | 已实现 | image.rs/layout.rs | crysirror_image and crysirror_scene | — |
-| 15 | Audio (BGM, SE, voice) | ③ minimal path first scene | 待实现 | crysirror_audio binding (02.10c) | crysirror_audio | SATD-bishop-unit-bindings |
+| 15 | Audio (BGM, SE, voice) | ③ audio opcodes 0x2C–0x31; `bgm.bsa`/`sesys.bsa`/`Voice*.bsa` | 已实现 | vm.rs#Machine::exec_audio, audio.rs#AudioCatalog | `crysirror_core Command::PlayAudio/StopAudio/SetAudioGain` | — |
 | 16 | Save OutputData and InputData | ① boot.lua 42-54 | 待实现（原生容器）；重写存档已实现（§Rewritten save） | vm.rs + save.rs | crysirror_core Save mount | SATD-bishop-save |
 | 17 | Variable-operand call targets (53 op 0x60 records) | ② census | Open | system.rs | adapter-only variable store | SATD-bishop-009 |
 
 Rows 1–16 are the design §02.10.2 entries in order (row 6 is its item 6 split
 into the three complete leaves and the remaining `rtl-string-op` rows); row 17
-adds the dynamic half of criterion ②. Counts: 6 已实现, 7 待实现, 4 `Open`.
+adds the dynamic half of criterion ②. Counts: 7 已实现, 6 待实现, 4 `Open`.
 
 **Attribution (02.10d, design §02.10.6).** Rows 3–4's "0x48-byte record" is
 the Enigma protection-shell VM's statically resident record program, **not**
@@ -623,6 +623,43 @@ What stays undeclared: what the leading integers select, why two wait opcodes
 exist, and how the sampled opacity/position reach a screen — all under
 `SATD-bishop-bsx-semantics`.
 
+### Audio family (`0x2C`–`0x31`, 07.1)
+
+The six audio opcodes execute in both policies through the shared
+`Command::PlayAudio`/`StopAudio`/`SetAudioGain` surface
+([`audio::AudioCatalog`](../../crates/crysirror-bishop/src/audio.rs),
+`Machine::exec_audio`). The staged argument is the bare stem of a mounted
+archive entry:
+
+| Opcode | Sites | Staged argument | Handler evidence |
+| --- | ---: | --- | --- |
+| `0x2C` BGM play | 452 | `arg2` = BGM name (all `bgmNN`; `bgm04` ×115), `arg1` = 5 | 0x40ED6F resolves the name through 0x403EA0, logs the UTF-16 `BGM : %s` at 0x5749AC, stores the name id at `scene+0x6C74`, and scales `arg1` by 0.1 (`0x57E9A8`) |
+| `0x2D` BGM stop | 213 | `arg1` = 5 (212) or 10 (1) | 0x40EE04 sets `scene+0x6C74 = -1` and scales `arg1` by 0.1 |
+| `0x2E` SE play | 811 | `arg1` = SE name (all `seNNNNN`; `se09232` ×210) | 0x40EE4B resolves the name and plays the entry |
+| `0x2F` SE stop | 474 | `arg1` = −1 at every site | 0x40EF0A takes the negative path for the whole family |
+| `0x30` voice play | 1,432 | `arg1` = voice name (`NN_NNNNN_NNN`; `03_03999_008` ×23) | 0x40EFCE resolves the name and stores the current voice at `scene+0x6C94` |
+| `0x31` voice stop | 1,220 | `arg1` = −1 (1,172) or a voice name (48) | 0x40F0A9 takes the negative path for the whole family |
+
+The volumes (retail index, measured): `bgm.bsa` 17 entries `bgm01.ogg` …
+`bgm17.ogg`; `sesys.bsa` 4 entries `achievement.ogg`/`cancel.ogg`/
+`check.ogg`/`done.ogg`; `Voice01.bsa`…`Voice05.bsa` one group directory per
+stem (`03999/03_03999_008.ogg`) and `VoiceETC.bsa` one extra leading group
+directory (`06/00002/06_00002_001.ogg`). All are Ogg Vorbis (`ogg.dll` /
+`vorbis.dll` in the install root). The adapter mounts every declared audio
+volume as an `ArchiveMount` at the asset root and resolves a native stem
+case-insensitively, accepting an optional `.ogg`/`.wav` suffix.
+
+Declared, not observed: the channel assignment (BGM 0 / SE 1 / voice 2) is a
+port convention; the shared surface has no timed fade, so a live BGM stop
+submits the fade target as one `SetAudioGain 0` before `StopAudio` and records
+the native fade; the rewritten title menu's move/confirm/cancel assignment of
+the four `sesys.bsa` sounds is the adapter's choice. A name that does not
+resolve to a mounted entry is a visible recorded miss and the flow continues:
+the copy's `sesys.bsa` carries only the four system sounds while the script
+stages `seNNNNN` names that are not shipped. `0x32` (a name plus an integer 0,
+1,959 sites) remains a recorded no-op. Everything here is `SATD-bishop-audio`;
+the rest of the command table stays under `SATD-bishop-bsx-semantics`.
+
 The retail `boot` body (0xd8c–0xeab) is: `mov engine,-1`; the
 `0x08 boot_end` guard; `0x1e(name[0] black, 1); 0x27(1, 5);
 0x1e(name[1] warning, 1); 0x27(26, 20); 0x35(0, 150); 0x1e(name[0], 1);
@@ -800,9 +837,9 @@ non-UTF-16LE body, and an out-of-table speaker index all fail by name.
 What follows the declared start in code order is measured: nine `0x1D` sites
 run consecutively from 0x37b35 (pool entries 0–8, four of them carrying a
 speaker), then two `0x12` movs and `0x2C`@0x37bd7 — a compact command whose
-argument domain carries BGM names (`bgm04`); under the Game-scene execution
-policy it is a recorded no-op (its per-command effect is not recovered, design
-§02.10.9.6).
+argument domain carries BGM names (`bgm04`); since 07.1 it executes as a
+`PlayAudio` on the BGM channel (§Audio family), and a name the copy does not
+carry stays a visible recorded miss.
 The `0x3E` list form has **zero** sites in the retail code block (`0x3E` ×0 of
 128,338 instructions and absent from the 46 measured opcode values), so its
 refusal is unreachable on this corpus and nothing waits on it.

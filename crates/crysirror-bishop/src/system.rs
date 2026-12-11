@@ -966,11 +966,11 @@ pub const SUBSET: &[SubsetEntry] = &[
     },
     SubsetEntry {
         item: "Audio (BGM, SE, voice)",
-        evidence: "③ minimal path first scene",
-        status: SubsetStatus::Pending,
-        location: "crysirror_audio binding (02.10c)",
-        capability: "crysirror_audio",
-        gap: "SATD-bishop-unit-bindings",
+        evidence: "③ audio opcodes 0x2C–0x31; data/bgm.bsa, sesys.bsa, VoiceNN/VoiceETC.bsa",
+        status: SubsetStatus::Implemented,
+        location: "vm.rs#Machine::exec_audio, audio.rs#AudioCatalog",
+        capability: "crysirror_core Command::PlayAudio/StopAudio/SetAudioGain",
+        gap: "",
         api: &[],
     },
     SubsetEntry {

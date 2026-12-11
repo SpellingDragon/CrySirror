@@ -200,7 +200,11 @@ impl BishopVm {
                  (SATD-bishop-save)"
             )
         })?;
-        self.scenes.load_session(&mut self.machine, &snapshot)
+        self.scenes.load_session(&mut self.machine, &snapshot)?;
+        // 07.1: a loaded session replaces the live scene, so the channels the
+        // previous state started stop before the Game scene resumes.
+        self.machine.stop_all_audio(host)?;
+        Ok(())
     }
 
     /// Applies the save requests the script bindings recorded during one
@@ -237,6 +241,13 @@ impl BishopVm {
                     if let Err(error) = self.scenes.on_handoff(&mut self.machine, handoff) {
                         return Err(self.fail(error));
                     }
+                    // 07.1: the scene changed to Title; the script's audio
+                    // channels belong to the scene that started them.
+                    if matches!(self.scenes.scene(), Scene::Title) {
+                        if let Err(error) = self.machine.stop_all_audio(host) {
+                            return Err(self.fail(error));
+                        }
+                    }
                 }
                 Ok(yielded)
             }
@@ -271,6 +282,11 @@ impl BishopVm {
                 return Err(self.fail(error));
             }
             if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                return Err(self.fail(error));
+            }
+            // 07.1: leaving Title stops the title SE channels the menu
+            // started; the Game scene starts its own audio.
+            if let Err(error) = self.machine.stop_all_audio(host) {
                 return Err(self.fail(error));
             }
         }
@@ -467,6 +483,22 @@ impl VmAdapter for BishopVm {
             "text_started": machine.text_started(),
             "game_execution": machine.game_execution(),
             "game_execution_notes": machine.execution_notes(),
+            // 07.1 audio: the mounted volumes, the visible miss log and the
+            // channel state the adapter resets on scene changes.
+            "audio": {
+                "archives": machine.audio().archives().iter().map(|archive| serde_json::json!({
+                    "source": archive.source,
+                    "role": archive.role.label(),
+                    "entries": archive.entries,
+                })).collect::<Vec<_>>(),
+                "diagnostics": machine.audio().diagnostics(),
+                "misses": machine.audio().misses(),
+                "live": {
+                    "bgm": machine.audio_channel_live(crate::audio::BGM_CHANNEL),
+                    "se": machine.audio_channel_live(crate::audio::SE_CHANNEL),
+                    "voice": machine.audio_channel_live(crate::audio::VOICE_CHANNEL),
+                },
+            },
             "message": machine.message().map(|line| serde_json::json!({
                 "index": line.index,
                 "key": line.translation_key(),

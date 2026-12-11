@@ -281,26 +281,64 @@ for the rewritten units: `CHInfoWindow.show/hide` publishes and removes a
 shared `Visual::Text` command through `HostServices::submit` (the host routes
 it to the shared text/layer services), and `Machine::step` delivers its
 `InputFrame` to `ScrollBar`, which turns a primary-button drag into a
-scroll-offset event. Audio is still unbound: no rewritten unit submits a
-BGM/SE/voice request, and the message window/choices are not part of the
-minimal rewrite. The six native unit bodies do not exist in the shipped data
-(`SATD-bishop-script-registry`), so the rewrite defines the entrances and must
-route them through the shared APIs; a private renderer, mixer or input loop is
-not an option (adopt, D6). The wheel axis is missing from the shared frame
-(`SATD-bishop-unit-input`).
+scroll-offset event. 07.1 landed the **script audio** path on the engine
+command family (`0x2C`–`0x31`, `SATD-bishop-audio`); the six rewritten units
+still submit no audio of their own, the message window/choices are not part of
+the minimal rewrite, and the wheel axis is missing from the shared frame
+(`SATD-bishop-unit-input`). The six native unit bodies do not exist in the
+shipped data (`SATD-bishop-script-registry`), so the rewrite defines the
+entrances and must route them through the shared APIs; a private renderer,
+mixer or input loop is not an option (adopt, D6).
 
 **Retire when.** A rewritten unit publishes a text run through the shared text
 path, consumes an `InputFrame` event into a script wait, and submits a
-BGM/SE/voice request through `crysirror_audio`, with each path anchored by a
-test. The text run is anchored
-(`bishop_rewritten_units_reach_title_frame`); the input path only reaches a
-scroll-offset event, not a script wait, and the audio path and the
-wait/choice settle are not anchored.
+BGM/SE/voice request through the shared audio commands, with each path anchored
+by a test. The text run is anchored
+(`bishop_rewritten_units_reach_title_frame`); the audio path is anchored on the
+engine command family (`bishop_audio_commands_reach_the_shared_channels`,
+`bishop_title_menu_emits_system_se`); the input path only reaches a
+scroll-offset event, not a script wait, and the wait/choice settle is not
+anchored.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | 02.10b registered the shared-binding gap for rows 12/13/15. | Text/input/audio bindings. |
 | 2026-12-07 | 02.10c bound the shared text command path (`CHInfoWindow`) and the shared input frame (`ScrollBar` drag) with one fixture anchor. | Audio, the message-window/choice settle and the wheel axis. |
+| 2026-12-12 | 07.1 bound the script audio family (`0x2C`–`0x31`) to the shared audio commands and the rewritten title menu to the `sesys.bsa` system sounds; row 15 is `Implemented`. | The six units' own audio requests, the message-window/choice settle and the wheel axis. |
+
+## SATD-bishop-audio — closed (2026-12-12)
+
+**Closed by 07.1.** [`audio::AudioCatalog`](src/audio.rs) opens every declared
+audio volume through the shared `bishop/bsa` registry and publishes it as an
+`ArchiveMount` at the asset root; [`Machine::exec_audio`](src/vm.rs) executes
+`0x2C`/`0x2D` (BGM play/stop), `0x2E`/`0x2F` (SE play/stop) and
+`0x30`/`0x31` (voice play/stop) through
+`Command::PlayAudio`/`StopAudio`/`SetAudioGain` on channels 0/1/2, and the
+rewritten title menu emits the shipped `sesys.bsa` system sounds on channel 1.
+The SUBSET audio row is `Implemented`.
+
+**Measured.** `bgm.bsa` carries `bgm01.ogg`…`bgm17.ogg`; `sesys.bsa` carries
+`achievement.ogg`/`cancel.ogg`/`check.ogg`/`done.ogg`; `Voice01.bsa`…`Voice05.bsa`
+carry `<group>/<stem>.ogg` (e.g. `03999/03_03999_008.ogg`) and `VoiceETC.bsa`
+adds one leading group directory (`06/00002/06_00002_001.ogg`). The script
+stages the bare stem: `0x2C` BGM name in `arg2` (452 sites, arg1 = 5), `0x2E`
+SE name (811), `0x30` voice name (1,432); the adjacent stops carry `-1`
+(`0x2F` 474/474, `0x31` 1,172/1,220). Handlers: `0x2C` 0x40ED6F logs the UTF-16
+`BGM : %s` at 0x5749AC and scales `arg1` by 0.1 (`0x57E9A8`), `0x2D` 0x40EE04
+clears the stored BGM id and scales its argument the same way.
+
+**Still declared, not observed.** The channel assignment (0/1/2) is a port
+convention; the shared timed-fade surface does not exist, so a BGM stop submits
+the fade target as one `SetAudioGain 0` before `StopAudio` only when the channel
+is live and the native fade duration is recorded in the note; the title
+move/confirm/cancel sound assignment is the adapter's choice; `0x32` (name plus
+an integer 0, 1,959 sites) remains a recorded no-op because its extra argument
+is unassigned. A script name that does not resolve to a mounted entry is a
+visible recorded miss (`AudioCatalog::misses`, `diagnostics().audio`) and the
+flow keeps running: the shipped `sesys.bsa` carries only the four system
+sounds while the script stages `seNNNNN` names that this copy does not ship.
+The per-command table beyond these six opcodes stays under
+`SATD-bishop-bsx-semantics`.
 
 ## SATD-bishop-pack-directory — container header remnants and descriptor meanings
 
@@ -1100,3 +1138,4 @@ or replaces the declared keyframe interpolation.
 | 2026-12-08 | Landed the transfer family from the sample's whole-stream measurements plus the external BSXScript_Tool form names: `0x03` goto, `0x09` call with a bounded return stack, `0x0A` return (5,208 calls all target label markers; 1,835/1,924 returns end a label block) and `0x04` jump (778 boundary-validated offsets). Re-scoped the `0x1E`–`0x32` family to the compact engine-command family with measured argument runs (1–4 registers per opcode) and resource-valued arguments; the record VM's handler table is a different opcode space. | The compact command table, the 18-byte operator result model (which produces the `0x05`/`0x06` conditions), the payload meanings, and the `0x00`–`0x02`/`0x07`/`0x0B`/`0x39` forms. |
 | 2026-12-08 | Decoded the 15 `eyecatch_*.txt` sparse keyframe documents as [`image::EyecatchTimeline`](src/image.rs): root `fps`/`begin`/`end`/`continue` and per-frame `no`/`opacity`/`pos`, fractional `fps` in thousandths, channel-specific key sets, per-channel hold-before-first/after-last and shared `sample_integer_line` between keys; unknown attributes and malformed shapes are refused by name. The `.layout` parser still refuses the family (playlist grammar). | The in-segment interpolation curve and the engine's use of `continue` stay declared/unobserved. |
 | 2026-12-08 | Executed the compact commands `0x1E`/`0x27`/`0x35` under the declared mapping (named track start; frame waits on the active track's clock) with `Machine::mount_eyecatch` as the `define.bsa` seam; `0x37` stays the named stop with its 26-site name-operand evidence. The retail boot anchor advances to the `title` body's tail: `bishop_bsx_boot_reaches=title:0xf47:0x37`. | The compact command table, the leading-integer meanings, why two wait opcodes exist, and how sampled opacity/position reach a screen. |
+| 2026-12-12 | 07.1 closed the audio gap: [`audio::AudioCatalog`](src/audio.rs) mounts `bgm.bsa`/`sesys.bsa`/`Voice*.bsa` through the shared registry and `ArchiveMount`, `Machine::exec_audio` executes `0x2C`–`0x31` as `PlayAudio`/`StopAudio`/`SetAudioGain` on channels 0/1/2, the title menu emits the `sesys.bsa` system sounds, and SUBSET row 15 is `Implemented` (`SATD-bishop-audio` closed). | The six units' own audio requests, the channel/fade convention and `0x32` stay declared; `SATD-bishop-bsx-semantics` still owns the rest of the command table. |

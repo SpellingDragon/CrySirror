@@ -399,8 +399,8 @@ fn bishop_native_subset_maps_to_shared_capabilities() {
         }
     }
     assert_eq!(SUBSET.len(), 17, "the subset table drifted");
-    assert_eq!(statuses.get(&SubsetStatus::Implemented), Some(&6));
-    assert_eq!(statuses.get(&SubsetStatus::Pending), Some(&7));
+    assert_eq!(statuses.get(&SubsetStatus::Implemented), Some(&7));
+    assert_eq!(statuses.get(&SubsetStatus::Pending), Some(&6));
     assert_eq!(statuses.get(&SubsetStatus::Open), Some(&4));
 
     // The implemented subset is reachable through the machine/host seam and

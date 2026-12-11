@@ -170,11 +170,11 @@
 //! label and the `title`/`opening` entries by their exact names through
 //! [`Machine::entry`]/[`Machine::enter`].
 //!
-//! ## Compact command mapping (`0x1E`/`0x27`/`0x35`, declared)
+//! ## Compact command mapping (`0x1E`/`0x27`/`0x35`/`0x2C`–`0x31`, declared)
 //!
 //! The command table is recovered only at the opcode→vtable level
 //! (dispatch 0x40F4E0 with the byte index 0x40F570, design §02.10.9.6), so the
-//! three wired commands run under a **declared mapping** — an adapter decision
+//! wired commands run under a **declared mapping** — an adapter decision
 //! labelled as such, pinned by tests, never presented as an observed engine
 //! effect. What the sample does fix:
 //!
@@ -199,6 +199,33 @@
 //! screen — the machine exposes the per-frame samples ([`EyecatchPlayback`]),
 //! and no `Command` visual is fabricated (the shared `Visual` enum has no
 //! solid/alpha rectangle). All of it stays under `SATD-bishop-bsx-semantics`.
+//!
+//! ### Audio family (`0x2C`–`0x31`, executed)
+//!
+//! The six audio opcodes are executed in both policies through the shared
+//! audio commands ([`crate::audio`], 07.1). The argument layout is measured on
+//! every site; the handler shape fixes the family and its fade argument:
+//!
+//! | Opcode | Sites | Staged argument | Handler evidence |
+//! | --- | ---: | --- | --- |
+//! | `0x2C` BGM play | 452 | `arg2` = BGM name (all sites `bgmNN`), `arg1` = 5 | 0x40ED6F resolves the name (0x403EA0), logs the UTF-16 `BGM : %s` at 0x5749AC, stores the name id at `scene+0x6C74` and scales `arg1` by 0.1 (0x57E9A8) |
+//! | `0x2D` BGM stop | 213 | `arg1` = 5 (212) or 10 (1) | 0x40EE04 sets `scene+0x6C74 = -1` and scales `arg1` by 0.1 (0x57E9A8) |
+//! | `0x2E` SE play | 811 | `arg1` = SE name (all `seNNNNN`) | 0x40EE4B resolves the name and plays the entry |
+//! | `0x2F` SE stop | 474 | `arg1` = -1 at every site | 0x40EF0A takes the negative path for the whole family |
+//! | `0x30` voice play | 1,432 | `arg1` = voice name (`NN_NNNNN_NNN`) | 0x40EFCE resolves the name and stores the current voice at `scene+0x6C94` |
+//! | `0x31` voice stop | 1,220 | `arg1` = -1 (1,172) or a voice name (48) | 0x40F0A9 takes the negative path for the whole family |
+//!
+//! The declared reading: BGM loops (the native flag is a constant 1) and SE and
+//! voice are one-shot; the channels are BGM 0 / SE 1 / voice 2 (a port
+//! convention, not a native measurement). The native fade ramps have no shared
+//! timed ramp: a BGM stop submits the fade target as one `SetAudioGain 0`
+//! before `StopAudio` only when the channel is live, and every note records the
+//! native fade in tenths. A name that does not resolve to a mounted audio
+//! entry is a visible recorded miss and the flow continues (the shipped
+//! `sesys.bsa` carries four system sounds, while the script's `seNNNNN` names
+//! are not in the copy). `0x32` (a name plus an integer 0) stays a recorded
+//! no-op: its extra argument is not assigned. Everything else stays under
+//! `SATD-bishop-audio`.
 //!
 //! ## Enigma record VM (design §02.10.6; record form from §02.10.5)
 //!
@@ -316,6 +343,9 @@
 //! `SATD-bishop-unit-entries`/`-parameters`/`-input` the rewrite's provisional
 //! entry surface.
 
+use crate::audio::{
+    AUDIO_CHANNELS, AudioAction, AudioCatalog, AudioRole, audio_command,
+};
 use crate::entry::{EntryHandoff, EntryKind};
 use crate::image::EyecatchTimeline;
 use crate::save::{MachineSession, SavedMessage};
@@ -938,6 +968,15 @@ pub struct Machine {
     /// boundary; a request recorded before the session booted is refused there
     /// instead of writing an empty session.
     save_requests: Vec<SaveRequest>,
+    /// The BGM/SE/voice entry index of the mounted audio volumes and its
+    /// visible miss log (07.1, `SATD-bishop-audio`). Empty until the boot tick
+    /// mounts the configured `*.bsa` audio volumes.
+    audio: AudioCatalog,
+    /// Which shared mixer channels the machine last started, in
+    /// [`AudioRole::channel`] order. The guard exists so a native fade-to-stop
+    /// can submit `SetAudioGain` only on a live channel (the shared model
+    /// refuses a gain on an absent voice).
+    audio_live: [bool; AUDIO_CHANNELS],
 }
 
 impl Machine {
@@ -987,6 +1026,8 @@ impl Machine {
             execution_notes: Vec::new(),
             noted_sites: BTreeSet::new(),
             save_requests: Vec::new(),
+            audio: AudioCatalog::default(),
+            audio_live: [false; AUDIO_CHANNELS],
         })
     }
 
@@ -1402,6 +1443,37 @@ impl Machine {
         &self.execution_notes
     }
 
+    /// The mounted audio entry index and its miss log (07.1).
+    pub fn audio(&self) -> &AudioCatalog {
+        &self.audio
+    }
+
+    /// Whether the shared mixer channel was last started by an audio command.
+    pub fn audio_channel_live(&self, channel: u32) -> bool {
+        usize::try_from(channel)
+            .ok()
+            .and_then(|index| self.audio_live.get(index))
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Stops all three audio families as one shared batch.
+    ///
+    /// The adapter calls this when a scene handoff leaves the script audio
+    /// behind (Title) and when a rewritten save replaces the session, so a
+    /// channel started by the previous scene does not keep playing over the
+    /// next one. The scene service accepts a stop on an empty channel.
+    pub fn stop_all_audio(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let commands: Vec<Command> = AudioRole::ALL
+            .iter()
+            .map(|role| AudioCatalog::stop_command(*role))
+            .collect();
+        host.submit(self.client, &commands)
+            .context("Bishop audio channel reset")?;
+        self.audio_live = [false; AUDIO_CHANNELS];
+        Ok(())
+    }
+
     /// Starts the declared game text at the program's first display-message
     /// instruction and returns its code-block offset.
     ///
@@ -1707,10 +1779,12 @@ impl Machine {
     /// halts on the strict face; see [`Machine::exec_script_end`]), the
     /// transfers `0x03`/`0x09`/`0x0A`/`0x04` (goto/call/return/jump), the
     /// compact commands `0x1E` (start the named object's animation track) and
-    /// `0x27`/`0x35` (frame waits) under the module's declared mapping,
-    /// `0x1D` (display message — its operands and its text source are both
-    /// measured, so the line reaches the shared text surface and waits for
-    /// input), and
+    /// `0x27`/`0x35` (frame waits) under the module's declared mapping, the
+    /// audio family `0x2C`–`0x31` (BGM/SE/voice play and stop through the
+    /// shared `PlayAudio`/`StopAudio`/`SetAudioGain` commands, see
+    /// [`Machine::exec_audio`]), `0x1D` (display message — its operands and
+    /// its text source are both measured, so the line reaches the shared text
+    /// surface and waits for input), and
     /// `0x37` inside the four engine-entry bodies as a recorded handoff that
     /// suspends the machine and records the scene name and its continuation
     /// (`crate::entry`, `SATD-bishop-entry-rewrite`).
@@ -1805,6 +1879,9 @@ impl Machine {
                 SCRIPT_MESSAGE => {
                     self.exec_message(program, host, instruction)?;
                     return Ok(VmYield::WaitUntil(now + FRAME_MS));
+                }
+                op if audio_command(op).is_some() => {
+                    self.exec_audio(program, host, instruction)?;
                 }
                 SCRIPT_SELECT_OPTION if self.game_execution => {
                     self.exec_select_option(program, instruction)?;
@@ -2179,6 +2256,241 @@ impl Machine {
             self.pc += instruction.length as usize;
         }
         Ok(())
+    }
+
+    /// `0x2C`–`0x31`: the BGM/SE/voice play/stop family, wired to the shared
+    /// `Command::{PlayAudio, StopAudio, SetAudioGain}` surface (07.1).
+    ///
+    /// Measured over the whole sample: `0x2C` carries a BGM name in `arg2`
+    /// (452 sites, `bgm04`…) and a constant `arg1 = 5`; its handler
+    /// 0x40ED6F resolves the name through 0x403EA0, logs `BGM : %s` (the
+    /// UTF-16 constant 0x5749AC), stores the name id at `scene+0x6C74` and
+    /// scales `arg1` by 0.1 (0x57E9A8) before the selector call, so the
+    /// integer is a fade-in in tenths of a second. `0x2D` clears the stored
+    /// BGM id and scales its own argument the same way (213 sites, 5 or 10).
+    /// `0x2E` names an SE (811 sites), `0x2F` stops the family with `-1`
+    /// (474/474); `0x30` names a voice (1,432 sites, `03_03999_008`) and
+    /// `0x31` stops it with `-1` (1,172 of 1,220; the other 48 stage a name).
+    ///
+    /// The declared parts (whole mapping evidence in the module § "Compact
+    /// command mapping"): the native fade ramps have no shared timed ramp, so
+    /// a BGM stop applies the fade target as one `SetAudioGain 0` before
+    /// `StopAudio` only when the channel is live; a name that does not resolve
+    /// to a mounted audio entry is a visible recorded miss, not a session stop
+    /// (the shipped `sesys.bsa` carries only four system sounds while the
+    /// script names `seNNNNN` entries that are not in the copy). The command
+    /// advances in both execution policies: it is a resource operation, not a
+    /// flow operator (`SATD-bishop-audio`).
+    fn exec_audio(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        instruction: &BsxInstruction,
+    ) -> Result<()> {
+        let at = instruction.offset as usize;
+        let Some((role, action)) = audio_command(instruction.op) else {
+            bail!(
+                "Bishop BSXScript pc 0x{at:x}: opcode 0x{:02x} is not an audio command \
+                 (SATD-bishop-audio)",
+                instruction.op
+            );
+        };
+        match action {
+            AudioAction::Play => self.exec_audio_play(program, host, instruction, role)?,
+            AudioAction::Stop => self.exec_audio_stop(program, host, instruction, role)?,
+        }
+        self.pc += instruction.length as usize;
+        Ok(())
+    }
+
+    /// One audio play (`0x2C`/`0x2E`/`0x30`): resolve the staged name and
+    /// submit its `PlayAudio` on the family channel.
+    fn exec_audio_play(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        instruction: &BsxInstruction,
+        role: AudioRole,
+    ) -> Result<()> {
+        let at = instruction.offset as usize;
+        let name = self.audio_name_argument(program, instruction, role)?;
+        let fade_tenths = if role == AudioRole::Bgm {
+            self.audio_integer_argument(1)
+        } else {
+            None
+        };
+        match self.audio.play_command(role, &name) {
+            Ok(command) => {
+                let asset = match &command {
+                    Command::PlayAudio { voice, .. } => voice.asset.relative().to_owned(),
+                    _ => String::new(),
+                };
+                host.submit(self.client, &[command]).with_context(|| {
+                    format!(
+                        "Bishop {} play `{name}` at pc 0x{at:x}",
+                        role.label()
+                    )
+                })?;
+                self.mark_audio_live(role.channel(), true);
+                let fade = fade_tenths.map_or_else(
+                    || "none staged".to_string(),
+                    |tenths| {
+                        format!(
+                            "native fade-in {tenths}/10 s (handler 0x40ed6f scales arg1 by 0.1 at \
+                             0x57e9a8)"
+                        )
+                    },
+                );
+                self.note_once_keyed(
+                    instruction,
+                    "SATD-bishop-audio",
+                    format!(
+                        "{} `{name}` plays as `{asset}` on shared channel {} ({}; {fade}; the \
+                         shared PlayAudio carries no timed ramp)",
+                        role.label(),
+                        role.channel(),
+                        if role.looping() {
+                            "looping, the native 0x2c loop flag"
+                        } else {
+                            "one shot"
+                        },
+                    ),
+                );
+            }
+            Err(error) => {
+                // A missing entry is a visible miss: the flow keeps running and
+                // the miss is recorded once per site and in the catalog.
+                self.note_once_keyed(
+                    instruction,
+                    "SATD-bishop-audio",
+                    format!(
+                        "{} `{name}` does not play: {error:#}",
+                        role.label()
+                    ),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// One audio stop (`0x2D`/`0x2F`/`0x31`): submit the family's
+    /// `StopAudio`; a live BGM channel with a measured fade first receives the
+    /// fade target as `SetAudioGain 0` (the shared surface has no timed ramp).
+    fn exec_audio_stop(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        instruction: &BsxInstruction,
+        role: AudioRole,
+    ) -> Result<()> {
+        let at = instruction.offset as usize;
+        let argument = self.audio_argument_text(program, 1);
+        let fade_tenths = if role == AudioRole::Bgm {
+            self.audio_integer_argument(1).unwrap_or(0).max(0)
+        } else {
+            0
+        };
+        let mut commands = Vec::new();
+        let mut fade_note = String::new();
+        if fade_tenths > 0 && self.audio_channel_live(role.channel()) {
+            commands.push(AudioCatalog::gain_command(role, 0)?);
+            fade_note = format!(
+                "; the native fade is {fade_tenths}/10 s (handler 0x40ee04 scales the argument by \
+                 0.1 at 0x57e9a8), so the fade target is one SetAudioGain 0 before the stop"
+            );
+        }
+        commands.push(AudioCatalog::stop_command(role));
+        host.submit(self.client, &commands).with_context(|| {
+            format!(
+                "Bishop {} stop at pc 0x{at:x}",
+                role.label()
+            )
+        })?;
+        self.mark_audio_live(role.channel(), false);
+        self.note_once_keyed(
+            instruction,
+            "SATD-bishop-audio",
+            format!(
+                "{} stop on shared channel {} (native 0x{:02x} argument {argument}{fade_note})",
+                role.label(),
+                role.channel(),
+                instruction.op
+            ),
+        );
+        Ok(())
+    }
+
+    /// The descriptor 2/3 name one audio play stages: `arg2` for BGM
+    /// (`0x2C`), `arg1` for SE and voice.
+    fn audio_name_argument(
+        &self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+        role: AudioRole,
+    ) -> Result<String> {
+        let at = instruction.offset as usize;
+        let slot = if role == AudioRole::Bgm { 2usize } else { 1 };
+        let Some(value) = self.script.registers[slot - 1] else {
+            bail!(
+                "Bishop BSXScript pc 0x{at:x}: {} play command 0x{:02x} stages no argument \
+                 register {slot}; every sample site writes it with a 0x12 mov first \
+                 (SATD-bishop-audio)",
+                role.label(),
+                instruction.op
+            );
+        };
+        match value {
+            ScriptValue::Name(id) => program
+                .name(id)
+                .map(str::to_owned)
+                .with_context(|| {
+                    format!(
+                        "Bishop BSXScript pc 0x{at:x}: {} play command 0x{:02x} names object {id}, \
+                         outside the {}-entry descriptor 2/3 table (SATD-bishop-audio)",
+                        role.label(),
+                        instruction.op,
+                        program.names().len()
+                    )
+                }),
+            ScriptValue::Integer(integer) => bail!(
+                "Bishop BSXScript pc 0x{at:x}: {} play command 0x{:02x} carries integer \
+                 {integer} in argument register {slot}, not a descriptor 2/3 name \
+                 (SATD-bishop-audio)",
+                role.label(),
+                instruction.op
+            ),
+        }
+    }
+
+    /// One staged argument as diagnostic text (integer, resolved name or
+    /// unset).
+    fn audio_argument_text(&self, program: &BsxProgram, slot: usize) -> String {
+        match self.script.registers.get(slot - 1).copied().flatten() {
+            Some(ScriptValue::Integer(integer)) => integer.to_string(),
+            Some(ScriptValue::Name(id)) => program
+                .name(id)
+                .map(|name| format!("name `{name}`"))
+                .unwrap_or_else(|| format!("name[{id}]")),
+            None => "<unset>".to_owned(),
+        }
+    }
+
+    /// The integer staged in one argument register, when it holds one.
+    fn audio_integer_argument(&self, slot: usize) -> Option<i32> {
+        match self.script.registers.get(slot.checked_sub(1)?).copied().flatten() {
+            Some(ScriptValue::Integer(integer)) => Some(integer),
+            _ => None,
+        }
+    }
+
+    /// Records whether a family channel was last started, for the fade guard.
+    fn mark_audio_live(&mut self, channel: u32, live: bool) {
+        if let Some(slot) = usize::try_from(channel)
+            .ok()
+            .and_then(|index| self.audio_live.get_mut(index))
+        {
+            *slot = live;
+        }
     }
 
     /// An unread compact command under the Game-scene execution policy:
@@ -3201,6 +3513,10 @@ impl Machine {
             }
             return Err(error.context(format!("Bishop boot script `{name}`")));
         }
+        // The audio volumes are declared beside the boot volume. Mounting is
+        // the boot tick's job because the script audio commands resolve
+        // against the mounted entries (07.1, `SATD-bishop-audio`).
+        self.audio = AudioCatalog::mount(self.client, host, &self.config.archives)?;
         if self.record_program.is_some() {
             self.pc = 0;
         } else {
@@ -3325,10 +3641,11 @@ fn game_binary_operator(op: u8) -> bool {
 ///
 /// The runtime command table is recovered only at the opcode→vtable level
 /// (design §02.10.9.6), so these forms still record one note and change
-/// nothing. The forms outside this set keep their named refusal (control
-/// bytes, payloads, the unmeasured `0x39`).
+/// nothing. The audio family (`0x2C`–`0x31`) is no longer in this set: it runs
+/// through [`Machine::exec_audio`] in both policies. The forms outside this set
+/// keep their named refusal (control bytes, payloads, the unmeasured `0x39`).
 fn game_recorded_command(op: u8) -> bool {
-    matches!(op, 0x1F..=0x26 | 0x28..=0x32 | 0x3F..=0x41)
+    matches!(op, 0x1F..=0x26 | 0x28..=0x2B | 0x32 | 0x3F..=0x41)
 }
 
 /// The `temp[destTemp]` slot one operator writes (`u32` at +2), checked
