@@ -127,6 +127,9 @@ pub enum GameScreen {
     /// 7: the skills page (`0x41f5f0` update, `0x41f910` draw;
     /// [`SkillsScreen`]).
     Skills,
+    /// `0xa`: the commission execution (`0x9d30` update;
+    /// [`crate::rooms::ExecutionRoom`]).
+    Execution,
     /// `0x14`: the DATA save/load screen (`0x423890` update, `0x424270` draw).
     Data,
     /// `0x15`: the settings screen (`0x42ec50`; [`crate::settings`]).
@@ -142,6 +145,7 @@ impl GameScreen {
             GameScreen::Item => 5,
             GameScreen::Network => 6,
             GameScreen::Skills => 7,
+            GameScreen::Execution => 0xa,
             GameScreen::Data => 0x14,
             GameScreen::Settings => 0x15,
         }
@@ -155,6 +159,7 @@ impl GameScreen {
             GameScreen::Item => "item",
             GameScreen::Network => "network",
             GameScreen::Skills => "skills",
+            GameScreen::Execution => "execution",
             GameScreen::Data => "data",
             GameScreen::Settings => "settings",
         }
@@ -789,7 +794,7 @@ pub fn count_box(cell: usize) -> Rect {
 }
 
 /// Inclusive band test, the native `comiss`/`jb` pair.
-fn in_box(box_: &Rect, x: i32, y: i32) -> bool {
+pub(crate) fn in_box(box_: &Rect, x: i32, y: i32) -> bool {
     let left = box_.x;
     let top = box_.y;
     let right = box_.x + box_.width as i32;
@@ -797,7 +802,7 @@ fn in_box(box_: &Rect, x: i32, y: i32) -> bool {
     x >= left && x <= right && y >= top && y <= bottom
 }
 
-fn draw_item_frame(
+pub(crate) fn draw_item_frame(
     scene: &mut Scene,
     host: &mut dyn HostServices,
     segment: usize,
@@ -814,7 +819,7 @@ fn draw_item_frame(
     )
 }
 
-fn draw_item_text(
+pub(crate) fn draw_item_text(
     scene: &mut Scene,
     host: &mut dyn HostServices,
     site: u32,
@@ -1162,6 +1167,49 @@ impl CommissionScreen {
         Ok(slot)
     }
 
+    /// Remove one row and shift the following records up one slot, zeroing the
+    /// last. The executable-shift (`0x87f2`–`0x87fc`, the destination-3 arm and
+    /// `0x1f7d2`–`0x1f805`, the skills page's commission-6 removal) is the same
+    /// in-place shift the expiry pass uses; this is its explicit form.
+    pub fn remove(&mut self, slot: usize) -> Result<Option<CommissionRow>> {
+        if slot >= COMMISSION_ROWS {
+            bail!(
+                "the commission board holds {COMMISSION_ROWS} records \
+                 (0xc4bcef0-0xc4bcf30, `cmpl $0xc4bcf30` @ 0x41a68d); slot {slot} is outside"
+            );
+        }
+        let removed = self.rows[slot].take();
+        if removed.is_some() {
+            for at in slot..COMMISSION_ROWS - 1 {
+                self.rows[at] = self.rows[at + 1];
+            }
+            self.rows[COMMISSION_ROWS - 1] = None;
+        }
+        Ok(removed)
+    }
+
+    /// Remove the record whose id is `id`, the skills page's commission-6
+    /// removal (`0x41f7c0`, case `0x1f7d2`–`0x1f805` of the same shift).
+    pub fn remove_id(&mut self, id: u32) -> Result<Option<CommissionRow>> {
+        let slot = self
+            .rows
+            .iter()
+            .position(|row| row.as_ref().map(|row| row.id()) == Some(id));
+        match slot {
+            Some(slot) => self.remove(slot),
+            None => Ok(None),
+        }
+    }
+
+    /// Remove the record under the 1-based row hover (`0xc4bde78`), the row the
+    /// native destination-3 arm erases after a commission is executed.
+    pub fn remove_hovered(&mut self) -> Result<Option<CommissionRow>> {
+        let Some(hover) = self.hover.checked_sub(1) else {
+            return Ok(None);
+        };
+        self.remove(hover as usize)
+    }
+
     /// The per-frame expiry pass (`0x426e19`–`0x426e75`): every live record
     /// whose `+4` deadline is not after `day` (`cmpl 0x4(%edi),%esi; jl keep` @
     /// `0x426e2b`) is removed by shifting the following records up one slot and
@@ -1505,7 +1553,7 @@ fn commission_label_y(slot: usize, row: CommissionRow) -> i32 {
 /// literals, the network labels, the skills templates) fall below the pool's
 /// two-unit admission, and the native bodies dereference the pointer either
 /// way.
-fn run_text<'a>(
+pub(crate) fn run_text<'a>(
     table: &'a TextTable,
     image: &[u8],
     id: u32,
@@ -1742,6 +1790,21 @@ impl NetworkScreen {
     /// Store the page word, the scheduler's `0x4315fa` write.
     pub fn set_page_word(&mut self, word: u32) {
         self.page_word = word;
+    }
+
+    /// Store the sub-page word, the click arm's store (`0x4192c4` page 1,
+    /// `0x419370` page 2). While it is nonzero the hub's own update leaves for
+    /// the page body (`0x4191f6`), which the port runs as its own screen.
+    pub fn set_subpage(&mut self, page: u32) {
+        self.subpage = page;
+        self.hover = 0;
+    }
+
+    /// Clear the sub-page and the hover, the page close paths
+    /// (`0x16904`/`0x1ba6e`: both words return to 0 when the page is left).
+    pub fn clear_subpage(&mut self) {
+        self.subpage = 0;
+        self.hover = 0;
     }
 
     /// Unlock one slot, the seam for the array writers (the save reader at
@@ -2008,6 +2071,16 @@ pub const SKILL_EXCHANGE: usize = 4;
 /// The network slot that purchase unlocks (`0xc4bc3dc` = unlock index 4).
 pub const SKILL_UNLOCKED_SERVICE: usize = 4;
 
+/// The successful-point-exchange se (`push 9` @ `0x1f6cf`, loader call
+/// `0x1f6ea`).
+pub const SKILL_EXCHANGE_SE_SITE: u32 = 0x001F6EA;
+/// The successful-purchase se (`push 9` @ `0x1f74e`, loader call `0x1f769`).
+pub const SKILL_LEARN_SE_SITE: u32 = 0x001F769;
+/// The refused-click se (`push 3` @ `0x1f827`, loader call `0x1f842`).
+pub const SKILL_REFUSED_SE_SITE: u32 = 0x001F842;
+/// The close-button se (`push 2` @ `0x1f8c3`, loader call `0x1f8de`).
+pub const SKILL_CLOSE_SE_SITE: u32 = 0x001F8DE;
+
 /// Text draw sites of the page body: the title (`0x41fab0`), the
 /// research-points line (`0x41fbae`), the selected name (`0x4205ad`) and a
 /// description line (`0x42064a`). The native also draws the missing-prerequisite
@@ -2179,6 +2252,30 @@ pub enum SkillAction {
     },
 }
 
+/// What one settled skills click did, with the se it played (`0x1f6ea`,
+/// `0x1f769` or `0x1f842`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillSettlement {
+    /// The purchase spent both counters and stored the learned word.
+    Learned {
+        skill: usize,
+        points: u32,
+        funds: u32,
+        removes_commission: Option<u32>,
+        unlocks_service: Option<usize>,
+        site: u32,
+    },
+    /// The exchange converted points into funds.
+    Exchanged {
+        skill: usize,
+        points: u32,
+        funds: u32,
+        site: u32,
+    },
+    /// The click played the failure se and changed nothing.
+    Refused { site: u32 },
+}
+
 /// What one page tick hands the adapter.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SkillsUpdate {
@@ -2261,6 +2358,61 @@ impl SkillsScreen {
         }
         self.learned[slot] = true;
         Ok(())
+    }
+
+    /// Settle one click's action (`0x41f6bd`–`0x41f7a5`): spend the two
+    /// counters, store the learned word, or refuse.
+    ///
+    /// The native purchase path does the same three things in this order: play
+    /// se 9 (`0x1f6ea`/`0x1f769`), call the account helper `0x7b50` with the
+    /// two negated costs (type 2 = research points at `0xc4bc34c`, type 0 =
+    /// funds at `0xc4bc318`), then store the learned word (`0x41f7a5`). The
+    /// exchange skill (`0x1f6c2`) adds `points * 500` to funds and subtracts
+    /// the points without storing a learned word. A refused click plays se 3
+    /// (`0x1f842`). Returns the receipt so the caller can apply the two side
+    /// effects that live outside the page (the commission-6 removal and the
+    /// network slot-5 unlock).
+    pub fn settle(&mut self, action: SkillAction) -> SkillSettlement {
+        match action {
+            SkillAction::Learn {
+                skill,
+                points,
+                funds,
+                removes_commission,
+                unlocks_service,
+            } => {
+                self.resources.points = self.resources.points.saturating_sub(points);
+                self.resources.funds = self.resources.funds.saturating_sub(funds);
+                self.learned[skill] = true;
+                SkillSettlement::Learned {
+                    skill,
+                    points,
+                    funds,
+                    removes_commission,
+                    unlocks_service,
+                    site: SKILL_LEARN_SE_SITE,
+                }
+            }
+            SkillAction::Exchange {
+                skill,
+                points,
+                funds,
+            } => {
+                self.resources.points = self.resources.points.saturating_sub(points);
+                self.resources.funds = self.resources.funds.saturating_add(funds);
+                SkillSettlement::Exchanged {
+                    skill,
+                    points,
+                    funds,
+                    site: SKILL_EXCHANGE_SE_SITE,
+                }
+            }
+            SkillAction::NoPoints { .. }
+            | SkillAction::Requires { .. }
+            | SkillAction::Unaffordable { .. } => SkillSettlement::Refused {
+                site: SKILL_REFUSED_SE_SITE,
+            },
+        }
     }
 
     /// The page's action for one slot: the prerequisite first, then the two

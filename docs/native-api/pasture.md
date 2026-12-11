@@ -308,7 +308,7 @@ confirm mask `0x438f47`–`0x438f69` reads (`input::InputMap::sample`).
 | `.tad` texture segment selection by index and upload (`[SetTex2S] idx OOR` past the header count) | `0x6240`–`0x64c0` | S |
 | 209 hard-coded `pic\*.tad` load sites (per-screen loaders, no resource table) | literals `0x5096c`–`0x0523f0`, `0x076348`–`0x0766c0` | M (mechanical) |
 | RIFF WAV load and `XAudio2` source-voice playback | `0x6e60`, `0x6db0`, `0x6fd0` | S |
-| 186 inlined SE/BGM/voice audio trigger sites calling the WAV loader directly (`sound\se`, `sound\bgm`, `sound\voice`); all 186 registered per call RVA, 176 resolve a file, 10 stay `Open` (section 10) | `0x1240`, `0x1d9e`, `0x26f17`, `0x28259`… `call` RVAs `0x1731`–`0x39e0d` | M (mechanical, done) |
+| 186 inlined SE/BGM/voice audio trigger sites calling the WAV loader directly (`sound\se`, `sound\bgm`, `sound\voice`); all 186 registered per call RVA with a `Resolution` (176 static, 10 computed, section 10) | `0x1240`, `0x1d9e`, `0x26f17`, `0x28259`… `call` RVAs `0x1731`–`0x39e0d` | M (mechanical, done) |
 
 ### 4.3 Text and narrative
 
@@ -546,7 +546,7 @@ Method, reproducible on the implemented archive's build:
 5. Every derived file number exists in the installation, which is the
    cross-check that the immediates are ids rather than another argument.
 
-| Group | Sites | File number from the site's bytes | `Open` (computed at run time) |
+| Group | Sites | File number from the site's bytes | Not an immediate |
 | --- | ---: | ---: | ---: |
 | `bgm` | 20 | 20 | 0 |
 | `se` | 158 | 152 | 6 |
@@ -557,20 +557,23 @@ Argument classes: 172 `push imm32`, 4 `push reg` pinned by a dominating
 `cmp reg, imm` plus a guard jump past the call, 9 `push reg` whose value the
 site computes, 1 call fed by two paths that push different arguments.
 
-The 10 `Open` sites keep their RVA and fail by name when fired:
+The ten non-immediate sites carry a decoded `Resolution` (2026-12-12): eight
+read a run-time word and are dispatched by `audio::trigger_with` with the
+`TriggerContext` their block reads; two are pinned to one file by a dominating
+guard.
 
-| RVA | Group | Why no file number |
-| --- | --- | --- |
-| `0x1731` | se | `(x % n) + 0x14`: a roll, modulus a register |
-| `0x1ac1` | voice | voice id pushed from a register |
-| `0x34b1` | se | two paths feed one call: `push edx` or `push 0x13` |
-| `0x1563e` | se | id pushed from `ecx`, no dominating constant |
-| `0x156d0` | se | same formatted buffer, id from `ecx` |
-| `0x1ec81` | voice | voice id pushed from a register |
-| `0x38eca` | voice | voice id pushed from a register |
-| `0x39600` | se | `(x % 5) + 0x14`: one of 20–24, chosen by the roll |
-| `0x399f3` | voice | voice id pushed from a register |
-| `0x39e0d` | se | `(x % 5) + 0x14`: one of 20–24, chosen by the roll |
+| RVA | Group | Recovered shape | Block |
+| --- | --- | --- | --- |
+| `0x1731` | se | `rand() % 5 + 0x14` (`0x16fd`–`0x1717`) | `0x1240` |
+| `0x1ac1` | voice | per-page voice bank over `[0xc4ceef4]`; a page outside the bank plays nothing | `0x1240` |
+| `0x34b1` | se | page `0xde` plays the roll, else se `0x13` (`0x3475`–`0x3493`) | `0x1240` |
+| `0x1563e` | se | press path `push ecx` with `ecx == 1` (`cmp ecx,1; jne` @ `0x15601`) | `0x15280` |
+| `0x156d0` | se | the same `%d` on the transition-3 path (`0x156c1`–`0x156d0`) | `0x15280` |
+| `0x1ec81` | voice | record `+0xc` when `> 0`; `-100` maps `[0xc4bcfec]` through `{2:0xcf, 3:0x194, 4:0x25b, 6:0x3ee}` | `0x1eb40` |
+| `0x38eca` | voice | record `+0xc` when `> 0`; `-101` maps `[0xc4bc580 + 0xa0 * speaker]` through `{2:0x15e, 3:0x226, 4:0x2ee, 6:0x40e}` | `0x36bd0` |
+| `0x39600` | se | `rand() % 5 + 0x14` (`0x395d9`–`0x395e6`) | `0x39130` |
+| `0x399f3` | voice | the same bank over the story object's case word `[esi+0xa8]` | `0x39130` |
+| `0x39e0d` | se | pages `0x6d`/`0xde` play the roll, else se `0x13` (`0x39dcd`–`0x39def`) | `0x39a20` |
 
 Sites collapse into **42 callers**. A caller is the greatest start at or below
 the call, where the start set is the entry point, every direct-call target and
@@ -584,11 +587,19 @@ are code addresses the planning probe named, not `call` instructions: three of
 them sit inside a caller rather than at its start. They stay accepted by
 `audio::play` as bookkeeping keys; a scene dispatches through the `call` RVA.
 
-Port behaviour: `audio::trigger(site, looping, gain)` resolves the row, decodes
-the named file through the shared decoder and submits one
-`Command::PlayAudio` on the group's channel. A row without a file number, and
-an RVA the archive does not have, both fail with the RVA instead of playing
-nothing.
+Port behaviour: `audio::trigger(site, looping, gain)` resolves a static row,
+decodes the named file through the shared decoder and submits one
+`Command::PlayAudio` on the group's channel; `audio::trigger_with` takes the
+`TriggerContext` a computed row reads, and `audio::play_cue` is the screen
+entry that resolves either kind with the group's loop policy (BGM loops, SE and
+Voice one-shot). An RVA the archive does not have fails with the RVA instead of
+playing nothing; a computed site fired without its context fails with the
+resolution it would have to guess.
+
+Port decision: the `rand()` draw a roll site reads is taken from the port's
+tick ordinal (`TriggerContext::roll`). The native stream is seeded by the C
+runtime and is not reproducible from static bytes, so no draw is claimed to be
+the original's; the site's modulus and base are exact.
 
 ## 11. Scene command stream (08.18a)
 
@@ -848,10 +859,14 @@ Row clicks (`0x41a413`–`0x41a658`, by the record's commission id):
   (`0x41a5a7`) leads to screen state `0xa` and a block re-initialisation
   (`0x41a5dd`–`0x41a658`).
 
-The port carries these as `crate::game::CommissionAction` values and reports
-them as a named `Open` at the adapter: the destination-3 person screen, the
-skills page and the state-`0xa` block are not recovered, and the id-7 guard
-reads the item box's array, which the board does not own.
+The port carries these as `crate::game::CommissionAction` values and the
+adapter executes them: ids 1..=5 open `crate::rooms::AssignRoom` over the live
+`PersonPool` (a pool that lists nobody takes the native failure arm and stays on
+the board), id 6 stores state 7 and opens the skills page, and id 7 opens
+`crate::rooms::ExecutionRoom` (state `0xa`) over the first assigned record that
+passes the `0x7690` readiness predicate. The board does not own the item cell
+array, so the id-7 empty-array page load waits on the story delivery bridge
+(04.3).
 
 Day expiry. The per-frame pass at `0x426e19`–`0x426e75` walks the same four
 records: a live record whose `+4` deadline is not after the day counter
@@ -1041,9 +1056,15 @@ The port does not carry that object.
 
 Port status: `crate::game::NetworkScreen` implements the entry/close arms, the
 two in-game cells with the page word, the eight unlock words and five badge
-words (write seam `unlock`), and the whole page-0 draw. The sub-pages
-(1/2/4/5), the out-of-game helper and the overlay reset stay named boundaries:
-a cell click returns `NetworkAction` and the adapter reports it as `Open`.
+words (write seam `unlock`), and the whole page-0 draw. A cell click stores the
+sub-page word and opens the page's own screen: sub-page 1 is
+`crate::rooms::ShopRoom` (`0x41b290` update, `0x41baa0` draw) and sub-page 2 is
+`crate::rooms::LiveRoom` (`0x416380` update, `0x416a90` draw); each close path
+clears the hub's word. A confirmed shop buy spends the live funds word and
+reports its `(item, quantity)` rows; the item-box cells it feeds
+(`0xc4bce58 + 12 item`) land with the item-box save model (04.4). The out-of-game
+helper and the overlay reset stay named boundaries, and a live cell's page load
+is a story-delivery item (04.3).
 
 ### 15.2 Skills page (state 7)
 
@@ -1104,10 +1125,13 @@ line deferred (❓ which block the original shows first). Close art `0xe`/`0xf`.
 
 Port status: `crate::game::SkillsScreen` implements the entry/close arms, the
 nine static rows, hover, the learned-array seam (`grant`), the two counters
-(`set_resources`) and the draws above except the deferred state/cost line. A
-click returns `SkillAction` (`Learn`/`Requires`/`Unaffordable`) and the
-adapter reports it as `Open`: the spend, the learned store, the commission-6
-removal and the network unlock have no port model.
+(`set_resources`), the purchase path (`settle`: spend, learned store, exchange,
+refusal) and the draws above except the deferred state/cost line. The adapter
+plays the settlement's se through the registered site and applies the two side
+effects: the commission-6 row removal (`CommissionScreen::remove_id`) and the
+network slot-5 unlock (`NetworkScreen::unlock`). Those two arrays are live
+screen state until the save reader owns them (04.4), so a side effect applies
+when its screen is open.
 
 Rerun commands:
 
@@ -1183,6 +1207,29 @@ transport order `0x43fac0`, the meaning of the draw's four-column reset
 against the click helper's five-column layout, the overlay reset
 `0xc4be030`, which of the two `0x477d50` blocks the original shows, and the
 writers of the skills page's two counters (`0xc4bc34c`, `0xc4bc318`).
+
+### 15.3 Title gallery (title sub-state 3)
+
+Title item 2 stores controller destination 1 / target 2 (`0x44078`); the
+controller's target-2 branch `0x82d6` initialises the gallery object at
+`0xc4ceec8` and stores title sub-state 3 (`0xc4cf5a4`). The update is `0x1af0`
+and the draw `0x3ca0`: a category strip (x `438..1198`, y `185..199`, 95 px
+cells), nine portrait tabs per category, a 9 × 3 thumbnail grid of case ids
+(`468 + 100 col`, `257 + 100 row`, half 41), two page arrows at x `413`/`1223`,
+and a viewer whose state word is `[0xc4ceec8] = 1` with the case word
+`[0xc4ceef4]`. The unlocked array `0xc4ceab4` gates each thumbnail, and the
+eight 0x9c-byte category rows at `0x47a038` carry the portrait count, portrait
+ids and 27 grid case ids.
+
+Port status: `crate::gallery::GalleryScreen` implements both halves, the
+per-category tables, the seam `unlock`, the close paths (viewer close returns to
+the menu, menu close leaves for the title) and the container load
+(`pic\menu\gal.tad`, `pic\icon\gal.tad`). The viewer's init cues are the two
+computed audio sites its block reads: the per-case roll `0x1731` and the case
+word voice bank `0x1ac1`, dispatched by the adapter with `TriggerContext
+{ gallery_page: case, roll: tick }`. The native per-case quad table `0x47c27c`
+is recorded but its float semantics are not fixed, so the viewer centres the
+case's icon-atlas thumbnail instead of guessing the quad.
 
 ## 16. Story record census and the picture surface (08.23, 2026-12-11)
 

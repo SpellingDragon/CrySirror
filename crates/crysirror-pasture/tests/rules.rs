@@ -393,6 +393,9 @@ fn test_open_behaviour_fails_with_rva() {
     assert_eq!(
         implemented,
         vec![
+            // 04.1 closes the dynamic trigger rows: all 186 sites carry a
+            // resolution and the computed ten dispatch through `trigger_with`.
+            "audio-trigger-sites",
             "dialogue-sequencing",
             "day-progression-autosave-hud",
             "trust-screen",

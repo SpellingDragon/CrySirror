@@ -151,7 +151,7 @@ pub const BEHAVIOURS: [Behaviour; 27] = [
     Behaviour { name: "tad-segment-upload", rva: 0x64c0, size: S, status: Open },
     Behaviour { name: "tad-load-sites", rva: 0x5096c, size: M, status: Open },
     Behaviour { name: "riff-wav-playback", rva: 0x6e60, size: S, status: Open },
-    Behaviour { name: "audio-trigger-sites", rva: 0x1240, size: M, status: Open },
+    Behaviour { name: "audio-trigger-sites", rva: 0x1240, size: M, status: Implemented },
     // §4.3 Text and narrative.
     Behaviour { name: "utf16-string-pool", rva: 0, size: S, status: Open },
     Behaviour { name: "wsprintf-text-draw", rva: 0x24e33, size: S, status: Open },

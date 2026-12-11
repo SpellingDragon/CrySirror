@@ -113,8 +113,10 @@ those bytes into the port's `GameState` is the residual scope.
   draws the `DAY   %d` HUD. The title menu maps hits at `x in [902,1152]` and
   `y` within `+/-30` of `238 + 85i`; item 0 starts or resumes, item 1 opens the
   DATA list, item 3 opens the settings screen (menu state 4, `0x444095`) and
-  item 4 halts the session. Item 2 (gallery) is a named `Open` failure: the
-  screen is not recovered. The menu labels
+  item 4 halts the session. Item 2 opens the gallery
+  (`crate::gallery::GalleryScreen`, title sub-state 3): the category strip, the
+  nine portrait tabs, the 9 × 3 case grid, the two arrows and the viewer, with
+  the unlocked-array seam and the two container loads. The menu labels
   are bar textures (no text is stored), the `V1.01` version text is not drawn
   (its literal+colour text family is not one of the ported `wsprintfW` sites),
   and arrow keys have no native poll site, so the port binds the delivery
@@ -178,15 +180,22 @@ those bytes into the port's `GameState` is the residual scope.
   box and the right-press close, the per-frame day-expiry shift at `0x426e19`,
   and the recovered draws (title, empty marker, row label/DAY/fee/execute,
   hover segments 6/7). The record writer is not located, so a fresh board is
-  empty; the id→action table (1..5 person assignment, 6 skills page, 7
-  page/state) stays a named `Open` at the adapter because those screens are
-  not recovered. Slot 2 opens the network hub (state 6, `crate::game::
+  empty; the id→action table is wired: 1..5 open the person picker
+  (`crate::rooms::AssignRoom`), 6 opens the skills page, and 7 opens the timed
+  execution (`crate::rooms::ExecutionRoom`, state `0xa`) over an assigned
+  record that passes the `0x7690` readiness predicate. Slot 2 opens the
+  network hub (state 6, `crate::game::
   NetworkScreen`): the eight unlock words at `0xc4bc3cc`, the five service
   labels at `0x4a2dc0`, the two in-game cell boxes gated on the page word
-  `0xc4bdf6c`, and the recovered page-0 draws; the sub-pages stay `Open`.
+  `0xc4bdf6c`, and the recovered page-0 draws; cell 1 opens the shop
+  (`crate::rooms::ShopRoom`, sub-page 1) and cell 2 the live grid
+  (`crate::rooms::LiveRoom`, sub-page 2), and each close clears the hub's
+  sub-page word.
   Slot 3 opens the skills page (state 7, `crate::game::SkillsScreen`): the
   nine static rows of `0x47bfa8`, the icon strip, the learned seam and the
-  draws; the purchase path stays `Open`. Slot 4 opens the DATA screen in the
+  draws; a click settles through `SkillsScreen::settle` (spend, learn,
+  exchange or refusal) and the adapter plays its se and applies the
+  commission-6 removal and network slot-5 unlock. Slot 4 opens the DATA screen in the
   save direction; slot 5 opens the settings screen (the sixth
   arm after the SIX-slot loop, `cmp [esi+0x30],6` @ `0x42a340`, store
   `0x42a3aa`; 08.19 corrects the earlier "no dispatch" reading of `0x42a286`,
@@ -265,13 +274,18 @@ those bytes into the port's `GameState` is the residual scope.
   imported. The port invents no F5/F9 binding; the delivery table's
   `quicksave`/`quickload` steps are mapped onto the DATA screen's save and
   load confirmations and are recorded as such there.
-- The `sound\{bgm,se,voice}` trigger sites are inline in the unrecovered logic.
+- The `sound\{bgm,se,voice}` trigger sites are inline in the recovered logic.
   All 186 loader calls are registered ([`audio::TRIGGERS`](src/audio_sites.rs))
-  and 176 of them resolve a file number statically; the 10 whose id is computed
-  at run time stay `Open` with their RVA. The three channel groups are declared
-  at boot and start silent, and no gameplay scene calls
-  [`audio::trigger`](src/audio.rs) yet, so nothing here claims a sound of the
-  original program was heard.
+  and every one carries a `Resolution`: 176 name their file in their own
+  bytes, and the ten non-immediate rows carry the decoded shape their block
+  reads (eight take a run-time `TriggerContext` — a roll, a page word or a
+  record voice word — and two are pinned to one file by a guard).
+  [`audio::play_cue`](src/audio.rs) resolves either kind with the group's loop
+  policy, so BGM loops and SE/Voice one-shot. The three channel groups are
+  declared at boot and start silent;
+  the title gallery's viewer init fires the roll and bank cues, and no
+  gameplay scene has been played against the original program, so nothing
+  here claims a sound of the original was heard.
 - Original-save compatibility is limited to `system.dat`; no retail (unpatched)
   layout was inspected.
 

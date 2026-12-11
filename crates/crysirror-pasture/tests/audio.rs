@@ -12,6 +12,7 @@ use crysirror_core::{
 };
 use crysirror_pasture::audio::{
     self, ArgSource, Group, INSTALLED_WAVS, Play, SITES, TRIGGER_SITE_COUNT, TRIGGERS,
+    TriggerContext,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -309,16 +310,17 @@ fn test_audio_trigger_is_repeatable() {
     };
     let error = audio::play(&mut first, CLIENT, &unknown).unwrap_err();
     let text = format!("{error:#}");
-    assert!(text.contains("Open"), "{text}");
+    assert!(text.contains("no registered behaviour"), "{text}");
     assert!(text.contains("0x999999"), "{text}");
     assert!(text.contains("186"), "{text}");
     assert_eq!(first.scene.voices().len(), 1);
 }
 
-/// The ten loader calls the 08.11 read of `game.exe` cannot resolve to one
-/// file: the `%d` is a roll, a voice id or a state field, so the row stays
-/// `Open`. Pinned by RVA so an edit cannot claim one resolved without evidence.
-const OPEN: [u32; 10] = [
+/// The ten loader calls whose `%d` is computed at run time: a roll, a voice
+/// word, a page-keyed bank or a page split. Each one carries its decoded
+/// [`Resolution`] and is dispatched through `audio::trigger_with` with the
+/// words its own block reads. Pinned by RVA so an edit cannot drop one.
+const DYNAMIC: [u32; 10] = [
     0x001731, 0x001ac1, 0x0034b1, 0x01563e, 0x0156d0, 0x01ec81, 0x038eca, 0x039600, 0x0399f3,
     0x039e0d,
 ];
@@ -359,57 +361,53 @@ fn prison_audio_trigger_sites_cover_all_rvas() {
             row.call
         );
         previous = row.call;
-        match row.source {
-            // A file number exists only where the site's own bytes prove one.
-            ArgSource::Immediate | ArgSource::Guarded => assert!(
-                row.index.is_some(),
-                "{:#x} is {:?} without a file number",
+        // An immediate (or a register proven by a dominating guard) must name
+        // its file; a row that reads run time words must not be fixed. The two
+        // register sites at `0x1563e`/`0x156d0` are guarded to `1`, so they are
+        // `Register` *and* fixed, which `dispatched` reflects.
+        if matches!(row.source, ArgSource::Immediate | ArgSource::Guarded) {
+            assert!(
+                row.resolution.is_fixed(),
+                "{:#x} is {:?} without a fixed file",
                 row.call,
                 row.source
-            ),
-            ArgSource::Register | ArgSource::Split => assert!(
-                row.index.is_none(),
-                "{:#x} is {:?} with a guessed file number",
-                row.call,
-                row.source
-            ),
+            );
         }
+        assert_eq!(
+            row.dispatched().is_some(),
+            row.resolution.is_fixed(),
+            "{:#x}: a fixed resolution dispatches, a computed one needs its context",
+            row.call
+        );
         // The lookup is exact and answers the row it was built from.
         assert_eq!(audio::trigger_row(row.call), Some(row));
     }
 
     // Group totals from the sweep: every loader call formats through one of the
-    // three path forms (bgm 20, se 158, voice 8), and 176 of them name a file.
-    let counted = |group: Group, resolved: bool| {
-        TRIGGERS
-            .iter()
-            .filter(|row| row.group == group && (!resolved || row.index.is_some()))
-            .count()
-    };
-    assert_eq!(
-        [
-            counted(Group::Bgm, false),
-            counted(Group::Se, false),
-            counted(Group::Voice, false),
-        ],
-        [20, 158, 8]
-    );
-    assert_eq!(
-        [
-            counted(Group::Bgm, true),
-            counted(Group::Se, true),
-            counted(Group::Voice, true),
-        ],
-        [20, 152, 4]
-    );
+    // three path forms.
+    for (group, total) in [(Group::Bgm, 20), (Group::Se, 158), (Group::Voice, 8)] {
+        assert_eq!(
+            TRIGGERS.iter().filter(|row| row.group == group).count(),
+            total,
+            "{group:?}"
+        );
+    }
+    // Argument classes: 176 rows take their file from their own bytes (172
+    // immediates plus 4 guarded registers); the other ten are the non-immediate
+    // set. Two of those ten are themselves guarded to one file.
+    let immediate = TRIGGERS
+        .iter()
+        .filter(|row| matches!(row.source, ArgSource::Immediate | ArgSource::Guarded))
+        .count();
+    assert_eq!(immediate, 176);
 
-    // The callers collapse into 42 blocks, and the open set is exactly the ten
-    // sites whose id is computed at run time.
+    // The callers collapse into 42 blocks, and the computed set is exactly the
+    // ten dynamic sites.
     let blocks: BTreeSet<u32> = TRIGGERS.iter().map(|row| row.block).collect();
     assert_eq!(blocks.len(), 42);
-    let open: Vec<u32> = audio::open_sites().map(|row| row.call).collect();
-    assert_eq!(open, OPEN.to_vec());
-    assert_eq!(TRIGGERS.len() - open.len(), 176);
+    let dynamic: Vec<u32> = audio::dynamic_sites().map(|row| row.call).collect();
+    assert_eq!(dynamic, DYNAMIC.to_vec());
+    assert_eq!(TRIGGERS.len() - dynamic.len(), 176);
 
     // The four probe labels are bookkeeping RVAs, not loader calls: none of
     // them resolves a row, so a scene must pass the `call` RVA to dispatch.
@@ -431,6 +429,7 @@ fn prison_audio_trigger_dispatch_by_scene() {
         ("sound/bgm/9.wav".to_owned(), wav(RATE, FRAMES)),
         ("sound/se/1.wav".to_owned(), wav(RATE, FRAMES)),
         ("sound/se/3.wav".to_owned(), wav(RATE, FRAMES)),
+        ("sound/se/23.wav".to_owned(), wav(RATE, FRAMES)),
         ("sound/voice/123.wav".to_owned(), wav(RATE, FRAMES)),
     ]));
     let scene = [
@@ -479,6 +478,34 @@ fn prison_audio_trigger_dispatch_by_scene() {
     assert_eq!(voice.gain_milli, 500);
     assert_eq!(host.scene.voices().len(), 3);
 
+    // A screen cue derives its loop flag from the group: the BGM site starts
+    // looping without the caller passing the flag.
+    audio::play_cue(&mut host, CLIENT, 0x009924, &TriggerContext::default(), 700)
+        .unwrap()
+        .expect("the BGM site names its file");
+    assert!(host.voice(Group::Bgm).unwrap().looping);
+    audio::play_bgm(&mut host, CLIENT, 0x009924, 700).unwrap();
+    assert!(host.voice(Group::Bgm).unwrap().looping);
+
+    // A computed site needs its run-time word: `trigger` reports the shape it
+    // would have to guess, and `trigger_with` plays the file the roll names.
+    let error = audio::trigger(&mut host, CLIENT, 0x001731, false, 800).unwrap_err();
+    let text = format!("{error:#}");
+    assert!(text.contains("0x001731"), "{text}");
+    assert!(text.contains("Roll"), "{text}");
+    let context = TriggerContext {
+        roll: 3,
+        ..TriggerContext::default()
+    };
+    let clip = audio::trigger_with(&mut host, CLIENT, 0x001731, &context, false, 800)
+        .unwrap()
+        .expect("roll 3 of base 0x14 is file 0x17");
+    assert_eq!(clip.frames, FRAMES as u64);
+    assert_eq!(
+        host.voice(Group::Se).unwrap().asset.relative(),
+        "sound/se/23.wav"
+    );
+
     // Stopping the BGM frees only channel 0.
     audio::stop(&mut host, CLIENT, Group::Bgm).unwrap();
     assert!(!audio::state(&host, CLIENT, Group::Bgm).unwrap().playing);
@@ -486,19 +513,11 @@ fn prison_audio_trigger_dispatch_by_scene() {
     assert!(audio::state(&host, CLIENT, Group::Voice).unwrap().playing);
     assert_eq!(host.scene.voices().len(), 2);
 
-    // A site whose file number is a roll stays Open: it fails with its own RVA
-    // and the class of its argument, and submits nothing.
-    let error = audio::trigger(&mut host, CLIENT, 0x001731, false, 800).unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("Open"), "{text}");
-    assert!(text.contains("0x001731"), "{text}");
-    assert!(text.contains("Register"), "{text}");
     // An RVA the profile does not have fails too, naming itself.
     let error = audio::trigger(&mut host, CLIENT, 0x99_9999, false, 800).unwrap_err();
     let text = format!("{error:#}");
-    assert!(text.contains("Open"), "{text}");
+    assert!(text.contains("is not one of the 186"), "{text}");
     assert!(text.contains("0x999999"), "{text}");
-    assert!(text.contains("186"), "{text}");
     assert_eq!(
         host.scene.voices().len(),
         2,
@@ -560,4 +579,143 @@ fn test_open_wav_decodes_installed_files() {
             group.dir()
         );
     }
+}
+
+#[test]
+fn pasture_dynamic_sites_resolve_every_row() {
+    // One context per computed site, built from the words its own block reads.
+    // The expected file number follows the recovered shape: a roll, a
+    // page-keyed voice bank, a page split or a sentinel voice map.
+    let cases: [(u32, TriggerContext, Group, u32); 10] = [
+        (
+            0x001731,
+            TriggerContext {
+                roll: 3,
+                ..TriggerContext::default()
+            },
+            Group::Se,
+            0x17,
+        ),
+        (
+            0x001ac1,
+            TriggerContext {
+                gallery_page: 0x16,
+                roll: 4,
+                ..TriggerContext::default()
+            },
+            Group::Voice,
+            0x9a,
+        ),
+        (
+            0x0034b1,
+            TriggerContext {
+                gallery_page: 0xde,
+                roll: 2,
+                ..TriggerContext::default()
+            },
+            Group::Se,
+            0x16,
+        ),
+        (0x01563e, TriggerContext::default(), Group::Se, 1),
+        (0x0156d0, TriggerContext::default(), Group::Se, 1),
+        (
+            0x01ec81,
+            TriggerContext {
+                record_voice: -100,
+                character: 3,
+                ..TriggerContext::default()
+            },
+            Group::Voice,
+            0x194,
+        ),
+        (
+            0x038eca,
+            TriggerContext {
+                record_voice: -101,
+                speaker: 4,
+                ..TriggerContext::default()
+            },
+            Group::Voice,
+            0x2ee,
+        ),
+        (
+            0x039600,
+            TriggerContext {
+                roll: 1,
+                ..TriggerContext::default()
+            },
+            Group::Se,
+            0x15,
+        ),
+        (
+            0x0399f3,
+            TriggerContext {
+                story_page: 0x2b,
+                roll: 3,
+                ..TriggerContext::default()
+            },
+            Group::Voice,
+            0x12f,
+        ),
+        (
+            0x039e0d,
+            TriggerContext {
+                story_page: 0x6d,
+                ..TriggerContext::default()
+            },
+            Group::Se,
+            0x14,
+        ),
+    ];
+    assert_eq!(audio::dynamic_sites().count(), cases.len());
+    for (site, context, group, index) in cases {
+        let row = audio::trigger_row(site).expect("the site is registered");
+        assert!(
+            matches!(row.source, ArgSource::Register | ArgSource::Split),
+            "{site:#x} must be one of the ten non-immediate rows"
+        );
+        assert_eq!(row.resolve(&context), Some((group, index)), "{site:#x}");
+    }
+
+    // The guards keep their silent arms: an unlisted bank page, a split page
+    // outside its listed set, a voice word that is neither positive nor the
+    // mapped sentinel. The native body returns before the loader, so no file
+    // is guessed.
+    let bank = audio::trigger_row(0x001ac1).unwrap();
+    assert_eq!(
+        bank.resolve(&TriggerContext {
+            gallery_page: 0x2,
+            ..TriggerContext::default()
+        }),
+        None
+    );
+    let split = audio::trigger_row(0x039e0d).unwrap();
+    assert_eq!(
+        split.resolve(&TriggerContext {
+            story_page: 0x10,
+            ..TriggerContext::default()
+        }),
+        Some((Group::Se, 0x13))
+    );
+    let voice = audio::trigger_row(0x01ec81).unwrap();
+    assert_eq!(
+        voice.resolve(&TriggerContext {
+            record_voice: -5,
+            ..TriggerContext::default()
+        }),
+        None
+    );
+    // A positive record voice is the file number itself.
+    assert_eq!(
+        voice.resolve(&TriggerContext {
+            record_voice: 7,
+            ..TriggerContext::default()
+        }),
+        Some((Group::Voice, 7))
+    );
+
+    // The loop policy: BGM loops, SE and Voice are one-shot.
+    assert!(Group::Bgm.loops());
+    assert!(!Group::Se.loops());
+    assert!(!Group::Voice.loops());
 }

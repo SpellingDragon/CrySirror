@@ -64,9 +64,11 @@
 //! What stays `Open` is named, never silent: the scene command stream behind
 //! the intro page's boundary (the page scheduler `0x315a0`, `0x488ad8` ->
 //! `0x488ec8` and its successors) and the rest of the dialogue sequencing, the
-//! examination flow, the per-record update at `0x29480`, and the
-//! gallery/settings screens behind title items 2 and 3 all fail with the
-//! behaviour name and its RVA. The imported `save.dat` keeps every span the
+//! examination flow and the per-record update at `0x29480` fail with the
+//! behaviour name and its RVA. The gallery behind title item 2, the commission
+//! board's row actions, the network hub's two pages and the skills purchase are
+//! wired: their models live in [`crate::gallery`], [`crate::rooms`] and
+//! [`crate::game`]. The imported `save.dat` keeps every span the
 //! archive does not fix as the named `Open` of [`crate::save::SLOT_SPANS`]. The
 //! day-advance trigger lives inside the unrecovered flow, so this module
 //! exposes the measured day path instead of inventing a timer or an input
@@ -76,10 +78,14 @@ use crate::{
     audio::{self, Group},
     data::SystemTable,
     game::{
-        CommandBar, CommandDispatch, CommissionScreen, GameScreen, ItemScreen, NetworkScreen,
-        SkillsScreen,
+        CommandBar, CommandDispatch, CommissionAction, CommissionScreen, GameScreen, ItemScreen,
+        NetworkAction, NetworkScreen, SkillSettlement, SkillsScreen, SKILL_CLOSE_SE_SITE,
     },
+    gallery::{GalleryMode, GalleryScreen, VIEWER_ROLL_SITE, VIEWER_VOICE_SITE},
     input::{self, SampledInput},
+    rooms::{
+        AssignRoom, Assignments, ExecutionRoom, LiveRoom, PersonPool, ShopPurchase, ShopRoom,
+    },
     render::{
         FormatArg, NativeDraw, PicTable, Scene, TextStyle, DIALOGUE_COLOR, DIALOGUE_SIZE_PX,
         DIALOGUE_SITE, DIALOGUE_TEXT_BOX, NATIVE_FACE,
@@ -397,6 +403,22 @@ pub struct Screens {
     commission: Option<CommissionScreen>,
     network: Option<NetworkScreen>,
     skills: Option<SkillsScreen>,
+    gallery: Option<GalleryScreen>,
+    /// The twelve person records the assignment scan walks (`0xc4bce2c`,
+    /// `0xc4bc60c`). Save data: the reader seeds it, a fresh session lists
+    /// nobody.
+    persons: PersonPool,
+    /// The per-commission assignment (`0xc4bc48c`), written by the
+    /// destination-3 confirm and read by the commission-7 readiness predicate.
+    assignments: Assignments,
+    /// The person picker behind commission ids 1..=5.
+    assign: Option<AssignRoom>,
+    /// The timed execution behind commission 7 (screen state `0xa`).
+    execution: Option<ExecutionRoom>,
+    /// Network sub-page 1, the shop.
+    shop: Option<ShopRoom>,
+    /// Network sub-page 2, the live grid.
+    live: Option<LiveRoom>,
     halted: bool,
 }
 
@@ -420,6 +442,13 @@ impl Screens {
             commission: None,
             network: None,
             skills: None,
+            gallery: None,
+            persons: PersonPool::new(),
+            assignments: Assignments::new(),
+            assign: None,
+            execution: None,
+            shop: None,
+            live: None,
             halted: false,
         }
     }
@@ -443,6 +472,12 @@ impl Screens {
             || self.item().is_some()
             || self.commission().is_some()
             || self.network().is_some()
+            || self.skills().is_some()
+            || self.gallery().is_some()
+            || self.assign().is_some()
+            || self.execution().is_some()
+            || self.shop().is_some()
+            || self.live().is_some()
     }
 
     /// The open DATA screen, if any.
@@ -503,6 +538,76 @@ impl Screens {
     /// The open skills page, for mutation.
     pub fn skills_mut(&mut self) -> Option<&mut SkillsScreen> {
         self.skills.as_mut()
+    }
+
+    /// The open gallery behind title item 2, if any.
+    pub fn gallery(&self) -> Option<&GalleryScreen> {
+        self.gallery.as_ref()
+    }
+
+    /// The open gallery, for mutation.
+    pub fn gallery_mut(&mut self) -> Option<&mut GalleryScreen> {
+        self.gallery.as_mut()
+    }
+
+    /// The twelve person records the assignment scan reads.
+    pub fn persons(&self) -> &PersonPool {
+        &self.persons
+    }
+
+    /// The person records, the seam the save reader seeds.
+    pub fn persons_mut(&mut self) -> &mut PersonPool {
+        &mut self.persons
+    }
+
+    /// The per-commission assignment table.
+    pub fn assignments(&self) -> &Assignments {
+        &self.assignments
+    }
+
+    /// The assignment table, for mutation.
+    pub fn assignments_mut(&mut self) -> &mut Assignments {
+        &mut self.assignments
+    }
+
+    /// The open person picker, if any.
+    pub fn assign(&self) -> Option<&AssignRoom> {
+        self.assign.as_ref()
+    }
+
+    /// The open person picker, for mutation.
+    pub fn assign_mut(&mut self) -> Option<&mut AssignRoom> {
+        self.assign.as_mut()
+    }
+
+    /// The open execution, if any.
+    pub fn execution(&self) -> Option<&ExecutionRoom> {
+        self.execution.as_ref()
+    }
+
+    /// The open execution, for mutation.
+    pub fn execution_mut(&mut self) -> Option<&mut ExecutionRoom> {
+        self.execution.as_mut()
+    }
+
+    /// The open network shop, if any.
+    pub fn shop(&self) -> Option<&ShopRoom> {
+        self.shop.as_ref()
+    }
+
+    /// The open network shop, for mutation.
+    pub fn shop_mut(&mut self) -> Option<&mut ShopRoom> {
+        self.shop.as_mut()
+    }
+
+    /// The open live grid, if any.
+    pub fn live(&self) -> Option<&LiveRoom> {
+        self.live.as_ref()
+    }
+
+    /// The open live grid, for mutation.
+    pub fn live_mut(&mut self) -> Option<&mut LiveRoom> {
+        self.live.as_mut()
     }
 
     /// The game screen-state word (`0xc4bdf5c`).
@@ -570,6 +675,11 @@ impl Screens {
         self.commission = None;
         self.network = None;
         self.skills = None;
+        self.gallery = None;
+        self.assign = None;
+        self.execution = None;
+        self.shop = None;
+        self.live = None;
     }
 
     /// The game stores (`0x408381`, `0x408578`): enter the game with the map
@@ -584,6 +694,11 @@ impl Screens {
         self.commission = None;
         self.network = None;
         self.skills = None;
+        self.gallery = None;
+        self.assign = None;
+        self.execution = None;
+        self.shop = None;
+        self.live = None;
     }
 
     /// The exit item (`0x4440fe`: `exit(0)`).
@@ -599,7 +714,7 @@ impl Screens {
     /// branch); while the DATA list is open the title menu is not updated
     /// either (`0x43f05` branches to the DATA input), so both report nothing.
     pub fn title_pointer(&mut self, pointer: [i32; 2], pressed: bool) -> Result<Option<TitleItem>> {
-        if self.screen != Screen::Title || self.data.is_some() {
+        if self.screen != Screen::Title || self.data.is_some() || self.gallery.is_some() {
             return Ok(None);
         }
         self.title.hover(pointer[0], pointer[1]);
@@ -620,7 +735,11 @@ impl Screens {
     /// settings screens keep the menu unupdated (`0x43f05`), so both report
     /// nothing here as well.
     pub fn title_navigate(&mut self, pressed: u64) {
-        if self.screen != Screen::Title || self.data.is_some() || self.settings.is_some() {
+        if self.screen != Screen::Title
+            || self.data.is_some()
+            || self.settings.is_some()
+            || self.gallery.is_some()
+        {
             return;
         }
         let forward = pressed & (buttons::DOWN | buttons::RIGHT) != 0;
@@ -734,6 +853,87 @@ impl Screens {
         let open = self.skills.take().is_some();
         self.game = GameScreen::Map;
         self.bar.clear();
+        open
+    }
+
+    /// Title item 2 (`0x444078`: controller destination 1, target 2; the
+    /// controller's target-2 branch `0x82d6` initialises the gallery object and
+    /// stores title sub-state 3). The title menu stops updating while the
+    /// gallery owns the frame.
+    pub fn open_gallery(&mut self, gallery: GalleryScreen) {
+        self.gallery = Some(gallery);
+    }
+
+    /// The gallery's menu close path: back to the title menu. The viewer's own
+    /// close returns to the menu inside [`GalleryScreen::update`], not here.
+    pub fn close_gallery(&mut self) -> bool {
+        let open = self.gallery.take().is_some();
+        self.title.clear();
+        open
+    }
+
+    /// The assignment entry (`0x41a41f`–`0x41a52d`): the destination-3 arm
+    /// opens the picker over the free-person scan. The commission board stays
+    /// behind it.
+    pub fn open_assign(&mut self, assign: AssignRoom) {
+        self.assign = Some(assign);
+    }
+
+    /// The assignment close path: back to the commission board.
+    pub fn close_assign(&mut self) -> bool {
+        self.assign.take().is_some()
+    }
+
+    /// The execution entry (screen state `0xa`, `0x9d30`): the board leaves
+    /// and the timed execution owns the frame.
+    pub fn open_execution(&mut self, execution: ExecutionRoom) {
+        self.game = GameScreen::Execution;
+        self.execution = Some(execution);
+    }
+
+    /// The execution's terminal store (`0x9f9e`): leave for the map and clear
+    /// the bar hover.
+    pub fn close_execution(&mut self) -> bool {
+        let open = self.execution.take().is_some();
+        self.game = GameScreen::Map;
+        self.bar.clear();
+        open
+    }
+
+    /// Network cell 1 (`0x4192c4` stores sub-page 1 and opens the shop body
+    /// `0x41b290`). The hub stays behind the page with its stored sub-page,
+    /// which is why its own update returns early (`0x4191f6`).
+    pub fn open_shop(&mut self, shop: ShopRoom) {
+        self.shop = Some(shop);
+    }
+
+    /// The shop's close path (`0x16904`): clear the hub's sub-page and return
+    /// to the hub.
+    pub fn close_shop(&mut self) -> bool {
+        let open = self.shop.take().is_some();
+        if open {
+            if let Some(network) = self.network.as_mut() {
+                network.clear_subpage();
+            }
+        }
+        open
+    }
+
+    /// Network cell 2 (`0x419370` stores sub-page 2 and opens the live body
+    /// `0x416380`).
+    pub fn open_live(&mut self, live: LiveRoom) {
+        self.live = Some(live);
+    }
+
+    /// The live page's close path (`0x1ba6e`): clear the hub's sub-page and
+    /// return to the hub.
+    pub fn close_live(&mut self) -> bool {
+        let open = self.live.take().is_some();
+        if open {
+            if let Some(network) = self.network.as_mut() {
+                network.clear_subpage();
+            }
+        }
         open
     }
 
@@ -887,6 +1087,9 @@ impl PastureVm {
         let mut input = input;
         match screens.screen() {
             Screen::Game => route_game_ui(host, self.client, machine, screens, &mut input)?,
+            Screen::Title if screens.gallery().is_some() => {
+                route_title_gallery(host, self.client, machine, screens, &mut input)?
+            }
             Screen::Title if screens.settings().is_some() => {
                 route_title_settings(host, self.client, machine, screens, &mut input)?
             }
@@ -910,7 +1113,10 @@ impl PastureVm {
             // Mode 0's terminal store; the title frame starts next tick.
             Screen::Boot => screens.enter_title(),
             Screen::Title => {
-                if screens.data().is_some() || screens.settings().is_some() {
+                if screens.data().is_some()
+                    || screens.settings().is_some()
+                    || screens.gallery().is_some()
+                {
                     // The DATA and settings screens' input ran before the tick;
                     // a present screen owns the frame and the title menu is not
                     // updated (`0x43f05` branches to the screen input).
@@ -933,13 +1139,13 @@ impl PastureVm {
                                 let list = SlotList::scan(host, self.client)?;
                                 screens.open_data(DataScreen::new(list, DataDirection::Load));
                             }
-                            // Item 2: controller destination 2 (`0x4082d6`); the
-                            // gallery screen itself is unrecovered.
-                            TitleItem::Gallery => bail!(
-                                "Open: the gallery screen behind title item 2 is not recovered \
-                                 (controller destination 2 @ 0x444078, screen 0x4082d6, block \
-                                 0xc4ceec8)"
-                            ),
+                            // Item 2: controller destination 2 (`0x4082d6`
+                            // stores `0xc4bc2e4 = 2`); the controller's
+                            // target-2 branch initialises the gallery object
+                            // and the title sub-state runs its menu.
+                            TitleItem::Gallery => {
+                                screens.open_gallery(GalleryScreen::new());
+                            }
                             // Item 3: menu state 4 (`0x444095`) opens the settings
                             // screen on the live `system.dat` words (design 08.19).
                             // The entry applies no gain: the native stores the
@@ -965,7 +1171,14 @@ impl PastureVm {
         match screens.screen() {
             Screen::Boot => unreachable!("the boot mode switched to the title above"),
             Screen::Title => {
-                if screens.settings().is_some() {
+                if screens.gallery().is_some() {
+                    // Title sub-state 3 (`0xc4cf5a4`): the gallery owns the
+                    // frame over the title art.
+                    screens.title().draw_background(scene, host)?;
+                    if let Some(gallery) = screens.gallery() {
+                        gallery.draw(scene, host, text, &**image)?;
+                    }
+                } else if screens.settings().is_some() {
                     // The settings screen replaces the menu; the title art
                     // stays behind it and the container art remains the known
                     // difference of this leaf (README).
@@ -1227,10 +1440,22 @@ fn draw_hud(
         settings.draw(scene, host)?;
     } else if let Some(item) = screens.item() {
         item.draw(scene, host, text)?;
+    } else if let Some(assign) = screens.assign() {
+        // Destination 3 (`0x870f`): the person picker over the board.
+        assign.draw(scene, host, text, image)?;
+    } else if let Some(execution) = screens.execution() {
+        // State `0xa` (`0x9d30`): the timed execution.
+        execution.draw(scene, host, text, image)?;
     } else if let Some(commission) = screens.commission() {
         // The board owns the game frame (`0x42b50a` dispatches state 4 to
         // `0x41a370`; the draw dispatch reaches `0x41a720`).
         commission.draw(scene, host, text, image)?;
+    } else if let Some(shop) = screens.shop() {
+        // Network sub-page 1 (`0x41baa0`).
+        shop.draw(scene, host, text, image)?;
+    } else if let Some(live) = screens.live() {
+        // Network sub-page 2 (`0x416a90`).
+        live.draw(scene, host, text, image)?;
     } else if let Some(network) = screens.network() {
         // State 6 (`0x4191f0` update, `0x419520` draw).
         network.draw(scene, host, text, image)?;
@@ -1312,6 +1537,50 @@ fn route_game_ui(
         }
         return Ok(());
     }
+    if screens.assign().is_some() {
+        let pointer = data_pointer(input);
+        // The picker is the destination-3 body (`0x870f`): the free-slot hover,
+        // the confirm and the cancel binding.
+        let update = screens
+            .assign_mut()
+            .expect("the assignment room is open")
+            .update(&pointer);
+        if let Some(slot) = update.confirm {
+            let commission = screens
+                .assign()
+                .expect("the assignment room is open")
+                .commission();
+            // The readiness predicate `0x7690` gates the confirm: a record
+            // that fails it leaves the room open (the native failure se).
+            if screens.persons().executable(slot) {
+                screens.assignments_mut().set(commission, slot)?;
+                screens.close_assign();
+            }
+        }
+        if update.close {
+            screens.close_assign();
+        }
+        if update.hit {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
+    if screens.execution().is_some() {
+        let pointer = data_pointer(input);
+        // Screen state `0xa` (`0x9d30`): the progress body and the port's
+        // ESC/right cancel, because the native body has no cancel of its own.
+        let update = screens
+            .execution_mut()
+            .expect("the execution room is open")
+            .update(&pointer);
+        if update.cancel || update.done == Some(true) {
+            screens.close_execution();
+        }
+        if update.hit {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
     if screens.commission().is_some() {
         let pointer = data_pointer(input);
         // The board reads the live day counter (`0xc4bc320`) for its expiry
@@ -1323,21 +1592,103 @@ fn route_game_ui(
             .expect("the commission board is open")
             .update(&pointer, day);
         if let Some(action) = update.action {
-            // Every row action targets a screen the port does not hold: the
-            // person assignment (controller destination 3), the skills page
-            // (state 7), and the special page/state behind commission 7. The
-            // record writer is unlocated too, so a real board is always empty;
-            // the action stays a named Open instead of switching a state.
-            bail!(
-                "Open: the commission row action {action:?} is not recovered (click arms \
-                 0x41a4ac-0x41a52d, 0x41a537, 0x41a593 and 0x41a60d; the commission record \
-                 writer at 0xc4bcef0 is unlocated, so a fresh board is empty)"
-            );
+            match action {
+                // Commission ids 1..=5 (`0x41a4ac`–`0x41a52d`): the
+                // destination-3 branch runs the 12-slot free-person scan and
+                // opens the picker. A board whose pool lists nobody takes the
+                // native failure arm (se 3 + page `0x489990`, a script page the
+                // delivery bridge owns) and stays put.
+                CommissionAction::Assign { target, .. } => {
+                    let id = target.saturating_sub(1);
+                    match AssignRoom::new(id, screens.persons()) {
+                        Ok(room) => screens.open_assign(room),
+                        Err(error) => {
+                            log::debug!("commission {id} has no assignable record: {error:#}");
+                        }
+                    }
+                }
+                // Commission 6 (`0x41a537`): store screen state 7, the skills
+                // page, and leave the board.
+                CommissionAction::Skills { .. } => {
+                    screens.close_commission();
+                    screens.open_skills(SkillsScreen::new());
+                }
+                // Commission 7 (`0x41a593`–`0x41a658`): the confirm over the
+                // assigned person leads to screen state `0xa`, the timed
+                // execution. With no assigned record that passes `0x7690` the
+                // native arm cannot leave the board.
+                CommissionAction::Special { .. } => {
+                    let slot = (1u32..=5)
+                        .filter_map(|id| screens.assignments().get(id))
+                        .find(|slot| screens.persons().executable(*slot));
+                    if let Some(slot) = slot {
+                        screens.close_commission();
+                        screens.open_execution(ExecutionRoom::new(slot)?);
+                    }
+                }
+            }
         }
         if update.close {
             screens.close_commission();
         }
         if update.hit || update.close {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
+    if screens.shop().is_some() {
+        let pointer = data_pointer(input);
+        // The shop body `0x1b2d2`–`0x1ba82`: six rows, the selected row's four
+        // buttons and the close paths. A confirmed buy spends the funds word
+        // and hands the picked quantities over (`0x1b77f`).
+        let update = screens
+            .shop_mut()
+            .expect("the shop is open")
+            .update(&pointer);
+        if update.buy {
+            let receipt = screens
+                .shop_mut()
+                .expect("the shop is open")
+                .purchase();
+            match receipt {
+                ShopPurchase::Bought { items, total } => {
+                    // The item box's cell array (`0xc4bce58 + 12 item`) is save
+                    // data the reader seeds (04.4); the buy is settled on the
+                    // live funds word here and the cells land with that model.
+                    log::debug!("shop bought {items:?} for {total}");
+                }
+                // `0x1b77f` refusal arm: the row totals stay picked and the
+                // screen keeps the frame.
+                ShopPurchase::Short { total, funds } => {
+                    log::debug!("shop buy refused: {total} above {funds}");
+                }
+            }
+        }
+        if update.close {
+            screens.close_shop();
+        }
+        if update.hit {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
+    if screens.live().is_some() {
+        let pointer = data_pointer(input);
+        // The live body `0x416380`: the record grid, the hover and the close
+        // paths. A cell click names the script page its kind loads (`0x4854a8`
+        // and the eight siblings); that page is a delivery-bridge item (04.3),
+        // so the click is consumed and the grid stays.
+        let update = screens
+            .live_mut()
+            .expect("the live grid is open")
+            .update(&pointer);
+        if let Some(page) = update.page {
+            log::debug!("live page {page:#x} waits on the story delivery bridge");
+        }
+        if update.close {
+            screens.close_live();
+        }
+        if update.hit {
             consume_pointer(input);
         }
         return Ok(());
@@ -1351,11 +1702,20 @@ fn route_game_ui(
             .expect("the network hub is open")
             .update(&pointer);
         if let Some(action) = update.action {
-            bail!(
-                "Open: the network cell action {action:?} is not recovered (the page bodies \
-                 0x41b290, 0x416380 and 0x414000 and their draws 0x41baa0, 0x416a90 and \
-                 0x4144a0 are not read; the port holds the hub only)"
-            );
+            // The click stores the sub-page word (`0x4192c4` / `0x419370`) and
+            // the page body runs as its own screen; the hub keeps the word
+            // until the page's close path clears it.
+            let page = match action {
+                NetworkAction::Shop { page } => page,
+                NetworkAction::Live { page } => page,
+            };
+            if let Some(network) = screens.network_mut() {
+                network.set_subpage(page);
+            }
+            match action {
+                NetworkAction::Shop { .. } => screens.open_shop(ShopRoom::new()),
+                NetworkAction::Live { .. } => screens.open_live(LiveRoom::with_catalog()),
+            }
         }
         if update.close {
             screens.close_network();
@@ -1375,14 +1735,45 @@ fn route_game_ui(
             .expect("the skills page is open")
             .update(&pointer);
         if let Some(action) = update.action {
-            bail!(
-                "Open: the skills action {action:?} is not wired (the purchase path \
-                 0x41f72a-0x41f7a5 spends 0xc4bc34c/0xc4bc318, removes commission 6 at \
-                 0x41f7c0 and unlocks network slot 5 at 0x41f81b; none of those writers \
-                 has a port model)"
-            );
+            // The purchase path (`0x41f6bd`–`0x41f7a5`): settle spends the two
+            // counters and stores the learned word (or refuses), then the two
+            // side effects that live outside the page are applied: the
+            // commission-6 removal (`0x41f7c0`) and the network slot-5 unlock
+            // (`0x41f81b`).
+            let settlement = screens
+                .skills_mut()
+                .expect("the skills page is open")
+                .settle(action);
+            let site = match settlement {
+                SkillSettlement::Learned { site, .. }
+                | SkillSettlement::Exchanged { site, .. }
+                | SkillSettlement::Refused { site } => site,
+            };
+            let gain = trigger_gain(machine.hooks().game.system(), site)?;
+            audio::trigger(host, client, site, false, gain)
+                .with_context(|| format!("skills se trigger {site:#06x}"))?;
+            if let SkillSettlement::Learned {
+                removes_commission: Some(id),
+                unlocks_service,
+                ..
+            } = settlement
+            {
+                if let Some(board) = screens.commission_mut() {
+                    board.remove_id(id)?;
+                }
+                if let Some(slot) = unlocks_service {
+                    if let Some(network) = screens.network_mut() {
+                        network.unlock(slot, 0)?;
+                    }
+                }
+            }
         }
         if update.close {
+            // The close button's own se (`push 2` @ `0x1f8c3`, call
+            // `0x1f8de`).
+            let gain = trigger_gain(machine.hooks().game.system(), SKILL_CLOSE_SE_SITE)?;
+            audio::trigger(host, client, SKILL_CLOSE_SE_SITE, false, gain)
+                .with_context(|| format!("skills close se {SKILL_CLOSE_SE_SITE:#06x}"))?;
             screens.close_skills();
         }
         if update.hit || update.close {
@@ -1503,6 +1894,53 @@ fn route_title_data(
     }
     if update.left_hit {
         input.buttons_pressed &= !buttons::MOUSE_LEFT;
+    }
+    Ok(())
+}
+
+/// The title's pre-tick gallery routing (title sub-state 3, `0x444078` ->
+/// `0x82d6` init -> `0x1af0` update).
+///
+/// The menu and the viewer run their own update; a viewer close returns to the
+/// menu inside the screen, and only a menu close leaves for the title. The
+/// viewer's open-case cues are the two dynamic sites its init reads: the
+/// per-case roll (`0x1731`) and the case-word voice bank (`0x1ac1`), dispatched
+/// with the words their blocks read.
+fn route_title_gallery(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    machine: &mut Machine<Stage>,
+    screens: &mut Screens,
+    input: &mut InputFrame,
+) -> Result<()> {
+    let pointer = data_pointer(input);
+    let mode = screens.gallery().expect("the gallery is open").mode();
+    let update = screens
+        .gallery_mut()
+        .expect("the gallery is open")
+        .update(&pointer);
+    if let Some(site) = update.se_site {
+        let gain = trigger_gain(machine.hooks().game.system(), site)?;
+        audio::trigger(host, client, site, false, gain)
+            .with_context(|| format!("gallery se trigger {site:#06x}"))?;
+    }
+    if let Some(case) = update.open_case {
+        let context = audio::TriggerContext {
+            gallery_page: case,
+            roll: u32::try_from(machine.ticks()).unwrap_or(u32::MAX),
+            ..audio::TriggerContext::default()
+        };
+        for site in [VIEWER_VOICE_SITE, VIEWER_ROLL_SITE] {
+            let gain = trigger_gain(machine.hooks().game.system(), site)?;
+            audio::play_cue(host, client, site, &context, gain)
+                .with_context(|| format!("gallery viewer cue {site:#06x}"))?;
+        }
+    }
+    if update.close && mode == GalleryMode::Menu {
+        screens.close_gallery();
+    }
+    if update.hit {
+        consume_pointer(input);
     }
     Ok(())
 }
@@ -1835,7 +2273,7 @@ impl VmAdapter for PastureVm {
                 },
                 "audio_groups": groups,
                 "audio_trigger_sites": audio::TRIGGERS.len(),
-                "audio_open_sites": audio::open_sites().count(),
+                "audio_dynamic_sites": audio::dynamic_sites().count(),
                 "audio_files": audio::INSTALLED_WAVS,
                 "error": self.error,
             }),

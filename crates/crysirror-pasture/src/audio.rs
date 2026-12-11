@@ -23,10 +23,11 @@
 //! at the trigger site with its RVA and path, instead of leaving a reserved
 //! channel behind for a file the mixer cannot open.
 //!
-//! [`trigger`] is the dispatch a gameplay scene calls. It resolves the RVA in
-//! [`TRIGGERS`] and plays the file that site's own instructions name; the
-//! derivation of all 186 sites lives in [`crate::audio_sites`]. A site whose id
-//! is computed at run time stays Open there and fails here with its RVA.
+//! [`trigger`] is the dispatch a gameplay scene calls for a site whose file
+//! number its own instructions prove. [`trigger_with`] adds the run-time
+//! context the ten computed sites need (a page word, a roll and the record's
+//! voice word), and [`play_cue`] is the screen helper that resolves either kind
+//! and keeps the group's loop policy: BGM loops, SE and Voice do not.
 
 use anyhow::{Context, Result, bail};
 use crysirror_audio::decoder;
@@ -53,13 +54,40 @@ pub const TRIGGER_SITE_COUNT: usize = 186;
 pub const SITES: [u32; 4] = [0x1240, 0x1d9e, 0x26f17, 0x28259];
 
 pub use crate::audio_sites::{
-    ArgSource, TRIGGERS, TriggerSite, open as open_sites, row as trigger_row,
+    ArgSource, BankCase, PageWord, Resolution, TRIGGERS, TriggerSite, VoiceSource, VOICE_BANK,
+    dynamic as dynamic_sites, row as trigger_row,
 };
 
 /// Whether `site` names a registered loader call or one of the probe labels.
 fn known(site: u32) -> bool {
     trigger_row(site).is_some() || SITES.contains(&site)
 }
+
+/// The run-time words the ten computed sites read.
+///
+/// The fields name the native words the site's own block reads; a caller that
+/// has no such word leaves the default (0), which makes a bank site play
+/// nothing and a voice site silent, exactly as the native guards do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TriggerContext {
+    /// The gallery object's case word (`0xc4ceef4`), read by the gallery
+    /// viewer's bank and split sites.
+    pub gallery_page: u32,
+    /// The story object's case word (`obj+0xa8`), read by the story body's
+    /// bank and split sites.
+    pub story_page: u32,
+    /// One draw of the program's random stream (`rand()`), reduced by each
+    /// site's own modulus. The port takes the draw from its tick ordinal, a
+    /// port decision recorded in `docs/native-api/pasture.md` §10.
+    pub roll: u32,
+    /// The script record's voice word (`+0x0c`), signed.
+    pub record_voice: i32,
+    /// The current speaker's record word (`0xc4bc580 + 0xa0 * speaker`).
+    pub speaker: u32,
+    /// The scene character word (`0xc4bcfec`).
+    pub character: u32,
+}
+
 
 /// One native channel group: the three `sound\<group>\%d.wav` directory names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +121,17 @@ impl Group {
             Self::Se => 1,
             Self::Voice => 2,
         }
+    }
+
+    /// Whether a voice of this group loops.
+    ///
+    /// The native loader `0x6e60` prepares one source buffer and the player
+    /// `0x6fd0` starts it once (`XAUDIO2_LOOP_COUNT` 0); the BGM group is the
+    /// one the program restarts from its screen bodies, so the port keeps BGM
+    /// looping and SE/Voice one-shot. This is port policy; the probe §3
+    /// records that per-group loop words are not established.
+    pub const fn loops(self) -> bool {
+        matches!(self, Self::Bgm)
     }
 
     /// Canonical asset path for one `%d` of the native form.
@@ -202,7 +241,7 @@ pub struct Play {
 pub fn play(host: &mut dyn HostServices, client: ClientId, request: &Play) -> Result<WavClip> {
     if !known(request.site) {
         bail!(
-            "Open: audio trigger site 0x{:06x} has no registered behaviour: the profile has \
+            "audio trigger site 0x{:06x} has no registered behaviour: the profile has \
              {TRIGGER_SITE_COUNT} inline WAV-loader calls (audio::TRIGGERS) plus the four RVAs the \
              probe named ({:06x?} in audio::SITES); add the row when its trigger is ported",
             request.site,
@@ -233,12 +272,12 @@ pub fn play(host: &mut dyn HostServices, client: ClientId, request: &Play) -> Re
     Ok(clip)
 }
 
-/// Fire the trigger registered at `site`.
+/// Fire the trigger registered at `site` when its instructions name one file.
 ///
 /// The row decides the group and the file number; the caller decides the loop
-/// policy and the gain, which the probe does not establish per site. A site
-/// whose id is computed at run time has no file the port can name, so it fails
-/// here with its RVA rather than guessing one, and a site the profile does not
+/// policy and the gain. A site whose file number is computed at run time needs
+/// [`trigger_with`] and its [`TriggerContext`], so this entry fails with the
+/// row's [`Resolution`] instead of guessing a file. A site the profile does not
 /// have fails the same way.
 pub fn trigger(
     host: &mut dyn HostServices,
@@ -249,18 +288,18 @@ pub fn trigger(
 ) -> Result<WavClip> {
     let Some(row) = trigger_row(site) else {
         bail!(
-            "Open: 0x{site:06x} is not one of the {TRIGGER_SITE_COUNT} audio trigger sites: \
+            "0x{site:06x} is not one of the {TRIGGER_SITE_COUNT} audio trigger sites: \
              audio::TRIGGERS registers the profile's loader calls by their `call` RVA"
         );
     };
-    let Some(index) = row.index else {
+    let Some((group, index)) = row.dispatched() else {
         bail!(
-            "Open: audio trigger site 0x{:06x} (block 0x{:06x}, {:?}) takes its file number from \
-             {:?}, which the port cannot resolve statically",
+            "audio trigger site 0x{:06x} (block 0x{:06x}, {:?}) takes its file number from \
+             {:?}: dispatch it through audio::trigger_with with its TriggerContext",
             row.call,
             row.block,
             row.group,
-            row.source
+            row.resolution
         );
     };
     play(
@@ -268,13 +307,83 @@ pub fn trigger(
         client,
         &Play {
             site: row.call,
-            group: row.group,
+            group,
             index,
             looping,
             gain_milli,
         },
     )
 }
+
+/// Fire the trigger registered at `site` with the words its own block reads.
+///
+/// Returns `Ok(None)` when the site's guards leave the call unplayed (an
+/// unlisted page, a silent record word, an unmapped sentinel): the native body
+/// returns before the loader, so the port submits nothing rather than a guessed
+/// track.
+pub fn trigger_with(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    site: u32,
+    context: &TriggerContext,
+    looping: bool,
+    gain_milli: u16,
+) -> Result<Option<WavClip>> {
+    let Some(row) = trigger_row(site) else {
+        bail!(
+            "0x{site:06x} is not one of the {TRIGGER_SITE_COUNT} audio trigger sites: \
+             audio::TRIGGERS registers the profile's loader calls by their `call` RVA"
+        );
+    };
+    let Some((group, index)) = row.resolve(context) else {
+        return Ok(None);
+    };
+    play(
+        host,
+        client,
+        &Play {
+            site: row.call,
+            group,
+            index,
+            looping,
+            gain_milli,
+        },
+    )
+    .map(Some)
+}
+
+/// Play one screen cue: resolve the site (static or computed), then play it on
+/// its group's channel with the group's loop policy ([`Group::loops`]).
+///
+/// This is what the game screens call, so a BGM cue starts in looping mode and
+/// an SE or Voice cue starts one-shot on its own channel.
+pub fn play_cue(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    site: u32,
+    context: &TriggerContext,
+    gain_milli: u16,
+) -> Result<Option<WavClip>> {
+    let Some(row) = trigger_row(site) else {
+        bail!(
+            "0x{site:06x} is not one of the {TRIGGER_SITE_COUNT} audio trigger sites: \
+             audio::TRIGGERS registers the profile's loader calls by their `call` RVA"
+        );
+    };
+    let looping = row.group.loops();
+    trigger_with(host, client, row.call, context, looping, gain_milli)
+}
+
+/// Play one BGM site in looping mode; the site must name its file statically.
+pub fn play_bgm(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    site: u32,
+    gain_milli: u16,
+) -> Result<WavClip> {
+    trigger(host, client, site, Group::Bgm.loops(), gain_milli)
+}
+
 
 /// Stop whatever the group is playing.
 pub fn stop(host: &mut dyn HostServices, client: ClientId, group: Group) -> Result<()> {
