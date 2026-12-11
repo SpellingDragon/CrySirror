@@ -375,14 +375,52 @@ impl Layers {
             "create" | "delete" => vec![],
             "add" => {
                 let name = s(0)?;
-                if a.len() > 1 {
-                    bail!("AdvHD lua_Layers:add with text-style arguments ({} values) is not connected", a.len());
-                }
-                if self.set_index(&name).is_some() {
-                    vec![Value::Bool(false)]
-                } else {
-                    self.sets.push(Set { name, items: Vec::new(), opacity: 1., transition: None });
+                //`add(set)` creates the set. `add(set, key, text, font, size,
+                //frame, ?, colour, edge)` is the text-style form: it records
+                //the item's style (the `setText`/`CLegacyFontInfo` argument
+                //shape, colour 0xRRGGBBAA) on a text layer of the set, so the
+                //next composition draws it in that style.
+                if a.len() == 1 {
+                    if self.set_index(&name).is_some() {
+                        vec![Value::Bool(false)]
+                    } else {
+                        self.sets.push(Set { name, items: Vec::new(), opacity: 1., transition: None });
+                        vec![Value::Bool(true)]
+                    }
+                } else if a.len() >= 3 {
+                    let key = s(1)?;
+                    let body = s(2)?;
+                    let size = num(a, 4)?;
+                    let frame = num(a, 5)?;
+                    let color = int(a, 7)? as u32;
+                    let edge = int(a, 8)? as u32;
+                    anyhow::ensure!(size > 0. && size <= 512., "AdvHD lua_Layers:add text size {size}");
+                    if self.set_index(&name).is_none() {
+                        self.sets.push(Set { name: name.clone(), items: Vec::new(), opacity: 1., transition: None });
+                    }
+                    let target = self.set_mut(&name)?;
+                    target.items.retain(|i| i.key != key);
+                    target.items.push(Item {
+                        key,
+                        kind: Kind::Text {
+                            size: [f64::from(crate::vm::CANVAS[0]), f64::from(crate::vm::CANVAS[1])],
+                            margins: [0.; 4],
+                            line: 0.,
+                            text: body,
+                            font_size: size,
+                            color: crate::vm::rgba(color),
+                            edge: (frame > 0.).then_some(edge),
+                            reveal: None,
+                        },
+                        visible: true,
+                        params: Params::default(),
+                        effects: BTreeMap::new(),
+                        subs: BTreeMap::new(),
+                        animations: BTreeMap::new(),
+                    });
                     vec![Value::Bool(true)]
+                } else {
+                    bail!("AdvHD lua_Layers:add with {} values needs a key and text-style values", a.len())
                 }
             }
             "remove" => {

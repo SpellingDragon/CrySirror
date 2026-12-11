@@ -6,17 +6,20 @@
 //! below is one whose effect the scripts make observable:
 //!
 //! * control: 0x01 conditional branch (operator byte: bit 7 selects a
-//!   variable, else a flag; 2 `==`, 3 `!=`; target 0 = next), 0x02/0x06 jump,
-//!   0x04 call script, 0x05 return, 0x07 jump to script, 0xFF script end;
-//! * values: 0x09 variable operator (0 `=`, 1 `-`, 2 `+`, 3 `*`; bit 7 =
-//!   operand is a variable index), 0x0B flag set, 0x0D/0x0E variable/flag
-//!   range fill (start, count, value);
+//!   variable, else a flag; `compare` lists 0-5 `>= <= == != > <`; address 0
+//!   in the else or end slot falls through), 0x02/0x06 jump, 0x04 call
+//!   script, 0x05 return, 0x07 jump to script, 0xFF script end;
+//! * values: 0x09 variable operator (bit 7 = operand is a variable index;
+//!   `arithmetic` lists 0-11 `= - + * / % & | ^ << >> neg`), 0x0B flag set,
+//!   0x0D/0x0E variable/flag range fill (start, count, value);
 //! * layers: 0x33 image, 0x34 PNA, 0x39 PNA part ids, 0x37 erase (`*` all),
-//!   0x3F stacking order (LAYER_ORDER.ws2), 0x46 set property group (0
-//!   position, 1 rotation, 2 scale, 6 colour; flag byte bits 7..4 mark
-//!   variable operands), 0x45 read a group into variables, 0x47 queue a
-//!   tween (group 0 colour, 1 position, 2 scale, 3 rotation; seconds),
-//!   0x48 start a named tween queue, 0x57 wait for a layer's tweens;
+//!   0x3F stacking order (LAYER_ORDER.ws2), 0x42 layer attributes (additive
+//!   blend, screen-fixed, snapshot-excluded), 0x46 set property group (0
+//!   position, 1 rotation, 2 scale, 6 colour, 10 clip rect, 11 source crop;
+//!   flag byte bits 7..4 mark variable operands), 0x45 read a group into
+//!   variables, 0x47 queue a tween (group 0 colour, 1 position, 2 scale, 3
+//!   rotation; seconds), 0x48 start a named tween queue, 0x57 wait for a
+//!   layer's tweens;
 //! * screen: 0x64 prepare transition, 0x66 transition rule, 0x65 run it
 //!   (duration seconds; last byte 1 waits);
 //! * text (`message`): 0x15 speaker, 0x14 message into the Lua window
@@ -25,11 +28,15 @@
 //!   0x1E BGM, 0x1F BGM stop, 0x20/0x2A volume, 0x28 sound/voice, 0x29
 //!   sound stop, 0x35/0x3A movies;
 //! * system: 0x1A/0x1C Lua calls (menus hold the script while paused),
-//!   0x1B title system screens, 0x40 screen-space layer masks, 0x56/0x5C
-//!   streak weather (inferred from its two uses).
+//!   0x1B system screens (`system_screen` lists the screen ids), 0x40
+//!   screen-space layer masks, 0x56/0x5C streak weather (operands below).
 //!
-//! 0x42 layer attributes and 0x46 groups 10/11 are recorded without a
-//! visible meaning; all other unlisted opcodes fail visibly.
+//! 0x56 weather operands: o0 effect name, o3..o6 region [x,y,w,h] (empty
+//! size = canvas), o11..o13 RGB, o15 fall speed (x1200 px/s), o16 angle in
+//! degrees from vertical (the streak slant), o17 particle count, o18 streak
+//! length (x8 px), o19 nonzero to start / zero to stop, o21 overlay layer.
+//! The same operand block carries the values the reviewed script use reads;
+//! every other field is ignored. All other unlisted opcodes fail visibly.
 use crate::program::{Instruction, Operand, Profile, Program};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::{
@@ -58,9 +65,30 @@ pub enum Source {
     Pna { file: String, parts: Vec<i32> },
     /// Shared media surface of a playing movie.
     Movie { surface: String },
-    /// 0x56 falling-streak overlay (rain), drawn from crysirror-vfx streaks.
-    Streaks { effect: String, seed: u32, count: u32, speed: f32, length: f32, start: u64 },
+    /// 0x56 falling-streak weather, drawn from crysirror-vfx streaks.
+    Streaks {
+        effect: String,
+        seed: u32,
+        count: u32,
+        speed: f32,
+        length: f32,
+        start: u64,
+        /// Horizontal drift per vertical pixel (o16 angle).
+        #[serde(default)]
+        slant: f32,
+        /// Streak colour (o11..o13); `None` keeps the layer colour.
+        #[serde(default)]
+        color: Option<[f32; 3]>,
+        /// Emission rect [x, y, w, h] (o3..o6); `None` is the whole canvas.
+        #[serde(default)]
+        region: Option<[f32; 4]>,
+    },
 }
+
+/// 0x42 attribute ids that drive the published layer.
+pub const ATTRIBUTE_ADDITIVE: i16 = 1;
+pub const ATTRIBUTE_SCREEN_FIXED: i16 = 2;
+pub const ATTRIBUTE_SNAPSHOT_EXCLUDED: i16 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
@@ -71,10 +99,14 @@ pub struct Layer {
     pub offset: [f32; 4],
     /// 0x40 screen-space mask image (coverage around the layer).
     pub mask: Option<String>,
-    /// 0x42 attribute ids (recorded; see module notes).
+    /// 0x42 attribute ids (see `ATTRIBUTE_*`; unknown ids are recorded).
     pub attributes: BTreeSet<i16>,
-    /// 0x46 groups without a connected meaning (10, 11).
-    pub extra: BTreeMap<i16, [f32; 4]>,
+    /// 0x46 group 10 clip rect [x, y, w, h] in layer pixels.
+    #[serde(default)]
+    pub clip: Option<[f32; 4]>,
+    /// 0x46 group 11 source crop [x, y, w, h] in layer pixels.
+    #[serde(default)]
+    pub source_crop: Option<[f32; 4]>,
     pub rotation: [f32; 4],
     pub scale: [f32; 4],
     pub color: [f32; 4],
@@ -329,6 +361,121 @@ fn ease(mode: u8, t: f32) -> f32 {
     }
 }
 
+/// 0x01 comparison operators (`op` without the variable bit): 0 `>=`, 1 `<=`,
+/// 2 `==`, 3 `!=`, 4 `>`, 5 `<`. Other encodings are an explicit error.
+pub fn compare(op: u8, current: f32, value: f32) -> Result<bool> {
+    Ok(match op & 0x7f {
+        0 => current >= value,
+        1 => current <= value,
+        2 => current == value,
+        3 => current != value,
+        4 => current > value,
+        5 => current < value,
+        other => bail!("AdvHD 0x01 comparison operator {other} is not connected"),
+    })
+}
+
+/// 0x09 variable operators (`op` without the variable bit): 0 `=`, 1 `-`,
+/// 2 `+`, 3 `*`, 4 `/`, 5 `%`, 6 `&`, 7 `|`, 8 `^`, 9 `<<`, 10 `>>`,
+/// 11 unary negation. Bitwise and shift forms convert through the variable's
+/// integer value; division/modulo by zero and shifts outside 0..=63 are
+/// explicit errors.
+pub fn arithmetic(op: u8, current: f32, operand: f32) -> Result<f32> {
+    let integer = |v: f32| v.trunc() as i64;
+    Ok(match op & 0x7f {
+        0 => operand,
+        1 => current - operand,
+        2 => current + operand,
+        3 => current * operand,
+        4 => {
+            ensure!(operand != 0., "AdvHD 0x09 division by zero");
+            current / operand
+        }
+        5 => {
+            ensure!(operand != 0., "AdvHD 0x09 modulo by zero");
+            current % operand
+        }
+        6 => (integer(current) & integer(operand)) as f32,
+        7 => (integer(current) | integer(operand)) as f32,
+        8 => (integer(current) ^ integer(operand)) as f32,
+        9 => {
+            ensure!((0..64).contains(&integer(operand)), "AdvHD 0x09 shift count {}", integer(operand));
+            integer(current).wrapping_shl(integer(operand) as u32) as f32
+        }
+        10 => {
+            ensure!((0..64).contains(&integer(operand)), "AdvHD 0x09 shift count {}", integer(operand));
+            integer(current).wrapping_shr(integer(operand) as u32) as f32
+        }
+        11 => -current,
+        other => bail!("AdvHD 0x09 operator {other} is not connected"),
+    })
+}
+
+/// 0x1B system screens. 1, 4 and 5 are the ids the reviewed scripts pass
+/// (config after CONFIG, the save and load pages after LOAD); 2/3 continue the
+/// config window's page ids and 6..9 are the adapter's other system screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemScreen {
+    /// 1: config, SYSTEM page.
+    Config,
+    /// 2: config, SOUND page.
+    Sound,
+    /// 3: config, TEXT page.
+    Text,
+    /// 4: save page.
+    Save,
+    /// 5: load page.
+    Load,
+    /// 6: backlog.
+    Backlog,
+    /// 7: CG/scene gallery.
+    Gallery,
+    /// 8: title.
+    Title,
+    /// 9: quit.
+    Quit,
+}
+
+pub fn system_screen(code: u8) -> Result<SystemScreen> {
+    Ok(match code {
+        1 => SystemScreen::Config,
+        2 => SystemScreen::Sound,
+        3 => SystemScreen::Text,
+        4 => SystemScreen::Save,
+        5 => SystemScreen::Load,
+        6 => SystemScreen::Backlog,
+        7 => SystemScreen::Gallery,
+        8 => SystemScreen::Title,
+        9 => SystemScreen::Quit,
+        other => bail!("AdvHD 0x1B system screen {other} is not connected"),
+    })
+}
+
+/// What a system screen opens: the config window's page, the backlog, the
+/// gallery, or the title/quit process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenAction {
+    OpenConfig(u8),
+    OpenBacklog,
+    OpenGallery,
+    ReturnToTitle,
+    Quit,
+}
+
+pub fn screen_action(screen: SystemScreen) -> ScreenAction {
+    match screen {
+        SystemScreen::Config => ScreenAction::OpenConfig(0),
+        SystemScreen::Sound => ScreenAction::OpenConfig(1),
+        SystemScreen::Text => ScreenAction::OpenConfig(2),
+        SystemScreen::Save => ScreenAction::OpenConfig(4),
+        SystemScreen::Load => ScreenAction::OpenConfig(5),
+        SystemScreen::Backlog => ScreenAction::OpenBacklog,
+        SystemScreen::Gallery => ScreenAction::OpenGallery,
+        SystemScreen::Title => ScreenAction::ReturnToTitle,
+        SystemScreen::Quit => ScreenAction::Quit,
+    }
+}
+
 impl Machine {
     pub fn new(client: ClientId, archives: Vec<String>, scene: &str) -> Self {
         Self {
@@ -530,7 +677,7 @@ impl Machine {
         };
         self.state.layers.insert(
             name.to_owned(),
-            Layer { id, source, position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), extra: BTreeMap::new(), rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4] },
+            Layer { id, source, position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), clip: None, source_crop: None, rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4] },
         );
         self.dirty = true;
     }
@@ -566,7 +713,7 @@ impl Machine {
         let order = self.state.order.clone();
         for (name, layer) in layers {
             let root = 0x5710_0000 + layer.id * 64;
-            self.scene_layer(host, &name, &layer, &order, root, ROOT, &mut ops, &mut live)?;
+            self.scene_layer(host, &name, &layer, &order, root, ROOT, shake, &mut ops, &mut live)?;
         }
         self.flush_system(host, &mut ops, &mut live)?;
         flatten_order(&mut ops);
@@ -603,9 +750,10 @@ impl Machine {
         Ok(())
     }
 
-    ///Ops for one WS2 layer under `parent` (ids root..root+63).
+    ///Ops for one WS2 layer under `parent` (ids root..root+63). `shake` is
+    ///the screen quake offset the parent already carries.
     #[allow(clippy::too_many_arguments)]
-    fn scene_layer(&mut self, host: &mut dyn HostServices, name: &str, layer: &Layer, order: &[String], root: u32, parent: u32, ops: &mut Vec<Json>, live: &mut BTreeSet<u32>) -> Result<()> {
+    fn scene_layer(&mut self, host: &mut dyn HostServices, name: &str, layer: &Layer, order: &[String], root: u32, parent: u32, shake: [f32; 2], ops: &mut Vec<Json>, live: &mut BTreeSet<u32>) -> Result<()> {
             let mut leaves: Vec<(String, [u32; 2], [i32; 2])> = Vec::new();
             match &layer.source {
                 Source::Image(path) => {
@@ -633,6 +781,9 @@ impl Machine {
                 Source::Pna { file, .. } => self.pna(host, file)?.0.canvas,
             };
             let [r, g, b, a] = layer.color.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+            //0x42 screen-fixed: cancel the quake the parent rect carries.
+            let fixed = layer.attributes.contains(&ATTRIBUTE_SCREEN_FIXED);
+            let [sx, sy] = if fixed { shake } else { [0.; 2] };
             let rank = order.iter().position(|item| item.eq_ignore_ascii_case(name)).map_or(500, |n| n as i32 + 1);
             //0x40 mask: a screen-space image (white shows, black hides) in
             //the client coverage plane around this layer's draws only.
@@ -644,19 +795,36 @@ impl Machine {
                 live.insert(root + 62);
                 live.insert(root + 63);
             }
-            ops.push(json!({"op":"put","layer":{
-                "id":root,"parent":parent,"rect":[layer.position[0]+layer.offset[0],layer.position[1]+layer.offset[1],extent[0],extent[1]],
+            let mut base = json!({
+                "id":root,"parent":parent,"rect":[layer.position[0]+layer.offset[0]-sx,layer.position[1]+layer.offset[1]-sy,extent[0],extent[1]],
                 "order":[rank,1],"opacity":a,"paint":{"kind":"solid","color":[0,0,0,0]},
                 "transform":{"scale_x":layer.scale[0],"scale_y":layer.scale[1],"rotate":layer.rotation[2].to_radians(),
-                    "pivot_x":extent[0] as f32/2.,"pivot_y":extent[1] as f32/2.}}}));
+                    "pivot_x":extent[0] as f32/2.,"pivot_y":extent[1] as f32/2.}});
+            //0x42 additive: the layer's leaves compose additively.
+            if layer.attributes.contains(&ATTRIBUTE_ADDITIVE) {
+                base["blend"] = json!("add");
+            }
+            //0x46 group 10 clip: layer-local [x, y, w, h].
+            if let Some([x, y, w, h]) = layer.clip {
+                base["clip"] = json!([x, y, w, h]);
+            }
+            //0x46 group 11 source crop: layer-local [x, y, w, h].
+            if let Some([x, y, w, h]) = layer.source_crop {
+                base["source_crop"] = json!([x, y, w, h]);
+            }
+            ops.push(json!({"op":"put","layer":base}));
             live.insert(root);
-            if let Source::Streaks { seed, count, speed, length, start, .. } = &layer.source {
-                let field = crysirror_vfx::streaks::StreakField { seed: *seed, count: *count, area: CANVAS, speed: *speed, slant: 0.08, length: *length };
+            if let Source::Streaks { seed, count, speed, length, start, slant, color, region, .. } = &layer.source {
+                let [ox, oy, w, h] = region.map_or([0., 0., CANVAS[0], CANVAS[1]], |[x, y, w, h]| [x, y, w, h]);
+                let field = crysirror_vfx::streaks::StreakField { seed: *seed, count: *count, area: [w.max(1.), h.max(1.)], speed: *speed, slant: *slant, length: *length };
+                //The overlay tints with the effect colour when the script
+                //gives one; the layer colour otherwise.
+                let [r, g, b] = color.map_or([r, g, b], |c| c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8));
                 let base = 0x5c00_0000 + (layer.id & 0xff) * 0x1000;
                 for (n, streak) in field.at(host.now_ms().saturating_sub(*start)).into_iter().enumerate() {
                     let id = base + n as u32;
                     let alpha = (streak.opacity * 160.) as u8;
-                    ops.push(json!({"op":"put","layer":{"id":id,"parent":root,"rect":[streak.from[0],streak.from[1],1.5,streak.to[1]-streak.from[1]],
+                    ops.push(json!({"op":"put","layer":{"id":id,"parent":root,"rect":[streak.from[0]+ox,streak.from[1]+oy,1.5,streak.to[1]-streak.from[1]],
                         "order":[n as i32,0],"transform":{"rotate":-(streak.to[0]-streak.from[0]).atan2(streak.to[1]-streak.from[1]),"pivot_x":0,"pivot_y":0},
                         "paint":{"kind":"solid","color":[r,g,b,alpha]}}}));
                     live.insert(id);
@@ -786,7 +954,12 @@ impl Machine {
                             live.insert(group);
                             let mut base = 0x5b00_0000 + (group & 0xff) * 0x10000;
                             for (name, layer) in &layers {
-                                self.scene_layer(host, name, layer, &order, base, group, ops, live)?;
+                                //0x42 snapshot-excluded layers stay out of the
+                                // thumbnail/preview composition.
+                                if layer.attributes.contains(&ATTRIBUTE_SNAPSHOT_EXCLUDED) {
+                                    continue;
+                                }
+                                self.scene_layer(host, name, layer, &order, base, group, [0.; 2], ops, live)?;
                                 base += 64;
                             }
                         }
@@ -1148,7 +1321,10 @@ impl Machine {
         !self.state.tweens.is_empty() || self.state.quake.is_some() || self.state.layers.values().any(|l| matches!(l.source, Source::Streaks { .. }))
     }
 
-    pub(crate) fn execute(&mut self, host: &mut dyn HostServices, program: &Program, i: &Instruction, now: u64) -> Result<Option<VmYield>> {
+    /// Execute one decoded instruction. `step` drives this over the script;
+    /// the entry is public so a caller (and the regression tests) can apply a
+    /// single decoded instruction to a machine.
+    pub fn execute(&mut self, host: &mut dyn HostServices, program: &Program, i: &Instruction, now: u64) -> Result<Option<VmYield>> {
         let o = &i.operands;
         self.state.pc = i.next;
         match i.opcode {
@@ -1162,13 +1338,7 @@ impl Machine {
                 } else {
                     f32::from(u8::from(u16::try_from(index).is_ok_and(|i| self.state.flags.contains(&i))))
                 };
-                let truth = match op & 0x7f {
-                    0 => current >= value,
-                    1 => current <= value,
-                    2 => current == value,
-                    3 => current != value,
-                    other => bail!("AdvHD 0x01 comparison operator {other} is not connected"),
-                };
+                let truth = compare(op & 0x7f, current, value)?;
                 //True falls through; false goes to the else target, or the
                 //end target when the block has no else (else target 0).
                 if !truth {
@@ -1208,13 +1378,7 @@ impl Machine {
                 let raw = float(&o[2])?;
                 let operand = if op & 0x80 != 0 { self.var(raw as i16) } else { raw };
                 let current = self.var(index);
-                let value = match op & 0x7f {
-                    0 => operand,
-                    1 => current - operand,
-                    2 => current + operand,
-                    3 => current * operand,
-                    other => bail!("AdvHD 0x09 operator {other} is not connected"),
-                };
+                let value = arithmetic(op & 0x7f, current, operand)?;
                 self.set_var(index, value)?;
             }
             0x0b => {
@@ -1385,16 +1549,32 @@ impl Machine {
                     return Ok(Some(VmYield::WaitUntil(now + 16)));
                 }
             }
-            //0x1B b: title-menu system screens (MAINMENU: b1 after CONFIG,
-            //b5 after LOAD) -> openConfig page (0 system, 4 save, 5 load),
-            //the pages the window buttons open.
+            //0x1B b: system screens. 1 opens config at the SYSTEM page (after
+            //CONFIG on the title), 4/5 the save/load pages (after LOAD); the
+            //remaining ids open the config pages, backlog, gallery or the
+            //title/quit processes.
             0x1b => {
-                let page = match byte(&o[0])? {
-                    1 => 0,
-                    n @ (4 | 5) => i64::from(n),
-                    other => bail!("AdvHD 0x1B system screen {other} is not connected"),
-                };
-                self.lua_call(host, "openConfig", vec![crysirror_lua::Value::Int(page), crysirror_lua::Value::Bool(false)])?;
+                let screen = system_screen(byte(&o[0])?)?;
+                match screen_action(screen) {
+                    ScreenAction::OpenConfig(page) => {
+                        self.lua_call(host, "openConfig", vec![crysirror_lua::Value::Int(i64::from(page)), crysirror_lua::Value::Bool(false)])?;
+                    }
+                    ScreenAction::OpenBacklog => {
+                        self.lua_call(host, "openMessageLog", vec![])?;
+                    }
+                    ScreenAction::OpenGallery => {
+                        self.lua_call(host, "openGalleryTitle", vec![])?;
+                    }
+                    ScreenAction::ReturnToTitle => {
+                        self.to_title(host)?;
+                        return Ok(Some(VmYield::WaitUntil(now + 16)));
+                    }
+                    ScreenAction::Quit => {
+                        self.save_global(host)?;
+                        self.state.halted = true;
+                        return Ok(Some(VmYield::Halted));
+                    }
+                }
                 self.dirty = true;
                 if self.state.paused {
                     self.state.wait = Wait::System;
@@ -1458,10 +1638,16 @@ impl Machine {
                 let group = short(&o[1])?;
                 //Reading an absent layer yields its defaults (scenes started
                 //mid-route read layers an earlier scene created).
-                let mut layer = self.state.layers.get(&name).cloned().unwrap_or(Layer { id: 0, source: Source::Image(String::new()), position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4], extra: BTreeMap::new() });
+                let mut layer = self.state.layers.get(&name).cloned().unwrap_or(Layer { id: 0, source: Source::Image(String::new()), position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), clip: None, source_crop: None, rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4] });
                 //Reads use tween numbering for position (the offset) and set
-                //numbering otherwise (h6 colour in the scripts).
-                let values = if group == 0 { layer.offset } else { *Self::group(&mut layer, group, false)? };
+                //numbering otherwise (h6 colour in the scripts); groups 10/11
+                //read back the 0x46 clip and source crop.
+                let values = match group {
+                    0 => layer.offset,
+                    10 => layer.clip.unwrap_or([0.; 4]),
+                    11 => layer.source_crop.unwrap_or([0.; 4]),
+                    _ => *Self::group(&mut layer, group, false)?,
+                };
                 for n in 0..4 {
                     let index = float(&o[2 + n])? as i16;
                     self.set_var(index, values[n])?;
@@ -1474,11 +1660,14 @@ impl Machine {
                 let values = self.operands4(flags, [float(&o[3])?, float(&o[4])?, float(&o[5])?, float(&o[6])?]);
                 let name = self.layer_name(&name)?;
                 let Some(layer) = self.state.layers.get_mut(&name) else { return Ok(None) };
-                if matches!(group, 10 | 11) {
-                    //Groups 10/11 have no connected visual meaning; retained.
-                    layer.extra.insert(group, values);
-                } else {
-                    *Self::group(layer, group, false)? = values;
+                //Groups 10/11 carry the two 4-value geometry properties the
+                //composed layer has besides position/rotation/scale/colour;
+                //an empty extent clears the property.
+                let rect = |v: [f32; 4]| (v[2] > 0. && v[3] > 0.).then_some(v);
+                match group {
+                    10 => layer.clip = rect(values),
+                    11 => layer.source_crop = rect(values),
+                    _ => *Self::group(layer, group, false)? = values,
                 }
                 self.dirty = true;
             }
@@ -1523,18 +1712,33 @@ impl Machine {
                 let queue = string(program, &o[1])?;
                 self.state.tweens.retain(|tween| !(tween.layer == name && tween.queue == queue));
             }
-            //0x56: named weather effect whose output is layer o[21] (the
-            //scripts tween that layer afterwards); o[17] particle count,
-            //o[15] speed and o[18] size. Drawn as falling streaks; 0x5C
-            //stops it by effect name. Inferred from the two uses only.
+            //0x56: weather effect whose output is layer o[21] (the scripts
+            //tween that layer afterwards). The operand block carries region
+            //o3..o6, colour o11..o13, speed o15, angle o16, count o17, length
+            //o18 and an enable byte at o19; 0x5C stops it by effect name.
             0x56 => {
                 let effect = string(program, &o[0])?;
                 let layer = string(program, &o[21])?;
-                let count = float(&o[17])?.clamp(0., 4096.) as u32;
+                if byte(&o[19])? == 0 {
+                    self.state.layers.retain(|_, l| !matches!(&l.source, Source::Streaks { effect: e, .. } if *e == effect));
+                    self.dirty = true;
+                    return Ok(None);
+                }
+                let [x, y, w, h] = [float(&o[3])?, float(&o[4])?, float(&o[5])?, float(&o[6])?];
+                let color = [float(&o[11])?, float(&o[12])?, float(&o[13])?];
                 let speed = float(&o[15])?.max(0.05) * 1200.;
+                let angle = float(&o[16])?;
+                let count = float(&o[17])?.clamp(0., 4096.) as u32;
                 let length = float(&o[18])?.max(1.) * 8.;
                 let seed = effect.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-                self.put_layer(&layer, Source::Streaks { effect, seed, count, speed, length, start: now });
+                //Angle from vertical becomes the streak slope; clamped so a
+                //script value in degrees cannot fold the field over itself.
+                let slant = angle.to_radians().tan().clamp(-2.5, 2.5);
+                //The colour is a normalized RGB triple; values outside 0..=1
+                //are not a colour and leave the layer colour in place.
+                let color = (color.iter().all(|c| (0. ..=1.).contains(c)) && color.iter().any(|c| *c != 0.)).then_some(color);
+                let region = (w > 0. && h > 0.).then_some([x, y, w, h]);
+                self.put_layer(&layer, Source::Streaks { effect, seed, count, speed, length, start: now, slant, color, region });
             }
             0x5c => {
                 let effect = string(program, &o[0])?;
@@ -1564,6 +1768,9 @@ impl Machine {
                 let name = string(program, &o[0])?;
                 let attribute = short(&o[1])?;
                 self.layer_mut(&name)?.attributes.insert(attribute);
+                //A known attribute changes the published layer immediately;
+                //an unknown id is recorded and changes nothing.
+                self.dirty = true;
             }
             0x32 => {
                 //Face chip of the next line: the scripts' faceRead loads
