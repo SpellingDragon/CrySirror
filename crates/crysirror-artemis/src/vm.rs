@@ -2807,6 +2807,14 @@ impl Machine {
                 self.play_audio(host, &tag)?;
                 Ok(None)
             }
+            "sfadein" | "sefadein" => {
+                self.fade_in_audio(host, &tag)?;
+                Ok(None)
+            }
+            "sfadeout" | "sefadeout" => {
+                self.fade_out_audio(host, &tag)?;
+                Ok(None)
+            }
             "sfade" | "sefade" => {
                 self.fade_audio(host, &tag)?;
                 Ok(None)
@@ -4239,8 +4247,10 @@ impl Machine {
     fn play_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         let (channel, vocabulary) = match tag.name.as_str() {
             "splay" => (BGM_CHANNEL, host_map::SPLAY_ATTRIBUTES),
+            "sfadein" => (BGM_CHANNEL, host_map::SFADEIN_ATTRIBUTES),
             "sxfade" => (BGM_CHANNEL, host_map::SXFADE_ATTRIBUTES),
             "seplay" => (SFX_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
+            "sefadein" => (SFX_CHANNEL, host_map::SEFADEIN_ATTRIBUTES),
             _ => (VOICE_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
         };
         tag.only(vocabulary)?;
@@ -4502,7 +4512,26 @@ impl Machine {
             );
         }
         let gain = sound_gain(gain);
-        let fade_ms = time as f32;
+        self.ramp_gain(host, tag, channel, gain, time as f32)
+    }
+
+    /// Submits one channel amplitude ramp, or parks it on a play still
+    /// preparing.
+    ///
+    /// The native handle a fade ramps is the one the play creates, so a ramp
+    /// that arrives while the channel's play is at [`Stage::Resource`] or
+    /// [`Stage::Voice`] waits on that entry and is submitted once the voice is
+    /// live, after the play. The shared `FadeGain` is a no-op on a channel with
+    /// no voice, and so is the native setter on a silent handle: the adapter
+    /// logs the silence instead of inventing a target.
+    fn ramp_gain(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: &Tag,
+        channel: u32,
+        gain: f32,
+        fade_ms: f32,
+    ) -> Result<()> {
         if let Some(pending) = self.pending_audio.iter_mut().find(|pending| {
             pending.channel == channel && matches!(pending.stage, Stage::Resource | Stage::Voice)
         }) {
@@ -4536,6 +4565,77 @@ impl Machine {
         Ok(())
     }
 
+    /// The native fade-in pair: `sfadein` (body RVA 0x174490) and `sefadein`.
+    ///
+    /// Both names carry two forms. With `file` the tag is the play record
+    /// itself — `sfadein` is `splay`'s six fields and `sefadein` is `seplay`'s —
+    /// so `time` reaches the play as its millisecond fade
+    /// ([`AudioParameters::fade_ms`]) and the body is [`Machine::play_audio`].
+    /// Without `file` there is no source to start: the tag names the live
+    /// handle, and the record is `sfade`/`sefade`'s (`gain`, `time`, and the SE
+    /// `id`), except that an absent `gain` keeps the loader default of unity
+    /// instead of fading to silence. The play-only keys (`loop`, `buffer`,
+    /// `pan`, `skippable`) fail by name in that form rather than passing
+    /// unread, because no play reads them.
+    fn fade_in_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        let bgm = tag.name == "sfadein";
+        if tag.attr("file").is_some() {
+            return self.play_audio(host, tag);
+        }
+        let (channel, vocabulary) = if bgm {
+            (BGM_CHANNEL, host_map::SFADE_ATTRIBUTES)
+        } else {
+            (SFX_CHANNEL, host_map::SEFADE_ATTRIBUTES)
+        };
+        tag.only(vocabulary)?;
+        let gain = tag.int("gain")?.unwrap_or(1000);
+        ensure!(
+            (0..=1000).contains(&gain),
+            "{}: tag `{}`: `gain` {gain} is outside the native per-mille range 0..=1000 \
+             (`system/media/sound.lua:125-133` answers 0..1000 with 1000 = unity)",
+            tag.origin(),
+            tag.name
+        );
+        let time = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            time >= 0,
+            "{}: tag `{}`: `time` {time} is negative; the handler feeds it to the fade \
+             as milliseconds",
+            tag.origin(),
+            tag.name
+        );
+        if !bgm
+            && let Some(id) = tag.attr("id")
+        {
+            log::debug!(
+                target: "crysirror_artemis",
+                "{}: tag `{}`: `id` \"{id}\" has no shared SE registry; the fade targets \
+                 the shared SFX channel",
+                tag.origin(),
+                tag.name
+            );
+        }
+        self.ramp_gain(host, tag, channel, sound_gain(gain), time as f32)
+    }
+
+    /// The native fade-out pair: `sfadeout` and `sefadeout`.
+    ///
+    /// No body is isolated for either name, so the record is the stop family's
+    /// ([`host_map::SSTOP_ATTRIBUTES`]/[`host_map::SESTOP_ATTRIBUTES`]): `time`
+    /// is the millisecond ramp, and the SE form's `id` is the registry key the
+    /// shared mixer cannot address. The shared `AudioRequest::Stop { fade_ms }`
+    /// already means "ramp down over `fade_ms`, then retire the voice", which is
+    /// the fade-out itself, so the pair submits that request through
+    /// [`Machine::stop_audio`] instead of a second gain path.
+    fn fade_out_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        let vocabulary = match tag.name.as_str() {
+            "sfadeout" => host_map::SFADEOUT_ATTRIBUTES,
+            _ => host_map::SEFADEOUT_ATTRIBUTES,
+        };
+        tag.only(vocabulary)?;
+        self.stop_audio(host, tag)
+    }
+
     /// The native stop records: `sstop` (handler RVA 0x174320), `sestop`
     /// (0x175fb0) and `/voice` (0x176ec0).
     ///
@@ -4557,8 +4657,8 @@ impl Machine {
     /// the tag into the voice queue and returns.
     fn stop_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         let channel = match tag.name.as_str() {
-            "sstop" => BGM_CHANNEL,
-            "sestop" => SFX_CHANNEL,
+            "sstop" | "sfadeout" => BGM_CHANNEL,
+            "sestop" | "sefadeout" => SFX_CHANNEL,
             _ => VOICE_CHANNEL,
         };
         // `only` has already refused every name outside the vocabulary, so a

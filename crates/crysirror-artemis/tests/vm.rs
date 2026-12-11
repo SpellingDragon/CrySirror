@@ -516,8 +516,9 @@ impl HostServices for Host {
 
     fn submit_audio(&mut self, _: ClientId, request: AudioRequest) -> crysirror_core::Result<()> {
         match request {
-            AudioRequest::Stop { channel, .. } => {
-                self.log.record(&format!("submit_audio.Stop.{channel}"));
+            AudioRequest::Stop { channel, fade_ms } => {
+                self.log
+                    .record(&format!("submit_audio.Stop.{channel}.fade={fade_ms:.0}"));
             }
             AudioRequest::SetPan {
                 channel,
@@ -1674,11 +1675,16 @@ fn test_vm_inventory_covers_used_surface_with_open_rows() {
         assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
         assert!(row.entry.route.capability().contains("begin_audio"));
     }
-    // Open rows carry a reason and stay visibly open.
+    // The fade-in/fade-out pair left it with the same records: `sfadein` is the
+    // `splay` record (`time` is the play fade) or, without `file`, the live
+    // `sfade` pair; `sfadeout`/`sefadeout` are the stop record's `time` ramp.
     for name in ["sfadein", "sfadeout", "sefadein", "sefadeout"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
-        assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
-        assert!(row.entry.route.reason().is_some());
+        assert_eq!(row.entry.route.state(), State::Handled, "`{name}`");
+        assert!(
+            row.entry.route.capability().contains("begin_audio"),
+            "`{name}`"
+        );
     }
     // `trans` left the Open list with the request record and the wait it arms;
     // the pixel transition stays Open in the SATD row because no shared
@@ -1937,6 +1943,125 @@ fn test_vm_audio_fades_ramp_the_named_channel() {
             .any(|call| call == "submit_audio.SetPan.1.pan=0.250.fade=50"),
         "the `sepan` position never reached the SFX channel: {calls:?}"
     );
+}
+
+/// The fade-in/fade-out pair.
+///
+/// `sfadein` (body RVA 0x174490) carries the `splay` record, so a tag with
+/// `file` is that play and `time` reaches the play call as its millisecond fade;
+/// without `file` it names the live handle and its record is `sfade`'s
+/// (`gain`/`time`, with `gain` defaulting to unity). `sfadeout`/`sefadeout`
+/// carry no isolated body, so the record is the stop family's: `time` is the
+/// ramp the shared `Stop` applies before the voice retires, and `sefadeout`
+/// also carries the SE registry key `id`.
+#[test]
+fn test_vm_audio_fade_in_and_fade_out_records() {
+    let (_dir, mut machine) = boot_sound_machine(
+        "*first\n\
+         [sfadein file=\"se/bgm01.ogg\" gain=800 time=400]\n\
+         [wait time=\"1\"]\n\
+         [sfadein gain=1000 time=250]\n\
+         [seplay file=\"se/bgm01.ogg\" id=\"901\" gain=1000]\n\
+         [wait time=\"1\"]\n\
+         [sefadein id=\"901\" gain=400 time=150]\n\
+         [sfadeout time=350]\n\
+         [seplay file=\"se/bgm01.ogg\" id=\"902\" gain=1000]\n\
+         [wait time=\"1\"]\n\
+         [sefadeout id=\"902\" time=220]\n\
+         [stop]\n",
+    );
+    let mut host = ticking_host(16);
+    for _ in 0..40 {
+        match machine.step(&mut host, Default::default(), 64) {
+            Ok(VmYield::Halted) => break,
+            Ok(VmYield::WaitForInput) if machine.halted() => break,
+            Ok(_) => {}
+            Err(error) => panic!("the fade record stopped the stream: {error:#}"),
+        }
+    }
+    let calls = host.log.calls();
+    assert!(
+        calls.iter().any(|call| call
+            == "begin_audio.PlayResource.0.gain=0.800.pan=0.500.loop=true.fade=400"),
+        "`sfadein file=` is the play record and `time` is its fade: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "submit_audio.FadeGain.0.gain=1.000.fade=250.stop=false"),
+        "`sfadein` without `file` ramps the live voice to unity: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "submit_audio.FadeGain.1.gain=0.400.fade=150.stop=false"),
+        "`sefadein` without `file` ramps the live SFX voice: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "submit_audio.Stop.0.fade=350"),
+        "`sfadeout` retires the BGM voice on its `time` ramp: {calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call == "submit_audio.Stop.1.fade=220"),
+        "`sefadeout` retires the SFX voice on its `time` ramp: {calls:?}"
+    );
+}
+
+/// The fade-in/fade-out error anchors: the per-mille gain range, a negative
+/// `time`, and the play-only keys that have no reader in the live-voice form.
+#[test]
+fn test_vm_audio_fade_in_and_fade_out_reject_out_of_range_records() {
+    // `sfadein`'s no-file form validates the same 0..=1000 gain `splay` does.
+    let (_dir, mut machine) = boot_sound_machine("*first\n[sfadein gain=1001 time=10]\n");
+    let mut host = self::host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`gain` 1001 is outside the per-mille range");
+    let text = format!("{error:#}");
+    assert!(text.contains("`gain` 1001"), "{text}");
+    assert!(text.contains("0..=1000"), "{text}");
+
+    // A negative `time` is not a millisecond ramp.
+    let (_dir, mut machine) = boot_sound_machine("*first\n[sfadein time=-1]\n");
+    let mut host = fresh_host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("a negative `time` is not a fade");
+    let text = format!("{error:#}");
+    assert!(text.contains("`time` -1 is negative"), "{text}");
+
+    let (_dir, mut machine) = boot_sound_machine("*first\n[sfadeout time=-5]\n");
+    let mut host = fresh_host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("a negative `time` is not a stop ramp");
+    let text = format!("{error:#}");
+    assert!(text.contains("`time` -5 is negative"), "{text}");
+
+    // The live-voice form has no play to configure, so the play-only keys fail
+    // by name instead of passing unread.
+    let (_dir, mut machine) = boot_sound_machine("*first\n[sfadein loop=0]\n");
+    let mut host = fresh_host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`loop` belongs to the play record, not the live fade");
+    let text = format!("{error:#}");
+    assert!(text.contains("attribute loop=\"0\""), "{text}");
+    assert!(text.contains(r#"["time", "gain"]"#), "{text}");
+
+    // The fade-out record is the stop record: `gain` has no reader there.
+    let (_dir, mut machine) = boot_sound_machine("*first\n[sfadeout gain=500]\n");
+    let mut host = fresh_host();
+    let error = machine
+        .step(&mut host, Default::default(), 64)
+        .expect_err("`sfadeout` reads `time` only");
+    let text = format!("{error:#}");
+    assert!(text.contains("attribute gain=\"500\""), "{text}");
+    assert!(text.contains(r#"["time"]"#), "{text}");
 }
 
 /// A fade that arrives before the channel's play is live waits on that entry
@@ -2222,17 +2347,17 @@ fn test_vm_sound_records_refuse_foreign_and_out_of_range_fields() {
 #[test]
 fn test_vm_open_contract_fails_visibly() {
     // A native tag whose contract is Open.
-    let (_dir, mut machine) = boot_machine("*first\n[sfadein time=100]\n");
+    let (_dir, mut machine) = boot_machine("*first\n[macroadd name=\"probe\"]\n");
     let mut host = self::host();
     let error = machine
         .step(&mut host, Default::default(), 64)
         .expect_err("an Open contract must fail");
     let text = format!("{error:#}");
-    assert!(text.contains("`sfadein`"), "{text}");
+    assert!(text.contains("`macroadd`"), "{text}");
     assert!(text.contains("Open"), "{text}");
     assert!(text.contains("system/first.iet:2"), "{text}");
     assert!(text.contains("label `first`"), "{text}");
-    assert!(text.contains("fade curve and fade-record semantics"), "{text}");
+    assert!(text.contains("macro registration grammar"), "{text}");
 
     // A deliberate refusal.
     let (_dir, mut machine) =

@@ -421,15 +421,15 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "takess", route: Route::Capture },
     Entry { name: "savess", route: Route::Capture },
     Entry { name: "splay", route: Route::Audio },
-    Entry { name: "sfadein", route: Route::Open("fade curve and fade-record semantics not established") },
-    Entry { name: "sfadeout", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "sfadein", route: Route::Audio },
+    Entry { name: "sfadeout", route: Route::Audio },
     Entry { name: "sstop", route: Route::Audio },
     Entry { name: "sxfade", route: Route::Audio },
     Entry { name: "sfade", route: Route::Audio },
     Entry { name: "span", route: Route::Audio },
     Entry { name: "seplay", route: Route::Audio },
-    Entry { name: "sefadein", route: Route::Open("fade curve and fade-record semantics not established") },
-    Entry { name: "sefadeout", route: Route::Open("fade curve and fade-record semantics not established") },
+    Entry { name: "sefadein", route: Route::Audio },
+    Entry { name: "sefadeout", route: Route::Audio },
     Entry { name: "sestop", route: Route::Audio },
     Entry { name: "sefade", route: Route::Audio },
     Entry { name: "sepan", route: Route::Audio },
@@ -649,6 +649,35 @@ pub const SXFADE_HANDLER: u32 = 0x174490;
 /// The `sxfade` attribute vocabulary (handler RVA 0x174490).
 pub const SXFADE_ATTRIBUTES: &[&str] = &["file", "loop", "buffer", "time", "gain", "pan"];
 
+/// The native `sfadein` body: the body RVA 0x174490.
+///
+/// No constructor pair is isolated for this name on its own. The RVA is the one
+/// `docs/native-api/artemis.md` (Sound records) and this crate's
+/// `SATD-artemis-audio-record` record give for `sfadein` — "carries the full
+/// `splay` record" — and it is the body [`SXFADE_HANDLER`] registers under
+/// `sxfade`. Two names on one body is why the fade-in and the cross-fade keep
+/// the same vocabulary.
+pub const SFADEIN_HANDLER: u32 = SXFADE_HANDLER;
+
+/// The `sfadein` attribute vocabulary (handler RVA 0x174490).
+///
+/// The six fields are the `splay` record, so a `file` makes the tag that play
+/// with `time` as its fade. Without `file` there is nothing to start and the
+/// tag names the live handle instead, which is `sfade`'s pair ([`SFADE_ATTRIBUTES`]);
+/// the adapter narrows to that pair in `Machine::fade_in_audio` rather than
+/// letting play-only keys pass unread.
+pub const SFADEIN_ATTRIBUTES: &[&str] = &["file", "loop", "buffer", "time", "gain", "pan"];
+
+/// The `sfadeout` attribute vocabulary.
+///
+/// No body is isolated for this name, so the adapter takes the record the stop
+/// family established: `time` is the millisecond ramp the stop call 0x53cbb0
+/// takes ([`SSTOP_ATTRIBUTES`], handler 0x174320). A fade-out is that ramp
+/// toward silence followed by the stop, which the shared mixer expresses as one
+/// `AudioRequest::Stop { fade_ms }`. The unread fade curve stays
+/// `SATD-artemis-audio-record`.
+pub const SFADEOUT_ATTRIBUTES: &[&str] = &["time"];
+
 /// The native `sfade` handler (RVA 0x174be0).
 ///
 /// The constructor pair is `push 0x7d89ec` (`"sfade"`, 0x14c56e) and
@@ -674,6 +703,24 @@ pub const SEFADE_HANDLER: u32 = 0x176360;
 
 /// The `sefade` attribute vocabulary (handler RVA 0x176360).
 pub const SEFADE_ATTRIBUTES: &[&str] = &["id", "time", "gain"];
+
+/// The `sefadein` attribute vocabulary.
+///
+/// Same two-form record as [`SFADEIN_ATTRIBUTES`]: with `file` the tag is the
+/// `seplay` record ([`SEPLAY_ATTRIBUTES`], handler 0x175280 — `loop`, `buffer`,
+/// `file`, `gain`, `id`, `skippable`, plus the wrapper's `time`), and without
+/// `file` it is [`SEFADE_ATTRIBUTES`]: the SE registry key `id` and the ramp
+/// `time`/`gain` on the live voice.
+pub const SEFADEIN_ATTRIBUTES: &[&str] = SEPLAY_ATTRIBUTES;
+
+/// The `sefadeout` attribute vocabulary.
+///
+/// The SE half of [`SFADEOUT_ATTRIBUTES`]: `id` is the registry key every SE
+/// record carries (the handler would resolve it, as `sestop`/`sefade` do) and
+/// `time` is the ramp. The shared mixer has one SFX channel and no id-keyed
+/// registry, so `id` is recorded and the stop targets the channel
+/// (`SATD-artemis-audio-record`).
+pub const SEFADEOUT_ATTRIBUTES: &[&str] = &["id", "time"];
 
 /// The native `sepan` handler (RVA 0x1768a0).
 ///

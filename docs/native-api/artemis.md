@@ -403,17 +403,17 @@ The capability mapping is per route:
 | `takess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b0 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `savess` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75b8 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
 | `splay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c0; handler RVA 0x173bd0; reads `file`/`loop`/`gain`/`pan`/`buffer`/`time` only | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | `buffer` has no shared decoder counterpart; the loader's use of it is not isolated (`SATD-artemis-audio-record`) |
-| `sfadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c8 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
-| `sfadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75d0 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sfadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75c8; handler RVA 0x174490; reads the `splay` record (`file`/`loop`/`buffer`/`time`/`gain`/`pan`); without `file` the live pair `time`/`gain` | `begin_encoded_audio_resource` + `AudioParameters::fade_ms`; `AudioRequest::FadeGain` on the live channel | Dispatched | with `file` the tag is `splay` and `time` is the play fade; without `file` it ramps the live voice to `gain` (absent = unity) |
+| `sfadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75d0; body not isolated; reads `time` | `AudioRequest::Stop` with `time` as `fade_ms` | Dispatched | the record is the stop record's (`sstop`): ramp to silence over `time`, then retire the voice; the unread curve stays `SATD-artemis-audio-record` |
 | `sstop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75dc; handler RVA 0x174320; reads `time` only | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | `time` is the millisecond fade handed to the stop call 0x53cbb0 (`system/media/bgm.lua:55-67` writes it) |
-| `sxfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75e4 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
-| `sfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75ec | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sxfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75e4; handler RVA 0x174490; reads `file`/`loop`/`buffer`/`time`/`gain`/`pan` | `begin_encoded_audio_resource` + `AudioParameters::fade_ms` | Dispatched | the cross-fade is the `time` fade-in of the play it starts on the BGM channel |
+| `sfade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75ec; handler RVA 0x174be0; reads `time`/`gain` only | `AudioRequest::FadeGain` on the BGM channel | Dispatched | the ramp waits on a play still preparing, so it targets the voice that play publishes |
 | `span` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75f4; handler RVA 0x174f30; reads `pan`/`time` only | `AudioRequest::SetPan` on the BGM channel, submitted after the `splay` publication | Dispatched | — |
 | `seplay` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75fc; handler RVA 0x175280; reads `file`/`loop`/`gain`/`buffer`/`id`/`skippable` | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | `id`/`skippable` have no shared counterpart: accepted and recorded, not refused, because every framework SE writes them (`system/media/sound.lua:91`; the `btn_over` → `se_active()` path sends `id="901"`) — mapping them stays `SATD-artemis-audio-record` |
-| `sefadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7604 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
-| `sefadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7610 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sefadein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7604; body not isolated; reads the `seplay` record; without `file` the live pair `id`/`time`/`gain` | `begin_encoded_audio_resource` + `AudioParameters::fade_ms`; `AudioRequest::FadeGain` on the SFX channel | Dispatched | `id` is recorded (no shared SE registry); the rest is the `seplay`/`sefade` record |
+| `sefadeout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7610; body not isolated; reads `id`/`time` | `AudioRequest::Stop` on the SFX channel with `time` as `fade_ms` | Dispatched | `id` is recorded (no shared SE registry); the stop targets the one SFX channel |
 | `sestop` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d761c; handler RVA 0x175fb0; reads `id`/`time` only | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | `id` resolves in two SE registries natively (`[engine+0x3968]`, `[[engine+0x74]+0x3c]`); the shared mixer has one SFX channel, so it is recorded, not mapped (`SATD-artemis-audio-record`); `time` is the fade |
-| `sefade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7624 | — | Fails visibly (Open) | fade curve and fade-record semantics not established |
+| `sefade` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7624; handler RVA 0x176360; reads `id`/`time`/`gain` | `AudioRequest::FadeGain` on the SFX channel | Dispatched | `id` is recorded (no shared SE registry); the ramp waits on a play still preparing |
 | `sepan` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d762c; handler RVA 0x1768a0; reads `id`/`time`/`pan` | `AudioRequest::SetPan` | Handled | the pan targets the live channel and shares `SetPan` with `span`; the SE record stays id-keyed on the adapter side, and the shared mixer has no SE registry (`SATD-artemis-audio-record`) |
 | `voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7634; handler RVA 0x176de0, which delegates to `seplay` (0x576e17) with the same map | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | shares `seplay`'s `id`/`skippable` gap |
 | `/voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d763c; handler RVA 0x176ec0; reads no attribute | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | the body copies the tag into the voice queue (0x176efd) and returns; a name outside its (empty) vocabulary fails by name |
@@ -908,8 +908,17 @@ of reproducing that default.
 `id` (0x7de38c) and `skippable` (0x7ded6c). It has no `pan` and no `time`
 literal, so the `time` the wrapper passes (`system/media/sound.lua:91`) is
 transport. `voice` (RVA 0x176de0) delegates to it (0x576e17) with the same map.
-`sfadein` (RVA 0x174490) carries the full `splay` record, but the fade family
-itself stays Open on its curve (`SATD-artemis-audio-record`).
+`sfadein` (RVA 0x174490) carries the full `splay` record. The adapter reads the
+two forms the name admits: a tag with `file` is that play, with `time` as the
+fade the playback starts with (`AudioParameters::fade_ms`); a tag without
+`file` names the live handle, and its record narrows to `sfade`'s pair
+(`time`/`gain`, unity when `gain` is absent) submitted as
+`AudioRequest::FadeGain`. `sefadein` follows the same two forms on
+`seplay`'s record and the SFX channel. `sfadeout`/`sefadeout` have no isolated
+body, so their record is the stop family's (`time` as the ramp,
+`id` recorded for the SE form): the shared `AudioRequest::Stop { fade_ms }`
+already means "ramp down over `fade_ms`, then retire the voice". What stays
+open is the curve itself, not the record (`SATD-artemis-audio-record`).
 
 **Mapping.** The adapter feeds `gain/1000` into `AudioParameters.gain` and
 `(pan+1000)/2000` into `AudioParameters.pan` (0.5 centred), `loop` into

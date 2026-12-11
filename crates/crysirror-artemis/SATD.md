@@ -513,17 +513,19 @@ the dispatcher.
 
 ## SATD-artemis-audio-volume-units
 
-**Scope and current location.** `src/vm.rs` `play_audio`/`stop_audio`; rows
-`sfadein`, `sfadeout`, `sxfade`, `sfade`, `span`, `sefadein`, `sefadeout`,
-`sefade`, `sepan`, `setonsoundfinish`, `delonsoundfinish`.
+**Scope and current location.** `src/vm.rs` `play_audio`/`fade_in_audio`/
+`fade_audio`/`fade_out_audio`/`stop_audio`; rows `sfadein`, `sfadeout`,
+`sxfade`, `sfade`, `span`, `sefadein`, `sefadeout`, `sefade`, `sepan`,
+`setonsoundfinish`, `delonsoundfinish`.
 
 **Detail.** `splay`/`seplay`/`voice` prepare an encoded resource with
 `begin_encoded_audio_resource`, poll `audio_resource_preparation`, publish with
 `AudioRequest::PlayResource` and stop through `audio_playing` +
 `AudioRequest::Stop`. Volume is accepted only as a percentage (`vol` 0..=100)
 because the native unit is not established; a value above 100 fails visibly
-rather than being rescaled. Fades, cross-fades, pan and the sound-finish event
-need the native unit and curve.
+rather than being rescaled. The fade family's record is mapped (batch 13, see
+`SATD-artemis-audio-record`); what it needs here is the native unit and the
+native envelope of the per-mille gain, the pan and the fade.
 
 **Remaining work.** Establish the native volume/pan unit and the fade curve,
 then map them onto `set_audio_gain_envelope` and `AudioParameters::pan` (the
@@ -636,10 +638,27 @@ on TAB and `"load"` on SHIFT (`advkey.def` rows 118/119,
 `artemis_param_key_unregistered_press_delivers_no_key`,
 `artemis_param_key_presses_the_save_action_on_the_retail_adv`.
 
+**Update 2026-12-12 (UI routes).** The reachable UI actions are keyed end to
+end: `KEY_BINDINGS` binds the VK codes the game's table registers,
+`SURROGATE_KEYS` adds only the two host-forwarded bits the table leaves unbound
+(`TAB`→`F7` SAVE, `SHIFT`→`F8` LOAD), and `key_press_mask` feeds both the
+`setonpush` pump (`src/vm.rs`) and `e:isDown`/`isDownEdge` (`src/bindings.rs`).
+Nothing else moves into adapter code: `open_ui`/`call_ui`/`adv_*` are framework
+Lua that `jump` into `ui.asb` labels, so a menu whose label the container does
+not record fails visibly in `Machine::seek` with "`<label>` names no label in
+`<container>`", and `go_title`'s label, which does exist (`ui.asb:133`), has no
+row in the shipped key table that reaches it. An adapter-invented key for
+`qsave`/`qload`/`blog`/`go_title` would fabricate input semantics the retail
+table does not carry, so those stay data-side gaps rather than adapter routes.
+The `load` tag's own path is complete (`load_save` + the manager's wrapper);
+what the save/load menus still lack is the native save container, which is
+`SATD-artemis-native-save` and stays a separate change.
+
 **Closure evidence.** A key-by-key table with an input frame driving each
 mapped code (ENTER is exercised by
 `artemis_key_queries_read_the_shared_input_frame`), the wait grammars
 exercised, and an override observed over consecutive native frames.
+
 
 ## SATD-artemis-script-status
 
@@ -1192,9 +1211,11 @@ named sheet, both observed through the host's composed frames.
 `pan_audio`, and the audio rows of `src/host_map.rs`. Resolved in this batch:
 `splay` (`Route::Audio`, native vocabulary `["file", "loop", "gain", "pan",
 "buffer", "time"]`) and `span` (`Route::Audio`, `AudioRequest::SetPan`).
-Still open here: `sfadein`/`sfadeout`/`sxfade`/`sfade`/`sefadein`/`sefadeout`/
-`sefade`/`sepan` (`Route::Open("fade curve and fade-record semantics not
-established")`), `splay`'s `buffer`, and `seplay`/`voice`'s `id`/`skippable`.
+Batch 13 moved the whole fade family off `Route::Open`: `sxfade` and `sfadein`
+play through `play_audio`, `sfade`/`sefade`/`sefadein` ramp the live channel
+through `ramp_gain`, and `sfadeout`/`sefadeout` submit the stop record's
+`time` ramp (`fade_out_audio` → `stop_audio`). Still open here: `splay`'s
+`buffer`, and `seplay`/`voice`'s `id`/`skippable`.
 Batch 12 added the stop records to this scope: `sstop` (`Route::Audio`,
 vocabulary `["time"]`, handler 0x174320), `sestop` (`["id", "time"]`, handler
 0x175fb0) and `/voice` (empty vocabulary, handler 0x176ec0).
@@ -1228,11 +1249,17 @@ with no presence test, so an absent key would be `atoi("") = 0`, hard left.
 
 **Remaining work.**
 
-- `sfade`/`sfadein`/`sfadeout`/`sxfade`/`sefade*`: the record (`gain` per-mille,
-  `time` ms, `id` for the SE forms) is shared with `splay`, but the handlers'
-  fade curves and their transport form are not isolated; the rows stay Open
-  with the corrected reason. `sfadein` (0x174490) carries the same six fields
-  as `splay`.
+- The fade family's **record** is mapped (batch 13): `sfadein` (0x174490, the
+  `splay` six fields) and `sxfade` play through `play_audio` with `time` as
+  `AudioParameters::fade_ms`; `sfade` (0x174be0, `time`/`gain`), `sefade`
+  (0x176360, `id`/`time`/`gain`) and `sefadein` without `file` ramp the live
+  channel through `AudioRequest::FadeGain` (`ramp_gain`); `sfadeout`/
+  `sefadeout` have no isolated body, so they take the stop record's `time` ramp
+  (`stop_audio` → `AudioRequest::Stop { fade_ms }`) and record the SE `id`.
+  What is still missing is the **curve**: the shared `FadeGain`/`Stop` ramp is
+  linear, and neither `sfade`'s 0x174ca5 call site nor the fade-out bodies are
+  isolated far enough to say the native envelope is linear. A/B against a retail
+  fade is the closure evidence.
 - `sepan` (0x174fd0 family is `span`; the SE pan row is its own handler) needs
   an id-keyed SE registry before it can target a voice; the shared pan targets
   a channel.
@@ -1264,6 +1291,19 @@ moved from `title_windows:36` (splay vocabulary refusal) to
 `title1_next2:90:halted`. The audible half (a `gain="500"` source at half
 amplitude, a `span pan="l100"` moving the voice left) still needs a listening
 check against the shared output.
+
+**Fade family (batch 13).** Pinned by `tests/vm.rs`
+`test_vm_audio_fade_in_and_fade_out_records` (the `sfadein file=` play with
+`fade=400`, the live-voice ramps `FadeGain.0.gain=1.000.fade=250` and
+`FadeGain.1.gain=0.400.fade=150`, and the stop records
+`Stop.0.fade=350`/`Stop.1.fade=220`) and
+`test_vm_audio_fade_in_and_fade_out_reject_out_of_range_records` (the
+`0..=1000` gain range, a negative `time`, and the play-only keys refused by
+name in the live-voice form). The route states moved with the same change:
+`tests/vm.rs` `test_vm_inventory_covers_used_surface_with_open_rows` pins all
+four as `Handled` with the audio capability, and the Open-contract probe in
+`test_vm_open_contract_fails_visibly` now uses `macroadd`, so no test still
+claims a fade row is Open.
 
 ## SATD-artemis-tag-boolean-attribute
 
