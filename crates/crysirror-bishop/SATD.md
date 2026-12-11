@@ -16,7 +16,7 @@ registrations from 02.4.
 
 Denominator: 638 rows — 580 distinct native targets from `op 0x60` immediate
 operands, 53 `op 0x60` records with a variable operand, and 5 host names or
-expression operators. 3 are `Handled`, none is `OriginalNoop`, 635 are `Open`.
+expression operators. 5 are `Handled`, none is `OriginalNoop`, 633 are `Open`.
 The class names are deterministic code signatures, not symbol names: two of the
 two rows the pass labelled `rtl-string-hash` are `FillChar` and the `Random`
 LCG, so a class is not a contract and no row is dispatched on its class alone.
@@ -196,6 +196,11 @@ for byte and a field read fails by name instead of inventing offsets.
 **Retire when.** A field-level reconstruction is validated by an original slot
 round trip recorded in `docs/validation/bishop.md`.
 
+**Not a subset blocker.** This key covers the native container only. The
+rewritten save (`SATD-bishop-save`) writes its own `bishop/rewrite/no###`
+format and `SaveImage` still copies a native slot byte for byte, so subset row
+16 does not depend on this layout and was closed on the rewritten contract.
+
 ## SATD-bishop-dispatch-seam — `call_native` machine/host seam
 
 **Scope.** [`system::call_native`](src/system.rs) and
@@ -267,6 +272,14 @@ rewrite needs the native store before those entrances can be promised.
 **Retire when.** The variable table decodes into named typed cells, an object
 field access resolves against a recorded layout, and the minimal-path records
 read and write them in a test.
+
+**Machine store (2026-12-12).** The machine's own store is no longer the gap:
+the descriptor 6/7 table is loaded, starts from the measured engine state, is
+written by the executed operators under the Game policy and travels through the
+schema-1 save. What remains open here is only the **native** variable table at
+0x204380–0x205780 and the `@` object-field layout; subset row 11 stays
+`待实现` for that reason, and `SATD-bishop-009` keeps the variable-operand call
+targets.
 
 ## SATD-bishop-unit-bindings — shared text/input/audio bindings
 
@@ -741,7 +754,7 @@ is still not the retail selection.
 operator semantics and the scene selection; the declared start then gives way to
 the executed flow and this key closes.
 
-## SATD-bishop-game-execution — the Game-scene execution table
+## SATD-bishop-game-execution (closed 2026-12-12) — the Game-scene execution table
 
 **Scope.** [`vm::Machine::begin_game_execution`/`exec_game_step`/
 `exec_game_compare`/`exec_game_binary`/`exec_game_unary`/`exec_game_jump`/
@@ -813,10 +826,25 @@ lead to `L02_000`. Synthetic anchors:
 `bishop_game_execution_select_menu_branches`,
 `bishop_game_execution_unknown_operator_fails_by_name`.
 
-**Open.** The compact command effects (beyond the opcode→vtable level) and the
-retail scene selection stay unrecovered; the executed flow now runs past the
-`L02_000` crossing until the 6,000-step probe ends without a named stop, so the
-next stop has to be measured, not predicted.
+**Open.** The compact command effects (beyond the opcode→vtable level) stay
+unrecovered. They are recorded no-ops, not stops, so a playable main path does
+not reach `Blocked` on them; a genuinely unknown opcode still fails by name and
+becomes the visible `Blocked` diagnostic. The retail scene selection stays
+unrecovered; the executed flow runs past the `L02_000` crossing until the
+6,000-step probe ends without a named stop, so the next stop has to be
+measured, not predicted.
+
+**Closure (07.3, 2026-12-12).** The playable main path — `0x1d` lines, the
+`0x0c`–`0x11` comparisons, `0x13`–`0x19`/`0x3a`–`0x3c` arithmetic/logic,
+`0x1a`/`0x1b`/`0x1c`/`0x3d` value forms, `0x05`/`0x06` temp branches,
+`0x03`/`0x09`/`0x0a` cross-label jumps and calls, the `0x33`/`0x34` select
+family and the audio commands — runs under the Game policy without the
+`Blocked` stop. The synthetic anchor
+`bishop_game_scenes_advance_without_a_blocked_stop` crosses `main` ->
+`morning` -> `main` over the script-variable table and asserts the scene stays
+`Game`; `bishop_game_execution_advances_the_main_loop` keeps the operator
+coverage. Unknown opcodes and unset/non-integer operands keep their named
+refusal (`Blocked`), which is the intended visible failure.
 
 **Retire when.** The command table's per-command names/effects (or a licensed
 run) close the remaining rows; the anchors do not change.
@@ -1033,7 +1061,7 @@ event loop or a second input queue.
 decision places one elsewhere), the scroll bar consumes it, and the path is
 anchored by a test.
 
-## SATD-bishop-save
+## SATD-bishop-save (closed 2026-12-12)
 
 **Scope and current location.** [`vm::Bridge`](src/vm.rs) dispatches the boot
 script's `OutputData`/`InputData` bindings; the adapter runs the script's own
@@ -1049,7 +1077,9 @@ different path (`bishop/rewrite/no###` on the client Save mount), never
 **What is implemented.** Each binding records one request (first argument =
 slot, integer or decimal string 0–26; the helper's `_out`/`_in` handle is
 defined as that slot; second = the script's data table, recorded and not
-interpreted). A schema-1 `SessionSnapshot`
+interpreted). Both `global:OutputData`/`global:InputData` inventory rows are
+`Handled` and dispatch through the same slot contract at the native-call seam.
+A schema-1 `SessionSnapshot`
 (`magic "BSXSAVE1" | schema | payload length | FNV-1a 32 | JSON`) carries the
 descriptor 6/7 variable table (validated against the loaded program's count),
 argument/engine registers, return stack, the temp[0] condition, Game execution
@@ -1057,23 +1087,34 @@ switch, started-text flag, displayed `0x1d` line, pc, current label and title
 cursor. Writes go through `ClientStorage::write_atomic`; reads validate the
 whole envelope, the variable count, every instruction boundary and the label
 id/name pair before touching live state, and fail by name otherwise. Only the
-Game scene is savable; the title 读取 item lists the first slot, confirms into
+Game scene is savable, and a save is refused while a script select menu waits
+(schema 1 carries no option rows or focus, so the restore would resume past the
+menu); the title 读取 item lists the first slot, confirms into
 Game and shows a named diagnostic when the save is absent, corrupt or
-unreadable.
+unreadable. The Game scene also has an in-game entry: `F5` saves and `F9` loads
+slot 0 through the same helper/store path, consumed before the script sees the
+frame; a failed write leaves the previous slot untouched and a corrupt slot is
+a named `last_error` diagnostic that leaves the session live.
 
 **Remaining work.** The **native** container only: recover the field layout and
 the two native stream shapes, then design §02.10.10.4 gives the native files
 priority. The 32-byte ASCII hex prefix is a title constant, not a body hash.
+That work is `SATD-bishop-save-body`; it does not block the subset row, whose
+bindings and rewritten store are the delivered contract.
 
 **Closure evidence.** A native save written and read by the original engine,
-field-level validated; the rewritten save's own evidence is the five
+field-level validated; the rewritten save's earlier evidence is the five
 `bishop_rewritten_save_*`/`bishop_title_load_item_*` anchors in
-`docs/validation/bishop.md`.
+`docs/validation/bishop.md`. 07.2 adds the synthetic
+`bishop_in_game_save_keys_round_trip_the_session` anchor (`tests/vm.rs`) and
+the in-crate envelope, corrupt-rejection and failed-atomic-write tests
+(`src/save.rs`).
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-05 | 02.4 refused both bindings by name instead of writing a partial file. | The container format, both bindings and the commit path. |
 | 2026-12-09 | Owner ruling: the rewritten save (design §02.10.10) landed over the Game session — schema-1 `SessionSnapshot` under `bishop/rewrite/no###`, title 读取 enabled, bindings mapped to the store. Not a restoration of the native stream. | The native container's field layout and stream shapes (`SATD-bishop-save-body`). |
+| 2026-12-12 | 07.2: the two `global:` rows became `Handled` (slot contract at the seam), subset row 16 became `已实现`, the in-game `F5`/`F9` entry landed, and envelope/atomic-failure unit tests were added. | The native container only (`SATD-bishop-save-body`). |
 
 
 ## SATD-bishop-snapshot — no state serialisation

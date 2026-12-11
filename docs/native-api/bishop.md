@@ -25,7 +25,7 @@ bodies come from the runtime dump (02.1c, §Native API denominator).
 | Native area | CrySirror service / implementation | Return / completion |
 | --- | --- | --- |
 | `boot.lua` source, `split`/`Store*`/`Restore*` | Shared `crysirror-lua` (`compile` front end, `Dialect::Lua51`) | Native `math`, `os`, `string` results; no host coroutine crossing. |
-| `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites; returns are unobserved. Since 02.10.10 the two save bindings map the script's own `Store*`/`Restore*` helpers onto the rewritten session store (§Rewritten save); this is not the native stream. |
+| `LoadExScript`, `OutputData`, `InputData` | Adapter `system` dispatch over the shared Lua VM | Argument shapes are known from call sites. Since 02.10.10 the two save bindings are `Handled` rows: they record the script's own `Store*`/`Restore*` request (slot = the caller's stream handle, data table recorded and not interpreted) and the adapter commits the rewritten session store (§Rewritten save); this is not the native stream. |
 | BSXScript label/scene flow (`boot`, `L00_001`, …) | Adapter `vm` over shared Lua, plus shared layer/animation services | 2,010 labels decoded (02.10d); the executor lands the `0x38` marker, the `0x12` mov, the `0x08` guard and the `0x03`/`0x09`/`0x0A`/`0x04` transfers; `0x1E`/`0x27`/`0x35` run a keyframe-start / frame-wait declared mapping; the rest of the compact engine commands (`0x1F–0x32`/`0x37`/`0x3F–0x41`) and the conditional jumps stay ❓ (02.10e). |
 | `.layout` panels, buttons, fonts | Shared GlyphRun / retained UI / Layers | `base`, `"description font"`, `"category button"` keys; `max_state`, `pos`, `hit_region`. |
 | `*_anim_sc.txt` timelines | Shared animation over Layers | `<layer fps begin end continue count>` with `<frame no opacity pos …>`. |
@@ -237,8 +237,8 @@ registered by the loop above.
 | `lua:03e1f0` | UnlockAchievement | achievement unlock | 0x1780B0 / 0x03E1F0 `mov eax,[esp+4]; push 0` | Open（SATD-bishop-lua-native） |
 | `lua:03e210` | GetMuseumAchievementRate | museum completion rate | 0x178094 / 0x03E210 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
 | `lua:03e330` | OpenCSVDB | open a CSV database | 0x178088 / 0x03E330 `push ebp; mov ebp,esp` | Open（SATD-bishop-lua-native） |
-| `lua:03e510` | OutputData | save write | 0x17807C / 0x03E510 `push ebp; mov ebp,esp` | 待实现（子集 16；重写存档已实现） |
-| `lua:03e680` | InputData | save read | 0x178070 / 0x03E680 `push -1; push 0x55e668` | 待实现（子集 16；重写存档已实现） |
+| `lua:03e510` | OutputData | save write | 0x17807C / 0x03E510 `push ebp; mov ebp,esp` | 已实现（子集 16 绑定；原生体未解码） |
+| `lua:03e680` | InputData | save read | 0x178070 / 0x03E680 `push -1; push 0x55e668` | 已实现（子集 16 绑定；原生体未解码） |
 | `lua:03e820` | PlaySystemSE | system sound effect | 0x178060 / 0x03E820 `sub esp,0x20c; mov eax,[0x598384]` | Open（SATD-bishop-lua-native） |
 | `lua:03e8a0` | LoadExScript | load a script unit | 0x178050 / 0x03E8A0 `sub esp,0x20c; mov eax,[0x598384]` | 已实现（子集 1 绑定；原生体未解码） |
 | `lua:03e930` | IsHitDecisionKey | decision-key hit test | 0x17803C / 0x03E930 `call 0x48f620; call 0x430f60` | Open（SATD-bishop-lua-native） |
@@ -286,11 +286,11 @@ at RVAs 0x1782F8 and 0x178330.
 | `lua:0437a0` | CreatePlane | DIB plane create | 0x17887C / 0x0437A0 `push ebx; push ebp` | Open（SATD-bishop-lua-native） |
 | `lua:043810` | CreateFont | font object create | 0x178870 / 0x043810 `sub esp,0x210; mov eax,[0x598384]` | Open（SATD-bishop-lua-native） |
 
-**Status.** 1 已实现（子集 1 的绑定；`lua:03e8a0` LoadExScript 的原生体未解码）, 2
-待实现（原生容器；重写存档已实现）(`lua:03e510` OutputData, `lua:03e680`
-InputData, subset row 16), 47 `Open` under `SATD-bishop-lua-native`;
-1 + 2 + 47 = 50. The `global:` rows of `API` are the same three names at the
-record program's call sites; the rows above are their native bodies.
+**Status.** 3 已实现（子集 1 的 LoadExScript 绑定、子集 16 的 OutputData /
+InputData 重写存档绑定；三个原生体未解码），47 `Open` under
+`SATD-bishop-lua-native`; 3 + 47 = 50. The `global:` rows of `API` are the same
+three names at the record program's call sites; the rows above are their
+native bodies.
 
 **Address space.** Every number in this subsection is a module RVA
 (VA − 0x400000). Both dumps are flat images from base 0x400000, so the same
@@ -317,14 +317,17 @@ Denominator: 分母完整 — 638 rows, enumerated in
 | `global:` | 3 | host names `boot.lua` calls: `LoadExScript`, `OutputData`, `InputData` |
 | `expr:` | 2 | expression operators `random` and `is animeted` |
 
-Status: 3 `Handled`, 0 `OriginalNoop`, 635 `Open`; every row is one of those
+Status: 5 `Handled`, 0 `OriginalNoop`, 633 `Open`; every row is one of those
 three — a half-implemented row is not a status here — and no row returns nil for
-a value. The three `Handled` rows are the complete contracts
-verified byte by byte against their bodies: `native:201abc`
-(`rtl.WideStringLength`), `native:207444` (NUL-terminated length) and
-`native:229a58` (`sysutils.ExtractFilePath`).
+a value. The three string `Handled` rows are the complete contracts verified
+byte by byte against their bodies: `native:201abc` (`rtl.WideStringLength`),
+`native:207444` (NUL-terminated length) and `native:229a58`
+(`sysutils.ExtractFilePath`). The two save `Handled` rows are
+`global:OutputData`/`global:InputData`: their complete contract is the
+rewritten-save request (slot from the caller's stream handle, data table
+recorded and not interpreted).
 
-The 635 `Open` rows carry ten SATD keys: `SATD-bishop-001` win32 import layer
+The 633 `Open` rows carry ten SATD keys: `SATD-bishop-001` win32 import layer
 (148), `-002` Delphi string-header operations (222), `-003` `rtl-strscan` (4),
 `-004` managed string heap (5), `-005` virtual dispatch (11), `-006` mislabelled
 bodies (4), `-007` `ForceDirectories` (1), `-008` unmapped targets (182), `-009`
@@ -376,10 +379,10 @@ targets are that Enigma VM's call surface, not a BSXScript host-call form —
 `data/bsxx.dat` carries no host-call shape — so per-target arrival on this
 program is unproven for every census id: this leaf promotes none of the 580
 immediate + 53 variable rows, and no census row changes status — the three
-complete string contracts stay `Handled`, the other 630 stay `Open` under
-their existing keys. What the shipped data does prove is the ① call surface,
-the record form and the 102-value catalogue (02.11a–c), which are the
-implemented rows below.
+complete string contracts and the two save bindings stay `Handled`, the other
+633 stay `Open` under their existing keys. What the shipped data does prove is
+the ① call surface, the record form and the 102-value catalogue (02.11a–c),
+which are the implemented rows below.
 
 **Subset table.** Status: 已实现 = adapter or shared code serves the row;
 待实现 = the six units need it and the rewrite (02.10c) owns it; `Open` = not
@@ -402,12 +405,12 @@ reached (or arrival unproven), nothing implemented or promised.
 | 13 | Input consumption (click, wheel, key to script wait) | ③ minimal path title/enter | 待实现 | vm.rs (02.10c) | crysirror_core InputFrame | SATD-bishop-unit-bindings |
 | 14 | Image, composition and layers (backgrounds, panels, buttons) | ③ minimal path title/first scene | 已实现 | image.rs/layout.rs | crysirror_image and crysirror_scene | — |
 | 15 | Audio (BGM, SE, voice) | ③ audio opcodes 0x2C–0x31; `bgm.bsa`/`sesys.bsa`/`Voice*.bsa` | 已实现 | vm.rs#Machine::exec_audio, audio.rs#AudioCatalog | `crysirror_core Command::PlayAudio/StopAudio/SetAudioGain` | — |
-| 16 | Save OutputData and InputData | ① boot.lua 42-54 | 待实现（原生容器）；重写存档已实现（§Rewritten save） | vm.rs + save.rs | crysirror_core Save mount | SATD-bishop-save |
+| 16 | Save OutputData and InputData | ① boot.lua 42-54; ③ in-game F5/F9 on bishop/rewrite/no000 | 已实现 | vm.rs + save.rs | crysirror_core Save mount | — |
 | 17 | Variable-operand call targets (53 op 0x60 records) | ② census | Open | system.rs | adapter-only variable store | SATD-bishop-009 |
 
 Rows 1–16 are the design §02.10.2 entries in order (row 6 is its item 6 split
 into the three complete leaves and the remaining `rtl-string-op` rows); row 17
-adds the dynamic half of criterion ②. Counts: 7 已实现, 6 待实现, 4 `Open`.
+adds the dynamic half of criterion ②. Counts: 8 已实现, 5 待实现, 4 `Open`.
 
 **Attribution (02.10d, design §02.10.6).** Rows 3–4's "0x48-byte record" is
 the Enigma protection-shell VM's statically resident record program, **not**
@@ -1074,8 +1077,12 @@ untouched.
 lists the first existing rewritten slot (a corrupt slot is still listed so the
 load can name the failure); a second confirm restores the snapshot and hands
 the scene to Game, removing the title layers. A missing save is a visible named
-diagnostic and cancel returns to the menu. No in-game menu is added (owner
-minimal scope). The script surface is `boot.lua`'s own
+diagnostic and cancel returns to the menu. The Game scene also has an in-game
+entry: `F5` commits the live session to slot 0 and `F9` restores it, both
+through the same helper/store path; the keys are consumed before the script
+sees the frame, a failed write leaves the previous slot untouched and a corrupt
+slot is a named `last_error` diagnostic that leaves the session live. No
+in-game menu is added (owner minimal scope). The script surface is `boot.lua`'s own
 `StoreCommonData`/`RestoreCommonData` helpers: the adapter calls the helper on
 the shared Lua VM, the helper calls `OutputData`/`InputData`, and the binding
 records one request that the adapter consumes at the machine tick boundary.
@@ -1092,6 +1099,7 @@ Lua VM image.
 
 Anchors: `bishop_rewritten_save_round_trip_restores_variables_and_position`,
 `bishop_title_load_item_lists_and_loads_the_first_slot`,
+`bishop_in_game_save_keys_round_trip_the_session`,
 `bishop_rewritten_save_absent_is_named`,
 `bishop_rewritten_save_corrupt_is_refused_by_name`,
 `bishop_rewritten_save_script_binding_maps_to_store`.

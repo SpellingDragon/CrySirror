@@ -51,6 +51,15 @@ fn open_rows() -> impl Iterator<Item = &'static ApiEntry> {
     API.iter().filter(|row| row.status == Status::Open)
 }
 
+/// The arguments one row needs at the seam. The two save bindings take
+/// `(slot, data)`; every other exercised row takes one string.
+fn row_arguments(id: &str) -> Vec<Value> {
+    match id {
+        "global:OutputData" | "global:InputData" => vec![Value::Int(0), Value::Nil],
+        _ => vec![Value::str("x")],
+    }
+}
+
 fn int_result(values: Vec<Value>) -> i64 {
     match values.as_slice() {
         [Value::Int(value)] => *value,
@@ -84,7 +93,7 @@ fn bishop_inventory_has_no_partial_rows() {
                     row.gap
                 );
                 assert!(
-                    call_native(&mut machine, &mut host, row.id, &[Value::str("x")]).is_ok(),
+                    call_native(&mut machine, &mut host, row.id, &row_arguments(row.id)).is_ok(),
                     "{} is Handled but has no contract",
                     row.id
                 );
@@ -123,7 +132,7 @@ fn bishop_inventory_has_no_partial_rows() {
             }
         }
     }
-    assert_eq!(handled, 3, "the Handled set is exactly the three complete contracts");
+    assert_eq!(handled, 5, "the Handled set is the three string contracts and the two save bindings");
 }
 
 /// The three complete contracts, exercised through `call_native`.
@@ -210,7 +219,16 @@ fn bishop_native_call_dispatches_listed_api() {
         .filter(|row| row.status == Status::Handled)
         .map(|row| row.id)
         .collect();
-    assert_eq!(handled, ["native:201abc", "native:207444", "native:229a58"]);
+    assert_eq!(
+        handled,
+        [
+            "native:201abc",
+            "native:207444",
+            "native:229a58",
+            "global:OutputData",
+            "global:InputData",
+        ]
+    );
 }
 
 /// Ids are unique, and the id namespaces pin the denominator the 02.1 pass
@@ -236,8 +254,8 @@ fn bishop_native_inventory_has_unique_ids() {
     for row in API {
         *statuses.entry(row.status).or_insert(0usize) += 1;
     }
-    assert_eq!(statuses.get(&Status::Handled), Some(&3));
-    assert_eq!(statuses.get(&Status::Open), Some(&635));
+    assert_eq!(statuses.get(&Status::Handled), Some(&5));
+    assert_eq!(statuses.get(&Status::Open), Some(&633));
     assert_eq!(statuses.get(&Status::OriginalNoop), None);
 }
 
@@ -357,7 +375,7 @@ fn bishop_native_subset_maps_to_shared_capabilities() {
                         api.status
                     );
                     assert!(
-                        call_native(&mut machine, &mut host, id, &[Value::str("x")]).is_ok(),
+                        call_native(&mut machine, &mut host, id, &row_arguments(id)).is_ok(),
                         "`{}` lists `{id}` as implemented but it does not dispatch",
                         row.item
                     );
@@ -399,8 +417,8 @@ fn bishop_native_subset_maps_to_shared_capabilities() {
         }
     }
     assert_eq!(SUBSET.len(), 17, "the subset table drifted");
-    assert_eq!(statuses.get(&SubsetStatus::Implemented), Some(&7));
-    assert_eq!(statuses.get(&SubsetStatus::Pending), Some(&6));
+    assert_eq!(statuses.get(&SubsetStatus::Implemented), Some(&8));
+    assert_eq!(statuses.get(&SubsetStatus::Pending), Some(&5));
     assert_eq!(statuses.get(&SubsetStatus::Open), Some(&4));
 
     // The implemented subset is reachable through the machine/host seam and

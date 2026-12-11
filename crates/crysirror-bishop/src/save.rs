@@ -389,9 +389,9 @@ pub fn write_session(
     let path = rewrite_slot_path(slot)?;
     let bytes = encode_session(snapshot)?;
     let storage = host.storage(client)?;
-    storage
-        .write_atomic(&path, &bytes)
-        .with_context(|| format!("Bishop rewritten save slot no{slot:03} write"))?;
+    storage.write_atomic(&path, &bytes).with_context(|| {
+        format!("Bishop rewritten save slot no{slot:03} write (SATD-bishop-save)")
+    })?;
     Ok(())
 }
 
@@ -411,4 +411,208 @@ pub fn first_session_slot(host: &mut dyn HostServices, client: ClientId) -> Resu
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vm::ScriptValue;
+    use crysirror_core::service::ClientStorage;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// A Save mount whose writes can be made to fail, so the commit path's
+    /// failure behaviour is observable: the previous slot must survive.
+    #[derive(Default)]
+    struct FaultStore {
+        files: Mutex<BTreeMap<String, Vec<u8>>>,
+        fail_writes: AtomicBool,
+    }
+
+    impl ClientStorage for FaultStore {
+        fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            assert_eq!(path.mount(), Mount::Save);
+            self.files
+                .lock()
+                .unwrap()
+                .get(path.relative())
+                .cloned()
+                .ok_or(crysirror_core::Error::NotFound)
+        }
+
+        fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+            assert_eq!(path.mount(), Mount::Save);
+            if self.fail_writes.load(Ordering::SeqCst) {
+                return Err(crysirror_core::Error::Io(
+                    "atomic write failed (synthetic)".to_owned(),
+                ));
+            }
+            self.files
+                .lock()
+                .unwrap()
+                .insert(path.relative().to_owned(), data.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, path: &VfsPath) -> crysirror_core::Result<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .remove(path.relative())
+                .map(|_| ())
+                .ok_or(crysirror_core::Error::NotFound)
+        }
+
+        fn list(&self, mount: Mount, _dir: &str) -> crysirror_core::Result<Vec<String>> {
+            assert_eq!(mount, Mount::Save);
+            Ok(self.files.lock().unwrap().keys().cloned().collect())
+        }
+    }
+
+    struct FaultHost {
+        store: Arc<FaultStore>,
+    }
+
+    impl crysirror_core::service::FileSystem for FaultHost {
+        fn read(
+            &mut self,
+            _: ClientId,
+            _: &VfsPath,
+        ) -> crysirror_core::Result<Vec<u8>> {
+            Err(crysirror_core::Error::NotFound)
+        }
+
+        fn write_atomic(
+            &mut self,
+            _: ClientId,
+            _: &VfsPath,
+            _: &[u8],
+        ) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+    }
+
+    impl crysirror_core::service::HostServices for FaultHost {
+        fn submit(
+            &mut self,
+            _: ClientId,
+            _: &[crysirror_core::state::Command],
+        ) -> crysirror_core::Result<()> {
+            Ok(())
+        }
+
+        fn now_ms(&self) -> u64 {
+            0
+        }
+
+        fn storage(
+            &mut self,
+            _: ClientId,
+        ) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+            Ok(self.store.clone())
+        }
+    }
+
+    const CLIENT: ClientId = ClientId(1);
+
+    fn sample_snapshot() -> SessionSnapshot {
+        SessionSnapshot {
+            schema: SNAPSHOT_SCHEMA,
+            saved_at_ms: 7,
+            scene: SavedScene::Game,
+            title_cursor: 0,
+            machine: MachineSession {
+                pc: 0x10,
+                label: Some(1),
+                label_name: Some("main".to_owned()),
+                variables: vec![
+                    Some(ScriptValue::Integer(3)),
+                    Some(ScriptValue::Integer(-4)),
+                ],
+                registers: vec![None, Some(ScriptValue::Integer(9))],
+                engine: None,
+                return_stack: vec![0x20],
+                condition: Some(true),
+                game_execution: true,
+                text_started: false,
+                message: None,
+                message_wait: false,
+            },
+        }
+    }
+
+    #[test]
+    fn session_round_trip_carries_the_whole_state() {
+        let snapshot = sample_snapshot();
+        let bytes = encode_session(&snapshot).expect("the schema matches");
+        assert_eq!(decode_session(&bytes).expect("the envelope decodes"), snapshot);
+        let other = SessionSnapshot {
+            schema: SNAPSHOT_SCHEMA + 1,
+            ..snapshot
+        };
+        let error = format!("{:#}", encode_session(&other).unwrap_err());
+        assert!(error.contains("SATD-bishop-save"), "{error}");
+    }
+
+    #[test]
+    fn truncated_corrupt_and_wrong_magic_saves_fail_by_name() {
+        let bytes = encode_session(&sample_snapshot()).expect("the schema matches");
+        let mut corrupt = bytes.clone();
+        let last = corrupt.len() - 1;
+        corrupt[last] ^= 0xff;
+        let error = format!("{:#}", decode_session(&corrupt).unwrap_err());
+        assert!(error.contains("checksum"), "{error}");
+        assert!(error.contains("SATD-bishop-save"), "{error}");
+
+        let error = format!(
+            "{:#}",
+            decode_session(&bytes[..bytes.len() - 1]).unwrap_err()
+        );
+        assert!(error.contains("payload length"), "{error}");
+
+        let mut magic = bytes.clone();
+        magic[0] = b'X';
+        let error = format!("{:#}", decode_session(&magic).unwrap_err());
+        assert!(error.contains("magic"), "{error}");
+    }
+
+    #[test]
+    fn failed_atomic_write_preserves_the_previous_slot() {
+        let store = Arc::new(FaultStore::default());
+        let mut host = FaultHost {
+            store: Arc::clone(&store),
+        };
+        let first = sample_snapshot();
+        write_session(&mut host, CLIENT, 0, &first).expect("the first slot commits");
+        assert_eq!(
+            read_session(&mut host, CLIENT, 0).expect("read").as_ref(),
+            Some(&first)
+        );
+
+        store.fail_writes.store(true, Ordering::SeqCst);
+        let mut second = first.clone();
+        second.saved_at_ms = 99;
+        let error = format!(
+            "{:#}",
+            write_session(&mut host, CLIENT, 0, &second).unwrap_err()
+        );
+        assert!(error.contains("atomic write failed"), "{error}");
+        assert!(error.contains("SATD-bishop-save"), "{error}");
+        assert_eq!(
+            read_session(&mut host, CLIENT, 0).expect("read").as_ref(),
+            Some(&first),
+            "a failed commit leaves the previous slot untouched"
+        );
+    }
+
+    #[test]
+    fn native_save_image_round_trips_unchanged() {
+        let mut bytes = vec![b'a'; PREFIX_LEN];
+        bytes.extend_from_slice(&[0, 1, 2, 3]);
+        let image = SaveImage::parse(&bytes).expect("the prefix is ASCII hex");
+        assert_eq!(image.to_bytes(), bytes);
+        let error = format!("{:#}", field_layout(&image.body).unwrap_err());
+        assert!(error.contains("SATD-bishop-save-body"), "{error}");
+    }
 }

@@ -28,10 +28,11 @@
 //!   and, for the two native-call forms, its target: the instruction effects are
 //!   not recovered (`SATD-bishop-opcodes`, `SATD-bishop-native-calls`).
 //! - `OutputData`/`InputData` have no recovered native stream contract
-//!   (`SATD-bishop-save`), so the original save cannot be produced from a
+//!   (`SATD-bishop-save-body`), so the original save cannot be produced from a
 //!   session. The **rewritten save — not a restoration** (design §02.10.10)
 //!   is the adapter's own schema-1 session snapshot on the client Save mount;
-//!   the title 读取 item and the two script bindings use that store.
+//!   the title 读取 item and the two script bindings use that store, and the
+//!   Game scene has an in-game `F5`/`F9` entry (0–26 slot store).
 //!
 //! `snapshot`/`restore` refuse by name because the shared Lua VM exposes no
 //! state serialisation (`SATD-bishop-snapshot`): a snapshot that cannot restore
@@ -153,14 +154,21 @@ impl BishopVm {
     /// `boot.lua`'s own `StoreCommonData` helper (the script's readable call
     /// surface), whose `OutputData` binding records the request; the adapter
     /// builds the schema-1 session snapshot and commits it with the shared
-    /// atomic storage write. Only the Game scene is savable: Boot/Title/Blocked
-    /// carry no game progress and fail by name.
+    /// atomic storage write. Only the Game scene is savable, and not while a
+    /// select menu waits (schema 1 carries no option rows or focus);
+    /// Boot/Title/Blocked carry no game progress and fail by name.
     pub fn save_session(&mut self, host: &mut dyn HostServices, slot: u32) -> anyhow::Result<()> {
         ensure!(
             matches!(self.scenes.scene(), Scene::Game),
             "Bishop rewritten save is taken in the Game scene only, not {:?}; the title scene \
              carries no game progress (SATD-bishop-save)",
             self.scenes.scene()
+        );
+        ensure!(
+            !self.machine.choice_wait(),
+            "Bishop rewritten save is refused while a script select menu waits: schema 1 carries \
+             no option rows or focus, so the restore would resume past the menu without a \
+             selection (SATD-bishop-save)"
         );
         let request = self
             .machine
@@ -219,6 +227,35 @@ impl BishopVm {
             }
         }
         Ok(())
+    }
+
+    /// One `Game` tick with the in-game save/load entry (07.2).
+    ///
+    /// The quick keys are consumed before the script sees the frame: `F5`
+    /// writes the live session to slot 0 through the same script helper and
+    /// rewritten store the title 读取 path uses, `F9` loads it. A failed write
+    /// or a corrupt slot is recorded on [`last_error`](Self::last_error) and
+    /// the session keeps running; the load path validates the whole envelope
+    /// before the machine changes, so a bad slot never clobbers live state.
+    fn tick_game(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        instruction_budget: u32,
+    ) -> crysirror_core::Result<VmYield> {
+        if input.buttons_pressed & IN_GAME_SAVE_KEY != 0 {
+            if let Err(error) = self.save_session(host, IN_GAME_SAVE_SLOT) {
+                self.error = Some(format!("in-game save: {error:#}"));
+            }
+            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+        }
+        if input.buttons_pressed & IN_GAME_LOAD_KEY != 0 {
+            if let Err(error) = self.load_session(host, IN_GAME_SAVE_SLOT) {
+                self.error = Some(format!("in-game load: {error:#}"));
+            }
+            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+        }
+        self.tick_machine(host, input, instruction_budget, true)
     }
 
     /// One machine tick: entry-body handoffs reach the scene manager; a VM
@@ -370,6 +407,13 @@ impl BishopVm {
     }
 }
 
+/// In-game quick save key (07.2): writes slot 0 in the Game scene.
+pub const IN_GAME_SAVE_KEY: u64 = buttons::F5;
+/// In-game quick load key (07.2): loads slot 0 in the Game scene.
+pub const IN_GAME_LOAD_KEY: u64 = buttons::F9;
+/// The slot the in-game quick keys use.
+pub const IN_GAME_SAVE_SLOT: u32 = 0;
+
 impl VmAdapter for BishopVm {
     fn engine_id(&self) -> &'static str {
         ENGINE_ID
@@ -400,10 +444,8 @@ impl VmAdapter for BishopVm {
         match self.scenes.scene() {
             Scene::Title => self.tick_title(host, input),
             Scene::Blocked { .. } => self.tick_blocked(host, input, instruction_budget),
-            Scene::Boot | Scene::Game => {
-                let game = matches!(self.scenes.scene(), Scene::Game);
-                self.tick_machine(host, input, instruction_budget, game)
-            }
+            Scene::Game => self.tick_game(host, input, instruction_budget),
+            Scene::Boot => self.tick_machine(host, input, instruction_budget, false),
         }
     }
 

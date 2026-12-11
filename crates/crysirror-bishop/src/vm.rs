@@ -1362,6 +1362,31 @@ impl Machine {
         Some(self.save_requests.remove(0))
     }
 
+    /// Records one `OutputData`/`InputData` call made through the native-call
+    /// seam ([`crate::system::call_native`]).
+    ///
+    /// The same slot contract the live binding applies (`save_slot_argument`):
+    /// the helper's caller-supplied stream handle is the slot, an integer or
+    /// decimal string `0..=26`, and the second argument (the script's data
+    /// table, recorded and not interpreted) must be present. A request recorded
+    /// before the session boots is refused by the adapter at the tick boundary,
+    /// exactly like one recorded by the script (`SATD-bishop-save`).
+    pub fn record_save_binding(&mut self, output: bool, args: &[Value]) -> Result<()> {
+        let name = if output { "OutputData" } else { "InputData" };
+        let slot = save_slot_argument(args.first())?;
+        ensure!(
+            args.get(1).is_some(),
+            "Bishop {name} expects the script's data table as its second argument; the rewritten \
+             save records the call and does not interpret the table (SATD-bishop-save)"
+        );
+        self.save_requests.push(if output {
+            SaveRequest::Output { slot }
+        } else {
+            SaveRequest::Input { slot }
+        });
+        Ok(())
+    }
+
     /// Installs one decoded `eyecatch_<object>.txt` timeline under its object
     /// name (`black`, `warning`, …), the key the `0x1E` name argument carries.
     ///

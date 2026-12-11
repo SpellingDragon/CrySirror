@@ -123,7 +123,11 @@ untouched.
 
 The title 读取 item is implemented: it lists the first slot, a second confirm
 restores the snapshot into the Game scene and removes the title layers, and a
-missing save is a named diagnostic. The script surface is `boot.lua`'s own
+missing save is a named diagnostic. The Game scene has an in-game entry too:
+`F5` saves and `F9` loads slot 0 through the same helper/store path; the keys
+are consumed before the script sees the frame, a failed write leaves the
+previous slot untouched and a corrupt slot is a named `last_error` diagnostic.
+The script surface is `boot.lua`'s own
 `StoreCommonData`/`RestoreCommonData` helpers: `OutputData`/`InputData` record
 one request and the adapter applies it at the tick boundary (slot = the helper's
 `_out`/`_in`, integer or decimal string; the data table is not interpreted).
@@ -187,8 +191,9 @@ it.
   title.
 - **The native denominator is static.** 638 native targets: 580 distinct `op
   0x60` immediate targets, 53 variable-operand records and 5 named host
-  entries. 3 are `Handled` (byte-verified complete contracts), 635 are `Open`
-  under ten SATD keys, none is `Partial`. The table comes from the unpacked
+  entries. 5 are `Handled` (the three byte-verified string contracts and the two
+  save bindings), 633 are `Open` under ten SATD keys, none is `Partial`. The
+  table comes from the unpacked
   image; the copy's licence self-check stops the emulated runtime before it
   reaches the `.bsa`/Lua stage, so no row is claimed from a run.
 - **Native targets are unbound.** A BSXScript record decodes its form and runs

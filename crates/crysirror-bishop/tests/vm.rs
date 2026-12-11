@@ -17,7 +17,7 @@
 //! tables; the 02.10d/02.10e anchors decode the bytecode program, execute its
 //! label markers and refuse every unproven opcode by name.
 
-use crysirror_bishop::adapter::BishopVm;
+use crysirror_bishop::adapter::{BishopVm, IN_GAME_LOAD_KEY, IN_GAME_SAVE_KEY};
 use crysirror_bishop::entry::{EntryKind, Scene, SceneManager};
 use crysirror_bishop::image::EyecatchTimeline;
 use crysirror_bishop::title_scene::{
@@ -8635,4 +8635,302 @@ fn bishop_rewritten_save_script_binding_maps_to_store() {
     );
     assert!(error.contains("slot argument is table"), "{error}");
     assert!(error.contains("SATD-bishop-save"), "{error}");
+}
+
+// ---- in-game save entry and playable Game arc (07.2/07.3) ------------------
+
+/// A synthetic program whose `main` loops a timer and a frame wait, so a
+/// session left in Game has a live state a quick save can capture and a hot
+/// load can replace: `prologue` writes `#time = 0` and jumps to `main`, which
+/// steps `#time`, stages the `0x27(0, 5)` operand pair and waits.
+fn in_game_save_pack() -> Vec<u8> {
+    let mut code = marker(0);
+    code.extend(operand(0x03, 1));
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let prologue = code.len();
+    code.extend(marker(2));
+    code.extend(mov18(3, 1, 0, 0)); // #time = 0
+    code.extend(operand(0x03, 3)); // goto main
+    let main = code.len();
+    code.extend(marker(3));
+    code.extend(unary12(0x1B, 3, 1, 1)); // #time += 1
+    code.extend(mov18(4, 1, 0, 0)); // arg1 = 0
+    code.extend(mov18(4, 2, 0, 5)); // arg2 = 5 frames
+    code.push(0x27);
+    code.extend(operand(0x03, 3)); // goto main
+    let labels = [
+        ("boot", 0x00),
+        ("title", title as u32),
+        ("prologue", prologue as u32),
+        ("main", main as u32),
+    ];
+    build_program_with_tables(
+        b"3.3",
+        &code,
+        &labels,
+        &["title"],
+        &["#day", "#time"],
+    )
+}
+
+/// Anchor (07.2): the Game scene has an in-game save/load entry. `F5` commits
+/// slot 0 through the script's own helper and the rewritten store without
+/// advancing the script; a fresh session in Game starts from its own state and
+/// `F9` replaces it with the saved one. Neither key reaches the script.
+#[test]
+fn bishop_in_game_save_keys_round_trip_the_session() {
+    let pack = in_game_save_pack();
+    let saves = Arc::new(Mutex::new(BTreeMap::new()));
+    let assets = save_assets(pack);
+    let mut host = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("开始 enters the game");
+    vm.step(&mut host, InputFrame::default(), 100_000)
+        .expect("prologue/main reach the 0x27 wait");
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert_eq!(
+        vm.machine().script_variable(1),
+        Some(ScriptValue::Integer(1)),
+        "the first main pass stepped #time"
+    );
+
+    // Three more passes: the tick keeps the timer live.
+    for _ in 0..3 {
+        host.now += 1_000;
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect("main keeps advancing");
+    }
+    let saved_time = vm.machine().script_variable(1);
+    assert_eq!(saved_time, Some(ScriptValue::Integer(4)));
+    let pc = vm.machine().pc();
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: IN_GAME_SAVE_KEY,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("F5 commits the slot");
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    assert_eq!(vm.machine().pc(), pc, "the save frame does not advance the script");
+    assert!(
+        saves.lock().unwrap().contains_key("bishop/rewrite/no000"),
+        "the in-game save wrote the adapter slot, not a native save/no### file"
+    );
+
+    // A second session enters Game from scratch and hot-loads the slot.
+    let mut host2 = FixtureHost::new_with_saves(&assets, saves.clone());
+    let mut vm2 = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm2, &mut host2);
+    vm2.step(
+        &mut host2,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("开始 enters the game");
+    vm2.step(&mut host2, InputFrame::default(), 100_000)
+        .expect("prologue/main reach the 0x27 wait");
+    assert_eq!(
+        vm2.machine().script_variable(1),
+        Some(ScriptValue::Integer(1)),
+        "the fresh session starts from its own prologue"
+    );
+    vm2.step(
+        &mut host2,
+        InputFrame {
+            buttons_pressed: IN_GAME_LOAD_KEY,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("F9 loads the slot in Game");
+    assert_eq!(vm2.scenes().scene(), &Scene::Game);
+    assert_eq!(vm2.machine().script_variable(1), saved_time);
+    assert_eq!(vm2.machine().pc(), pc);
+    assert!(vm2.last_error().is_none(), "{:?}", vm2.last_error());
+
+    // A truncated/corrupt slot is refused in-game and leaves the loaded
+    // session live: the load validates the envelope before any state changes.
+    let mut truncated = saves
+        .lock()
+        .unwrap()
+        .get("bishop/rewrite/no000")
+        .cloned()
+        .expect("the slot exists");
+    truncated.truncate(10);
+    saves
+        .lock()
+        .unwrap()
+        .insert("bishop/rewrite/no000".to_owned(), truncated);
+    vm2.step(
+        &mut host2,
+        InputFrame {
+            buttons_pressed: IN_GAME_LOAD_KEY,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("a corrupt in-game load keeps the session alive");
+    assert_eq!(vm2.scenes().scene(), &Scene::Game);
+    assert_eq!(vm2.machine().script_variable(1), saved_time);
+    assert_eq!(vm2.machine().pc(), pc);
+    let error = vm2
+        .last_error()
+        .expect("the corrupt slot is a visible named diagnostic")
+        .to_owned();
+    assert!(error.contains("envelope"), "{error}");
+    assert!(error.contains("SATD-bishop-save"), "{error}");
+}
+
+/// A synthetic playable arc: `main` displays a line, steps the timer, compares
+/// it and calls `morning` on the first pass; `morning` displays two more lines
+/// and returns into the loop. Every opcode on the path is a Game-scene
+/// operator (0x1d, 0x1b, 0x11, 0x06, 0x09, 0x0a, 0x03) and no label is
+/// re-entered through a fresh entry, so a multi-scene advance must not stop.
+fn playable_arc_pack() -> Vec<u8> {
+    let mut code = marker(0);
+    code.extend(operand(0x03, 1));
+    let title = code.len();
+    code.extend(marker(1));
+    code.extend(mov18(4, 1, 1, 0));
+    code.push(0x37);
+    let prologue = code.len();
+    code.extend(marker(2));
+    code.extend(mov18(3, 0, 0, 1)); // #day = 1
+    code.extend(mov18(3, 1, 0, 0)); // #time = 0
+    code.extend(operand(0x03, 3)); // goto main
+    let main = code.len();
+    code.extend(marker(3));
+    code.extend(message_line(0));
+    code.extend(unary12(0x1B, 3, 1, 1)); // #time += 1
+    code.extend(compare18(0x11, 1, 1)); // #time == 1
+    let branch = code.len();
+    code.extend([0x06, 0, 0, 0, 0]); // false jump over the call
+    code.extend(operand(0x09, 4)); // call morning
+    let skip = code.len();
+    code.extend(operand(0x03, 3)); // goto main
+    let morning = code.len();
+    code.extend(marker(4));
+    code.extend(message_line(1));
+    code.extend(message_line_with_speaker(2, 1));
+    code.push(0x0A);
+    code[branch + 1..branch + 5].copy_from_slice(&(skip as u32).to_le_bytes());
+    let labels = [
+        ("boot", 0x00),
+        ("title", title as u32),
+        ("prologue", prologue as u32),
+        ("main", main as u32),
+        ("morning", morning as u32),
+    ];
+    build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["title", "ナナコ"],
+        &["#day", "#time"],
+        &["最初の行です。", "二番目の行です。", "三番目の行です。"],
+    )
+}
+
+/// Anchor (07.3): advancing Game scenes across the playable BSXScript 3.3
+/// opcodes and the script-variable store never yields the `Blocked` stop. The
+/// flow crosses `main` -> `morning` -> `main`, the timer and the comparison
+/// run, the three lines reach the text surface, and the scene stays `Game`
+/// with no recorded failure.
+#[test]
+fn bishop_game_scenes_advance_without_a_blocked_stop() {
+    let pack = playable_arc_pack();
+    let assets = save_assets(pack);
+    let mut host = FixtureHost::new(&assets);
+    let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+    boot_to_title(&mut vm, &mut host);
+    vm.step(
+        &mut host,
+        InputFrame {
+            buttons_pressed: buttons::ENTER,
+            ..Default::default()
+        },
+        100,
+    )
+    .expect("开始 enters the Game scene");
+    // The declared text start sits on `main`'s first 0x1d; the tick that
+    // opens it also displays the line.
+    assert_eq!(vm.scenes().scene(), &Scene::Game);
+    let mut messages = Vec::new();
+    let mut last_pc = None;
+    let mut labels = BTreeSet::new();
+    for _ in 0..40 {
+        if vm
+            .machine()
+            .script_variable(1)
+            .is_some_and(|value| matches!(value, ScriptValue::Integer(n) if n >= 2))
+            && messages.len() >= 3
+        {
+            break;
+        }
+        let input = if vm.machine().message_wait() {
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            }
+        } else {
+            InputFrame::default()
+        };
+        vm.step(&mut host, input, 100)
+            .expect("the Game tick runs; a stop would become Blocked instead");
+        host.now += 16;
+        if let Some(label) = vm.machine().current_label() {
+            labels.insert(label);
+        }
+        if let Some(line) = vm.machine().message() {
+            if last_pc != Some(line.pc) {
+                last_pc = Some(line.pc);
+                messages.push((line.index, line.text.clone()));
+            }
+        }
+        assert_eq!(
+            vm.scenes().scene(),
+            &Scene::Game,
+            "a routine playable opcode must not become a Blocked stop"
+        );
+    }
+    let program = vm.machine().program().expect("the program is loaded");
+    let main = program.label_named("main").expect("main").id;
+    let morning = program.label_named("morning").expect("morning").id;
+    assert!(
+        labels.contains(&main) && labels.contains(&morning),
+        "the flow crossed both labels: {labels:?}"
+    );
+    assert!(
+        messages.iter().any(|(index, _)| *index == 0)
+            && messages.iter().any(|(index, _)| *index == 1)
+            && messages.iter().any(|(index, _)| *index == 2),
+        "the three playable lines reached the text surface: {messages:?}"
+    );
+    let notes = vm.machine().execution_notes();
+    assert!(
+        notes.iter().any(|note| note.contains("timer advance")),
+        "the 0x1b step ran under the Game policy: {notes:?}"
+    );
+    assert!(
+        notes.iter().any(|note| note.contains("comparison 0x11")),
+        "the comparison ran under the Game policy: {notes:?}"
+    );
+    assert!(vm.last_error().is_none(), "{:?}", vm.last_error());
 }
