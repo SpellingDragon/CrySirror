@@ -22,7 +22,7 @@ use crysirror_srpgstudio::crypto::{derive_data_schedule, record_material};
 use crysirror_srpgstudio::event::{self, Cycle, DataSection, MOVE_CONTINUE, MOVE_END, MOVE_SELECT, Phase};
 use crysirror_srpgstudio::host_api::{
     self, DOCUMENTED_UNCHECKED, EvidenceClass, HOOKS, Hook, ROOT_MEMBERS, ResultClass, RootMember,
-    SATD_DENOMINATOR, SATD_HOOK_SAVE, SATD_ROOT_OPEN, Status, Variant, call_hook, call_root,
+    SATD_DENOMINATOR, SATD_ROOT_OPEN, Status, Variant, call_hook, call_root,
 };
 use crysirror_srpgstudio::project::{
     EXTENSION_FIRST_OFFSET, EXTENSION_WORD_COUNT, ProjectConfig, UserExtension,
@@ -342,7 +342,6 @@ fn srpg_open_api_is_registered_in_satd() {
     // parameters carry one: no row may stand on an unregistered gap.
     assert!(SATD.contains(SATD_DENOMINATOR));
     assert!(SATD.contains(SATD_ROOT_OPEN));
-    assert!(SATD.contains(SATD_HOOK_SAVE));
     assert!(SATD.contains(event::SATD_EVENT_PARAMS));
     for command in event::EVENT_COMMANDS {
         assert!(
@@ -486,12 +485,17 @@ fn srpg_hook_call_enforces_declared_parameter_count() {
     assert!(message.contains("item"), "{message}");
 
     let message = call_hook("Save", &[], &mut |_, _| {
-        panic!("an undeclared hook must not reach the script host")
+        panic!("a missing path must not reach the script host")
     })
-    .expect_err("ScriptCall_Save declares no shape")
+    .expect_err("ScriptCall_Save carries the path 0x416DF0 built")
     .to_string();
     assert!(message.contains("ScriptCall_Save"), "{message}");
-    assert!(message.contains(SATD_HOOK_SAVE), "{message}");
+    assert!(message.contains("path"), "{message}");
+
+    call_hook("Save", &[Variant::Text("save00.sav".into())], &mut |_, _| {
+        Ok(Variant::Undefined)
+    })
+    .expect("ScriptCall_Save takes one path");
 
     let message = call_hook("NotAHook", &[], &mut |_, _| Ok(Variant::Undefined))
         .expect_err("an unlisted hook has no row")

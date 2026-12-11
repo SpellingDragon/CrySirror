@@ -39,7 +39,8 @@ pub(crate) use boa_engine::{JsString, JsValue};
 /// The interpreter context, re-exported under a port-side name so the adapter
 /// can pass it to [`event_command_object`] without naming the engine crate.
 pub(crate) use boa_engine::Context as ScriptContext;
-use crysirror_core::service::HostServices;
+use crysirror_core::{service::HostServices, state::ClientId};
+use serde_json::Value;
 
 use crate::archive::sdts::{Store, read_record};
 use crate::class_list::SATD_CLASS_LIST;
@@ -443,6 +444,12 @@ impl Js {
         let result = self.ctx.eval(Source::from_bytes(text.as_bytes()));
         let _ = self.ctx.run_jobs();
         result.map_err(|error| anyhow!("srpg: eval: {error}"))
+    }
+
+    /// One JSON value as a script value (the loaded save's custom object).
+    pub fn json_value(&mut self, value: &serde_json::Value) -> Result<JsValue> {
+        JsValue::from_json(value, &mut self.ctx)
+            .map_err(|error| anyhow!("srpg: a JSON value does not convert: {error}"))
     }
 
     /// One script value as text (`String(value)`), for callers that want a name
@@ -1671,7 +1678,7 @@ fn empty_list_data(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> Js
 /// [`game_session`] publishes the installed record. The one retail call site
 /// (`singleton\singleton-wrapper.js:60`) uses the manager in the same
 /// expression that fetches it, so the snapshot is the value the handler reads.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct SaveGate {
     /// The base scene record's type (`[0x502FB4]+0x56FB8`, `root.getBaseScene`).
     pub base_scene: i32,
@@ -1680,179 +1687,813 @@ pub struct SaveGate {
     /// `0x44BBD9`: `1` when the key is missing or `0`, `0` when it is
     /// non-zero, and the setter proceeds only when it is `0`.
     pub restart_on_error: bool,
+    /// The installed map's facts (`[0x502FB4]+0x264`), recorded in a slot so
+    /// the save screen can name and size the map after a restart. `None`
+    /// before `SceneController.newGame` installs one.
+    pub map: Option<crate::save::SaveMap>,
 }
 
 /// `root.getLoadSaveManager()`: the `IScriptLoadSaveManager` object.
 ///
 /// The interface declares fourteen members at vtable indices 7..20 of the
-/// object `[0x5032F4]` (vtable `0x4DE398`); thirteen of them are file or
-/// session operations on the save folder, and only one is on the flow this
-/// port runs: `setTemporaryInterruptionData` (`0x446A30`, member 18), the
-/// in-memory checkpoint `RetryControl.register` takes at the end of the
-/// battle-setup entry.
+/// object `[0x5032F4]` (vtable `0x4DE398`): twelve file or interruption
+/// operations on the save folder, `getSaveFileCount`, and
+/// `setTemporaryInterruptionData`.
 ///
-/// That member answers now. Its gate is the scene type (`3`/`4`/`6` or
-/// `[0x14, 0xC350]`, `0x446A40..0x446A5D`) and the restart switch
-/// (`0x446A5D..0x446A66`); when both pass it serializes with the same writer
-/// `saveFile` uses and stores the bytes at `[0x502FB4]+0x2C8`/`+0x2CC`. The
-/// port serializes the three body fields it holds and stores them in
-/// [`crate::save`]'s session cells; the fields it cannot carry are named there.
+/// The file members use the native envelope and the port's record
+/// ([`crate::save`]): `0x41A5A0`'s `save%02d.sav`/`interruption.sav` names on
+/// the client's Save mount, `0x416DF0`'s writer (including the
+/// `ScriptCall_Save(path)` call it dispatches before serializing), `0x496D00`'s
+/// whole-file read and `0x4171C0`'s restore. `getSaveFileInfo` answers the
+/// object the save screen reads for every slot below
+/// `DefineControl.getMaxSaveFileCount()`: `0x41A100`'s scan caches the decoded
+/// records, and a missing or corrupt file answers the zeroed record.
 ///
-/// The other thirteen members keep their named refusal: the port writes no
-/// save file, and every one of them needs the file envelope (`0x41A5A0` path
-/// builder, `0x416DF0` writer, `0x496D00` whole-file reader) plus the body
-/// layers `crate::save` does not decode (`SATD-srpgstudio-save-format`).
-pub fn load_save_manager(ctx: &mut Context, gate: SaveGate) -> Result<JsValue> {
+/// `setTemporaryInterruptionData` (`0x446A30`, member 18) keeps its scene gate
+/// (`3`/`4`/`6` or `[0x14, 0xC350]`, `0x446A40..0x446A5D`) and restart switch
+/// (`0x446A5D..0x446A66`), and stores the same record in
+/// `[0x502FB4]+0x2C8`/`+0x2CC`.
+pub fn load_save_manager(
+    ctx: &mut Context,
+    client: ClientId,
+    gate: SaveGate,
+) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    // `getSaveFileCount` (`0x446890`) answers `[[0x502FB4]+0x56F94]+8`, the
-    // cached scan's count. The port never scans the save folder, so the cached
-    // record table is empty — the value a launch that read no file holds.
-    let count = FunctionObjectBuilder::new(
-        ctx.realm(),
-        NativeFunction::from_copy_closure_with_captures(
-            |_this, _args, value, _ctx| Ok(count_clone(value)),
-            JsValue::from(0.0),
-        ),
-    )
-    .name(JsString::from("getSaveFileCount"))
-    .length(0)
-    .build();
-    object
-        .set(JsString::from("getSaveFileCount"), count, false, ctx)
-        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.getSaveFileCount: {error}"))?;
-    let gate = gate_values(ctx, gate)?;
-    let checkpoint = FunctionObjectBuilder::new(
-        ctx.realm(),
-        NativeFunction::from_copy_closure_with_captures(
-            set_temporary_interruption_data,
-            JsValue::from(gate),
-        ),
-    )
-    .name(JsString::from("setTemporaryInterruptionData"))
-    .length(3)
-    .build();
-    object
-        .set(
-            JsString::from("setTemporaryInterruptionData"),
-            checkpoint,
-            false,
-            ctx,
-        )
-        .map_err(|error| {
-            anyhow!("srpgstudio: LoadSaveManager.setTemporaryInterruptionData: {error}")
-        })?;
-    // `isInterruptionFileLoadable` (`0x446BD0`) asks the save folder whether
-    // `interruption.sav` exists; the port never reads that folder, so the
-    // answer would be a zeroed scan rather than the folder's state.
-    for (name, reason) in SAVE_MANAGER_OPEN_MEMBERS {
-        let method = FunctionObjectBuilder::new(
-            ctx.realm(),
-            NativeFunction::from_copy_closure_with_captures(
-                move |_this, _args, name, _ctx| {
-                    let name = name
-                        .to_string(_ctx)
-                        .map_err(|error| js_err(format!("LoadSaveManager: {error}")))?;
-                    Err(js_err(format!(
-                        "srpgstudio: LoadSaveManager.{} is Open ({}); {reason}",
-                        name.to_std_string_escaped(),
-                        crate::save::SATD_SAVE_FORMAT,
-                    )))
-                },
-                JsValue::from(JsString::from(name)),
-            ),
-        )
-        .name(JsString::from(name))
-        .length(1)
-        .build();
-        object
-            .set(JsString::from(name), method, false, ctx)
-            .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.{name}: {error}"))?;
-    }
+    let gate = gate_values(ctx, client, &gate)?;
+    manager_method(
+        &object,
+        ctx,
+        "getSaveFileCount",
+        0,
+        manager_get_save_file_count,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "getSaveFileInfo",
+        1,
+        manager_get_save_file_info,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "saveFile",
+        4,
+        manager_save_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "loadFile",
+        1,
+        manager_load_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "copyFile",
+        2,
+        manager_copy_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "deleteFile",
+        1,
+        manager_delete_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "saveInterruptionFile",
+        3,
+        manager_save_interruption_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "loadInterruptionFile",
+        0,
+        manager_load_interruption_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "deleteInterruptionFile",
+        0,
+        manager_delete_interruption_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "isInterruptionFileLoadable",
+        0,
+        manager_is_interruption_file_loadable,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "getInterruptionFileInfo",
+        0,
+        manager_get_interruption_file_info,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "setTemporaryInterruptionData",
+        3,
+        set_temporary_interruption_data,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "syncSaveFile",
+        0,
+        manager_sync_save_file,
+        gate.clone(),
+    )?;
+    manager_method(
+        &object,
+        ctx,
+        "syncInterruptionFile",
+        0,
+        manager_sync_interruption_file,
+        gate,
+    )?;
     Ok(declared_object(object, load_save_manager_get, ctx))
 }
 
-/// The gate as the two numbers the member closure carries, in one object
-/// (Boa's native closures take a single traced capture).
-fn gate_values(ctx: &mut Context, gate: SaveGate) -> Result<JsValue> {
+/// Install one manager member as a native function carrying the gate object.
+fn manager_method(
+    object: &JsObject,
+    ctx: &mut Context,
+    name: &str,
+    length: usize,
+    function: fn(&JsValue, &[JsValue], &JsValue, &mut Context) -> JsResult<JsValue>,
+    capture: JsValue,
+) -> Result<()> {
+    let method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(function, capture),
+    )
+    .name(JsString::from(name))
+    .length(length)
+    .build();
+    object
+        .set(JsString::from(name), method, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager.{name}: {error}"))?;
+    Ok(())
+}
+
+/// The gate and the client id the member closures carry, in one object (Boa's
+/// native closures take a single traced capture).
+fn gate_values(ctx: &mut Context, client: ClientId, gate: &SaveGate) -> Result<JsValue> {
     let values = JsObject::with_object_proto(ctx.intrinsics());
-    values
-        .set(
-            JsString::from("scene"),
-            JsValue::from(gate.base_scene),
-            false,
-            ctx,
-        )
-        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager gate.scene: {error}"))?;
-    values
-        .set(
-            JsString::from("restart"),
-            JsValue::from(gate.restart_on_error),
-            false,
-            ctx,
-        )
-        .map_err(|error| anyhow!("srpgstudio: LoadSaveManager gate.restart: {error}"))?;
+    let set = |values: &JsObject, name: &str, value: JsValue, ctx: &mut Context| {
+        values
+            .set(JsString::from(name), value, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: LoadSaveManager gate.{name}: {error}"))
+    };
+    set(&values, "client", JsValue::from(f64::from(client.0)), ctx)?;
+    set(
+        &values,
+        "scene",
+        JsValue::from(gate.base_scene),
+        ctx,
+    )?;
+    set(
+        &values,
+        "restart",
+        JsValue::from(gate.restart_on_error),
+        ctx,
+    )?;
+    let map = match &gate.map {
+        Some(map) => {
+            let object = JsObject::with_object_proto(ctx.intrinsics());
+            set(&object, "id", JsValue::from(f64::from(map.id)), ctx)?;
+            set(
+                &object,
+                "name",
+                JsValue::from(JsString::from(map.name.clone())),
+                ctx,
+            )?;
+            set(
+                &object,
+                "width",
+                JsValue::from(f64::from(map.width)),
+                ctx,
+            )?;
+            set(
+                &object,
+                "height",
+                JsValue::from(f64::from(map.height)),
+                ctx,
+            )?;
+            set(
+                &object,
+                "chapter",
+                JsValue::from(f64::from(map.chapter)),
+                ctx,
+            )?;
+            set(
+                &object,
+                "map_type",
+                JsValue::from(f64::from(map.map_type)),
+                ctx,
+            )?;
+            JsValue::from(object)
+        }
+        None => JsValue::null(),
+    };
+    set(&values, "map", map, ctx)?;
     Ok(values.into())
 }
 
-/// The twelve `IScriptLoadSaveManager` members that stay open, with the step
-/// their handler needs.
-///
-/// Each name is a vtable row of the object at `[0x5032F4`] (see
-/// `docs/native-api/srpgstudio.md`); the string is the reason, so the refusal
-/// carries the handler's first missing service rather than "not implemented".
-const SAVE_MANAGER_OPEN_MEMBERS: [(&str, &str); 12] = [
-    (
-        "saveFile",
-        "0x446780 builds the slot path through 0x41A5A0 and writes 0x416EC0's stream with \
-         0x496C80/0x496DC0",
-    ),
-    (
-        "loadFile",
-        "0x446820 opens the slot path through 0x496D00 and parses it with 0x4171C0",
-    ),
-    (
-        "getSaveFileInfo",
-        "0x4468B0 reads the cached record table at [[0x502FB4]+0x56F94]+0x2C+index*0x28, which \
-         only the folder scan 0x41A100 fills",
-    ),
-    (
-        "copyFile",
-        "0x4468E0 copies two slot paths with CopyFileW (0x4C512C) and rescans",
-    ),
-    (
-        "deleteFile",
-        "0x446950 deletes the slot path with DeleteFileW (0x4C51E8) and rescans",
-    ),
-    (
-        "saveInterruptionFile",
-        "0x4469B0 writes `interruption.sav` through 0x416DF0",
-    ),
-    (
-        "loadInterruptionFile",
-        "0x446B30 reads `interruption.sav` through 0x496D00 and 0x4171C0",
-    ),
-    (
-        "deleteInterruptionFile",
-        "0x446B90 deletes `interruption.sav` with DeleteFileW (0x4C51E8)",
-    ),
-    (
-        "isInterruptionFileLoadable",
-        "0x446BD0 asks the save folder for `interruption.sav` through 0x41A670/GetFileAttributesW \
-         (0x4C523C), which needs the folder scan the port does not run",
-    ),
-    (
-        "getInterruptionFileInfo",
-        "0x446C20 answers the cached `interruption.sav` record at [[0x502FB4]+0x56F94]+0",
-    ),
-    (
-        "syncSaveFile",
-        "0x41A100 rescans `save%02d.sav` for slots 0..N and rebuilds the cached record table",
-    ),
-    (
-        "syncInterruptionFile",
-        "0x41A220 refreshes the cached `interruption.sav` record",
-    ),
-];
+fn gate_object<'a>(gate: &'a JsValue, method: &str) -> JsResult<&'a JsObject> {
+    gate.as_object()
+        .ok_or_else(|| js_err(format!("srpgstudio: {method} gate is not an object")))
+}
+
+fn gate_client(gate: &JsValue, method: &str, ctx: &mut Context) -> JsResult<ClientId> {
+    let number = gate_object(gate, method)?
+        .get(JsString::from("client"), ctx)?
+        .to_number(ctx)?;
+    Ok(ClientId(number as u32))
+}
+
+fn gate_i32(gate: &JsValue, key: &str, method: &str, ctx: &mut Context) -> JsResult<i32> {
+    let number = gate_object(gate, method)?
+        .get(JsString::from(key), ctx)?
+        .to_number(ctx)?;
+    Ok(number as i32)
+}
+
+fn gate_map(gate: &JsValue, method: &str, ctx: &mut Context) -> JsResult<Option<crate::save::SaveMap>> {
+    let value = gate_object(gate, method)?.get(JsString::from("map"), ctx)?;
+    if value.is_null() || value.is_undefined() {
+        return Ok(None);
+    }
+    let map = value
+        .as_object()
+        .ok_or_else(|| js_err(format!("srpgstudio: {method} gate.map is not an object")))?;
+    let number = |name: &str, ctx: &mut Context| -> JsResult<u32> {
+        Ok(map.get(JsString::from(name), ctx)?.to_number(ctx)? as u32)
+    };
+    let name = map
+        .get(JsString::from("name"), ctx)?
+        .to_string(ctx)?
+        .to_std_string_escaped();
+    Ok(Some(crate::save::SaveMap {
+        id: number("id", ctx)?,
+        name,
+        width: number("width", ctx)?,
+        height: number("height", ctx)?,
+        chapter: number("chapter", ctx)?,
+        map_type: number("map_type", ctx)?,
+    }))
+}
+
+/// One argument as JSON, with `undefined` and unserialisable values read as
+/// `null`. The save screen's custom object is plain data.
+fn json_arg(args: &[JsValue], index: usize, ctx: &mut Context) -> Value {
+    args.get(index)
+        .and_then(|value| value.to_json(ctx).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn json_object(value: Value) -> Value {
+    if value.is_object() {
+        value
+    } else {
+        Value::Object(Default::default())
+    }
+}
+
+fn meta_value(ctx: &mut Context, key: &str) -> Option<JsValue> {
+    let value = ctx
+        .global_object()
+        .get(JsString::from("__p2a_metaSession"), ctx)
+        .ok()?;
+    let object = value.as_object()?;
+    object.get(JsString::from(key), ctx).ok()
+}
+
+fn meta_json(ctx: &mut Context, key: &str) -> Value {
+    meta_value(ctx, key)
+        .and_then(|value| value.to_json(ctx).ok())
+        .unwrap_or(Value::Null)
+}
+
+fn meta_i64(ctx: &mut Context, key: &str) -> i64 {
+    meta_value(ctx, key)
+        .and_then(|value| value.to_number(ctx).ok())
+        .map_or(0, |number| number as i64)
+}
+
+/// Build the record `saveFile`/`saveInterruptionFile`/the setter writes.
+fn state_from_gate(
+    gate: &JsValue,
+    method: &str,
+    step: i32,
+    map_id: i32,
+    custom: Value,
+    ctx: &mut Context,
+) -> JsResult<crate::save::SaveState> {
+    let map_id = u32::try_from(map_id).map_err(|_| {
+        js_err(format!(
+            "srpgstudio: {method} map id {map_id} is negative"
+        ))
+    })?;
+    let map = if map_id == 0 {
+        None
+    } else {
+        Some(match gate_map(gate, method, ctx)? {
+            Some(map) if map.id == map_id => map,
+            _ => crate::save::SaveMap {
+                id: map_id,
+                name: String::new(),
+                width: 0,
+                height: 0,
+                chapter: 0,
+                map_type: 0,
+            },
+        })
+    };
+    Ok(crate::save::SaveState {
+        schema: crate::save::RECORD_SCHEMA,
+        map,
+        scene: step as u32,
+        elapsed_ms: crate::save::elapsed_ms(),
+        difficulty: json_object(meta_json(ctx, "_difficulty")),
+        gold: meta_i64(ctx, "_gold"),
+        bonus: meta_i64(ctx, "_bonus"),
+        turn_count: 0,
+        custom: json_object(custom),
+        variables: json_object(meta_json(ctx, "_variables")),
+        switches: json_object(meta_json(ctx, "_switches")),
+        environment: json_object(meta_json(ctx, "_environment")),
+        units: Vec::new(),
+        party: Vec::new(),
+    })
+}
+
+/// Run one save operation against the lent host.
+fn save_host<T>(
+    method: &str,
+    operation: impl FnOnce(&mut dyn HostServices) -> Result<T>,
+) -> JsResult<T> {
+    match with_lent_host(operation) {
+        Some(result) => result.map_err(|error| {
+            js_err(format!("srpgstudio: {method}: {error:#}"))
+        }),
+        None => Err(js_err(format!(
+            "srpgstudio: {method} needs a lent host; evaluate through Js::host(host)"
+        ))),
+    }
+}
+
+/// `0x416DF0` calls the script global `ScriptCall_Save(path)` before it
+/// serializes. The call site passes one argument, the path it built
+/// (`lea ecx,[ebp-4]` at `0x416E0F` with the name written into the same slot),
+/// and ignores the result; a missing hook is the empty body the engine treats
+/// as nothing to do.
+fn call_script_call_save(ctx: &mut Context, path: &str) -> JsResult<()> {
+    let value = ctx
+        .global_object()
+        .get(JsString::from("ScriptCall_Save"), ctx)?;
+    if value.is_undefined() {
+        return Ok(());
+    }
+    let function = value.as_object().ok_or_else(|| {
+        js_err("srpgstudio: ScriptCall_Save is not a function".to_string())
+    })?;
+    function.call(
+        &JsValue::undefined(),
+        &[JsValue::from(JsString::from(path))],
+        ctx,
+    )?;
+    Ok(())
+}
+
+/// Restore the script-side state a record carries. The map and scene install is
+/// queued for the adapter's next frame boundary, because the save member runs
+/// inside a script call and `changeScene` re-enters the script host.
+fn restore_state(
+    ctx: &mut Context,
+    state: crate::save::SaveState,
+) -> JsResult<()> {
+    crate::save::set_elapsed(state.elapsed_ms);
+    if let Some(meta) = {
+        let value = ctx
+            .global_object()
+            .get(JsString::from("__p2a_metaSession"), ctx)?;
+        value.as_object().cloned()
+    } {
+        let set_json = |meta: &JsObject, key: &str, value: &Value, ctx: &mut Context| -> JsResult<()> {
+            let value = JsValue::from_json(value, ctx)
+                .map_err(|error| js_err(format!("srpgstudio: MetaSession.{key}: {error}")))?;
+            meta.set(JsString::from(key), value, false, ctx)
+                .map_err(|error| js_err(format!("srpgstudio: MetaSession.{key}: {error}")))?;
+            Ok(())
+        };
+        meta.set(
+            JsString::from("_gold"),
+            JsValue::from(state.gold as f64),
+            false,
+            ctx,
+        )
+        .map_err(|error| js_err(format!("srpgstudio: MetaSession._gold: {error}")))?;
+        meta.set(
+            JsString::from("_bonus"),
+            JsValue::from(state.bonus as f64),
+            false,
+            ctx,
+        )
+        .map_err(|error| js_err(format!("srpgstudio: MetaSession._bonus: {error}")))?;
+        set_json(&meta, "_difficulty", &state.difficulty, ctx)?;
+        set_json(&meta, "_variables", &state.variables, ctx)?;
+        set_json(&meta, "_switches", &state.switches, ctx)?;
+        set_json(&meta, "_environment", &state.environment, ctx)?;
+    }
+    crate::save::request_restore(state);
+    Ok(())
+}
+
+/// One constant-answer method for the save-info objects below.
+fn save_constant_method(ctx: &mut Context, name: &str, value: JsValue) -> JsValue {
+    FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, _args, value, _ctx| Ok(value.clone()),
+            value,
+        ),
+    )
+    .name(JsString::from(name))
+    .length(0)
+    .build()
+    .into()
+}
+
+fn map_info_object(
+    map: &crate::save::SaveMap,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let methods: [(&str, JsValue); 6] = [
+        ("getId", JsValue::from(f64::from(map.id))),
+        ("getName", JsValue::from(JsString::from(map.name.clone()))),
+        ("getMapWidth", JsValue::from(f64::from(map.width))),
+        ("getMapHeight", JsValue::from(f64::from(map.height))),
+        ("getChapterNumber", JsValue::from(f64::from(map.chapter))),
+        ("getMapType", JsValue::from(f64::from(map.map_type))),
+    ];
+    for (name, value) in methods {
+        let method = save_constant_method(ctx, name, value);
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: SaveFileInfo.{name}: {error}")))?;
+    }
+    Ok(object.into())
+}
+
+/// `getDifficulty()`'s object: the carried JSON plus the icon accessor the save
+/// screen's `_drawDifficulty` calls. The port's difficulty list is empty, so
+/// the icon handle is null (the renderer's null-image arm draws nothing).
+fn difficulty_info_object(value: &Value, ctx: &mut Context) -> JsResult<JsValue> {
+    let object = if value.is_object() {
+        match JsValue::from_json(value, ctx) {
+            Ok(value) if value.is_object() => value
+                .as_object()
+                .cloned()
+                .unwrap_or_else(|| JsObject::with_object_proto(ctx.intrinsics())),
+            _ => JsObject::with_object_proto(ctx.intrinsics()),
+        }
+    } else {
+        JsObject::with_object_proto(ctx.intrinsics())
+    };
+    let icon = save_constant_method(ctx, "getIconResourceHandle", JsValue::null());
+    object
+        .set(JsString::from("getIconResourceHandle"), icon, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: SaveFileInfo.getDifficulty: {error}")))?;
+    let id = value
+        .get("id")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as f64;
+    let get_id = save_constant_method(ctx, "getId", JsValue::from(id));
+    object
+        .set(JsString::from("getId"), get_id, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: SaveFileInfo.getDifficulty: {error}")))?;
+    Ok(object.into())
+}
+
+/// The object `getSaveFileInfo`/`getInterruptionFileInfo` answer.
+fn save_file_info_object(
+    info: &crate::save::SaveFileInfo,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let set = |name: &str, value: JsValue, ctx: &mut Context| -> Result<()> {
+        object
+            .set(JsString::from(name), value, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: SaveFileInfo.{name}: {error}"))?;
+        Ok(())
+    };
+    let complete = save_constant_method(ctx, "isCompleteFile", JsValue::from(info.complete));
+    set("isCompleteFile", complete, ctx)?;
+    let scene = save_constant_method(
+        ctx,
+        "getSceneType",
+        JsValue::from(f64::from(info.scene)),
+    );
+    set("getSceneType", scene, ctx)?;
+    let turn = save_constant_method(
+        ctx,
+        "getTurnCount",
+        JsValue::from(f64::from(info.turn_count)),
+    );
+    set("getTurnCount", turn, ctx)?;
+    let play = save_constant_method(
+        ctx,
+        "getPlayTime",
+        JsValue::from(f64::from(info.play_time_seconds)),
+    );
+    set("getPlayTime", play, ctx)?;
+    let map = match &info.map {
+        Some(map) => map_info_object(map, ctx)
+            .map_err(|error| anyhow!("srpgstudio: SaveFileInfo.getMapInfo: {error}"))?,
+        None => JsValue::null(),
+    };
+    let map_method = save_constant_method(ctx, "getMapInfo", map);
+    set("getMapInfo", map_method, ctx)?;
+    let difficulty = difficulty_info_object(&info.difficulty, ctx)
+        .map_err(|error| anyhow!("srpgstudio: SaveFileInfo.getDifficulty: {error}"))?;
+    let difficulty_method = save_constant_method(ctx, "getDifficulty", difficulty);
+    set("getDifficulty", difficulty_method, ctx)?;
+    let custom = if info.custom.is_object() {
+        JsValue::from_json(&info.custom, ctx).unwrap_or_else(|_| {
+            JsValue::from(JsObject::with_object_proto(ctx.intrinsics()))
+        })
+    } else {
+        JsValue::from(JsObject::with_object_proto(ctx.intrinsics()))
+    };
+    set("custom", custom, ctx)?;
+    Ok(object.into())
+}
+
+fn manager_index(
+    args: &[JsValue],
+    method: &str,
+    ctx: &mut Context,
+) -> JsResult<u32> {
+    let index = js_int_arg(args, 0, method, ctx)?;
+    if !(0..crate::save::SLOT_COUNT as i32).contains(&index) {
+        return Err(js_err(format!(
+            "srpgstudio: {method} slot {index} is outside 0..{}",
+            crate::save::SLOT_COUNT - 1
+        )));
+    }
+    Ok(index as u32)
+}
+
+fn manager_get_save_file_count(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.getSaveFileCount";
+    let client = gate_client(gate, METHOD, ctx)?;
+    let count = save_host(METHOD, |host| crate::save::slot_count(host, client))?;
+    Ok(JsValue::from(count as f64))
+}
+
+fn manager_get_save_file_info(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.getSaveFileInfo";
+    let index = manager_index(args, METHOD, ctx)?;
+    let client = gate_client(gate, METHOD, ctx)?;
+    let info = save_host(METHOD, |host| crate::save::slot_info(host, client, index))?;
+    save_file_info_object(&info, ctx).map_err(js_anyhow)
+}
+
+fn manager_save_file(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.saveFile";
+    let base_scene = gate_i32(gate, "scene", METHOD, ctx)?;
+    if !crate::save::savable_file_scene(base_scene) {
+        // `0x4467C4 ja 0x446800`: not a savable scene, the handler returns
+        // without writing a file.
+        return Ok(JsValue::undefined());
+    }
+    let index = manager_index(args, METHOD, ctx)?;
+    let step = js_int_arg(args, 1, METHOD, ctx)?;
+    let map_id = js_int_arg(args, 2, METHOD, ctx)?;
+    let client = gate_client(gate, METHOD, ctx)?;
+    let custom = json_arg(args, 3, ctx);
+    let state = state_from_gate(gate, METHOD, step, map_id, custom, ctx)?;
+    let now = save_host(METHOD, |host| Ok(host.now_ms()))?;
+    crate::save::set_stamp(crate::save::stamp_from_ms(now));
+    let path = crate::save::slot_file_name(index);
+    if let Err(error) = call_script_call_save(ctx, &path) {
+        // `0x416E2A` only skips the post-call when the hook returns an error;
+        // the stream was still written.
+        log::warn!("srpgstudio: ScriptCall_Save({path}) failed: {error}");
+    }
+    save_host(METHOD, |host| {
+        crate::save::write_slot(host, client, index, &state)
+    })?;
+    crate::save::set_active_index(index);
+    Ok(JsValue::undefined())
+}
+
+fn manager_load_file(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.loadFile";
+    let index = manager_index(args, METHOD, ctx)?;
+    let client = gate_client(gate, METHOD, ctx)?;
+    let record = save_host(METHOD, |host| crate::save::read_slot(host, client, index))?;
+    let Some(record) = record else {
+        // `0x44687B`: the open failed, the handler returns without restoring.
+        return Ok(JsValue::undefined());
+    };
+    crate::save::set_stamp(record.header.stamp);
+    crate::save::set_active_index(index);
+    restore_state(ctx, record.state)?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_copy_file(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.copyFile";
+    let source = manager_index(args, METHOD, ctx)?;
+    let target = js_int_arg(args, 1, METHOD, ctx)?;
+    if !(0..crate::save::SLOT_COUNT as i32).contains(&target) {
+        return Err(js_err(format!(
+            "srpgstudio: {METHOD} slot {target} is outside 0..{}",
+            crate::save::SLOT_COUNT - 1
+        )));
+    }
+    let client = gate_client(gate, METHOD, ctx)?;
+    save_host(METHOD, |host| {
+        crate::save::copy_slot(host, client, source, target as u32)
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_delete_file(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.deleteFile";
+    let index = manager_index(args, METHOD, ctx)?;
+    let client = gate_client(gate, METHOD, ctx)?;
+    save_host(METHOD, |host| crate::save::remove_slot(host, client, index))?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_save_interruption_file(
+    _this: &JsValue,
+    args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.saveInterruptionFile";
+    let base_scene = gate_i32(gate, "scene", METHOD, ctx)?;
+    if !crate::save::savable_scene(base_scene) {
+        // `0x4469E9 ja 0x446A1B`: the same set as the setter.
+        return Ok(JsValue::undefined());
+    }
+    let step = js_int_arg(args, 0, METHOD, ctx)?;
+    let map_id = js_int_arg(args, 1, METHOD, ctx)?;
+    let client = gate_client(gate, METHOD, ctx)?;
+    let custom = json_arg(args, 2, ctx);
+    let state = state_from_gate(gate, METHOD, step, map_id, custom, ctx)?;
+    let now = save_host(METHOD, |host| Ok(host.now_ms()))?;
+    crate::save::set_stamp(crate::save::stamp_from_ms(now));
+    let path = crate::save::interruption_file_name();
+    if let Err(error) = call_script_call_save(ctx, path) {
+        log::warn!("srpgstudio: ScriptCall_Save({path}) failed: {error}");
+    }
+    save_host(METHOD, |host| {
+        crate::save::write_interruption(host, client, &state)
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_load_interruption_file(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.loadInterruptionFile";
+    let client = gate_client(gate, METHOD, ctx)?;
+    let record =
+        save_host(METHOD, |host| crate::save::read_interruption(host, client))?;
+    let Some(record) = record else {
+        return Ok(JsValue::undefined());
+    };
+    crate::save::set_stamp(record.header.stamp);
+    restore_state(ctx, record.state)?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_delete_interruption_file(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.deleteInterruptionFile";
+    let client = gate_client(gate, METHOD, ctx)?;
+    save_host(METHOD, |host| {
+        crate::save::remove_interruption(host, client)
+    })?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_is_interruption_file_loadable(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.isInterruptionFileLoadable";
+    let client = gate_client(gate, METHOD, ctx)?;
+    let present =
+        save_host(METHOD, |host| crate::save::interruption_exists(host, client))?;
+    Ok(JsValue::from(present))
+}
+
+fn manager_get_interruption_file_info(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.getInterruptionFileInfo";
+    let client = gate_client(gate, METHOD, ctx)?;
+    let info =
+        save_host(METHOD, |host| crate::save::interruption_file_info(host, client))?;
+    let info = info.unwrap_or_else(|| crate::save::SaveFileInfo::empty(crate::save::SLOT_COUNT));
+    save_file_info_object(&info, ctx).map_err(js_anyhow)
+}
+
+fn manager_sync_save_file(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.syncSaveFile";
+    let client = gate_client(gate, METHOD, ctx)?;
+    save_host(METHOD, |host| crate::save::sync_slots(host, client))?;
+    Ok(JsValue::undefined())
+}
+
+fn manager_sync_interruption_file(
+    _this: &JsValue,
+    _args: &[JsValue],
+    gate: &JsValue,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    const METHOD: &str = "LoadSaveManager.syncInterruptionFile";
+    let client = gate_client(gate, METHOD, ctx)?;
+    save_host(METHOD, |host| {
+        crate::save::sync_interruption(host, client)
+    })?;
+    Ok(JsValue::undefined())
+}
 
 /// The `get` trap of the load/save manager object: the fourteen declared
 /// members resolve, any other name is a TypeError naming the interface.
@@ -1872,8 +2513,8 @@ fn load_save_manager_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context
 ///
 /// This copy's `game.ini` carries `ScriptErrorTerminate=0`, whose cell is `1`,
 /// so the native call is a no-op here — the port serializes nothing in that
-/// case either. A copy with the key non-zero stores the port's
-/// [`crate::save::Checkpoint`] stream.
+/// case either. A copy with the key non-zero stores the same
+/// [`crate::save::SaveState`] record the file members write.
 fn set_temporary_interruption_data(
     _this: &JsValue,
     args: &[JsValue],
@@ -1887,18 +2528,13 @@ fn set_temporary_interruption_data(
             args.len()
         )));
     }
-    let gate = gate
-        .as_object()
-        .ok_or_else(|| js_err(format!("srpgstudio: {METHOD} gate is not an object")))?;
-    let base_scene = gate
-        .get(JsString::from("scene"), ctx)?
-        .to_number(ctx)? as i32;
+    let base_scene = gate_i32(gate, "scene", METHOD, ctx)?;
     if !crate::save::savable_scene(base_scene) {
         // `0x446A57 ja 0x446B1B`: not a savable scene, the handler returns
         // without touching the buffer.
         return Ok(JsValue::undefined());
     }
-    if !gate
+    if !gate_object(gate, METHOD)?
         .get(JsString::from("restart"), ctx)?
         .to_boolean()
     {
@@ -1908,12 +2544,10 @@ fn set_temporary_interruption_data(
     }
     let step = js_int_arg(args, 0, METHOD, ctx)?;
     let map_id = js_int_arg(args, 1, METHOD, ctx)?;
-    let checkpoint = crate::save::Checkpoint {
-        map_id: map_id as u32,
-        step: step as u32,
-        elapsed_ms: crate::save::elapsed_ms(),
-    };
-    crate::save::store_interruption(checkpoint.encode());
+    let custom = json_arg(args, 2, ctx);
+    let state = state_from_gate(gate, METHOD, step, map_id, custom, ctx)?;
+    let encoded = state.encode().map_err(js_anyhow)?;
+    crate::save::store_interruption(encoded);
     Ok(JsValue::undefined())
 }
 
@@ -1949,12 +2583,13 @@ pub fn external_data(ctx: &mut Context) -> Result<JsValue> {
         .set(JsString::from("setGameClearPoint"), set_point, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: ExternalData.setGameClearPoint: {error}"))?;
 
+    // `[0x502FB4]+0x571C4`, written by `saveFile` (`0x4467CA`) and `loadFile`
+    // (`0x44683D`); the save screen points its cursor here.
     let active_index = FunctionObjectBuilder::new(
         ctx.realm(),
-        NativeFunction::from_copy_closure_with_captures(
-            |_this, _args, value, _ctx| Ok(count_clone(value)),
-            JsValue::from(0.0),
-        ),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx| {
+            Ok(JsValue::from(f64::from(crate::save::active_index())))
+        }),
     )
     .name(JsString::from("getActiveSaveFileIndex"))
     .length(0)
@@ -2052,6 +2687,7 @@ pub const META_SESSION_JS: &str = "(function(){
   }
   var meta = {
     _gold: 0,
+    _bonus: 0,
     _difficulty: { custom: {} },
     _environment: {},
     _variables: {},
@@ -2066,8 +2702,8 @@ pub const META_SESSION_JS: &str = "(function(){
     getVariableTable: function () { return this._variables; },
     getGlobalSwitchTable: function () { return this._switches; },
     isFirstSetup: function () { return false; },
-    getBonus: function () { return 0; },
-    setBonus: function (value) {},
+    getBonus: function () { return this._bonus; },
+    setBonus: function (value) { this._bonus = value; },
     getStockItemArray: function () { return []; },
     getTotalPlayerList: function () { return emptyDataList(); }
   };

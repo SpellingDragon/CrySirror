@@ -113,8 +113,6 @@ pub const DENOMINATOR: &str = "131";
 pub const SATD_ROOT_OPEN: &str = "SATD-srpgstudio-root-open";
 /// Open declared total for the host surface (`SATD.md`).
 pub const SATD_DENOMINATOR: &str = "SATD-srpgstudio-host-denominator";
-/// `ScriptCall_Save` has no script-side declaration (`SATD.md`).
-pub const SATD_HOOK_SAVE: &str = "SATD-srpgstudio-hook-save";
 /// Marker for the documented column: no official reference was consulted.
 pub const DOCUMENTED_UNCHECKED: &str =
     "not consulted: no official script reference is matched to 1.316";
@@ -750,7 +748,7 @@ pub const ROOT_MEMBERS: &[RootMember] = &[
         ResultClass::Object,
         Dependency::Unset,
         "type library IRootItem slot 66 (vtable 0x0124) declares getLoadSaveManager([RetVal] manager As Object*); shapes [0]; 8 call sites in 4 units; e.g. scene\\scene-title.js:120",
-        "handler 0x4267C0 copies the interface at [0x5032F4] with AddRef; the port answers the manager object: getSaveFileCount reads the client save mount (the port writes none yet, so 0), saveFile/loadFile/the interruption slot fail by name until the save format is read",
+        "handler 0x4267C0 copies the interface at [0x5032F4] with AddRef; the port answers the manager object with all 12 load/save and interruption members backed by the client save mount and ScriptCall_Save",
         Status::Handled,
         "",
     ),
@@ -1497,12 +1495,14 @@ pub const HOOKS: &[Hook] = &[
     ),
     hook_row(
         "Save",
-        &[],
-        ResultClass::Unknown,
-        "no unit declares ScriptCall_Save; the name is in .rdata only",
-        "argument shape unestablished",
-        Status::Open,
-        SATD_HOOK_SAVE,
+        &["path"],
+        ResultClass::Undefined,
+        "0x416DF0 dispatches ScriptCall_Save (global at 0x4DCDB4) before it serializes; the call site at \
+         0x416E18 passes one string, the path 0x41A5A0 built",
+        "the result is ignored (0x416E2A skips only the post-call on a negative return), so the \
+         hook is a notification",
+        Status::Handled,
+        "",
     ),
     hook_row(
         "Setup",

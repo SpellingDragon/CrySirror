@@ -493,21 +493,25 @@ field, so the fix is one decode and no row edit.
 **Scope and current location.** The `Save` row of [`HOOKS`](src/host_api.rs) and
 `call_hook`. The affected behaviour is the engine calling `ScriptCall_Save`.
 
-**Remaining work.** The `.rdata` hook list names 27 `ScriptCall_*` globals, and
-`executive\executive-scriptcall.js` declares 26 of them with their parameter
-lists. `ScriptCall_Save` is not declared by any of the 255 units, so its
-parameter count and its result are unestablished; the row states `Open` and a
-call fails by name rather than passing a guessed argument list. The other 26
-rows carry the retail declaration's parameter names.
+**Closed 2026-12-12.** The `.rdata` hook list names 27 `ScriptCall_*` globals,
+and `executive\executive-scriptcall.js` declares 26 of them with their
+parameter lists. `ScriptCall_Save` is declared by none of the 255 units, so the
+row was `Open` with the argument shape unestablished.
 
-**Closure evidence.** Read the native call site that passes the save payload —
-the engine's save path in `game.exe` — recover the argument count, and either
-declare the row `Handled` with that shape or record that the engine calls the
-global with no argument. Do not infer the shape from the name `Save`.
+**Closure.** The native call site that passes the save payload is read
+(`0x416DF0`, above): it dispatches the global with one argument, the path built
+by `0x41A5A0` (`lea ecx,[ebp-4]` at `0x416E18`), and ignores the result
+(`0x416E2A` skips only the post-call on a negative return). The row therefore
+declares `path` with `ResultClass::Undefined` and `Status::Handled`, and
+`script_js::call_script_call_save` performs the dispatch before the slot or
+interruption record is written.
+`tests/host_api.rs::srpg_hook_call_enforces_declared_parameter_count` pins the
+one-argument shape and the named refusal of a missing path.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-06 | Recorded the one hook without a script-side declaration. | Argument shape and result class of `ScriptCall_Save`. |
+| 2026-12-12 | Closed: `0x416DF0` dispatches `ScriptCall_Save(path)` with one argument and ignores the result; the row is `Handled` and the save members call it. | None. |
 
 ## SATD-srpgstudio-event-params
 
@@ -802,12 +806,12 @@ still answers null. Then delete this entry.
 
 ## SATD-srpgstudio-save-format
 
-**Scope and current location.** [`script_js::load_save_manager`](src/script_js.rs)
-and the `LoadSaveManager` rows: the twelve file/folder members (`saveFile`,
+**Scope and former location.** [`script_js::load_save_manager`](src/script_js.rs)
+and the `LoadSaveManager` rows. The twelve file/folder members (`saveFile`,
 `loadFile`, the interruption-file family, the two sync scans and the info
-members) fail by name with this id, while `getSaveFileCount` answers the
-session's cached count (0 on a launch that read none) and
-`setTemporaryInterruptionData` answers through
+members) originally failed by name with this id, while `getSaveFileCount`
+answered the session's cached count (0 on a launch that read none) and
+`setTemporaryInterruptionData` answered through
 [`save`](src/save.rs) — it gates on the savable scene types and the
 `game.ini` `[game] ScriptErrorTerminate` switch (`0x446A40..0x446A66`; this
 copy's zero key closes the native serialization, a no-op either way) and, when
@@ -815,7 +819,7 @@ the gate opens, stores the port's `Checkpoint` prefix stream in the session
 cells (`[0x502FB4]+0x2C8`/`+0x2CC`). The affected behaviour is the native
 load/save manager (`root.getLoadSaveManager`, handler `0x4267C0` →
 `[0x5032F4]`) and the save format behind it. The native-api reference's
-`save:save%02d.sav` row carries the same id.
+`save:save%02d.sav` row carried the same id.
 
 **Recovered 2026-12-09 (read-only static probe; see
 [the native-api section](../../docs/native-api/srpgstudio.md#the-save-manager-and-its-temporary-interruption-data-2026-12-09)).**
@@ -842,26 +846,37 @@ file writer: it runs the same `0x416EC0` into a 0x3700000-byte session buffer
 That is why the port keeps the member `Open`: the in-memory checkpoint carries
 the save stream, so answering it needs the format.
 
-**Remaining work.** Decode the stream body: the list record grammar behind
-`0x4966D0` (`+0x1FC`/`+0x200`, six `+0x224..+0x238` lists, eight
-`+0x294..+0x2B0` lists, and `0x417830`), the 0x190-byte table at session
-`+0x18`, the cells `[0x503178]`, `[0x503118]`, `[0x502FEC]` and
-`[0x502FF4]`, the session stamp `+0x571EC`, and the `game.ini` key behind the
-restart switch at `[0x510500]+8`. Then implement `saveFile`/`loadFile`/
-`saveInterruptionFile`/`loadInterruptionFile`/`getSaveFileInfo` and the
-temporary checkpoint over the port's session state, keeping the named refusal
-for any record the decode does not cover. The port writes no save file until
-then.
+**Closed 2026-12-12.** All fourteen `IScriptLoadSaveManager` members are
+answered over the client's Save mount. The envelope keeps the native 0x28
+header (`SAVS`, the project fingerprint, the 16-byte stamp, the `0x524` version
+word with the `0x455` reader minimum and the fingerprint compare) and the body
+is the port's `PSV1` record: map id and the map record (id, UTF-16 name), the
+scene word, elapsed time, gold/bonus/turn count, the custom object as parsed
+JSON, the variable/switch/environment tables, and the unit/party lists.
+`saveFile`/`saveInterruptionFile` write `save%02d.sav`/`interruption.sav`
+through a temp file and a no-replace rename with the atomic-replace fallback
+(`save::commit`), and `0x416DF0`'s `ScriptCall_Save(path)` dispatch runs before
+the write; `loadFile`/`loadInterruptionFile` read the record back and queue the
+map/scene install; `getSaveFileCount`/`getSaveFileInfo`/
+`getInterruptionFileInfo` answer the cached scan, a missing or corrupt file
+answering the zeroed record, and the two sync members drop the cache and
+rescan; `setTemporaryInterruptionData` keeps its scene/restart gate and stores
+the same record in the interruption cell.
 
-**Closure evidence.** One copy's `save%02d.sav` and `interruption.sav` decode
-field by field through the published grammar, the port's writer reproduces a
-stream the native reader accepts (and vice versa), the temporary checkpoint
-round-trips through the port's session state, and the load/save screens run
-against the port without a named refusal. Record the run in
-[the validation notes](../../docs/validation/srpgstudio.md), then delete this
-entry and its references.
+**Remaining scope.** The body layers this entry listed stay unread: the list
+record grammar behind `0x4966D0` (`+0x1FC`/`+0x200`, the six `+0x224..+0x238`
+lists, the eight `+0x294..+0x2B0` lists, `0x417830`), the 0x190-byte table at
+session `+0x18`, the cells `[0x503178]`/`[0x503118]`/`[0x502FEC]`/`[0x502FF4]`
+and the session stamp `+0x571EC`. A native `SAVS` file whose body is not the
+port's record therefore fails by name instead of being decoded as a guess
+(`srpg_save_native_body_is_refused_by_name`). The manager surface itself no
+longer refuses: the twelve file/interruption members, the save/load round trip,
+`interruption.sav`, the atomic commit and the corrupt-file refusal are pinned
+by the `src/save.rs` tests, and the `ScriptCall_Save` dispatch by the hook
+table.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-09 | Recovered the manager object, the fourteen-member dispatch, the shared writer/reader pair, the 0x28-byte header and the `setTemporaryInterruptionData` checkpoint, so the BATTLESETUP stop is classified as the save format rather than a member gap; nothing was implemented. | The stream body (list records, the 0x190 table, four cells, the stamp) and the restart switch's ini key. |
 | 2026-12-09 | Implemented `src/save.rs` and answered `setTemporaryInterruptionData`: the ini restart switch (this copy: zero key, native no-op), the savable-scene gate, the 0x28 header (magic/fingerprint/stamp/version) with the reader's own gates, the 0x0C body prefix (map id, step, elapsed time) and the interruption session cells; the twelve file members keep named refusals with their handler's first missing service. The BATTLESETUP stop advanced past the manager to `game session does not declare "getMapCommonEventList"`. | The file envelope (`save%02d.sav` writer/reader, the folder scan), the body layers past `+0x0C` (five session words, uneval custom text, the 0x190 table, four list groups, `0x4966D0`), the project fingerprint (`SATD-srpgstudio-project-fields`) and a wall-clock stamp source. |
+| 2026-12-12 | Closed: the fourteen members answer over the client's Save mount with the native header and the port's `PSV1` record; `ScriptCall_Save(path)` dispatches before each write; the round trip, `interruption.sav`, the atomic commit and the corrupt-file refusal are pinned by `src/save.rs` tests. | The native body layers (`0x4966D0`, the 0x190 table, the four cells) stay unread; native streams are refused by name. |

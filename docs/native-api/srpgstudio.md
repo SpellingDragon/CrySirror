@@ -304,7 +304,7 @@ adapter source branch exists (06.2/06.3 delivered three of them).
 | `host:executeCode` | Evaluate script text from an event command | `.rdata` prelude `sys_executeCode`, `sys_isCondition`; [`src/script_js.rs`](../../crates/crysirror-srpgstudio/src/script_js.rs) | Handled: `eval_code` plus the prelude helpers; argument contracts unrecorded |
 | `hook:ScriptCall_*` | 27 engine→script callbacks listed under Execution | `.rdata` hook names; bodies in `executive\executive-scriptcall.js` and `OT_*` | Open |
 | `event:BaseEventCommand` | Per-command enter/move cycle and parameters | `eventcommand\eventcommand-*.js` (32 classes) | Open |
-| `save:save%02d.sav` | Native save/load slot envelope | `.rdata` `save%02d.sav`/`save%03d.sav`/`interruption.sav` (`0x4DAD38`/`0x4DAD54`/`0x4DAD70`); writer `0x416EC0` / reader `0x4171C0`; 0x28-byte header `SAVS` + project fingerprint + `0x524`; `LoadSaveManager` dispatch below | Open: the header and the setter's in-memory checkpoint are recovered, the stream body is not decoded (`SATD-srpgstudio-save-format`) |
+| `save:save%02d.sav` | Native save/load slot envelope | `.rdata` `save%02d.sav`/`save%03d.sav`/`interruption.sav` (`0x4DAD38`/`0x4DAD54`/`0x4DAD70`); writer `0x416EC0` / reader `0x4171C0`; 0x28-byte header `SAVS` + project fingerprint + `0x524`; `LoadSaveManager` dispatch below | Handled: the native header plus the port's `PSV1` record over the client's Save mount (`src/save.rs`, 2026-12-12); native body layers are refused by name rather than guessed |
 
 ### Opcode catalogue ownership
 
@@ -871,7 +871,7 @@ gives the order the title reaches them:
 | Enter | `root.getMediaManager().setSoundVolume(0)` (via `DemoFlowEntry`) | Handled (`src/audio.rs`, 2026-12-12) |
 | Enter | `root.openMap(0)` (via `DemoMapEvent`) | `Open`; the port opens no map |
 | Enter | `root.getSceneController().getSceneBackgroundImage(0)` | `Open`; the project scene table is not decoded |
-| Enter | `root.getLoadSaveManager().getSaveFileCount()` | `Open` |
+| Enter | `root.getLoadSaveManager().getSaveFileCount()` | `Handled` |
 | Enter | `root.getBaseData().getCommandLayoutList(0)` (via `CommandMixer`) | `Open`; the command layout table is not decoded |
 | Move | `root.querySoundHandle('titlemusic')` | Handled (`src/sound.rs` + `src/audio.rs`, 2026-12-12: class `0x2BE` table decoded, `titlemusic` is `0x20000` unassigned in this copy) |
 | Draw layer 0 | `MapLayer.drawMapLayer` → `root.getCurrentSession()` else `getGraphicsManager().fill(0x0)` | `Open`; with no map the stock layer 0 is a black fill, which has no `Visual` variant |
@@ -4362,13 +4362,37 @@ The setter is the engine's in-memory checkpoint, but its bytes are the save-file
 stream: the same `0x416EC0` writer that `saveFile`/`saveInterruptionFile` use,
 and the same `0x4171C0` reader that `loadFile`/`loadInterruptionFile` and the
 script-error restart use. Answering it therefore needs the save format, not a
-bounded scene flag: the port keeps `LoadSaveManager.setTemporaryInterruptionData`
-`Open` under `SATD-srpgstudio-save-format`, and the BATTLESETUP pin does not
-move. What the save-format task still owns: the record grammar behind
-`0x4966D0` (the six `+0x224` lists, the eight `+0x294` lists, `0x417830`), the
-0x190-byte table at session `+0x18`, the cells `[0x503178]`/`[0x503118]`/
-`[0x502FEC]`/`[0x502FF4]`, the session stamp `+0x571EC`, and the `game.ini` key
-behind `[0x510500]+8`.
+bounded scene flag.
+
+### The port's answer (2026-12-12)
+
+`crate::save` answers all fourteen members over the client's Save mount. The
+stream keeps the native 0x28 header (`SAVS`, the project's 16-byte fingerprint,
+the 16-byte stamp, the `0x524` version word, with the reader's `0x455` minimum
+and the fingerprint compare enforced), and its body is a `PSV1` record: map id
+and the map record's id/UTF-16 name, the scene word, elapsed time,
+gold/bonus/turn count, the custom object as parsed JSON (the native `uneval`
+text and `sys_getObjectFromString` round trip are not reproduced), the
+variable/switch/environment tables, and the unit/party lists as JSON.
+
+- `saveFile`/`saveInterruptionFile` write `save%02d.sav`/`interruption.sav`
+  through a temp file and a no-replace rename, falling back to the capability's
+  atomic replace (`save::commit`). `0x416DF0`'s `ScriptCall_Save(path)`
+  dispatch is `call_script_call_save`: one path argument, result ignored.
+- `loadFile`/`loadInterruptionFile` read the record back, restore the meta
+  session cells and queue the map/scene install (`save::request_restore`).
+- `getSaveFileCount`/`getSaveFileInfo`/`getInterruptionFileInfo` answer the
+  cached folder scan; a missing or corrupt file answers the zeroed record, and
+  `syncSaveFile`/`syncInterruptionFile` drop the cache and rescan.
+- `setTemporaryInterruptionData` keeps the scene/restart gate
+  (`0x446A40..0x446A66`) and stores the same record in the interruption cell.
+
+The native body layers this probe left unread — the list grammar behind
+`0x4966D0` (six `+0x224` lists, eight `+0x294` lists, `0x417830`), the 0x190
+table at session `+0x18`, the cells `[0x503178]`/`[0x503118]`/`[0x502FEC]`/
+`[0x502FF4]` — are not reproduced: a native `SAVS` file whose body is not the
+port's `PSV1` record fails by name instead of being decoded as a guess
+(`srpg_save_native_body_is_refused_by_name`).
 
 ### Reproducing the excerpts
 

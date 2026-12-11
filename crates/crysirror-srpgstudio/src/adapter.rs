@@ -564,6 +564,7 @@ impl SrpgVm {
         crate::script_js::reset_session_scalars();
         js.set_dispatch(Box::new(RootSurface {
             session: Rc::clone(&self.session),
+            client: self.client,
         }));
         for member in host_api::ROOT_MEMBERS {
             js.register_root(member.name)?;
@@ -1084,7 +1085,87 @@ impl SrpgVm {
     /// draw list commits at most one visual diff per boundary. A frame
     /// whose operations equal the previous frame is static, so the host gets
     /// `WaitForInput`; a frame that changes anything keeps the 16 ms cadence.
+    /// Install a record `LoadSaveManager.loadFile`/`loadInterruptionFile`
+    /// queued: map, scene stack and the two script hooks the native reader runs
+    /// (`0x4175B6` → `ScriptCall_Retry(custom)`, then `0x403660` →
+    /// `changeScene` and `ScriptCall_Enter(scene, -1)`).
+    fn apply_pending_restore(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let Some(state) = crate::save::take_pending_restore() else {
+            return Ok(());
+        };
+        let scene = i32::try_from(state.scene).with_context(|| {
+            format!(
+                "srpgstudio: the loaded save carries scene {} outside a signed scene type",
+                state.scene
+            )
+        })?;
+        crate::save::set_elapsed(state.elapsed_ms);
+        let record = if scene == crate::save::REST_SCENE as i32 {
+            None
+        } else {
+            match state.map.as_ref() {
+                Some(map) => {
+                    let record = {
+                        let session = self.session.borrow();
+                        match session.map_list.as_ref() {
+                            Some(Ok(list)) => list.record_with_index(map.id).cloned(),
+                            _ => None,
+                        }
+                    };
+                    let record = record.with_context(|| {
+                        format!(
+                            "srpgstudio: the loaded save names map {} ({:?}), but the project map \
+                             list carries no record with that +8 index; the restore cannot install \
+                             it",
+                            map.id, map.name
+                        )
+                    })?;
+                    Some(record)
+                }
+                None => None,
+            }
+        };
+        if scene != crate::save::REST_SCENE as i32 && record.is_none() {
+            bail!(
+                "srpgstudio: the loaded save enters scene {scene} without map facts; a map scene \
+                 cannot restore its map"
+            );
+        }
+        if let Some(record) = record {
+            log::info!(
+                "srpgstudio: load restores map {} (record {}, {}x{}, {:?}) at scene {scene}",
+                state.map.as_ref().map_or(0, |map| map.id),
+                record.index,
+                record.width,
+                record.height,
+                record.name
+            );
+            self.session.borrow_mut().installed_map = Some(record);
+        }
+        // The restored record replaces the running event machine and the
+        // opening-event registry; the native reader rebuilds its lists.
+        self.events = None;
+        self.page_list = None;
+        self.page_offset = None;
+        crate::script_js::reset_opening_event_state();
+        let custom = {
+            let js = self
+                .js
+                .as_mut()
+                .context("srpgstudio: the loaded save has no script host to restore into")?;
+            js.json_value(&state.custom)?
+        };
+        self.run_hook_values(host, "Retry", &[custom])?;
+        {
+            let mut session = self.session.borrow_mut();
+            scene::change_scene(&mut session.scenes, scene);
+        }
+        self.run_hook(host, "Enter", &[scene, -1])?;
+        Ok(())
+    }
+
     fn present(&mut self, host: &mut dyn HostServices) -> Result<VmYield> {
+        self.apply_pending_restore(host)?;
         if !self.scene_entered {
             self.scene_entered = true;
             self.run_hook(host, "Setup", &[])?;
@@ -1378,6 +1459,18 @@ impl SrpgVm {
     /// runs. The draw state is lent for the call, so the object graph's native
     /// methods append to this frame's draw list.
     fn run_hook(&mut self, host: &mut dyn HostServices, name: &str, args: &[i32]) -> Result<()> {
+        let values: Vec<JsValue> = args.iter().map(|value| JsValue::from(*value)).collect();
+        self.run_hook_values(host, name, &values)
+    }
+
+    /// [`Self::run_hook`] for a hook whose argument is a script value (the
+    /// loaded save's custom object).
+    fn run_hook_values(
+        &mut self,
+        host: &mut dyn HostServices,
+        name: &str,
+        values: &[JsValue],
+    ) -> Result<()> {
         let row = host_api::hook(name)
             .with_context(|| format!("srpgstudio: ScriptCall_{name} is not in HOOKS"))?;
         ensure!(
@@ -1386,18 +1479,18 @@ impl SrpgVm {
             row.satd
         );
         ensure!(
-            args.len() == row.args.len(),
+            values.len() == row.args.len(),
             "srpgstudio: ScriptCall_{name} takes {:?}, got {}",
             row.args,
-            args.len()
+            values.len()
         );
         let Some(js) = self.js.as_mut() else {
             bail!("srpgstudio: ScriptCall_{name} cannot run before the script host is built");
         };
-        let values: Vec<JsValue> = args.iter().map(|value| JsValue::from(*value)).collect();
         let _draw = draw::lend(Rc::clone(&self.draw));
         let audio = audio::lend(Rc::clone(&self.audio));
-        js.host(host).call_hook(name, &values)
+        js.host(host)
+            .call_hook(name, values)
             .with_context(|| format!("srpgstudio: ScriptCall_{name} failed"))?;
         drop(audio);
         self.audio
@@ -1692,6 +1785,9 @@ impl VmAdapter for SrpgVm {
 /// value.
 struct RootSurface {
     session: Rc<RefCell<Session>>,
+    /// The client scope the load/save manager's file members read and write
+    /// (`save%02d.sav` and `interruption.sav` on its Save mount).
+    client: ClientId,
 }
 
 impl RootSurface {
@@ -1831,13 +1927,13 @@ impl RootSurface {
 
     /// `root.getLoadSaveManager()`: the load/save manager object.
     ///
-    /// The manager's one script-visible member on this port's flow is
-    /// `setTemporaryInterruptionData`, which `RetryControl.register` takes at
-    /// the end of the battle-setup entry. Its gate reads the base scene record's
-    /// type (`[0x502FB4]+0x56FB8`) and the `game.ini` restart switch
-    /// (`[0x510500]+8`), so both are published with the object the way
-    /// [`Self::current_session`] publishes the installed record. The title's
-    /// `getSaveFileCount` is still 0: the port never scans the save folder.
+    /// The manager's file members read and write the client's Save mount with
+    /// the native names (`save%02d.sav`, `interruption.sav`) and the port's
+    /// record ([`crate::save`]); `setTemporaryInterruptionData`
+    /// (`RetryControl.register`'s checkpoint) keeps its scene/restart gate. The
+    /// gate publishes the base scene record's type (`[0x502FB4]+0x56FB8`), the
+    /// `game.ini` restart switch (`[0x510500]+8`) and the installed map's facts
+    /// (`[0x502FB4]+0x264`), so a saved slot names its map after a restart.
     fn load_save_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("getLoadSaveManager")
             .context("srpgstudio: getLoadSaveManager is not in ROOT_MEMBERS")?;
@@ -1851,9 +1947,17 @@ impl RootSurface {
             crate::script_js::SaveGate {
                 base_scene: session.base_scene(),
                 restart_on_error: session.script_error_restart,
+                map: session.installed_map.as_ref().map(|record| crate::save::SaveMap {
+                    id: record.index,
+                    name: record.name.clone(),
+                    width: record.width,
+                    height: record.height,
+                    chapter: record.chapter,
+                    map_type: record.map_type,
+                }),
             }
         };
-        crate::script_js::load_save_manager(ctx, gate)
+        crate::script_js::load_save_manager(ctx, self.client, gate)
     }
 
     /// `root.getExternalData()`: the external-data object.
@@ -2592,6 +2696,7 @@ mod tests {
         let mut js = Js::new(&SRPG_STUDIO_JS)?;
         js.set_dispatch(Box::new(RootSurface {
             session: Rc::clone(&session),
+            client: ClientId(0),
         }));
         for member in host_api::ROOT_MEMBERS {
             js.register_root(member.name)?;
