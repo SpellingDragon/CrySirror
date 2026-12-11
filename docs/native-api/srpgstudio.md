@@ -31,7 +31,7 @@ type library (interface `IRootItem`) whose members the scripts reach as `root.*`
 | Native area | CrySirror service / implementation | Return / completion |
 | --- | --- | --- |
 | `data.dts` (SDTS v1) header and stores | Adapter container reader; store walk below | Whole record bodies; record payloads are RC4 under the `system.dat` key (`bulk:decryptable`, see 06.2) |
-| `runtime.rts` (SRTS v10) media pool | Shared `ImageDecoder` (PNG/JPEG) and `crysirror-audio` (Ogg Vorbis) | Address is record/offset driven; 1,308 PNG + 79 JPEG + 157 Ogg divisions in this copy, no MP3 division; an MP3 division would be a shared codec gap (`SATD-srpgstudio-mp3-pool`) |
+| `runtime.rts` (SRTS v10) media pool | Shared `ImageDecoder` (PNG/JPEG) and `crysirror-audio` (Ogg/MP3/WAV) | Address is record/offset driven; 1,308 PNG + 79 JPEG + 157 Ogg divisions in this copy; `data.dts` bulk groups 30/31 carry project MP3/Ogg/WAV audio, all decoded by `crysirror-audio` (2026-12-12) |
 | 255 JavaScript units (`base/`, `attack/`, `eventcommand/`, … `OT_*`) | The adapter's own `boa_engine` 0.20 context (`src/script_js.rs`), the workspace's single pinned interpreter | Units are decoded verbatim from UTF-16LE and evaluated in store order; 254 of 255 evaluate, the odd one is invalid JavaScript (see 06.4) |
 | `MyScriptLib` / `IRootItem` host API | Adapter dispatch over that context (`root` proxy plus `RootDispatch`) | 101 distinct `<root>.<name>` strings in this game's scripts (98 outside comments); total declared members unknown |
 | `ScriptCall_*` engine→script hooks | Adapter late-bound globals | 27 names in `game.exe`; the store defines 26 of them (`ScriptCall_Save` is engine-only) |
@@ -262,7 +262,7 @@ fixtures but no run on a copy.
 | `event:BaseEventCommand` | Enter/move cycle per command | `srpg-script-store-v1` | `event::{EVENT_COMMANDS, Cycle, Machine}` | 32 classes described; `Machine` runs one cycle call per frame over a decoded list, deterministically | Only hand-built lists run: no copy's list is addressable yet (`SATD-srpgstudio-event-container`) |
 | `frame:boundary` | Hand the host one frame, then park | — | `adapter::SrpgVm::step` (`BudgetExhausted` → `WaitUntil` → `WaitForInput`) | Observed through the port on the retail copy: boot decrypts the section and reaches `WaitForInput` with `data_section_bytes: 21919990` | No frame is drawn (`SATD-srpgstudio-event-container`) |
 | `save:original` | Native save envelope | — | `VmAdapter::{export,import}_original_save`, client `Save` mount | Both directions report `Unsupported` | `save%02d.sav` is unread |
-| `media:mp3` | Decode pooled MPEG audio | `srpg-rts-v10` | `media::open_audio` into `crysirror-audio` | Divisions are addressed and copied; no decoder accepts one | Shared codec gap (`SATD-srpgstudio-mp3-pool`) |
+| `media:mp3` | Decode pooled/project MPEG & WAV audio | `srpg-rts-v10` + `srpg-dts-v1` | `media::open_audio` into `crysirror-audio` | Closed 2026-12-12: `crysirror-audio` (`symphonia`) decodes MP3, Ogg, and WAV payloads to PCM | — |
 | `root:random` | `root.getRandomNumber` stream | `srpg-js-host` | `adapter::Session::random` | A fixed-seed session stream in `[0, 1)` | Range and seed unestablished (`SATD-srpgstudio-random-number`) |
 | `screen:game-area` | Game area the host presents | — | launch plan `canvas` and `Config::screen` | A placeholder value, answered to the script layer | The project's own record is unread (`SATD-srpgstudio-game-area`) |
 
@@ -868,12 +868,12 @@ gives the order the title reaches them:
 | Step | Call | Port state |
 | --- | --- | --- |
 | Enter | `root.getScreenEffect().setAlpha/setRange` | `Open`; state-only object, no `Visual` variant for the full-screen fade (ADR 0105) |
-| Enter | `root.getMediaManager().setSoundVolume(0)` (via `DemoFlowEntry`) | `Open` |
+| Enter | `root.getMediaManager().setSoundVolume(0)` (via `DemoFlowEntry`) | Handled (`src/audio.rs`, 2026-12-12) |
 | Enter | `root.openMap(0)` (via `DemoMapEvent`) | `Open`; the port opens no map |
 | Enter | `root.getSceneController().getSceneBackgroundImage(0)` | `Open`; the project scene table is not decoded |
 | Enter | `root.getLoadSaveManager().getSaveFileCount()` | `Open` |
 | Enter | `root.getBaseData().getCommandLayoutList(0)` (via `CommandMixer`) | `Open`; the command layout table is not decoded |
-| Move | `root.querySoundHandle('titlemusic')` | `Open`; the sound table is not decoded |
+| Move | `root.querySoundHandle('titlemusic')` | Handled (`src/sound.rs` + `src/audio.rs`, 2026-12-12: class `0x2BE` table decoded, `titlemusic` is `0x20000` unassigned in this copy) |
 | Draw layer 0 | `MapLayer.drawMapLayer` → `root.getCurrentSession()` else `getGraphicsManager().fill(0x0)` | `Open`; with no map the stock layer 0 is a black fill, which has no `Visual` variant |
 | Draw layer 1 | `SceneManager.drawSceneManagerCycle` → `_drawBackground`/`_drawLogo`/`_drawScrollbar` → `root.queryUI('gamelogo_frame')`, `root.queryTextUI(...)`, cache `drawParts` | `Open`/named failure; the UI and text UI tables are not decoded and `drawParts` pixel semantics are unread |
 | Draw layer 1 | `root.drawAsyncEventData()` (`0x426810`) | `Open`; its handler draws the screen effect and the async event list, neither of which the port models |

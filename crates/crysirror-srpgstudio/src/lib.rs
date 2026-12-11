@@ -2,6 +2,7 @@
 
 pub mod adapter;
 pub mod archive;
+pub mod audio;
 pub mod census;
 pub mod class_list;
 pub mod crypto;
@@ -15,5 +16,6 @@ pub mod project;
 pub mod save;
 pub mod scene;
 pub mod script_js;
+pub mod sound;
 pub mod terrain;
 pub mod unit_chip;

@@ -168,7 +168,8 @@ const MAX_REGIONS: u32 = ((0x1E0 - 0x30) / 8) as u32;
 const MAX_CELLS: u32 = 1 << 24;
 /// Upper bound on the counted blobs the record classes carry.
 const MAX_BLOB: u32 = 1 << 20;
-/// The loader's fixed `0x38`-byte transform block (`0x47FBD9..0x47FC06`).
+/// The loader's fixed `0x38`-byte music-handle block (`+0x1E8..+0x220`).
+#[cfg(test)]
 const TRANSFORM_BYTES: usize = 0x38;
 /// The class-`0` prefix's `0x50`-byte block (`C+0x10`).
 const PLACE_BLOCK: usize = 0x50;
@@ -390,6 +391,11 @@ pub struct MapEventCommand {
     pub offset: usize,
 }
 
+/// The seven `(first, reference)` music-handle slots at map record `+0x1E8..+0x220`.
+/// Order matches `IScriptMapInfo` vtable slots 20..=26:
+/// PlayerTurn, EnemyTurn, AllyTurn, PlayerBattle, EnemyBattle, AllyBattle, BattleSetup.
+pub const DEFAULT_MUSIC_HANDLES: [(u32, u32); 7] = [(0, crate::sound::UNSET_REFERENCE); 7];
+
 /// One decoded map record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapRecord {
@@ -477,6 +483,10 @@ pub struct MapRecord {
     /// The other five lists keep their counts only: no measured caller walks
     /// their elements yet, so they stay priced-and-discarded (`SATD_MAP_LIST`).
     pub opening_events: Vec<MapEvent>,
+    /// The seven `(first, reference)` music handles at `+0x1E8..+0x220`
+    /// (`PlayerTurn`, `EnemyTurn`, `AllyTurn`, `PlayerBattle`, `EnemyBattle`,
+    /// `AllyBattle`, `BattleSetup`).
+    pub music_handles: [(u32, u32); 7],
     /// The offset the record ends at (the next record's `u32` index).
     pub end: usize,
 }
@@ -955,7 +965,13 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     }
     cursor.word("record word +0x1D8")?;
     cursor.word("record word +0x1DC")?;
-    cursor.take(TRANSFORM_BYTES, "record transform block")?;
+    // `+0x1E8..+0x220` (`0x38` bytes = 7 `(first, reference)` music handles).
+    let mut music_handles = DEFAULT_MUSIC_HANDLES;
+    for slot in &mut music_handles {
+        let first = cursor.word("map music handle first word")?;
+        let reference = cursor.word("map music handle reference")?;
+        *slot = (first, reference);
+    }
     // The two `width*height*4` cell arrays (`0x47FC32..0x47FCBE`). The loader
     // copies each array's bytes into a fresh `+0x220`/`+0x224` block, so the
     // walk keeps the words in stream order.
@@ -1058,6 +1074,7 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         place_units,
         tail_events,
         opening_events,
+        music_handles,
         end: cursor.at,
     })
 }

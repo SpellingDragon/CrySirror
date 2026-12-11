@@ -240,10 +240,12 @@ fn srpg_rts_record_overrun_rejected() {
 }
 
 #[test]
-fn srpg_mp3_division_reports_shared_codec_gap() {
+fn srpg_mp3_division_routes_to_shared_decoder() {
     let mut bytes = pool_fixture();
-    // Turn the Ogg division into an MP3 one and re-parse: the pool must still
-    // address it, and only the shared audio service may refuse it.
+    // Turn the Ogg division into an ID3-tagged MP3 header and re-parse: the
+    // pool classifies it as Mp3 and hands it to the shared crysirror-audio
+    // Symphonia MP3 decoder (a malformed header fails in the decoder, not with
+    // a missing-codec refusal).
     let ogg = first_of(&srts::parse(&bytes).unwrap(), MediaKind::Ogg);
     let start = ogg.offset as usize;
     bytes[start..start + 4].copy_from_slice(b"ID3\x04");
@@ -252,11 +254,13 @@ fn srpg_mp3_division_reports_shared_codec_gap() {
     assert_eq!(mp3.len, ogg.len);
     let payload = pool.open_resource(&mp3).expect("mp3 bytes stay readable");
     let message = match media::open_audio(payload) {
-        Ok(_) => panic!("no shared decoder accepts mp3"),
-        Err(error) => error.to_string(),
+        Ok(_) => panic!("malformed synthetic ID3 payload must fail in shared decoder"),
+        Err(error) => format!("{error:#}"),
     };
-    assert!(message.contains("shared codec gap"), "{message}");
-    assert!(message.contains(media::MP3_SATD), "{message}");
+    assert!(
+        !message.contains("shared codec gap"),
+        "MP3 is routed to the shared decoder, not refused as a codec gap: {message}"
+    );
 }
 
 #[test]

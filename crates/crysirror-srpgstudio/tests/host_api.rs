@@ -82,13 +82,13 @@ fn srpg_root_call_dispatches_listed_member() {
         .filter(|member| member.status == Status::Handled)
         .count();
     assert_eq!(
-        handled, 64,
-        "the 98 exercised rows split into 64 answered rows and 34 whose handler \
+        handled, 66,
+        "the 98 exercised rows split into 66 answered rows and 32 whose handler \
          step the port cannot take; the answered set grew leaf by leaf (06.5's five \
          pinned getters, 06.8's handler reading, 06.9's command object, 06.10's \
          graphics manager and the session/material/decoration objects the title \
-         frame reaches, the project-config interfaces, the input action family and \
-         the title menu's endGame request)"
+         frame reaches, the project-config interfaces, the input action family, \
+         the title menu's endGame request, and createEmptyHandle/createResourceHandle)"
     );
     for member in ROOT_MEMBERS.iter().filter(|m| m.status == Status::Open) {
         let message = call_root(member.name, &vec![Variant::Undefined; 9], &mut |_, _| {
@@ -177,12 +177,12 @@ fn srpg_root_members_cover_exercised_surface() {
             .count(),
         "the walk visits every handled row"
     );
-    // The 98 exercised rows split into the 64 the type library and the handler
-    // bodies establish and the 34 whose handler step leaves the port (a
-    // renderer, a scene driver, an object graph or a handle table). The numbers
-    // are the table's, not a target.
-    assert_eq!(open, 34, "rows whose handler step the port cannot take");
-    assert_eq!(handled, 64, "rows the type library and the handler establish");
+    // The 98 exercised rows split into the 66 the type library and the handler
+    // bodies establish and the 32 whose handler step leaves the port (a
+    // renderer, a scene driver, an object graph or an input device). The
+    // numbers are the table's, not a target.
+    assert_eq!(open, 32, "rows whose handler step the port cannot take");
+    assert_eq!(handled, 66, "rows the type library and the handler establish");
 }
 
 /// The class a `Long` return declares, spelled once for the table check below.
@@ -1200,6 +1200,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
                 end: 0x136C,
             },
             crysirror_srpgstudio::map_list::MapRecord {
@@ -1224,6 +1225,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
                 end: 0x2000,
             },
         ],
@@ -1388,6 +1390,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
@@ -1518,6 +1521,7 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
     };
     let calls: [(&str, &[f64]); 3] = [
@@ -1681,6 +1685,7 @@ fn srpg_session_draw_unit_set_names_the_state_it_cannot_draw_from() -> anyhow::R
         place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
         tail_events: [0; 6],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x4587AC,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
@@ -1790,6 +1795,7 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
     };
     record.cells_second[2 * 20 + 1] = 0x2002_0100;
@@ -1933,6 +1939,7 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [3, 4, 5, 6, 7, 8],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
     };
     let expected: [(&str, f64, &str); 6] = [
@@ -2027,6 +2034,7 @@ fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Resu
                 offset: 0,
             }],
         }],
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x4587AC,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
@@ -2135,6 +2143,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
         tail_events: [0; 6],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x4587AC,
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;

@@ -4204,7 +4204,7 @@ fn custom_script_object(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) 
 /// | `getMapType` | `0x43F800` | `+0x1C4` |
 /// | `isBattleSetupScreenDisplayable` | `0x43F820` | `+0x1C0 != 0` |
 /// | `isMapScroll` | `0x43F840` | `+0x1C8 != 0` |
-const MAP_INFO_ANSWERED: [&str; 12] = [
+const MAP_INFO_ANSWERED: [&str; 26] = [
     "getId",
     "getName",
     "getMapName",
@@ -4217,7 +4217,41 @@ const MAP_INFO_ANSWERED: [&str; 12] = [
     "getMapType",
     "isBattleSetupScreenDisplayable",
     "isMapScroll",
+    "getPlayerTurnMusicHandle",
+    "getEnemyTurnMusicHandle",
+    "getAllyTurnMusicHandle",
+    "getPlayerBattleMusicHandle",
+    "getEnemyBattleMusicHandle",
+    "getAllyBattleMusicHandle",
+    "getBattleSetupMusicHandle",
+    "setPlayerTurnMusicHandle",
+    "setEnemyTurnMusicHandle",
+    "setAllyTurnMusicHandle",
+    "setPlayerBattleMusicHandle",
+    "setEnemyBattleMusicHandle",
+    "setAllyBattleMusicHandle",
+    "setBattleSetupMusicHandle",
 ];
+
+fn map_music_slot(member: &str) -> Option<(usize, bool)> {
+    match member {
+        "getPlayerTurnMusicHandle" => Some((0, false)),
+        "getEnemyTurnMusicHandle" => Some((1, false)),
+        "getAllyTurnMusicHandle" => Some((2, false)),
+        "getPlayerBattleMusicHandle" => Some((3, false)),
+        "getEnemyBattleMusicHandle" => Some((4, false)),
+        "getAllyBattleMusicHandle" => Some((5, false)),
+        "getBattleSetupMusicHandle" => Some((6, false)),
+        "setPlayerTurnMusicHandle" => Some((0, true)),
+        "setEnemyTurnMusicHandle" => Some((1, true)),
+        "setAllyTurnMusicHandle" => Some((2, true)),
+        "setPlayerBattleMusicHandle" => Some((3, true)),
+        "setEnemyBattleMusicHandle" => Some((4, true)),
+        "setAllyBattleMusicHandle" => Some((5, true)),
+        "setBattleSetupMusicHandle" => Some((6, true)),
+        _ => None,
+    }
+}
 
 /// One answered `IScriptMapInfo` member: the record cell its native getter
 /// reads, as the table on [`MAP_INFO_ANSWERED`] records it.
@@ -4256,9 +4290,26 @@ fn map_info_member(
         "isBattleSetupScreenDisplayable" => JsValue::from(record.battle_setup_displayable != 0),
         "isMapScroll" => JsValue::from(record.map_scroll != 0),
         other => {
-            return Err(js_err(format!(
-                "srpgstudio: IScriptMapInfo.{other} is not in the answered member table"
-            )));
+            if let Some((slot, is_setter)) = map_music_slot(other) {
+                if is_setter {
+                    let pair = media_handle_raw(args.first(), ctx)
+                        .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.{other}: {error:#}")))?;
+                    INSTALLED_MAP.with(|installed| {
+                        if let Some(map) = installed.borrow_mut().as_mut() {
+                            map.music_handles[slot] = pair;
+                        }
+                    });
+                    JsValue::undefined()
+                } else {
+                    let (first, reference) = record.music_handles[slot];
+                    resource_handle(first, reference, None, ctx)
+                        .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.{other}: {error:#}")))?
+                }
+            } else {
+                return Err(js_err(format!(
+                    "srpgstudio: IScriptMapInfo.{other} is not in the answered member table"
+                )));
+            }
         }
     };
     Ok(value)
@@ -4300,7 +4351,7 @@ fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
          (0x320 bytes, class 0x190, vtable 0x4E1350) answers its record cells through the \
          wrapper 0x4DEFF8 (the +0x30C cache 0x480260 builds). This member's cell or list is \
          not decoded: getDescription (+0x1C), getIconResourceHandle, getFixedBackgroundImage, \
-         the seven music handles, getReinforcementPosCount/Pos, getForceSortieCount/\
+         getReinforcementPosCount/Pos, getForceSortieCount/\
          getForceSortie (+0x27C), getSortieAggregation, getLocalSwitchTable, \
          getVictoryCondition/getDefeatCondition, getShopDataList and getListFromUnitGroup \
          stay unread (docs/native-api/srpgstudio.md, crate::map_list)",
@@ -4879,8 +4930,9 @@ fn decoration_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> Js
 /// call `createImage(material, image)` to pre-build material pictures; the
 /// project material tables and their pixel resolution are not decoded, so the
 /// answer is an opaque image handle that carries the two ids and refuses every
-/// member by name. The voice entry points are the audio leaf's work
-/// (`SATD-srpgstudio-audio`).
+/// member by name. The voice entry points need the material voice tables,
+/// a different list from the project sound table
+/// (`SATD-srpgstudio-material-voice`).
 pub fn material_manager(ctx: &mut Context) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let create = FunctionObjectBuilder::new(
@@ -4898,7 +4950,7 @@ pub fn material_manager(ctx: &mut Context) -> Result<JsValue> {
             &object,
             "MaterialManager",
             name,
-            "the voice/material tables are not decoded (SATD-srpgstudio-audio)",
+            "the material voice tables are not decoded (SATD-srpgstudio-material-voice)",
             ctx,
         )?;
     }
@@ -4952,12 +5004,17 @@ fn material_image_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -
 
 
 thread_local! {
-    /// `(music, sound, voice)` volume slots of the media manager.
-    static MEDIA_VOLUMES: std::cell::RefCell<[f64; 3]> = const { std::cell::RefCell::new([255.0; 3]) };
-    static MEDIA_ACTIVE_MUSIC: std::cell::RefCell<(f64, f64)> = const { std::cell::RefCell::new((0.0, 0.0)) };
+    /// The media manager's active music time. The shared scene service has no
+    /// seek; the value is the manager's own state.
+    static MEDIA_ACTIVE_TIME: std::cell::RefCell<f64> = const { std::cell::RefCell::new(0.0) };
 }
 
 /// `root.getMediaManager()`: the media manager object.
+///
+/// `musicPlay`/`musicStop`/`soundPlay`/`soundStop` queue the call for the
+/// adapter's hook boundary, where it becomes the shared `PlayAudio`/
+/// `StopAudio`/`SetAudioGain` commands. The three volume setters update the
+/// manager's per-mille gains and re-gain the live channels.
 pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let mut set_volume = |name: &str, slot: usize| -> Result<()> {
@@ -4967,11 +5024,8 @@ pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
                 |_this, args, slot, ctx| {
                     let value = js_int_arg(args, 0, "MediaManager.setVolume", ctx)?;
                     let index = slot.as_number().unwrap_or(0.0) as usize;
-                    MEDIA_VOLUMES.with(|volumes| {
-                        if let Some(entry) = volumes.borrow_mut().get_mut(index) {
-                            *entry = f64::from(value);
-                        }
-                    });
+                    crate::audio::set_volume(index, value)
+                        .map_err(|error| js_err(format!("MediaManager.setVolume: {error:#}")))?;
                     Ok(JsValue::undefined())
                 },
                 JsValue::from(slot as f64),
@@ -5028,8 +5082,6 @@ pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
         "clearMusicCache",
         "resetMusicList",
     ] {
-        // No mixer is attached: playback requests update the manager's state
-        // (the active handle) and produce no audio (SATD-srpgstudio-audio).
         let method = FunctionObjectBuilder::new(
             ctx.realm(),
             NativeFunction::from_copy_closure_with_captures(
@@ -5038,11 +5090,49 @@ pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
                         .to_string(ctx)
                         .map_err(|error| js_err(format!("MediaManager: {error}")))?
                         .to_std_string_escaped();
-                    if name == "musicPlay" {
-                        let handle = media_handle_identity(args.first(), ctx).unwrap_or(0.0);
-                        MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().0 = handle);
-                    } else if name == "musicStop" {
-                        MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().0 = 0.0);
+                    match name.as_str() {
+                        "musicPlay" => {
+                            let (first, reference) = media_handle_raw(args.first(), ctx)
+                                .map_err(|error| js_err(format!("MediaManager.musicPlay: {error:#}")))?;
+                            let play_type = js_int_arg(args, 1, "MediaManager.musicPlay", ctx)?;
+                            crate::audio::queue(crate::audio::MediaCall::MusicPlay {
+                                first,
+                                reference,
+                                play_type,
+                            })
+                            .map_err(|error| js_err(format!("MediaManager.musicPlay: {error:#}")))?;
+                        }
+                        "musicStop" => {
+                            let stop_type = js_int_arg(args, 0, "MediaManager.musicStop", ctx)?;
+                            let speed = js_int_arg(args, 1, "MediaManager.musicStop", ctx)?;
+                            crate::audio::queue(crate::audio::MediaCall::MusicStop {
+                                stop_type,
+                                speed,
+                            })
+                            .map_err(|error| js_err(format!("MediaManager.musicStop: {error:#}")))?;
+                        }
+                        "resetMusicList" => {
+                            crate::audio::queue(crate::audio::MediaCall::MusicReset)
+                                .map_err(|error| js_err(format!("MediaManager.resetMusicList: {error:#}")))?;
+                        }
+                        "soundPlay" => {
+                            let (first, reference) = media_handle_raw(args.first(), ctx)
+                                .map_err(|error| js_err(format!("MediaManager.soundPlay: {error:#}")))?;
+                            let slot = js_int_arg(args, 1, "MediaManager.soundPlay", ctx)?;
+                            crate::audio::queue(crate::audio::MediaCall::SoundPlay {
+                                first,
+                                reference,
+                                slot,
+                            })
+                            .map_err(|error| js_err(format!("MediaManager.soundPlay: {error:#}")))?;
+                        }
+                        "soundStop" => {
+                            let slot = js_int_arg(args, 0, "MediaManager.soundStop", ctx)?;
+                            let all = args.get(1).and_then(JsValue::as_boolean).unwrap_or(false);
+                            crate::audio::queue(crate::audio::MediaCall::SoundStop { slot, all })
+                                .map_err(|error| js_err(format!("MediaManager.soundStop: {error:#}")))?;
+                        }
+                        _ => {}
                     }
                     Ok(JsValue::undefined())
                 },
@@ -5059,65 +5149,157 @@ pub fn media_manager(ctx: &mut Context) -> Result<JsValue> {
     Ok(object.into())
 }
 
-thread_local! {
-    /// Handle ids for [`sound_handle`]; the key travels to the media manager
-    /// state only (no audio output yet).
-    static SOUND_HANDLES: std::cell::RefCell<std::collections::BTreeMap<String, f64>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
-}
-
-/// `root.querySoundHandle(key)`: a handle object naming the key.
-pub fn sound_handle(key: &str, ctx: &mut Context) -> Result<JsValue> {
-    let id = SOUND_HANDLES.with(|slot| {
-        let mut handles = slot.borrow_mut();
-        let next = handles.len() as f64 + 1.0;
-        *handles.entry(key.to_string()).or_insert(next)
-    });
+/// Build an `IScriptResourceHandle` (`0x4DF854`) carrying native `(+0x8, +0xC)`
+/// words (`first`, `reference`).
+pub fn resource_handle(
+    first: u32,
+    reference: u32,
+    key: Option<&str>,
+    ctx: &mut Context,
+) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
     object
-        .set(JsString::from("__p2a_id"), JsValue::from(id), false, ctx)
-        .map_err(|error| anyhow!("srpgstudio: SoundHandle id: {error}"))?;
-    // The handle's identity is its key's stable id; methods that the stock
-    // call sites use on a handle are `getName` only in editors, the runtime
-    // passes it back to the media manager.
-    let identity = FunctionObjectBuilder::new(
+        .set(
+            JsString::from("__p2a_first"),
+            JsValue::from(f64::from(first)),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: ResourceHandle first: {error}"))?;
+    object
+        .set(
+            JsString::from("__p2a_ref"),
+            JsValue::from(f64::from(reference)),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: ResourceHandle ref: {error}"))?;
+    if let Some(key) = key {
+        object
+            .set(
+                JsString::from("__p2a_key"),
+                JsValue::from(JsString::from(key)),
+                false,
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio: ResourceHandle key: {error}"))?;
+    }
+    let handle_type = f64::from((reference >> 16) as i16);
+    let resource_id = f64::from((reference & 0xFFFF) as i16);
+    let color_index = f64::from((first >> 16) as i16);
+    let src_x = f64::from(first & 0xFF);
+    let src_y = f64::from((first >> 8) & 0xFF);
+    let is_null = first == 0 && reference == crate::sound::UNSET_REFERENCE;
+    for (name, val) in [
+        ("getHandleType", JsValue::from(handle_type)),
+        ("getResourceId", JsValue::from(resource_id)),
+        ("getColorIndex", JsValue::from(color_index)),
+        ("getSrcX", JsValue::from(src_x)),
+        ("getSrcY", JsValue::from(src_y)),
+        ("isNullHandle", JsValue::from(is_null)),
+        ("getId", JsValue::from(resource_id)),
+    ] {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, _args, val, _ctx| Ok(val.clone()),
+                val,
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: ResourceHandle.{name}: {error}"))?;
+    }
+    let equal = FunctionObjectBuilder::new(
         ctx.realm(),
-        NativeFunction::from_copy_closure(media_handle_get_id),
+        NativeFunction::from_copy_closure(media_handle_is_equal),
     )
-    .name(JsString::from("getId"))
-    .length(0)
+    .name(JsString::from("isEqualHandle"))
+    .length(1)
     .build();
     object
-        .set(JsString::from("getId"), identity, false, ctx)
-        .map_err(|error| anyhow!("srpgstudio: SoundHandle.getId: {error}"))?;
+        .set(JsString::from("isEqualHandle"), equal, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ResourceHandle.isEqualHandle: {error}"))?;
     Ok(object.into())
 }
 
-fn media_handle_identity(value: Option<&JsValue>, ctx: &mut Context) -> Result<f64> {
-    let Some(value) = value else { return Ok(0.0) };
+/// `root.createResourceHandle(isRuntime, id, colorIndex, xSrc, ySrc)` (`0x427720`).
+pub fn create_resource_handle(
+    is_runtime: bool,
+    id: i32,
+    color_index: i32,
+    x_src: i32,
+    y_src: i32,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    let first = (((color_index as u32) & 0xFFFF) << 16)
+        | (((y_src as u32) & 0xFF) << 8)
+        | ((x_src as u32) & 0xFF);
+    let reference = ((if is_runtime { 1u32 } else { 0u32 }) << 16) | ((id as u32) & 0xFFFF);
+    resource_handle(first, reference, None, ctx)
+}
+
+/// `root.createEmptyHandle()` (`0x4277E0`).
+pub fn create_empty_handle(ctx: &mut Context) -> Result<JsValue> {
+    resource_handle(0, crate::sound::UNSET_REFERENCE, None, ctx)
+}
+
+fn media_handle_raw(value: Option<&JsValue>, ctx: &mut Context) -> Result<(u32, u32)> {
+    let Some(value) = value else {
+        anyhow::bail!("MediaManager: a sound handle is required");
+    };
     if !value.is_object() {
-        return Ok(0.0);
+        anyhow::bail!("MediaManager: a sound handle is required, got {value:?}");
     }
-    let id = value
+    let obj = value
         .as_object()
-        .and_then(|object| object.get(JsString::from("__p2a_id"), ctx).ok())
-        .and_then(|value| value.as_number())
-        .unwrap_or(0.0);
-    Ok(id)
+        .ok_or_else(|| anyhow::anyhow!("MediaManager: the argument is not a sound handle"))?;
+    let first = obj
+        .get(JsString::from("__p2a_first"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        .ok_or_else(|| anyhow::anyhow!("MediaManager: the argument is not a resource handle"))?;
+    let reference = obj
+        .get(JsString::from("__p2a_ref"), ctx)
+        .ok()
+        .and_then(|v| v.as_number())
+        .ok_or_else(|| anyhow::anyhow!("MediaManager: the argument is not a resource handle"))?;
+    let first = u32::try_from(first as i64)
+        .map_err(|_| anyhow::anyhow!("MediaManager: handle word +0x8 ({first}) outside u32"))?;
+    let reference = u32::try_from(reference as i64)
+        .map_err(|_| anyhow::anyhow!("MediaManager: handle word +0xC ({reference}) outside u32"))?;
+    Ok((first, reference))
 }
 
-fn media_handle_get_id(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(0.0))
+fn media_handle_is_equal(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let Ok(lhs) = media_handle_raw(Some(this), ctx) else {
+        return Ok(JsValue::from(false));
+    };
+    let Ok(rhs) = media_handle_raw(args.first(), ctx) else {
+        return Ok(JsValue::from(false));
+    };
+    Ok(JsValue::from(lhs == rhs))
 }
 
-
-
-fn media_active_handle(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow().0)))
+fn media_active_handle(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let (first, reference) = crate::audio::active_music_raw();
+    resource_handle(first, reference, None, ctx)
+        .map_err(|error| js_err(format!("MediaManager.getActiveMusicHandle: {error:#}")))
 }
 
 fn media_active_time(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow().1)))
+    Ok(JsValue::from(MEDIA_ACTIVE_TIME.with(|slot| *slot.borrow())))
 }
 
 /// `list.getDataFromId(mapId)`: `0x45A730`'s lookup over the walked records.
@@ -5186,7 +5368,7 @@ fn map_record_from_id(
 
 fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let value = js_int_arg(args, 0, "MediaManager.setActiveMusicTime", ctx)?;
-    MEDIA_ACTIVE_MUSIC.with(|slot| slot.borrow_mut().1 = f64::from(value));
+    MEDIA_ACTIVE_TIME.with(|slot| *slot.borrow_mut() = f64::from(value));
     Ok(JsValue::undefined())
 }
 

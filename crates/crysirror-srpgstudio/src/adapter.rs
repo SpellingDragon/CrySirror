@@ -54,6 +54,7 @@ use serde::Deserialize;
 
 use crate::{
     archive::sdts::{Store, read_data_section, read_header, read_store_run},
+    audio::{self, AudioState},
     crypto::{derive_data_schedule, record_material},
     draw,
     event::{
@@ -64,6 +65,7 @@ use crate::{
     project::{ProjectConfig, ProjectGraphics, ProjectUi},
     scene::{self, Scene},
     script_js::{Js, JsString, JsValue, LoadReport, RootDispatch, SRPG_STUDIO_JS, ScriptContext},
+    sound,
 };
 
 /// Engine id of this port, as the launch plan and the registry spell it.
@@ -489,6 +491,8 @@ pub struct SrpgVm {
     scene_entered: bool,
     /// The frame's draw list and the last committed visual set.
     draw: Rc<RefCell<draw::DrawState>>,
+    /// The media manager's state and queued playback calls.
+    audio: Rc<RefCell<AudioState>>,
 }
 
 impl SrpgVm {
@@ -510,6 +514,7 @@ impl SrpgVm {
             last_tick: None,
             scene_entered: false,
             draw: Rc::new(RefCell::new(draw::DrawState::new(screen))),
+            audio: Rc::new(RefCell::new(AudioState::new(client))),
         }
     }
 
@@ -564,9 +569,14 @@ impl SrpgVm {
             js.register_root(member.name)?;
         }
         let report = {
+            let _audio = audio::lend(Rc::clone(&self.audio));
             let mut scope = js.host(host);
             scope.load_store(&store, &mut file)?
         };
+        self.audio
+            .borrow_mut()
+            .drain(host)
+            .context("srpgstudio: load_store audio")?;
         log::info!(
             "srpgstudio: {} of {} script units of {} evaluated in definition order, {} \
              unit error(s); {} declared root members published",
@@ -662,6 +672,35 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().project_ui = Some(project_ui);
+        // `root.querySoundHandle`'s table (project `+0x448`, class `0x2BE`).
+        // A copy without the table still boots; the member fails with the
+        // decoder's named reason.
+        match sound::decode(&section) {
+            Ok(table) => {
+                log::info!(
+                    "srpgstudio: project sound table at {:#x}: {} record(s), {} music / {} SE",
+                    table.offset,
+                    table.records().len(),
+                    table
+                        .records()
+                        .iter()
+                        .filter(|record| record.kind == sound::SoundKind::Music)
+                        .count(),
+                    table
+                        .records()
+                        .iter()
+                        .filter(|record| record.kind == sound::SoundKind::Sound)
+                        .count()
+                );
+                self.audio.borrow_mut().install_table(Ok(table));
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the project sound table is not decoded: {error:#}");
+                self.audio
+                    .borrow_mut()
+                    .install_table(Err(format!("{error:#}")));
+            }
+        }
         // The project graphics lists `root.queryUI` addresses (class 0x12E).
         // The native constructor builds fifteen empty lists per selector and
         // the section carries the selector-0 records only; a copy without the
@@ -852,26 +891,30 @@ impl SrpgVm {
             .borrow_mut()
             .set_map_chip_size(crate::map_chip::DEFAULT_CHIP_SIZE);
         match std::fs::read(self.config.game_dir.join("runtime.rts")) {
-            Ok(bytes) => match crate::map_chip::decode(&bytes) {
-                Ok(sheets) => {
-                    log::info!(
-                        "srpgstudio: map chip sheets: {} record(s) from the runtime pool's \
-                         set-A slot 0",
-                        sheets.len()
-                    );
-                    self.draw.borrow_mut().install_chip_sheets(Some(sheets));
+            Ok(bytes) => {
+                let bytes: Arc<[u8]> = Arc::from(bytes);
+                match crate::map_chip::decode(&bytes) {
+                    Ok(sheets) => {
+                        log::info!(
+                            "srpgstudio: map chip sheets: {} record(s) from the runtime pool's \
+                             set-A slot 0",
+                            sheets.len()
+                        );
+                        self.draw.borrow_mut().install_chip_sheets(Some(sheets));
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "srpgstudio: the map chip sheets are not decoded: {error:#}"
+                        );
+                        self.draw.borrow_mut().install_chip_sheets(None);
+                    }
                 }
-                Err(error) => {
-                    log::warn!(
-                        "srpgstudio: the map chip sheets are not decoded: {error:#}"
-                    );
-                    self.draw.borrow_mut().install_chip_sheets(None);
-                }
-            },
+                self.audio.borrow_mut().install_pool(Arc::clone(&bytes));
+            }
             Err(error) => {
                 log::warn!(
-                    "srpgstudio: runtime.rts is not readable, so the map chip sheets are not \
-                     decoded: {error}"
+                    "srpgstudio: runtime.rts is not readable, so the map chip sheets and the \
+                     sound pool are not decoded: {error}"
                 );
                 self.draw.borrow_mut().install_chip_sheets(None);
             }
@@ -898,6 +941,30 @@ impl SrpgVm {
                     "srpgstudio: the unit char-chip sheets are not decoded: {error:#}"
                 );
                 self.draw.borrow_mut().install_unit_chip_sheets(None);
+            }
+        }
+        match sound::ProjectAudioLibrary::decode_from_file(
+            path.clone(),
+            &mut file,
+            &header,
+            crate::crypto::derive_record_schedule(&material),
+        ) {
+            Ok(library) => {
+                log::info!(
+                    "srpgstudio: project audio library indexed from data.dts: {} BGM (group 30), \
+                     {} SE (group 31)",
+                    library.records(sound::SoundKind::Music).len(),
+                    library.records(sound::SoundKind::Sound).len()
+                );
+                self.audio
+                    .borrow_mut()
+                    .install_project_library(Ok(library));
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: project audio library not indexed: {error:#}");
+                self.audio
+                    .borrow_mut()
+                    .install_project_library(Err(format!("{error:#}")));
             }
         }
         log::info!(
@@ -1329,8 +1396,14 @@ impl SrpgVm {
         };
         let values: Vec<JsValue> = args.iter().map(|value| JsValue::from(*value)).collect();
         let _draw = draw::lend(Rc::clone(&self.draw));
+        let audio = audio::lend(Rc::clone(&self.audio));
         js.host(host).call_hook(name, &values)
             .with_context(|| format!("srpgstudio: ScriptCall_{name} failed"))?;
+        drop(audio);
+        self.audio
+            .borrow_mut()
+            .drain(host)
+            .with_context(|| format!("srpgstudio: ScriptCall_{name} audio"))?;
         Ok(())
     }
 }
@@ -1718,6 +1791,8 @@ impl RootDispatch for RootSurface {
                 Some(self.decoration(member, _args, ctx))
             }
             "querySoundHandle" => Some(self.sound_handle(_args, ctx)),
+            "createEmptyHandle" => Some(self.empty_handle(ctx)),
+            "createResourceHandle" => Some(self.resource_handle(_args, ctx)),
             "queryUI" => Some(self.query_ui(_args, ctx)),
             "queryTextUI" => Some(self.query_text_ui(_args, ctx)),
             _ => None,
@@ -1816,9 +1891,10 @@ impl RootSurface {
 
     /// `root.getMediaManager()`: the media manager object.
     ///
-    /// The title asks `setSoundVolume` while the demo entry fades; volumes are
-    /// stored, playback entry points fail by name until the media pool wiring
-    /// lands (SATD-srpgstudio-audio).
+    /// The title asks `setSoundVolume` while the demo entry fades; the setters
+    /// now update per-mille gains and re-gain the live channels. Playback entry
+    /// points queue the adapter's shared `PlayAudio`/`StopAudio` commands at
+    /// the hook boundary ([`crate::audio`]).
     fn media_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("getMediaManager")
             .context("srpgstudio: getMediaManager is not in ROOT_MEMBERS")?;
@@ -1931,7 +2007,7 @@ impl RootSurface {
     /// The handler copies the interface at `[0x5032B4]`. The stock Setup
     /// wrappers pre-build material images through it; the material tables are
     /// not decoded, so `createImage` answers an opaque handle and the voice
-    /// entry points fail by name (SATD-srpgstudio-audio).
+    /// entry points fail by name (SATD-srpgstudio-material-voice).
     fn material_manager(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("getMaterialManager")
             .context("srpgstudio: getMaterialManager is not in ROOT_MEMBERS")?;
@@ -1998,11 +2074,12 @@ impl RootSurface {
         crate::script_js::user_extension(&config.user_extension, ctx)
     }
 
-    /// `root.querySoundHandle(key)`: a handle naming the key.
+    /// `root.querySoundHandle(key)`: the handle of a decoded sound record.
     ///
-    /// The project sound table is not decoded, so existence cannot be judged;
-    /// the handle carries the key for the media manager's log and state
-    /// (SATD-srpgstudio-audio).
+    /// The key is resolved against the project sound table (class `0x2BE`,
+    /// project `+0x448`); an unknown key fails by name with the table's
+    /// location instead of answering an opaque handle. The handle carries the
+    /// record's `+0x18`/`+0x1C` words the media manager reads back.
     fn sound_handle(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("querySoundHandle")
             .context("srpgstudio: querySoundHandle is not in ROOT_MEMBERS")?;
@@ -2020,7 +2097,40 @@ impl RootSurface {
                     .unwrap_or_default()
             })
             .unwrap_or_default();
-        crate::script_js::sound_handle(&key, ctx)
+        let (first, reference) = audio::resolve_key(&key)?;
+        crate::script_js::resource_handle(first, reference, Some(&key), ctx)
+    }
+
+    fn empty_handle(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("createEmptyHandle")
+            .context("srpgstudio: createEmptyHandle is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.createEmptyHandle is {:?}, not Handled",
+            row.status
+        );
+        crate::script_js::create_empty_handle(ctx)
+    }
+
+    fn resource_handle(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
+        let row = host_api::root_member("createResourceHandle")
+            .context("srpgstudio: createResourceHandle is not in ROOT_MEMBERS")?;
+        ensure!(
+            row.status == Status::Handled,
+            "srpgstudio: root.createResourceHandle is {:?}, not Handled",
+            row.status
+        );
+        let is_runtime = args.first().is_some_and(JsValue::to_boolean);
+        let int_at = |i: usize, ctx: &mut ScriptContext| -> i32 {
+            args.get(i)
+                .and_then(|v| v.to_i32(ctx).ok())
+                .unwrap_or(0)
+        };
+        let id = int_at(1, ctx);
+        let color_index = int_at(2, ctx);
+        let x_src = int_at(3, ctx);
+        let y_src = int_at(4, ctx);
+        crate::script_js::create_resource_handle(is_runtime, id, color_index, x_src, y_src, ctx)
     }
 
     /// `root.queryUI(key)`: the project UI record's picture, or null.

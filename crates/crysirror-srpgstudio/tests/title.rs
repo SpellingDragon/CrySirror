@@ -230,6 +230,8 @@ struct TitleHost {
     logs: Vec<String>,
     scene: SceneState,
     submitted: Vec<Vec<Command>>,
+    /// Asset providers the adapter mounted (the sound provider).
+    providers: Vec<std::sync::Arc<dyn crysirror_core::vfs::VfsProvider>>,
 }
 
 impl Default for TitleHost {
@@ -242,6 +244,7 @@ impl Default for TitleHost {
             logs: Vec::new(),
             scene: SceneState::default(),
             submitted: Vec::new(),
+            providers: Vec::new(),
         }
     }
 }
@@ -295,6 +298,15 @@ impl HostServices for TitleHost {
             client,
             sequence: self.logs.len() as u64,
         })
+    }
+    fn mount_asset_provider(
+        &mut self,
+        _client: ClientId,
+        _point: &str,
+        provider: std::sync::Arc<dyn crysirror_core::vfs::VfsProvider>,
+    ) -> crysirror_core::Result<()> {
+        self.providers.push(provider);
+        Ok(())
     }
     /// The fill asset path: decode through the crate's shared-decoder route,
     /// so the host's answer (size, opacity) is the decoder's, not the test's.
@@ -1814,6 +1826,7 @@ fn chip_map(width: u32, height: u32, cells: Vec<u32>, cells_second: Vec<u32>) ->
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0; 6],
         opening_events: Vec::new(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0,
     }
 }

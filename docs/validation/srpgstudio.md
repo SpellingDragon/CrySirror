@@ -199,3 +199,30 @@ launch path, and every cell of the platform matrix other than the macOS desktop
 host. The port registers, boots, decrypts the section and runs one event page; it
 does not play a scenario. `system.dat` was parsed only for its envelope and its
 16-byte body; the rest of its role stays open.
+
+## Audio wiring and MP3/Ogg/WAV closure (2026-12-12)
+
+Closed `SATD-srpgstudio-mp3-pool` and wired the project sound table
+(`project+0x448`, class `0x2BE`), `runtime.rts` pool set B (slot 0 BGM / slot 1
+SE), `data.dts` bulk groups 30 (BGM, 107 records) and 31 (SE, 198 records,
+RC4-decrypted lazily on playback), `IScriptResourceHandle` (`0x4DF854`),
+`root.createEmptyHandle`, `root.createResourceHandle`, and the seven
+`IScriptMapInfo` music handle slots (`+0x1E8..+0x220`).
+
+Retail evidence (`SRPG_CENSUS_GAME=<game-root> cargo test --release -p crysirror-srpgstudio --test sound -- --nocapture`):
+
+- Sound table at `0x1485f4c`: 33 records (`titlemusic` = `0x20000` unassigned,
+  `commandselect` = runtime SE id 1 Ogg, `commandcursor` = project SE id 161
+  MP3, `commandcancel` = project SE id 168 Ogg, `gameovermusic` = project BGM
+  id 29 MP3); start map (index 1) `getPlayerTurnMusicHandle()` = project BGM
+  id 4 Ogg.
+- Real MP3, Ogg, and WAV streams all open through `media::open_audio` into
+  `crysirror-audio` (`symphonia`) and decode non-zero stereo PCM frames at
+  44100 Hz (`project-se-161.mp3`, `project-se-168.ogg`, `project-bgm-29.mp3`,
+  `project-bgm-4.ogg`, `runtime-se-1.ogg`, `project-se-19.wav`).
+- Full retail VM title-menu playback: `DOWN` emits `PlayAudio` for
+  `srpg-audio/project-se-161.mp3`, `ENTER` on disabled Continue emits
+  `srpg-audio/project-se-158.mp3`, `ENTER` on New Game emits
+  `srpg-audio/runtime-se-1.ogg`; each asset reads through the mounted
+  `SoundProvider` and decodes to PCM.
+

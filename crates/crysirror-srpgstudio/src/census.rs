@@ -201,7 +201,7 @@ pub fn census(dir: &Path) -> Result<Census> {
             match division.kind {
                 MediaKind::Png => rts_png += 1,
                 MediaKind::Ogg => rts_ogg += 1,
-                MediaKind::Jpeg | MediaKind::Mp3 => {}
+                MediaKind::Jpeg | MediaKind::Mp3 | MediaKind::Wav => {}
             }
         }
     }
