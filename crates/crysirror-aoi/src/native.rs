@@ -2779,6 +2779,102 @@ pub const TRANSITION_RATE: u8 = 2;
 pub const TRANSITION_MAX_STRENGTH: u8 = 0xf;
 
 
+// `0x405fec` sprite slots
+// ----------------------
+//
+// `0x52`/`0x53` index the ten-entry `work+0x38` sprite table. The thunk
+// clamps the slot with `_AoiMathLimit(v,-1,9)`; a negative slot runs
+// `_AgsSpriteDeleteLump(work+0x38, 0xa)` and creates nothing. `0x52` then
+// calls `_AgsSpritePossSet(sprite, x_table[slot] - rect, rect_y)`, where
+// `rect` is the decoded sprite width and the x table at `0x406009` holds
+// nine dwords (`0x14,0x5f,0xaa,0xf5,0x140,0x18b,0x1d6,0x221,0x26c`).
+// A slot of 9 is inside the table clamp but past the x table; the adapter
+// refuses it by name instead of reading the following dword.
+//
+// `_AgsTerritoryChangeEffect@8` (`0x442138`) receives the effect word and
+// `0x6342`; the title's `Transition` (`0x10011ef4`) splits the word as
+// `10 * family + digit`. Retail `0x53` uses 12 (family 0xa, digit 2);
+// digit 1 (0xb) is the measured ramp and digit 2 is its unmeasured sibling,
+// modelled with the same rate and cap.
+
+/// Rows in the `work+0x38` sprite table (`_AgsSpriteDeleteLump(work+0x38,0xa)`).
+pub const SPRITE_SLOT_COUNT: usize = 10;
+
+/// The nine-dword x table at `0x406009`: `x_table[slot] - rect` is the
+/// `_AgsSpritePossSet` x for `0x52`.
+pub const SPRITE_X_TABLE: [i32; 9] = [
+    0x14, 0x5f, 0xaa, 0xf5, 0x140, 0x18b, 0x1d6, 0x221, 0x26c,
+];
+
+/// `x_table[slot]` for a slot `0x405fec` clamped to `-1..=9`.
+///
+/// Nine entries exist; a clamped slot of 9 would read the dword after the
+/// table, so the adapter refuses it by name. A negative slot never reaches
+/// the position call (the thunk deletes the lump and returns).
+pub fn sprite_x(slot: i32) -> Result<i32> {
+    ensure!(
+        (0..SPRITE_X_TABLE.len() as i32).contains(&slot),
+        "sprite slot {slot} is outside the {}-entry x table at 0x406009; 0x405fec clamps to \
+         -1..=9 but only slots 0..=8 carry an x",
+        SPRITE_X_TABLE.len()
+    );
+    Ok(SPRITE_X_TABLE[slot as usize])
+}
+
+/// One `_AgsTerritoryChangeEffect` id, split as `0x10011ef4` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerritoryEffect {
+    /// The word the script passed (`0x53` operand 2, default `0xa`).
+    pub id: i32,
+    /// `id / 10`.
+    pub family: i32,
+    /// `id % 10`.
+    pub digit: i32,
+    /// Strength added per tick (`0x1001209a`); 0 when the row is unmodelled.
+    pub rate: u8,
+    /// Delay before the ramp (`0x10011ff1` row); 0 when unmeasured.
+    pub delay_ms: u32,
+}
+
+impl TerritoryEffect {
+    /// True when the adapter applies a measured or sibling-modelled ramp.
+    ///
+    /// Family `0xa` digit 1 (`0xb`, 30 ms, rate 2) is measured; digit 2
+    /// (`0xc`, the retail `0x53` id) uses the same row as a model. Other
+    /// families are recorded but not applied: `0x10011ff1` only provides the
+    /// family-`0xa` rows this adapter decoded.
+    pub fn modelled(&self) -> bool {
+        self.rate != 0
+    }
+}
+
+/// `0x10011ef4`: split the `_AgsTerritoryChangeEffect@8` word and pick the
+/// raster row. Negative ids fail by name; a family other than `0xa` is
+/// carried unmodelled (rate 0) because no row for it was decoded.
+pub fn territory_effect(id: i32) -> Result<TerritoryEffect> {
+    ensure!(
+        id >= 0,
+        "_AgsTerritoryChangeEffect id {id} is negative; 0x10011ef4 splits the word as \
+         10 * family + digit"
+    );
+    let family = id / 10;
+    let digit = id % 10;
+    let (rate, delay_ms) = match (family, digit) {
+        // `0x10011ff1` row 1: family 1 (10 * family = 0xa), digit 1 (0xb) — rate 2, delay 30 ms.
+        (1, 1) => (2, 30),
+        // The sibling row retail `0x53` uses (0xc = 12): same rate and delay model.
+        (1, 2) => (2, 30),
+        _ => (0, 0),
+    };
+    Ok(TerritoryEffect {
+        id,
+        family,
+        digit,
+        rate,
+        delay_ms,
+    })
+}
+
 /// `0x420290` (`OfficeTarget`): the `0x81` status message becomes a text
 /// sprite. AGS creates it through `_AgsSpriteCreatText` (GDI), which adopt
 /// must not port; the adapter publishes a shared-text node under one scene id
@@ -2794,6 +2890,40 @@ pub fn publish_status(
         z: 11,
         visual: Visual::Text(TextRun {
             text: text.to_string(),
+            font: face,
+            size_px: MESSAGE_FONT_SIZE,
+            bounds: Rect {
+                x: STATUS_LEFT,
+                y: STATUS_TOP,
+                width: STATUS_WIDTH,
+                height: STATUS_HEIGHT,
+            },
+            color: Color([255, 255, 255, 255]),
+            layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+        }),
+    };
+    Ok(host.submit(client, &[Command::PutVisual { id, node }])?)
+}
+
+/// `0x41d630` (`MonsterSucceed`) publishes its five-row table as one shared
+/// text node.
+///
+/// The native task allocates a `0x3e46c`-byte work area and its entry
+/// `0x41d71e` draws the window; that drawing is not decoded, so the adapter
+/// publishes the rows it does model (name and the three record attributes)
+/// under one scene id. The text is the script's own data, never a reworded
+/// native string.
+pub fn publish_party(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    rows: &[String],
+    id: u32,
+) -> Result<()> {
+    let face = resolve_message_face(host, client)?;
+    let node = VisualNode {
+        z: 10,
+        visual: Visual::Text(TextRun {
+            text: rows.join("\n"),
             font: face,
             size_px: MESSAGE_FONT_SIZE,
             bounds: Rect {

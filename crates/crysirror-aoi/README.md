@@ -109,22 +109,22 @@ matched case-insensitively after `\` → `/` normalisation.
 
 ## Limits and remaining gaps
 
-* 31 of the 47 opcodes the retail scripts use dispatch with an established
-  effect; 16 are `Open` in their captured form — the operand layout is fixed and
-  the request lands in `Machine::unmapped()`, the instruction advances and the
-  machine warns once per opcode, with nothing invented. `0xe1`
+* all 47 opcodes the retail scripts use dispatch with a mapped effect. The three
+  defined-but-unused opcodes `0x63`/`0x64`/`0x65` stay `Open`: their operand
+  layout is fixed and a script that reached one lands in `Machine::unmapped()`,
+  advances and is warned about once per opcode, with nothing invented. `0xe1`
   (`_CTaskMoviePlay`) degrades: the movie task ends instantly, its name lands in
   `Machine::degraded()` and the VM diagnostics, and the script continues,
   because the frames are Indeo 5 and no shared decoder exists (SATD #1).
   `0x70`/`0x71`/`0x77` act on the title menu's record table and fail by name
   before that table exists. See `docs/native-api/aoi.md` and `SATD.md`.
-* `0x52 <file> <slot> <unread> <effect>` creates the sprite and publishes it
-  (the scene node uses the decoded extent and the third operand as `z`); all
-  2,717 retail occurrences are that shape. `0x53 <slot> <effect>` is the same
-  `0x405fec` thunk with a 0 name: it reads no string, addresses the slot a
-  preceding `0x52` filled and only runs the transition, so it records slot and
-  effect and advances. The transition catalogue is unmodelled, and the natives'
-  9-entry x table (`0x14,0x5f,…,0x26c`) is not applied to the node yet.
+* `0x52 <file> <slot> <unread> <effect>` creates the sprite and publishes it at
+  `x_table[slot] - width` (the nine dwords at `0x406009`); all 2,717 retail
+  occurrences are that shape. `0x53 <slot> <effect>` is the same `0x405fec`
+  thunk with a 0 name: it reads no string, removes the node the slot holds (all
+  ten at -1) and runs `_AgsTerritoryChangeEffect`, whose word is split as
+  `10 * family + digit` (family 0xa digit 1 measured; digit 2, the retail 12,
+  modelled as its sibling).
 * `0x07` is `_CTaskWait@16(v,0x1403,0x2000,2)`: a per-tick predicate, not a
   clock deadline. `vm::Machine` yields `WaitForInput` per frame, wakes on a
   `(Trg&0x1403)||(Cnt&0x2000)||(TrgEx&2)` hit and keeps the budget, masks and

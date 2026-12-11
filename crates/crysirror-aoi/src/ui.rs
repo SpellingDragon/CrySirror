@@ -44,6 +44,29 @@ pub const LOG_LINE_CHARS: usize = 0x30;
 pub const PANEL_SLOTS: usize = 12;
 /// `_AoiMathLimit` bounds of the three record attributes (`+0x1d9`..`+0x1db`).
 pub const ATTRIBUTE_LIMITS: [(u8, u8); 3] = [(0, 6), (0, 3), (0, 4)];
+/// Rows in the `MonsterSucceed` active table (`work+0x2a14`/`+0x2bdc`): five
+/// `0x1e8`-byte rows `0x41ebb2`/`0x41ecdf`/`0x41ed84` scan by name.
+pub const PARTY_SLOTS: usize = 5;
+/// `_AoiCardInit` rows: `0x4070fd` walks `0xc8` 8-byte visibility entries at
+/// `work+0x3ecc0`, whose card index points into the `0x70`-byte table at
+/// `work+0x47870` (`0x60` registers, `0x61` selects).
+pub const CARD_ROWS: usize = 0xc8;
+/// `work+0x3f308`: five `0x40`-byte rows; name at `+0`, 64-bit total at
+/// `+0x38`. `0x423315` adds the `0x62` product to the matching row.
+pub const POINT_ROWS: usize = 5;
+
+/// One `_AoiCardInit` row (`work+0x47870`, `0x70` bytes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Card {
+    /// Row name `_AoiStrcmp` compares (`0x407264`, `0x4070fd`, `0x407a3f`).
+    pub name: String,
+    /// The four dwords `0x4072d0` stores from the `0x60` operands. Their
+    /// individual meaning is not decoded; they are carried as written.
+    pub fields: [u32; 4],
+    /// `work+0x3ecc0` entry: `0x4070fd` marks a card the viewer showed and
+    /// `0x407a3f` reads the mark for `0x66`'s flag.
+    pub visible: bool,
+}
 
 /// One `0x1e8`-byte ground record, keeping the fields `0x70`/`0x71`/`0x77` use.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +126,23 @@ pub struct Ground {
     /// clears it with the rest of the block on a new game.
     log: Vec<String>,
     records: Vec<Record>,
+    /// `work+0x2a14`/`+0x2bdc`: the five `0x1e8`-byte rows `0x73`/`0x74`/`0x75`
+    /// scan by name. Outside the `0x44450` save image (`+0x33a0`), so a save
+    /// neither writes nor restores it.
+    party: Vec<Record>,
+    /// `work+0x47870`: the `_AoiCardInit` rows `0x60` registers (count at
+    /// `+0x47874`), with the `0x3ecc0` mark `0x61` sets and `0x66` reads.
+    cards: Vec<Card>,
+    /// `work+0x3f308`: five `0x40`-byte rows; name at `+0`, 64-bit total at
+    /// `+0x38`. `0x423315` (`0x62`) adds a product to the matching row.
+    points: Vec<(String, i64)>,
+    /// `0x50`: the name/value pair `0x402c9f` receives. The native territory
+    /// image load is not decoded, so the pair is carried as written.
+    territory: Option<(String, i32)>,
+    /// `0xe2`: the `GameLanking` task's value and name (`0x413440`).
+    lanking: Option<(i32, String)>,
+    /// `0xe3`: the `MarrySelect` task's value (`0x423a43`).
+    marry: Option<i32>,
 }
 
 impl Default for Ground {
@@ -125,6 +165,12 @@ impl Default for Ground {
             status: String::new(),
             log: Vec::new(),
             records: Vec::new(),
+            party: Vec::new(),
+            cards: Vec::new(),
+            points: Vec::new(),
+            territory: None,
+            lanking: None,
+            marry: None,
         }
     }
 }
@@ -138,6 +184,16 @@ impl Ground {
         self.records.clear();
         self.status.clear();
         self.log.clear();
+        // Adapter model: the active/card/point tables live outside the
+        // `0x0x11114`-dword `0x422db0` clear, but their native owners
+        // (`MonsterSucceed`, `_AoiCardInit`) are allocated per session, so a
+        // new game starts them empty.
+        self.party.clear();
+        self.cards.clear();
+        self.points.clear();
+        self.territory = None;
+        self.lanking = None;
+        self.marry = None;
         self.at_47601 = 0;
         self.at_47602 = 0;
         self.bar_visible = [0; 9];
@@ -208,14 +264,6 @@ impl Ground {
     /// The session history lines `LogWnd` pages through (`ground+0x2fe4`).
     pub fn log(&self) -> &[String] {
         &self.log
-    }
-
-    /// Rebuild a snapshot's history; the caller bounds the line count.
-    pub(crate) fn set_log(&mut self, log: Vec<String>) {
-        self.log = log;
-        while self.log.len() > LOG_LINES {
-            self.log.remove(0);
-        }
     }
 
     /// `ground + 0x3f588`: the 100-byte status message `0x81` copies.
@@ -332,6 +380,13 @@ impl Ground {
             status,
             log,
             records,
+            // Outside the `0x44450` save image: a restore starts them empty.
+            party: Vec::new(),
+            cards: Vec::new(),
+            points: Vec::new(),
+            territory: None,
+            lanking: None,
+            marry: None,
         }
     }
 
@@ -401,6 +456,200 @@ impl Ground {
     pub fn game_start_loaded(&mut self) {
         self.at_475fc = 1;
         self.at_47602 = 1;
+    }
+
+    /// The five rows `0x73`/`0x74`/`0x75` scan (`work+0x2a14`).
+    pub fn party(&self) -> &[Record] {
+        &self.party
+    }
+
+    /// A copy of the first ground row named `name` (`_AoiStrcmp`, exact).
+    pub fn record(&self, name: &str) -> Option<Record> {
+        self.records.iter().find(|row| row.name == name).cloned()
+    }
+
+    /// `0x41ebb2`: copy a ground row into the five-slot active table.
+    ///
+    /// The native matches `name` against the slot rows and copies the row at
+    /// the `work+0x46e70` cursor into the matching slot. The cursor is not
+    /// written by any opcode in this profile, so the adapter keys the copy by
+    /// the row's own name and replaces that row or takes the first free slot
+    /// (adapter model; the native `work+0x46e70` cursor row is not ported).
+    pub fn party_insert(
+        &mut self,
+        row: Record,
+        opcode: u8,
+        unit: u32,
+        pc: usize,
+    ) -> Result<usize> {
+        if let Some(index) = self.party.iter().position(|slot| slot.name == row.name) {
+            self.party[index] = row;
+            return Ok(index);
+        }
+        ensure!(
+            self.party.len() < PARTY_SLOTS,
+            "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) adds `{}` to the \
+             {PARTY_SLOTS}-row `MonsterSucceed` table, which is full",
+            row.name
+        );
+        self.party.push(row);
+        Ok(self.party.len() - 1)
+    }
+
+    /// `0x41ecdf`: the table carries a row named `name`.
+    pub fn party_contains(&self, name: &str) -> bool {
+        self.party.iter().any(|row| row.name == name)
+    }
+
+    /// `0x41ed84`: drop the row named `name`; false when the table has none.
+    pub fn party_remove(&mut self, name: &str) -> bool {
+        match self.party.iter().position(|row| row.name == name) {
+            Some(index) => {
+                self.party.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `0x41ed84` with a null name: clear all five slots.
+    pub fn party_clear(&mut self) {
+        self.party.clear();
+    }
+
+    /// `0x41eaf4`: delete the first row named `name` from the 500-row table.
+    ///
+    /// The native also refuses two names held in `Dragon.exe` literals
+    /// (`0x447cb4`/`0x447cb8`). Those are retail text; the port does not
+    /// embed them, so the guard is not reproduced (those literals are retail
+    /// text).
+    pub fn remove_record(&mut self, name: &str) -> bool {
+        match self.records.iter().position(|row| row.name == name) {
+            Some(index) => {
+                self.records.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// `0x4072d0`: upsert the `_AoiCardInit` row for `name`.
+    pub fn register_card(
+        &mut self,
+        name: String,
+        fields: [u32; 4],
+        opcode: u8,
+        unit: u32,
+        pc: usize,
+    ) -> Result<usize> {
+        if let Some(index) = self.cards.iter().position(|card| card.name == name) {
+            self.cards[index].fields = fields;
+            return Ok(index);
+        }
+        ensure!(
+            self.cards.len() < CARD_ROWS,
+            "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) registers card `{name}`; the \
+             table holds {CARD_ROWS} rows and none is free"
+        );
+        self.cards.push(Card {
+            name,
+            fields,
+            visible: false,
+        });
+        Ok(self.cards.len() - 1)
+    }
+
+    /// `0x4070fd`: the viewer opens the row named `name` and marks it in the
+    /// `0x3ecc0` list. Returns the row index, `None` when the table has none.
+    pub fn select_card(&mut self, name: &str) -> Option<usize> {
+        let index = self.cards.iter().position(|card| card.name == name)?;
+        self.cards[index].visible = true;
+        Some(index)
+    }
+
+    /// `0x407a3f`: the `0x3ecc0` list shows a card named `name`.
+    pub fn card_visible(&self, name: &str) -> bool {
+        self.cards
+            .iter()
+            .any(|card| card.name == name && card.visible)
+    }
+
+    /// Number of registered `_AoiCardInit` rows (`work+0x3f300`, `0x65`).
+    pub fn card_count(&self) -> usize {
+        self.cards.len()
+    }
+
+    /// `0x423315`: add a 64-bit delta to the row named `name`, clamped at 0.
+    ///
+    /// The native scans five rows and does nothing when none matches; the
+    /// adapter allocates the first free row on first use because the table's
+    /// native initialiser is not ported (adapter model). Returns the
+    /// row's total after the add.
+    pub fn add_points(&mut self, name: &str, delta: i64) -> i64 {
+        let index = match self.points.iter().position(|(row, _)| row == name) {
+            Some(index) => index,
+            None => {
+                if self.points.len() >= POINT_ROWS {
+                    return 0;
+                }
+                self.points.push((name.to_string(), 0));
+                self.points.len() - 1
+            }
+        };
+        let total = self.points[index].1.saturating_add(delta).max(0);
+        self.points[index].1 = total;
+        total
+    }
+
+    /// The total `0x62` left on the row named `name`, if any.
+    pub fn points(&self, name: &str) -> Option<i64> {
+        self.points
+            .iter()
+            .find(|(row, _)| row == name)
+            .map(|(_, value)| *value)
+    }
+
+    /// `0x404340`: the territory pair `0x402c9f` receives.
+    pub fn set_territory(&mut self, name: String, value: i32) {
+        self.territory = Some((name, value));
+    }
+
+    /// The last territory pair `0x50` set.
+    pub fn territory(&self) -> Option<(&str, i32)> {
+        self.territory
+            .as_ref()
+            .map(|(name, value)| (name.as_str(), *value))
+    }
+
+    /// `0x413440`: the `GameLanking` task's `(value, name)`.
+    pub fn set_lanking(&mut self, value: i32, name: String) {
+        self.lanking = Some((value, name));
+    }
+
+    /// The last `0xe2` pair.
+    pub fn lanking(&self) -> Option<(i32, &str)> {
+        self.lanking
+            .as_ref()
+            .map(|(value, name)| (*value, name.as_str()))
+    }
+
+    /// `0x423a43`: the `MarrySelect` task's value.
+    pub fn set_marry(&mut self, value: i32) {
+        self.marry = Some(value);
+    }
+
+    /// The last `0xe3` value.
+    pub fn marry(&self) -> Option<i32> {
+        self.marry
+    }
+
+    /// `0x423809`: the UI table clear `0x80` runs before a status message.
+    /// The adapter clears the active table and the card visibility marks.
+    pub fn clear_ui_table(&mut self) {
+        self.party.clear();
+        for card in &mut self.cards {
+            card.visible = false;
+        }
     }
 }
 

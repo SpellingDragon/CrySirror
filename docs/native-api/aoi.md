@@ -18,7 +18,7 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | VFS archives (`*.vfs`, version `0x0101`) | `archive::mount_archives` over the shared `aoi/vfs` reader; 19 archives / 10,599 rows mounted on the retail copy | `open` returns the whole entry body, bounded by `ENTRY_LIMIT` |
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
 | Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
-| Syscall surface | `syscalls::draw_image` for `0x52` (shared `aoi/iph`), BGM `0x40`/stop `0x41`/SE `0x42`; territory `0x50`/`0x51` and the `0x53` slot/effect recorded as unmapped | draw returns a decoded `ImageSurface`; BGM plays channel 0 with the `bgm%02d.ogg` entry and the session level; unmapped calls are listed, never dropped |
+| Syscall surface | `syscalls::draw_image` for `0x52` (shared `aoi/iph`), BGM `0x40`/stop `0x41`/SE `0x42`; territory `0x50`/`0x51`, the `0x53` slot/effect and the `0x60`..`0x66`/`0x72`..`0x80` tables are adapter state (no scene node is invented) | draw returns a decoded `ImageSurface`; BGM plays channel 0 with the `bgm%02d.ogg` entry and the session level; `0x52` places the sprite at `x_table[slot] - width` |
 | Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd` open their windows (03.15), `OmkMain` fails by name |
 | Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel + the `ofc_c00/c02/c03` keys, `0x41f74d` numeric slot script, `0x41fbf9`/`0x41fc80` poll | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0 and runs the `0x41f8ba` tail; the poll dispatches `+0x2c` SystemWnd, `+0x34` save window, `+0x38` load window; HUD and hotspot segments open |
 | Native save (`dragon.sav/dragon.dat`, `dragon.sav/dragon.red`) | `save::RecordContainer` / `save::RedSave` / `save::SessionSave`: `dragon.dat` is the 13-byte container alone (retail 233 bytes, header declaring `0x339c`, block sub-code 1); `dragon.red` prefixes it with `ARead8\0\0` and two opaque u32 words (retail 1548 bytes, header declaring `0x1b80`, block sub-code 2); no `0x94` XOR | the container, magic and atomic per-file export are modelled; the retail payloads use unported sub-codes and fail by name, while the raw-copy form round-trips |
@@ -156,15 +156,15 @@ handler addresses are in [the 03.4 section](#opcode-status-034).
 | `0x01` `0x05` `0x06` | `0x4031c1` `0x403320` `0x40332c` | advance only (accumulator/wait-flag resets; `0x05` is `0x403320`, `0x06` is `0x40332c` — corrected in 03.4) |
 | `0x02` `0x0b` | `0x4031c6` `0x403686` | read u32, jump |
 | `0x03` / `0x04` | `0x40321b` / `0x4032a2` | push `pc + 4` + jump / pop and jump |
-| `0x07` | `0x403338` | evaluate one value, `_CTaskWait@16` (unit: unknown, ms assumed) |
+| `0x07` | `0x403338` | evaluate one value, `_CTaskWait@16` (unit: one engine tick — `AGS.dll` `0x10004483` increments `task+0x10` per frame and completes at `counter >= v`) |
 | `0x20` | `0x4036ea` | `*op1 = *op2`, op1 must resolve to a slot |
 | `0x40` `0x41` `0x42` | `0x40428f` `0x4042be` `0x4042c9` | `_AgsSoundBgmPlay` / `_AgsSoundBgmStop` / `_AgsSoundWavePlayFile("se%03d.wav")` |
 | `0x4a` | `0x40422c` → `0x405589` | copy a 24-byte record into script slot `op1` (bound 30, table `gw+0x3204`) |
-| `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | territory create/change (argument meaning unknown) |
-| `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` (draw) |
+| `0x50` `0x51` | `0x404340` `0x4043c5` → `0x402c9f` | `0x50`: territory create/change (name + value carried); `0x51` argument meaning unknown |
+| `0x52` `0x53` | `0x404415` `0x40454e` → `0x405fec` | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` (draw), ten-slot table, `x_table[slot] - rect`; `0x53` deletes the slot and runs `_AgsTerritoryChangeEffect` |
 | `0x30` `0x32` `0x35` `0x81` | `0x403d7c` … → `0x405d08` | string-buffer append (message/status text); the SP.1 "load a sprite by name" reading is superseded by 03.13 |
 
-**Correction (2026-12-09):** the `0x52` `0x53` row above holds for `0x52` only; `0x40454e` passes 0 where `0x52` passes the string-table pointer, so `0x53` reads two numeric operands (sprite slot + `_AgsTerritoryChangeEffect` id) and creates no sprite.
+**Correction (2026-12-09):** the `0x52` `0x53` row above holds for `0x52` only; `0x40454e` passes 0 where `0x52` passes the string-table pointer, so `0x53` reads two numeric operands (sprite slot + `_AgsTerritoryChangeEffect` id) and creates no sprite. The slot's `Command::RemoveVisual` and the `10 * family + digit` effect split were added in 03.4.
 
 ### Stop point at SP.1 (behaviour, superseded by 03.4)
 
@@ -228,12 +228,9 @@ The four items below were closed by 03.4; see
 `SATD.md`.
 
 - ~~未知: `0x0a` conditional form~~ — resolved: two established forms.
-- ~~未知: `0x38`/`0x39` script-call convention~~ — resolved for `0x38`.
-- 未知: `0x38`/`0x39` script-call convention — `0x4040dc` passes an integer
-  where `0x402334` dereferences a `char*`, so a slot index and a name pointer
-  are both plausible.
-- 未知: `0x50`/`0x51` territory operand meaning, and the three integers `0x52`
-  carries (recorded verbatim, not interpreted).
+- ~~未知: `0x38`/`0x39` script-call convention~~ — resolved: `0x4040dc` passes an integer entry index plus a name pointer; `0x39` reopens the caller (`0x401f90` → `0x402334`).
+- ~~未知: `0x50`/`0x51` territory operand meaning, and the three integers `0x52`
+  carries~~ — resolved for `0x50` and `0x52`: `0x50` carries a name/value pair; `0x52` carries slot / unread (clamped `0..9`) / effect id, and the slot picks `x_table[slot]`. `0x51` stays open.
 - ~~未知: the unit of the `0x07` wait value~~ — 推断 (ms assumed), see 03.4.
 - 未知: the 24-byte script-slot record layout beyond its leading name pointer.
 - ~~未知: text encoding of the string heap~~ — measured in 03.13: all 31,273
@@ -339,42 +336,42 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x32` | `0x403cf5` | handled | speaker into buffer A and the voice reference into the interpreter field |
 | `0x33` | `0x403ee7` | handled | u32 restore address + three tagged values into `interp+0xf0`/`+0x11c`/`+0x144` (bound 10); the address is an offset in this script's code; the label joins its own option buffer with `<u>` |
 | `0x38` | `0x4040dc` | handled | `0x402334(src, name, entry, 0)` opens a script frame |
-| `0x39` | `0x4041e8` | open | reopen the calling script (`0x401f90` → `0x402334`) |
+| `0x39` | `0x4041e8` | handled | reopen the calling script (`0x401f90` → `0x402334`); the adapter reopens the parent frame's script at pc 0 and keeps the resume pc on the `0x03` stack |
 | `0x40` | `0x40428f` | handled | `_AgsSoundBgmPlay@4` → `Command::PlayAudio` channel 0, looping; the track resolves to `bgm%02d.ogg` (`Dragon.exe` `0x46e08`, `wav.vfs` `bgm02.ogg`..`bgm13.ogg`) and the gain is the session BGM level |
 | `0x41` | `0x4042be` | handled | `_AgsSoundBgmStop@0` → `Command::StopAudio` channel 0 |
 | `0x42` | `0x4042c9` | handled | `_AgsSoundWavePlayFile@8("se%03d.wav")` → `Command::PlayAudio` channel 1; the mount resolves the name to its owning `__aoi/<stem>` |
 | `0x4a` | `0x40422c` | handled | copy a record into script slot `op1` (native bound 30) |
-| `0x50` | `0x404340` | open | territory create/change; operand meaning open |
-| `0x52` | `0x404415` | handled | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` through `aoi/iph` |
-| `0x53` | `0x40454e` | open | two numeric operands: the sprite slot (`_AoiMathLimit(v,-1,9)`, absent → -1, the whole 10-entry table) and the `_AgsTerritoryChangeEffect` id (absent → 0xa); `0x405fec` gets name 0, so no file is read and only the slot delete plus the unmodelled transition run; the slot/effect are recorded |
-| `0x60` | `0x404852` | open | string + four numeric operands into the text/asset calls |
-| `0x61` | `0x404959` | open | `0x407264` looks a name up in the 0x70-byte record table |
-| `0x62` | `0x404994` | open | `0x42354e(string, a, b)` |
+| `0x50` | `0x404340` | handled | `0x402c9f` receives a name and one value; the native territory image load is not decoded, so the pair is carried in `ui::Ground` |
+| `0x52` | `0x404415` | handled | `_AgsSpriteCreatFile@16` + `_AgsSpritePossSet@12` through `aoi/iph`; the ten-slot `work+0x38` table is indexed by operand 2 (`_AoiMathLimit(v,-1,9)`), operand 3 is clamped to `0..9` and unread, operand 4 is the effect id; the node is placed at `x_table[slot] - width` (nine dwords at `0x406009`), and slot 9 fails by name |
+| `0x53` | `0x40454e` | handled | two numeric operands: the sprite slot (`_AoiMathLimit(v,-1,9)`, absent → -1, the whole 10-entry table) and the `_AgsTerritoryChangeEffect` id (absent → 0xa); `0x405fec` gets name 0, so no file is read: the slot node is removed (`Command::RemoveVisual`, all ten at -1) and the effect word is split as `10 * family + digit`; family 0xa digit 1 is the measured ramp, digit 2 (retail 12) is its modelled sibling |
+| `0x60` | `0x404852` | handled | `0x4072d0` registers a `_AoiCardInit` row (name + four dwords) in `work+0x47870` (count `+0x47874`) |
+| `0x61` | `0x404959` | handled | `0x407264` looks the name up and `0x4070fd` marks the card in the `work+0x3ecc0` visibility list |
+| `0x62` | `0x404994` | handled | `0x42354e(string,a,b)`: `__allmul` multiplies the two numbers and `0x423315` adds the 64-bit product to the named row of the five-row table at `work+0x3f308` (total `+0x38`, clamped at 0) |
 | `0x63` | `0x404a2f` | open | `0x4237c8(string, a, b)`; defined, unused by this game |
 | `0x64` | `0x404aca` | open | `0x4074b2(string, a..e)`; defined, unused by this game |
 | `0x65` | `0x404c05` | open | `0x407a25(u32)`; defined, unused by this game |
-| `0x66` | `0x404c32` | open | `0x407a3f(name)` sets a flag from the sprite table |
+| `0x66` | `0x404c32` | handled | `0x407a3f(name)` sets the flag byte from the `work+0x3ecc0` visibility list |
 | `0x70` | `0x404c9d` | handled | `0x4187c8`: create a ground row (name + three `_AoiMathLimit`-clamped attributes) in `ground+0x33a0`; the adapter refuses by name before the title session exists |
 | `0x71` | `0x404d8a` | handled | `0x4188d2`: count the ground rows carrying a name |
-| `0x72` | `0x404de8` | open | `0x41d630` with no operands: allocate the `MonsterSucceed` task; recorded |
-| `0x73` | `0x404df9` | open | `0x41ebb2(string)` |
-| `0x74` | `0x404e3b` | open | `0x41ecdf(string)` stores its result |
-| `0x75` | `0x404ead` | open | `0x41ed84(string)` |
-| `0x76` | `0x404eef` | open | `0x41eaf4(string)` |
+| `0x72` | `0x404de8` | handled | `0x41d630` allocates the `MonsterSucceed` task (`0x3e46c`-byte work area, entry `0x41d71e`); the adapter publishes the five-row table as one shared text node |
+| `0x73` | `0x404df9` | handled | `0x41ebb2(string)`: copy the named ground row into the five-slot table at `work+0x2a14`; a name the 500-row table does not hold fails by name |
+| `0x74` | `0x404e3b` | handled | `0x41ecdf(string)` stores 1/0 for membership in the five-slot table |
+| `0x75` | `0x404ead` | handled | `0x41ed84(string)` drops the named row; a null name clears all five |
+| `0x76` | `0x404eef` | handled | `0x41eaf4(string)` deletes the first ground row named here; the native's two protected `Dragon.exe` literals are retail text and are not reproduced |
 | `0x77` | `0x404f1e` | handled | `0x41894f`: read the three attributes by name (-1 when no row carries it) |
-| `0x78` | `0x404fe7` | open | `0x418a06(u32×3)` accumulates `+0x18`/`+0x14` and takes the maximum; defined, unused by this game |
-| `0x80` | `0x405090` | open | `0x423809` clears the `ctx+0x46e2c` table |
+| `0x78` | `0x404fe7` | handled | `0x418a06`: destination 1 accumulates every non-empty row's `+0x18`, destination 2 its `+0x14`, and the optional third destination takes the largest `+0x14`; neither field has a writer in this profile, so the modelled sums are 0 |
+| `0x80` | `0x405090` | handled | `0x423809` clears the `work+0x46e2c` table; the adapter clears the five-slot active table and the card visibility marks, then removes the text node it published |
 | `0x81` | `0x40509a` | handled | `0x405d08` append, then `0x423a1c` copies the 100-byte status message to `ground+0x3f588` |
 | `0xe0` | `0x40513b` | handled | `_AgsTaskFreeChildAll@4(0)` → drop the nested script frames |
 | `0xe1` | `0x40514f` | handled | `_CTaskMoviePlay@16(name,0x1002,0,0)`: the movie task ends instantly — the name lands in `Machine::degraded()` once and the script continues; the Indeo 5 frames stay a decoder gap (SATD #1) |
-| `0xe2` | `0x405198` | open | `0x413440(value, name)` |
-| `0xe3` | `0x4051f5` | open | value form of `0x4051f5` |
+| `0xe2` | `0x405198` | handled | `0x413440(value,name)` allocates `GameLanking`; the window is not decoded, so the pair is carried in `ui::Ground` |
+| `0xe3` | `0x4051f5` | handled | `0x423a43(value)` allocates `MarrySelect`; the value is carried in `ui::Ground` |
 
-Status tally over the 52 listed defined opcodes: 33 handled, 19 open (all
-captured in `Machine::unmapped()`); `0x63`/`0x64`/`0x65`/`0x71`/`0x78` are
-defined but unused by this game. The remaining 12 defined opcodes are unused as
-well, so they decode only if they pass the same layout table and otherwise fail
-by name.
+Status tally over the 52 listed defined opcodes: 49 handled, 3 open
+(`0x63`/`0x64`/`0x65`, defined but unused by this game; captured in
+`Machine::unmapped()` only if a script reaches them). The remaining defined
+opcodes are unused as well, so they decode only if they pass the same layout
+table and otherwise fail by name.
 
 ### `0x0a` resolved (static)
 

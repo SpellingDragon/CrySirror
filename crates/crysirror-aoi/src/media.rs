@@ -14,7 +14,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
-use crysirror_core::path::{Mount, VfsPath};
+use crysirror_core::path::VfsPath;
 use crysirror_core::service::{AssetReader, MemoryAssetReader};
 use crysirror_image::{DecoderRegistry, ImageDecodeContext, ImageSurface};
 use crysirror_resource::{DecodeContext, FileRegistry, io::read_all};

@@ -703,13 +703,19 @@ pub struct DrawCall {
 impl DrawCall {
     /// Shared scene command for this draw.
     pub fn command(&self, z: i32) -> VisualNode {
+        self.command_at(0, 0, z)
+    }
+
+    /// The same node at `_AgsSpritePossSet`'s destination (`0x405fec` passes
+    /// `x_table[slot] - rect` and the sprite rect's `y`).
+    pub fn command_at(&self, x: i32, y: i32, z: i32) -> VisualNode {
         VisualNode {
             z,
             visual: Visual::Sprite(Sprite {
                 asset: self.asset_path.clone(),
                 bounds: Rect {
-                    x: 0,
-                    y: 0,
+                    x,
+                    y,
                     width: self.width,
                     height: self.height,
                 },

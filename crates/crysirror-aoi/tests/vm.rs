@@ -11,9 +11,9 @@ use crysirror_aoi::RecordingHost;
 use crysirror_aoi::archive::{Mount, Script, mount_archives};
 use crysirror_aoi::census::SCRIPT_MAGIC;
 use crysirror_aoi::ui::Ground;
-use crysirror_aoi::vm::Machine;
+use crysirror_aoi::vm::{Area, Machine};
 use crysirror_core::service::InputFrame;
-use crysirror_core::state::{ClientId, Command};
+use crysirror_core::state::{ClientId, Command, Visual};
 use crysirror_core::vm::VmYield;
 
 const CLIENT: ClientId = ClientId(1);
@@ -365,11 +365,10 @@ fn test_machine_reaches_first_wait_from_synthetic_script() {
 }
 
 /// `0x40454e` evaluates two numeric operands and passes 0 where `0x52`
-/// passes the string-table pointer: `0x53` addresses the sprite slot a
-/// preceding `0x52` filled and creates nothing, so the immediate form is the
-/// native one and no second scene node appears.
+/// passes the string-table pointer: `0x53` deletes the sprite the slot holds
+/// and runs `_AgsTerritoryChangeEffect`, without inventing a second node.
 #[test]
-fn test_opcode_53_resolves_the_sprite_slot_not_a_string() {
+fn test_opcode_53_clears_the_slot_and_runs_the_transition() {
     let mut code = vec![0x05];
     // `0x52 <text 0 "pic.iph"> <imm 4> <imm 5> <imm 12>`.
     code.push(0x52);
@@ -383,7 +382,6 @@ fn test_opcode_53_resolves_the_sprite_slot_not_a_string() {
     code.extend_from_slice(&[0x10, 0x0c, 0x00, 0x00, 0x00]);
     // `0x53 <absent> <absent>`: native defaults slot -1 and effect 0xa.
     code.extend_from_slice(&[0x53, 0x01, 0x01]);
-    code.push(0x06);
     let (mount, dir) = mount_with("sprite-slot", &code, &["pic.iph"]);
     let script = mount
         .script("t.box", "t0.txt")
@@ -399,42 +397,33 @@ fn test_opcode_53_resolves_the_sprite_slot_not_a_string() {
     assert_eq!(
         machine.draws().len(),
         1,
-        "only 0x52 creates and publishes a sprite"
+        "only 0x52 creates a sprite"
     );
-    let visuals = host
+    assert_eq!(
+        machine.sprite_visual(4),
+        None,
+        "0x53 deletes the slot's node"
+    );
+    assert!(
+        machine.unmapped().is_empty(),
+        "0x52/0x53 are handled; nothing stays open: {:?}",
+        machine.unmapped()
+    );
+    let removed = host
         .commands()
         .iter()
-        .filter(|command| matches!(command, Command::PutVisual { .. }))
+        .filter(|command| matches!(command, Command::RemoveVisual { .. }))
         .count();
+    assert_eq!(removed, 1, "one delete for the one filled slot");
+    let effect = machine.territory_effect().expect("the last 0x53 ran");
     assert_eq!(
-        visuals,
-        1,
-        "0x53 must not invent a second node: {:?}",
-        host.commands()
-    );
-    let unmapped = machine.unmapped();
-    assert_eq!(
-        unmapped.len(),
-        2,
-        "both 0x53 instructions are captured: {unmapped:?}"
-    );
-    assert_eq!(unmapped[0].opcode, 0x53);
-    assert_eq!(unmapped[0].handler, 0x40454e);
-    assert!(
-        unmapped[0].detail.contains("slot 4") && unmapped[0].detail.contains("pic.iph"),
-        "the immediate slot resolves to the 0x52 asset: {}",
-        unmapped[0].detail
+        (effect.id, effect.family, effect.digit),
+        (10, 1, 0),
+        "absent operands take the native -1 / 0xa defaults"
     );
     assert!(
-        unmapped[0].detail.contains("effect 12"),
-        "the second immediate is the transition id: {}",
-        unmapped[0].detail
-    );
-    assert!(
-        unmapped[1].detail.contains("table cleared")
-            && unmapped[1].detail.contains("effect 10"),
-        "absent operands take the native -1 / 0xa defaults: {}",
-        unmapped[1].detail
+        !effect.modelled(),
+        "family 1 has no decoded raster row; the id is carried, not invented"
     );
 }
 
@@ -732,4 +721,460 @@ fn aoi_template_keys_follow_the_measured_ags_table() {
             "host {host_bit:#x} has no AGS row"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 03.3 / 03.4 synthetic coverage: UI menu, card/roster/status opcodes, the
+// ten-slot sprite table and the calibrated `0x07` tick wait.
+// ---------------------------------------------------------------------------
+
+fn imm(code: &mut Vec<u8>, value: i32) {
+    code.push(0x10);
+    code.extend_from_slice(&(value as u32).to_le_bytes());
+}
+
+fn text(code: &mut Vec<u8>, index: u16) {
+    code.push(0x04);
+    code.extend_from_slice(&index.to_le_bytes());
+}
+
+fn counter(code: &mut Vec<u8>, raw: u16) {
+    code.push(0x20);
+    code.extend_from_slice(&raw.to_le_bytes());
+}
+
+fn flag_slot(code: &mut Vec<u8>, raw: u16) {
+    code.push(0x80);
+    code.extend_from_slice(&raw.to_le_bytes());
+}
+
+/// Load `code` into the one-entry BOX8 fixture and run it once.
+fn run_script(tag: &str, code: &[u8], strings: &[&str]) -> (Machine, RecordingHost) {
+    let (mount, dir) = mount_with(tag, code, strings);
+    let script = mount
+        .script("t.box", "t0.txt")
+        .expect("open the fixture script");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    machine
+        .step(&mut host, NO_INPUT, 64, &mount, CLIENT)
+        .expect("the fixture script runs");
+    fs::remove_dir_all(&dir).ok();
+    (machine, host)
+}
+
+fn put_sprite_bounds(host: &RecordingHost) -> (u32, i32, i32) {
+    host.commands()
+        .iter()
+        .find_map(|command| match command {
+            Command::PutVisual { id, node } => match &node.visual {
+                Visual::Sprite(sprite) => Some((*id, sprite.bounds.x, sprite.bounds.y)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .expect("a sprite node was published")
+}
+
+#[test]
+fn test_opcode_52_places_the_slot_sprite_at_the_x_table() {
+    let mut code = vec![0x05];
+    code.push(0x52);
+    text(&mut code, 0);
+    imm(&mut code, 4);
+    imm(&mut code, 5);
+    imm(&mut code, 12);
+    let (machine, host) = run_script("sprite-x", &code, &["pic.iph"]);
+
+    assert!(machine.sprite_visual(4).is_some(), "slot 4 holds the node");
+    let (id, x, y) = put_sprite_bounds(&host);
+    assert_eq!(id, machine.sprite_visual(4).expect("slot 4"));
+    assert_eq!(
+        x,
+        0x140 - 2,
+        "`_AgsSpritePossSet` x is x_table[4] minus the decoded width"
+    );
+    assert_eq!(y, 0, "the decoded surface origin is the rect y");
+    assert!(machine.unmapped().is_empty(), "0x52 is handled");
+}
+
+#[test]
+fn test_opcode_52_refuses_slots_past_the_x_table() {
+    let mut code = vec![0x05];
+    code.push(0x52);
+    text(&mut code, 0);
+    imm(&mut code, 9);
+    imm(&mut code, 5);
+    imm(&mut code, 12);
+    let (mount, dir) = mount_with("sprite-slot-nine", &code, &["pic.iph"]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("slot 9 is past the nine-entry x table");
+    fs::remove_dir_all(&dir).ok();
+    let msg = format!("{error:#}");
+    assert!(msg.contains("sprite slot 9"), "{msg}");
+    assert!(msg.contains("x table at 0x406009"), "{msg}");
+
+    let mut code = vec![0x05];
+    code.push(0x52);
+    text(&mut code, 0);
+    imm(&mut code, 10);
+    imm(&mut code, 5);
+    imm(&mut code, 12);
+    let (mount, dir) = mount_with("sprite-slot-ten", &code, &["pic.iph"]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("0x405fec clamps the slot to -1..=9");
+    fs::remove_dir_all(&dir).ok();
+    let text = format!("{error:#}");
+    assert!(text.contains("_AoiMathLimit(v,-1,9)"), "{text}");
+}
+
+#[test]
+fn test_opcode_53_runs_the_digit_two_transition() {
+    let mut code = vec![0x05];
+    code.push(0x52);
+    text(&mut code, 0);
+    imm(&mut code, 4);
+    imm(&mut code, 5);
+    imm(&mut code, 12);
+    code.push(0x53);
+    imm(&mut code, 4);
+    imm(&mut code, 12);
+    let (machine, host) = run_script("sprite-effect", &code, &["pic.iph"]);
+
+    assert_eq!(machine.sprite_visual(4), None);
+    let effect = machine.territory_effect().expect("0x53 ran");
+    assert_eq!((effect.id, effect.family, effect.digit), (12, 1, 2));
+    assert!(
+        effect.modelled(),
+        "retail 0x53 uses 12; the digit-2 row is the modelled sibling"
+    );
+    assert_eq!(effect.rate, 2);
+    assert_eq!(effect.delay_ms, 30);
+    let removed = host
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::RemoveVisual { .. }))
+        .count();
+    assert_eq!(removed, 1);
+}
+
+#[test]
+fn test_opcode_53_negative_slot_clears_all_ten() {
+    let mut code = vec![0x05];
+    for slot in [2, 4] {
+        code.push(0x52);
+        text(&mut code, 0);
+        imm(&mut code, slot);
+        imm(&mut code, 5);
+        imm(&mut code, 12);
+    }
+    code.extend_from_slice(&[0x53, 0x01, 0x01]);
+    let (machine, host) = run_script("sprite-clear", &code, &["pic.iph"]);
+
+    assert_eq!(machine.sprite_visual(2), None);
+    assert_eq!(machine.sprite_visual(4), None);
+    let removed = host
+        .commands()
+        .iter()
+        .filter(|command| matches!(command, Command::RemoveVisual { .. }))
+        .count();
+    assert_eq!(removed, 2, "`_AgsSpriteDeleteLump` clears every filled slot");
+}
+
+#[test]
+fn test_opcode_53_refuses_a_negative_effect_id() {
+    let mut code = vec![0x05, 0x53];
+    imm(&mut code, 4);
+    imm(&mut code, -1);
+    let (mount, dir) = mount_with("sprite-effect-bad", &code, &["pic.iph"]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("0x10011ef4 splits a non-negative word");
+    fs::remove_dir_all(&dir).ok();
+    let text = format!("{error:#}");
+    assert!(text.contains("id -1 is negative"), "{text}");
+    assert!(text.contains("10 * family + digit"), "{text}");
+}
+
+#[test]
+fn test_opcode_60_to_66_card_points_and_visibility() {
+    let mut code = vec![0x05];
+    code.push(0x60);
+    text(&mut code, 0);
+    for value in [1, 2, 3, 4] {
+        imm(&mut code, value);
+    }
+    code.push(0x61);
+    text(&mut code, 1);
+    code.push(0x66);
+    text(&mut code, 1);
+    flag_slot(&mut code, 0x8000 | 3);
+    code.push(0x62);
+    text(&mut code, 2);
+    imm(&mut code, 3);
+    imm(&mut code, 4);
+    let (machine, host) = run_script("cards", &code, &["card", "card", "hero"]);
+
+    assert_eq!(machine.ground().card_count(), 1, "0x60 registered one row");
+    assert!(
+        machine.ground().card_visible("card"),
+        "0x61 marked the row in the 0x3ecc0 list"
+    );
+    assert_eq!(
+        machine.flags().get(&(Area::Bank8, 3)),
+        Some(&1),
+        "0x66 sets the flag byte from the visibility list"
+    );
+    assert_eq!(
+        machine.ground().points("hero"),
+        Some(12),
+        "0x62 adds the __allmul product to the named point row"
+    );
+    assert!(machine.unmapped().is_empty(), "all four opcodes are handled");
+    assert!(
+        host.commands().is_empty(),
+        "the card and point tables publish no scene node"
+    );
+}
+
+#[test]
+fn test_roster_opcodes_publish_and_clear_one_node() {
+    let mut code = vec![0x05, 0x72];
+    code.push(0x74);
+    counter(&mut code, 0x8000 | 1);
+    text(&mut code, 0);
+    code.push(0x78);
+    counter(&mut code, 0x8000 | 2);
+    counter(&mut code, 0x8000 | 3);
+    code.push(0x01);
+    code.extend_from_slice(&[0x75, 0x01, 0x80]);
+    let (machine, host) = run_script("roster", &code, &["dragon"]);
+
+    assert_eq!(
+        machine.counters().get(&(Area::Bank8, 1)),
+        Some(&0),
+        "0x74 stores 0 for a name the empty table does not hold"
+    );
+    assert_eq!(
+        machine.counters().get(&(Area::Bank8, 2)),
+        Some(&0),
+        "0x78 destination 1 gets the modelled +0x18 sum"
+    );
+    assert_eq!(
+        machine.counters().get(&(Area::Bank8, 3)),
+        Some(&0),
+        "0x78 destination 2 gets the modelled +0x14 sum"
+    );
+    assert_eq!(
+        machine.party_visual(),
+        None,
+        "0x80 removed the MonsterSucceed node"
+    );
+    let texts: Vec<&str> = host
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Text(run) => Some(run.text.as_str()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts.contains(&""),
+        "the empty roster publishes one shared text node: {texts:?}"
+    );
+    assert!(
+        host.commands()
+            .iter()
+            .any(|command| matches!(command, Command::RemoveVisual { .. })),
+        "0x80 removes the node it published"
+    );
+    assert!(machine.unmapped().is_empty());
+}
+
+#[test]
+fn test_opcode_73_refuses_a_missing_ground_record() {
+    let mut code = vec![0x05, 0x73];
+    text(&mut code, 0);
+    let (mount, dir) = mount_with("roster-missing", &code, &["ghost"]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("0x41ebb2 copies a row the table must hold");
+    fs::remove_dir_all(&dir).ok();
+    let text = format!("{error:#}");
+    assert!(text.contains("ground record `ghost`"), "{text}");
+    assert!(text.contains("500-row table does not hold"), "{text}");
+}
+
+#[test]
+fn test_opcode_75_refuses_a_number_operand() {
+    let mut code = vec![0x05, 0x75];
+    imm(&mut code, 3);
+    let (mount, dir) = mount_with("roster-bad-operand", &code, &[]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let error = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect_err("0x41ed84 takes a string or the absent tag");
+    fs::remove_dir_all(&dir).ok();
+    let text = format!("{error:#}");
+    assert!(text.contains("Immediate(3)"), "{text}");
+    assert!(text.contains("record name needs a string reference"), "{text}");
+}
+
+#[test]
+fn test_opcode_50_e2_e3_carry_their_native_operands() {
+    let mut code = vec![0x05, 0x50];
+    text(&mut code, 0);
+    imm(&mut code, 1);
+    code.push(0xe2);
+    imm(&mut code, 5);
+    text(&mut code, 1);
+    code.push(0xe3);
+    imm(&mut code, 7);
+    let (machine, host) = run_script("menu-data", &code, &["field", "who"]);
+
+    assert_eq!(
+        machine.ground().territory(),
+        Some(("field", 1)),
+        "0x50 carries the 0x402c9f name/value pair"
+    );
+    assert_eq!(machine.ground().lanking(), Some((5, "who")));
+    assert_eq!(machine.ground().marry(), Some(7));
+    assert!(machine.unmapped().is_empty());
+    assert!(
+        host.commands().is_empty(),
+        "undecoded windows publish no invented art"
+    );
+}
+
+#[test]
+fn test_opcode_39_reopens_the_calling_script() {
+    let (mount, dir) = mount_with("reopen", &[0x39], &[]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+    let outcome = machine
+        .step(&mut host, NO_INPUT, 1, &mount, CLIENT)
+        .expect("0x401f90 resolves the caller and 0x402334 opens it");
+    fs::remove_dir_all(&dir).ok();
+
+    assert_eq!(outcome, VmYield::BudgetExhausted);
+    assert_eq!(machine.opened().len(), 1, "one reopened frame");
+    assert!(machine.unmapped().is_empty(), "0x39 is handled");
+    assert_eq!(machine.pc(), 0, "the reopened frame starts at pc 0");
+}
+
+#[test]
+fn test_opcode_07_wait_is_an_engine_tick_budget() {
+    let mut code = vec![0x07];
+    imm(&mut code, 3);
+    code.push(0x01);
+    let (mount, dir) = mount_with("wait-ticks", &code, &[]);
+    let script = mount.script("t.box", "t0.txt").expect("open the fixture");
+    let mut machine = Machine::load(script).expect("load");
+    let mut host = RecordingHost::new();
+
+    let first = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect("0x07 installs the tick budget");
+    assert_eq!(first, VmYield::WaitForInput);
+    assert!(machine.wait().is_some());
+    for _ in 0..3 {
+        assert_eq!(
+            machine
+                .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+                .expect("the wait counts engine ticks"),
+            VmYield::WaitForInput,
+            "three budget ticks must be consumed before the completing frame"
+        );
+    }
+    let last = machine
+        .step(&mut host, NO_INPUT, 8, &mount, CLIENT)
+        .expect("the frame after the three budget ticks completes the wait");
+    fs::remove_dir_all(&dir).ok();
+    assert_eq!(last, VmYield::Halted, "the instruction after 0x07 ran");
+    assert!(machine.wait().is_none());
+}
+
+#[test]
+fn test_ground_roster_cards_and_points_tables() {
+    let mut ground = Ground::default();
+    assert_eq!(
+        ground
+            .insert("dragon".to_string(), [2, 1, 3], 0x70, 0, 0)
+            .expect("one row"),
+        0
+    );
+    let row = ground.record("dragon").expect("the row");
+    assert_eq!(row.attributes, [2, 1, 3]);
+
+    assert_eq!(
+        ground.party_insert(row.clone(), 0x73, 0, 0).expect("slot"),
+        0
+    );
+    assert!(ground.party_contains("dragon"));
+    assert_eq!(ground.party().len(), 1);
+    ground.party_insert(row, 0x73, 0, 0).expect("replace");
+    assert_eq!(ground.party().len(), 1, "the name keys the copy");
+
+    assert_eq!(
+        ground
+            .register_card("card".to_string(), [1, 2, 3, 4], 0x60, 0, 0)
+            .expect("card row"),
+        0
+    );
+    assert!(!ground.card_visible("card"));
+    assert_eq!(ground.select_card("card"), Some(0));
+    assert!(ground.card_visible("card"));
+
+    assert_eq!(ground.add_points("hero", 12), 12);
+    assert_eq!(ground.add_points("hero", -20), 0, "0x423315 clamps at 0");
+    assert_eq!(ground.points("hero"), Some(0));
+
+    assert!(ground.party_remove("dragon"));
+    assert!(!ground.party_remove("dragon"));
+    let row = ground.record("dragon").expect("row");
+    ground.party_insert(row, 0x73, 0, 0).expect("insert again");
+    ground.clear_ui_table();
+    assert!(ground.party().is_empty());
+    assert!(!ground.card_visible("card"));
+
+    assert!(ground.remove_record("dragon"));
+    assert!(!ground.remove_record("dragon"));
+
+    let mut ground = Ground::default();
+    for index in 0..5 {
+        ground
+            .register_card(format!("c{index}"), [0; 4], 0x60, 0, 0)
+            .expect("card");
+        ground
+            .insert(format!("r{index}"), [0; 3], 0x70, 0, 0)
+            .expect("row");
+        let row = ground.record(&format!("r{index}")).expect("the row");
+        ground.party_insert(row, 0x73, 0, 0).expect("slot");
+    }
+    ground.insert("r5".to_string(), [0; 3], 0x70, 0, 0).expect("row");
+    let extra = ground.record("r5").expect("row");
+    let error = ground
+        .party_insert(extra, 0x73, 0, 0)
+        .expect_err("the fifth slot is the last");
+    assert!(format!("{error:#}").contains("is full"), "{error:#}");
 }
