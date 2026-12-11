@@ -2347,17 +2347,17 @@ fn test_vm_sound_records_refuse_foreign_and_out_of_range_fields() {
 #[test]
 fn test_vm_open_contract_fails_visibly() {
     // A native tag whose contract is Open.
-    let (_dir, mut machine) = boot_machine("*first\n[macroadd name=\"probe\"]\n");
+    let (_dir, mut machine) = boot_machine("*first\n[debugprint text=\"probe\"]\n");
     let mut host = self::host();
     let error = machine
         .step(&mut host, Default::default(), 64)
         .expect_err("an Open contract must fail");
     let text = format!("{error:#}");
-    assert!(text.contains("`macroadd`"), "{text}");
+    assert!(text.contains("`debugprint`"), "{text}");
     assert!(text.contains("Open"), "{text}");
     assert!(text.contains("system/first.iet:2"), "{text}");
     assert!(text.contains("label `first`"), "{text}");
-    assert!(text.contains("macro registration grammar"), "{text}");
+    assert!(text.contains("debug channel semantics"), "{text}");
 
     // A deliberate refusal.
     let (_dir, mut machine) =
@@ -2529,14 +2529,14 @@ fn artemis_used_surface_contract_complete() {
     // this table, so a silent widening or a silent drop fails here.
     let handled_tags = [
         "@", "call", "calllua", "exit", "flip", "if", "jump", "lyc", "lydel", "lyprop",
-        "lytweendel", "load", "reset", "return", "seplay", "sestop", "stop", "wait",
+        "lytweendel", "load", "reset", "return", "seplay", "sestop", "stop", "tag", "wait",
     ];
     let unsupported_tags = ["dialog"];
-    let open_tags = ["tag"];
+    let open_tags: [&str; 0] = [];
     let handled_methods = [
         "include", "enqueueTag", "getMousePoint", "getTouchCount", "isFileExists", "now",
         "setEventHandler", "setFlickSensitivity", "setMagicPath", "setTagFilter",
-        "setUseMultiTouch", "var", "tag",
+        "setUseMultiTouch", "var", "tag", "random",
         "debugSkip", "getScriptStack", "getScriptStatus", "getScriptWaitReason",
         "isDown", "isDownEdge", "isUpEdge", "overrideKey", "setScriptStatus", "file",
         "bindSurface", "unbindSurface", "bindSurfaceAsync", "isLoadingSurface",
@@ -2544,7 +2544,7 @@ fn artemis_used_surface_contract_complete() {
     ];
     let open_methods = [
         "convertEncoding", "restoreFontCache",
-        "random", "debug",
+        "debug",
     ];
 
     for used in host_map::USED_SURFACE {
@@ -2603,12 +2603,21 @@ fn artemis_used_surface_contract_complete() {
         }
     }
 
-    // Every Open used tag names what is missing, so a caller sees the gap, and
-    // every refused one names the boundary it keeps.
-    for name in ["tag"] {
-        let row = inventory.find(Namespace::Tag, name).expect(name);
-        assert_eq!(row.entry.route.state(), State::Open, "`{name}`");
-        assert!(!row.entry.route.reason().unwrap_or_default().is_empty());
+    // Leaf 06.2 left no used native tag Open: the playable M1 set moved to
+    // decided routes. The remaining Open rows are `e:` methods with named
+    // codec/cache/channel gaps (`convertEncoding`, `restoreFontCache`,
+    // `debug`), not tags.
+    for used in host_map::USED_SURFACE
+        .iter()
+        .filter(|used| used.namespace == Namespace::Tag)
+    {
+        let row = inventory.find(used.namespace, used.name).expect(used.name);
+        assert_ne!(
+            row.entry.route.state(),
+            State::Open,
+            "`{}` is still Open",
+            used.name
+        );
     }
     for name in ["dialog"] {
         let row = inventory.find(Namespace::Tag, name).expect(name);
@@ -8530,3 +8539,303 @@ fn artemis_title_config_press_outside_opens_no_conf() {
         "a press outside every title button registered a conf button"
     );
 }
+
+// ---- Leaf 06.2: the playable M1 tag family -------------------------------
+
+/// The native `tag` splits its command text on `\` and `,` and resolves the
+/// first field in the registry. The record joins the same queue `e:tag` uses,
+/// which is the whole relationship the old Open row said was unestablished.
+#[test]
+fn artemis_native_tag_enqueues_the_named_command() {
+    let script = queued_boot("e:tag{\"tag\", data=\"var,name=g.x,data=7\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(
+        machine.variables().get("g.x").map(|value| value.as_slice()),
+        Some(&b"7"[..]),
+        "the nested `var` did not run"
+    );
+
+    // A target in no name space fails by name.
+    let script = queued_boot("e:tag{\"tag\", \"nosuch\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("target `nosuch`"), "{text}");
+    assert!(text.contains("not a native tag"), "{text}");
+}
+
+/// `macroadd` registers a dynamic tag name that expands to its stored label;
+/// `macrodel` removes it and an unknown removal fails by name.
+#[test]
+fn artemis_macro_table_registers_expands_and_deletes() {
+    let script = "*first\n\
+                  [lua]\nfunction boot(engine) e = engine end\n[/lua]\n\
+                  [calllua function=\"boot\"]\n\
+                  [lua]\n\
+                  e:tag{\"macroadd\", name=\"probe\", label=\"target\"}\n\
+                  e:tag{\"probe\"}\n\
+                  [/lua]\n\
+                  [stop]\n\
+                  *target\n\
+                  [var name=\"g.hit\" data=\"1\"]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(
+        machine.variables().get("g.hit").map(|value| value.as_slice()),
+        Some(&b"1"[..]),
+        "`probe` did not expand to `target`"
+    );
+    assert!(machine.macros().contains_key("probe"));
+
+    // A duplicate registration has no replace arm.
+    let script = queued_boot(
+        "e:tag{\"macroadd\", name=\"probe\", label=\"a\"}\n\
+         e:tag{\"macroadd\", name=\"probe\", label=\"b\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("already registered"), "{text}");
+
+    // `label` is required.
+    let script = queued_boot("e:tag{\"macroadd\", name=\"probe\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("requires `label`"), "{text}");
+
+    // Removing what is not registered fails by name.
+    let script = queued_boot("e:tag{\"macrodel\", name=\"ghost\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("`ghost` is not registered"), "{text}");
+}
+
+/// `loop` seeks back to its label until the counted pass, then clears the
+/// counter and continues.
+#[test]
+fn artemis_loop_repeats_a_label_a_counted_number_of_times() {
+    let script = "*first\n\
+                  [lua]\n\
+                  function boot(engine) e = engine; n = 0 end\n\
+                  function bump(engine) n = n + 1; e:tag{\"var\", name=\"g.n\", data=tostring(n)} end\n\
+                  [/lua]\n\
+                  [calllua function=\"boot\"]\n\
+                  *top\n\
+                  [calllua function=\"bump\"]\n\
+                  [loop label=\"top\" count=\"3\"]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(
+        machine.variables().get("g.n").map(|value| value.as_slice()),
+        Some(&b"3"[..]),
+        "the body did not run three times"
+    );
+
+    let (_dir, mut machine) = boot_machine("*first\n[loop count=\"3\"]\n[stop]\n");
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("requires `label`"), "{text}");
+
+    let (_dir, mut machine) = boot_machine("*first\n[loop label=\"first\"]\n[stop]\n");
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("requires `count`"), "{text}");
+}
+
+/// `avoid` suppresses the input pump for its window and holds the stream on
+/// the frame clock for a longer one.
+#[test]
+fn artemis_avoid_suppresses_input_for_its_window() {
+    let (_dir, mut machine) = boot_machine("*first\n[avoid time=\"250\"]\n[stop]\n");
+    let mut host = ticking_host(16);
+    match machine.step(&mut host, Default::default(), 64) {
+        Ok(VmYield::WaitUntil(deadline)) => {
+            assert!(deadline >= 250, "deadline {deadline} is short of the 250 ms window")
+        }
+        _ => panic!("`avoid time=` did not arm a wait"),
+    }
+
+    let (_dir, mut machine) = boot_machine("*first\n[avoid time=\"soon\"]\n[stop]\n");
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("is not an integer"), "{text}");
+}
+
+/// `unison` waits for a running tween and is a no-op with nothing in flight.
+#[test]
+fn artemis_unison_waits_for_a_running_tween() {
+    let script = "*first\n\
+                  [lyc id=\"a\" file=\"bg/sky.png\"]\n\
+                  [lytween id=\"a\" param=\"alpha\" from=\"0\" to=\"1\" time=\"100\"]\n\
+                  [unison]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_image_machine(script);
+    let mut host = ticking_host(16);
+    match machine.step(&mut host, Default::default(), 64) {
+        Ok(VmYield::WaitUntil(_)) => {}
+        _ => panic!("`unison` did not wait for the running tween"),
+    }
+
+    let (_dir, mut machine) = boot_machine("*first\n[unison]\n[stop]\n");
+    assert_eq!(drain_to_stop(&mut machine, &mut self::host()), "halted");
+}
+
+/// `slider`, `backloglayer` and `uidel`: the widget record binds to its layer,
+/// a press maps the pointer across the layer rectangle, and `uidel` erases the
+/// node through the `lydel` path.
+#[test]
+fn artemis_slider_backloglayer_and_uidel_records() {
+    let script = "*first\n\
+                  [lyc id=\"s\" file=\"bg/sky.png\"]\n\
+                  [lyprop id=\"s\" left=\"0\" top=\"0\" clip=\"0,0,100,20\"]\n\
+                  [slider id=\"s\" value=\"250\"]\n\
+                  [backloglayer id=\"m\"]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_image_machine(script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert_eq!(machine.sliders().get("s").map(|slider| slider.value), Some(250));
+    assert_eq!(machine.backlog_layer(), Some("m"));
+
+    // A press inside the widget maps x=50 across a 100 px rectangle.
+    let mut press = crysirror_core::service::InputFrame::default();
+    press.pointer_x = 50;
+    press.pointer_y = 5;
+    press.buttons_pressed = crysirror_core::service::buttons::MOUSE_LEFT;
+    machine.step(&mut host, press, 64).expect("the halted pump step runs");
+    let value = machine.sliders().get("s").expect("slider survives").value;
+    assert!((500..=510).contains(&value), "slider value {value}");
+
+    // `uidel` removes the record and the layer node.
+    let script = "*first\n\
+                  [lyc id=\"s\" file=\"bg/sky.png\"]\n\
+                  [slider id=\"s\" value=\"250\"]\n\
+                  [uidel id=\"s\"]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_image_machine(script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(machine.sliders().is_empty(), "the widget record survived `uidel`");
+    assert!(machine.layer_properties("s").is_none(), "the layer survived `uidel`");
+    assert!(host.log.contains("submit.RemoveVisual"), "{:?}", host.log.calls());
+
+    // Out-of-range and missing-key records fail by name.
+    let (_dir, mut machine) =
+        boot_machine("*first\n[slider id=\"s\" value=\"1001\"]\n[stop]\n");
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("outside 0..=1000"), "{text}");
+
+    let (_dir, mut machine) = boot_machine("*first\n[uidel]\n[stop]\n");
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("requires `id`"), "{text}");
+}
+
+/// `fontdefault` is the face stack's bottom: `font` pushes the sheet it
+/// replaces and `/font` restores it.
+#[test]
+fn artemis_fontdefault_and_font_pop_restore_the_sheet() {
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"fontdefault\", size=\"18\", color=\"1,2,3\"}\n\
+         e:tag{\"font\", size=\"30\"}\n\
+         e:tag{\"/font\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let sheet = machine.layer_properties("m").expect("container sheet");
+    assert_eq!(sheet.get("size"), Some("18"), "`/font` did not restore the default");
+    assert_eq!(sheet.get("color"), Some("1,2,3"));
+    assert_eq!(machine.default_font().get("size").map(String::as_str), Some("18"));
+
+    let script = queued_boot("e:tag{\"fontdefault\", bogus=\"1\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("bogus"), "{text}");
+    assert!(text.contains("outside the accepted vocabulary"), "{text}");
+}
+
+/// `link` spans record the container text range, `linkdisable` flips the span
+/// and `linkreset` clears the set; a missing target and a nested block fail.
+#[test]
+fn artemis_link_spans_open_close_toggle_and_reset() {
+    let script = queued_boot(
+        "e:tag{\"fontinit\", file=\"font/main.ttf\", name=\"font01\"}\n\
+         e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"font\", face=\"font01\", size=\"20\", width=\"200\", height=\"80\"}\n\
+         e:tag{\"print\", data=\"abc\"}\n\
+         e:tag{\"link\", label=\"next\"}\n\
+         e:tag{\"print\", data=\"def\"}\n\
+         e:tag{\"/link\"}\n\
+         e:tag{\"linkdisable\", id=\"next\"}",
+    );
+    let (_dir, mut machine) = boot_font_machine(&script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let links = machine.links("m").expect("spans for m");
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].label, "next");
+    assert_eq!((links[0].start, links[0].end), (3, 6));
+    assert!(!links[0].enabled, "`linkdisable` did not clear the span");
+    assert!(!machine.links_enabled());
+
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"link\", label=\"next\"}\n\
+         e:tag{\"/link\"}\n\
+         e:tag{\"linkreset\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(machine.links("m").is_none_or(|links| links.is_empty()));
+
+    let script = queued_boot("e:tag{\"link\"}");
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("requires `label`"), "{text}");
+
+    let script = queued_boot(
+        "e:tag{\"chgmsg\", id=\"m\"}\n\
+         e:tag{\"link\", label=\"a\"}\n\
+         e:tag{\"link\", label=\"b\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("a span is already open"), "{text}");
+}
+
+/// `e:random` draws from the adapter's MT19937: two draws differ, a replay
+/// repeats the sequence, and an argument fails by name.
+#[test]
+fn artemis_random_draws_from_the_engine_generator() {
+    let script = "*first\n\
+                  [lua]\n\
+                  function boot(engine) e = engine; a = e:random(); b = e:random() end\n\
+                  [/lua]\n\
+                  [calllua function=\"boot\"]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let mut host = self::host();
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    let first = format!("{:?}", machine.global("a"));
+    assert!(first.starts_with("Int("), "{first}");
+    assert_ne!(first, format!("{:?}", machine.global("b")));
+
+    let (_dir, mut replay) = boot_machine(script);
+    let mut replay_host = self::host();
+    assert_eq!(drain_to_stop(&mut replay, &mut replay_host), "halted");
+    assert_eq!(first, format!("{:?}", replay.global("a")), "the draw is not replayable");
+
+    let script = "*first\n\
+                  [lua]\n\
+                  function boot(engine) e = engine; e:random(1) end\n\
+                  [/lua]\n\
+                  [calllua function=\"boot\"]\n\
+                  [stop]\n";
+    let (_dir, mut machine) = boot_machine(script);
+    let text = drain_to_stop(&mut machine, &mut self::host());
+    assert!(text.contains("takes no argument"), "{text}");
+}
+

@@ -723,6 +723,50 @@ struct TweenCompletion {
     attrs: Vec<(String, Option<Vec<u8>>)>,
 }
 
+/// One `slider` widget record, bound to its layer node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slider {
+    /// The layer key the widget binds to (`slider id=`).
+    pub layer: String,
+    /// Position in the native per-mille range `0..=1000`.
+    pub value: i64,
+}
+
+/// One inline link span over a message container's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextLink {
+    /// The message container the span was opened in.
+    pub container: String,
+    /// The jump target the span names (`link label=`).
+    pub label: String,
+    /// Optional target script (`link file=`); `None` keeps the running frame.
+    pub file: Option<String>,
+    /// Character offset of the span start in the container's text.
+    pub start: usize,
+    /// Character offset one past the span end.
+    pub end: usize,
+    /// Whether the span answers a press (`linkenable`/`linkdisable`).
+    pub enabled: bool,
+}
+
+/// One open `link` block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenLink {
+    container: String,
+    label: String,
+    file: Option<String>,
+    start: usize,
+}
+
+/// One dynamic tag registration (`macroadd`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MacroTag {
+    /// The label the tag seeks to.
+    pub label: String,
+    /// Optional target script; `None` keeps the running frame.
+    pub file: Option<String>,
+}
+
 impl Tween {
     /// The value the animation holds at `now`, and whether it finished.
     fn sample(&self, now: u64) -> (f64, bool) {
@@ -1404,6 +1448,32 @@ pub struct Machine {
     next_layer_z: i32,
     /// The open `ruby text=` block, if any (native `[engine+0x3570]`).
     ruby: Option<OpenRuby>,
+    /// `avoid`: the input pump reads no event while `now` is below this
+    /// deadline. The window is the tag's `time` (milliseconds), one frame
+    /// when absent.
+    input_avoid_until: u64,
+    /// `unison`: the frame deadline the stream waits for, computed from the
+    /// running tweens and pending workers when the tag ran.
+    unison_deadline: Option<u64>,
+    /// `slider` widgets keyed by the layer id they bind to.
+    sliders: BTreeMap<String, Slider>,
+    /// The layer node the backlog surface draws into (`backloglayer`).
+    backlog_layer: Option<String>,
+    /// Per-container text sheets: `font` pushes the sheet it replaces and
+    /// `/font` restores it, falling back to [`Machine::default_font`].
+    font_stacks: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    /// The sheet `fontdefault` installed as the stack's bottom.
+    default_font: BTreeMap<String, String>,
+    /// Inline link spans per message container (`link`…`/link`).
+    links: BTreeMap<String, Vec<TextLink>>,
+    /// The open `link` block, if any.
+    open_link: Option<OpenLink>,
+    /// Whether link spans answer presses (`linkenable`/`linkdisable`).
+    links_enabled: bool,
+    /// Dynamic tag registrations (`macroadd`/`macrodel`).
+    macros: BTreeMap<String, MacroTag>,
+    /// `loop` pass counters keyed by frame source and label.
+    loop_counts: BTreeMap<(String, String), u64>,
     /// The current native message-container id (`[engine+0x3450]`) and the
     /// stack `chgmsg`/`/chgmsg` keep at `[engine+0x3468]`..`[engine+0x3478]`.
     /// The id is also published as the native variable
@@ -1609,6 +1679,17 @@ impl Machine {
             deferred_text: BTreeMap::new(),
             pending_captures: Vec::new(),
             degraded: BTreeSet::new(),
+            input_avoid_until: 0,
+            unison_deadline: None,
+            sliders: BTreeMap::new(),
+            backlog_layer: None,
+            font_stacks: BTreeMap::new(),
+            default_font: BTreeMap::new(),
+            links: BTreeMap::new(),
+            open_link: None,
+            links_enabled: true,
+            macros: BTreeMap::new(),
+            loop_counts: BTreeMap::new(),
             label: "first".to_string(),
             item_index: 0,
             queued_index: 0,
@@ -1937,6 +2018,15 @@ impl Machine {
         // canonical alias the draw deferred.
         self.retry_deferred_text(host)?;
         self.poll_pending_variable()?;
+        // A `unison` barrier holds the stream until the animation/worker
+        // deadline it named has been reached; the frame services above keep
+        // running while the stream waits.
+        if let Some(deadline) = self.unison_deadline {
+            if self.now < deadline {
+                return Ok(VmYield::WaitUntil(deadline));
+            }
+            self.unison_deadline = None;
+        }
         // Input is pumped before the `halted` return for the same reason the
         // frame services are: status 3 parks the stream, not the engine, and a
         // registered `lyevent`/`setonpush` handler is what takes the stream off
@@ -2419,6 +2509,11 @@ impl Machine {
         if let Some(entry) = host_map::native_tag(&tag.name) {
             return self.run_native(host, tag, entry.route, origin);
         }
+        // A `macroadd` registration is the third name space after the native
+        // table and `tags.*`; it expands to the label target it stored.
+        if let Some(macro_tag) = self.macros.get(&tag.name).cloned() {
+            return self.expand_macro(host, tag, macro_tag);
+        }
         self.run_lua_tag(tag)
     }
 
@@ -2725,6 +2820,21 @@ impl Machine {
             "reset" => {
                 tag.only(&[])?;
                 let cleared = self.bindings.clear_transient_variables();
+                // The widget, link, face-stack and macro records are per-scene
+                // state as well: the quick return to title must not leave a
+                // slider binding, span, registration or stacked sheet behind
+                // (06.2 acceptance row).
+                self.sliders.clear();
+                self.backlog_layer = None;
+                self.font_stacks.clear();
+                self.default_font.clear();
+                self.links.clear();
+                self.open_link = None;
+                self.links_enabled = true;
+                self.macros.clear();
+                self.loop_counts.clear();
+                self.unison_deadline = None;
+                self.input_avoid_until = 0;
                 log::debug!(
                     target: "crysirror_artemis",
                     "{}: tag `reset`: {cleared} temporary variable(s) cleared; the save \
@@ -2929,6 +3039,61 @@ impl Machine {
                 self.run_backlog_annotation(&tag)?;
                 Ok(None)
             }
+            // The native `tag` hands a whole command from its own map to the
+            // dispatcher; `loop`/`macro*` are the script-state pair.
+            "tag" => {
+                self.enqueue_native_tag(&tag)?;
+                Ok(None)
+            }
+            "loop" => self.run_loop(&tag),
+            "macroadd" => {
+                self.add_macro(&tag)?;
+                Ok(None)
+            }
+            "macrodel" => {
+                self.delete_macro(&tag)?;
+                Ok(None)
+            }
+            "avoid" => self.begin_avoid(&tag),
+            "unison" => self.begin_unison(&tag),
+            "slider" => {
+                self.record_slider(&tag)?;
+                Ok(None)
+            }
+            "uidel" => {
+                self.delete_ui(host, &tag)?;
+                Ok(None)
+            }
+            "backloglayer" => {
+                self.bind_backlog_layer(&tag)?;
+                Ok(None)
+            }
+            "fontdefault" => {
+                self.set_default_font(&tag)?;
+                Ok(None)
+            }
+            "/font" => {
+                self.pop_font(&tag)?;
+                Ok(None)
+            }
+            "link" => {
+                self.open_link(&tag)?;
+                Ok(None)
+            }
+            "/link" => {
+                self.close_link(&tag)?;
+                Ok(None)
+            }
+            "linkreset" => {
+                tag.only(host_map::LINK_RESET_ATTRIBUTES)?;
+                self.links.clear();
+                self.open_link = None;
+                Ok(None)
+            }
+            "linkenable" | "linkdisable" => {
+                self.toggle_links(&tag)?;
+                Ok(None)
+            }
             other if host_map::callback_tag(other).is_some() => {
                 self.update_callback(&tag)?;
                 Ok(None)
@@ -2972,6 +3137,417 @@ impl Machine {
                 tag.origin()
             ),
         }
+    }
+
+    /// The native `tag` (handler 0x157300): a textual command carried in the
+    /// tag's own map.
+    ///
+    /// The handler splits its text on `\` (0x3d5ff8) and `,` (0x3d7d60) and
+    /// resolves the first field in the engine registry (`+0xa70`). The adapter
+    /// reads that text from `data` or the positional key `0`, turns each
+    /// `\`-separated command into a queued record — `key=value` fields by name,
+    /// bare fields by their positional index — and hands it to the same queue
+    /// `e:tag`/`e:enqueueTag` push into, which is the whole native `tag` vs
+    /// `e:tag` relationship.
+    fn enqueue_native_tag(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(&["data"])?;
+        let text = match tag.attr("data").or_else(|| tag.attr("0")) {
+            Some(text) => text.into_owned(),
+            None => bail!(
+                "{}: tag `tag` requires the command text in `data` or the positional key `0`",
+                tag.origin()
+            ),
+        };
+        for command in text.split('\\') {
+            let command = command.trim();
+            if command.is_empty() {
+                continue;
+            }
+            let mut fields = command.split(',');
+            let target = fields
+                .next()
+                .expect("split yields at least one field")
+                .trim()
+                .to_string();
+            let attrs: Vec<(String, Option<Vec<u8>>)> = fields
+                .enumerate()
+                .map(|(index, field)| {
+                    let field = field.trim();
+                    match field.split_once('=') {
+                        Some((key, value)) => (
+                            key.trim().to_string(),
+                            Some(value.trim().as_bytes().to_vec()),
+                        ),
+                        None => (index.to_string(), Some(field.as_bytes().to_vec())),
+                    }
+                })
+                .collect();
+            ensure!(
+                host_map::native_tag(&target).is_some()
+                    || self.bindings.lua_tag(&self.lua, &target).is_some()
+                    || self.macros.contains_key(&target),
+                "{}: tag `tag`: target `{target}` is not a native tag, a `tags.*` handler or a \
+                 macro registration",
+                tag.origin()
+            );
+            self.bindings.enqueue_named(target, attrs);
+        }
+        Ok(())
+    }
+
+    /// Expands one `macroadd` registration into its label target.
+    fn expand_macro(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: Tag,
+        macro_tag: MacroTag,
+    ) -> Result<Option<VmYield>> {
+        let mut attrs = vec![(
+            "label".to_string(),
+            Some(macro_tag.label.into_bytes()),
+        )];
+        if let Some(file) = macro_tag.file {
+            attrs.push(("file".to_string(), Some(file.into_bytes())));
+        }
+        let jump = Tag {
+            name: "jump".to_string(),
+            attrs,
+            source: format!("macro `{}`", tag.name),
+            line: tag.line,
+            index: tag.index,
+            label: tag.label.clone(),
+        };
+        self.run_native(host, jump, Route::Control, Origin::Queue)
+    }
+
+    /// `macroadd`: registers a dynamic tag name that expands to a label.
+    fn add_macro(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::MACROADD_ATTRIBUTES)?;
+        let name = tag.required_attr("name")?.into_owned();
+        ensure!(
+            !name.is_empty(),
+            "{}: tag `macroadd`: `name` is empty",
+            tag.origin()
+        );
+        ensure!(
+            !self.macros.contains_key(&name),
+            "{}: tag `macroadd`: `{name}` is already registered; run `macrodel` first",
+            tag.origin()
+        );
+        let label = tag.required_attr("label")?.into_owned();
+        let file = tag.attr("file").map(|file| file.into_owned());
+        self.macros.insert(name, MacroTag { label, file });
+        Ok(())
+    }
+
+    /// `macrodel`: removes one registration; an unknown name fails by name.
+    fn delete_macro(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::MACRODEL_ATTRIBUTES)?;
+        let name = tag.required_attr("name")?.into_owned();
+        ensure!(
+            self.macros.remove(&name).is_some(),
+            "{}: tag `macrodel`: `{name}` is not registered",
+            tag.origin()
+        );
+        Ok(())
+    }
+
+    /// `loop`: a counted seek back to a label.
+    ///
+    /// The counter is keyed by the running frame and the label, so the same
+    /// label in two scripts keeps two counts. A pass that has not reached
+    /// `count` seeks; the pass that reaches it clears the counter and lets the
+    /// stream continue, so the body runs exactly `count` times.
+    fn run_loop(&mut self, tag: &Tag) -> Result<Option<VmYield>> {
+        tag.only(host_map::LOOP_ATTRIBUTES)?;
+        let label = tag.required_attr("label")?.into_owned();
+        let count = tag
+            .int("count")?
+            .with_context(|| format!("{}: tag `loop` requires `count`", tag.origin()))?;
+        ensure!(
+            count >= 1,
+            "{}: tag `loop`: `count` {count} is not a positive pass count",
+            tag.origin()
+        );
+        let source = self
+            .frames
+            .last()
+            .with_context(|| format!("{}: tag `loop`: no script frame is running", tag.origin()))?
+            .source
+            .clone();
+        let key = (source, label.clone());
+        let pass = {
+            let counter = self.loop_counts.entry(key.clone()).or_insert(0);
+            *counter += 1;
+            *counter
+        };
+        if pass < count as u64 {
+            self.seek(&label, tag)?;
+            return Ok(None);
+        }
+        self.loop_counts.remove(&key);
+        Ok(None)
+    }
+
+    /// `avoid`: suppresses input for the tag's `time` window (one frame when
+    /// absent) and holds the stream on the frame clock for a longer one.
+    fn begin_avoid(&mut self, tag: &Tag) -> Result<Option<VmYield>> {
+        tag.only(host_map::AVOID_ATTRIBUTES)?;
+        let time = tag.int("time")?.unwrap_or(0);
+        ensure!(
+            time >= 0,
+            "{}: tag `avoid`: `time` {time} is negative",
+            tag.origin()
+        );
+        let until = self.now.saturating_add(time.max(1) as u64);
+        self.input_avoid_until = self.input_avoid_until.max(until);
+        if time > 0 {
+            return Ok(Some(VmYield::WaitUntil(until)));
+        }
+        Ok(None)
+    }
+
+    /// `unison`: waits for the running tweens and the pending workers.
+    ///
+    /// The barrier is stored on the machine and re-checked each step, because
+    /// a one-shot yield would let the stream outrun the animation it asked to
+    /// synchronise with. The deadline is the last running tween's end (or one
+    /// frame when only workers are pending).
+    fn begin_unison(&mut self, tag: &Tag) -> Result<Option<VmYield>> {
+        tag.only(host_map::UNISON_ATTRIBUTES)?;
+        let pending = !self.pending_audio.is_empty()
+            || !self.pending_fonts.is_empty()
+            || !self.pending_captures.is_empty()
+            || self.pending_variable.is_some();
+        if self.tweens.is_empty() && !pending && self.unison_deadline.is_none() {
+            return Ok(None);
+        }
+        let mut deadline = self.now.saturating_add(1);
+        for tween in &self.tweens {
+            deadline = deadline.max(
+                tween
+                    .start
+                    .saturating_add(tween.delay)
+                    .saturating_add(tween.time),
+            );
+        }
+        deadline = deadline.max(self.now.saturating_add(1));
+        self.unison_deadline = Some(deadline);
+        Ok(Some(VmYield::WaitUntil(deadline)))
+    }
+
+    /// `slider`: binds a widget record to the layer node it names.
+    fn record_slider(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::SLIDER_ATTRIBUTES)?;
+        let id = tag.required_attr("id")?.into_owned();
+        let value = tag.int("value")?.unwrap_or(0);
+        ensure!(
+            (0..=1000).contains(&value),
+            "{}: tag `slider`: `value` {value} is outside 0..=1000",
+            tag.origin()
+        );
+        self.ensure_layer(tag, &id)?;
+        self.sliders.insert(
+            id.clone(),
+            Slider {
+                layer: id,
+                value,
+            },
+        );
+        Ok(())
+    }
+
+    /// `uidel`: removes the widget's layer subtree through `lydel`'s path and
+    /// drops every record bound to it.
+    fn delete_ui(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(host_map::UIDEL_ATTRIBUTES)?;
+        let id = tag.required_attr("id")?.into_owned();
+        let prefix = format!("{id}.");
+        self.sliders
+            .retain(|key, _| key != &id && !key.starts_with(&prefix));
+        if self.backlog_layer.as_deref() == Some(id.as_str()) {
+            self.backlog_layer = None;
+        }
+        self.remove_layer(host, tag)
+    }
+
+    /// `backloglayer`: binds the layer node the backlog surface draws into.
+    fn bind_backlog_layer(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::BACKLOGLAYER_ATTRIBUTES)?;
+        let id = tag.required_attr("id")?.into_owned();
+        self.ensure_layer(tag, &id)?;
+        self.backlog_layer = Some(id);
+        Ok(())
+    }
+
+    /// `fontdefault`: writes the default text sheet and makes it the bottom of
+    /// the container's face stack.
+    fn set_default_font(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::FONTDEFAULT_ATTRIBUTES)?;
+        for (name, value) in &tag.attrs {
+            self.default_font.insert(
+                name.clone(),
+                value
+                    .as_deref()
+                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                    .unwrap_or_default(),
+            );
+        }
+        if let Some(container) = self.message_layer.clone() {
+            self.ensure_layer(tag, &container)?;
+            let defaults = self.default_font.clone();
+            let layer = self
+                .layers
+                .get_mut(&container)
+                .expect("the container node was ensured above");
+            for (name, value) in defaults {
+                layer.properties.values.insert(name, value);
+            }
+            self.font_stacks.remove(&container);
+        }
+        Ok(())
+    }
+
+    /// `/font`: restores the sheet the matching `font` replaced, or the
+    /// `fontdefault` sheet when the stack is empty.
+    fn pop_font(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::FONT_POP_ATTRIBUTES)?;
+        let container = self.message_layer.clone().unwrap_or_default();
+        self.ensure_layer(tag, &container)?;
+        let restored = match self
+            .font_stacks
+            .get_mut(&container)
+            .and_then(|stack| stack.pop())
+        {
+            Some(sheet) => Some(sheet),
+            None if !self.default_font.is_empty() => Some(self.default_font.clone()),
+            None => None,
+        };
+        let Some(restored) = restored else {
+            log::warn!(
+                target: "crysirror_artemis",
+                "{}: tag `/font`: no open font block and no `fontdefault`; the sheet is unchanged",
+                tag.origin()
+            );
+            return Ok(());
+        };
+        let layer = self
+            .layers
+            .get_mut(&container)
+            .expect("the container node was ensured above");
+        layer.properties.values = restored;
+        Ok(())
+    }
+
+    /// `link`: opens a span over the current message container's text.
+    fn open_link(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::LINK_ATTRIBUTES)?;
+        let label = tag.required_attr("label")?.into_owned();
+        ensure!(
+            self.open_link.is_none(),
+            "{}: tag `link`: a span is already open; close it with `/link` first",
+            tag.origin()
+        );
+        let container = self.current_container(tag)?;
+        self.ensure_layer(tag, &container)?;
+        let start = self
+            .layers
+            .get(&container)
+            .map(|layer| layer.text.text().chars().count())
+            .unwrap_or(0);
+        let file = tag.attr("file").map(|file| file.into_owned());
+        self.open_link = Some(OpenLink {
+            container,
+            label,
+            file,
+            start,
+        });
+        Ok(())
+    }
+
+    /// `/link`: closes the open span at the container's current text end.
+    fn close_link(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::LINK_POP_ATTRIBUTES)?;
+        let Some(open) = self.open_link.take() else {
+            log::warn!(
+                target: "crysirror_artemis",
+                "{}: tag `/link`: no open span; nothing is recorded",
+                tag.origin()
+            );
+            return Ok(());
+        };
+        let end = self
+            .layers
+            .get(&open.container)
+            .map(|layer| layer.text.text().chars().count())
+            .unwrap_or(open.start)
+            .max(open.start);
+        self.links
+            .entry(open.container.clone())
+            .or_default()
+            .push(TextLink {
+                container: open.container,
+                label: open.label,
+                file: open.file,
+                start: open.start,
+                end,
+                enabled: true,
+            });
+        Ok(())
+    }
+
+    /// `linkenable`/`linkdisable`: toggles one span by label, or every span
+    /// when `id` is absent.
+    fn toggle_links(&mut self, tag: &Tag) -> Result<()> {
+        tag.only(host_map::LINK_TOGGLE_ATTRIBUTES)?;
+        let enable = tag.name == "linkenable";
+        let id = tag.attr("id").map(|id| id.into_owned());
+        self.links_enabled = enable;
+        for links in self.links.values_mut() {
+            for link in links {
+                if id.as_deref().is_none_or(|id| link.label == id) {
+                    link.enabled = enable;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The `slider` widgets, keyed by the layer id they bind to.
+    pub fn sliders(&self) -> &BTreeMap<String, Slider> {
+        &self.sliders
+    }
+
+    /// The layer node `backloglayer` bound, if any.
+    pub fn backlog_layer(&self) -> Option<&str> {
+        self.backlog_layer.as_deref()
+    }
+
+    /// The sheet `fontdefault` installed as the face stack's bottom.
+    pub fn default_font(&self) -> &BTreeMap<String, String> {
+        &self.default_font
+    }
+
+    /// The link spans recorded for one message container.
+    pub fn links(&self, container: &str) -> Option<&[TextLink]> {
+        self.links.get(container).map(Vec::as_slice)
+    }
+
+    /// Whether link spans answer presses.
+    pub fn links_enabled(&self) -> bool {
+        self.links_enabled
+    }
+
+    /// The open `link` block: its label and start offset.
+    pub fn pending_link(&self) -> Option<(&str, usize)> {
+        self.open_link
+            .as_ref()
+            .map(|link| (link.label.as_str(), link.start))
+    }
+
+    /// Every dynamic tag registration, keyed by the tag name.
+    pub fn macros(&self) -> &BTreeMap<String, MacroTag> {
+        &self.macros
     }
 
     fn seek(&mut self, label: &str, tag: &Tag) -> Result<()> {
@@ -3757,8 +4333,34 @@ impl Machine {
     /// candidate layer contributes the rectangle its sheet states — `clip`'s
     /// width and height at the origin of its nearest ancestor with `left`/`top`.
     fn pump_input(&mut self) -> Result<()> {
-        if self.layer_events.is_empty() && self.callbacks.is_empty() {
+        // `avoid`'s window reads no event: the native suppression form is the
+        // tag's whole effect, so the pump is skipped rather than filtered.
+        if self.now < self.input_avoid_until {
             return Ok(());
+        }
+        if self.layer_events.is_empty() && self.callbacks.is_empty() && self.sliders.is_empty() {
+            return Ok(());
+        }
+        if !self.sliders.is_empty()
+            && self.input.buttons_pressed & POINTER_BUTTON != 0
+        {
+            // A press inside a widget's stage rectangle maps the pointer's x
+            // across the rectangle to the native 0..=1000 position.
+            if let Some(id) = self.hit_test(self.input.pointer_x, self.input.pointer_y)? {
+                let key = self.node_key(&id);
+                if self.sliders.contains_key(&key) {
+                    if let Some((left, _, width, _)) = self.layer_rect(&id)? {
+                        if width > 0 {
+                            let offset = i64::from(self.input.pointer_x) - left;
+                            let value = (offset.clamp(0, width - 1) * 1000) / (width - 1).max(1);
+                            self.sliders
+                                .get_mut(&key)
+                                .expect("the key was just found")
+                                .value = value;
+                        }
+                    }
+                }
+            }
         }
         let hit = self.hit_test(self.input.pointer_x, self.input.pointer_y)?;
         if hit != self.hover {
@@ -3934,6 +4536,10 @@ impl Machine {
     fn hit_test(&self, x: i32, y: i32) -> Result<Option<String>> {
         let mut ids: BTreeSet<&String> = BTreeSet::new();
         for (_, id) in self.layer_events.keys() {
+            ids.insert(id);
+        }
+        // A slider widget answers presses even without a registered `lyevent`.
+        for id in self.sliders.keys() {
             ids.insert(id);
         }
         let mut best: Option<(&String, i32)> = None;
@@ -5433,6 +6039,18 @@ impl Machine {
         tag.only(host_map::FONT_ATTRIBUTES)?;
         let container = self.message_layer.clone().unwrap_or_default();
         self.ensure_layer(tag, &container)?;
+        // The sheet the call replaces is the stack frame `/font` restores; a
+        // nested `font` block therefore returns to its outer style rather than
+        // to whatever key the caller happened to name.
+        let previous = self
+            .layers
+            .get(&container)
+            .map(|layer| layer.properties.values.clone())
+            .unwrap_or_default();
+        self.font_stacks
+            .entry(container.clone())
+            .or_default()
+            .push(previous);
         let layer = self
             .layers
             .get_mut(&container)

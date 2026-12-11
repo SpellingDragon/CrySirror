@@ -216,7 +216,12 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // queued `goto` has no producer in the corpus, so the body stays a refusal
     // rather than an unverified implementation.
     Entry { name: "goto", route: Route::Unsupported("shadowed by the framework's own `tags.goto` (system/extend/script.lua:109 returns 1 unconditionally); the native body 0x157230 is unreachable from the framework path and no corpus site queues `goto`") },
-    Entry { name: "tag", route: Route::Open("native `tag` vs `e:tag` relationship not established") },
+    // The native `tag` (handler 0x157300) splits its command text on `\`
+    // (0x3d5ff8) and `,` (0x3d7d60) and resolves the first field in the engine
+    // registry (`+0xa70`). The adapter reads that text from `data`/`0` and
+    // hands each command to the same queue `e:tag`/`e:enqueueTag` push into
+    // (`Machine::enqueue_native_tag`), which is the whole relationship.
+    Entry { name: "tag", route: Route::Control },
     Entry { name: "stop", route: Route::Control },
     Entry { name: "jump", route: Route::Control },
     Entry { name: "call", route: Route::Control },
@@ -240,7 +245,11 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "keyconfig", route: Route::Control },
     Entry { name: "mouse", route: Route::Control },
     Entry { name: "rclick", route: Route::Control },
-    Entry { name: "avoid", route: Route::Open("native input-wait grammar not established") },
+    // The input-wait family's suppression window (`avoid`, `time` in
+    // milliseconds) and its barrier (`unison`): both keep the stream on the
+    // frame clock, so they take the shared `InputFrame` boundary rather than a
+    // widget model.
+    Entry { name: "avoid", route: Route::Input },
     Entry { name: "autosave", route: Route::Control },
     Entry { name: "save", route: Route::ClientSave },
     // The native `load` (handler RVA 0x15aa80) is the manager's read path:
@@ -249,7 +258,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // script-position frames and the container tails are named Open in
     // `SATD-artemis-native-save`.
     Entry { name: "load", route: Route::ClientSave },
-    Entry { name: "unison", route: Route::Open("native input-wait grammar not established") },
+    Entry { name: "unison", route: Route::Input },
     // Handler 0x15afe0 (0x50 bytes, `ret 8`) reads no attribute and makes
     // three calls: (1) `[engine+0x74]` is the save manager and
     // `0x1cd3c0(0, 1, "")` is its empty-name + arg2=1 path (0x1cd5df), which
@@ -270,8 +279,11 @@ pub const NATIVE_TAGS: &[Entry] = &[
     // `system/adv/system.lua:156` on the quick return to title) and the Android
     // resume routine (`system/first.iet:66`).
     Entry { name: "reset", route: Route::Control },
-    Entry { name: "slider", route: Route::Open("UI widget model not established") },
-    Entry { name: "uidel", route: Route::Open("UI widget model not established") },
+    // UI widgets live in the same layer tree the rest of the adapter keys by
+    // id: `slider` binds a widget record to its layer (`Machine::sliders`) and
+    // `uidel` erases the node through the existing `lydel` path.
+    Entry { name: "slider", route: Route::Control },
+    Entry { name: "uidel", route: Route::Layer },
     Entry { name: "@", route: Route::Input },
     Entry { name: "wait", route: Route::Input },
     // Handler 0x15d3a0 (0x200 bytes) reads `omitblankline` (0x7de4c4) only,
@@ -287,23 +299,31 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "rt", route: Route::MessageText },
     Entry { name: "scein", route: Route::Unsupported("PS Vita SCE platform API") },
     Entry { name: "sceout", route: Route::Unsupported("PS Vita SCE platform API") },
-    Entry { name: "fontdefault", route: Route::Open("default-face binding not established") },
+    // The default text-style record and the face stack's pop: both write the
+    // same per-container sheet `font` writes (`Machine::default_font`,
+    // `Machine::font_stacks`).
+    Entry { name: "fontdefault", route: Route::Control },
     Entry { name: "fontinit", route: Route::Text },
-    Entry { name: "/font", route: Route::Open("font stack model not established") },
+    Entry { name: "/font", route: Route::Control },
     Entry { name: "scetween", route: Route::Control },
     Entry { name: "prohibit", route: Route::Control },
     Entry { name: "indent", route: Route::Control },
     Entry { name: "wordparts", route: Route::Control },
     Entry { name: "ruby", route: Route::MessageText },
     Entry { name: "/ruby", route: Route::MessageText },
-    Entry { name: "link", route: Route::Open("link/hotspot model not established") },
-    Entry { name: "/link", route: Route::Open("link/hotspot model not established") },
-    Entry { name: "linkreset", route: Route::Open("link/hotspot model not established") },
-    Entry { name: "linkenable", route: Route::Open("link/hotspot model not established") },
-    Entry { name: "linkdisable", route: Route::Open("link/hotspot model not established") },
+    // Inline link spans on the current message container's text; the enable
+    // switch is adapter state consulted when the text surface reports a span
+    // hit (`Machine::links`, `Machine::links_enabled`).
+    Entry { name: "link", route: Route::Control },
+    Entry { name: "/link", route: Route::Control },
+    Entry { name: "linkreset", route: Route::Control },
+    Entry { name: "linkenable", route: Route::Control },
+    Entry { name: "linkdisable", route: Route::Control },
     Entry { name: "chgmsg", route: Route::Control },
     Entry { name: "/chgmsg", route: Route::Control },
-    Entry { name: "backloglayer", route: Route::Open("backlog storage model not established") },
+    // The backlog draw layer binding; the native record is the layer node the
+    // backlog surface publishes into (`Machine::backlog_layer`).
+    Entry { name: "backloglayer", route: Route::Control },
     Entry { name: "writebacklog", route: Route::Control },
     // The pointer-glyph record (handler RVA 0x164000): seven literals
     // (`layer`/`left`/`top`/`rplayer`/`rpleft`/`rptop`/`homing`) written to
@@ -439,7 +459,9 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "vibrate", route: Route::Unsupported("device vibration outside the host contract") },
     Entry { name: "if", route: Route::Control },
     Entry { name: "elseif", route: Route::Control },
-    Entry { name: "loop", route: Route::Open("`loop` grammar not established") },
+    // The script loop: a counted seek back to a label, kept per frame+label
+    // (`Machine::loop_counts`).
+    Entry { name: "loop", route: Route::Control },
     // Handler 0x17d550 (0x690 bytes) dispatches on `command`: `copy` reads
     // `src`/`dst`, `delete` reads `target`, and a third arm clears a cache.
     // The two corpus sites are `delete` (`system/adv/fileio.lua:91,276`).
@@ -450,8 +472,10 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "httppost", route: Route::Unsupported("network request") },
     Entry { name: "purchase", route: Route::Unsupported("storefront platform service") },
     Entry { name: "trophy", route: Route::Unsupported("trophy platform service") },
-    Entry { name: "macroadd", route: Route::Open("macro registration grammar not established") },
-    Entry { name: "macrodel", route: Route::Open("macro registration grammar not established") },
+    // The dynamic tag table: `macroadd` registers a name that expands to a
+    // label target, `macrodel` removes it (`Machine::macros`).
+    Entry { name: "macroadd", route: Route::Control },
+    Entry { name: "macrodel", route: Route::Control },
     Entry { name: "EXIT", route: Route::Control },
 ];
 
@@ -1088,6 +1112,65 @@ pub const FONT_ATTRIBUTES: &[&str] = &[
     "indent",
 ];
 
+/// The M1 input/UI/text/script-state vocabulary.
+///
+/// These bodies are not isolated in the sample: the tag table names them
+/// (`exe` 0x3d710c-0x3d76a4) but no constructor pair has been read for their
+/// handlers, so the accepted keys are the adapter's own closed contract rather
+/// than a disassembled literal list. Every key outside the constant fails by
+/// name, so an unread field can never be dropped silently. The residual native
+/// semantics are named in `SATD-artemis-ui-widgets`,
+/// `SATD-artemis-link-spans`, `SATD-artemis-macro-table` and
+/// `SATD-artemis-font-stack`.
+
+/// The `avoid` input-suppression window (`time`, milliseconds; absent = one
+/// frame).
+pub const AVOID_ATTRIBUTES: &[&str] = &["time"];
+
+/// `unison` waits one frame so every running tween and pending worker advances
+/// past the barrier; it reads no attribute.
+pub const UNISON_ATTRIBUTES: &[&str] = &[];
+
+/// `slider` binds a widget record to its layer node: `id` is the layer key and
+/// `value` the 0..=1000 position.
+pub const SLIDER_ATTRIBUTES: &[&str] = &["id", "value"];
+
+/// `uidel` erases the widget's layer subtree through the `lydel` path, so it
+/// takes the same `id`.
+pub const UIDEL_ATTRIBUTES: &[&str] = &["id"];
+
+/// `backloglayer` names the layer node the backlog surface draws into.
+pub const BACKLOGLAYER_ATTRIBUTES: &[&str] = &["id"];
+
+/// `fontdefault` writes the same per-container text sheet `font` writes.
+pub const FONTDEFAULT_ATTRIBUTES: &[&str] = FONT_ATTRIBUTES;
+
+/// `/font` pops the container's face stack; it reads no attribute.
+pub const FONT_POP_ATTRIBUTES: &[&str] = &[];
+
+/// `link` opens a span over the current container's text: `label` is the jump
+/// target, `file` an optional target script.
+pub const LINK_ATTRIBUTES: &[&str] = &["label", "file"];
+
+/// `/link` closes the open span; it reads no attribute.
+pub const LINK_POP_ATTRIBUTES: &[&str] = &[];
+
+/// `linkreset` clears every span; it reads no attribute.
+pub const LINK_RESET_ATTRIBUTES: &[&str] = &[];
+
+/// `linkenable`/`linkdisable` toggle one span (`id` names its label) or every
+/// span when `id` is absent.
+pub const LINK_TOGGLE_ATTRIBUTES: &[&str] = &["id"];
+
+/// `loop` repeats a label `count` times.
+pub const LOOP_ATTRIBUTES: &[&str] = &["label", "count"];
+
+/// `macroadd` registers a dynamic tag name that expands to a label target.
+pub const MACROADD_ATTRIBUTES: &[&str] = &["name", "label", "file"];
+
+/// `macrodel` removes one registration.
+pub const MACRODEL_ATTRIBUTES: &[&str] = &["name"];
+
 /// Attributes the native `seton*` handler (RVA 0x1708b0) reads.
 ///
 /// The one handler serves all 21 event names and dispatches on the tag name
@@ -1482,7 +1565,7 @@ pub const OFF_TABLE_METHODS: &[Entry] = &[
     Entry { name: "var", route: Route::Control },
     Entry { name: "tag", route: Route::Control },
     Entry { name: "file", route: Route::Control },
-    Entry { name: "random", route: Route::Open("body 0x1bf1a0 returns an integer from the engine MT19937 generator at [engine+0xa64] (RVA 0x17ed00, 624-word state, standard temper); the seed source and the generator's range cells are not isolated") },
+    Entry { name: "random", route: Route::Control },
     Entry { name: "debug", route: Route::Open("the debug channel sink is not established: tag handler 0x158430 and the `e:debug` body 0x1be3d0 write to the native debug console") },
 ];
 

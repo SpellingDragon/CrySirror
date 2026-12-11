@@ -283,6 +283,57 @@ pub struct Bindings {
     /// `e:debugSkip` request `(index, label)`; the machine resolves the
     /// target against its own frames and fires `onDebugSkipOut`.
     pending_debug_skip: Option<(Option<i64>, Option<String>)>,
+    /// The native random generator (`[engine+0xa64]`, body 0x17ed00).
+    rng: Mt19937,
+}
+
+/// The engine's random generator: standard MT19937 (624-word state, 32-bit
+/// words, the standard temper).
+///
+/// The body at RVA 0x17ed00 is the generator's step; the seed source is not
+/// isolated, so the adapter seeds with MT19937's published default (5489).
+/// That keeps `e:random` deterministic across runs of the same script, which
+/// is what a replay needs; the seed source stays named in
+/// `SATD-artemis-native-denominator`'s method rows.
+struct Mt19937 {
+    state: [u32; 624],
+    index: usize,
+}
+
+impl Mt19937 {
+    fn seeded(seed: u32) -> Self {
+        let mut state = [0u32; 624];
+        state[0] = seed;
+        for index in 1..624 {
+            state[index] = 1_812_433_253u32
+                .wrapping_mul(state[index - 1] ^ (state[index - 1] >> 30))
+                .wrapping_add(index as u32);
+        }
+        Self { state, index: 624 }
+    }
+
+    fn next_u32(&mut self) -> u32 {
+        if self.index >= 624 {
+            for index in 0..624 {
+                let next = (index + 1) % 624;
+                let after = (index + 397) % 624;
+                let value = (self.state[index] & 0x8000_0000)
+                    | (self.state[next] & 0x7fff_ffff);
+                self.state[index] = self.state[after] ^ (value >> 1);
+                if value & 1 != 0 {
+                    self.state[index] ^= 0x9908_b0df;
+                }
+            }
+            self.index = 0;
+        }
+        let mut value = self.state[self.index];
+        self.index += 1;
+        value ^= value >> 11;
+        value ^= (value << 7) & 0x9d2c_5680;
+        value ^= (value << 15) & 0xefc6_0000;
+        value ^= value >> 18;
+        value
+    }
 }
 
 impl Bindings {
@@ -345,6 +396,7 @@ impl Bindings {
             script_stack: Vec::new(),
             pending_stack_set: None,
             pending_debug_skip: None,
+            rng: Mt19937::seeded(5489),
         }
     }
 
@@ -851,6 +903,15 @@ impl Bindings {
         self.queue.push_back(QueuedTag { name, attrs });
         Ok(())
     }
+
+    /// Queues one command the adapter built itself.
+    ///
+    /// The native `tag` (handler 0x157300) reads its command out of its own
+    /// attribute map and hands the record to the dispatcher; `e:tag` reaches
+    /// the same queue through `enqueue`. Both therefore land here.
+    pub fn enqueue_named(&mut self, name: String, attrs: Vec<(String, Option<Vec<u8>>)>) {
+        self.queue.push_back(QueuedTag { name, attrs });
+    }
 }
 
 impl Host for Bindings {
@@ -1248,6 +1309,18 @@ impl Host for Bindings {
                 }
                 self.pending_stack_set = Some((file, index));
                 Ok(Vec::new())
+            }
+            "random" => {
+                // Body 0x1bf1a0: one draw from the engine generator and no
+                // argument read. The seed source is not isolated, so the
+                // adapter's generator starts from MT19937's default seed and a
+                // replay of the same script draws the same sequence.
+                ensure!(
+                    args.is_empty(),
+                    "e:random takes no argument (native body 0x1bf1a0 reads none), got {}",
+                    args.len()
+                );
+                Ok(vec![Value::Int(i64::from(self.rng.next_u32()))])
             }
             "debugSkip" => {
                 // Body 0x1bea40: one table (type 5) holding `index` or

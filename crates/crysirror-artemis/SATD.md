@@ -41,21 +41,24 @@ names only: that is the denominator error this record exists to prevent.
 
 ## SATD-artemis-control-labels
 
-**Scope and current location.** `src/vm.rs` `run_native`; rows `goto`, `tag`,
-`loop`, `file`, `callnative`, `macroadd`, `macrodel`, `debug`, `debugprint`,
-`debugreload`.
+**Scope and current location.** `src/vm.rs` `run_native`; rows `goto`, `file`,
+`callnative`, `debug`, `debugprint`, `debugreload`.
 
 **Detail.** `jump`/`call`/`return`/`stop`/`exit`/`EXIT`/`calllua` are
 implemented as label-addressed control flow, and `if`/`elseif` are linked and
 dispatched since batch 5 (`SATD-artemis-estimate-expression` records the one
-open piece of that language). The rest are not: the `goto` vs `jump`
-distinction, the `loop` grammar, the macro registration form, the native `tag`
-vs `e:tag` relationship and the native function registry `callnative` resolves
-against all lack static evidence. `file` (script switching by a native tag) and
-the debug channel are unestablished.
+open piece of that language). Leaf 06.2 closed the script-state trio: `loop` is
+a counted seek (`Machine::run_loop`), the native `tag` splits its text on `\`
+and `,` and queues each command through the `e:tag` seam
+(`Machine::enqueue_native_tag`), and `macroadd`/`macrodel` maintain the dynamic
+name table `Machine::macros` (`SATD-artemis-macro-table` records the form's
+residual uncertainty). What remains Open is the `goto` vs `jump` distinction,
+the native function registry `callnative` resolves against, `file` (script
+switching by a native tag) and the debug channel.
 
-**Remaining work.** Read the native dispatcher for each name. Until then, a
-script that reaches one fails visibly; the boot chain of the sample does not.
+**Remaining work.** Read the native dispatcher for each remaining name. Until
+then, a script that reaches one fails visibly; the boot chain of the sample
+does not.
 
 **Closure evidence.** A per-tag attribute grammar with a source offset, plus a
 synthetic and a retail execution that reach the tag.
@@ -384,9 +387,11 @@ handles, integer ids keep their `atoi` bits), which the container ids
 (`1.80.mw.adv`) require. What stays Open: the native fitting call (window
 vtable `+0xc8`/`+0xd0`) and its one-line/overflow branches (messages
 0x7de448/0x7de48c, including the `s.overflowed` write and the queued `@`/
-`rp`), the ruby draw, the link/hotspot model, the backlog reader, the
+`rp`), the ruby draw, the link span's click routing
+(`SATD-artemis-link-spans`), the backlog reader, the
 default container record `[this+0x347c]` (a text tag without a face fails by
-name), and `dialog`/`ime`/`fontdefault`//`font` stay Open; `glyph` left this
+name), and `dialog`/`ime` stay Open; `fontdefault`//`font` moved to
+`SATD-artemis-font-stack`; `glyph` left this
 record (it is the pointer-glyph state, not a font cache — see
 `SATD-artemis-pointer-glyph-tick`). Erratum:
 the batch-3 row's `Machine::message_fonts` is the same record now kept on the
@@ -587,8 +592,11 @@ neither of the others.
 **Scope and current location.** `src/bindings.rs` (`isDown`/`isDownEdge`/
 `isUpEdge`/`overrideKey` in `Host::call`, the `released`/`key_overrides`
 state), `src/host_map.rs` `KEY_BINDINGS`/`key_button`, and the `wait`/`@`
-branch of `src/vm.rs`. The still-open rows are `avoid`, `unison`, `uidel` and
-`slider` (`rt` moved out with the message batch, `reset` with the tail batch).
+branch of `src/vm.rs`. The last input-family rows closed with leaf 06.2:
+`avoid`/`unison` are the suppression window and the frame barrier
+(`SATD-artemis-ui-widgets`), and `slider`/`uidel` are the widget family in the
+same record (`rt` moved out with the message batch, `reset` with the tail
+batch).
 
 **Detail.** The key state (`in.isDown` RVA 0x143680; bodies
 0x1c4110/0x1c4190/0x1c4210 through input-object vtable +0x10/+0x14/+0x18) is
@@ -610,10 +618,11 @@ them — a recorded boundary, not an established native lifetime. `@`/`wait`
 enter status 1 through the status writer and fire the click-wait events (see
 `SATD-artemis-event-callbacks`).
 
-**Remaining work.** Establish the `avoid`/`unison` input-wait grammar and the
-UI widget modes; isolate the native input-poll writer to replace the per-step
-override lifetime; add a shared multi-touch/flick source for the synthesised
-codes. The text-entry path stays unmodelled on purpose: the `ime` row
+**Remaining work.** Isolate the native input-poll writer to replace the
+per-step override lifetime; add a shared multi-touch/flick source for the
+synthesised codes; replace the adapter's `avoid`/`unison`/widget contracts with
+the native handler bodies once they are isolated (`SATD-artemis-ui-widgets`).
+The text-entry path stays unmodelled on purpose: the `ime` row
 (`SATD-artemis-message-text`) has zero corpus calls, and the title's
 `click2:141` stop is `VmYield::WaitForInput` from the `@` handler (0x15c320) —
 a pointer click wait, not a text box — so there is no retail input box to
@@ -1302,8 +1311,8 @@ check against the shared output.
 name in the live-voice form). The route states moved with the same change:
 `tests/vm.rs` `test_vm_inventory_covers_used_surface_with_open_rows` pins all
 four as `Handled` with the audio capability, and the Open-contract probe in
-`test_vm_open_contract_fails_visibly` now uses `macroadd`, so no test still
-claims a fade row is Open.
+`test_vm_open_contract_fails_visibly` uses the M2 row `debugprint` (leaf 06.2
+moved `macroadd` off Open), so no test still claims a fade row is Open.
 
 ## SATD-artemis-tag-boolean-attribute
 
@@ -1546,3 +1555,103 @@ the diagnostics, then the script continues (the same ruling as the Aoi
 **Closure evidence.** A shared video decoder (or a frame-sequence pipeline)
 that presents these clips, with screenshot parity against the reference
 playback and the degrade entries removed.
+
+## SATD-artemis-ui-widgets (M1 close, 2026-12-12)
+
+**Scope and current location.** `src/vm.rs` `begin_avoid`/`begin_unison`/
+`record_slider`/`delete_ui`/`bind_backlog_layer` and the `pump_input` slider
+sample; `src/host_map.rs` `AVOID_ATTRIBUTES`, `UNISON_ATTRIBUTES`,
+`SLIDER_ATTRIBUTES`, `UIDEL_ATTRIBUTES`, `BACKLOGLAYER_ATTRIBUTES`.
+
+**Detail.** Leaf 06.2 moved `avoid`, `unison`, `slider`, `uidel` and
+`backloglayer` off `Route::Open`. The handler bodies are not isolated in the
+sample: the name table fixes the tags (`exe` 0x3d710c/0x3d7130/0x3d7140/
+0x3d7148/0x3d7210) but no constructor pair was read, so the adapter defines a
+closed contract: `avoid` is an input-suppression window on the frame clock
+(`time`, one frame when absent), `unison` is a barrier at the last running
+tween's end (one frame when only workers are pending), `slider` is a
+`{id, value 0..=1000}` widget bound to its layer rectangle (a press maps the
+pointer x across it), `uidel` erases the widget subtree through the `lydel`
+path, and `backloglayer` binds the node the backlog surface would draw into.
+Every key outside the constants fails by name.
+
+**Remaining work.** Read the five handler bodies and replace the adapter
+contract with the native one; publish the widget value through a shared scene
+surface when one exists (the shared scene has no widget style/value command, so
+the value is VM state today); the backlog surface itself stays with
+`SATD-artemis-message-text`.
+
+**Closure evidence.** Per-handler disassembly with the accepted literals, a
+retail UI script (slider/backlog layer) reaching each tag, and a screenshot or
+host observation of the widget value and backlog draw.
+
+## SATD-artemis-link-spans (M1 close, 2026-12-12)
+
+**Scope and current location.** `src/vm.rs` `open_link`/`close_link`/
+`toggle_links`, `Machine::links`/`open_link`/`links_enabled`; `src/host_map.rs`
+`LINK_ATTRIBUTES`/`LINK_POP_ATTRIBUTES`/`LINK_RESET_ATTRIBUTES`/
+`LINK_TOGGLE_ATTRIBUTES`.
+
+**Detail.** Leaf 06.2 closed `link`, `/link`, `linkreset`, `linkenable` and
+`linkdisable`. The span model is real: a `link label=` (optional `file=`) opens
+at the container text's character length, `/link` closes it there, the pair
+records `{container, label, file, start, end, enabled}`, an unmatched `/link`
+logs and records nothing (the `ruby` pair's shape), and enable/disable toggles
+one span by `id`=label or all spans. What is not connected is the click: pixel
+hit-testing a span needs the shared text layout's per-character advances, and
+the adapter publishes the text through `simple-horizontal-v1` only. The native
+handler bodies are also not isolated.
+
+**Remaining work.** Route a press on the container through the shared text
+layout's span geometry and dispatch the span's `jump`; read the five handler
+bodies for their accepted literals.
+
+**Closure evidence.** A retail link page clicked at a span's glyphs jumping to
+its label, with the span geometry sourced from the shared layout.
+
+## SATD-artemis-macro-table (M1 close, 2026-12-12)
+
+**Scope and current location.** `src/vm.rs` `add_macro`/`delete_macro`/
+`run_loop`/`enqueue_native_tag` and the dispatcher's macro arm; `src/host_map.rs`
+`MACROADD_ATTRIBUTES`/`MACRODEL_ATTRIBUTES`/`LOOP_ATTRIBUTES`.
+
+**Detail.** Leaf 06.2 closed `loop`, `macroadd`, `macrodel` and the native
+`tag`. `loop` is a counted seek (`label`, `count`; the counter is keyed by frame
+source and label and clears on the last pass), `macroadd` registers
+`{name, label, file}` and the dispatcher expands the name to that label jump,
+`macrodel` removes one registration (an unknown name fails by name), and `tag`
+splits its `data`/`0` text on `\` (0x3d5ff8) and `,` (0x3d7d60), resolves the
+first field in the catalog and queues each command through the `e:tag` seam.
+The registration *form* the native handler accepts is still not isolated, so
+`{name, label, file}` is the adapter's closed contract; the native table can
+also be extended by mechanisms the static table does not show
+(`SATD-artemis-native-denominator`).
+
+**Remaining work.** Read the macro handler's argument conversion and the
+registry insertion point (`+0xa70`); confirm whether a registration can carry a
+full tag table rather than a label target.
+
+**Closure evidence.** A retail script using a registered macro name, plus the
+handler disassembly naming its field literals.
+
+## SATD-artemis-font-stack (M1 close, 2026-12-12)
+
+**Scope and current location.** `src/vm.rs` `set_default_font`/`pop_font`/
+`set_message_font`, `Machine::default_font`/`font_stacks`;
+`src/host_map.rs` `FONTDEFAULT_ATTRIBUTES`/`FONT_POP_ATTRIBUTES`.
+
+**Detail.** Leaf 06.2 closed `fontdefault` and `/font`. `fontdefault` accepts
+the `font` record vocabulary, applies it to the selected container and becomes
+the stack's bottom; `font` pushes the sheet it replaces and `/font` restores it
+(or the default sheet). An unmatched `/font` logs and leaves the sheet
+unchanged. The native face-stack form and the default-face/cache binding are
+not isolated; the cache rows (`restoreFontCache`) stay Open, and the native
+glyph style/draw path stays with `SATD-artemis-message-text`.
+
+**Remaining work.** Read the `fontdefault`/`/font` bodies and map the face
+stack onto the shared `font_library` so the stack is visible in the shaped run
+instead of only in the container sheet.
+
+**Closure evidence.** A retail nested `font` block whose inner style ends at
+`/font`, with the shaped output showing the restored face/size.
+
