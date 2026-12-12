@@ -16,9 +16,9 @@
 //!   as [`Status::Recorded`]: the request and its handler address land in
 //!   [`crate::vm::Machine::unmapped`], the instruction advances, and the
 //!   machine warns once per opcode — no effect is invented. No inventory entry
-//!   keeps the fail-by-name form today: `0xe1` degrades (the movie ends
-//!   instantly, [`crate::vm::Machine::degraded`]) and every other gap is
-//!   captured;
+//!   keeps the fail-by-name form today: `0xe1` plays through the shared media
+//!   service (a missing file or a decoder `Failed` phase fails by name) and
+//!   every other gap is captured;
 //! * [`Status::OriginalNoop`] — the retail build itself does nothing here
 //!   (debug-only output), so "no effect" is the native behaviour.
 //!
@@ -588,8 +588,10 @@ pub const INVENTORY: &[Call] = &[
         0x40514f,
         "Play a movie",
         Handled,
-        "movie-ended degradation: `vm::Machine` records the name once in `degraded()` and the \
-         script continues; Indeo 5 frames stay a decoder gap (SATD #1)",
+        "`native::MovieTask`: `0xe1` opens the `<stem>.ogv` companion (or the operand's own \
+         spelling) through `HostServices::media_reader`, publishes the media surface full \
+         screen at one scene id, and ends on `Ended`/`Stopped` or the profile's skip words; a \
+         missing file and a `Failed` decoder phase both fail by name",
         "0xe1",
     ),
     call(

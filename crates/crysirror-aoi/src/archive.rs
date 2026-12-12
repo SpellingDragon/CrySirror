@@ -256,6 +256,15 @@ impl Mount {
         self.scripts
     }
 
+    /// True when at least one mounted archive carries `name`.
+    ///
+    /// This is the index hit only: [`Self::asset_path`] still refuses a name
+    /// several archives carry, because the native precedence is not
+    /// established. Callers use the pair to tell "absent" from "ambiguous".
+    pub fn carries(&self, name: &str) -> bool {
+        self.index.contains_key(&normalise(name))
+    }
+
     /// Read one archive entry by name.
     ///
     /// Names are matched case-insensitively after `\` -> `/` normalisation, so

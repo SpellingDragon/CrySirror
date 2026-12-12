@@ -445,7 +445,12 @@ impl VmAdapter for AoiVm {
             "depth": self.machine.depth(),
             "draws": self.machine.draws().len(),
             "recorded": self.machine.unmapped().len(),
-            "degraded": self.machine.degraded(),
+            "movie": self.machine.movie().map(|movie| serde_json::json!({
+                "name": movie.name(),
+                "entry": movie.entry(),
+                "visual": movie.visual(),
+                "frames": movie.frames(),
+            })),
             "slots": self.machine.slots().len(),
             "counters": self.machine.counters().len(),
             "flags": self.machine.flags().len(),

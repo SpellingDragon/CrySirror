@@ -78,7 +78,7 @@ about a playable title screen. Real-device evidence: 未知.
 - 未知: the field layout *inside* `dragon.dat`/`dragon.red`; the container
   (13-byte header, block stream, `ARead8\0\0` magic) is read, the payloads are
   only imported when their blocks are stored or raw copies.
-- 未知: `iv50` (Indeo 5) frame decoding, a shared-capability gap (ADR 0105).
+- 未知: the two trailing arguments and native skip poll of `_CTaskMoviePlay@16` (`0xe1`); cutscenes play through shared `HostServices::media_*` over staged Ogg/Theora+Vorbis companions (`<stem>.ogv`) or directly supported streams, while raw untranscoded `iv50` AVIs fail by name in the shared decoder.
 - 未知: BOX variants other than `OX8\0` and VFS version `0x200`.
 
 ## Sparrow replay: entry script, instruction subset, stop point
@@ -304,9 +304,9 @@ entries; `census` histogram) is decoded with the census operand layout, which
 reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 
 * **handled** — the native effect is established from the handler body and is
-  dispatched (interpreter state, shared decoder or `HostServices`); a
-  decorative resource the host cannot decode degrades to its completed form
-  instead of refusing (the `0xe1` movie ends instantly);
+  dispatched (interpreter state, shared decoder or `HostServices`); `0xe1`
+  plays through `HostServices::media_*` (missing files or an undecodable raw
+  stream fail by name);
 * **open** — a capability gap with no host mapping; where its operand layout is
   established the instruction advances with the request captured in
   `Machine::unmapped()` and warned once per opcode — nothing is invented. No
@@ -363,7 +363,7 @@ reproduces all 352 code sections exactly. Three statuses keep a gap visible:
 | `0x80` | `0x405090` | handled | `0x423809` clears the `work+0x46e2c` table; the adapter clears the five-slot active table and the card visibility marks, then removes the text node it published |
 | `0x81` | `0x40509a` | handled | `0x405d08` append, then `0x423a1c` copies the 100-byte status message to `ground+0x3f588` |
 | `0xe0` | `0x40513b` | handled | `_AgsTaskFreeChildAll@4(0)` → drop the nested script frames |
-| `0xe1` | `0x40514f` | handled | `_CTaskMoviePlay@16(name,0x1002,0,0)`: the movie task ends instantly — the name lands in `Machine::degraded()` once and the script continues; the Indeo 5 frames stay a decoder gap (SATD #1) |
+| `0xe1` | `0x40514f` | handled | `_CTaskMoviePlay@16(name,0x1002,0,0)`: `native::MovieTask` opens `<stem>.ogv` (staged by `pc2android` `transcode_aoi_iv50_movies`) or the operand's own spelling via `HostServices::media_reader`, publishes the cutscene full screen until `Ended`/`Stopped` or skip input, and fails by name on missing files or decoder `Failed` |
 | `0xe2` | `0x405198` | handled | `0x413440(value,name)` allocates `GameLanking`; the window is not decoded, so the pair is carried in `ui::Ground` |
 | `0xe3` | `0x4051f5` | handled | `0x423a43(value)` allocates `MarrySelect`; the value is carried in `ui::Ground` |
 
@@ -670,7 +670,7 @@ observable (debug-only output).
 | `_AgsTerritoryCreatBasic` | `_AgsTerritoryCreatBasic@0` | `0x402c9f` | Create the basic territory | Open | operand meaning open | 0x50 0x51 |
 | `_AgsTerritoryDelete` | `_AgsTerritoryDelete@4` | `0x402c9f` | Delete a territory | Open | territory state not modelled | 0x50 0x51 |
 | `_AgsTerritoryPaint` | `_AgsTerritoryPaint@16` | `0x405fec` | Paint into a territory | Open | territory state not modelled | 0x50 0x51 |
-| `_CTaskMoviePlay` | `_CTaskMoviePlay@16` | `0x40514f` | Play a movie | Handled | movie-ended degradation: `vm::Machine` records the name once in `degraded()` and the script continues; Indeo 5 frames remain a decoder gap (SATD #1) | 0xe1 |
+| `_CTaskMoviePlay` | `_CTaskMoviePlay@16` | `0x40514f` | Play a movie | Handled | `native::MovieTask`: `0xe1` opens `<stem>.ogv` companion or operand spelling via `HostServices::media_reader`, presents full screen until `Ended`/`Stopped` or skip words, and fails by name on missing or decoder `Failed` | 0xe1 |
 | `_CTaskWait` | `_CTaskWait@16` | `0x422def` | Wait on the task clock | Handled | `vm::Machine` tick predicate: `WaitForInput` until the frame budget or a key mask | 0x07 |
 | `_DTaskSpriteDirectionA` | `_DTaskSpriteDirectionA@20` | `0x41ed84` | Directional sprite step A | Open | animation state not modelled | 0x75 |
 | `_DTaskSpriteDirectionB` | `_DTaskSpriteDirectionB@20` | `0x41ed84` | Directional sprite step B | Open | animation state not modelled | 0x75 |

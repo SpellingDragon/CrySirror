@@ -28,16 +28,20 @@
 //! segment dispatches the hit entry's action; only `GameStart` and
 //! `_AgsexSystemEnd` have a host meaning here, the other three fail by name.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::path::{Mount as Capability, VfsPath};
-use crysirror_core::service::{HostServices, SIMPLE_TEXT_LAYOUT};
+use crysirror_core::service::{
+    AssetReader, HostServices, MediaPhase, MediaRequest, MediaSourceOptions, SIMPLE_TEXT_LAYOUT,
+};
 use crysirror_core::state::{
     AudioVoice, ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode,
 };
 
 use crate::archive::Mount;
 use crate::ui::{Ground, MenuAction, UiPanel};
-use crate::vm::{InputState, WAIT_TRG_MASK};
+use crate::vm::{InputState, WAIT_CNT_MASK, WAIT_TRG_MASK};
 
 /// Title-task entries, in literal-pool order (`0x469b4`–`0x46b44`).
 pub const TITLE_ENTRIES: [&str; 29] = [
@@ -2979,3 +2983,322 @@ fn submit_entry(
 pub(crate) fn asset_from_relative(relative: &str) -> Result<VfsPath> {
     VfsPath::new(Capability::Asset, relative).with_context(|| format!("asset path {relative}"))
 }
+
+/// Per-client media id the movie task owns.
+///
+/// One movie task runs at a time (`0xe1` allocates a child task and the script
+/// task waits), so the id is a constant. The shared runtime maps it to its own
+/// `__surface/<slot>`; nothing else in this adapter opens media.
+pub const MOVIE_MEDIA_ID: u32 = 0;
+
+/// `_CTaskMoviePlay@16` (`0xe1`) movie, presented through the shared media
+/// service.
+///
+/// `0x40514f` calls `_CTaskMoviePlay@16(name, 0x1002, 0, 0)`: the native task
+/// opens `name` relative to the game directory and the script task waits until
+/// it ends. The two trailing arguments' meaning is not decoded (unknown); the
+/// task's own skip poll is not decoded either, so the adapter ends the task on
+/// the two key words this profile does establish — the `0x1403`
+/// left/right/Enter/Esc edge and the held `0x2000` (`WAIT_TRG_MASK`/
+/// `WAIT_CNT_MASK`) — and records that as a model, not as native geometry.
+///
+/// The retail cutscenes are Indeo 5 AVIs, which no shared decoder reads. The
+/// `pc2android` packaging step stages every loose Indeo 5 `*.avi` as an
+/// Ogg/Theora+Vorbis companion (`<stem>.ogv`) and removes the AVI, so the task
+/// resolves `<stem>.ogv` first and the operand's own spelling second. A movie
+/// that resolves but cannot be decoded reports `MediaPhase::Failed` and fails
+/// by name; a movie that resolves nowhere fails by name as well — neither
+/// ends the script silently.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MovieTask {
+    /// Script spelling of the request (`0xe1`'s string operand).
+    name: String,
+    /// Candidate that resolved (`dragon.ogv` for a `dragon.avi` request).
+    entry: String,
+    /// Capability path the reader was opened from.
+    asset: String,
+    media: u32,
+    visual: u32,
+    /// Last picture revision `media_frame` published.
+    revision: u64,
+    /// Pictures the shared service published while the task ran.
+    frames: u64,
+}
+
+/// One poll of a running movie task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MovieTick {
+    /// A picture is still being presented; the script task waits.
+    Playing,
+    /// The stream ended, stopped, or the skip word was read.
+    Finished,
+}
+
+impl MovieTask {
+    /// Open the movie and publish its picture full screen.
+    ///
+    /// The task owns one scene id and one media id; the caller stores it in
+    /// [`crate::vm::Machine`] and polls it once per host frame.
+    pub fn start(
+        host: &mut dyn HostServices,
+        mount: &Mount,
+        client: ClientId,
+        name: &str,
+        next_visual: &mut u32,
+    ) -> Result<Self> {
+        let (entry, reader) = open_movie(host, mount, client, name)?;
+        let media = MOVIE_MEDIA_ID;
+        let surface = host
+            .media_reader(
+                client,
+                media,
+                reader,
+                MediaSourceOptions {
+                    looping: false,
+                    audio: true,
+                    gain: 1.,
+                },
+            )
+            .with_context(|| format!("movie '{name}' ({entry}): shared media service"))?;
+        ensure!(
+            surface.mount() == Capability::Asset,
+            "movie '{name}' ({entry}): the media service returned a non-asset surface"
+        );
+        let visual = *next_visual;
+        let node = VisualNode {
+            z: i32::MAX,
+            visual: Visual::Sprite(Sprite {
+                asset: surface.clone(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: OFFICE_WIDTH,
+                    height: OFFICE_HEIGHT,
+                },
+                tint: Color([255, 255, 255, 255]),
+            }),
+        };
+        if let Err(error) = host.submit(client, &[Command::PutVisual { id: visual, node }]) {
+            // The decoder was already admitted; a failed publish must not leave
+            // it running behind a node the scene never received.
+            let _ = host.media_request(
+                client,
+                MediaRequest::Remove {
+                    id: media,
+                },
+            );
+            return Err(anyhow::Error::from(error))
+                .with_context(|| format!("movie '{name}' ({entry}): publish the cutscene"));
+        }
+        *next_visual += 1;
+        Ok(Self {
+            name: name.to_string(),
+            entry,
+            asset: surface.relative().to_string(),
+            media,
+            visual,
+            revision: 0,
+            frames: 0,
+        })
+    }
+
+    /// Script spelling of the request.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Candidate that resolved.
+    pub fn entry(&self) -> &str {
+        &self.entry
+    }
+
+    /// Capability path of the media surface.
+    pub fn asset(&self) -> &str {
+        &self.asset
+    }
+
+    /// Scene id of the full-screen cutscene node.
+    pub fn visual(&self) -> u32 {
+        self.visual
+    }
+
+    /// Pictures published so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// One host frame: read the skip words, then the shared media status.
+    pub fn tick(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        input: &InputState,
+    ) -> Result<MovieTick> {
+        let info = host
+            .media_info(client, self.media)
+            .with_context(|| format!("movie '{}' ({})", self.name, self.entry))?;
+        if info.phase == MediaPhase::Failed {
+            bail!(
+                "movie '{}' ({}) failed in the shared media decoder: Indeo 5 AVI is not \
+                 decodable and no picture can be produced; stage the Ogg/Theora companion \
+                 (`pc2android` `transcode_aoi_iv50_movies`)",
+                self.name,
+                self.entry
+            );
+        }
+        if matches!(info.phase, MediaPhase::Ended | MediaPhase::Stopped) {
+            return Ok(MovieTick::Finished);
+        }
+        if input.trg() & WAIT_TRG_MASK != 0 || input.cnt() & WAIT_CNT_MASK != 0 {
+            return Ok(MovieTick::Finished);
+        }
+        if let Some(frame) = host
+            .media_frame(client, self.media)
+            .with_context(|| format!("movie '{}' ({})", self.name, self.entry))?
+        {
+            self.revision = frame.revision;
+        }
+        self.frames = info.published_frames;
+        Ok(MovieTick::Playing)
+    }
+
+    /// Remove the cutscene node and release the media resource.
+    ///
+    /// Both requests are attempted even when the first fails, so a host error
+    /// on the scene does not leave a decoder running behind a dead node.
+    pub fn finish(self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        let scene = host.submit(client, &[Command::RemoveVisual { id: self.visual }]);
+        let media = host.media_request(
+            client,
+            MediaRequest::Remove {
+                id: self.media,
+            },
+        );
+        scene.with_context(|| format!("movie '{}': remove the cutscene node", self.name))?;
+        media.with_context(|| format!("movie '{}': release the media resource", self.name))?;
+        Ok(())
+    }
+
+    /// Last picture revision observed, for diagnostics.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+}
+
+/// Candidate spellings the `0xe1` name resolves through, most specific first.
+///
+/// A name with an extension asks for its `.ogv` companion first: that is the
+/// file `pc2android` stages for an Indeo 5 AVI, and the retail scripts spell
+/// the AVI. The operand's own spelling follows, so a Cinepak AVI or an Ogg the
+/// scripts name directly still opens. An extension-less name tries the three
+/// extensions the profile knows before the bare spelling.
+fn movie_candidates(name: &str) -> Result<Vec<String>> {
+    let normal = name.replace('\\', "/");
+    ensure!(
+        !normal.is_empty() && normal.len() <= 260,
+        "opcode 0xe1 movie name extent"
+    );
+    ensure!(
+        !normal.starts_with('/') && !normal.contains(':') && !normal.contains('\0'),
+        "opcode 0xe1 movie name is not a relative game path"
+    );
+    let file = normal.rsplit('/').next().unwrap_or(normal.as_str());
+    let directory = &normal[..normal.len() - file.len()];
+    let stem = match file.rsplit_once('.') {
+        Some((stem, extension)) if !stem.is_empty() && !extension.is_empty() => Some(stem),
+        _ => None,
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |candidate: String| {
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    };
+    match stem {
+        Some(stem) => {
+            push(format!("{directory}{stem}.ogv"));
+            push(normal.clone());
+        }
+        None => {
+            for extension in ["ogv", "avi", "mpg"] {
+                push(format!("{normal}.{extension}"));
+            }
+            push(normal.clone());
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve one movie name and open its bytes through the client asset
+/// capability.
+///
+/// The game's movies sit in the game directory (the AGS loader opens them
+/// relative to it), which is the client's asset root; an archive entry is the
+/// fallback for a copy that packs one. A path the storage answers `NotFound`
+/// is a miss and the next candidate is tried; any other storage error is the
+/// answer, because the file exists where its path says it does.
+fn open_movie(
+    host: &mut dyn HostServices,
+    mount: &Mount,
+    client: ClientId,
+    name: &str,
+) -> Result<(String, Arc<dyn AssetReader>)> {
+    let storage = host
+        .storage(client)
+        .with_context(|| format!("movie '{name}': the host exposes no client asset storage"))?;
+    let mut tried: Vec<String> = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
+    for candidate in movie_candidates(name)? {
+        let mut paths = Vec::new();
+        if let Ok(loose) = VfsPath::new(Capability::Asset, &candidate) {
+            paths.push(loose);
+        }
+        match mount.asset_path(&candidate) {
+            Ok(archived) => {
+                if !paths.contains(&archived) {
+                    paths.push(archived);
+                }
+            }
+            Err(error) => {
+                // A plain miss is already covered by the candidate list; only a
+                // name the index does hold can explain why it has no path.
+                if mount.carries(&candidate) {
+                    refused.push(format!("{candidate}: {error:#}"));
+                }
+            }
+        }
+        for path in paths {
+            match storage.open_asset(&path) {
+                Ok(reader) => {
+                    let length = reader
+                        .len()
+                        .with_context(|| format!("movie '{name}': {}", path.relative()))?;
+                    ensure!(
+                        length > 0,
+                        "movie '{name}': {} is empty; the cutscene cannot be presented",
+                        path.relative()
+                    );
+                    return Ok((candidate, reader));
+                }
+                Err(crysirror_core::Error::NotFound) => tried.push(path.relative().to_string()),
+                Err(error) => {
+                    return Err(anyhow::Error::from(error))
+                        .with_context(|| format!("movie '{name}': open {}", path.relative()));
+                }
+            }
+        }
+    }
+    let refused = if refused.is_empty() {
+        String::new()
+    } else {
+        format!("; the mount refused {}", refused.join("; "))
+    };
+    bail!(
+        "movie '{name}' is not in the game's asset root or any mounted archive (tried {}); \
+         the native task opens it from the game directory, and an Indeo 5 AVI must be \
+         staged as its Ogg/Theora companion first (`pc2android` `transcode_aoi_iv50_movies`)\
+         {refused}",
+        tried.join(", ")
+    )
+}
+

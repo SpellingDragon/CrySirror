@@ -46,10 +46,10 @@ pub use census::{BOX8_MAGIC, BOX8_XOR_KEY, Census, OPCODE_DEFINED, SCRIPT_MAGIC}
 pub use crysirror_core::vm::VmYield;
 pub use media::{AudioCodec, DecodedAudio, load_image, open_audio};
 pub use native::{
-    BOOT_CONTAINER, BOOT_ENTRY, OFFICE_BACKGROUND, OFFICE_HEIGHT, OFFICE_PANEL,
-    OFFICE_PANEL_OFFSET_Y, OFFICE_PANEL_SLOT_BASE, OFFICE_WIDTH, OfficeEntry, OfficePhase,
-    OfficeTask, TITLE_ENTRIES, TitleFrame, TitlePhase, TitleTask, TitleTick, boot_title,
-    game_start,
+    BOOT_CONTAINER, BOOT_ENTRY, MOVIE_MEDIA_ID, MovieTask, MovieTick, OFFICE_BACKGROUND,
+    OFFICE_HEIGHT, OFFICE_PANEL, OFFICE_PANEL_OFFSET_Y, OFFICE_PANEL_SLOT_BASE, OFFICE_WIDTH,
+    OfficeEntry, OfficePhase, OfficeTask, TITLE_ENTRIES, TitleFrame, TitlePhase, TitleTask,
+    TitleTick, boot_title, game_start,
 };
 pub use recording::RecordingHost;
 pub use syscalls::{Call, DrawCall, INVENTORY, Status};

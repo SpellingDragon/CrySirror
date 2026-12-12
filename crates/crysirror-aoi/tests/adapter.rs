@@ -231,14 +231,15 @@ impl crysirror_runtime::runtime::VmFactory for DuplicateFactory {
     }
 }
 
-/// `0xe1` is `_CTaskMoviePlay@16`. Its movies are Indeo 5 and no shared
-/// decoder exists (SATD #1), so the task degrades to "movie ended instantly":
-/// one diagnostic per movie name and the script keeps running past it.
+/// `0xe1` is `_CTaskMoviePlay@16`. A movie that resolves nowhere fails by
+/// name and the script stays on the instruction: the opcode never pretends the
+/// cutscene ended. `crates/crysirror-aoi/tests/movie.rs` covers the playback,
+/// skip and decoder-failure paths.
 #[test]
-fn test_movie_opcode_degrades_and_the_script_continues() {
-    // `0xe1 <string 0>` twice: the same `_CTaskMoviePlay(dragon.avi)` call.
-    let code = [0xe1u8, 0x04, 0x00, 0x00, 0xe1, 0x04, 0x00, 0x00];
-    let dir = game_dir("movie", &code, &["dragon.avi"]);
+fn test_movie_with_no_asset_fails_by_name_and_does_not_advance() {
+    // `0xe1 <string 0>` over a mount that carries no movie file.
+    let code = [0xe1u8, 0x04, 0x00, 0x00];
+    let dir = game_dir("movie-missing", &code, &["dragon.avi"]);
     let config = Config {
         root: dir.display().to_string(),
         container: "t.box".to_string(),
@@ -247,35 +248,30 @@ fn test_movie_opcode_degrades_and_the_script_continues() {
     config.validate().expect("the fixture config is valid");
     let mut vm = crysirror_aoi::AoiVm::new(CLIENT, &config).expect("boot the fixture");
     let mut host = RecordingHost::new();
-    let outcome = vm
+    let error = vm
         .step(&mut host, NO_INPUT, 2)
-        .expect("a missing decorative movie degrades instead of failing");
-    fs::remove_dir_all(&dir).ok();
+        .expect_err("a missing movie must not advance the script");
 
-    assert_eq!(outcome, VmYield::BudgetExhausted, "both 0xe1 advanced");
-    assert_eq!(vm.last_error(), None, "the degradation is not an error");
-    assert_eq!(vm.machine().unit(), 2, "the script ran past both 0xe1");
-    assert_eq!(
-        vm.machine().pc(),
-        8,
-        "the cursor advanced over both instructions"
-    );
-    assert_eq!(
-        vm.machine()
-            .degraded()
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>(),
-        ["dragon.avi"],
-        "one diagnostic per movie name, not one per execution"
-    );
+    let text = format!("{error}");
+    assert!(text.contains("movie 'dragon.avi'"), "{text}");
+    assert!(text.contains("dragon.ogv"), "{text}");
+    assert!(text.contains("transcode_aoi_iv50_movies"), "{text}");
+    assert_eq!(vm.machine().unit(), 0, "0xe1 did not advance");
+    assert_eq!(vm.machine().pc(), 4, "only the operand bytes were read");
+    assert!(vm.machine().movie().is_none(), "no movie task was left behind");
+    assert!(host.commands().is_empty(), "no cutscene node was published");
     let diagnostics: serde_json::Value =
         serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
     assert_eq!(
-        diagnostics["degraded"],
-        serde_json::json!(["dragon.avi"]),
-        "the decoder gap is observable in the VM diagnostics"
+        diagnostics["movie"],
+        serde_json::Value::Null,
+        "no movie task is running"
     );
+    assert!(
+        vm.last_error().is_some_and(|text| text.contains("dragon.avi")),
+        "the failure is retained for diagnostics"
+    );
+    fs::remove_dir_all(&dir).ok();
 }
 
 /// The generic invariant keeps a carrier: an opcode the profile's byte map
@@ -379,9 +375,10 @@ fn test_syscall_inventory_covers_all_profile_entries() {
         "the inventory holds {} of the 63 script-reachable AGS.dll exports",
         INVENTORY.len()
     );
-    // The fail-by-name form has no carrier any more: `0xe1` degrades (the
-    // movie ends instantly) and every other gap is captured. A call that needs
-    // the refusal form adds itself here.
+    // The fail-by-name form has no carrier any more: `0xe1` plays through the
+    // shared media service (and fails by name when its asset is missing or the
+    // decoder reports `Failed`) and every other gap is captured. A call that
+    // needs the refusal form adds itself here.
     assert_eq!(counts[2], 0, "{counts:?}");
     assert!(
         counts[0] > 0 && counts[1] > 0 && counts[3] > 0,

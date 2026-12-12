@@ -22,9 +22,10 @@ use std::path::PathBuf;
 use crysirror_aoi::RecordingHost;
 use crysirror_aoi::archive::{Mount, mount_archives};
 use crysirror_aoi::census::require_game_dir;
+use crysirror_aoi::native::SPRITE_X_TABLE;
 use crysirror_aoi::vm::{Area, Machine};
 use crysirror_core::service::InputFrame;
-use crysirror_core::state::{ClientId, Command};
+use crysirror_core::state::{ClientId, Command, Visual};
 use crysirror_core::vm::VmYield as CoreYield;
 
 const CLIENT: ClientId = ClientId(1);
@@ -151,8 +152,14 @@ fn sparrow_draw_syscall_decodes_shared_image() {
         draw.colours >= 2,
         "decoded surface is blank: {draw:?} (a blank surface would be 1 colour)"
     );
+    let expected_x = SPRITE_X_TABLE[4] - draw.width as i32;
     assert!(matches!(
         host.commands().first(),
-        Some(Command::PutVisual { node, .. }) if node.z == 12
+        Some(Command::PutVisual { node, .. })
+            if node.z == 0
+                && matches!(
+                    &node.visual,
+                    Visual::Sprite(sprite) if sprite.bounds.x == expected_x && sprite.bounds.y == 0
+                )
     ));
 }

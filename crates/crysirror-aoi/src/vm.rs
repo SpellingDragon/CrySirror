@@ -33,7 +33,7 @@
 //! | `0x78` | `0x404fe7` → `0x418a06` | accumulate every non-empty row's `+0x18`/`+0x14` and the largest `+0x14`; neither field is written in this profile, so the modelled sums are 0 |
 //! | `0x80` `0x81` | `0x405090` `0x40509a` | `0x423809` clears the UI table (adapter: active rows + card visibility) / `0x423a1c` copies the 100-byte status message to `ground+0x3f588` |
 //! | `0xe0` | `0x40513b` | `_AgsTaskFreeChildAll@4(0)` |
-//! | `0xe1` | `0x40514f` | `_CTaskMoviePlay@16(name, 0x1002, 0, 0)`: the movie task ends instantly and the name lands in [`Machine::degraded`] — the frames are Indeo 5 and no shared decoder exists (SATD #1) |
+//! | `0xe1` | `0x40514f` | `_CTaskMoviePlay@16(name, 0x1002, 0, 0)`: allocate the movie task; the cutscene is presented through [`crate::native::MovieTask`] and the shared `HostServices::media_*` service, and the script task waits until it ends |
 //! | `0xe2` `0xe3` | `0x405198` `0x4051f5` | `0x413440(value,name)` allocates `GameLanking`; `0x423a43(value)` allocates `MarrySelect`; both windows are undecoded, so the operands are carried in [`Ground`] |
 //!
 //! Operand tags are the value dispatcher at `0x40562d`:
@@ -66,10 +66,10 @@ use crysirror_core::vm::VmYield;
 
 use crate::archive::{Mount, Script};
 use crate::native::{
-    CHOICE_LIMIT, Choice, MessageTask, OfficeHit, OfficeKey, OfficePhase, OfficeTask, SYSTEM_EXITS,
-    SPRITE_SLOT_COUNT, SaveMode, SaveTask, SaveTick, SystemExit, SystemMode, SystemTick,
-    SystemWndTask, Territory, TerritoryEffect, TitlePhase, TitleTask, TitleTick, publish_party,
-    sprite_x, territory_effect,
+    CHOICE_LIMIT, Choice, MessageTask, MovieTask, MovieTick, OfficeHit, OfficeKey, OfficePhase,
+    OfficeTask, SYSTEM_EXITS, SPRITE_SLOT_COUNT, SaveMode, SaveTask, SaveTick, SystemExit,
+    SystemMode, SystemTick, SystemWndTask, Territory, TerritoryEffect, TitlePhase, TitleTask,
+    TitleTick, publish_party, sprite_x, territory_effect,
 };
 use crate::syscalls::{self, DrawCall};
 use crate::ui::{Ground, MenuAction, PANEL_SLOTS, RECORD_SLOTS};
@@ -342,13 +342,12 @@ pub struct Machine {
     /// Opcodes already warned about, so an open instruction is named once in
     /// the log instead of once per execution.
     reported: BTreeSet<u8>,
-    /// Movies `0xe1` asked for and ended instantly: their frames are Indeo 5
-    /// with no shared decoder (SATD #1), so the task completes at once, the
-    /// script continues and each name is warned about once.
+    /// The `_CTaskMoviePlay@16` task `0xe1` allocated, while it runs.
     ///
-    /// Diagnostic state, not script state: deliberately outside the `AOIVMS11`
-    /// snapshot so the save format does not grow for a per-process log record.
-    degraded: BTreeSet<String>,
+    /// Session state: the native movie task is a child of the script task and
+    /// cannot be saved, so it stays outside the `AOIVMS11` snapshot like the
+    /// BGM transport.
+    movie: Option<MovieTask>,
     /// Instructions executed across every frame, for evidence prints.
     executed: u64,
     /// Scripts `0x38` opened, in order.
@@ -544,7 +543,7 @@ impl Machine {
             draws: Vec::new(),
             unmapped: Vec::new(),
             reported: BTreeSet::new(),
-            degraded: BTreeSet::new(),
+            movie: None,
             executed: 0,
             opened: Vec::new(),
             stack: Vec::new(),
@@ -667,12 +666,9 @@ impl Machine {
         &self.reported
     }
 
-    /// Movie names `0xe1` degraded to an instant end, sorted and distinct.
-    ///
-    /// The gap survives in diagnostics instead of ending the run: a missing
-    /// decorative resource degrades to its completed form.
-    pub fn degraded(&self) -> &BTreeSet<String> {
-        &self.degraded
+    /// The `_CTaskMoviePlay` task `0xe1` allocated, while it runs.
+    pub fn movie(&self) -> Option<&MovieTask> {
+        self.movie.as_ref()
     }
 
     pub fn loaded(&self) -> &[String] {
@@ -1278,6 +1274,36 @@ impl Machine {
     ) -> Result<VmYield> {
         ensure!(!self.halted, "script already halted");
         self.input.pump(input);
+        if self.movie.is_some() {
+            // `0xe1` allocated the movie task; the script task waits until it
+            // ends. The skip words and the shared media status are read once
+            // per host frame, before any other task can own the frame.
+            let block = self.input;
+            let tick = {
+                let movie = self.movie.as_mut().expect("the movie was just checked");
+                movie.tick(host, client, &block)
+            };
+            match tick {
+                Ok(MovieTick::Playing) => return Ok(VmYield::WaitForInput),
+                Ok(MovieTick::Finished) => {
+                    let movie = self.movie.take().expect("the movie was just checked");
+                    movie
+                        .finish(host, client)
+                        .context("the movie task ended but its cutscene could not be removed")?;
+                    // The script task resumes on this frame, exactly as it does
+                    // when a child task ends without a key hit.
+                }
+                Err(error) => {
+                    let movie = self.movie.take().expect("the movie was just checked");
+                    if let Err(cleanup) = movie.finish(host, client) {
+                        log::warn!(
+                            "aoi movie: cleanup after the decoder failure also failed: {cleanup:#}"
+                        );
+                    }
+                    return Err(error);
+                }
+            }
+        }
         if self.log_window.is_some() {
             // `0x40191d`/`0x401b19`: the LogWnd owns the frame while it runs.
             let tick = {
@@ -1643,6 +1669,26 @@ impl Machine {
                             },
                         }],
                     )?;
+                }
+                0xe1 => {
+                    // `0x40514f`: `_CTaskMoviePlay@16(name,0x1002,0,0)` allocates
+                    // the movie task. The picture is the shared media surface
+                    // (`native::MovieTask`), and the script task waits until
+                    // the task ends or a skip word is read. The frame loop
+                    // cannot reach a second `0xe1` while a movie runs: the poll
+                    // at the top of `step` owns every frame until it ends.
+                    let name = self.operand(opcode, unit, pc)?;
+                    let name = self.text_of(name, "the movie name", opcode, unit, pc)?;
+                    let movie = crate::native::MovieTask::start(
+                        host,
+                        mount,
+                        client,
+                        &name,
+                        &mut self.next_visual,
+                    )?;
+                    self.movie = Some(movie);
+                    self.frame_mut().unit += 1;
+                    return Ok(VmYield::WaitForInput);
                 }
                 0x4a => {
                     let slot = self.operand(opcode, unit, pc)?;
@@ -2023,24 +2069,6 @@ impl Machine {
 
     /// Decode and record one opcode whose effect stays open.
     fn record_layout(&mut self, opcode: u8, unit: u32, pc: usize) -> Result<()> {
-        // `0xe1` is `_CTaskMoviePlay@16`: the movies are decorative opening
-        // clips whose frames are Indeo 5, a shared-capability gap (SATD #1).
-        // A missing decorative resource degrades to its completed form, so the
-        // task ends instantly, the name is reported once and the script
-        // continues instead of refusing.
-        if opcode == 0xe1 {
-            let name = self.operand(opcode, unit, pc)?;
-            let name = match name {
-                Operand::Text(index) => self
-                    .frame()
-                    .script
-                    .text(index)
-                    .unwrap_or_else(|| format!("<string {index} out of heap>")),
-                other => other.describe(),
-            };
-            self.degrade_movie(&name);
-            return Ok(());
-        }
         let Some(layout) = layout(opcode) else {
             bail!(
                 "opcode {opcode:#04x} at unit {unit} (pc {pc:#06x}) is not in this profile's \
@@ -2095,17 +2123,6 @@ impl Machine {
             handler: handler(opcode),
             detail,
         });
-    }
-
-    /// Absorb one `0xe1`: the movie ends instantly and the gap is named once
-    /// per movie name, not once per execution.
-    fn degrade_movie(&mut self, name: &str) {
-        if self.degraded.insert(name.to_string()) {
-            log::warn!(
-                "aoi: movie '{name}' ends instantly: its frames are Indeo 5 and no shared \
-                 decoder exists (ADR 0105, SATD #1); the script continues"
-            );
-        }
     }
 
     /// `0x405d08`: append `<u>` + line + `</u>` to the message buffer.
