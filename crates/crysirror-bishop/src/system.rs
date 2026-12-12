@@ -940,19 +940,19 @@ pub const SUBSET: &[SubsetEntry] = &[
     SubsetEntry {
         item: "Text and UI (message window, name, choices, info window, scroll bar)",
         evidence: "③ minimal path title/enter",
-        status: SubsetStatus::Pending,
+        status: SubsetStatus::Implemented,
         location: "crysirror_text binding (02.10c)",
         capability: "crysirror_text and crysirror_scene layers",
-        gap: "SATD-bishop-unit-bindings",
+        gap: "",
         api: &[],
     },
     SubsetEntry {
         item: "Input consumption (click, wheel, key to script wait)",
         evidence: "③ minimal path title/enter",
-        status: SubsetStatus::Pending,
+        status: SubsetStatus::Implemented,
         location: "vm.rs (02.10c)",
         capability: "crysirror_core InputFrame",
-        gap: "SATD-bishop-unit-bindings",
+        gap: "",
         api: &[],
     },
     SubsetEntry {

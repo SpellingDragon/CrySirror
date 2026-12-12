@@ -75,6 +75,17 @@ impl ChInfoWindow {
         self.text.is_some()
     }
 
+    /// Removes the window's layer and forgets its text (a scene change).
+    pub fn clear(&mut self, client: ClientId, host: &mut dyn HostServices) -> Result<()> {
+        if self.text.is_some() {
+            host.submit(client, &[Command::RemoveVisual { id: VISUAL_ID }])
+                .context("Bishop CHInfoWindow clears its text layer")?;
+        }
+        self.text = None;
+        self.visible_until = None;
+        Ok(())
+    }
+
     /// One owner tick: a timed window hides once its deadline is reached.
     pub fn tick(&mut self, client: ClientId, now_ms: u64, host: &mut dyn HostServices) -> Result<()> {
         let Some(deadline) = self.visible_until else {

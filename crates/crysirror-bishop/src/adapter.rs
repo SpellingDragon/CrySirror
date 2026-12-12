@@ -63,7 +63,9 @@
 
 use crate::entry::{Scene, SceneManager};
 use crate::save::{self, SavedScene, SessionSnapshot};
-use crate::title_scene::{DIAGNOSTIC_VISUAL_ID, TitleEvent};
+use crate::title_scene::{
+    ChannelLiveness, DIAGNOSTIC_VISUAL_ID, MuseumReading, TitleEvent,
+};
 use crate::vm::{
     BOOT_ARCHIVE, CANVAS, FRAME_MS, Machine, PROFILE, SCRIPT_PACK, SaveHelper, SaveRequest,
     TEXT_FACE,
@@ -208,7 +210,13 @@ impl BishopVm {
                  (SATD-bishop-save)"
             )
         })?;
+        // 07.4: the previous scene's text layers are reset before the session is
+        // replaced. A refused slot leaves the live line/menu republished by the
+        // reset, so the visual scene stays coherent; a successful load
+        // republishes the snapshot's own line below.
+        self.machine.clear_scene_layers(host)?;
         self.scenes.load_session(&mut self.machine, &snapshot)?;
+        self.machine.redraw_message(host)?;
         // 07.1: a loaded session replaces the live scene, so the channels the
         // previous state started stop before the Game scene resumes.
         self.machine.stop_all_audio(host)?;
@@ -243,6 +251,12 @@ impl BishopVm {
         input: InputFrame,
         instruction_budget: u32,
     ) -> crysirror_core::Result<VmYield> {
+        if input.buttons_pressed & IN_GAME_MENU_KEY != 0 {
+            if let Err(error) = self.return_to_title(host) {
+                self.error = Some(format!("in-game menu: {error:#}"));
+            }
+            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+        }
         if input.buttons_pressed & IN_GAME_SAVE_KEY != 0 {
             if let Err(error) = self.save_session(host, IN_GAME_SAVE_SLOT) {
                 self.error = Some(format!("in-game save: {error:#}"));
@@ -256,6 +270,23 @@ impl BishopVm {
             return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
         self.tick_machine(host, input, instruction_budget, true)
+    }
+
+    /// The Game→Title return route (07.4): the scene manager re-enters the
+    /// script's own `title` body, the Game text layers are cleared, the
+    /// `Blocked` diagnostic line is removed and the scene's audio stops. The
+    /// next Title tick re-prepares the menu, so 开始/读取 work again.
+    fn return_to_title(&mut self, host: &mut dyn HostServices) -> anyhow::Result<()> {
+        self.scenes.return_to_title(&mut self.machine, host)?;
+        host.submit(
+            self.client,
+            &[Command::RemoveVisual {
+                id: DIAGNOSTIC_VISUAL_ID,
+            }],
+        )
+        .map_err(|error| anyhow!("Bishop return-to-title diagnostic removal: {error}"))?;
+        self.machine.stop_all_audio(host)?;
+        Ok(())
     }
 
     /// One machine tick: entry-body handoffs reach the scene manager; a VM
@@ -275,8 +306,18 @@ impl BishopVm {
                     return Err(self.fail(error));
                 }
                 if let Some(handoff) = self.machine.take_entry_handoff() {
+                    let previous = self.scenes.scene().clone();
                     if let Err(error) = self.scenes.on_handoff(&mut self.machine, handoff) {
                         return Err(self.fail(error));
+                    }
+                    // 07.4: a `title` handoff out of the Game/Blocked scene is
+                    // a scene return; the game text layers do not survive it.
+                    if matches!(self.scenes.scene(), Scene::Title)
+                        && matches!(previous, Scene::Game | Scene::Blocked { .. })
+                    {
+                        if let Err(error) = self.machine.clear_game_visuals(host) {
+                            return Err(self.fail(error));
+                        }
                     }
                     // 07.1: the scene changed to Title; the script's audio
                     // channels belong to the scene that started them.
@@ -303,55 +344,104 @@ impl BishopVm {
     }
 
     /// One `Title` tick: the rewritten menu eats the input (the machine stays
-    /// suspended). 开始 enters the Game scene at `prologue` and removes the
-    /// title layers.
+    /// suspended). Every item is served (07.4): 开始/读取 hand the scene to
+    /// `Game`, 开场 enters the script's `opening` label, 退出 reports
+    /// `Halted`, and 设置/博物馆 run their adapter-owned overlays inside the
+    /// menu.
     fn tick_title(
         &mut self,
         host: &mut dyn HostServices,
         input: InputFrame,
     ) -> crysirror_core::Result<VmYield> {
+        self.scenes.menu_mut().set_channel_liveness(ChannelLiveness {
+            bgm: self.machine.audio_channel_live(crate::audio::BGM_CHANNEL),
+            se: self.machine.audio_channel_live(crate::audio::SE_CHANNEL),
+            voice: self.machine.audio_channel_live(crate::audio::VOICE_CHANNEL),
+        });
+        let reading = self.museum_reading();
+        self.scenes.menu_mut().set_museum_reading(reading);
         let event = match self.scenes.menu_mut().tick(self.client, input, host) {
             Ok(event) => event,
             Err(error) => return Err(self.fail(error)),
         };
-        if event == TitleEvent::Start {
-            if let Err(error) = self.scenes.start_game(&mut self.machine) {
-                return Err(self.fail(error));
-            }
-            if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
-                return Err(self.fail(error));
-            }
-            // 07.1: leaving Title stops the title SE channels the menu
-            // started; the Game scene starts its own audio.
-            if let Err(error) = self.machine.stop_all_audio(host) {
-                return Err(self.fail(error));
-            }
-        }
-        if event == TitleEvent::Load {
-            // The menu listed the slot on the previous confirm; the adapter
-            // loads it through the script helper and the rewritten store. A
-            // corrupt/absent slot stays a visible Title diagnostic and the
-            // session lives (design §02.10.10.3).
-            let slot = self.scenes.menu_mut().take_pending_load();
-            let result = match slot {
-                Some(slot) => self.load_session(host, slot),
-                None => Err(anyhow!(
-                    "Bishop title 读取 reported a load without a listed slot (SATD-bishop-save)"
-                )),
-            };
-            match result {
-                Ok(()) => {
-                    if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
-                        return Err(self.fail(error));
-                    }
+        match event {
+            TitleEvent::Start => {
+                if let Err(error) = self.scenes.start_game(&mut self.machine) {
+                    return Err(self.fail(error));
                 }
-                Err(error) => self
-                    .scenes
-                    .menu_mut()
-                    .set_diagnostic(format!("读取: {error:#}")),
+                if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                    return Err(self.fail(error));
+                }
+                // 07.1: leaving Title stops the title SE channels the menu
+                // started; the Game scene starts its own audio.
+                if let Err(error) = self.machine.stop_all_audio(host) {
+                    return Err(self.fail(error));
+                }
             }
+            TitleEvent::Opening => {
+                if let Err(error) = self.scenes.start_opening(&mut self.machine) {
+                    return Err(self.fail(error));
+                }
+                if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                    return Err(self.fail(error));
+                }
+                if let Err(error) = self.machine.stop_all_audio(host) {
+                    return Err(self.fail(error));
+                }
+            }
+            TitleEvent::Quit => {
+                if let Err(error) = self.scenes.quit() {
+                    return Err(self.fail(error));
+                }
+                if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                    return Err(self.fail(error));
+                }
+                if let Err(error) = self.machine.stop_all_audio(host) {
+                    return Err(self.fail(error));
+                }
+                return Ok(VmYield::Halted);
+            }
+            TitleEvent::Load => {
+                // The menu listed the slot on the previous confirm; the adapter
+                // loads it through the script helper and the rewritten store. A
+                // corrupt/absent slot stays a visible Title diagnostic and the
+                // session lives (design §02.10.10.3).
+                let slot = self.scenes.menu_mut().take_pending_load();
+                let result = match slot {
+                    Some(slot) => self.load_session(host, slot),
+                    None => Err(anyhow!(
+                        "Bishop title 读取 reported a load without a listed slot \
+                         (SATD-bishop-save)"
+                    )),
+                };
+                match result {
+                    Ok(()) => {
+                        if let Err(error) = self.scenes.menu_mut().hide(self.client, host) {
+                            return Err(self.fail(error));
+                        }
+                    }
+                    Err(error) => self
+                        .scenes
+                        .menu_mut()
+                        .set_diagnostic(format!("读取: {error:#}")),
+                }
+            }
+            TitleEvent::Idle => {}
         }
         Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS))
+    }
+
+    /// The measured museum counters the museum view displays.
+    fn museum_reading(&self) -> MuseumReading {
+        let value = |name: &str| match self.machine.script_variable_named(name) {
+            Some(crate::vm::ScriptValue::Integer(value)) => Some(value),
+            _ => None,
+        };
+        MuseumReading {
+            cg_rate: value("#museum_cg_rate"),
+            st_rate: value("#museum_st_rate"),
+            museum_state: value("@museum_state"),
+        }
     }
 
     /// One `Blocked` tick: confirming starts the declared game text
@@ -411,6 +501,11 @@ impl BishopVm {
 pub const IN_GAME_SAVE_KEY: u64 = buttons::F5;
 /// In-game quick load key (07.2): loads slot 0 in the Game scene.
 pub const IN_GAME_LOAD_KEY: u64 = buttons::F9;
+/// In-game menu key (07.4): returns to the Title menu from the Game scene.
+///
+/// The right mouse button is the adapter's declared menu-return action; the
+/// native key/mouse table is unreadable (`SATD-bishop-title-scene`).
+pub const IN_GAME_MENU_KEY: u64 = buttons::MOUSE_RIGHT;
 /// The slot the in-game quick keys use.
 pub const IN_GAME_SAVE_SLOT: u32 = 0;
 
@@ -446,6 +541,7 @@ impl VmAdapter for BishopVm {
             Scene::Blocked { .. } => self.tick_blocked(host, input, instruction_budget),
             Scene::Game => self.tick_game(host, input, instruction_budget),
             Scene::Boot => self.tick_machine(host, input, instruction_budget, false),
+            Scene::Quit => Ok(VmYield::Halted),
         }
     }
 
@@ -507,6 +603,7 @@ impl VmAdapter for BishopVm {
                 crate::entry::Scene::Title => "title",
                 crate::entry::Scene::Game => "game",
                 crate::entry::Scene::Blocked { .. } => "blocked",
+                crate::entry::Scene::Quit => "quit",
             },
             "scene_handoffs": scenes.handoffs().len(),
             "scene_diagnostics": scenes.diagnostics(),
@@ -549,6 +646,21 @@ impl VmAdapter for BishopVm {
                 "speaker_name": line.character_name,
                 "pc": line.pc,
                 "waiting": machine.message_wait(),
+            })),
+            // 07.4 text/UI and input state: the backlog, the auto/skip modes
+            // and the open title overlay.
+            "text_ui": {
+                "history": machine.history().len(),
+                "backlog_open": machine.backlog_open(),
+                "auto": machine.auto_advance(),
+                "skip": machine.skip_mode(),
+            },
+            "title_overlay": scenes.menu().overlay_name(),
+            "title_settings": scenes.menu().config_settings().map(|settings| serde_json::json!({
+                "bgm_gain": settings.bgm_gain,
+                "se_gain": settings.se_gain,
+                "voice_gain": settings.voice_gain,
+                "text_speed": settings.text_speed,
             })),
             "title_menu_cursor": scenes.menu().cursor(),
             "title_menu_diagnostic": scenes.menu().diagnostic(),

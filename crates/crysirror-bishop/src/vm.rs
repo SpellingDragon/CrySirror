@@ -752,6 +752,19 @@ pub const MESSAGE_VISUAL_ID: u32 = 0x7100;
 /// The shared visual id of the select menu this batch declares (option rows
 /// with a cursor; see [`Machine::exec_select_end`]).
 pub const SELECT_VISUAL_ID: u32 = 0x7101;
+/// The shared visual id of the current line's speaker name (a variant `>= 1`
+/// `0x1d` line carries one).
+pub const SPEAKER_VISUAL_ID: u32 = 0x7102;
+/// The shared visual id of the backlog (message-history) page.
+pub const BACKLOG_VISUAL_ID: u32 = 0x7103;
+/// The shared visual id of the auto/skip mode indicator.
+pub const AUTO_STATUS_VISUAL_ID: u32 = 0x7104;
+/// Lines one backlog page shows.
+pub const BACKLOG_PAGE_LINES: usize = 8;
+/// Message-history lines the machine keeps (oldest dropped first).
+pub const HISTORY_LIMIT: usize = 512;
+/// How long auto mode leaves one line on screen before advancing it.
+pub const AUTO_ADVANCE_MS: u64 = 1_500;
 /// `0x33 <slot> <value> <message>`: one option of the pending select menu.
 /// The handler (0x44A680) stages the current `arg1`/`arg2` beside the three
 /// operands into a 24-byte record (`0xFFFF 0xFFFF slot arg1 arg2 value
@@ -935,6 +948,27 @@ pub struct Machine {
     /// next instruction, and the machine executes nothing until a confirm,
     /// direction or cancel key arrives (`SATD-bishop-game-scene`).
     message_wait: bool,
+    /// The displayed message history (backlog), oldest first. Bounded by
+    /// [`HISTORY_LIMIT`]; it is adapter UI state, not script state, so a
+    /// schema-1 save does not carry it.
+    history: Vec<MessageLine>,
+    /// True while the backlog page is drawn.
+    backlog_open: bool,
+    /// Lines scrolled back from the newest history entry.
+    backlog_scroll: usize,
+    /// The (end, length) page the backlog layer last drew, for redraw dedupe.
+    backlog_drawn: Option<(usize, usize)>,
+    /// Auto-advance mode (KEY_A): a waiting line advances after
+    /// [`AUTO_ADVANCE_MS`].
+    auto_advance: bool,
+    /// Skip mode (CTRL): a waiting line advances on the next tick.
+    skip: bool,
+    /// Owner time the displayed line reached the screen (auto-advance base).
+    message_shown_ms: u64,
+    /// The auto/skip indicator text the status layer last drew.
+    status_drawn: Option<String>,
+    /// Whether the current line's speaker layer is on screen.
+    speaker_drawn: bool,
     /// The options the `0x33` sites registered for the pending `0x34` menu.
     choices: Vec<ChoiceOption>,
     /// The highlighted option row while [`Machine::choice_wait`] holds.
@@ -1017,6 +1051,15 @@ impl Machine {
             suspended: false,
             message: None,
             message_wait: false,
+            history: Vec::new(),
+            backlog_open: false,
+            backlog_scroll: 0,
+            backlog_drawn: None,
+            auto_advance: false,
+            skip: false,
+            message_shown_ms: 0,
+            status_drawn: None,
+            speaker_drawn: false,
             choices: Vec::new(),
             choice_focus: 0,
             choice_wait: false,
@@ -1087,6 +1130,18 @@ impl Machine {
     /// until the program writes it.
     pub fn script_variable(&self, id: u32) -> Option<ScriptValue> {
         self.script.variables.get(id as usize).copied().flatten()
+    }
+
+    /// One descriptor 6/7 script variable resolved by its name (`#day`,
+    /// `#museum_cg_rate`, `@museum_state`, …). The table is the loaded
+    /// program's own; an absent name returns `None`.
+    pub fn script_variable_named(&self, name: &str) -> Option<ScriptValue> {
+        let program = self.program.as_deref()?;
+        let id = program
+            .variables()
+            .iter()
+            .position(|entry| entry == name)? as u32;
+        self.script_variable(id)
     }
 
     /// One `0x12` destination argument register (id 1..=4), or `None` until
@@ -1260,6 +1315,18 @@ impl Machine {
         self.text_started = session.text_started;
         self.message = session.message.as_ref().map(SavedMessage::to_line);
         self.message_wait = session.message_wait;
+        // The backlog and the auto/skip modes are adapter UI state the schema
+        // does not carry: the restored line is the history, the modes start
+        // off, and the speaker layer is not on screen until a line redraws it.
+        self.history = self.message.clone().into_iter().collect();
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+        self.backlog_drawn = None;
+        self.auto_advance = false;
+        self.skip = false;
+        self.status_drawn = None;
+        self.speaker_drawn = false;
+        self.message_shown_ms = 0;
         // A restored session starts at the saved instruction, not at a
         // handoff site or a mid-record continuation the schema does not carry.
         self.halted = false;
@@ -1418,6 +1485,26 @@ impl Machine {
     /// Whether the displayed line is waiting for the player.
     pub fn message_wait(&self) -> bool {
         self.message_wait
+    }
+
+    /// The displayed message history (backlog), oldest first.
+    pub fn history(&self) -> &[MessageLine] {
+        &self.history
+    }
+
+    /// Whether the backlog page is open.
+    pub fn backlog_open(&self) -> bool {
+        self.backlog_open
+    }
+
+    /// Whether auto-advance mode is on.
+    pub fn auto_advance(&self) -> bool {
+        self.auto_advance
+    }
+
+    /// Whether skip mode is on.
+    pub fn skip_mode(&self) -> bool {
+        self.skip
     }
 
     /// The options the `0x33` sites registered for the pending menu.
@@ -1688,24 +1775,49 @@ impl Machine {
         if self.suspended {
             return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
+        let now = host.now_ms();
+        // The text/UI surface consumes this frame first: the backlog page, the
+        // auto/skip toggles and the wheel, all driven by the shared
+        // `InputFrame` (07.4).
+        if self.tick_ui(host, input)? {
+            return Ok(VmYield::WaitUntil(now + FRAME_MS));
+        }
         // A displayed line waits for the player: confirm, a direction or cancel
-        // advances it, anything else keeps the frame (`SATD-bishop-game-scene`).
+        // advances it, auto mode advances after [`AUTO_ADVANCE_MS`] and skip
+        // mode on the next tick (`SATD-bishop-game-scene`).
         if self.message_wait {
-            if !message_advance(input) {
-                return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+            let manual = message_advance(input);
+            let automatic = self.skip
+                || (self.auto_advance
+                    && now >= self.message_shown_ms.saturating_add(AUTO_ADVANCE_MS));
+            if !manual && !automatic {
+                return Ok(VmYield::WaitUntil(now + FRAME_MS));
+            }
+            if manual {
+                self.auto_advance = false;
+                self.skip = false;
+                self.draw_status(host)?;
             }
             self.message_wait = false;
         }
         // A select menu waits for the player: directions move the highlighted
         // row, a confirm writes the selection cell (`SATD-bishop-select-family`).
         if self.choice_wait && !self.advance_choice(host, input)? {
-            return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
+            return Ok(VmYield::WaitUntil(now + FRAME_MS));
         }
         // The rewritten units consume the owner tick: timed window expiry
         // first, then pointer input into a scroll-offset event. Before boot no
         // unit is loaded, so the call is a no-op.
-        let now = host.now_ms();
         self.units.tick(self.client, input, now, host)?;
+        // The message window consumes a scroll-bar offset as its backlog
+        // position; the unit keeps the last event for diagnostics when no
+        // history exists yet.
+        if !self.history.is_empty() {
+            if let Some(offset) = self.units.take_scroll_event() {
+                self.open_backlog_at(offset, host)?;
+                return Ok(VmYield::WaitUntil(now + FRAME_MS));
+            }
+        }
         // The `0x1E` playback samples its track against the same owner tick.
         self.advance_eyecatch(now);
         let budget = u64::from(budget);
@@ -1743,6 +1855,309 @@ impl Machine {
         let frame = track.begin.saturating_add(advanced);
         playback.frame = frame.min(track.end);
         playback.finished = frame >= track.end;
+    }
+
+    /// The text/UI input surface (07.4): auto/skip toggles, the backlog page
+    /// and the wheel. Returns true when the frame is consumed by the backlog
+    /// (the machine then executes nothing this tick).
+    ///
+    /// Mapping (declared; the native key table is unreadable): `KEY_A` toggles
+    /// auto, `CTRL` toggles skip, `TAB` opens/closes the backlog, `PAGE_UP`/
+    /// `WHEEL_UP` scroll one page back, `PAGE_DOWN`/`WHEEL_DOWN` one page
+    /// forward, `ESCAPE`/`ENTER` close it. Wheel-up with a history closes and
+    /// opens the backlog at the newest page.
+    fn tick_ui(&mut self, host: &mut dyn HostServices, input: InputFrame) -> Result<bool> {
+        let pressed = input.buttons_pressed;
+        let mut toggled = false;
+        if pressed & buttons::KEY_A != 0 {
+            self.auto_advance = !self.auto_advance;
+            toggled = true;
+        }
+        if pressed & buttons::CTRL != 0 {
+            self.skip = !self.skip;
+            toggled = true;
+        }
+        if toggled {
+            self.draw_status(host)?;
+        }
+        if self.backlog_open {
+            if pressed & (buttons::ESCAPE | buttons::ENTER | buttons::TAB) != 0 {
+                self.close_backlog(host)?;
+                return Ok(true);
+            }
+            let max = self.history.len().saturating_sub(1);
+            let mut moved = false;
+            if pressed & (buttons::PAGE_UP | buttons::WHEEL_UP) != 0 {
+                self.backlog_scroll = (self.backlog_scroll + BACKLOG_PAGE_LINES).min(max);
+                moved = true;
+            }
+            if pressed & (buttons::PAGE_DOWN | buttons::WHEEL_DOWN) != 0 {
+                self.backlog_scroll = self.backlog_scroll.saturating_sub(BACKLOG_PAGE_LINES);
+                moved = true;
+            }
+            if moved {
+                self.draw_backlog(host)?;
+            }
+            return Ok(true);
+        }
+        if pressed & buttons::TAB != 0 {
+            if !self.history.is_empty() {
+                self.open_backlog(host)?;
+            }
+            return Ok(true);
+        }
+        if pressed & buttons::WHEEL_UP != 0 && !self.history.is_empty() {
+            self.open_backlog(host)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Opens the backlog at the newest page.
+    fn open_backlog(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        self.backlog_open = true;
+        self.backlog_drawn = None;
+        self.draw_backlog(host)
+    }
+
+    /// Opens the backlog at the scroll-bar offset the message window received.
+    fn open_backlog_at(&mut self, offset: i64, host: &mut dyn HostServices) -> Result<()> {
+        let max = self.history.len().saturating_sub(1);
+        let scroll = usize::try_from(offset.max(0)).unwrap_or(0).min(max);
+        self.backlog_scroll = scroll;
+        self.backlog_open = true;
+        self.backlog_drawn = None;
+        self.draw_backlog(host)
+    }
+
+    /// Closes the backlog and removes its layer.
+    fn close_backlog(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.backlog_open {
+            host.submit(
+                self.client,
+                &[Command::RemoveVisual {
+                    id: BACKLOG_VISUAL_ID,
+                }],
+            )
+            .context("Bishop backlog hides its page")?;
+        }
+        self.backlog_open = false;
+        self.backlog_drawn = None;
+        Ok(())
+    }
+
+    /// Draws the visible backlog page (the newest `BACKLOG_PAGE_LINES` lines
+    /// ending at the scroll position).
+    fn draw_backlog(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let end = self.history.len().saturating_sub(self.backlog_scroll);
+        let start = end.saturating_sub(BACKLOG_PAGE_LINES);
+        if end == 0 {
+            return Ok(());
+        }
+        let key = (end, end - start);
+        if self.backlog_drawn == Some(key) {
+            return Ok(());
+        }
+        let mut text = format!(
+            "记录 (backlog)  第 {}-{} 行 / 共 {} 行\n\n",
+            start + 1,
+            end,
+            self.history.len()
+        );
+        for line in &self.history[start..end] {
+            if let Some(speaker) = &line.character_name {
+                text.push_str(speaker);
+                text.push_str("：");
+            }
+            text.push_str(&line.text);
+            text.push('\n');
+        }
+        text.push_str("\nPAGE_UP/PAGE_DOWN · WHEEL · ESC 关闭");
+        host.submit(
+            self.client,
+            &[Command::PutVisual {
+                id: BACKLOG_VISUAL_ID,
+                node: VisualNode {
+                    z: 0x2F00,
+                    visual: Visual::Text(TextRun {
+                        text,
+                        font: TEXT_FACE.to_owned(),
+                        size_px: 24,
+                        bounds: Rect {
+                            x: 64,
+                            y: 48,
+                            width: 896,
+                            height: 660,
+                        },
+                        color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                        layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                    }),
+                },
+            }],
+        )
+        .context("Bishop backlog page")?;
+        self.backlog_drawn = Some(key);
+        Ok(())
+    }
+
+    /// The auto/skip indicator text currently in force.
+    fn status_text(&self) -> Option<&'static str> {
+        match (self.auto_advance, self.skip) {
+            (false, false) => None,
+            (true, false) => Some("AUTO"),
+            (false, true) => Some("SKIP"),
+            (true, true) => Some("AUTO  SKIP"),
+        }
+    }
+
+    /// Publishes or removes the auto/skip indicator layer.
+    fn draw_status(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let text = self.status_text();
+        if self.status_drawn.as_deref() == text {
+            return Ok(());
+        }
+        let command = match text {
+            Some(text) => Command::PutVisual {
+                id: AUTO_STATUS_VISUAL_ID,
+                node: VisualNode {
+                    z: 0x3100,
+                    visual: Visual::Text(TextRun {
+                        text: text.to_owned(),
+                        font: TEXT_FACE.to_owned(),
+                        size_px: 24,
+                        bounds: Rect {
+                            x: 760,
+                            y: 16,
+                            width: 240,
+                            height: 40,
+                        },
+                        color: Color([0xFF, 0xE0, 0x60, 0xFF]),
+                        layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                    }),
+                },
+            },
+            None => Command::RemoveVisual {
+                id: AUTO_STATUS_VISUAL_ID,
+            },
+        };
+        host.submit(self.client, &[command])
+            .context("Bishop auto/skip indicator")?;
+        self.status_drawn = text.map(str::to_owned);
+        Ok(())
+    }
+
+    /// Removes every game-scene text layer and resets the adapter UI state.
+    ///
+    /// The adapter calls this when the Game scene ends (a return to Title), so
+    /// a message, its speaker, a select menu, the backlog or the auto/skip
+    /// indicator do not survive into the next scene. Audio is a separate reset
+    /// ([`Machine::stop_all_audio`]) because the channels belong to the scene
+    /// that started them.
+    pub fn clear_game_visuals(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        self.message = None;
+        self.message_wait = false;
+        self.choices.clear();
+        self.choice_focus = 0;
+        self.choice_wait = false;
+        self.history.clear();
+        self.remove_text_layers(host)
+    }
+
+    /// Removes the text layers but keeps the script's displayed line and
+    /// pending select menu, then redraws them.
+    ///
+    /// A rewritten-save load uses this before replacing the session: a refused
+    /// slot leaves the live scene visually coherent (the same line and menu are
+    /// republished), while a successful load republishes its own saved line
+    /// through [`Machine::redraw_message`].
+    pub fn clear_scene_layers(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        self.remove_text_layers(host)?;
+        self.redraw_message(host)?;
+        if self.choice_wait {
+            self.submit_choice_menu(host)?;
+        }
+        Ok(())
+    }
+
+    /// Republishes the current displayed line and its speaker after a layer
+    /// reset (a restored save carries the line, not the layer).
+    pub fn redraw_message(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let Some(line) = self.message.clone() else {
+            return Ok(());
+        };
+        let mut commands = vec![Command::PutVisual {
+            id: MESSAGE_VISUAL_ID,
+            node: VisualNode {
+                z: 0x2000,
+                visual: Visual::Text(TextRun {
+                    text: line.text.clone(),
+                    font: TEXT_FACE.to_owned(),
+                    size_px: 28,
+                    bounds: Rect {
+                        x: 64,
+                        y: 560,
+                        width: 896,
+                        height: 140,
+                    },
+                    color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                    layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                }),
+            },
+        }];
+        if let Some(speaker) = &line.character_name {
+            commands.push(Command::PutVisual {
+                id: SPEAKER_VISUAL_ID,
+                node: VisualNode {
+                    z: 0x2100,
+                    visual: Visual::Text(TextRun {
+                        text: speaker.clone(),
+                        font: TEXT_FACE.to_owned(),
+                        size_px: 28,
+                        bounds: Rect {
+                            x: 64,
+                            y: 500,
+                            width: 400,
+                            height: 48,
+                        },
+                        color: Color([0xFF, 0xE0, 0x60, 0xFF]),
+                        layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                    }),
+                },
+            });
+            self.speaker_drawn = true;
+        } else {
+            self.speaker_drawn = false;
+        }
+        host.submit(self.client, &commands)
+            .context("Bishop message redraw")?;
+        Ok(())
+    }
+
+    /// The layer-only half of the resets: removes the five text layers, the
+    /// units' layers and the transient backlog/auto/skip state.
+    fn remove_text_layers(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let commands: Vec<Command> = [
+            MESSAGE_VISUAL_ID,
+            SPEAKER_VISUAL_ID,
+            SELECT_VISUAL_ID,
+            BACKLOG_VISUAL_ID,
+            AUTO_STATUS_VISUAL_ID,
+        ]
+        .into_iter()
+        .map(|id| Command::RemoveVisual { id })
+        .collect();
+        host.submit(self.client, &commands)
+            .context("Bishop game text layers reset")?;
+        self.units.clear_visuals(self.client, host)?;
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+        self.backlog_drawn = None;
+        self.auto_advance = false;
+        self.skip = false;
+        self.status_drawn = None;
+        self.speaker_drawn = false;
+        self.message_shown_ms = 0;
+        Ok(())
     }
 
     /// Advances the Enigma record stream (the [`Machine::with_record_program`]
@@ -1902,7 +2317,7 @@ impl Machine {
                     return self.exec_frame_wait(program, instruction, now);
                 }
                 SCRIPT_MESSAGE => {
-                    self.exec_message(program, host, instruction)?;
+                    self.exec_message(program, host, instruction, now)?;
                     return Ok(VmYield::WaitUntil(now + FRAME_MS));
                 }
                 op if audio_command(op).is_some() => {
@@ -2662,6 +3077,15 @@ impl Machine {
         self.choice_wait = false;
         self.message = None;
         self.message_wait = false;
+        self.history.clear();
+        self.backlog_open = false;
+        self.backlog_scroll = 0;
+        self.backlog_drawn = None;
+        self.auto_advance = false;
+        self.skip = false;
+        self.status_drawn = None;
+        self.speaker_drawn = false;
+        self.message_shown_ms = 0;
         self.rep_pending = false;
         self.suspended = false;
         self.halted = false;
@@ -2750,6 +3174,7 @@ impl Machine {
         program: &BsxProgram,
         host: &mut dyn HostServices,
         instruction: &BsxInstruction,
+        now: u64,
     ) -> Result<()> {
         let operands = program.message_operands(instruction)?;
         let text = program.message(operands.message)?;
@@ -2792,15 +3217,55 @@ impl Machine {
                 layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
             }),
         };
-        let command = Command::PutVisual {
+        let mut commands = vec![Command::PutVisual {
             id: MESSAGE_VISUAL_ID,
             node,
-        };
-        host.submit(self.client, &[command])
+        }];
+        // The speaker name is its own shared text layer (the retail window has
+        // a name box; the adapter owns its geometry). A line without a speaker
+        // removes the previous name instead of leaving it over the new line.
+        match &line.character_name {
+            Some(speaker) => {
+                commands.push(Command::PutVisual {
+                    id: SPEAKER_VISUAL_ID,
+                    node: VisualNode {
+                        z: 0x2100,
+                        visual: Visual::Text(TextRun {
+                            text: speaker.clone(),
+                            font: TEXT_FACE.to_owned(),
+                            size_px: 28,
+                            bounds: Rect {
+                                x: 64,
+                                y: 500,
+                                width: 400,
+                                height: 48,
+                            },
+                            color: Color([0xFF, 0xE0, 0x60, 0xFF]),
+                            layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                        }),
+                    },
+                });
+                self.speaker_drawn = true;
+            }
+            None if self.speaker_drawn => {
+                commands.push(Command::RemoveVisual {
+                    id: SPEAKER_VISUAL_ID,
+                });
+                self.speaker_drawn = false;
+            }
+            None => {}
+        }
+        host.submit(self.client, &commands)
             .with_context(|| format!("Bishop message line {}", line.translation_key()))?;
         self.pc = instruction.offset as usize + instruction.length as usize;
+        self.history.push(line.clone());
+        if self.history.len() > HISTORY_LIMIT {
+            let drop = self.history.len() - HISTORY_LIMIT;
+            self.history.drain(..drop);
+        }
         self.message = Some(line);
         self.message_wait = true;
+        self.message_shown_ms = now;
         Ok(())
     }
 
@@ -2931,7 +3396,9 @@ impl Machine {
             return Ok(false);
         }
         let pick = self.choices[self.choice_focus].clone();
+        let index = self.choice_focus;
         self.write_selection(pick.value)?;
+        self.write_selection_cells(&pick, index)?;
         host.submit(self.client, &[Command::RemoveVisual { id: SELECT_VISUAL_ID }])?;
         self.choices.clear();
         self.choice_focus = 0;
@@ -2971,6 +3438,39 @@ impl Machine {
         self.execution_notes.push(format!(
             "select: pick value {value} -> script variable {slot} `{name}` (container alias id {SELECTION_RESULT_ID}; write path 0x44b2f0) (SATD-bishop-select-family)"
         ));
+        Ok(())
+    }
+
+    /// Writes the pick into the descriptor 6/7 cells the script names
+    /// `#select_value` and `#result` (07.4).
+    ///
+    /// The native handler writes only the container alias (id 1000 →
+    /// `#select_type`). The two cells are a **declared adapter write-back**:
+    /// `#select_value` receives the picked option's `value` operand and
+    /// `#result` the picked row's zero-based index, both resolved by name in
+    /// the loaded table — a copy without those names records the absence
+    /// instead of inventing a cell. The caller's own `#select_type`
+    /// comparison is unaffected (`SATD-bishop-select-family`).
+    fn write_selection_cells(&mut self, pick: &ChoiceOption, index: usize) -> Result<()> {
+        let program = self
+            .program
+            .as_deref()
+            .context("Bishop select menu waited without an open program")?;
+        let mut written: Vec<String> = Vec::new();
+        for (name, value) in [("#select_value", pick.value as i32), ("#result", index as i32)] {
+            if let Some(id) = program.variables().iter().position(|entry| entry == name) {
+                self.script.variables[id] = Some(ScriptValue::Integer(value));
+                written.push(format!("{name} = {value}"));
+            }
+        }
+        self.execution_notes.push(if written.is_empty() {
+            "select: the descriptor 6/7 table names neither `#select_value` nor `#result`; the declared write-back skipped both (SATD-bishop-select-family)".to_owned()
+        } else {
+            format!(
+                "select: declared write-back {} (the native handler writes alias id {SELECTION_RESULT_ID} only) (SATD-bishop-select-family)",
+                written.join(", ")
+            )
+        });
         Ok(())
     }
 

@@ -4,6 +4,7 @@ pub mod adapter;
 pub mod archive;
 pub mod audio;
 pub mod bootstrap;
+pub mod config;
 pub mod entry;
 pub mod image;
 pub mod layout;

@@ -47,8 +47,11 @@
 //! `Boot` → (a `title` handoff) `Title` → (confirming 开始) `Game` → (a VM
 //! stop) `Blocked { message }`. `Blocked` keeps the session alive and records
 //! the stop for the adapter to draw through the shared text surface; it never
-//! kills the session and never returns nothing. The scene manager is an engine
-//! entry controller, not a script-side unit: it adds no `LoadExScript`
+//! kills the session and never returns nothing. 退出 moves `Title` to `Quit`
+//! (the adapter reports `Halted`), and the Game/Blocked scene returns to
+//! `Title` through [`SceneManager::return_to_title`], which re-enters the
+//! script's own `title` body and applies its handoff. The scene manager is an
+//! engine entry controller, not a script-side unit: it adds no `LoadExScript`
 //! registry entry and changes neither `boot_chain` nor `units()`.
 
 use crate::save::{SNAPSHOT_SCHEMA, SavedScene, SessionSnapshot};
@@ -56,6 +59,7 @@ use crate::script::LabelBody;
 use crate::title_scene::TitleMenu;
 use crate::vm::Machine;
 use anyhow::{Context, Result, ensure};
+use crysirror_core::service::{HostServices, InputFrame};
 
 /// The four engine-entry bodies `0x37` may hand off, by current label name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,6 +130,10 @@ pub struct EntryHandoff {
     pub continuation: u32,
 }
 
+/// How many machine steps the Game→Title route may take to reach the retail
+/// `title` body's `0x37` handoff. The measured body is six instructions.
+const TITLE_REENTRY_STEPS: usize = 64;
+
 /// The scene manager's state (design §02.10.8.2).
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub enum Scene {
@@ -136,6 +144,8 @@ pub enum Scene {
     /// A VM stop in the Game scene: the message is drawn through the shared
     /// text surface and kept for diagnostics; the session stays alive.
     Blocked { message: String },
+    /// 退出 confirmed on the title menu: the adapter reports `Halted`.
+    Quit,
 }
 
 /// The adapter-owned scene manager.
@@ -267,6 +277,100 @@ impl SceneManager {
         machine.advance_past_handoff()?;
         machine.begin_game_execution()?;
         self.scene = Scene::Game;
+        Ok(())
+    }
+
+    /// Confirms 开场 on the title menu: enters the script's own `opening`
+    /// label and turns on the Game-scene execution policy.
+    ///
+    /// The `opening` body carries its own `0x37 op` movie switch, which stays
+    /// the entry handoff's named skip (`data/movie/op.mpg` is not played); the
+    /// measured continuation after that site is what runs. The label lookup
+    /// fails by name when a copy does not name `opening`.
+    pub fn start_opening(&mut self, machine: &mut Machine) -> Result<()> {
+        ensure!(
+            matches!(self.scene, Scene::Title),
+            "Bishop scene manager cannot start the opening from {:?}; the item belongs to the \
+             Title scene (SATD-bishop-entry-rewrite)",
+            self.scene
+        );
+        let label = machine
+            .enter("opening")
+            .context("Bishop opening item enters the script's `opening` label")?;
+        machine.begin_game_execution()?;
+        self.scene = Scene::Game;
+        self.diagnostics.push(format!(
+            "开场: entered the script's `opening` label (id {label}); its `0x37 op` movie switch \
+             stays the named skip (`data/movie/op.mpg` is not played) and the measured \
+             continuation runs under the Game-scene execution policy \
+             (SATD-bishop-entry-rewrite)"
+        ));
+        Ok(())
+    }
+
+    /// Confirms 退出 on the title menu: the adapter reports `Halted`.
+    pub fn quit(&mut self) -> Result<()> {
+        ensure!(
+            matches!(self.scene, Scene::Title),
+            "Bishop scene manager cannot quit from {:?}; the item belongs to the Title scene \
+             (SATD-bishop-title-scene)",
+            self.scene
+        );
+        self.scene = Scene::Quit;
+        self.diagnostics
+            .push("退出: the title menu halted the session (SATD-bishop-title-scene)".to_owned());
+        Ok(())
+    }
+
+    /// Returns from the Game (or Blocked) scene to the Title menu.
+    ///
+    /// The route is the measured engine re-entry, not a state reset: the
+    /// adapter clears the game's shared layers, enters the script's own
+    /// `title` label and runs it to its `0x37 title` handoff, then applies
+    /// [`SceneManager::on_handoff`] — so the title body's own resets
+    /// (`#museum_cg_rate`/`#museum_st_rate` ← 0, `#day` ← −1) run again and
+    /// the next 开始 has a recorded continuation to resume. The menu's own
+    /// layers were removed when the scene left Title; the next Title tick
+    /// re-prepares them.
+    pub fn return_to_title(
+        &mut self,
+        machine: &mut Machine,
+        host: &mut dyn HostServices,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.scene, Scene::Game | Scene::Blocked { .. }),
+            "Bishop scene manager returns to Title from the Game or Blocked scene, not {:?} \
+             (SATD-bishop-title-scene)",
+            self.scene
+        );
+        machine.clear_game_visuals(host)?;
+        machine
+            .enter("title")
+            .context("Bishop return-to-title enters the script's `title` label")?;
+        let mut steps = 0usize;
+        let handoff = loop {
+            machine.step(host, InputFrame::default(), 100_000)?;
+            if let Some(handoff) = machine.take_entry_handoff() {
+                break handoff;
+            }
+            steps += 1;
+            ensure!(
+                steps <= TITLE_REENTRY_STEPS,
+                "Bishop return-to-title ran {TITLE_REENTRY_STEPS} steps without reaching the \
+                 `title` entry handoff (SATD-bishop-title-scene)"
+            );
+        };
+        self.on_handoff(machine, handoff)?;
+        ensure!(
+            matches!(self.scene, Scene::Title),
+            "Bishop return-to-title ended in {:?}, not Title (SATD-bishop-title-scene)",
+            self.scene
+        );
+        self.diagnostics.push(
+            "returned to Title: the game layers were cleared and the script re-entered its own \
+             `title` body to the measured handoff (SATD-bishop-title-scene)"
+                .to_owned(),
+        );
         Ok(())
     }
 

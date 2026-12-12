@@ -37,8 +37,17 @@
 //! extent (the `.bsg` sizes), which is not available before the graphics
 //! volumes are mounted; the gap is registered as `SATD-bishop-layout`.
 
+use crate::archive::{BsaArchive, composition_parts};
+use crate::image::{BSS_COMPOSITION_SIGNATURE, decode_bsg};
+use crate::vm::CANVAS;
 use anyhow::{Context, Result, bail, ensure};
+use crysirror_core::image_processing::RgbaImage;
+use crysirror_core::path::VfsPath;
+use crysirror_core::service::HostServices;
+use crysirror_core::state::{ClientId, Color, Command, Rect, Sprite, Visual, VisualNode};
+use crysirror_image::ImageSurface;
 use crysirror_scene::animation::FrameSequenceClock;
+use std::sync::Arc;
 
 /// Largest accepted document. The three sample layouts total 51 KiB.
 pub const MAX_BYTES: usize = 16 << 20;
@@ -49,6 +58,19 @@ pub const MAX_DEPTH: usize = 32;
 pub const MAX_NODES: usize = 200_000;
 /// Largest animation a [`FrameSequenceClock`] can own.
 pub const MAX_FRAMES: u32 = 4096;
+/// Shared z of a published layout panel (above the message window, below the
+/// select menu).
+pub const PANEL_Z: i32 = 0x1800;
+/// Shared z of a published animation frame.
+pub const ANIMATION_Z: i32 = 0x1900;
+/// First shared visual id a published panel occupies.
+pub const PANEL_VISUAL_BASE: u32 = 0x00D2_0000;
+/// First shared image id a published panel publishes.
+pub const PANEL_IMAGE_BASE: u32 = 0x00D2_1000;
+/// Shared visual id a published animation frame occupies.
+pub const ANIMATION_VISUAL_BASE: u32 = 0x00D3_0000;
+/// First shared image id a published animation publishes.
+pub const ANIMATION_IMAGE_BASE: u32 = 0x00D3_1000;
 
 /// One layout value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,6 +372,383 @@ impl Animation {
             true,
         )
         .context("Bishop animation clock")
+    }
+}
+
+/// One button object the panel could not draw, with the declared extent the
+/// layout names (if any). A button whose `.bsg` is not mounted is never drawn
+/// with a fabricated bitmap; the parser keeps its geometry as evidence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UndrawnButton {
+    /// Dotted path inside the document.
+    pub path: String,
+    /// The image name the button declares.
+    pub name: String,
+    /// The declared `hit_region` rectangle, when the layout carries one.
+    pub declared: Option<[i32; 4]>,
+    /// Why the button was not published.
+    pub reason: String,
+}
+
+/// One published `.layout` panel: the shared visual ids to remove, and the
+/// button geometry that could not become a layer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedPanel {
+    /// The document the panel came from.
+    pub document: String,
+    /// Shared visual ids the panel published, in draw order.
+    pub visuals: Vec<u32>,
+    /// Buttons that stayed text/geometry only, with their declared extents.
+    pub undrawn: Vec<UndrawnButton>,
+    /// Decorative notes (missing images, composition bases, …).
+    pub diagnostics: Vec<String>,
+}
+
+impl PublishedPanel {
+    /// Removes every published layer from the shared surface. A panel with no
+    /// layers submits nothing.
+    pub fn remove(&self, client: ClientId, host: &mut dyn HostServices) -> Result<()> {
+        if self.visuals.is_empty() {
+            return Ok(());
+        }
+        let commands: Vec<Command> = self
+            .visuals
+            .iter()
+            .map(|id| Command::RemoveVisual { id: *id })
+            .collect();
+        host.submit(client, &commands)
+            .context("Bishop layout panel removal")?;
+        Ok(())
+    }
+}
+
+/// Publishes one parsed `.layout` panel as shared layers (07.5).
+///
+/// The base image and every button image are decoded through
+/// [`decode_bsg`] when the graphics archive carries them; a button's drawn
+/// extent is the decoded image's width and `height / max_state` (the image is
+/// a vertical state strip), at the layout's `pos`. A `BSS-Composition` base is
+/// split by [`composition_parts`] and every part is drawn on the canvas; a
+/// composed button publishes its first part (the multi-part button state is
+/// adapter debt under `SATD-bishop-layout`).
+///
+/// A button whose image is not mounted is **not** drawn with a fabricated
+/// bitmap: its declared `hit_region` (when present) and the missing entry are
+/// kept in [`PublishedPanel::undrawn`]. `archive` is `None` when the volume is
+/// not mounted; the base and buttons then stay undrawn with the same visible
+/// geometry record. Every published resource goes through
+/// `HostServices::publish_image_resource` and every layer through
+/// `Command::PutVisual`.
+pub fn publish_panel(
+    client: ClientId,
+    host: &mut dyn HostServices,
+    document_name: &str,
+    document: &Document,
+    archive: Option<&BsaArchive>,
+    visual_base: u32,
+    image_base: u32,
+) -> Result<PublishedPanel> {
+    let mut panel = PublishedPanel {
+        document: document_name.to_owned(),
+        visuals: Vec::new(),
+        undrawn: Vec::new(),
+        diagnostics: Vec::new(),
+    };
+    let mut next_visual = visual_base;
+    let mut next_image = image_base;
+    let canvas = Rect {
+        x: 0,
+        y: 0,
+        width: CANVAS[0],
+        height: CANVAS[1],
+    };
+    let mut commands = Vec::new();
+
+    if let Some(base) = document.base() {
+        let asset = bsg_asset_name(base);
+        match archive.map(|archive| read_surfaces(archive, &asset)).transpose() {
+            Ok(Some(surfaces)) => {
+                for (layer, surface) in surfaces.iter().enumerate() {
+                    surface.validate()?;
+                    let image = RgbaImage::new(
+                        client,
+                        [surface.width, surface.height],
+                        Arc::from(surface.rgba.clone()),
+                    )?;
+                    let published = host.publish_image_resource(
+                        client,
+                        next_image,
+                        Arc::new(image),
+                    )?;
+                    commands.push(Command::PutVisual {
+                        id: next_visual,
+                        node: VisualNode {
+                            z: PANEL_Z + layer as i32,
+                            visual: Visual::Sprite(Sprite {
+                                asset: published.path,
+                                bounds: canvas,
+                                tint: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                            }),
+                        },
+                    });
+                    panel.visuals.push(next_visual);
+                    next_visual += 1;
+                    next_image += 1;
+                }
+            }
+            Ok(None) => panel.diagnostics.push(format!(
+                "layout `{document_name}` base `{base}` (`{asset}`) is not in the mounted \
+                 graphics archive; the base layer stays undrawn (SATD-bishop-layout)"
+            )),
+            Err(error) => panel.diagnostics.push(format!(
+                "layout `{document_name}` base `{base}` (`{asset}`) cannot be decoded: {error:#}; \
+                 the base layer stays undrawn (SATD-bishop-layout)"
+            )),
+        }
+    }
+
+    for button in document.buttons() {
+        let asset = bsg_asset_name(&button.name);
+        let surfaces = match archive.map(|archive| read_surfaces(archive, &asset)).transpose() {
+            Ok(surfaces) => surfaces,
+            Err(error) => {
+                panel.undrawn.push(UndrawnButton {
+                    path: button.path.clone(),
+                    name: button.name.clone(),
+                    declared: button.hit_region,
+                    reason: format!("`{asset}` cannot be decoded: {error:#}"),
+                });
+                continue;
+            }
+        };
+        let Some(surface) = surfaces.as_ref().and_then(|surfaces| surfaces.first()) else {
+            panel.undrawn.push(UndrawnButton {
+                path: button.path.clone(),
+                name: button.name.clone(),
+                declared: button.hit_region,
+                reason: format!("`{asset}` is not in the mounted graphics archive"),
+            });
+            continue;
+        };
+        let part_count = surfaces.as_ref().map_or(0, Vec::len);
+        if part_count > 1 {
+            panel.diagnostics.push(format!(
+                "layout `{document_name}` button `{}` (`{asset}`) is a composition with \
+                 {part_count} part(s); only the first part is drawn (SATD-bishop-layout)",
+                button.path
+            ));
+        }
+        surface.validate()?;
+        let width = surface.width;
+        let state_height = (surface.height / button.max_state.max(1)).max(1);
+        let image = RgbaImage::new(
+            client,
+            [width, surface.height],
+            Arc::from(surface.rgba.clone()),
+        )?;
+        let published = host.publish_image_resource(client, next_image, Arc::new(image))?;
+        commands.push(Command::PutVisual {
+            id: next_visual,
+            node: VisualNode {
+                z: PANEL_Z + panel.visuals.len() as i32,
+                visual: Visual::Sprite(Sprite {
+                    asset: published.path,
+                    bounds: Rect {
+                        x: button.pos[0],
+                        y: button.pos[1],
+                        width,
+                        height: state_height,
+                    },
+                    tint: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                }),
+            },
+        });
+        panel.visuals.push(next_visual);
+        next_visual += 1;
+        next_image += 1;
+    }
+
+    if !commands.is_empty() {
+        host.submit(client, &commands)
+            .context("Bishop layout panel layers")?;
+    }
+    Ok(panel)
+}
+
+/// The `.bsg` entry name for a layout image name. The layout documents name
+/// images without an extension; a name that already carries `.bsg` is kept
+/// verbatim.
+fn bsg_asset_name(name: &str) -> String {
+    if name.to_ascii_lowercase().ends_with(".bsg") {
+        name.to_owned()
+    } else {
+        format!("{name}.bsg")
+    }
+}
+
+/// Reads one image entry and splits a `BSS-Composition` into its parts.
+fn read_surfaces(archive: &BsaArchive, asset: &str) -> Result<Vec<ImageSurface>> {
+    let bytes = archive
+        .read(asset)
+        .with_context(|| format!("layout image `{asset}`"))?;
+    if bytes.starts_with(BSS_COMPOSITION_SIGNATURE) {
+        let parts = composition_parts(&bytes)
+            .with_context(|| format!("layout image `{asset}` composition"))?;
+        let mut surfaces = Vec::with_capacity(parts.len());
+        for range in parts {
+            surfaces.push(
+                decode_bsg(&bytes[range])
+                    .with_context(|| format!("layout image `{asset}` composition part"))?,
+            );
+        }
+        Ok(surfaces)
+    } else {
+        Ok(vec![decode_bsg(&bytes)
+            .with_context(|| format!("layout image `{asset}`"))?])
+    }
+}
+
+/// One published animation frame: the host-minted image path and its extent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublishedFrame {
+    pub path: VfsPath,
+    pub size: [u32; 2],
+}
+
+/// The shared-layer consumer of one `*_anim_sc.txt` playlist (07.5).
+///
+/// The playlist's `layer` attribute indexes the caller's published frame
+/// images. [`AnimationPlayer::advance`] steps the shared
+/// [`FrameSequenceClock`] by the owner tick's `delta_ms` and publishes the
+/// active layer's [`crysirror_core::state::Sprite`] (image handle plus the
+/// decoded extent) whenever the frame changed — so advancing frames measurably
+/// replaces the shared visual layer. Image resources belong to the caller
+/// (`HostServices::publish_image_resource`); this type owns no decoder and no
+/// clock of its own.
+#[derive(Debug)]
+pub struct AnimationPlayer {
+    animation: Animation,
+    clock: FrameSequenceClock,
+    visual_id: u32,
+    frames: Vec<PublishedFrame>,
+    drawn: Option<u32>,
+}
+
+impl AnimationPlayer {
+    /// Binds one playlist to its published frame images.
+    ///
+    /// Every layer index the playlist names must have an image; a playlist
+    /// whose frames name a layer outside `frames` fails by name instead of
+    /// drawing a guessed image.
+    pub fn start(
+        animation: Animation,
+        frames: Vec<PublishedFrame>,
+        visual_id: u32,
+    ) -> Result<Self> {
+        ensure!(
+            !frames.is_empty(),
+            "Bishop animation `{}` has no published frame images (SATD-bishop-layout)",
+            animation.frames()
+        );
+        ensure!(
+            animation.frames() > 0,
+            "Bishop animation has no frames to play (SATD-bishop-layout)"
+        );
+        for frame in 0..animation.frames() {
+            let layer = animation.layer(frame).with_context(|| {
+                format!("Bishop animation frame {frame} carries no layer attribute")
+            })?;
+            ensure!(
+                (layer as usize) < frames.len(),
+                "Bishop animation frame {frame} names layer {layer}, outside the {} published \
+                 frame image(s) (SATD-bishop-layout)",
+                frames.len()
+            );
+        }
+        let clock = animation.clock()?;
+        Ok(Self {
+            animation,
+            clock,
+            visual_id,
+            frames,
+            drawn: None,
+        })
+    }
+
+    /// The frame index the clock holds.
+    pub fn frame(&self) -> u32 {
+        self.clock.index
+    }
+
+    /// The layer index of the active frame.
+    pub fn layer(&self) -> Option<u32> {
+        self.animation.layer(self.clock.index)
+    }
+
+    /// Whether a non-looping playlist reached its last frame.
+    pub fn complete(&self) -> bool {
+        self.clock.complete
+    }
+
+    /// Advances the shared clock and publishes the active frame when it
+    /// changed (the first call publishes frame 0). Returns whether a visual
+    /// was submitted.
+    pub fn advance(
+        &mut self,
+        client: ClientId,
+        host: &mut dyn HostServices,
+        delta_ms: u64,
+    ) -> Result<bool> {
+        self.clock.advance(delta_ms)?;
+        let frame = self.clock.index;
+        if self.drawn == Some(frame) {
+            return Ok(false);
+        }
+        let layer = self
+            .animation
+            .layer(frame)
+            .with_context(|| format!("Bishop animation frame {frame} carries no layer"))?;
+        let image = self.frames.get(layer as usize).with_context(|| {
+            format!("Bishop animation frame {frame} names unpublished layer {layer}")
+        })?;
+        let node = VisualNode {
+            z: ANIMATION_Z,
+            visual: Visual::Sprite(Sprite {
+                asset: image.path.clone(),
+                bounds: Rect {
+                    x: 0,
+                    y: 0,
+                    width: image.size[0],
+                    height: image.size[1],
+                },
+                tint: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+            }),
+        };
+        host.submit(
+            client,
+            &[Command::PutVisual {
+                id: self.visual_id,
+                node,
+            }],
+        )
+        .context("Bishop animation frame layer")?;
+        self.drawn = Some(frame);
+        Ok(true)
+    }
+
+    /// Stops the clock and removes the published layer.
+    pub fn stop(&mut self, client: ClientId, host: &mut dyn HostServices) -> Result<()> {
+        self.clock.stop();
+        if self.drawn.take().is_some() {
+            host.submit(
+                client,
+                &[Command::RemoveVisual {
+                    id: self.visual_id,
+                }],
+            )
+            .context("Bishop animation layer removal")?;
+        }
+        Ok(())
     }
 }
 

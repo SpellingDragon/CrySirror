@@ -31,7 +31,7 @@ use super::{
     unknown_entry,
 };
 use anyhow::Result;
-use crysirror_core::service::{HostServices, InputFrame};
+use crysirror_core::service::{HostServices, InputFrame, buttons};
 use crysirror_lua::Value;
 
 pub const ENTRIES: &[Entry] = &[
@@ -89,14 +89,24 @@ impl ScrollBar {
         self.event.take()
     }
 
-    /// One owner tick: a primary-button drag inside the placed track maps the
-    /// pointer height onto the range. Returns the changed offset.
+    /// One owner tick: the wheel pages the range, a primary-button drag
+    /// inside the placed track maps the pointer height onto the range.
+    /// Returns the changed offset.
     ///
-    /// The wheel axis does not exist in the shared `InputFrame`
-    /// (`SATD-bishop-unit-input`).
+    /// The wheel is the shared `buttons::WHEEL_UP`/`WHEEL_DOWN` key pair: one
+    /// notch moves one `page` step (`SATD-bishop-unit-input`).
     pub fn tick(&mut self, input: &InputFrame) -> Option<i64> {
         if !self.visible {
             return None;
+        }
+        if input.buttons_pressed & (buttons::WHEEL_UP | buttons::WHEEL_DOWN) != 0 {
+            let delta = if input.buttons_pressed & buttons::WHEEL_UP != 0 {
+                -1
+            } else {
+                1
+            };
+            let offset = (self.offset + delta * self.page).clamp(self.low, self.high);
+            return self.set(offset);
         }
         let [x, y, width, height] = self.bounds?;
         if input.buttons_down & 1 == 0 {

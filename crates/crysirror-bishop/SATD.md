@@ -281,43 +281,46 @@ schema-1 save. What remains open here is only the **native** variable table at
 `待实现` for that reason, and `SATD-bishop-009` keeps the variable-operand call
 targets.
 
-## SATD-bishop-unit-bindings — shared text/input/audio bindings
+## SATD-bishop-unit-bindings — closed (2026-12-12)
 
-**Scope.** 02.10c wiring for the six units: shared text (message window, name,
-choices, info window, scroll bar), shared input (`crysirror_core::InputFrame`
-consumption with the script wait/choice settle) and shared audio
-(`crysirror_audio` BGM/SE/voice). Row 12/13/15 of [`SUBSET`](src/system.rs).
+**Closed by 07.4.** 02.10c wiring for the six units: shared text (message
+window, name, choices, info window, scroll bar), shared input
+(`crysirror_core::InputFrame` consumption with the script wait/choice settle)
+and shared audio. Rows 12/13 of [`SUBSET`](src/system.rs) are `Implemented`.
 
-**Evidence.** The shared services exist and every image/layer capability is
-already bound (`image.rs`/`layout.rs`). 02.10c landed two of the three paths
-for the rewritten units: `CHInfoWindow.show/hide` publishes and removes a
-shared `Visual::Text` command through `HostServices::submit` (the host routes
-it to the shared text/layer services), and `Machine::step` delivers its
-`InputFrame` to `ScrollBar`, which turns a primary-button drag into a
-scroll-offset event. 07.1 landed the **script audio** path on the engine
-command family (`0x2C`–`0x31`, `SATD-bishop-audio`); the six rewritten units
-still submit no audio of their own, the message window/choices are not part of
-the minimal rewrite, and the wheel axis is missing from the shared frame
-(`SATD-bishop-unit-input`). The six native unit bodies do not exist in the
-shipped data (`SATD-bishop-script-registry`), so the rewrite defines the
-entrances and must route them through the shared APIs; a private renderer,
-mixer or input loop is not an option (adopt, D6).
+**What landed.**
 
-**Retire when.** A rewritten unit publishes a text run through the shared text
-path, consumes an `InputFrame` event into a script wait, and submits a
-BGM/SE/voice request through the shared audio commands, with each path anchored
-by a test. The text run is anchored
-(`bishop_rewritten_units_reach_title_frame`); the audio path is anchored on the
-engine command family (`bishop_audio_commands_reach_the_shared_channels`,
-`bishop_title_menu_emits_system_se`); the input path only reaches a
-scroll-offset event, not a script wait, and the wait/choice settle is not
-anchored.
+- `0x1D` lines publish a shared `Visual::Text` host-face run and a separate
+  speaker-name layer (`SPEAKER_VISUAL_ID`), wait for input, and append to the
+  bounded message history (`Machine::history`).
+- The backlog page (`BACKLOG_VISUAL_ID`) opens on `TAB`/wheel-up, pages on
+  `PAGE_UP`/`PAGE_DOWN`/`WHEEL_UP`/`WHEEL_DOWN` and closes on
+  `ESCAPE`/`ENTER`/`TAB`; the unit scroll bar's offset event drives the same
+  page (`Machine::open_backlog_at`).
+- Auto (`KEY_A`) advances a waiting line after `AUTO_ADVANCE_MS`; skip
+  (`CTRL`) advances it on the next tick; the mode indicator is a shared text
+  layer (`AUTO_STATUS_VISUAL_ID`). A manual advance turns both modes off.
+- The select family publishes its option rows through the shared text surface
+  and the info window keeps its shared layer.
+- The exit paths (`SceneManager::return_to_title`,
+  `Machine::clear_game_visuals`) remove every game text layer and reset the
+  transient UI state, so the Title menu is clean when the scene returns.
+
+**Anchor.** `bishop_text_ui_consumes_backlog_auto_and_skip`,
+`bishop_title_menu_items_are_all_reachable`,
+`bishop_game_returns_to_title_and_restarts`,
+`bishop_title_config_panel_and_animation_advance_shared_layers` (`tests/vm.rs`).
+
+**Remaining (M2).** The native unit bodies do not exist in the shipped data
+(`SATD-bishop-script-registry`); the entries remain the adapter's declared
+rewrite. The retail message-window geometry and the name box are unread.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | 02.10b registered the shared-binding gap for rows 12/13/15. | Text/input/audio bindings. |
 | 2026-12-07 | 02.10c bound the shared text command path (`CHInfoWindow`) and the shared input frame (`ScrollBar` drag) with one fixture anchor. | Audio, the message-window/choice settle and the wheel axis. |
 | 2026-12-12 | 07.1 bound the script audio family (`0x2C`–`0x31`) to the shared audio commands and the rewritten title menu to the `sesys.bsa` system sounds; row 15 is `Implemented`. | The six units' own audio requests, the message-window/choice settle and the wheel axis. |
+| 2026-12-12 | 07.4 bound the message window + speaker + backlog + auto/skip + wheel path; rows 12/13 are `Implemented` and this entry is closed. | The native unit bodies, the retail window geometry and the six units' own audio requests. |
 
 ## SATD-bishop-audio — closed (2026-12-12)
 
@@ -1044,22 +1047,24 @@ unproven.
 signatures and the text encoding contract, and the refusals can be replaced by
 the proven conversions.
 
-## SATD-bishop-unit-input — pointer and wheel input for the rewritten units
+## SATD-bishop-unit-input — closed (2026-12-12)
 
-**Scope.** [`units::scroll_bar::ScrollBar::tick`](src/units/scroll_bar.rs) and
-the `InputFrame` consumption in [`vm::Machine::step`](src/vm.rs).
+**Closed by 07.4.** [`units::scroll_bar::ScrollBar::tick`](src/units/scroll_bar.rs)
+and the `InputFrame` consumption in [`vm::Machine::step`](src/vm.rs).
 
-**Evidence.** The design row asks for drag **and wheel** paging, but the
-shared `crysirror_core::service::InputFrame` carries `buttons_down`,
-`buttons_pressed`, `pointer_x`, `pointer_y` only — there is no wheel axis.
-The rewrite consumes a primary-button drag inside the placed track (integer
-height ratio onto the range) into a scroll-offset event; wheel paging is not
-modelled rather than faked from key repeats. A unit never builds a private
-event loop or a second input queue.
+**What landed.** The shared `crysirror_core::service::InputFrame` now carries
+the wheel as the `buttons::WHEEL_UP`/`WHEEL_DOWN` key pair. The scroll bar
+consumes one notch as one `page` step over its range, and the message window
+consumes the same keys plus `PAGE_UP`/`PAGE_DOWN` for its backlog page; a
+primary-button drag inside the placed track still maps the pointer height onto
+the range. A unit never builds a private event loop or a second input queue.
 
-**Retire when.** The shared input frame grows a wheel axis (or an ADR 0105
-decision places one elsewhere), the scroll bar consumes it, and the path is
-anchored by a test.
+**Anchor.** `bishop_text_ui_consumes_backlog_auto_and_skip` (wheel keys and
+backlog paging); `bishop_rewritten_units_reach_title_frame` (the pointer drag
+into a scroll-offset event).
+
+**Remaining (M2).** The retail key/mouse table is unreadable, so the
+key-to-action mapping is the adapter's declared choice (`SATD-bishop-title-scene`).
 
 ## SATD-bishop-save (closed 2026-12-12)
 
@@ -1134,35 +1139,17 @@ grows that capability or an ADR 0105 decision places it elsewhere.
 schema tag, and a session restored from bytes reaches the same diagnostics as a
 fresh boot.
 
-## SATD-bishop-layout — panels and keyframe animations
+## SATD-bishop-layout — closed (2026-12-12)
 
-**Scope.** [`src/layout.rs`](src/layout.rs): the `.layout` documents and the
-`*_anim_sc.txt` playlists are parsed; the `.layout` parser refuses
-`eyecatch_*.txt` because its grammar is the playlist grammar.
-[`src/image.rs`](src/image.rs) decodes and samples the keyframe family as
-[`image::EyecatchTimeline`](src/image.rs).
-
-**Evidence.** 02.1's census found three text families in `define.bsa`:
-3 `.layout` documents (brace/colon grammar, 149 button objects in total),
-19 `*_anim_sc.txt` playlists (`<layer fps begin end continue count>` with one
-`<frame no layer/>` per frame, 1,470 frames) and 15 `eyecatch_*.txt` documents
-(sparse `<frame no opacity pos/>` keyframes, `fps="29.97"`, no `count`). Two gaps
-remain:
-
-1. A button drawn as a shared layer needs its image's decoded extent, and the
-   `.bsg` sizes live in `Graphics*.bsa`, whose mount is not wired: the panel is
-   parsed and typed, but no layer is published.
-2. The keyframe family's interpolation between `opacity`/`pos` keys is not
-   observed. The family is decoded outside the layout parser
-   ([`image::EyecatchTimeline`](src/image.rs), 15 documents, sparse
-   `opacity`/`pos` keys, channel-specific key sets, `fps` in thousandths) and
-   sampled through the shared `sample_integer_line`; the in-segment curve is a
-   declared mapping, not an observed one. The layout parser keeps refusing the
-   documents because its grammar is the `*_anim_sc.txt` playlist grammar.
-
-**Retire when.** The graphics volumes mount, a panel becomes a layer whose rect
-is its decoded image size, and a licensed run or a decoded evaluator confirms
-or replaces the declared keyframe interpolation.
+**Closure record.** Closed in 07.5: [`src/layout.rs`](src/layout.rs) now publishes
+parsed `.layout` panels (`publish_panel`, decoding mounted `.bsg` base/button
+extents into shared `Visual::Sprite` layers via `publish_image_resource` and
+recording unmounted buttons with their declared `hit_region`) and drives
+`*_anim_sc.txt` playlists through `AnimationPlayer` over the shared
+`FrameSequenceClock` (`tests/layout.rs` and
+`tests/vm.rs::bishop_title_config_panel_and_animation_advance_shared_layers`).
+`eyecatch_*.txt` sparse keyframe interpolation remains sampled through the
+declared `sample_integer_line` mapping (M2 residual note).
 
 ## Changelog
 

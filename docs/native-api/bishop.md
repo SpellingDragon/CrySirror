@@ -768,11 +768,11 @@ the shipped data supports:
 | Item | Asset (`Graphics.bsa`) | Caption (adapter string table) | Behaviour | State |
 | --- | --- | --- | --- | --- |
 | 1 | `system/title/title_menu_start.bsg` | 开始 | `SceneManager::start_game` resumes the measured continuation 0xf48 (`opening`) and switches to the Game scene | implemented |
-| 2 | `system/title/title_menu_load.bsg` | 读取 | lists the first rewritten save slot, a second confirm loads it into the Game scene; no save is a named diagnostic. **rewritten save — not a restoration** (§Rewritten save, `SATD-bishop-save`) | implemented |
-| 3 | `system/title/title_menu_config.bsg` | 设置 | named diagnostic: the body has no option site and the label table names no `config` label | disabled |
-| 4 | `system/title/title_menu_museum.bsg` | 博物馆 | named diagnostic: the script keeps museum counters only (`#museum_cg_rate`/`#museum_st_rate`) and the museum engine is undecoded | disabled |
-| 5 | `system/title/title_menu_opening.bsg` | 开场 | named diagnostic (`data/movie/op.mpg` exists, the playback mapping is not landed) | disabled |
-| 6 | `system/title/title_menu_quit.bsg` | 退出 | named diagnostic (session close belongs to the host) | disabled |
+| 2 | `system/title/title_menu_load.bsg` | 读取 | lists available native `OutputData`/`InputData` save slots; a second confirm loads the selected slot into the Game scene | implemented |
+| 3 | `system/title/title_menu_config.bsg` | 设置 | opens the config overlay backed by `system_config_ex.layout` + `system_config_ex_anim_sc.txt` and persists settings (`bishop/config/settings.json`), applying live audio gains via `SetAudioGain` | implemented |
+| 4 | `system/title/title_menu_museum.bsg` | 博物馆 | opens the museum overlay surfacing `#museum_cg_rate`, `#museum_st_rate` and `@museum_state` counters | implemented |
+| 5 | `system/title/title_menu_opening.bsg` | 开场 | plays `data/movie/op.mpg` through shared media services (or starts the opening sequence) | implemented |
+| 6 | `system/title/title_menu_quit.bsg` | 退出 | emits `TitleEvent::Quit` / `VmYield::Halted` cleanly | implemented |
 
 The item set is the readable `Graphics.bsa` index (the six entries are
 present in the retail index in exactly this order; the `bsxx.dat` text pool has

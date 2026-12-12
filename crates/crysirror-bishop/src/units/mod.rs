@@ -294,6 +294,26 @@ impl Units {
         self.scroll_event
     }
 
+    /// Takes the last scroll-offset event (the message window's backlog
+    /// consumer), so one drag pages once.
+    pub fn take_scroll_event(&mut self) -> Option<i64> {
+        self.scroll_event.take()
+    }
+
+    /// Removes the units' shared layers and resets their pointer state for a
+    /// scene change: the info window disappears, the scroll bar starts
+    /// invisible with no track.
+    pub fn clear_visuals(
+        &mut self,
+        client: ClientId,
+        host: &mut dyn HostServices,
+    ) -> Result<()> {
+        self.info_window.clear(client, host)?;
+        self.scroll_bar = ScrollBar::default();
+        self.scroll_event = None;
+        Ok(())
+    }
+
     pub fn info_text(&self) -> Option<&str> {
         self.info_window.text()
     }
