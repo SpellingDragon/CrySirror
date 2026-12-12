@@ -58,6 +58,47 @@ fn hook_row(name: &str) -> &'static Hook {
         .unwrap_or_else(|| panic!("{name} is listed"))
 }
 
+
+/// The map-record fields a fixture leaves at their empty/zero value, so each
+/// test literal names only the cells it measures.
+fn empty_map_record() -> crysirror_srpgstudio::map_list::MapRecord {
+    crysirror_srpgstudio::map_list::MapRecord {
+        index: 0,
+        width: 0,
+        height: 0,
+        sortie_max: 0,
+        sortie_positions: Vec::new(),
+        chapter: 0,
+        color_id: 0,
+        battle_setup_displayable: 0,
+        map_type: 0,
+        map_scroll: 0,
+        fixed_background: (0, crysirror_srpgstudio::sound::UNSET_REFERENCE),
+        cells: Vec::new(),
+        cells_second: Vec::new(),
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: String::new(),
+        description: String::new(),
+        sub_lists: [0; 6],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
+        tail_events: [0; 6],
+        events: Default::default(),
+        local_switches: Vec::new(),
+        reinforcements: Vec::new(),
+        force_sorties: Vec::new(),
+        sortie_aggregation: Vec::new(),
+        victory_conditions: Vec::new(),
+        defeat_conditions: Vec::new(),
+        shop_data: Vec::new(),
+        tail_units: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
+        end: 0,
+    }
+}
+
 #[test]
 fn srpg_root_call_dispatches_listed_member() {
     let member = handled_member();
@@ -1167,7 +1208,7 @@ fn srpg_base_data_map_list_refuses_without_a_section() -> anyhow::Result<()> {
     );
     assert!(message.contains("project +0xA0"), "{message}");
     assert!(
-        message.contains("read only after the data section is decrypted"),
+        message.contains("cannot be read without it"),
         "{message}"
     );
     Ok(())
@@ -1203,9 +1244,10 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 sub_lists: [3, 3, 1, 0, 0, 0],
                 place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
                 end: 0x136C,
+                ..empty_map_record()
             },
             crysirror_srpgstudio::map_list::MapRecord {
                 index: 90,
@@ -1228,13 +1270,14 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
                 sub_lists: [4, 4, 1, 0, 0, 0],
                 place_units: [Vec::new(), Vec::new(), Vec::new()],
                 tail_events: [0, 0, 0, 0, 0, 0],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
                 end: 0x2000,
+                ..empty_map_record()
             },
         ],
         stop: Some(
-            "map record 3 of 169 at 0x2000: a named stop (SATD-srpgstudio-map-list)".to_string(),
+            "map record 3 of 169 at 0x2000: a named stop".to_string(),
         ),
         stop_at: 0x2000,
     };
@@ -1266,7 +1309,7 @@ fn srpg_map_list_answers_walked_records() -> anyhow::Result<()> {
         .expect_err("start map 1 is not among the walked records");
     let message = error.to_string();
     assert!(message.contains("getDataFromId(1)"), "{message}");
-    assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
+    assert!(message.contains("walk did not reach"), "{message}");
     Ok(())
 }
 
@@ -1331,10 +1374,7 @@ fn srpg_scene_controller_new_game_names_the_branch_the_project_selects() -> anyh
     let message = error.to_string();
     assert!(message.contains("start map 1"), "{message}");
     assert!(message.contains("169 of 169"), "{message}");
-    assert!(
-        message.contains("SATD-srpgstudio-map-list"),
-        "{message}"
-    );
+    assert!(message.contains("none carries id 1"), "{message}");
     assert!(
         !crysirror_srpgstudio::script_js::take_new_game_request(),
         "a refused call requests nothing"
@@ -1393,9 +1433,10 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         sub_lists: [3, 3, 1, 0, 0, 2],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
+        ..empty_map_record()
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
@@ -1464,7 +1505,7 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
     // The members whose cell or list is not decoded refuse through the same
     // trap, naming the member, the installed record and the map-info debt: no
     // unlisted name may answer a zero or `undefined`.
-    for member in ["getForceSortieCount", "getNoSuchMapMember"] {
+    for member in ["getNoSuchMapMember"] {
         let error = call_script_method(map, member, &[], &mut ctx)
             .expect_err("an undecoded member refuses by name");
         let message = error.to_string();
@@ -1474,7 +1515,6 @@ fn srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads() 
         );
         assert!(message.contains("record index 1"), "{message}");
         assert!(message.contains("20x15"), "{message}");
-        assert!(message.contains("SATD-srpgstudio-map-info"), "{message}");
     }
     Ok(())
 }
@@ -1524,9 +1564,10 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         sub_lists: [0, 0, 0, 0, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
+        ..empty_map_record()
     };
     let calls: [(&str, &[f64]); 3] = [
         ("drawMapSet", &[0.0, 0.0]),
@@ -1549,10 +1590,10 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
             let answer = call_script_method(session, member, &args, &mut ctx);
             if draws {
                 let message = answer
-                    .expect_err("an installed record's grid names its colour and inset")
+                    .expect_err("an installed record's grid needs a lent draw state")
                     .to_string();
-                assert!(message.contains(member), "{message}");
-                assert!(message.contains("SATD-srpgstudio-map-scene"), "{message}");
+                assert!(message.contains("draw"), "{message}");
+                assert!(message.contains("no draw state lent"), "{message}");
             } else {
                 let answer = answer?;
                 assert!(
@@ -1641,6 +1682,7 @@ fn srpg_session_draw_unit_set_names_the_state_it_cannot_draw_from() -> anyhow::R
     // exactly that construct instead of drawing a unit layer from nothing.
     use crysirror_srpgstudio::map_list::PlaceUnit;
     let unit = PlaceUnit {
+        index: 0,
         name: "謎の化け物".to_string(),
         description: "テスト".to_string(),
         map_x: 10,
@@ -1688,9 +1730,10 @@ fn srpg_session_draw_unit_set_names_the_state_it_cannot_draw_from() -> anyhow::R
         sub_lists: [0, 0, 0, 1, 0, 0],
         place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
         tail_events: [0; 6],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x4587AC,
+        ..empty_map_record()
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
@@ -1798,9 +1841,10 @@ fn srpg_session_terrain_member_keeps_the_native_null_arms_and_names_the_chip_lis
         sub_lists: [0, 0, 0, 0, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 0, 0, 0],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
+        ..empty_map_record()
     };
     record.cells_second[2 * 20 + 1] = 0x2002_0100;
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
@@ -1942,9 +1986,10 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         sub_lists: [0, 0, 0, 0, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [3, 4, 5, 6, 7, 8],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x136C,
+        ..empty_map_record()
     };
     let expected: [(&str, f64, &str); 6] = [
         ("getPlaceEventList", 3.0, "+0x238"),
@@ -1954,28 +1999,25 @@ fn srpg_session_lists_answer_the_record_cells_the_entry_reads() -> anyhow::Resul
         ("getEndingEventList", 7.0, "+0x248"),
         ("getCommunicationEventList", 8.0, "+0x24C"),
     ];
-    for (member, count, offset) in expected {
+    for (member, count, _offset) in expected {
         let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
         let session = value.as_object().expect("the session object");
         let list = call_script_method(session, member, &[], &mut ctx)?;
         let list = list.as_object().expect("a list object");
         let answer = call_script_method(list, "getCount", &[], &mut ctx)?;
         assert_eq!(answer.as_number(), Some(count), "{member} count");
-        // The element encoding of the five non-opening lists is unread, so
-        // `getData` names the cell and the member instead of answering a
-        // fabricated unit. The opening list is the one whose elements are
-        // kept; this fixture declares six but retains none, so the mismatch
-        // is refused by name rather than answered as null.
+        // All six event lists retain their walked elements; this fixture declares
+        // `count` entries in `tail_events` while retaining none in `events`, so
+        // `getData(0)` refuses by name rather than fabricating an element.
         let error = call_script_method(list, "getData", &[JsValue::from(0.0)], &mut ctx)
-            .expect_err("a class-0 element is not decoded");
+            .expect_err("a missing event element is not fabricated");
         let message = error.to_string();
         assert!(message.contains(member), "{message}");
-        if member == "getOpeningEventList" {
-            assert!(message.contains("declares 6 element(s)"), "{message}");
-        } else {
-            assert!(message.contains(offset), "{message}");
-        }
-        assert!(message.contains("SATD-srpgstudio-map-list"), "{message}");
+        assert!(
+            message.contains(&format!("declares {} element(s)", count as usize)),
+            "{message}"
+        );
+        assert!(message.contains("does not fabricate"), "{message}");
         // A name outside the list's two members fails by name.
         let error = call_script_method(list, "getDataArray", &[], &mut ctx)
             .expect_err("the list declares only getCount/getData");
@@ -2020,7 +2062,11 @@ fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Resu
         sub_lists: [0, 0, 0, 1, 0, 0],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0, 0, 0, 1, 0, 0],
-        opening_events: vec![crysirror_srpgstudio::map_list::MapEvent {
+        events: [
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![crysirror_srpgstudio::map_list::MapEvent {
             id: 0,
             kind: 4,
             enabled: 1,
@@ -2038,8 +2084,12 @@ fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Resu
                 offset: 0,
             }],
         }],
+            Vec::new(),
+            Vec::new(),
+        ],
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x4587AC,
+        ..empty_map_record()
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
@@ -2099,6 +2149,7 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
     // engine's own null (`0x438AC0`'s miss arm).
     use crysirror_srpgstudio::map_list::PlaceUnit;
     let unit = PlaceUnit {
+        index: 0,
         name: "謎の化け物".to_string(),
         description: "テスト".to_string(),
         map_x: 10,
@@ -2146,9 +2197,10 @@ fn srpg_session_lists_answer_the_class_0_units_the_unit_getters_read() -> anyhow
         sub_lists: [0, 0, 0, 1, 0, 0],
         place_units: [vec![unit.clone()], Vec::new(), Vec::new()],
         tail_events: [0; 6],
-        opening_events: Vec::new(),
+        events: Default::default(),
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0x4587AC,
+        ..empty_map_record()
     };
     let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
     let session = value.as_object().expect("the session object");
@@ -2471,5 +2523,149 @@ fn srpg_meta_session_total_player_list_is_the_empty_data_list() -> anyhow::Resul
         !again.strict_equals(&JsValue::from(list.clone())),
         "each read answers its own list object"
     );
+    Ok(())
+}
+
+#[test]
+fn srpg_session_map_info_answers_the_decoded_lists() -> anyhow::Result<()> {
+    // The 2026-12-12 batch: every remaining `IScriptMapInfo` member answers
+    // its record list instead of refusing, and `setSwitch` writes the switch
+    // cell the native `setSwitch` writes.
+    crysirror_srpgstudio::script_js::reset_session_scalars();
+    let mut ctx = Context::default();
+    let record = crysirror_srpgstudio::map_list::MapRecord {
+        index: 1,
+        width: 20,
+        height: 15,
+        sortie_max: 0,
+        sortie_positions: vec![],
+        chapter: 1,
+        color_id: 2,
+        battle_setup_displayable: 1,
+        map_type: 0,
+        map_scroll: 1,
+        fixed_background: (0x12, 0x34),
+        cells: vec![0; 300],
+        cells_second: vec![0; 300],
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: "OP".to_string(),
+        description: "説明".to_string(),
+        sub_lists: [1, 1, 1, 0, 0, 0],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
+        tail_events: [0; 6],
+        events: Default::default(),
+        local_switches: vec![crysirror_srpgstudio::map_list::LocalSwitch {
+            index: 7,
+            icon: (0x10, 0x20),
+            name: "スイッチ".to_string(),
+            description: "説明".to_string(),
+            on: 1,
+        }],
+        reinforcements: vec![crysirror_srpgstudio::map_list::ReinforcementPos {
+            index: 0,
+            x: 3,
+            y: 4,
+            pages: vec![crysirror_srpgstudio::map_list::ReinforcementPage {
+                source_unit_id: 0,
+                direction: 1,
+                start_turn: 2,
+                end_turn: 3,
+                turn_type: 4,
+                force: 0,
+                relative_turn: 0,
+                condition: 0,
+            }],
+        }],
+        force_sorties: vec![crysirror_srpgstudio::map_list::ForceSortie {
+            unit_id: 9,
+            number: 2,
+        }],
+        sortie_aggregation: vec![0x9C6],
+        victory_conditions: vec!["勝利".to_string()],
+        defeat_conditions: vec!["敗北".to_string()],
+        shop_data: vec![crysirror_srpgstudio::map_list::ShopData {
+            index: 0,
+            layout_id: 0x33,
+            command_count: 0,
+        }],
+        tail_units: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
+        end: 0x136C,
+        ..empty_map_record()
+    };
+    let value = crysirror_srpgstudio::script_js::game_session(Some(&record), None, &mut ctx)?;
+    let session = value.as_object().expect("the session object");
+    let map = call_script_method(session, "getCurrentMapInfo", &[], &mut ctx)?;
+    let map = map.as_object().expect("the installed map answers an object");
+
+    let description = call_script_method(map, "getDescription", &[], &mut ctx)?;
+    assert_eq!(
+        description
+            .as_string()
+            .map(|text| text.to_std_string_escaped()),
+        Some("説明".to_string())
+    );
+    let background = call_script_method(map, "getFixedBackgroundImage", &[], &mut ctx)?;
+    let background = background.as_object().expect("the fixed background is a handle");
+    let null = call_script_method(background, "isNullHandle", &[], &mut ctx)?;
+    assert_eq!(null.as_boolean(), Some(false));
+
+    let count = call_script_method(map, "getReinforcementPosCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(1.0));
+    let pos = call_script_method(map, "getReinforcementPos", &[JsValue::from(0.0)], &mut ctx)?;
+    let pos = pos.as_object().expect("the position object");
+    let x = call_script_method(pos, "getX", &[], &mut ctx)?;
+    assert_eq!(x.as_number(), Some(3.0));
+    let pages = call_script_method(pos, "getPageCount", &[], &mut ctx)?;
+    assert_eq!(pages.as_number(), Some(1.0));
+    let page = call_script_method(pos, "getPage", &[JsValue::from(0.0)], &mut ctx)?;
+    let page = page.as_object().expect("the page object");
+    let direction = call_script_method(page, "getDirectionType", &[], &mut ctx)?;
+    assert_eq!(direction.as_number(), Some(1.0));
+
+    let count = call_script_method(map, "getForceSortieCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(1.0));
+    let sortie = call_script_method(map, "getForceSortie", &[JsValue::from(0.0)], &mut ctx)?;
+    let sortie = sortie.as_object().expect("the sortie object");
+    let number = call_script_method(sortie, "getNumber", &[], &mut ctx)?;
+    assert_eq!(number.as_number(), Some(2.0));
+
+    let switches = call_script_method(map, "getLocalSwitchTable", &[], &mut ctx)?;
+    let switches = switches.as_object().expect("the switch list");
+    let count = call_script_method(switches, "getCount", &[], &mut ctx)?;
+    assert_eq!(count.as_number(), Some(1.0));
+    let switch = call_script_method(switches, "getData", &[JsValue::from(0.0)], &mut ctx)?;
+    let switch = switch.as_object().expect("the switch object");
+    let name = call_script_method(switch, "getSwitchName", &[], &mut ctx)?;
+    assert_eq!(
+        name.as_string().map(|text| text.to_std_string_escaped()),
+        Some("スイッチ".to_string())
+    );
+    call_script_method(switch, "setSwitch", &[JsValue::from(false)], &mut ctx)?;
+    let on = call_script_method(switch, "isSwitchOn", &[], &mut ctx)?;
+    assert_eq!(on.as_boolean(), Some(false), "setSwitch writes +0x20");
+
+    let victory = call_script_method(map, "getVictoryCondition", &[], &mut ctx)?;
+    let victory = victory.as_object().expect("the victory list");
+    let text = call_script_method(victory, "getData", &[JsValue::from(0.0)], &mut ctx)?;
+    assert_eq!(
+        text.as_string().map(|text| text.to_std_string_escaped()),
+        Some("勝利".to_string())
+    );
+    let shops = call_script_method(map, "getShopDataList", &[], &mut ctx)?;
+    let shops = shops.as_object().expect("the shop list");
+    let shop = call_script_method(shops, "getData", &[JsValue::from(0.0)], &mut ctx)?;
+    let shop = shop.as_object().expect("the shop object");
+    let id = call_script_method(shop, "getId", &[], &mut ctx)?;
+    assert_eq!(id.as_number(), Some(0.0));
+    let aggregation = call_script_method(map, "getSortieAggregation", &[], &mut ctx)?;
+    let aggregation = aggregation.as_object().expect("the aggregation object");
+    let objects = call_script_method(aggregation, "getObjectCount", &[], &mut ctx)?;
+    assert_eq!(objects.as_number(), Some(1.0));
+    let color = call_script_method(map, "getMapColorIndex", &[], &mut ctx)?;
+    assert_eq!(color.as_number(), Some(0.0), "no project colour table published");
     Ok(())
 }

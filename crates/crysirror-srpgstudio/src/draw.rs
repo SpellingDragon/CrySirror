@@ -523,6 +523,61 @@ impl DrawState {
         Ok(plan)
     }
 
+    /// Push the cell-boundary grid `0x43DDD0` draws: one line per visible
+    /// column and row, tinted with the call's colour/alpha.
+    ///
+    /// The native line slot draws `0x43DEF3`/`0x43DF4D`; a shared-draw frame
+    /// has no line primitive, so each boundary is one `fillRange`-shaped solid
+    /// range one pixel wide. The origin is the native battle-setup scroll
+    /// (`session+0x258`/`+0x25C`, zero on this entry) and the extent is the
+    /// visible map, `min(screen / cell, record size)`. A missing cell size is
+    /// named, not silently skipped.
+    pub fn draw_map_grid(
+        &mut self,
+        record: &crate::map_list::MapRecord,
+        color: Color,
+    ) -> Result<usize> {
+        let [cell_w, cell_h] = self.map_chip_size;
+        if cell_w == 0 || cell_h == 0 {
+            bail!(
+                "srpgstudio draw: the map cell size (session+0xF08/+0xF0C, project \
+                 +0x708/+0x70C) is not installed, so drawMapGrid has no cell boundary"
+            );
+        }
+        let columns = (self.screen[0] / cell_w).min(record.width);
+        let rows = (self.screen[1] / cell_h).min(record.height);
+        let width = columns * cell_w;
+        let height = rows * cell_h;
+        let mut lines = 0;
+        for column in 0..=columns {
+            let x = (column * cell_w) as i32;
+            self.ops.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x,
+                    y: 0,
+                    width: 1,
+                    height,
+                },
+                color: color.clone(),
+            }));
+            lines += 1;
+        }
+        for row in 0..=rows {
+            let y = (row * cell_h) as i32;
+            self.ops.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x: 0,
+                    y,
+                    width,
+                    height: 1,
+                },
+                color: color.clone(),
+            }));
+            lines += 1;
+        }
+        Ok(lines)
+    }
+
     /// Plan and push the unit chips of the installed map record the way
     /// `0x404190` draws them, resolving each unit's class through `graphics`.
     ///
@@ -1643,6 +1698,13 @@ fn fill_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
     with_state(|state| state.push(Op::Fill(Fill { bounds, color })))
         .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
     Ok(JsValue::undefined())
+}
+
+/// The two `drawMapGrid` arguments as the line colour (`0x43DDD0` pops the
+/// device's colour/alpha pair): the word and the alpha beside it.
+pub fn map_grid_color(args: &[JsValue], ctx: &mut Context) -> Result<Color> {
+    color_arg(args, 0, "game session.drawMapGrid", ctx)
+        .map_err(|error| anyhow::anyhow!("{error}"))
 }
 
 /// `createCacheGraphics(width, height)`.

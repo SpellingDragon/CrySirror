@@ -2025,12 +2025,10 @@ same set and names the lookup when the id is not in it.
 
 ### What stays open
 
-- The class-`0` placement record `0x475940` and the six lists it reads; with it
-  the 169-record walk completes and `getMapList` can answer real records.
 - The class-`0` record's own sub-grammars (`0x9C6` item/skill lists, `0x1F4`,
-  `0x194`, `0x2710`, `0xD3`, `0x9CC`).
-- The two lazy record tables `0x480260`/`0x480370` and `0x45C040`'s seven
-  pointers; the rest-scene branch (`+0x56FA8` = 2).
+  `0x194`, `0x2710`, `0xD3`, `0x9CC`) beyond the cells the map walk keeps.
+- The rest-scene branch (`+0x56FA8` = 2) and `getSceneBackgroundImage`'s scene
+  table; the map/list/map-info cells are decoded (2026-12-12).
 
 ## The map record's tail: `0x47FEDC` and the record classes it calls (2026-12-08)
 
@@ -2624,7 +2622,7 @@ The tables that stop the BATTLESETUP first frame, named:
 
 | Table | Evidence | Members the frame reads |
 | --- | --- | --- |
-| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the wrapper is `0x4DEFF8`, the record's `+0x30C` cache `0x480260` builds | answered: `getId` `+8`, `getName` `+0x18`, `getMapName` `+0x28C`, `getMapWidth`/`getMapHeight` `+0x20`/`+0x24`, `getChapterNumber` `+0x2C`, `getSortieMaxCount` `+0x28`, `getSortiePosX`/`getSortiePosY` the `+0x30` pairs, `getMapType` `+0x1C4`, `isBattleSetupScreenDisplayable` `+0x1C0`, `isMapScroll` `+0x1C8`; still named: `custom`, `getForceSortieCount`, `getShopDataList`, `getLocalSwitchTable`, `getDescription` and the rest (`SATD-srpgstudio-map-info`) |
+| The map object's script interface (`IScriptMapInfo` over the `0x320`-byte class-`0x190` record, vtable `0x4E1350`) | record class `0x190` factory case `0x48D7D7`; the wrapper is `0x4DEFF8`, the record's `+0x30C` cache `0x480260` builds | answered: `getId` `+8`, `getName` `+0x18`, `getMapName` `+0x28C`, `getMapWidth`/`getMapHeight` `+0x20`/`+0x24`, `getChapterNumber` `+0x2C`, `getSortieMaxCount` `+0x28`, `getSortiePosX`/`getSortiePosY` the `+0x30` pairs, `getMapType` `+0x1C4`, `isBattleSetupScreenDisplayable` `+0x1C0`, `isMapScroll` `+0x1C8`; the list/member batch of 2026-12-12 also answers `custom`, `getDescription`, `getIconResourceHandle`, `getFixedBackgroundImage`, the reinforcement positions and pages, the forced sorties, the sortie aggregation, the local-switch table, the victory/defeat condition lists, the shop-data list, `getListFromUnitGroup` and `getMapColorIndex` from the decoded record cells and the project `+0xAC` table |
 | The session's unit and player tables | the session object `0x426660` (interface built at `0x409F3F`); the record loader behind its members is unread | `joinGuestUnit`, `getOpeningEventList`, `setStartEndType`, `PlayerList`/`SortieSetting` |
 | The map chip graphics and the map layer's drawing | `MapLayer.drawMapLayer` `:192`/`:194`, `drawUnitLayer` `:215`; the session handlers are unread | the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`, walked and discarded) and the chip graphics set the pool carries |
 
@@ -2761,7 +2759,7 @@ The tables in front of a drawn frame, named:
 
 | Table | Evidence | Members the entry/frame reads |
 | --- | --- | --- |
-| The map object's script interface (`IScriptMapInfo`) | record class `0x190`, ctor `0x47F270`, vtable `0x4E1350`, wrapper `0x4DEFF8` (the `+0x30C` cache `0x480260` builds) | answered from record cells: `getMapWidth`/`getMapHeight`, `getId`, `getName`, `getMapName`, `getChapterNumber`, `getSortieMaxCount`, `getSortiePosX`/`getSortiePosY`, `getMapType`, `isBattleSetupScreenDisplayable`, `isMapScroll`; still named: `custom`, `getForceSortieCount`, `getShopDataList`, `getLocalSwitchTable` (`SATD-srpgstudio-map-info`) |
+| The map object's script interface (`IScriptMapInfo`) | record class `0x190`, ctor `0x47F270`, vtable `0x4E1350`, wrapper `0x4DEFF8` (the `+0x30C` cache `0x480260` builds) | answered from record cells: `getMapWidth`/`getMapHeight`, `getId`, `getName`, `getMapName`, `getChapterNumber`, `getSortieMaxCount`, `getSortiePosX`/`getSortiePosY`, `getMapType`, `isBattleSetupScreenDisplayable`, `isMapScroll`, and (2026-12-12) `custom`, `getDescription`, `getIconResourceHandle`, `getFixedBackgroundImage`, the reinforcement/forced-sortie/switch/shop/condition/aggregation lists and `getListFromUnitGroup` |
 | The map chip draw path | `session.drawMapSet` (`0x43DDC0` → `0x403FC0` → `0x4062D0`), `drawMapGrid` (`0x43DDD0`, the cell grid through the device's line slot) and `drawUnitSet` (`0x43DF90` → `0x404190`, the unit chips); the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`) are walked and discarded, and the chip asset set lives in the pool | the layer's scroll origin, the chip index per cell, the chip graphics |
 | The session's unit/player tables | the session interface built at `0x409F3F` | `setStartEndType`, `setMapBoundaryValue`, `getOpeningEventList`, `joinGuestUnit`, `PlayerList`/`SortieSetting` behind `FilterControl` |
 | The screen effect's drawing | `setEffectAllRange(true)` → alpha 255 / range `ALL`; the drawing sits in `0x426810` | the effect colour, its range, the per-frame fill |

@@ -1378,9 +1378,7 @@ impl SrpgVm {
             Some(record) => record,
             None => bail!(
                 "srpgstudio: SceneController.newGame prepares start map {start_map}, but the \
-                 project map list carries no record with that +8 index; the install cannot run \
-                 ({})",
-                crate::map_list::SATD_MAP_LIST
+                 project map list carries no record with that +8 index; the install cannot run"
             ),
         };
         log::info!(
@@ -1410,8 +1408,9 @@ impl SrpgVm {
     /// The native start is the map event checker's move
     /// (`EventChecker.moveEventChecker` → `event.startEvent()` →
     /// `0x46EF50(0x0A, command)`), and the map event records it walks are not
-    /// decoded (the map list retains their counts only,
-    /// `SATD-srpgstudio-map-list`); the opening flow that would run them sits
+    /// decoded (the map list keeps their elements; the event machine's command
+    /// classes are `SATD-srpgstudio-event-command-body`); the opening flow that
+    /// would run them sits
     /// behind the battle-setup entry. The port therefore starts the page it
     /// addressed at boot once that entry returns, which is where the native
     /// flow starts it (the entry's moves, one frame later than the port — the

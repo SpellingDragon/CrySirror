@@ -948,6 +948,26 @@ impl FileSystem for Clock {
     }
 }
 
+struct EmptyStorage;
+impl crysirror_core::service::ClientStorage for EmptyStorage {
+    fn read(&self, _path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        Err(crysirror_core::Error::NotFound)
+    }
+    fn write_atomic(&self, _path: &VfsPath, _data: &[u8]) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::ReadOnly)
+    }
+    fn remove(&self, _path: &VfsPath) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::ReadOnly)
+    }
+    fn list(
+        &self,
+        _mount: crysirror_core::path::Mount,
+        _dir: &str,
+    ) -> crysirror_core::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
 impl HostServices for Clock {
     fn submit(
         &mut self,
@@ -965,6 +985,12 @@ impl HostServices for Clock {
         _client: ClientId,
     ) -> crysirror_core::Result<std::sync::Arc<dyn FontLibrary>> {
         Ok(std::sync::Arc::new(AnyFace))
+    }
+    fn storage(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<std::sync::Arc<dyn crysirror_core::service::ClientStorage>> {
+        Ok(std::sync::Arc::new(EmptyStorage))
     }
 }
 

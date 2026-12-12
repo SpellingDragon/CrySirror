@@ -729,6 +729,31 @@ impl HostServices for RetailVmHost {
             opaque,
         })
     }
+    fn storage(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<Arc<dyn crysirror_core::service::ClientStorage>> {
+        struct EmptyStorage;
+        impl crysirror_core::service::ClientStorage for EmptyStorage {
+            fn read(&self, _path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(crysirror_core::Error::NotFound)
+            }
+            fn write_atomic(&self, _path: &VfsPath, _data: &[u8]) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::ReadOnly)
+            }
+            fn remove(&self, _path: &VfsPath) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::ReadOnly)
+            }
+            fn list(
+                &self,
+                _mount: crysirror_core::path::Mount,
+                _dir: &str,
+            ) -> crysirror_core::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+        Ok(Arc::new(EmptyStorage))
+    }
 }
 
 fn empty_input() -> InputFrame {

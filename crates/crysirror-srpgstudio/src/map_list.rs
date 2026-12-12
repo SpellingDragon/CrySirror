@@ -113,15 +113,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::event::DataSection;
 
-/// Debt id: the map record classes whose *bodies* this port prices but does
-/// not retain (the list itself, every record and every class, walks complete).
-pub const SATD_MAP_LIST: &str = "SATD-srpgstudio-map-list";
-
-/// Debt id: the `IScriptMapData` members whose cells or lists this port has
-/// not decoded (the wrapper `0x4DEFF8`; see `script_js::MAP_INFO_ANSWERED` for
-/// the members that answer from the record).
-pub const SATD_MAP_INFO: &str = "SATD-srpgstudio-map-info";
-
 /// Debt id: the `IScriptReferenceList` element resolution behind
 /// `IScriptUnit.getSkillReferenceList` — the class-4 (skill) data record and
 /// the `+0x1A8` script object its `getTypeData` answers.
@@ -168,6 +159,12 @@ const MAX_REGIONS: u32 = ((0x1E0 - 0x30) / 8) as u32;
 const MAX_CELLS: u32 = 1 << 24;
 /// Upper bound on the counted blobs the record classes carry.
 const MAX_BLOB: u32 = 1 << 20;
+/// The fewest bytes one class-`0` placement record can consume at this copy's
+/// tag: every fixed field and list count the loader reads, with two empty
+/// texts (`0x475940`). A list whose `count * this` exceeds the bytes left is
+/// refused before any record walk, which keeps the structural scans (the
+/// class-list pair search) from allocating on a random count.
+const MIN_PLACE_RECORD: usize = 0x1A0;
 /// The loader's fixed `0x38`-byte music-handle block (`+0x1E8..+0x220`).
 #[cfg(test)]
 const TRANSFORM_BYTES: usize = 0x38;
@@ -244,6 +241,10 @@ const SUB_LIST_CLASSES: [u32; 6] = [
 /// tail lists at `+0x22C`/`+0x234`, which no session member answers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaceUnit {
+    /// `+8`: the list index `0x48F191` writes, which `0x436200` compares when
+    /// a reinforcement page's `getSourceUnit` resolves its unit id in the
+    /// map's `+0x254` list.
+    pub index: u32,
     /// `+0x40`: the text `getName` (`0x42BBB0`) answers.
     pub name: String,
     /// `+0x44`: the text `getDescription` (`0x42BBD0`) answers.
@@ -293,7 +294,7 @@ pub struct PlaceUnit {
     /// loader zeroes the *runtime* pointers (`0x475FDF..0x476005`, twenty
     /// words) and never resolves these ids, so the port keeps the ids as words
     /// and `getItem` answers the null pointers that load produced
-    /// (`SATD-srpgstudio-battle-setup`).
+    /// (`SATD-srpgstudio-event-params`).
     pub item_ids: [u32; 20],
     /// `+0xC..+0x34`: the eleven parameter words the `0x483A10` loader reads
     /// into the record (`0x2C` bytes at tag `>= 0x418`, `0x28` below it). The
@@ -326,6 +327,126 @@ pub struct PlaceUnit {
     /// port does not evaluate record text (see `script_js::session_unit`), so
     /// this copy's place units keep the raw text for the refusal to name.
     pub custom_script: String,
+}
+
+/// One class-`0x192` record of the map's `+0x250` list: an
+/// `IScriptReinforcementPos` (typelib type 62).
+///
+/// The loader `0x482730` reads `+0xC`/`+0x10` and a class-`0x193` list at
+/// `+0x14`. The wrapper's page count (`0x43F620`) counts this list's nodes and
+/// its getters (`0x43F5A0`'s `0x430EC0`/`0x431860`) answer `+0xC`/`+0x10`; the
+/// cache builder `0x480370` stores the wrapper at `+0x18` and one page wrapper
+/// per `0x193` node at `node+0x30`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReinforcementPos {
+    /// `+8`: the list index the wrapper answers for, which the page getter
+    /// uses to re-read the installed record.
+    pub index: u32,
+    /// `+0xC`: `IScriptReinforcementPos.getX`.
+    pub x: u32,
+    /// `+0x10`: `getY`.
+    pub y: u32,
+    /// The `0x193` pages at `+0x14`.
+    pub pages: Vec<ReinforcementPage>,
+}
+
+/// One class-`0x193` page of a [`ReinforcementPos`]: the
+/// `IScriptReinforcementPage` fields (`0x4827A0`'s reads and the vtable
+/// `0x4DFD90` getters).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReinforcementPage {
+    /// `+0xC`: `getSourceUnit`'s unit id (`0x436200` resolves it in the map's
+    /// `+0x254` unit list).
+    pub source_unit_id: u32,
+    /// `+0x10`: `getDirectionType` (`0x436190`, `4` when the cell is `4`).
+    pub direction: u32,
+    /// `+0x14`: `getStartTurn` (`0x431880`).
+    pub start_turn: u32,
+    /// `+0x18`: `getEndTurn` (`0x4318A0`).
+    pub end_turn: u32,
+    /// `+0x1C`: `getTurnType` (`0x435680`).
+    pub turn_type: u32,
+    /// `+0x20` at tag `>= 0x446`, else `0`: `isForce` tests it (`0x436270`).
+    pub force: u32,
+    /// `+0x24`: `isRelativeTurn` tests it (`0x430EE0`).
+    pub relative_turn: u32,
+    /// `+0x28`: the gate `isCondition` (`0x4361C0`) evaluates through
+    /// `0x4127C0`; the `0x48A800` block behind it is priced but not retained
+    /// (the evaluator is the event layer's debt, `SATD-srpgstudio-event-params`).
+    pub condition: u32,
+}
+
+/// One class-`0x197` element of the map's `+0x27C` list: an
+/// `IScriptForceSortie` (typelib type 64).
+///
+/// The loader `0x47D3C0` reads `+0xC`/`+0x10`; the cache builder `0x480770`
+/// stores the wrapper at `+0x14`, and `0x436290`/`0x4362A0` answer `GetUnit`
+/// (the `+0xC` id resolved in the session's player list) and `getNumber`
+/// (`+0x10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceSortie {
+    /// `+0xC`: the unit id `getUnit` resolves.
+    pub unit_id: u32,
+    /// `+0x10`: `getNumber`.
+    pub number: u32,
+}
+
+/// One class-`0xCE` element of the map's `+0x260` list: the
+/// `IScriptSwitchTable` records (`0x482690`, vtable `0x4DE614`).
+///
+/// The getters read `node+8` (id), `+0x10`/`+0x14` (the picture pair),
+/// `+0x18`/`+0x1C` (name/description) and `+0x20` (the switch state, the only
+/// cell `setSwitch` writes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalSwitch {
+    /// `+8`: `getSwitchId`.
+    pub index: u32,
+    /// `+0x10`/`+0x14`: `getSwitchResourceHandle`'s pair.
+    pub icon: (u32, u32),
+    /// `+0x18`: `getSwitchName`.
+    pub name: String,
+    /// `+0x1C`: `getSwitchDescription`.
+    pub description: String,
+    /// `+0x20` at load: the state `isSwitchOn` reads and `setSwitch` rewrites.
+    pub on: u32,
+}
+
+/// One class-`0xD6` element of the map's `+0x288` list, wrapped by the generic
+/// data list `getShopDataList` answers.
+///
+/// The loader `0x47DAF0` reads one word `+0xC` and, at tag `>= 0x462`, a
+/// `0x195` list; the cache builder `0x480370` stores a shop-data wrapper at
+/// `node+0x1C` (`0x4DE030`), whose `getId` is `node+8` and whose other members
+/// resolve the project shop table `+0x6D4` (not decoded,
+/// `SATD-srpgstudio-base-data-lists`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShopData {
+    /// `+8`: the list index `getId` answers.
+    pub index: u32,
+    /// `+0xC`: the shop layout id the name lookup keys on.
+    pub layout_id: u32,
+    /// The `0x195` list at `+0x10` (count only).
+    pub command_count: u32,
+}
+
+/// One class-`0x385` record of project `+0xAC`: the map-colour table
+/// `getMapColorIndex` (`0x43EF40`) searches.
+///
+/// The loader `0x480F90` reads `+0x10` (one word), two bytes at `+0x14` and a
+/// text at `+0xC`; the getter compares the node's list index (`+8`) with the
+/// map record's `+0x1E0` and answers the byte at `+0x15`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapColorRecord {
+    /// `+8`: the list index the map record's `+0x1E0` matches.
+    pub index: u32,
+    /// `+0x10`: the record's one word.
+    pub value: u32,
+    /// `+0x14`: the first byte of the pair.
+    pub flag: u8,
+    /// `+0x15`: the colour index `getMapColorIndex` answers.
+    pub color_index: u8,
+    /// `+0xC`: the record's text.
+    pub name: String,
 }
 
 /// One class-`0x1F4` element of a map record's tail event lists, as the
@@ -414,6 +535,9 @@ pub struct MapRecord {
     pub sortie_positions: Vec<(u32, u32)>,
     /// `+0x2C`; `getChapterNumber` (`0x42F6F0`).
     pub chapter: u32,
+    /// `+0x1E0`: the map-colour id `getMapColorIndex` (`0x43EF40`) matches
+    /// against the project `+0xAC` list's node index.
+    pub color_id: u32,
     /// `+0x1C0`; `isBattleSetupScreenDisplayable` (`0x43F820`) answers
     /// `+0x1C0 != 0`.
     pub battle_setup_displayable: u32,
@@ -421,6 +545,9 @@ pub struct MapRecord {
     pub map_type: u32,
     /// `+0x1C8`; `isMapScroll` (`0x43F840`) answers `+0x1C8 != 0`.
     pub map_scroll: u32,
+    /// `+0x1D8`/`+0x1DC`: the graphics pair `getFixedBackgroundImage`
+    /// (`0x43EFA0`) turns into a picture; `(0, 0x20000)` is the native null.
+    pub fixed_background: (u32, u32),
     /// The first `width*height*4` array (`+0x220`). The loader copies the bytes
     /// straight into a fresh array (`0x47FC32..0x47FCBE`), so this is the
     /// stream's own `width*height` `u32`s in row-major order. **The per-cell
@@ -476,13 +603,32 @@ pub struct MapRecord {
     /// (`0x43D4F0`), `getEndingEventList` (`0x43D530`) and
     /// `getCommunicationEventList` (`0x43D570`).
     pub tail_events: [u32; 6],
-    /// The elements of the opening-event list (`+0x244`, `tail_events[3]`),
-    /// kept cell by cell for the battle-setup entry's
-    /// `session.getOpeningEventList().getData(i)`.
-    ///
-    /// The other five lists keep their counts only: no measured caller walks
-    /// their elements yet, so they stay priced-and-discarded (`SATD_MAP_LIST`).
-    pub opening_events: Vec<MapEvent>,
+    /// The elements of the six event lists, in `tail_events` order. Every list
+    /// is retained cell by cell: the six `IScriptGameSession` members answer
+    /// their `getData(i)` from here, and the battle-setup entry's
+    /// `EventChecker` walks the opening list (`+0x244`, index 3).
+    pub events: [Vec<MapEvent>; 6],
+    /// The class-`0xCE` elements of `+0x260`: the `getLocalSwitchTable`
+    /// records (`IScriptSwitchTable`, vtable `0x4DE614`).
+    pub local_switches: Vec<LocalSwitch>,
+    /// The class-`0x192` elements of `+0x250`: the reinforcement positions
+    /// `getReinforcementPosCount`/`getReinforcementPos` answer.
+    pub reinforcements: Vec<ReinforcementPos>,
+    /// The class-`0x197` elements of `+0x27C`: the forced-sortie records
+    /// `getForceSortieCount`/`getForceSortie` answer.
+    pub force_sorties: Vec<ForceSortie>,
+    /// The class-`0x9C6` ids of `+0x2A0`: the objects
+    /// `getSortieAggregation().getObjectCount()` counts.
+    pub sortie_aggregation: Vec<u32>,
+    /// The class-`0x196` texts of `+0x280`: `getVictoryCondition`.
+    pub victory_conditions: Vec<String>,
+    /// The class-`0x196` texts of `+0x284`: `getDefeatCondition`.
+    pub defeat_conditions: Vec<String>,
+    /// The class-`0xD6` elements of `+0x288`: the `getShopDataList` records.
+    pub shop_data: Vec<ShopData>,
+    /// The four class-0 unit lists outside `sub_lists`, in `getListFromUnitGroup`
+    /// order: `+0x22C` (2), `+0x234` (4), `+0x298` (7) and `+0x254` (5).
+    pub tail_units: [Vec<PlaceUnit>; 4],
     /// The seven `(first, reference)` music handles at `+0x1E8..+0x220`
     /// (`PlayerTurn`, `EnemyTurn`, `AllyTurn`, `PlayerBattle`, `EnemyBattle`,
     /// `AllyBattle`, `BattleSetup`).
@@ -520,10 +666,7 @@ impl MapRecord {
     /// The elements of the list one `IScriptGameSession` member answers, for the
     /// three class-0 unit lists.
     ///
-    /// `None` for the event lists: their class-`0x1F4` elements are kept only
-    /// for `getOpeningEventList` ([`Self::script_list_events`]); the other five
-    /// stay priced and discarded (`SATD_MAP_LIST`), so a caller never walks a
-    /// fabricated list.
+    /// `None` for the event lists ([`Self::script_list_events`]).
     pub fn script_list_units(&self, member: &str) -> Option<&[PlaceUnit]> {
         let slot = match member {
             "getEnemyList" => 0,
@@ -534,15 +677,55 @@ impl MapRecord {
         Some(&self.place_units[slot])
     }
 
-    /// The elements of the opening-event list (`+0x244`), the one class-`0x1F4`
-    /// list whose elements this port retains.
+    /// The elements of the six event lists (`+0x238`..`+0x24C`), in the member
+    /// order [`Self::script_list_count`] records.
     ///
     /// `getOpeningEventList` (`0x43D4F0`) is the member the battle-setup
     /// entry's `EventChecker.enterEventChecker` walks
-    /// (`utility\utility-event.js`), so its elements are addressable; the other
-    /// five lists answer `None` and keep their named refusal.
+    /// (`utility\utility-event.js`); the other five answer the same shape so a
+    /// later scene can walk them without a fabricated list.
     pub fn script_list_events(&self, member: &str) -> Option<&[MapEvent]> {
-        (member == "getOpeningEventList").then_some(self.opening_events.as_slice())
+        let slot = match member {
+            "getPlaceEventList" => 0,
+            "getAutoEventList" => 1,
+            "getTalkEventList" => 2,
+            "getOpeningEventList" => 3,
+            "getEndingEventList" => 4,
+            "getCommunicationEventList" => 5,
+            _ => return None,
+        };
+        Some(&self.events[slot])
+    }
+
+    /// The class-0 unit list `getListFromUnitGroup` answers for `group`
+    /// (`0x43FA70`'s switch).
+    ///
+    /// Groups `1..=7` are record cells; group `0` and every group above `8`
+    /// answer `None` because their source is the base-data unit list
+    /// `[0x503270]+0x1F8`, which this record does not own. Group `8` reads the
+    /// session's own `+0x22C` list and is also outside the record.
+    pub fn unit_group(&self, group: u32) -> Option<&[PlaceUnit]> {
+        match group {
+            1 => Some(&self.place_units[0]),
+            2 => Some(&self.tail_units[0]),
+            3 => Some(&self.place_units[1]),
+            4 => Some(&self.tail_units[1]),
+            5 => Some(&self.tail_units[3]),
+            6 => Some(&self.place_units[2]),
+            7 => Some(&self.tail_units[2]),
+            _ => None,
+        }
+    }
+
+    /// The map-colour index `getMapColorIndex` (`0x43EF40`) answers from the
+    /// project `+0xAC` list: the record whose list index is `+0x1E0`, its byte
+    /// `+0x15`; `0` when no record matches (the native out-parameter's initial
+    /// value).
+    pub fn map_color_index(&self, colors: &[MapColorRecord]) -> u32 {
+        colors
+            .iter()
+            .find(|record| record.index == self.color_id)
+            .map_or(0, |record| u32::from(record.color_index))
     }
 
     /// One cell of the `+0x220` array as the layer blitter reads it
@@ -753,6 +936,9 @@ pub struct ProjectEvents {
     /// The class-`0x385` list's record count; `None` below the `0x4FE` gate,
     /// where the native builds an empty container and reads nothing.
     pub prefix_385: Option<u32>,
+    /// The class-`0x385` records themselves: the map-colour table
+    /// `getMapColorIndex` (`0x43EF40`) searches.
+    pub colors: Vec<MapColorRecord>,
     /// Offset of the map-common-event list's count word (`0x494D5D`).
     pub at: usize,
     /// The declared record count.
@@ -791,7 +977,7 @@ pub fn decode_project_events(section: &DataSection, tag: u32) -> Result<ProjectE
     if !maps.complete() {
         bail!(
             "the project block's map-common-event list sits after the {} map records, but the \
-             map list walk stops at {:#x}: {} ({SATD_MAP_LIST})",
+             map list walk stops at {:#x}: {}",
             maps.count,
             maps.stop_at,
             maps.stop.as_deref().unwrap_or("the walk finished fewer records")
@@ -805,11 +991,12 @@ pub fn decode_project_events(section: &DataSection, tag: u32) -> Result<ProjectE
     };
     let first = list_384(&mut cursor, "project +0xA4 0x384 list")?;
     let second = list_384(&mut cursor, "project +0xA8 0x384 list")?;
-    let third = if tag >= 0x4FE {
-        Some(list_385(&mut cursor, "project +0xAC 0x385 list")?)
+    let colors = if tag >= 0x4FE {
+        color_list(&mut cursor, "project +0xAC 0x385 list")?
     } else {
-        None
+        Vec::new()
     };
+    let third = (tag >= 0x4FE).then(|| colors.len() as u32);
     if tag < 0x3F9 {
         // `0x494D71..0x494D7B`: the closed gate builds the empty container and
         // reads nothing, so the count is 0 by the loader's own construction.
@@ -817,6 +1004,7 @@ pub fn decode_project_events(section: &DataSection, tag: u32) -> Result<ProjectE
             start,
             prefix_384: [first, second],
             prefix_385: third,
+            colors,
             at: cursor.at,
             count: 0,
             records: Vec::new(),
@@ -853,6 +1041,7 @@ pub fn decode_project_events(section: &DataSection, tag: u32) -> Result<ProjectE
         start,
         prefix_384: [first, second],
         prefix_385: third,
+        colors,
         at,
         count,
         records,
@@ -895,21 +1084,237 @@ fn list_384(cursor: &mut Reader, what: &str) -> Result<u32> {
 
 /// One class-`0x385` list: the record is one word, two bytes and one text
 /// (`0x480F90`, vtable `0x4E1EA4` slot 2).
-fn list_385(cursor: &mut Reader, what: &str) -> Result<u32> {
+///
+/// The list is the project's `+0xAC` map-colour table: `getMapColorIndex`
+/// (`0x43EF40`) matches the map record's `+0x1E0` against each node's list
+/// index and answers the node's `+0x15` byte.
+fn color_list(cursor: &mut Reader, what: &str) -> Result<Vec<MapColorRecord>> {
     let at = cursor.at;
     let count = cursor.word(what)?;
     if count > MAX_RECORDS {
         bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
     }
+    let mut colors = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let value = cursor.word("0x385 record word +0x10")?;
+        let flag = cursor.byte("0x385 record byte +0x14")?;
+        let color_index = cursor.byte("0x385 record byte +0x15")?;
+        let name = cursor.text("0x385 record text +0xC")?;
+        colors.push(MapColorRecord {
+            index,
+            value,
+            flag,
+            color_index,
+            name,
+        });
+    }
+    Ok(colors)
+}
+
+/// One class-`0x196` list: the record is one text (`0x47DD70`), the two map
+/// condition lists at the record's `+0x280`/`+0x284`.
+fn text_list(cursor: &mut Reader, what: &str) -> Result<Vec<String>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut texts = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let text = cursor.text("0x196 map condition text").with_context(|| {
+            format!(
+                "the {what} at {at:#x} record {} of {count} (index {index})",
+                ordinal + 1
+            )
+        })?;
+        texts.push(text);
+    }
+    Ok(texts)
+}
+
+/// One class-`0xCE` list: the local-switch table at the map record's `+0x260`
+/// (`0x482690`, vtable `0x4DE614`).
+fn switch_list(cursor: &mut Reader, what: &str) -> Result<Vec<LocalSwitch>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut switches = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let icon = (
+            cursor.word("switch word +0x10")?,
+            cursor.word("switch word +0x14")?,
+        );
+        let name = cursor.text("switch text +0x18")?;
+        let description = cursor.text("switch text +0x1C")?;
+        let on = cursor.word("switch word +0x20")?;
+        switches.push(LocalSwitch {
+            index,
+            icon,
+            name,
+            description,
+            on,
+        });
+    }
+    Ok(switches)
+}
+
+/// One class-`0x192` list: the reinforcement positions at the map record's
+/// `+0x250` (`0x482730`).
+fn reinforcement_list(
+    cursor: &mut Reader,
+    depth: usize,
+    what: &str,
+) -> Result<Vec<ReinforcementPos>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut positions = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let x = cursor.word("reinforcement word +0x10")?;
+        let y = cursor.word("reinforcement word +0x14")?;
+        let pages = reinforcement_pages(cursor, depth + 1).with_context(|| {
+            format!(
+                "the {what} at {at:#x} record {} of {count} (index {index})",
+                ordinal + 1
+            )
+        })?;
+        positions.push(ReinforcementPos {
+            index,
+            x,
+            y,
+            pages,
+        });
+    }
+    Ok(positions)
+}
+
+/// The class-`0x193` page list of one [`ReinforcementPos`] (`0x4827A0`).
+fn reinforcement_pages(cursor: &mut Reader, depth: usize) -> Result<Vec<ReinforcementPage>> {
+    let at = cursor.at;
+    let count = cursor.word("reinforcement page list count")?;
+    if count > MAX_RECORDS {
+        bail!(
+            "the reinforcement page list at {at:#x} declares {count} records (limit {MAX_RECORDS})"
+        );
+    }
+    let mut pages = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        cursor.word("list record index").with_context(|| {
+            format!(
+                "the reinforcement page list at {at:#x} record {} of {count}",
+                ordinal + 1
+            )
+        })?;
+        let source_unit_id = cursor.word("page word +0x10")?;
+        let direction = cursor.word("page word +0x14")?;
+        let start_turn = cursor.word("page word +0x18")?;
+        let end_turn = cursor.word("page word +0x1C")?;
+        let turn_type = cursor.word("page word +0x20")?;
+        let force = if cursor.tag >= 0x446 {
+            cursor.word("page word +0x24")?
+        } else {
+            0
+        };
+        let relative_turn = cursor.word("page word +0x28")?;
+        let condition = cursor.word("page gate word +0x2C")?;
+        if condition != 0 {
+            self::condition(cursor, depth)?;
+        }
+        pages.push(ReinforcementPage {
+            source_unit_id,
+            direction,
+            start_turn,
+            end_turn,
+            turn_type,
+            force,
+            relative_turn,
+            condition,
+        });
+    }
+    Ok(pages)
+}
+
+/// One class-`0x197` list: the forced-sortie records at the map record's
+/// `+0x27C` (`0x47D3C0`).
+fn force_sortie_list(cursor: &mut Reader, what: &str) -> Result<Vec<ForceSortie>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut sorties = Vec::with_capacity(count as usize);
     for ordinal in 0..count {
         cursor.word("list record index").with_context(|| {
             format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
         })?;
-        cursor.word("0x385 record word +0x10")?;
-        cursor.take(2, "0x385 record byte pair +0x14")?;
-        cursor.text("0x385 record text +0xC")?;
+        let unit_id = cursor.word("force sortie word +0x10")?;
+        let number = cursor.word("force sortie word +0x14")?;
+        sorties.push(ForceSortie { unit_id, number });
     }
-    Ok(count)
+    Ok(sorties)
+}
+
+/// One class-`0xD6` list: the shop-data records at the map record's `+0x288`
+/// (`0x47DAF0`).
+fn shop_list(cursor: &mut Reader, depth: usize, what: &str) -> Result<Vec<ShopData>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut shops = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        let index = cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let layout_id = cursor.word("shop word +0xC")?;
+        let command_count = if cursor.tag >= 0x462 {
+            cursor.list(R_195, depth + 1, "shop 0x195 list")?
+        } else {
+            0
+        };
+        shops.push(ShopData {
+            index,
+            layout_id,
+            command_count,
+        });
+    }
+    Ok(shops)
+}
+
+/// One class-`0x9C6` list: the sortie-aggregation objects at `+0x2A0`
+/// (`0x47DDF0` stores one word per element).
+fn sortie_aggregation_list(cursor: &mut Reader, what: &str) -> Result<Vec<u32>> {
+    let at = cursor.at;
+    let count = cursor.word(what)?;
+    if count > MAX_RECORDS {
+        bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+    }
+    let mut objects = Vec::with_capacity(count as usize);
+    for ordinal in 0..count {
+        cursor.word("list record index").with_context(|| {
+            format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
+        })?;
+        let word = cursor.word("0x9C6 record word")?;
+        objects.push(word);
+    }
+    Ok(objects)
 }
 
 /// Decode one map record: the loader `0x47FA80`, the six sub-lists and the tail
@@ -944,14 +1349,13 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     // `+0x2C`, `+0x1E0`, `+0x1C0`, `+0x1C4`; the last one's advance is the
     // `0x47FB21..0x47FB2A` block, so the run is exactly 16 bytes.
     let chapter = cursor.word("record word +0x2C")?;
-    cursor.word("record word +0x1E0")?;
+    let color_id = cursor.word("record word +0x1E0")?;
     let battle_setup_displayable = cursor.word("record word +0x1C0")?;
     let map_type = cursor.word("record word +0x1C4")?;
     if cursor.tag < MAP_EDITOR_TAG {
         bail!(
             "record {index} is read at container tag {:#x}; below {MAP_EDITOR_TAG:#x} the loader \
-             reads the editor block through 0x47DA60, which this port does not model \
-             ({SATD_MAP_LIST})",
+             reads the editor block through 0x47DA60, which this port does not model",
             cursor.tag
         );
     }
@@ -963,8 +1367,10 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         cursor.word("record word +0x1CC")?;
         cursor.word("record word +0x1D0")?;
     }
-    cursor.word("record word +0x1D8")?;
-    cursor.word("record word +0x1DC")?;
+    let fixed_background = (
+        cursor.word("record word +0x1D8")?,
+        cursor.word("record word +0x1DC")?,
+    );
     // `+0x1E8..+0x220` (`0x38` bytes = 7 `(first, reference)` music handles).
     let mut music_handles = DEFAULT_MUSIC_HANDLES;
     for slot in &mut music_handles {
@@ -986,60 +1392,87 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     if cursor.tag < MAP_SIXTH_TAG {
         bail!(
             "record {index} is read at container tag {:#x}; below {MAP_SIXTH_TAG:#x} the sixth \
-             sub-list is not in the stream ({SATD_MAP_LIST})",
+             sub-list is not in the stream",
             cursor.tag
         );
     }
     // The six sub-lists are interleaved: one `0x48F120` call each, so the stream
-    // is `count, records` six times (`0x47FD05..0x47FD74`).
+    // is `count, records` six times (`0x47FD05..0x47FD74`). Their classes are
+    // `0x196` -> `+0x280`, `0x196` -> `+0x284`, `0xCE` -> `+0x260`, then the
+    // three class-0 unit lists `+0x228`/`+0x230`/`+0x294`.
     let mut sub_lists = [0u32; 6];
+    let mut victory_conditions = Vec::new();
+    let mut defeat_conditions = Vec::new();
+    let mut local_switches = Vec::new();
     let mut place_units: [Vec<PlaceUnit>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut unit_slot = 0;
     for (slot, class) in SUB_LIST_CLASSES.iter().copied().enumerate() {
-        if class == MAP_OBJECT_CLASS {
-            // The three unit lists are kept element by element: their class-0
-            // records are the objects `getEnemyList`/`getAllyList`/`getGuestList`
-            // hand the script, and every unit getter reads one of their cells.
-            let units = cursor.place_list(0, "map unit sub-list")?;
-            sub_lists[slot] = units.len() as u32;
-            place_units[unit_slot] = units;
-            unit_slot += 1;
-        } else {
-            sub_lists[slot] = cursor.list(class, 0, "map sub-list")?;
+        let list = match (slot, class) {
+            (0, _) => {
+                victory_conditions = text_list(&mut *cursor, "map victory-condition sub-list")?;
+                sub_lists[slot] = victory_conditions.len() as u32;
+                None
+            }
+            (1, _) => {
+                defeat_conditions = text_list(&mut *cursor, "map defeat-condition sub-list")?;
+                sub_lists[slot] = defeat_conditions.len() as u32;
+                None
+            }
+            (2, _) => {
+                local_switches = switch_list(&mut *cursor, "map local-switch sub-list")?;
+                sub_lists[slot] = local_switches.len() as u32;
+                None
+            }
+            (_, MAP_OBJECT_CLASS) => {
+                // The three unit lists are kept element by element: their
+                // class-0 records are the objects `getEnemyList`/`getAllyList`/
+                // `getGuestList` hand the script, and every unit getter reads
+                // one of their cells.
+                let units = cursor.place_list(0, "map unit sub-list")?;
+                sub_lists[slot] = units.len() as u32;
+                place_units[unit_slot] = units;
+                unit_slot += 1;
+                None
+            }
+            (_, other) => Some(cursor.list(other, 0, "map sub-list")?),
+        };
+        if let Some(count) = list {
+            sub_lists[slot] = count;
         }
     }
-    // The tail `0x47FEDC`, player path.
-    cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x22C")?;
-    cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x234")?;
-    if cursor.tag >= MAP_SIXTH_TAG {
-        cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x298")?;
+    // The tail `0x47FEDC`, player path: three class-0 lists (`+0x22C`,
+    // `+0x234`, `+0x298`), the six event lists (`+0x238`..`+0x24C`), the
+    // `0x192` reinforcement list (`+0x250`), the class-0 `+0x254` list, one
+    // inline word (`+0x258`), the `0x191` list (`+0x25C`), the inline
+    // `0x4834B0` block (`+0x264`), the `0x197` forced-sortie list (`+0x27C`),
+    // the `0xD6` shop list (`+0x288`) and the `0x9C6` aggregation list
+    // (`+0x2A0`).
+    let mut tail_units: [Vec<PlaceUnit>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for slot in 0..3 {
+        tail_units[slot] = cursor.place_list(0, "map tail unit list")?;
     }
     // `0x47FF3C..0x47FF9E`: six class-`0x1F4` lists written to `+0x238`,
     // `+0x23C`, `+0x240`, `+0x244`, `+0x248`, `+0x24C` in this order, which is
     // the order the six event members of `IScriptGameSession` read them in.
     let mut tail_events = [0u32; 6];
-    let mut opening_events = Vec::new();
+    let mut events: [Vec<MapEvent>; 6] = Default::default();
     for (slot, count) in tail_events.iter_mut().enumerate() {
-        if slot == 3 {
-            // `+0x244`: the opening list's elements are kept for the
-            // battle-setup entry's `getData` (`0x43D4F0`).
-            opening_events = event_list(&mut *cursor, 0, "map tail event list 3")?;
-            *count = opening_events.len() as u32;
-        } else {
-            *count = cursor.list(EVENT_CLASS, 0, &format!("map tail event list {slot}"))?;
-        }
+        events[slot] = event_list(&mut *cursor, 0, &format!("map tail event list {slot}"))?;
+        *count = events[slot].len() as u32;
     }
-    cursor.list(R_192, 0, "map tail +0x250")?;
-    cursor.list(MAP_OBJECT_CLASS, 0, "map tail +0x254")?;
+    let reinforcements = reinforcement_list(&mut *cursor, 0, "map tail +0x250")?;
+    tail_units[3] = cursor.place_list(0, "map tail +0x254")?;
     cursor.word("map tail word +0x258")?;
     cursor.list(R_191, 0, "map tail +0x25C")?;
     // `0x4834B0`: four words, the `0x43D` word, then a `0x195` list.
     cursor.take(TAIL_BLOCK, "map tail 0x4834B0")?;
-    cursor.list(R_195, 0, "map tail +0x27C")?;
-    cursor.list(R_197, 0, "map tail +0x288")?;
-    if cursor.tag >= MAP_EDITOR_TAG {
-        cursor.list(R_D6, 0, "map tail +0x288")?;
-    }
+    cursor.list(R_195, 0, "map tail +0x278")?;
+    let force_sorties = force_sortie_list(&mut *cursor, "map tail +0x27C")?;
+    let shop_data = if cursor.tag >= MAP_EDITOR_TAG {
+        shop_list(&mut *cursor, 0, "map tail +0x288")?
+    } else {
+        Vec::new()
+    };
     // Entry 17's count word is also the field source: its low `u16` is `+0x29C`
     // and its high `u16` gates the `0x483F60` block at `+0x2A4`.
     let mut gated = 0u32;
@@ -1049,9 +1482,11 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
     if cursor.tag >= CONDITION_COUNT_TAG && (gated >> 16) != 0 {
         condition_block(cursor)?;
     }
-    if cursor.tag >= 0x48A {
-        cursor.list(R_9C6, 0, "map tail +0x2A0")?;
-    }
+    let sortie_aggregation = if cursor.tag >= 0x48A {
+        sortie_aggregation_list(&mut *cursor, "map tail +0x2A0")?
+    } else {
+        Vec::new()
+    };
     Ok(MapRecord {
         index,
         width,
@@ -1059,9 +1494,11 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         sortie_max,
         sortie_positions,
         chapter,
+        color_id,
         battle_setup_displayable,
         map_type,
         map_scroll,
+        fixed_background,
         cells: first_cells,
         cells_second: second_cells,
         tile_text: tile_text.trim_end_matches('\0').to_string(),
@@ -1073,7 +1510,15 @@ fn record(cursor: &mut Reader, start: usize) -> Result<MapRecord> {
         sub_lists,
         place_units,
         tail_events,
-        opening_events,
+        events,
+        local_switches,
+        reinforcements,
+        force_sorties,
+        sortie_aggregation,
+        victory_conditions,
+        defeat_conditions,
+        shop_data,
+        tail_units,
         music_handles,
         end: cursor.at,
     })
@@ -1111,7 +1556,7 @@ const R_D5: u32 = 0xD5;
 const EVENT_CLASS: u32 = 0x1F4;
 
 /// One class's `load`, keyed by the factory's list-element class.
-fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
+fn class(cursor: &mut Reader, class: u32, depth: usize, index: u32) -> Result<()> {
     if depth > MAX_DEPTH {
         bail!("the record classes nest past {MAX_DEPTH} levels at {:#x}", cursor.at);
     }
@@ -1230,7 +1675,7 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
                 }
                 other => bail!(
                     "the 0x194 record at {:#x} carries type {other:#x}, whose sub-record this port \
-                     does not price ({SATD_MAP_LIST})",
+                     does not price",
                     cursor.at
                 ),
             }
@@ -1302,7 +1747,7 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
             }
         }
         MAP_OBJECT_CLASS => {
-            place(cursor, depth)?;
+            place(cursor, depth, index)?;
         }
         R_1F8 => {
             // General factory case `0x48DEA7`, vtable `0x4E1CC4`, load
@@ -1341,7 +1786,7 @@ fn class(cursor: &mut Reader, class: u32, depth: usize) -> Result<()> {
         }
         other => bail!(
             "the list record at {:#x} carries class {other:#x}, which this port has no measured \
-             end for ({SATD_MAP_LIST})",
+             end for",
             cursor.at
         ),
     }
@@ -1362,7 +1807,7 @@ fn list(cursor: &mut Reader, class: u32, depth: usize, what: &str) -> Result<u32
         let index = cursor.word("list record index").with_context(|| {
             format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
         })?;
-        class_one(cursor, class, depth).with_context(|| {
+        class_one(cursor, class, depth, index).with_context(|| {
             format!("the {what} at {at:#x} record {} of {count} (index {index})", ordinal + 1)
         })?;
     }
@@ -1370,8 +1815,8 @@ fn list(cursor: &mut Reader, class: u32, depth: usize, what: &str) -> Result<u32
 }
 
 /// One record of `class`, after its list index.
-fn class_one(cursor: &mut Reader, class_id: u32, depth: usize) -> Result<()> {
-    class(cursor, class_id, depth)
+fn class_one(cursor: &mut Reader, class_id: u32, depth: usize, index: u32) -> Result<()> {
+    class(cursor, class_id, depth, index)
 }
 
 /// The head cells of one `0x1F4` record: the type word `+0x20`, the enable
@@ -1493,8 +1938,7 @@ fn event(cursor: &mut Reader, depth: usize) -> Result<EventHead> {
             }
         }
         other => bail!(
-            "the 0x1F4 event at {:#x} carries type {other:#x}, whose body this port does not price \
-             ({SATD_MAP_LIST})",
+            "the 0x1F4 event at {:#x} carries type {other:#x}, whose body this port does not price",
             cursor.at
         ),
     }
@@ -1636,7 +2080,7 @@ fn event_list(cursor: &mut Reader, depth: usize, what: &str) -> Result<Vec<MapEv
 ///
 /// The returned [`PlaceUnit`] keeps the cells the `IScriptUnit` getters read;
 /// `+0x54` is the one loader word kept without a member.
-fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
+fn place(cursor: &mut Reader, depth: usize, index: u32) -> Result<PlaceUnit> {
     // `C+0x00..+0x0C`: `+0x48`, `+0x4C`, `+0x50`, `+0x54`.
     let map_x = cursor.word("place word +0x48")?;
     let map_y = cursor.word("place word +0x4C")?;
@@ -1733,6 +2177,7 @@ fn place(cursor: &mut Reader, depth: usize) -> Result<PlaceUnit> {
     cursor.list(R_194, depth + 1, "place 0x194 list +0x138")?;
     cursor.list(R_9C6, depth + 1, "place 0x9C6 list +0x140")?;
     Ok(PlaceUnit {
+        index,
         name: name.trim_end_matches('\0').to_string(),
         description: description.trim_end_matches('\0').to_string(),
         map_x,
@@ -2062,8 +2507,7 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
             if cursor.tag < 0x446 {
                 bail!(
                     "the 0x5DD command at {:#x} is read at container tag {:#x}; below 0x446 its \
-                     disabled element path is a different read this port does not model \
-                     ({SATD_MAP_LIST})",
+                     disabled element path is a different read this port does not model",
                     cursor.at,
                     cursor.tag
                 );
@@ -2117,7 +2561,7 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
             if cursor.tag < 0x48D {
                 bail!(
                     "the 0x5E0 command at {:#x} is read at container tag {:#x}; below 0x48D \
-                     0x489680 reads a different framing ({SATD_MAP_LIST})",
+                     0x489680 reads a different framing",
                     cursor.at,
                     cursor.tag
                 );
@@ -2158,7 +2602,7 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
                 bail!(
                     "the 0x645 command at {:#x} is read at container tag {:#x}; below 0x418 \
                      the body is read as two `0x28` blocks and a different tail \
-                     (`0x487E8A`), which this port does not model ({SATD_MAP_LIST})",
+                     (`0x487E8A`), which this port does not model",
                     cursor.at,
                     cursor.tag
                 );
@@ -2205,7 +2649,7 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
             if cursor.tag < 0x4E8 {
                 bail!(
                     "the 0x649 command at {:#x} is read at container tag {:#x}; below 0x4E8 its \
-                     tail is `0x18`/`0` bytes instead of `0x1C` ({SATD_MAP_LIST})",
+                     tail is `0x18`/`0` bytes instead of `0x1C`",
                     cursor.at,
                     cursor.tag
                 );
@@ -2219,7 +2663,7 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
             if cursor.tag < 0x4E8 {
                 bail!(
                     "the 0x6A4 command at {:#x} is read at container tag {:#x}; below 0x4E8 it \
-                     reads an `0x18`-byte split instead ({SATD_MAP_LIST})",
+                     reads an `0x18`-byte split instead",
                     cursor.at,
                     cursor.tag
                 );
@@ -2361,7 +2805,7 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
         }
         other => bail!(
             "the 0x1F6 command at {:#x} carries type {other:#x}, whose body this port has no \
-             measured end for ({SATD_MAP_LIST})",
+             measured end for",
             cursor.at
         ),
     }
@@ -2409,8 +2853,7 @@ fn condition(cursor: &mut Reader, depth: usize) -> Result<()> {
     if cursor.tag < CONDITION_TAG {
         bail!(
             "the condition object at {at:#x} is read at container tag {:#x}; below \
-             {CONDITION_TAG:#x} 0x48B1D0 reads a different framing that this port does not model \
-             ({SATD_MAP_LIST})",
+             {CONDITION_TAG:#x} 0x48B1D0 reads a different framing that this port does not model",
             cursor.tag
         );
     }
@@ -2566,6 +3009,17 @@ impl Reader<'_> {
         Ok(u16::from_le_bytes([slice[0], slice[1]]))
     }
 
+    /// The `u8` at the cursor, and one byte past it (`0x480F90`'s `+0x14`
+    /// pair).
+    fn byte(&mut self, what: &str) -> Result<u8> {
+        let at = self.at;
+        let byte = *self.bytes.get(at).with_context(|| {
+            format!("srpgstudio map: the section ends before {what} at {at:#x}")
+        })?;
+        self.at = at + 1;
+        Ok(byte)
+    }
+
     /// `length` bytes the loader copies without interpreting (`0x49F770`).
     fn take(&mut self, length: usize, what: &str) -> Result<()> {
         let at = self.at;
@@ -2606,12 +3060,25 @@ impl Reader<'_> {
                 "the {what} at {at:#x} declares {count} class-0 records (limit {MAX_RECORDS})"
             );
         }
+        // A class-0 list's smallest record is `MIN_PLACE_RECORD` bytes, so a
+        // count the remaining bytes cannot hold is refused before any
+        // allocation. This is the guard the structural class-list scan needs:
+        // it probes this walk at every second byte of the section, and a random
+        // word must not become a multi-megabyte reservation.
+        let needed = (count as usize).saturating_mul(MIN_PLACE_RECORD);
+        let remaining = self.bytes.len().saturating_sub(self.at);
+        if needed > remaining {
+            bail!(
+                "the {what} at {at:#x} declares {count} class-0 records, which need at least \
+                 {needed} bytes; {remaining} remain"
+            );
+        }
         let mut units = Vec::with_capacity(count as usize);
         for ordinal in 0..count {
             let index = self.word("list record index").with_context(|| {
                 format!("the {what} at {at:#x} record {} of {count}", ordinal + 1)
             })?;
-            units.push(place(self, depth).with_context(|| {
+            units.push(place(self, depth, index).with_context(|| {
                 format!(
                     "the {what} at {at:#x} record {} of {count} (index {index})",
                     ordinal + 1
@@ -2995,8 +3462,9 @@ mod tests {
         // The `0x486B80` body's three words are kept: the cells the
         // `VICTORYMAP` driver arm stores.
         assert_eq!(command.words.as_deref(), Some(&[0, 0, 0][..]));
-        // The other five lists keep their counts only.
-        assert!(record.script_list_events("getPlaceEventList").is_none());
+        // The other five lists keep their elements too (empty here); unknown names return None.
+        assert_eq!(record.script_list_events("getPlaceEventList"), Some(&[][..]));
+        assert!(record.script_list_events("getUnknownEventList").is_none());
     }
 
     /// An unpriced event type stops the walk by name.
@@ -3010,7 +3478,6 @@ mod tests {
         let text = list.stop.expect("0xC8 is not priced");
         assert!(text.contains("0x1F4"), "{text}");
         assert!(text.contains("0xc8"), "{text}");
-        assert!(text.contains(SATD_MAP_LIST), "{text}");
         assert!(list.records.is_empty(), "the record did not finish");
     }
 
@@ -3039,7 +3506,6 @@ mod tests {
         let text = list.stop.expect("0x2710 is not a command body");
         assert!(text.contains("command"), "{text}");
         assert!(text.contains("0x2710"), "{text}");
-        assert!(text.contains(SATD_MAP_LIST), "{text}");
     }
 
     /// A class the tables do not name is refused with its number. The map walk's
@@ -3054,10 +3520,9 @@ mod tests {
             at: section.cursor(),
             tag: 0x524,
         };
-        let error = class(&mut cursor, 0x2710, 0).expect_err("0x2710 is not priced");
+        let error = class(&mut cursor, 0x2710, 0, 0).expect_err("0x2710 is not priced");
         let text = format!("{error:#}");
         assert!(text.contains("0x2710"), "{text}");
-        assert!(text.contains(SATD_MAP_LIST), "{text}");
     }
 
     /// A truncated section fails by name instead of reading past its end.
@@ -3067,7 +3532,7 @@ mod tests {
         let list = decode(&section, 0x524).expect("the count is measured");
         let text = list.stop.expect("the record is truncated");
         assert!(text.contains("before record index"), "{text}");
-        assert!(text.contains(SATD_MAP_LIST) || text.contains("section ends"), "{text}");
+        assert!(text.contains("section ends"), "{text}");
     }
 
     /// A sortie-position count the fixed field cannot hold is refused, not
@@ -3090,7 +3555,6 @@ mod tests {
         let list = decode(&section, 0x400).expect("the count is measured");
         let text = list.stop.expect("the editor block is not modelled");
         assert!(text.contains("0x47DA60"), "{text}");
-        assert!(text.contains(SATD_MAP_LIST), "{text}");
     }
 
     /// An odd text length is refused rather than decoded as garbage.
@@ -3104,6 +3568,122 @@ mod tests {
         let list = decode(&section, 0x524).expect("the count is measured");
         let text = list.stop.expect("3 bytes is an odd text");
         assert!(text.contains("odd byte length"), "{text}");
+    }
+
+    /// The two condition lists, the switch table, the reinforcement pages and
+    /// the tail class records keep the cells their getters read.
+    #[test]
+    fn the_condition_switch_and_tail_lists_keep_their_cells() {
+        let mut conditions = words(&[2, 0]);
+        push_text(&mut conditions, "勝利条件");
+        conditions.extend_from_slice(&words(&[1]));
+        push_text(&mut conditions, "敗北条件");
+        let ds = section(&conditions);
+        let mut cursor = Reader {
+            bytes: ds.bytes(),
+            at: ds.cursor(),
+            tag: 0x524,
+        };
+        let texts = text_list(&mut cursor, "test conditions").expect("the two texts walk");
+        assert_eq!(texts, ["勝利条件", "敗北条件"]);
+
+        let mut switches = words(&[1, 7, 0x10, 0x20]);
+        push_text(&mut switches, "スイッチ");
+        push_text(&mut switches, "説明");
+        switches.extend_from_slice(&words(&[1]));
+        let ds = section(&switches);
+        let mut cursor = Reader {
+            bytes: ds.bytes(),
+            at: ds.cursor(),
+            tag: 0x524,
+        };
+        let table = switch_list(&mut cursor, "test switches").expect("the switch walks");
+        assert_eq!(table.len(), 1);
+        assert_eq!(table[0].index, 7);
+        assert_eq!(table[0].icon, (0x10, 0x20));
+        assert_eq!(table[0].name, "スイッチ");
+        assert_eq!(table[0].description, "説明");
+        assert_eq!(table[0].on, 1);
+
+        // count 1, index 0, x 3, y 4; one page: index 0, source 5, direction
+        // 1, start 2, end 3, turn 4, force 0, relative 0, gate 0.
+        let reinforcements = words(&[1, 0, 3, 4, 1, 0, 5, 1, 2, 3, 4, 0, 0, 0]);
+        let ds = section(&reinforcements);
+        let mut cursor = Reader {
+            bytes: ds.bytes(),
+            at: ds.cursor(),
+            tag: 0x524,
+        };
+        let positions =
+            reinforcement_list(&mut cursor, 0, "test reinforcements").expect("the position walks");
+        assert_eq!(positions.len(), 1);
+        assert_eq!((positions[0].x, positions[0].y), (3, 4));
+        let page = &positions[0].pages[0];
+        assert_eq!(page.source_unit_id, 5);
+        assert_eq!(
+            (
+                page.direction,
+                page.start_turn,
+                page.end_turn,
+                page.turn_type
+            ),
+            (1, 2, 3, 4)
+        );
+        assert_eq!((page.force, page.relative_turn, page.condition), (0, 0, 0));
+
+        let sorties = words(&[1, 0, 9, 2]);
+        let ds = section(&sorties);
+        let mut cursor = Reader {
+            bytes: ds.bytes(),
+            at: ds.cursor(),
+            tag: 0x524,
+        };
+        let sorties = force_sortie_list(&mut cursor, "test sorties").expect("the sortie walks");
+        assert_eq!((sorties[0].unit_id, sorties[0].number), (9, 2));
+
+        // count 1, index 0, layout 0x33, then the empty 0x195 command list.
+        let shops = words(&[1, 0, 0x33, 0]);
+        let ds = section(&shops);
+        let mut cursor = Reader {
+            bytes: ds.bytes(),
+            at: ds.cursor(),
+            tag: 0x524,
+        };
+        let shops = shop_list(&mut cursor, 0, "test shops").expect("the shop walks");
+        assert_eq!((shops[0].index, shops[0].layout_id), (0, 0x33));
+        assert_eq!(shops[0].command_count, 0);
+
+        let aggregation = words(&[1, 0, 0x9C6]);
+        let ds = section(&aggregation);
+        let mut cursor = Reader {
+            bytes: ds.bytes(),
+            at: ds.cursor(),
+            tag: 0x524,
+        };
+        let ids = sortie_aggregation_list(&mut cursor, "test aggregation")
+            .expect("the aggregation walks");
+        assert_eq!(ids, [0x9C6]);
+    }
+
+    /// A class-`0x385` record keeps the byte pair and the list index the
+    /// project map-colour table matches.
+    #[test]
+    fn the_color_table_keeps_the_index_and_colour_byte() {
+        let mut colors = words(&[1, 4, 0x99]);
+        colors.extend_from_slice(&[0x11, 0x7]);
+        push_text(&mut colors, "色");
+        let section = section(&colors);
+        let mut cursor = Reader {
+            bytes: section.bytes(),
+            at: section.cursor(),
+            tag: 0x524,
+        };
+        let colors = color_list(&mut cursor, "test colors").expect("the colour record walks");
+        assert_eq!(colors.len(), 1);
+        assert_eq!(colors[0].index, 4);
+        assert_eq!(colors[0].value, 0x99);
+        assert_eq!((colors[0].flag, colors[0].color_index), (0x11, 0x7));
+        assert_eq!(colors[0].name, "色");
     }
 
     /// `record_with_index` answers only records the walk finished.

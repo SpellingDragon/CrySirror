@@ -244,7 +244,7 @@ scene table is unestablished.
 or refute the six-`0xD4` mapping, answer the background per scene type, decode
 the class-`0` placement record `0x475940` so the map list walks past its first
 record (the walk itself, the count `169` and the six sub-list classes are
-recorded in `SATD-srpgstudio-map-list`), then the preparation
+implemented in [`map_list`](src/map_list.rs)), then the preparation
 `0x480260`/`0x480370`/`0x47F270`/`0x418E00`, and the rest-area tables of the
 `+0x37C` branch; delete this entry when the stock `NewGame` reaches the first
 scene frame.
@@ -256,176 +256,34 @@ scene frame.
 | 2026-12-09 | The point-shop leaf decoded `newGame`'s fork and corrected the scene numbers (6 = `SceneType.REST`, 3 = `SceneType.BATTLESETUP`), read the project tail words (this copy `+0x374` = 1, `+0x37C` = 0 → map branch) and named the stop at the map preparation (`0x418A50`, project map list `+0xA0`), so the member no longer refuses for an unnamed reason (test `srpg_scene_controller_new_game_names_the_branch_the_project_selects`). | The map record table and its preparation chain, the rest-scene branch, the `getSceneBackgroundImage` reader. |
 | 2026-12-09 | The map-list leaf decoded the list's carrier and record grammar: project `+0xA0` is a class-`0x190` `loadDataList` (`0x494CE0` → `0x48F120`, container `0x45D7C0`, record factory case `0x48D7D7` = `0x320` bytes / ctor `0x47F270` / vtable `0x4E1350`, record loader `0x47FA80`: index `+8`, width `+0x20`, height `+0x24`, name `+0x18`, the two `w*h*4` arrays and the six sub-lists), and corrected the `0x494460` cell table to sub-block offsets (its `+0xA0` is project `+0x298`, not the map list). Two scans of this copy's 21,919,990-byte section find no class-`0x190` run (639 count-shaped starts, longest 6 records; 464 prefix-shaped sites, longest id chain 3, all event data), so the count is unread, not zero, and `BaseData.getMapList` fails by name (`P2A-MAP count=unread`, test `srpg_base_data_map_list_refuses_by_name`). | The `0x45CCC0`/`0x45CE5A` framing walk that addresses the project block, the class-`0` loader `0x475940`, the `0xCE` record `0x482690`, the lazy tables `0x480260`/`0x480370`. |
 | 2026-12-10 | The framing-walk leaf decoded the block's address: `reader+0x60` is container header `+0x14` (`0x45C84C..0x45C856`), so the project block starts at the section's hand-off cursor and the map list is the first list there — `0x14`, count **169**, record 1 index `149`, `20x15`, name `新規マップ`, sub-lists `3/0/0/1/0/2` (`src/map_list.rs`, `P2A-MAP count=169 walked=0`; retail test `srpg_map_list_real_copy_measures_the_count`). The walk stops at the class-`0` placement records. | The class-`0` loader `0x475940` and its `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/`0x9CC` lists, the lazy tables `0x480260`/`0x480370`, the rest-scene branch. |
-| 2026-12-10 | The scene-3 leaf closed this entry's controller scope: `newGame`'s map branch runs end to end (lookup → install → stack top 3 → `0x46EF50(3, -1)`), so the controller no longer stops and the `NewGame` path now stops inside the scene it enters (`SATD-srpgstudio-battle-setup`). The remaining controller work is the rest-scene branch and `getSceneBackgroundImage`. | The `getSceneBackgroundImage` reader, the rest-scene branch; the battle setup moved to `SATD-srpgstudio-battle-setup`. |
+| 2026-12-10 | The scene-3 leaf closed this entry's controller scope: `newGame`'s map branch runs end to end (lookup → install → stack top 3 → `0x46EF50(3, -1)`), so the controller no longer stops and the `NewGame` path now stops inside the scene it enters. The remaining controller work is the rest-scene branch and `getSceneBackgroundImage`. | The `getSceneBackgroundImage` reader, the rest-scene branch. |
+| 2026-12-12 | The battle-map batch closed the map list and the map object: the 169-record walk keeps every sub-list, the six event lists, the reinforcement/forced-sortie/local-switch/shop/aggregation cells and the project map-colour table, `BaseData.getMapList` answers `getCount`/`getData`/`getDataFromId` over the walked records, and `session.getCurrentMapInfo` answers the whole `IScriptMapInfo` table over the installed record (including the per-map `custom` text evaluated the way `0x480260` does). The map chip, grid and unit draws are wired to the record's cells. | The `getSceneBackgroundImage` reader, the rest-scene branch. |
 
-## SATD-srpgstudio-map-list
+## SATD-srpgstudio-battle-frame
 
-**Scope and current location.** [`map_list`](src/map_list.rs) and the
-`getMapList` member of [`base_data`](src/script_js.rs). The affected behaviour is
-`SceneController.newGame`'s map branch (`0x418A50` → `0x45A730` over project
-`+0xA0`) and `singleton-rendercontrol.js`'s `list.getDataFromId(mapId)`.
+**Scope and current location.** The frame-level work the closed map-list,
+map-info and battle-setup entries left behind: `session.joinGuestUnit`
+(`0x43DAB0`, five arguments, indexes the map by `y*width+x`), the async event
+object at `session+0x56F68` behind `0x426810` (the draw layer reset, the two
+`0x448FB0` calls and the optional blend), the screen effect's per-frame fill
+(`setEffectAllRange(true)` arms alpha 255 / range `ALL`; the port stores both
+words) and the class parameter table behind `IScriptUnit.getClass`
+([`class_list`](src/class_list.rs), `SATD-srpgstudio-class-list`).
 
-**What is measured.** The project block starts at the data section's hand-off
-cursor, and the map list is the first list there: count **169**, record 1 index
-`149`, `20x15`, region count `5`, name `新規マップ`, empty description, end
-`0x136C`, sub-lists `3/0/0/1/0/2`. The walk continues into record 2 (index
-`90`): its six sub-lists, its six placement records, its map tail at `0x4202`
-and the six events there are read, and the `0x1F7` list element is the two-word
-`0x197` grammar (`vtable 0x4E1560`, `load 0x47D3C0`), not the `0x24`-byte
-command object of `vtable 0x4E2140` that read three `0x1F7` lists.
+**What is measured.** The map list, the record's six sub-lists and tail, the
+six event lists, the map object's `IScriptMapInfo` members, the chip/grid/unit
+draw inputs and the map-colour table are decoded and tested (2026-12-12). The
+frame driver runs the entry chain and its draw layers; what remains is the
+guest-join mutation, the async object's own drawing, the effect fill and the
+class record's parameter table.
 
-**Remaining work.** `MapList::records` reports the records whose header, six
-sub-lists and tail the walk finished — record 1 only, so far — and
-`MapList::stop` names the class, the offset and the command type that stopped it
-(`... carries type 0x66, whose body this port has no measured end for`). The
-unread list classes are `0x1F9`/`0x1FC` (`0x48A800`'s bit arms), and every record
-after the first needs the command types its events carry.
-
-**Closure evidence.** Decode the remaining command bodies and list classes,
-confirm the 169-record walk reaches the declared count (`map_list_walked=169`),
-answer `getMapList` with real records and let `newGame` read start map `1`;
-delete this entry then.
+**Closure evidence.** Decode each cell and getter, run the stock `NewGame`
+through a drawn battle frame (guest join, fade and a unit sprite in the draw
+list), then delete this entry.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
-| 2026-12-10 | The continuation leaf read the `0x1F7` element (two words, not the command's three lists), the `0x515`/`2`/`0x57A`/`0x66`/`0x1F8` command bodies and the `0x1FB` element class, so the walk passes record 1's measured end `0x136C`, reads record 2's placement records and its map tail, and stops at `0x4FF6` on command type `0x44C` (`src/map_list.rs`; test `srpg_map_list_real_copy_walks_record_one`). | The `0x1F9`/`0x1FC` list classes, the command spans `0x44C`..`0x44F`, `0x4B0`..`0x4B3`, `0x5DC`..`0x5E0`, `0x640`..`0x648`, `0x6A5`, `0x708`, the records after the second, the map preparation chain `0x480260`/`0x480370`/`0x47F270`/`0x418E00`. |
-| 2026-12-10 | The 169-record leaf finished the walk in Rust (all 169 to `0xB91FEE`, one FNV-1a digest over index/size/regions/end/name) and the scene-3 leaf ran the member end to end: `newGame` answers `undefined`, `0x45A730` looks up record `+8` index `1` (`25x18`, `OP`, end `0x4587AC`), `0x418E00` installs it into `Session::installed_map`, the stack resets to top 3 and `0x46EF50(3, -1)` runs `ScriptCall_Enter(3, -1)` after the frame's `Move`; `diagnostics` reports `scene=3`/`installed_map` (retail test `srpg_title_real_copy_enter_installs_the_start_map_and_enters_battle_setup`). `MapList::records` is now the whole list and `getMapList`/`getDataFromId` answer from it. | This entry's walk scope is closed; the remaining `newGame` work is the scene the map enters, registered as `SATD-srpgstudio-battle-setup`. The rest-scene branch (`+0x37C` non-zero) and the `getSceneBackgroundImage` reader stay open. |
-| 2026-12-12 | The opening-element batch kept the `+0x244` list's elements (`MapRecord::opening_events`, `MapEvent`/`MapEventPage`) with the cells the `IScriptEvent` wrapper reads, so the battle-setup entry's `getData(i)` answers one; the other five lists keep their counts and their named refusal. The stream grammar is unchanged: the `0x1F5` pages and `0x1F6` command type words are captured instead of priced-and-dropped (`event_pages`/`event_command_list`). | The five other lists' elements, the `0x48A800` condition block and its `0x4127C0` evaluator, and the classes already listed below. |
-
-## SATD-srpgstudio-battle-setup
-
-**Scope and current location.** [`script_js::game_session`](src/script_js.rs)
-(`session.getCurrentMapInfo` and the map-info object) and
-[`adapter::drain_new_game`](src/adapter.rs) after the scene push. The affected
-behaviour is everything `SceneType.BATTLESETUP` reads and draws between
-`ScriptCall_Enter(3, -1)` and its first committed frame.
-
-**What is measured.** The entry runs past the map's size cells: `getMapWidth`/
-`getMapHeight` answer the record's `+0x20`/`+0x24` (the cells `0x445B50` bounds
-an index with: `[+0x24]*[+0x20]`, stride `0x24`), so `CurrentMap.prepareMap`
-finishes. `IScriptMapInfo.custom` answers the empty extension object the start
-record's zero-length `+0x290` text produces, so
-`SortieSetting.isNGForceSortie` (`OT_NGSortie\MapNGSortie.js:130`) passes.
-`_completeSceneMemberData` (`scene\scene-battlesetup.js:106`) then stores the
-two session words (`setStartEndType` `+0x56F70`, `setMapBoundaryValue`
-`+0x4F200`), and `OpeningEventFlowEntry._checkUnitParameter` walks
-`EnemyList.getMainList` → `session.getEnemyList`: the list answers its element
-count and the element as an `IScriptUnit` over the class-0 record's own cells,
-`ParamBonus.getMhp` reads the unit's eleven parameter words and its twenty
-(empty) runtime item slots, and the run now stops at `unit.getClass()` — the
-class record's parameter table is not decoded. The frame's
-whole drawing is `session.drawMapSet(0, 0)` / `drawMapGrid` (layer 0),
-`session.drawUnitSet` (layer 1) and `root.drawAsyncEventData` (layer 1). The
-two session map entries answer `undefined` while their gates/empty states hold
-and name their missing inputs otherwise; `drawUnitSet` now models the unit
-renderer (`0x43DF90` → `0x404190`: the list walk, the placement
-`cell * chip-size - scroll + slide`, and the chip lookup inputs) and names the
-unit chip graphics block `[0x503270]+0x4D0`, whose class-`0x12C` records this
-copy's section does not carry. `root.drawAsyncEventData` crosses with no
-output, and the panels that draw beside the unit layer need unit/cursor state
-the port does not carry, so no sprite reaches `DrawState::commit`.
-
-**Remaining work.** Four tables, in the order the entry meets them:
-
-1. the map object's script interface (`IScriptMapInfo`) — the object is the
-   class-`0x190` record (ctor `0x47F270`, vtable `0x4E1350`) whose `+0x20`/
-   `+0x24` are its dimensions (`0x445B50` bounds an index by
-   `[+0x24]*[+0x20]` and indexes a `0x24`-byte element array), and both member
-   names are in the `MyScriptLib` typelib resource (`getMapWidth` `0x560A60`,
-   `isBattleSetupScreenDisplayable` `0x560E20`). The wrapper that dispatches
-   them is unidentified; the typed-property accessors at `0x445C43`/`0x445C93`/
-   `0x445F93` are not it.
-2. the map chip draw path behind `drawMapSet`/`drawMapGrid`/`drawUnitSet`,
-   including the record's two `width*height*4` cell arrays (`+0x220`/`+0x224`,
-   walked and discarded) and the chip asset set in the pool.
-3. the session's unit/player tables. The two words the entry stores by value
-   (`+0x56F70`, `+0x4F200`), the meta session's empty `DataList`
-   (`getTotalPlayerList`) and the nine record-backed list members are modelled —
-   `getEnemyList`/`getAllyList`/`getGuestList` read the record's `+0x228`/
-   `+0x230`/`+0x294` and the six event members its `+0x238`..`+0x24C`, and each
-   answers that cell's count. The class-0 elements answer their cells
-   (`getParamValue` over `+0xC..+0x34`, `getItem` over the zeroed `+0x1FC`
-   slots, `saveMhp` as a no-op cache); what stays open is `getClass` — the
-   `+0x54` class id resolves through the session class list
-   (`[0x503270]+0x1FC`) and the class record's parameter table is undecoded, so
-   the member refuses by name. The player-mode loader never resolves the
-   record's twenty item ids (`+0x58`), which stays open as well.
-   `getMapCommonEventList` (`[[session+0x56F88]+0] + 0x1C`) answers the project
-   block's map-common-event list: `[+0]` is the 0x274-byte array `0x45A960`
-   builds during the game-data load (`0x4595F0`'s tail call at `0x45A675`) and
-   slot `+0x1C` wraps `[0x503270]+0xB0` (`0x45AA4C..0x45AA5D` / `0x459550`).
-   The port declares the member and refuses the returned list's `getCount` by
-   name until the project list is decoded. `joinGuestUnit`
-   (`0x43DAB0` takes five arguments and indexes the map by `y*width+x`) is
-   also open.
-4. the async event object `session+0x56F68` behind `0x426810`. That handler is
-   not the screen effect — it sets draw layer 2 (`0x448710`), draws
-   `session+0x56F68` twice through `0x448FB0` (at `+0x56F30`/`+0x56F34` on
-   layer 1 and at the scroll origin `+0x258`/`+0x25C` on layer 0) and runs an
-   optional blend block behind `[session+0x571FC]`. The fade itself is the JS
-   `MapLayer._drawColor` → `drawScreenColor()` path, which
-   `SceneManager.setEffectAllRange(true)` only arms (alpha 255 / range `ALL`);
-   the port stores both words.
-
-**Why this is three gates, not one.** The frame driver runs `ScriptCall_Move`
-before the two `ScriptCall_Draw` layers and errors out of the whole boundary
-when the move fails (`adapter::scene_frame`). So no battle-setup frame can
-commit until the entry chain itself completes, and that chain is the unit's
-class table, then the opening event list's one entry through the event machine,
-and only then the chip drawing. The chip blitter `0x4062D0` and the chip
-graphics set are the last gate, not the first.
-
-**Closure evidence.** Decode the class record's parameter table behind
-`getClass` and resolve the item ids the loader leaves unresolved, draw the map
-chips and units through shared capabilities, decode `joinGuestUnit` and the
-async event object; then the `BEFORESETUP` frame commits and the command list
-(`setupcommand_title`, `CommandLayoutType.BATTLESETUP`) follows once
-`OpeningEventFlowEntry` completes. Delete this entry when the stock `NewGame`
-commits a battle-setup frame.
-
-| Date | Change | Remaining scope |
-| --- | --- | --- |
-| 2026-12-10 | Registered while the scene-3 leaf pinned the driver chain: `newGame` → install → stack top 3 → `ScriptCall_Enter(3, -1)` after the frame's `Move`, observable through `diagnostics.scene`/`installed_map`; the entry stops at `IScriptMapInfo.getMapWidth` and the first frame's drawing is three declared no-draw members plus the screen effect. | The four tables above; the `CommandLayoutType.BATTLESETUP` list behind the command labels. |
-| 2026-12-10 | The map-info leaf answered the twelve members whose native getters read record cells, so the entry now passes `prepareMap` and its next stop is `IScriptMapInfo.custom` (the `OT_NGSortie` extension's `SortieSetting.isNGForceSortie`), registered as `SATD-srpgstudio-map-info`. The three draw entries now carry the call site and the missing shared-draw input in their own doc table. | The custom object, the chip cell arrays and chip graphics set, the unit/player tables, the screen effect's drawing. |
-| 2026-12-10 | The cell-array batch kept the record's two `width*height*4` arrays as words (`MapRecord::cells`/`cells_second`) and named `+0x290` the custom-data script text, so `IScriptMapInfo.custom` answers the empty object the start record's zero-length text produces and the entry passes the sortie setting. It also decoded the `IScriptGameSession` typelib member table (65 members, 54 functions, wrapper vtable `0x4DEB70` slot `7+index`), implemented the two session words the entry stores (`0x43D7C0`/`0x43D670`/`0x43D690`, constructor values `7`/`0` at `0x402305`/`0x401251`), and replaced `MetaSession.getTotalPlayerList`'s bare array with the empty `DataList`. The entry now stops at `session.getEnemyList` (`EnemyList.getMainList`, `singleton\singleton-unitlist.js:114`). | The current map object's lists (`+0x28C`/`+0x290`/`+0x294`), the six event-list members, `joinGuestUnit`, the chip cell encoding and chip graphics set, the screen effect's drawing. |
-| 2026-12-10 | The draw-family batch measured the three MapLayer draw entries (call shapes and native bodies) and the unit chip resolution, made the five object-argument draw members cross the host boundary as renderer-open no-ops (each row stays Open; `drawAsyncEventData`'s precedent), and made `drawUnitSet` skip this copy's empty unit-chip state (`[0x503270]+0x4D0` and its class-0x12C records are absent — the native empty state; the custom-charchip script path supplies the visuals). The retail BATTLESETUP entry completes and its frame loop runs clean with no stop. | Every renderer itself (nothing draws yet), the chip cell arrays/sets as visuals, the unit placement cells (+0x29C/+0x2A0 slide, +0x1A4/+0x1C0/+0x27C guards). |
-| 2026-12-11 | The list batch resolved `[session+0x264]`: it is the installed record, and `session+0x250` is the map object whose `+0x14` points at it and whose `+0x3C`/`+0x40` are the record's `+0x228`/`+0x230` list pointers (`0x418A50` is called with `ecx = [session+0x250]` at all five sites). The reset `0x418730` clears the same cells, so the two reads never shared a layout with the record's `+0x28C`/`+0x290` texts. All nine record-backed list members now answer their cell's measured count (the six event lists are the record's `+0x238`..`+0x24C` from `0x47FF3C..0x47FF9E`, in the member order), `MapRecord` keeps `tail_events`, and the start map measures `sub_lists [4,4,1,1,0,0]` / `tail_events [0,3,0,1,0,0]`. The stop moved from the undeclared member to `getData(0)` of the enemy list. `0x426810` was re-read: the fade is not there. | The class-0 element behind `getData`, `getMapCommonEventList`, `joinGuestUnit`, the chip blitter `0x4062D0` and chip graphics set, the async event object `session+0x56F68`. |
-| 2026-12-11 | The unit-cell batch retained the class-0 record's `0x50`-byte `+0x58` block (twenty item ids; the save writer `0x475390` writes the runtime pointers back as ids) and the `0x483A10` block's eleven parameter words (`+0xC..+0x34`, `0x2C` bytes at tag `>= 0x418`). It implemented `getParamValue` (`0x42CAF0`), `saveMhp` (`0x42BE50`, a no-op cache) and `getItem` (`0x42C3B0`: the player-mode loader zeroes all twenty runtime slots, `0x475FDF..0x476005`, so every slot is null), and named `getClass` (`0x42C4C0`, the `+0x54` class id through the session class list) as the next refusal. Measured on this copy: the start map's enemy `謎の化け物` carries item ids `[16, -1 x19]` and parameters `[23, 18, 18, 14, 10, 7, 5, 4, 7, 1, 6]`. The BATTLESETUP stop moved from `getItem` to `getClass`. | The class record's parameter table, the item-id resolution the player loader does not perform, `getMapCommonEventList`, `joinGuestUnit`, the chip blitter and chip set, the async event object. |
-| 2026-12-11 | The draw-input batch decoded the cell word (`0x40672A..0x406740`: chip id `bits 16..27`, selector `bits 28..31`; the low `u16` is not read on this path) and the blitter's guards: selector `0/1` reads `[0x503270]+0x4D0`, `2/3` reads `+0x490`, `4/5` draws nothing (`0x40678E..0x4067A6`), an empty or missed list skips the cell (`0x4067B2`, `0x4067C0`), and `0x403FC0` returns unless map state 0 is set (`0x403FCE`, again `0x4060F4`). `setMapState`/`isMapState` now carry the nine words at `session+0x268` (`0x43E01A` stores `value == -1`, `0x43E040` answers `-1`/`0`), so `drawMapSet` answers `undefined` while the gate is clear and refuses by name once it is set, `drawMapGrid` (`0x43DF70`, no gate) refuses for an installed record, and the cell decode is `MapCell`/`MapRecord::cell`. The chip lists are project-side: `0x492020` zeroes sixteen pointers at `+0x490` and sixteen at `+0x4D0`, and `0x495250` loads sixteen class-`0x12C` lists at `+0x490` (then two `0x12D` at `+0x510`, fifteen `0x12E` at `+0x520`, `0x12F` at `+0x598`, `0x130` at `+0x5A0`); the start map's 450 words are selector `2`/`3`, so its chips come from the first `0x12C` list. | The class-`0x12C` record's own layout (name at `+0xC`, frame list at `+0x1C`, sheet words at `+0x28`/`+0x2C`/`+0x30`, row/column tables at `+0x304`/`+0x3FC`), and `[0x503270]+0x4D0`'s writer (the constructor zeroes it; no loader in this image fills it). The stop stays `getClass`. |
-| 2026-12-12 | The map-common-event batch resolved `getMapCommonEventList`'s chain: `0x43D5B0` reads `session+0x56F88` (`0x45EDBA..0x45EDCC` copies `[0x5102E0]+0xC` there) → `[+0]` → `+0x1C`; `[manager+0]` is the 0x274-byte slot array `0x45A960` builds — called from the runtime-table builder `0x4595F0`'s tail (`0x45A675`) inside the game-data load (`0x45DCD8` passes `ecx = [0x5102E0]+0xC`), allocated at `0x45A98A..0x45A9B2` — and slot `+0x1C` takes `[0x503270]+0xB0` through the wrapper `0x459550` (`0x45AA4C..0x45AA5D`). The member is live on the player path; the earlier null-cell reading had missed the write through the call argument (`ecx`), not a load of `0x510554`. The stock `EventCommonArray.createArray` takes its second arm because `newGame` leaves base scene 3 (`0x416719`) and `_isMapCommonDisabled` is read off the `EventCommonArray` receiver, which nothing sets. The port now declares the member; the returned list's `getCount`/`getData` refuse by name and the BATTLESETUP stop moved from the undeclared-member trap to that refusal. | The project block's `+0xB0` list decode (its loader's grammar), the class-`0x1F4` map-common-event record fields `createArray` filters on, `joinGuestUnit`, the chip blitter and set, the async event object. |
-| 2026-12-12 | The opening-element batch decoded the `IScriptEvent` wrapper (typelib typeinfo 66; vtable `0x4DD930` slots 12..20: `getExecutedMark`/`setExecutedMark` `0x443880`/`0x4438B0` through `0x415EC0`, `isEvent` `0x4438E0` → `0x416200`, `useCachedEventPage` `0x443B30` (`+0x60`), `getAssociateRecollectionEvent` `0x443B50`, `startEvent` `0x443A50`), kept the record `+0x244` list's class-`0x1F4` elements (`MapEvent`: `+8` id, `+0x20` type, `+0x5C` enable, `+0x50`/`+0x54`, `0x1F5` pages), and answered `getOpeningEventList().getData(i)` with those six members. The executed mark is the install-copied registry (`0x418D80` seeds `{+0xC: 0, +0x10: element+8}` per element; `0x415EC0` reads `+0xC`, so a fresh element answers `FREE`). The BATTLESETUP stop moved from the `getData` refusal to `startEvent`: the measured page `0` carries command type `0x579`, whose class/cycle the event container has not read. | The map-record page's command classes in the event machine (`0x412350` start), the recollection table `[0x503270]+0x440` by `+0x54`, page conditions (`0x48A800` block, `0x4127C0` evaluator), `joinGuestUnit`, the chip blitter and set, the async event object. |
-
-## SATD-srpgstudio-map-info
-
-**Scope and current location.** [`script_js::session_current_map_info`](src/script_js.rs)
-and the [`MapRecord`](src/map_list.rs) cells. The affected behaviour is every
-`IScriptMapInfo` member read between `ScriptCall_Enter(3, -1)` and the frame's
-drawing.
-
-**What is measured.** The object is the `IScriptMapData` wrapper `0x480260`
-builds into the record's `+0x30C` cache; `[wrapper+4]` is the class-`0x190`
-record. Twelve members answer one record cell each (`getId` `+8`, `getName`
-`+0x18`, `getMapName` `+0x28C`, `getMapWidth` `+0x20`, `getMapHeight` `+0x24`,
-`getChapterNumber` `+0x2C`, `getSortieMaxCount` `+0x28`, `getSortiePosX/Y` the
-`+0x30` pairs with `-1` outside `0..+0x28`, `getMapType` `+0x1C4`,
-`isBattleSetupScreenDisplayable` `+0x1C0 != 0`, `isMapScroll` `+0x1C8 != 0`).
-The `+0x20`/`+0x24` answer is the engine's own bound: `0x445B50` bounds a chip
-index by `[+0x24]*[+0x20]` and then indexes a `0x24`-byte element array.
-
-**Remaining work.** `custom` (the per-map extension object the `OT_NGSortie`
-extension reads), `getDescription` (`+0x1C`), `getIconResourceHandle`,
-`getFixedBackgroundImage`, the seven music handles, `getReinforcementPosCount`/
-`getReinforcementPos`, `getForceSortieCount`/`getForceSortie` (`+0x27C`),
-`getSortieAggregation`, `getLocalSwitchTable`, `getVictoryCondition`/
-`getDefeatCondition`, `getShopDataList`, `getListFromUnitGroup`.
-
-**Closure evidence.** Decode each remaining cell or list and its getter, answer
-the member from it, and delete this entry when the `get` trap has no name left
-to refuse.
-
-| Date | Change | Remaining scope |
-| --- | --- | --- |
-| 2026-12-10 | Registered when the twelve record-cell members began answering; the map record keeps `+0x28`/`+0x30`/`+0x2C`/`+0x1C0`/`+0x1C4`/`+0x1C8` and the test `srpg_session_map_info_answers_the_record_cells_the_battlesetup_frame_reads` pins the answers and the `-1` bound. | The list above. |
+| 2026-12-12 | Registered when the map-list/map-info/battle-setup entries closed: the record decode, `BaseData.getMapList`, the full `IScriptMapInfo` table and the map chip/grid/unit draws are in place. | `joinGuestUnit`, the async event object `session+0x56F68` behind `0x426810`, the screen-effect fill, the class parameter table. |
 
 ## SATD-srpgstudio-meta-session-tables
 

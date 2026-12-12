@@ -1277,16 +1277,13 @@ pub fn base_data(
     // `+0xA0` comparing each record's `+8`, so a member only answers a record the
     // walk measured; an id outside that set fails by name with the walk's own
     // stop instead of reading as null.
-    let mut records = String::new();
     let mut facts = String::from("count=unread");
-    // Why the walk stopped, when it did: `getDataFromId` reports it for an id
-    // the walk never reached, so a caller sees the measured obstacle rather
-    // than a bare "not found".
-    let mut stop = String::new();
     let mut refusal = String::from(
-        "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the project map \
-         list at project +0xA0 is read only after the data section is decrypted",
+        "srpgstudio: BaseData.getMapList needs the decrypted data section \
+         (SATD-srpgstudio-scene-table); the project map list at project +0xA0 cannot be read \
+         without it",
     );
+    let mut published = false;
     if let Some(result) = map_list {
         match result {
             Ok(list) => {
@@ -1294,46 +1291,54 @@ pub fn base_data(
                 if let Some(first) = list.records.first() {
                     facts.push_str(&format!(" first={} name={}", first.index, first.name));
                 }
-                for record in &list.records {
-                    records.push_str(&format!(
-                        "{}\u{1}{}\u{1}{}\u{1}{}\u{1}{}\n",
-                        record.index, record.width, record.height, record.name, record.description
-                    ));
-                }
+                MAP_LIST_RECORDS.with(|slot| *slot.borrow_mut() = Some(list.clone()));
+                published = true;
                 // The list answers whenever it was decoded: its entries are the
                 // records the walk measured, and `getDataFromId` refuses an id
                 // outside that set with the walk's own stop.
                 refusal = String::new();
-                if !list.complete() {
-                    stop = list.stop.clone().unwrap_or_else(|| {
-                        format!(
-                            "the walk ended on a short list at {:#x} after {} of {} record(s) \
-                             (crate::map_list, {})",
-                            list.stop_at,
-                            list.records.len(),
-                            list.count,
-                            crate::map_list::SATD_MAP_LIST
-                        )
-                    });
-                }
             }
             Err(reason) => {
                 refusal = format!(
-                    "srpgstudio: BaseData.getMapList is Open (SATD-srpgstudio-scene-table); the \
-                     project map list at project +0xA0 is not decoded: {reason}"
+                    "srpgstudio: BaseData.getMapList could not decode the project map list at \
+                     project +0xA0 (SATD-srpgstudio-scene-table): {reason}"
                 );
             }
         }
     }
+    if !published {
+        MAP_LIST_RECORDS.with(|slot| *slot.borrow_mut() = None);
+    }
     log::debug!("P2A-MAP {facts}");
     let list_object = JsObject::with_object_proto(ctx.intrinsics());
-    // `list.getDataFromId(mapId)`: `0x45A730`'s lookup, over the walked records.
+    // `list.getCount()`/`getData(i)` are the `CScriptDataList` members over the
+    // walked records; `getDataFromId(mapId)` is `0x45A730`'s `+8` lookup.
+    let walked = MAP_LIST_RECORDS.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(0, |list| list.records.len())
+    });
+    constant_method(
+        &list_object,
+        "MapList",
+        "getCount",
+        JsValue::from(walked as f64),
+        ctx,
+    )
+    .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList.getCount: {error}"))?;
+    let at = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(map_record_at),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    list_object
+        .set(JsString::from("getData"), at, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList.getData: {error}"))?;
     let from_id = FunctionObjectBuilder::new(
         ctx.realm(),
-        NativeFunction::from_copy_closure_with_captures(
-            |_this, args, payload, ctx| map_record_from_id(args, payload, ctx),
-            JsValue::from(JsString::from(records + "\u{2}" + &stop)),
-        ),
+        NativeFunction::from_copy_closure(map_record_from_id),
     )
     .name(JsString::from("getDataFromId"))
     .length(1)
@@ -3220,7 +3225,7 @@ const SESSION_LISTS: [&str; 9] = [
 ///   answers null, which is what the engine's own `getData` writes for an index
 ///   past the count (`0x438AC0`'s miss arm stores `0` into the out-parameter).
 /// - The six class-`0x1F4` event lists keep a named refusal: their elements are
-///   priced and discarded (`SATD-srpgstudio-map-list`), so the port never walks
+///   kept element by element, so the port walks
 ///   a fabricated event.
 fn session_list(
     member: &str,
@@ -3248,20 +3253,14 @@ fn session_list(
         NativeFunction::from_copy_closure_with_captures(
             |_this, args, payload, ctx| {
                 let payload = payload.to_string(ctx)?.to_std_string_escaped();
-                let (member, offset) = payload.split_once('|').unwrap_or((payload.as_str(), "?"));
+                let (member, _offset) = payload.split_once('|').unwrap_or((payload.as_str(), "?"));
                 let index = args
                     .first()
                     .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
-                if member == "getOpeningEventList" {
-                    return session_opening_event(index, ctx);
-                }
                 if !UNIT_LIST_MEMBERS.contains(&member) {
-                    return Err(js_err(format!(
-                        "srpgstudio: session.{member} answered its element count from the \
-                         record's {offset} cell, but its elements are class-0x1F4 event records \
-                         this port prices and discards; the port does not fabricate one \
-                         (SATD-srpgstudio-map-list)"
-                    )));
+                    // The six event lists answer the `IScriptEvent` wrapper over
+                    // each kept class-`0x1F4` element.
+                    return session_opening_event(&member, index, ctx);
                 }
                 let unit = INSTALLED_MAP.with(|slot| {
                     let record = slot.borrow();
@@ -3415,7 +3414,7 @@ fn session_project_list_data(
         let Some(events) = events else {
             return Err(js_err(
                 "srpgstudio: game session.getMapCommonEventList.getData: the project list was \
-                 published without its decode (SATD-srpgstudio-map-list)"
+                 published without its decode"
                     .to_string(),
             ));
         };
@@ -3443,7 +3442,7 @@ fn project_event(
     let Some(record) = record else {
         return Err(js_err(format!(
             "srpgstudio: game session.getMapCommonEventList.getData({index}): the list declares \
-             {} record(s) but the walk finished {}: {} (SATD-srpgstudio-map-list)",
+             {} record(s) but the walk finished {}: {}",
             events.count,
             events.records.len(),
             events
@@ -3456,7 +3455,7 @@ fn project_event(
         return Err(js_err(format!(
             "srpgstudio: game session.getMapCommonEventList.getData({index}): the element (list \
              index {}) carries event type {:#x}, which has no type-9 map-common block; \
-             getCommonEventInfo is not defined for it (SATD-srpgstudio-map-list)",
+             getCommonEventInfo is not defined for it",
             record.index, record.kind
         )));
     };
@@ -3544,7 +3543,7 @@ fn session_project_list_member(
         "srpgstudio: game session.getMapCommonEventList: the project block's map-common-event \
          list ([0x503270]+0xB0, wrapped at slot +0x1C of the 0x45A960 array) is not in this \
          port's project decode, so {member} refuses instead of fabricating an empty list \
-         (SATD-srpgstudio-map-list)"
+        "
     )))
 }
 
@@ -3577,23 +3576,25 @@ fn session_project_list_member(
 ///
 /// Every other `IScriptEvent` member is a named refusal through the object's
 /// `get` trap.
-fn session_opening_event(index: i64, ctx: &mut Context) -> JsResult<JsValue> {
+fn session_opening_event(member: &str, index: i64, ctx: &mut Context) -> JsResult<JsValue> {
     let retained = INSTALLED_MAP.with(|slot| {
         let record = slot.borrow();
         record.as_ref().map(|record| {
             let events = record
-                .script_list_events("getOpeningEventList")
+                .script_list_events(member)
                 .unwrap_or(&[])
                 .to_vec();
-            (record.tail_events[3], events)
+            let count = record
+                .script_list_count(member)
+                .map_or(events.len() as u32, |(_, count)| count);
+            (count, events)
         })
     });
     let Some((count, events)) = retained else {
-        return Err(js_err(
-            "srpgstudio: session.getOpeningEventList.getData: the installed map record is gone, \
-             so the list cannot answer an element (SATD-srpgstudio-map-list)"
-                .to_string(),
-        ));
+        return Err(js_err(format!(
+            "srpgstudio: session.{member}.getData: the installed map record is gone, so the list \
+             cannot answer an element"
+        )));
     };
     let event = usize::try_from(index)
         .ok()
@@ -3602,9 +3603,9 @@ fn session_opening_event(index: i64, ctx: &mut Context) -> JsResult<JsValue> {
     let Some(event) = event else {
         if index >= 0 && (index as u64) < u64::from(count) {
             return Err(js_err(format!(
-                "srpgstudio: session.getOpeningEventList.getData({index}): the list declares \
-                 {count} element(s) but the record walk kept {}; the port does not fabricate \
-                 the missing element (SATD-srpgstudio-map-list)",
+                "srpgstudio: session.{member}.getData({index}): the list declares {count} \
+                 element(s) but the record walk kept {}; the port does not fabricate the missing \
+                 element",
                 events.len()
             )));
         }
@@ -3612,94 +3613,123 @@ fn session_opening_event(index: i64, ctx: &mut Context) -> JsResult<JsValue> {
     };
     let object = JsObject::with_object_proto(ctx.intrinsics());
     let id = event.id;
+    let payload = JsValue::from(JsString::from(format!("{member}|{index}")));
     for (name, function) in [
         (
             "getExecutedMark",
-            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
-                let mark = OPENING_EVENT_STATE.with(|state| {
-                    state.borrow().get(&id).copied().unwrap_or(OpeningEventState::FREE)
-                });
-                Ok(JsValue::from(f64::from(mark.mark)))
-            }) as NativeFunction,
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, _args, payload, ctx| {
+                    let (member, _) = opening_event_payload(payload, ctx)?;
+                    let mark = OPENING_EVENT_STATE.with(|state| {
+                        state
+                            .borrow()
+                            .get(&(member, id))
+                            .copied()
+                            .unwrap_or(OpeningEventState::FREE)
+                    });
+                    Ok(JsValue::from(f64::from(mark.mark)))
+                },
+                payload.clone(),
+            ) as NativeFunction,
         ),
         (
             "setExecutedMark",
-            NativeFunction::from_copy_closure(move |_this, args, ctx| {
-                let mark = args
-                    .first()
-                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
-                OPENING_EVENT_STATE.with(|state| {
-                    state
-                        .borrow_mut()
-                        .entry(id)
-                        .or_insert(OpeningEventState::FREE)
-                        .mark = mark as u32;
-                });
-                Ok(JsValue::undefined())
-            }),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, args, payload, ctx| {
+                    let (member, _) = opening_event_payload(payload, ctx)?;
+                    let mark = args
+                        .first()
+                        .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                    OPENING_EVENT_STATE.with(|state| {
+                        state
+                            .borrow_mut()
+                            .entry((member, id))
+                            .or_insert(OpeningEventState::FREE)
+                            .mark = mark as u32;
+                    });
+                    Ok(JsValue::undefined())
+                },
+                payload.clone(),
+            ),
         ),
         (
             "isEvent",
-            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
-                let event = opening_event_at(index)?;
-                Ok(JsValue::from(opening_event_page(index, &event)?.is_some()))
-            }),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, _args, payload, ctx| {
+                    let (member, index) = opening_event_payload(payload, ctx)?;
+                    let event = opening_event_at(&member, index)?;
+                    Ok(JsValue::from(opening_event_page(&member, index, &event)?.is_some()))
+                },
+                payload.clone(),
+            ),
         ),
         (
             "useCachedEventPage",
-            NativeFunction::from_copy_closure(move |_this, args, _ctx| {
-                let enabled = args.first().map_or(false, |value| value.to_boolean());
-                OPENING_EVENT_STATE.with(|state| {
-                    state
-                        .borrow_mut()
-                        .entry(id)
-                        .or_insert(OpeningEventState::FREE)
-                        .use_cached_event_page = enabled;
-                });
-                Ok(JsValue::undefined())
-            }),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, args, payload, ctx| {
+                    let (member, _) = opening_event_payload(payload, ctx)?;
+                    let enabled = args.first().map_or(false, |value| value.to_boolean());
+                    OPENING_EVENT_STATE.with(|state| {
+                        state
+                            .borrow_mut()
+                            .entry((member, id))
+                            .or_insert(OpeningEventState::FREE)
+                            .use_cached_event_page = enabled;
+                    });
+                    Ok(JsValue::undefined())
+                },
+                payload.clone(),
+            ),
         ),
         (
             "getAssociateRecollectionEvent",
-            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
-                let event = opening_event_at(index)?;
-                // `0x443B59`/`0x443B5F`: type 8, or a zero `+0x50`, is the
-                // null answer before the recollection table is touched.
-                if event.kind == 8 || event.recollection_gate == 0 {
-                    return Ok(JsValue::null());
-                }
-                Err(js_err(format!(
-                    "srpgstudio: session.getOpeningEventList.getData({index})\
-                     .getAssociateRecollectionEvent: the element's +0x54 id \
-                     {:#x} resolves in the recollection table at [0x503270]+0x440 \
-                     (0x443B65..0x443BAB), which this port does not decode \
-                     (SATD-srpgstudio-map-list)",
-                    event.recollection_id
-                )))
-            }),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, _args, payload, ctx| {
+                    let (member, index) = opening_event_payload(payload, ctx)?;
+                    let event = opening_event_at(&member, index)?;
+                    // `0x443B59`/`0x443B5F`: type 8, or a zero `+0x50`, is the
+                    // null answer before the recollection table is touched.
+                    if event.kind == 8 || event.recollection_gate == 0 {
+                        return Ok(JsValue::null());
+                    }
+                    Err(js_err(format!(
+                        "srpgstudio: session.{member}.getData({index})\
+                         .getAssociateRecollectionEvent: the element's +0x54 id \
+                         {:#x} resolves in the recollection table at \
+                         [0x503270]+0x440 (0x443B65..0x443BAB), which this port does not decode \
+                         (SATD-srpgstudio-event-params)",
+                        event.recollection_id
+                    )))
+                },
+                payload.clone(),
+            ),
         ),
         (
             "startEvent",
-            NativeFunction::from_copy_closure(move |_this, _args, _ctx| {
-                let event = opening_event_at(index)?;
-                let page = opening_event_page(index, &event)?;
-                let Some(page) = page else {
-                    // No condition-free page: the native answer is the same
-                    // as `0x443ABD`'s null test, nothing starts.
-                    return Ok(JsValue::undefined());
-                };
-                // `0x443AAC`: `startEvent` zeroes the exit code
-                // (`EventResult.OK`) before it selects the page, then pushes
-                // `[page+0xC]`'s first command to the machine (`0x412350`).
-                // The frame driver owns the machine, and a JS native cannot
-                // re-enter the hook runner (`SceneController.newGame` has the
-                // same shape), so the selected page is queued and the driver
-                // runs it after this hook returns. The page is kept whole:
-                // its command records carry the parameter words this port
-                // decodes, so the driver never reads a type without its cells.
-                OPENING_EVENT_START.with(|slot| slot.borrow_mut().push(page.clone()));
-                Ok(JsValue::undefined())
-            }),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_this, _args, payload, ctx| {
+                    let (member, index) = opening_event_payload(payload, ctx)?;
+                    let event = opening_event_at(&member, index)?;
+                    let page = opening_event_page(&member, index, &event)?;
+                    let Some(page) = page else {
+                        // No condition-free page: the native answer is the same
+                        // as `0x443ABD`'s null test, nothing starts.
+                        return Ok(JsValue::undefined());
+                    };
+                    // `0x443AAC`: `startEvent` zeroes the exit code
+                    // (`EventResult.OK`) before it selects the page, then pushes
+                    // `[page+0xC]`'s first command to the machine (`0x412350`).
+                    // The frame driver owns the machine, and a JS native cannot
+                    // re-enter the hook runner (`SceneController.newGame` has the
+                    // same shape), so the selected page is queued and the driver
+                    // runs it after this hook returns. The page is kept whole:
+                    // its command records carry the parameter words this port
+                    // decodes, so the driver never reads a type without its cells.
+                    OPENING_EVENT_START.with(|slot| slot.borrow_mut().push(page.clone()));
+                    Ok(JsValue::undefined())
+                },
+                payload.clone(),
+            ),
         ),
     ] {
         let method = FunctionObjectBuilder::new(ctx.realm(), function)
@@ -3710,11 +3740,18 @@ fn session_opening_event(index: i64, ctx: &mut Context) -> JsResult<JsValue> {
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| {
                 js_err(format!(
-                    "srpgstudio: session.getOpeningEventList.getData({index}).{name}: {error}"
+                    "srpgstudio: session.{member}.getData({index}).{name}: {error}"
                 ))
             })?;
     }
     Ok(declared_object(object, session_opening_event_get, ctx))
+}
+
+/// The `member|index` payload one event element's closures carry.
+fn opening_event_payload(payload: &JsValue, ctx: &mut Context) -> JsResult<(String, i64)> {
+    let text = payload.to_string(ctx)?.to_std_string_escaped();
+    let (member, index) = text.rsplit_once('|').unwrap_or((text.as_str(), "0"));
+    Ok((member.to_string(), index.parse().unwrap_or(0)))
 }
 
 /// The `get` trap of one opening-event element: only the six measured members
@@ -3732,11 +3769,11 @@ fn session_opening_event_get(
 /// A lookup that misses after the element object exists means the installed map
 /// changed under the caller; the member refuses by name instead of reading a
 /// different record.
-fn opening_event_at(index: i64) -> JsResult<crate::map_list::MapEvent> {
+fn opening_event_at(member: &str, index: i64) -> JsResult<crate::map_list::MapEvent> {
     let event = INSTALLED_MAP.with(|slot| {
         let record = slot.borrow();
         record.as_ref().and_then(|record| {
-            record.script_list_events("getOpeningEventList").and_then(|events| {
+            record.script_list_events(member).and_then(|events| {
                 usize::try_from(index)
                     .ok()
                     .and_then(|index| events.get(index))
@@ -3746,8 +3783,8 @@ fn opening_event_at(index: i64) -> JsResult<crate::map_list::MapEvent> {
     });
     event.ok_or_else(|| {
         js_err(format!(
-            "srpgstudio: session.getOpeningEventList.getData({index}): the element is no longer \
-             in the installed map record (SATD-srpgstudio-map-list)"
+            "srpgstudio: session.{member}.getData({index}): the element is no longer in the \
+             installed map record"
         ))
     })
 }
@@ -3762,6 +3799,7 @@ fn opening_event_at(index: i64) -> JsResult<crate::map_list::MapEvent> {
 /// `0x48A800` block are not decoded, so a conditioned page refuses by name
 /// rather than read as if it failed.
 fn opening_event_page<'a>(
+    member: &str,
     index: i64,
     event: &'a crate::map_list::MapEvent,
 ) -> JsResult<Option<&'a crate::map_list::MapEventPage>> {
@@ -3772,9 +3810,9 @@ fn opening_event_page<'a>(
     for page in &event.pages {
         if page.condition != 0 {
             return Err(js_err(format!(
-                "srpgstudio: session.getOpeningEventList.getData({index}).isEvent: page {} \
+                "srpgstudio: session.{member}.getData({index}).isEvent: page {} \
                  carries condition word {:#x}; the 0x48A800 condition structure and its \
-                 evaluator 0x4127C0 are not decoded (SATD-srpgstudio-map-list)",
+                 evaluator 0x4127C0 are not decoded (SATD-srpgstudio-event-params)",
                 page.index, page.condition
             )));
         }
@@ -3809,7 +3847,7 @@ impl OpeningEventState {
 }
 
 thread_local! {
-    static OPENING_EVENT_STATE: RefCell<std::collections::BTreeMap<u32, OpeningEventState>> =
+    static OPENING_EVENT_STATE: RefCell<std::collections::BTreeMap<(String, u32), OpeningEventState>> =
         const { RefCell::new(std::collections::BTreeMap::new()) };
     /// The pages `startEvent` queued for the frame driver, in call order.
     ///
@@ -3936,7 +3974,7 @@ fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResul
     // player-mode loader zeroes all twenty slots (`0x475FDF..0x476005`). The
     // record's own id block is kept on `PlaceUnit::item_ids`, but the loader
     // never resolves it into item objects, so every slot answers null rather
-    // than an invented weapon (`SATD-srpgstudio-battle-setup`).
+    // than an invented weapon (`SATD-srpgstudio-unit-custom`).
     set_unit_member(&object, "getItem", JsValue::null(), ctx)?;
     // `getSkillReferenceList` (`0x42D2F0`, slot 45): the whole body answers
     // `[element+0x1B4]` (AddRef'd, null when the cell is null), the object the
@@ -4772,56 +4810,35 @@ fn session_current_map_info(_this: &JsValue, _args: &[JsValue], ctx: &mut Contex
     // the interface body `0x43FBC0` AddRefs that cell (building an empty script
     // `Object` when it is null, throwing `"Address of invalid map data."` for a
     // destroyed record). This copy's installed start record carries a
-    // **zero-length** `+0x290` (`map_list::MapRecord::custom_script`, measured at
-    // `0x44AF7A` for record 63), so the native's custom object is the empty
-    // object and every extension lookup on it (`OT_NGSortie`, `fog`, …) answers
-    // `undefined`. The port answers exactly that: one empty object per map-info
-    // wrapper. A record whose `+0x290` is not empty keeps a named refusal,
-    // because evaluating the text as a custom object is not modelled (the native
-    // runs it in the same engine that built the record).
-    if record.custom_script.is_empty() {
-        let custom = JsObject::with_object_proto(ctx.intrinsics());
-        object
-            .set(JsString::from("custom"), JsValue::from(custom), false, ctx)
-            .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.custom: {error}")))?;
+    // **zero-length** `+0x290` (`map_list::MapRecord::custom_script`), so the
+    // native's custom object is the empty object and every extension lookup on
+    // it (`OT_NGSortie`, `fog`, …) answers `undefined`. The port evaluates the
+    // text in the same engine that runs the game scripts, which is what the
+    // native does; an empty text stays the empty object without an evaluation.
+    let custom = if record.custom_script.trim().is_empty() {
+        JsValue::from(JsObject::with_object_proto(ctx.intrinsics()))
     } else {
-        let custom = FunctionObjectBuilder::new(
-            ctx.realm(),
-            NativeFunction::from_copy_closure(custom_script_object),
-        )
-        .name(JsString::from("custom"))
-        .length(0)
-        .build();
-        object
-            .set(JsString::from("custom"), custom, false, ctx)
-            .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.custom: {error}")))?;
-    }
-    Ok(declared_object(object, map_info_get, ctx))
-}
-
-/// The `custom` member of a record whose `+0x290` text is not empty: the native
-/// would evaluate that text; this port does not run it, so the member names the
-/// record and the unread evaluation instead of answering a guessed object.
-fn custom_script_object(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    let facts = INSTALLED_MAP.with(|slot| slot.borrow().clone());
-    let record = match facts {
-        Some(record) => format!(
-            "record index {} ({}x{}, name {:?}, custom script {} byte(s))",
-            record.index,
-            record.width,
-            record.height,
-            record.name,
-            record.custom_script.len()
-        ),
-        None => "no record".to_string(),
+        let text = record.custom_script.clone();
+        let value = ctx
+            .eval(Source::from_bytes(text.as_bytes()))
+            .map_err(|error| {
+                js_err(format!(
+                    "srpgstudio: IScriptMapInfo.custom: the record's +0x290 text does not \
+                     evaluate: {error}"
+                ))
+            })?;
+        if !value.is_object() {
+            return Err(js_err(format!(
+                "srpgstudio: IScriptMapInfo.custom: the record's +0x290 text answered \
+                 {value:?}, not the extension object the +0x310 cache holds"
+            )));
+        }
+        value
     };
-    Err(js_err(format!(
-        "srpgstudio: IScriptMapInfo.custom is Open on the {record}: the native evaluates the \
-         record's +0x290 text through sys_getObjectFromString (0x46F8C0) into the +0x310 cache \
-         (0x480260), and this port does not run a record's custom-data text \
-         ({})",
-        crate::map_list::SATD_MAP_INFO
-    )))
+    object
+        .set(JsString::from("custom"), custom, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.custom: {error}")))?;
+    Ok(declared_object(object, map_info_get, ctx))
 }
 
 /// The `IScriptMapInfo` members answered from the record's own cells.
@@ -4840,7 +4857,7 @@ fn custom_script_object(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) 
 /// | `getMapType` | `0x43F800` | `+0x1C4` |
 /// | `isBattleSetupScreenDisplayable` | `0x43F820` | `+0x1C0 != 0` |
 /// | `isMapScroll` | `0x43F840` | `+0x1C8 != 0` |
-const MAP_INFO_ANSWERED: [&str; 26] = [
+const MAP_INFO_ANSWERED: [&str; 40] = [
     "getId",
     "getName",
     "getMapName",
@@ -4867,6 +4884,20 @@ const MAP_INFO_ANSWERED: [&str; 26] = [
     "setEnemyBattleMusicHandle",
     "setAllyBattleMusicHandle",
     "setBattleSetupMusicHandle",
+    "getDescription",
+    "getIconResourceHandle",
+    "getFixedBackgroundImage",
+    "getReinforcementPosCount",
+    "getReinforcementPos",
+    "getForceSortieCount",
+    "getForceSortie",
+    "getSortieAggregation",
+    "getLocalSwitchTable",
+    "getVictoryCondition",
+    "getDefeatCondition",
+    "getShopDataList",
+    "getListFromUnitGroup",
+    "getMapColorIndex",
 ];
 
 fn map_music_slot(member: &str) -> Option<(usize, bool)> {
@@ -4925,6 +4956,82 @@ fn map_info_member(
         "getMapType" => JsValue::from(f64::from(record.map_type)),
         "isBattleSetupScreenDisplayable" => JsValue::from(record.battle_setup_displayable != 0),
         "isMapScroll" => JsValue::from(record.map_scroll != 0),
+        "getDescription" => JsValue::from(JsString::from(record.description.clone())),
+        "getIconResourceHandle" => resource_handle(record.kind, record.style, Some("map icon"), ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo.getIconResourceHandle: {error}")))?,
+        "getFixedBackgroundImage" => {
+            let (first, reference) = record.fixed_background;
+            if first == 0 && reference == crate::sound::UNSET_REFERENCE {
+                JsValue::null()
+            } else {
+                resource_handle(first, reference, Some("map fixed background"), ctx).map_err(
+                    |error| {
+                        js_err(format!(
+                            "srpgstudio: IScriptMapInfo.getFixedBackgroundImage: {error}"
+                        ))
+                    },
+                )?
+            }
+        }
+        "getReinforcementPosCount" => JsValue::from(record.reinforcements.len() as f64),
+        "getReinforcementPos" => {
+            let index = js_int_arg(args, 0, &member, ctx)?;
+            let pos = usize::try_from(index)
+                .ok()
+                .and_then(|index| record.reinforcements.get(index).cloned());
+            match pos {
+                Some(pos) => reinforcement_object(&pos, ctx)?,
+                None => JsValue::null(),
+            }
+        }
+        "getForceSortieCount" => JsValue::from(record.force_sorties.len() as f64),
+        "getForceSortie" => {
+            let index = js_int_arg(args, 0, &member, ctx)?;
+            let sortie = usize::try_from(index)
+                .ok()
+                .and_then(|index| record.force_sorties.get(index).cloned());
+            match sortie {
+                Some(sortie) => force_sortie_object(&sortie, ctx)?,
+                None => JsValue::null(),
+            }
+        }
+        "getSortieAggregation" => sortie_aggregation_object(&record.sortie_aggregation, ctx)?,
+        "getLocalSwitchTable" => {
+            map_info_list("switches", record.local_switches.len(), ctx)?
+        }
+        "getVictoryCondition" => {
+            map_info_list("victory", record.victory_conditions.len(), ctx)?
+        }
+        "getDefeatCondition" => {
+            map_info_list("defeat", record.defeat_conditions.len(), ctx)?
+        }
+        "getShopDataList" => map_info_list("shops", record.shop_data.len(), ctx)?,
+        "getListFromUnitGroup" => {
+            let group = js_int_arg(args, 0, &member, ctx)?;
+            let group = u32::try_from(group).ok();
+            let units = group.and_then(|group| record.unit_group(group));
+            match (group, units) {
+                (Some(group), Some(units)) => {
+                    map_info_list(&format!("group{group}"), units.len(), ctx)?
+                }
+                (Some(group), None) => {
+                    return Err(js_err(format!(
+                        "srpgstudio: IScriptMapInfo.getListFromUnitGroup({group}): the group's \
+                         source is the base-data unit list [0x503270]+0x1F8 \
+                         (SATD-srpgstudio-base-data-lists), which the map record does not own"
+                    )));
+                }
+                (None, _) => JsValue::null(),
+            }
+        }
+        "getMapColorIndex" => {
+            let colors = PROJECT_EVENTS.with(|slot| {
+                slot.borrow()
+                    .as_ref()
+                    .map_or_else(Vec::new, |events| events.colors.clone())
+            });
+            JsValue::from(f64::from(record.map_color_index(&colors)))
+        }
         other => {
             if let Some((slot, is_setter)) = map_music_slot(other) {
                 if is_setter {
@@ -4949,6 +5056,462 @@ fn map_info_member(
         }
     };
     Ok(value)
+}
+
+/// One `IScriptMapInfo` list: `getCount` plus the element at an index.
+///
+/// `kind` selects the record list [`map_info_list_data`] reads; the native
+/// lists are `CScriptDataList` wrappers over the record's own containers, and
+/// an out-of-range `getData` answers null (`0x438AC0`).
+fn map_info_list(kind: &str, count: usize, ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        "IScriptMapInfo list",
+        "getCount",
+        JsValue::from(count as f64),
+        ctx,
+    )
+    .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo list.getCount: {error}")))?;
+    let get_data = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args, kind, ctx| {
+                let kind = kind.to_string(ctx)?.to_std_string_escaped();
+                let index = args
+                    .first()
+                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                map_info_list_data(&kind, index, ctx)
+            },
+            JsValue::from(JsString::from(kind)),
+        ),
+    )
+    .name(JsString::from("getData"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getData"), get_data, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptMapInfo list.getData: {error}")))?;
+    Ok(declared_object(object, map_info_list_get, ctx))
+}
+
+/// The `get` trap of one `IScriptMapInfo` list.
+fn map_info_list_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptMapInfo list", args, ctx)
+}
+
+/// One element of an `IScriptMapInfo` list, by the list's record cell.
+fn map_info_list_data(kind: &str, index: i64, ctx: &mut Context) -> JsResult<JsValue> {
+    let Some(record) = installed_record() else {
+        return Ok(JsValue::null());
+    };
+    let Some(index) = usize::try_from(index).ok() else {
+        return Ok(JsValue::null());
+    };
+    match kind {
+        "victory" => Ok(record
+            .victory_conditions
+            .get(index)
+            .map_or(JsValue::null(), |text| JsValue::from(JsString::from(text.clone())))),
+        "defeat" => Ok(record
+            .defeat_conditions
+            .get(index)
+            .map_or(JsValue::null(), |text| JsValue::from(JsString::from(text.clone())))),
+        "switches" => match record.local_switches.get(index) {
+            Some(_) => local_switch_object(index, ctx),
+            None => Ok(JsValue::null()),
+        },
+        "shops" => match record.shop_data.get(index) {
+            Some(shop) => shop_object(shop, ctx),
+            None => Ok(JsValue::null()),
+        },
+        group => {
+            let Some(group) = group.strip_prefix("group") else {
+                return Err(js_err(format!(
+                    "srpgstudio: IScriptMapInfo list: no element source named {group:?}"
+                )));
+            };
+            let group = group.parse::<u32>().map_err(|error| {
+                js_err(format!(
+                    "srpgstudio: IScriptMapInfo list: the group {group:?} is not a unit group: \
+                     {error}"
+                ))
+            })?;
+            let unit = record
+                .unit_group(group)
+                .and_then(|units| units.get(index))
+                .cloned();
+            match unit {
+                Some(unit) => {
+                    session_unit(&unit, ctx).map_err(|error| {
+                        js_err(format!(
+                            "srpgstudio: IScriptMapInfo.getListFromUnitGroup({group})[{index}]: \
+                             {error}"
+                        ))
+                    })
+                }
+                None => Ok(JsValue::null()),
+            }
+        }
+    }
+}
+
+/// The live local-switch record at `index` (`setSwitch` writes its `+0x20`).
+fn installed_switch(index: usize) -> Option<crate::map_list::LocalSwitch> {
+    INSTALLED_MAP.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|record| record.local_switches.get(index).cloned())
+    })
+}
+
+/// One `IScriptSwitchTable` element: the cells `0x482690`'s vtable reads.
+fn local_switch_object(index: usize, ctx: &mut Context) -> JsResult<JsValue> {
+    let missing = move || {
+        js_err(format!(
+            "srpgstudio: IScriptMapInfo.getLocalSwitchTable: the installed map record no longer \
+             carries switch {index}"
+        ))
+    };
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for (name, function) in [
+        (
+            "getSwitchId",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx: &mut Context| {
+                installed_switch(index)
+                    .map(|switch| JsValue::from(f64::from(switch.index)))
+                    .ok_or_else(|| {
+                        js_err(format!(
+                            "srpgstudio: IScriptSwitchTable.getSwitchId: switch {index} is gone"
+                        ))
+                    })
+            }) as NativeFunction,
+        ),
+        (
+            "getSwitchName",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx: &mut Context| {
+                installed_switch(index)
+                    .map(|switch| JsValue::from(JsString::from(switch.name)))
+                    .ok_or_else(|| js_err("srpgstudio: IScriptSwitchTable.getSwitchName: the \
+                        switch is gone"
+                        .to_string()))
+            }),
+        ),
+        (
+            "getSwitchDescription",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx: &mut Context| {
+                installed_switch(index)
+                    .map(|switch| JsValue::from(JsString::from(switch.description)))
+                    .ok_or_else(|| js_err("srpgstudio: IScriptSwitchTable.getSwitchDescription: \
+                        the switch is gone"
+                        .to_string()))
+            }),
+        ),
+        (
+            "isSwitchOn",
+            NativeFunction::from_copy_closure(move |_this, _args, _ctx: &mut Context| {
+                installed_switch(index)
+                    .map(|switch| JsValue::from(switch.on != 0))
+                    .ok_or_else(|| js_err("srpgstudio: IScriptSwitchTable.isSwitchOn: the \
+                        switch is gone"
+                        .to_string()))
+            }),
+        ),
+        (
+            "getSwitchResourceHandle",
+            NativeFunction::from_copy_closure(move |_this, _args, ctx: &mut Context| {
+                let switch = installed_switch(index).ok_or_else(missing)?;
+                resource_handle(switch.icon.0, switch.icon.1, Some("switch icon"), ctx)
+                    .map_err(|error| {
+                        js_err(format!(
+                            "srpgstudio: IScriptSwitchTable.getSwitchResourceHandle: {error}"
+                        ))
+                    })
+            }),
+        ),
+        (
+            "setSwitch",
+            NativeFunction::from_copy_closure(move |_this, args, ctx: &mut Context| {
+                let on = args
+                    .first()
+                    .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                INSTALLED_MAP.with(|slot| {
+                    if let Some(record) = slot.borrow_mut().as_mut() {
+                        if let Some(switch) = record.local_switches.get_mut(index) {
+                            switch.on = on as u32;
+                        }
+                    }
+                });
+                Ok(JsValue::undefined())
+            }),
+        ),
+    ] {
+        let method = FunctionObjectBuilder::new(ctx.realm(), function)
+            .name(JsString::from(name))
+            .length(0)
+            .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: IScriptSwitchTable.{name}: {error}")))?;
+    }
+    Ok(declared_object(object, iscript_table_get, ctx))
+}
+
+/// The `get` trap of one local-switch element.
+fn iscript_table_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptSwitchTable", args, ctx)
+}
+
+/// One `IScriptShopData` element: `getId` is the record's list index
+/// (`0x4DE030`); the shop layout's name lookup is the project `+0x6D4` table
+/// (`SATD-srpgstudio-base-data-lists`), which the element's trap names.
+fn shop_object(shop: &crate::map_list::ShopData, ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        "IScriptShopData",
+        "getId",
+        JsValue::from(f64::from(shop.index)),
+        ctx,
+    )
+    .map_err(|error| js_err(format!("srpgstudio: IScriptShopData.getId: {error}")))?;
+    Ok(declared_object(object, shop_data_get, ctx))
+}
+
+/// The `get` trap of one shop element.
+fn shop_data_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptShopData", args, ctx)
+}
+
+/// One `IScriptReinforcementPos` element.
+fn reinforcement_object(
+    pos: &crate::map_list::ReinforcementPos,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for (name, value) in [
+        ("getX", f64::from(pos.x)),
+        ("getY", f64::from(pos.y)),
+        ("getPageCount", pos.pages.len() as f64),
+    ] {
+        constant_method(
+            &object,
+            "IScriptReinforcementPos",
+            name,
+            JsValue::from(value),
+            ctx,
+        )
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: IScriptReinforcementPos.{name}: {error}"
+            ))
+        })?;
+    }
+    let index = pos.index;
+    let get_page = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(move |_this, args, ctx: &mut Context| {
+            let page = args
+                .first()
+                .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+            let page = usize::try_from(page).ok().and_then(|page| {
+                INSTALLED_MAP.with(|slot| {
+                    slot.borrow().as_ref().and_then(|record| {
+                        record
+                            .reinforcements
+                            .iter()
+                            .find(|pos| pos.index == index)
+                            .and_then(|pos| pos.pages.get(page))
+                            .cloned()
+                    })
+                })
+            });
+            match page {
+                Some(page) => reinforcement_page_object(&page, ctx),
+                None => Ok(JsValue::null()),
+            }
+        }),
+    )
+    .name(JsString::from("getPage"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getPage"), get_page, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptReinforcementPos.getPage: {error}")))?;
+    Ok(declared_object(object, reinforcement_pos_get, ctx))
+}
+
+/// The `get` trap of one reinforcement position.
+fn reinforcement_pos_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptReinforcementPos", args, ctx)
+}
+
+/// One `IScriptReinforcementPage` element: the cells the `0x4827A0` loader
+/// reads and the vtable `0x4DFD90` getters answer.
+fn reinforcement_page_object(
+    page: &crate::map_list::ReinforcementPage,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    for (name, value) in [
+        ("getDirectionType", JsValue::from(f64::from(page.direction))),
+        ("getStartTurn", JsValue::from(f64::from(page.start_turn))),
+        ("getEndTurn", JsValue::from(f64::from(page.end_turn))),
+        ("getTurnType", JsValue::from(f64::from(page.turn_type))),
+        ("isForce", JsValue::from(page.force != 0)),
+        ("isRelativeTurn", JsValue::from(page.relative_turn != 0)),
+        ("isCondition", JsValue::from(page.condition != 0)),
+    ] {
+        constant_method(&object, "IScriptReinforcementPage", name, value, ctx).map_err(
+            |error| {
+                js_err(format!(
+                    "srpgstudio: IScriptReinforcementPage.{name}: {error}"
+                ))
+            },
+        )?;
+    }
+    // `getSourceUnit` (`0x436200`) resolves the page's `+0xC` id in the map's
+    // `+0x254` unit list, which the walk keeps as `tail_units[3]`.
+    let source = page.source_unit_id;
+    let get_source = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(move |_this, _args, ctx: &mut Context| {
+            let unit = INSTALLED_MAP.with(|slot| {
+                slot.borrow().as_ref().and_then(|record| {
+                    record.tail_units[3]
+                        .iter()
+                        .find(|unit| unit.index == source)
+                        .cloned()
+                })
+            });
+            match unit {
+                Some(unit) => session_unit(&unit, ctx).map_err(|error| {
+                    js_err(format!(
+                        "srpgstudio: IScriptReinforcementPage.getSourceUnit: {error}"
+                    ))
+                }),
+                None => Ok(JsValue::null()),
+            }
+        }),
+    )
+    .name(JsString::from("getSourceUnit"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getSourceUnit"), get_source, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: IScriptReinforcementPage.getSourceUnit: {error}"
+            ))
+        })?;
+    Ok(declared_object(object, reinforcement_page_get, ctx))
+}
+
+/// The `get` trap of one reinforcement page.
+fn reinforcement_page_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptReinforcementPage", args, ctx)
+}
+
+/// One `IScriptForceSortie` element: `getUnit` resolves the `+0xC` id in the
+/// session's player list (empty in this port, so an unmatched id answers null,
+/// the native lookup miss) and `getNumber` answers `+0x10`.
+fn force_sortie_object(
+    sortie: &crate::map_list::ForceSortie,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let unit = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx: &mut Context| {
+            Ok(JsValue::null())
+        }),
+    )
+    .name(JsString::from("getUnit"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getUnit"), unit, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: IScriptForceSortie.getUnit: {error}")))?;
+    constant_method(
+        &object,
+        "IScriptForceSortie",
+        "getNumber",
+        JsValue::from(f64::from(sortie.number)),
+        ctx,
+    )
+    .map_err(|error| js_err(format!("srpgstudio: IScriptForceSortie.getNumber: {error}")))?;
+    Ok(declared_object(object, force_sortie_get, ctx))
+}
+
+/// The `get` trap of one forced-sortie element.
+fn force_sortie_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptForceSortie", args, ctx)
+}
+
+/// `IScriptMapInfo.getSortieAggregation()`: `getObjectCount` counts the
+/// `+0x2A0` list's elements and `getObject(i)` answers one id.
+fn sortie_aggregation_object(objects: &[u32], ctx: &mut Context) -> JsResult<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        "IScriptSortieAggregation",
+        "getObjectCount",
+        JsValue::from(objects.len() as f64),
+        ctx,
+    )
+    .map_err(|error| {
+        js_err(format!(
+            "srpgstudio: IScriptSortieAggregation.getObjectCount: {error}"
+        ))
+    })?;
+    let get_object = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, args, ctx: &mut Context| {
+            let index = args
+                .first()
+                .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+            let object = INSTALLED_MAP.with(|slot| {
+                slot.borrow().as_ref().and_then(|record| {
+                    usize::try_from(index)
+                        .ok()
+                        .and_then(|index| record.sortie_aggregation.get(index).copied())
+                })
+            });
+            Ok(object.map_or(JsValue::null(), |id| JsValue::from(f64::from(id))))
+        }),
+    )
+    .name(JsString::from("getObject"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getObject"), get_object, false, ctx)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: IScriptSortieAggregation.getObject: {error}"
+            ))
+        })?;
+    Ok(declared_object(object, sortie_aggregation_get, ctx))
+}
+
+/// The `get` trap of the sortie-aggregation object.
+fn sortie_aggregation_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptSortieAggregation", args, ctx)
 }
 
 /// The `get` trap of the map-info object: the answered members resolve from
@@ -4982,16 +5545,11 @@ fn map_info_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsRe
         None => "no record".to_string(),
     };
     Err(js_err(format!(
-        "srpgstudio: IScriptMapInfo.{name} is Open ({}); the installed \
+        "srpgstudio: IScriptMapInfo.{name} is not a member of the interface; the installed \
          start map is {record}, and the map object 0x418A50 builds and 0x418E00 installs \
          (0x320 bytes, class 0x190, vtable 0x4E1350) answers its record cells through the \
-         wrapper 0x4DEFF8 (the +0x30C cache 0x480260 builds). This member's cell or list is \
-         not decoded: getDescription (+0x1C), getIconResourceHandle, getFixedBackgroundImage, \
-         getReinforcementPosCount/Pos, getForceSortieCount/\
-         getForceSortie (+0x27C), getSortieAggregation, getLocalSwitchTable, \
-         getVictoryCondition/getDefeatCondition, getShopDataList and getListFromUnitGroup \
-         stay unread (docs/native-api/srpgstudio.md, crate::map_list)",
-        crate::map_list::SATD_MAP_INFO
+         wrapper 0x4DEFF8 (the +0x30C cache 0x480260 builds). The answered table \
+         (MAP_INFO_ANSWERED) carries every member the type library names"
     )))
 }
 
@@ -5102,15 +5660,19 @@ fn session_draw_map_grid(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -
     let Some(record) = installed_record() else {
         return Ok(JsValue::undefined());
     };
-    Err(js_err(format!(
-        "srpgstudio: game session.drawMapGrid draws the cell grid over the installed map {}/{}x{} \
-         through the graphics device's line slot (0x43DDD0; the call's colour/alpha arguments are \
-         consumed), and its line positions need the cell size (session+0xF08/+0xF0C, the project \
-         record's +0x708/+0x70C, stored as zero by this port) and the scroll origin \
-         (session+0x258/+0x25C, not modelled) (SATD-srpgstudio-map-scene; \
-         SATD-srpgstudio-project-fields)",
-        record.index, record.width, record.height
-    )))
+    // The two arguments are the line colour and alpha (`drawMapGrid(0x0, 64)`);
+    // `color_arg` reads the word and the alpha beside it.
+    let color = crate::draw::map_grid_color(args, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: game session.drawMapGrid: {error:#}")))?;
+    let lines = crate::draw::with_state(|state| state.draw_map_grid(&record, color))
+        .map_err(|error| js_err(format!("srpgstudio: {error:#}")))?;
+    log::debug!(
+        "srpgstudio: drawMapGrid pushed {lines} boundary line(s) over map {} ({}x{})",
+        record.index,
+        record.width,
+        record.height
+    );
+    Ok(JsValue::undefined())
 }
 
 /// `session.drawUnitSet(flag, flag, flag, index, index2)`: the measured body is
@@ -5944,62 +6506,151 @@ fn media_active_time(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> 
 /// (`singleton\singleton-rendercontrol.js:1274/1285` calls `getName`). An id the
 /// walk did not reach fails by name: `0x45A730` would compare every record's
 /// `+8` and find it, and this port has not read those records.
-fn map_record_from_id(
-    args: &[JsValue],
-    payload: &JsValue,
+thread_local! {
+    /// The project map list the base-data object was built from, so the
+    /// `DataMapInfo` list members answer the walked records without a string
+    /// round trip. Published by [`base_data`]; cleared when the list is not
+    /// decoded, so a stale host never answers an older section.
+    static MAP_LIST_RECORDS: RefCell<Option<crate::map_list::MapList>> =
+        const { RefCell::new(None) };
+}
+
+/// The published map list, cloned out of its cell so the borrow ends before
+/// the answer is built.
+fn published_map_list() -> Option<crate::map_list::MapList> {
+    MAP_LIST_RECORDS.with(|slot| slot.borrow().clone())
+}
+
+/// `MapList.getData(index)`: the walked record at `index`, or null past the
+/// list (`0x438AC0` writes a null out-parameter on a miss).
+fn map_record_at(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let index = args
+        .first()
+        .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+    let record = published_map_list().and_then(|list| {
+        usize::try_from(index)
+            .ok()
+            .and_then(|index| list.records.get(index).cloned())
+    });
+    match record {
+        Some(record) => map_record_object(&record, ctx),
+        None => Ok(JsValue::null()),
+    }
+}
+
+/// `MapList.getDataFromId(id)`: `0x45A730` compares every record's `+8` and
+/// answers the match. The walked set is the only set the port measured, so an
+/// id outside it names the walk's own stop instead of answering null the
+/// native would not reach.
+fn map_record_from_id(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let id = js_int_arg(args, 0, "MapList.getDataFromId", ctx)? as u32;
+    let list = published_map_list().ok_or_else(|| {
+        js_err(
+            "srpgstudio: MapList.getDataFromId: the project map list was published without its \
+             decode"
+                .to_string(),
+        )
+    })?;
+    if let Some(record) = list.record_with_index(id) {
+        return map_record_object(record, ctx);
+    }
+    let stop = list.stop.clone().unwrap_or_else(|| {
+        format!(
+            "the walk ended on a short list at {:#x} after {} of {} record(s)",
+            list.stop_at,
+            list.records.len(),
+            list.count
+        )
+    });
+    Err(js_err(format!(
+        "srpgstudio: MapList.getDataFromId({id}): 0x45A730 compares each record's +8 and the \
+         walk did not reach id {id}: {stop}"
+    )))
+}
+
+/// One `DataMapInfo` record of `getMapList()`: the cells the stock
+/// `singleton-rendercontrol.js` caller reads (`getName`) plus the map object's
+/// measured record cells.
+fn map_record_object(
+    record: &crate::map_list::MapRecord,
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
-    let id = js_int_arg(args, 0, "MapList.getDataFromId", ctx)? as u32;
-    let text = payload.to_string(ctx)?.to_std_string_escaped();
-    // The payload is the walked records, `\u{2}`, then the walk's stop.
-    let (text, stop) = text.split_once('\u{2}').unwrap_or((&text, ""));
-    for line in text.lines() {
-        let mut fields = line.split('\u{1}');
-        let Some(index) = fields.next() else { continue };
-        let Ok(index) = index.parse::<u32>() else {
-            continue;
-        };
-        let width = fields.next().unwrap_or("0");
-        let height = fields.next().unwrap_or("0");
-        let name = fields.next().unwrap_or("");
-        let description = fields.next().unwrap_or("");
-        if index != id {
-            continue;
-        }
-        let record = JsObject::with_object_proto(ctx.intrinsics());
-        record
-            .set(JsString::from("getId"), JsValue::from(f64::from(index)), false, ctx)
-            .map_err(|error| js_err(format!("MapInfo.getId: {error}")))?;
-        for (key, value) in [
-            ("getName", name),
-            ("getDescription", description),
-        ] {
-            let owned = JsValue::from(JsString::from(value));
-            constant_method(&record, "MapInfo", key, owned, ctx)
-                .map_err(|error| js_err(error.to_string()))?;
-        }
-        for (key, value) in [("getWidth", width), ("getHeight", height)] {
-            let number = value.parse::<f64>().unwrap_or(0.0);
-            constant_method(
-                &record,
-                "MapInfo",
-                key,
-                JsValue::from(number),
-                ctx,
-            )
-            .map_err(|error| js_err(error.to_string()))?;
-        }
-        return Ok(record.into());
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let cells: [(&str, JsValue); 11] = [
+        ("getId", JsValue::from(f64::from(record.index))),
+        ("getName", JsValue::from(JsString::from(record.name.clone()))),
+        (
+            "getDescription",
+            JsValue::from(JsString::from(record.description.clone())),
+        ),
+        ("getMapName", JsValue::from(JsString::from(record.tile_text.clone()))),
+        ("getWidth", JsValue::from(f64::from(record.width))),
+        ("getHeight", JsValue::from(f64::from(record.height))),
+        ("getChapterNumber", JsValue::from(f64::from(record.chapter))),
+        ("getSortieMaxCount", JsValue::from(f64::from(record.sortie_max))),
+        ("getMapType", JsValue::from(f64::from(record.map_type))),
+        (
+            "isBattleSetupScreenDisplayable",
+            JsValue::from(record.battle_setup_displayable != 0),
+        ),
+        ("isMapScroll", JsValue::from(record.map_scroll != 0)),
+    ];
+    for (name, value) in cells {
+        constant_method(&object, "MapInfo", name, value, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: MapInfo.{name}: {error}")))?;
     }
-    let stop = if stop.is_empty() {
-        format!("the walk ended on a short list (crate::map_list, {})", crate::map_list::SATD_MAP_LIST)
-    } else {
-        stop.to_string()
-    };
-    Err(js_err(format!(
-        "srpgstudio: MapList.getDataFromId({id}) is Open (SATD-srpgstudio-scene-table); 0x45A730 \
-         compares each record's +8 and the walk did not reach id {id}: {stop}"
-    )))
+    // The `+0x30` sortie-position pairs: `0x43EEA0`/`0x43EEF0` answer the two
+    // words and `-1` outside `0..[+0x28]`.
+    let positions = record
+        .sortie_positions
+        .iter()
+        .map(|(x, y)| format!("{x},{y}"))
+        .collect::<Vec<_>>()
+        .join(";");
+    for member in ["getSortiePosX", "getSortiePosY"] {
+        let payload = JsValue::from(JsString::from(format!("{member}|{positions}")));
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |_this, args, payload, ctx| {
+                    let text = payload.to_string(ctx)?.to_std_string_escaped();
+                    let (member, positions) =
+                        text.split_once('|').unwrap_or((text.as_str(), ""));
+                    let index = args
+                        .first()
+                        .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i64);
+                    let pair = usize::try_from(index)
+                        .ok()
+                        .and_then(|index| positions.split(';').nth(index))
+                        .and_then(|pair| pair.split_once(','))
+                        .and_then(|(x, y)| Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?)));
+                    let answer = match (member, pair) {
+                        (_, Some((x, _))) if member == "getSortiePosX" => x,
+                        (_, Some((_, y))) if member == "getSortiePosY" => y,
+                        _ => -1,
+                    };
+                    Ok(JsValue::from(f64::from(answer)))
+                },
+                payload,
+            ),
+        )
+        .name(JsString::from(member))
+        .length(1)
+        .build();
+        object
+            .set(JsString::from(member), method, false, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: MapInfo.{member}: {error}")))?;
+    }
+    Ok(declared_object(object, map_list_record_get, ctx))
+}
+
+/// The `get` trap of one `DataMapInfo` record.
+fn map_list_record_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("DataMapInfo", args, ctx)
 }
 
 fn media_set_active_time(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -6243,12 +6894,11 @@ fn new_game_refusal(start: NewGameStart) -> Option<String> {
              compares each record's +8 in the project map list at +0xA0, then 0x47F270 builds the \
              0x320-byte map object and 0x418E00 installs it) before it enters scene 3 \
              (BATTLESETUP); the walk reached {} of {} records and none carries id {}, so the start \
-             map's record is not read (crate::map_list, {})",
+             map's record is not read (crate::map_list)",
             start.start_map,
             start.map_walked,
             start.map_count,
-            start.start_map,
-            crate::map_list::SATD_MAP_LIST
+            start.start_map
         ))
     }
 }

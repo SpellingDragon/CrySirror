@@ -340,6 +340,31 @@ impl HostServices for TitleHost {
             opaque,
         })
     }
+    fn storage(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<std::sync::Arc<dyn crysirror_core::service::ClientStorage>> {
+        struct EmptyStorage;
+        impl crysirror_core::service::ClientStorage for EmptyStorage {
+            fn read(&self, _path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(crysirror_core::Error::NotFound)
+            }
+            fn write_atomic(&self, _path: &VfsPath, _data: &[u8]) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::ReadOnly)
+            }
+            fn remove(&self, _path: &VfsPath) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::ReadOnly)
+            }
+            fn list(
+                &self,
+                _mount: crysirror_core::path::Mount,
+                _dir: &str,
+            ) -> crysirror_core::Result<Vec<String>> {
+                Ok(Vec::new())
+            }
+        }
+        Ok(std::sync::Arc::new(EmptyStorage))
+    }
 }
 
 impl TitleHost {
@@ -1412,7 +1437,7 @@ function ScriptCall_Draw(sceneType, layerNumber, commandType) {
 /// session words the port models, answers the map, unit and class members the
 /// battle-setup entry reads, and names the unit member it cannot back instead
 /// of drawing a battle-setup frame from invented fields
-/// (`crates/crysirror-srpgstudio/SATD.md` `SATD-srpgstudio-battle-setup`).
+/// (the map object's `IScriptMapInfo` layer; see `crate::map_list`).
 #[test]
 fn srpg_title_real_copy_enter_draws_the_transition_fill() -> anyhow::Result<()> {
     let Some(dir) = retail_dir_or_skip("srpg_title_real_copy_enter_draws_the_transition_fill")
@@ -1825,7 +1850,47 @@ fn chip_map(width: u32, height: u32, cells: Vec<u32>, cells_second: Vec<u32>) ->
         sub_lists: [0; 6],
         place_units: [Vec::new(), Vec::new(), Vec::new()],
         tail_events: [0; 6],
-        opening_events: Vec::new(),
+        events: Default::default(),
+        music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
+        end: 0,
+        ..chip_map_defaults()
+    }
+}
+
+/// The map-record fields [`chip_map`] leaves at their empty/zero value.
+fn chip_map_defaults() -> crysirror_srpgstudio::map_list::MapRecord {
+    crysirror_srpgstudio::map_list::MapRecord {
+        index: 0,
+        width: 0,
+        height: 0,
+        sortie_max: 0,
+        sortie_positions: Vec::new(),
+        chapter: 0,
+        color_id: 0,
+        battle_setup_displayable: 0,
+        map_type: 0,
+        map_scroll: 0,
+        fixed_background: (0, crysirror_srpgstudio::sound::UNSET_REFERENCE),
+        cells: Vec::new(),
+        cells_second: Vec::new(),
+        tile_text: String::new(),
+        custom_script: String::new(),
+        kind: 0,
+        style: 0x20000,
+        name: String::new(),
+        description: String::new(),
+        sub_lists: [0; 6],
+        place_units: [Vec::new(), Vec::new(), Vec::new()],
+        tail_events: [0; 6],
+        events: Default::default(),
+        local_switches: Vec::new(),
+        reinforcements: Vec::new(),
+        force_sorties: Vec::new(),
+        sortie_aggregation: Vec::new(),
+        victory_conditions: Vec::new(),
+        defeat_conditions: Vec::new(),
+        shop_data: Vec::new(),
+        tail_units: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
         music_handles: crysirror_srpgstudio::map_list::DEFAULT_MUSIC_HANDLES,
         end: 0,
     }
@@ -2123,6 +2188,7 @@ fn placed_unit(
     wait: u32,
 ) -> crysirror_srpgstudio::map_list::PlaceUnit {
     crysirror_srpgstudio::map_list::PlaceUnit {
+        index: 0,
         name: name.to_string(),
         description: String::new(),
         map_x,
