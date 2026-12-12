@@ -1178,41 +1178,36 @@ circuit), and the `tests/vm.rs` anchor runs green without its `#[ignore]`. The s
 fix is a capability of its own and landed as its own commit, separate from this
 adapter's record.
 
-## SATD-artemis-screen-transition
+## SATD-artemis-screen-transition (resolved 2026-12-12)
 
-**Scope and current location.** `src/vm.rs` `Machine::begin_transition`, the
-`Transition`/`TransitionKind` record and the `trans` row in `src/host_map.rs`
-(`TRANS_HANDLER`, `TRANS_ATTRIBUTES`).
+**Scope and current location.** `src/vm.rs` `Machine::begin_transition`,
+`Machine::advance_transition`, `Machine::present_transition_frame`,
+`Transition`/`TransitionKind`/`ActiveTransition`, `src/snapshot.rs`
+`Session::active_transition`, and `src/host_map.rs` `TRANS_HANDLER`/`TRANS_ATTRIBUTES`.
 
-**Detail.** The native handler (RVA 0x172830) does two things the adapter splits:
-it writes the request's script status and it builds a 0x90-byte transition object
-that it stores at `[engine+0x3604]` and registers with the transition list
-(0x17fad0) — the fade form carries `atoi(time)` (0x172a5e) and the rule form
-carries the resolved rule sheet and `vague`. The per-frame tick advances that
-object and the renderer composites the alpha ramp or the rule mask over the
-presented frame. Only the instant form arms the clock cell `[engine+0xacc]`
-(0x17295c); the timed forms arm no deadline, so the script does not wait for the
-fade natively — the retail framework queues its own `wait` for the visible
-duration (`system/extend/image_sys.lua:90`). The workspace has no shared
-transition surface: `HostServices` publishes retained visuals and frames, not a
-cross-fade between two presented states, and the rule-mask path needs a shared
-image-mask composite. The adapter therefore records the request and writes the same
-status (4 for the instant form, 2 for the timed forms); since batch 7 it also
-follows the cell: only the instant form arms the zero-length deadline and
-yields, the timed forms return to the stream with no VM wait, as the handler
-does (the framework's queued `eqwait` at `system/extend/image_sys.lua:90`
-carries the visible duration). It draws no transition; the layer switch happens
-at the dispatch frame instead of after `time` milliseconds.
+**Resolution.** `begin_transition` retains `Transition` metadata and script-status
+behaviour (status 4 for instant/`input="0"`, status 2 for timed forms, zero-length
+clock wait for `type="0"`, and non-blocking stream return for `type="1"`/`type="2"`),
+while starting `ActiveTransition` for timed transitions (`time > 0`). On start, the
+adapter freezes the outgoing frame via `HostServices::begin_frame_capture` (falling
+back to a black frame when capture is unsupported) and decodes `rule` sheets via
+`ImageMetadata::begin_encoded` for `type="2"`:
 
-**Remaining work.** Add the shared transition capability (an alpha fade between
-the current and next composed frame, plus a rule-sheet mask composite), then
-have `begin_transition` submit it and drive its completion from the transition
-object. The pacing yield is gone (batch 7): the timed forms already follow the
-native no-wait shape, so what remains is the composite itself.
+- `type="1"` (`fade`): publishes the captured frame as an overlay sprite at
+  `z = i32::MAX - 1` and updates `Sprite::tint` alpha monotonically along
+  `1.0 - elapsed_ms / duration_ms` each `step()`.
+- `type="2"` (`rule` + `vague`): evaluates per-pixel feather masking against the
+  decoded rule sheet luminance with feather width `vague` (`0..=255`), publishes the
+  composited RGBA frame through `HostServices::publish_image_resource` (or `upload_rgba`),
+  and removes/releases transient overlay resources on completion or skip input
+  (`input != "0"`).
 
-**Closure evidence.** A retail `brand_logo` where the background switch is
-visually late by `time`, and a rule transition whose mask is loaded from the
-named sheet, both observed through the host's composed frames.
+`ActiveTransition` is serialized in `Session::active_transition` and runtime worker
+state stays transient in `Machine`.
+
+**Verification.** Covered by unit tests in `crates/crysirror-artemis/tests/vm.rs`
+for fade progress ramps, rule+vague compositing, skip input completion, snapshot
+round-trip, and negative parameter checks.
 
 ## SATD-artemis-audio-record
 
@@ -1492,43 +1487,26 @@ read back by the original program, or a disassembly walk of the reference path
 that pins the wire form; then the corresponding failing branch becomes a
 handled one and this record shrinks.
 
-## SATD-artemis-animation-timeline
+## SATD-artemis-animation-timeline (resolved 2026-12-12)
 
-**Scope and current location.** `src/vm.rs` `Animation`,
-`AnimationFrame`, `record_animation` and `delete_animation`; the `anime` and
+**Scope and current location.** `src/vm.rs` `Animation`, `AnimationFrame`,
+`record_animation`, `advance_animations`, `delete_animation`, and the `anime` /
 `animedel` rows of `src/host_map.rs`.
 
-**Detail.** The native `anime` handler (RVA 0x16f560) is a texture-and-frame
-builder. The adapter keeps what the body states as state: one timeline per `id`
-with the `init` file, the `loop` count, the frames (`file`, `mask`, `time` in
-milliseconds) and the `end` length. `init` contributes its frame at 0 ms
-because the body reads `time` only after the `add`/`end` lookup
-(0x17030b); `mask` belongs to the frame because the shared file block reads it
-(0x16f7f2/0x16f85d) and hands it to the texture builder. What stays open:
+**Resolution.** `Machine::step` and `"anime"` execution now drive `advance_animations`,
+sampling each timeline at `self.now - start_ms` across `init`/`add`/`end` and `loop`
+counts (`-1` wraps indefinitely modulo `finish_ms`, `0` plays once and holds the final
+frame, `N > 0` plays `N + 1` iterations). Each frame resolves `file` and optional `mask`
+through magic path expansion and pack lookup, validates and parses `clip="x,y,w,h"`,
+crops and modulates RGBA pixels via `ImageMetadata::begin_encoded` +
+`publish_image_resource`/`upload_rgba` (cached per `(file, clip, mask)`), and submits
+`Command::PutVisual` on the bound layer handle or an adapter-allocated handle (inheriting
+`left`/`top`/`alpha` and visibility when a matching layer node exists). `animedel`
+clears both timeline state and visual nodes.
 
-- the per-frame sampler and draw path that would read a timeline and publish a
-  frame. The body draws nothing, and no call site that samples a timeline by id
-  is located, so no shared visual is submitted for an animation;
-- the texture the handler builds from each frame's `file`. The adapter records
-  the name only; it does not open the entry or publish a sheet, because the
-  consumer above it does not exist yet;
-- the `clip` rect the wrapper computes (`system/extend/adv_mw.lua:188-190`).
-  No `clip` literal is in the body, so the value is accepted as transport and
-  never applied.
-
-`animedel` is registered on `0x567e80`, the body `lydel` uses, so the adapter
-runs the layer deleter; dropping the timeline under the same id is the
-adapter's model of a node that owns its record, not a separately observed
-field.
-
-**Remaining work.** Locate the sampler/draw path and publish the frame through
-the shared visual capabilities (a `PutVisual` per frame naming the pack
-entry), with the `clip` rect applied as the layer's sheet. That also decides
-whether the timeline really belongs to the layer node.
-
-**Closure evidence.** A retail frame where a timeline id advances and the drawn
-sheet changes with it — screenshot parity for two `time` values — plus the
-disassembly of the sampling path that reads the map the handler fills.
+**Verification.** Covered by timeline sampling, multi-timestamp frame switching,
+loop wrap, `clip` crop / `mask` modulation, and negative `clip`/`time` tests in
+`crates/crysirror-artemis/tests/vm.rs`.
 
 ## SATD-artemis-capture-consumer
 
@@ -1544,17 +1522,27 @@ once a boot called it repeatedly (2026-12-09 device run).
 transition reusing the frozen frame) mapped onto a shared image handle, with a
 screenshot-parity run showing the same pixels are drawn.
 
-## SATD-artemis-video
+## SATD-artemis-video (resolved 2026-12-12)
 
-`video` tags name clips the reference engine presents through its own movie
-pipeline; the shared port has no video decoder. The tag degrades to the
-native's completed state — one diagnostic per file in `Machine::degraded()` and
-the diagnostics, then the script continues (the same ruling as the Aoi
-`_CTaskMoviePlay` degradation, 2026-12-09).
+**Scope and current location.** `src/video.rs` (`VideoTask`, `VideoTick`,
+`video_candidates`), `src/pfs.rs` (`Pack::open_reader`), `src/provider.rs`
+(`PackProvider::open`), `src/host_map.rs` (`Route::Media`, `VIDEO_ATTRIBUTES`,
+`setonvideofinish`/`delonvideofinish`), and `src/vm.rs` (`begin_video`,
+`advance_video`, `fire_video_finish`).
 
-**Closure evidence.** A shared video decoder (or a frame-sequence pipeline)
-that presents these clips, with screenshot parity against the reference
-playback and the degrade entries removed.
+**Resolution.** Removed `Machine::degraded` and its instant-skip stub. `"video"` now
+parses `file`, `skip`, `input`, `loop`, `gain`, and `audio`, opens a random-access
+decrypted stream from the mounted `pf8` pack (`Pack::open_reader`, 1 GiB media cap)
+or client `Asset` storage, and attaches it via `HostServices::media_reader` while
+publishing a fullscreen sprite (`z = i32::MAX`) via `PutVisual`. Each `step()` polls
+`media_info`, `media_frame`, `media_image`, and `media_audio_clock` and yields
+`WaitUntil(self.now)` until `MediaPhase::Ended`/`Stopped` or an allowed skip input,
+then removes the visual node, releases the media slot via `MediaRequest::Remove`, and
+triggers any registered `setonvideofinish` callback before resuming the script stream.
+
+**Verification.** Covered by playback frame polling, skip/no-skip, `setonvideofinish`/
+`delonvideofinish` callback dispatch, and missing-clip/invalid-parameter error tests in
+`crates/crysirror-artemis/tests/vm.rs`.
 
 ## SATD-artemis-ui-widgets (M1 close, 2026-12-12)
 

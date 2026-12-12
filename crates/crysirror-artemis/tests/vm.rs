@@ -17,16 +17,20 @@ use crysirror_artemis::host_map::{self, Namespace, State};
 use crysirror_artemis::pfs::{Pack, derive_pad, mount};
 use crysirror_artemis::save;
 use crysirror_artemis::vm::{Boot, Machine, TransitionKind};
-use crysirror_core::image_processing::{ImageJob, ImageProcess, ImageProcessState};
+use crysirror_core::image_processing::{
+    ImageJob, ImageProcess, ImageProcessState, ImageResource, RgbaImage,
+};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
     AudioPreparation, AudioPreparePhase, AudioRequest, AudioResourceHandle,
     AudioResourcePreparation, CivilTime, CivilTimeQuery, CivilTimeState, ClientStorage,
     EncodedAudio, FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSource,
-    FontLoadSpec, FontLoadState, HostServices, ImageMetadata,
+    FontLoadSpec, FontLoadState, HostServices, ImageMetadata, MediaAudioClock, MediaFrame,
+    MediaInfo, MediaPhase, MediaRequest, MediaSourceOptions, UploadedImage,
 };
 use crysirror_core::state::{ClientId, Command};
 use crysirror_core::vm::VmYield;
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 const CLIENT: ClientId = ClientId(7);
@@ -197,6 +201,33 @@ impl ImageProcess for TestImage {
     }
 }
 
+struct ReadyImageJob(Arc<dyn ImageResource>);
+impl ImageProcess for ReadyImageJob {
+    fn poll(&mut self) -> crysirror_core::Result<ImageProcessState> {
+        Ok(ImageProcessState::Ready(self.0.clone()))
+    }
+}
+
+#[derive(Default)]
+struct TestImageStore {
+    encoded: BTreeMap<String, ([u32; 2], Vec<u8>)>,
+    captured_frame: Option<([u32; 2], Vec<u8>)>,
+    published: BTreeMap<String, Arc<dyn ImageResource>>,
+    released: Vec<String>,
+    visuals: BTreeMap<u32, (i32, String, [u32; 4], [u8; 4])>,
+    removed_visuals: Vec<u32>,
+}
+
+#[derive(Default)]
+struct TestMediaState {
+    options: Option<MediaSourceOptions>,
+    reader_len: Option<u64>,
+    frames: Vec<(u64, i64, [u32; 2], Vec<u8>)>,
+    cursor: usize,
+    fail_decode: bool,
+    removed: bool,
+}
+
 /// The shared image metadata the `lyc` layer asks for its sheet size.
 ///
 /// A pack entry is an ordinary asset once the adapter mounts the provider, so
@@ -204,12 +235,32 @@ impl ImageProcess for TestImage {
 /// answers the same `64x32` every sheet previously uploaded with.
 struct TestMetadata {
     log: Log,
+    images: Arc<Mutex<TestImageStore>>,
 }
 
 impl ImageMetadata for TestMetadata {
     fn size(&self, asset: &str) -> crysirror_core::Result<[u32; 2]> {
         self.log.record(&format!("image_metadata.name:{asset}"));
+        if let Some((size, _)) = self.images.lock().unwrap().encoded.get(asset) {
+            return Ok(*size);
+        }
         Ok([64, 32])
+    }
+
+    fn begin_encoded(
+        &self,
+        name: &str,
+        _bytes: Arc<[u8]>,
+    ) -> crysirror_core::Result<ImageJob> {
+        self.log.record(&format!("image_metadata.begin_encoded:{name}"));
+        let store = self.images.lock().unwrap();
+        let (size, rgba) = if let Some((size, rgba)) = store.encoded.get(name) {
+            (*size, rgba.clone())
+        } else {
+            ([64, 32], vec![255u8; 64 * 32 * 4])
+        };
+        let img = RgbaImage::new(CLIENT, size, Arc::from(rgba))?;
+        Ok(Box::new(ReadyImageJob(Arc::new(img))))
     }
 }
 
@@ -310,6 +361,10 @@ struct Host {
     /// error, proving how the adapter treats the shared engine's named
     /// outcomes (decode failures vs a superseded intent).
     audio_prep_fail: Option<String>,
+    /// Decoded/published/captured image state for animation & transition tests.
+    images: Arc<Mutex<TestImageStore>>,
+    /// Synthetic media decoder queue for `video` playback tests.
+    media: Arc<Mutex<TestMediaState>>,
 }
 
 /// The host clock worker the `var system="unixtime"` tag samples.
@@ -358,9 +413,23 @@ impl HostServices for Host {
             match command {
                 Command::PutVisual { .. } => {
                     self.log.record("submit.PutVisual");
-                    if let Command::PutVisual { node, .. } = command {
+                    if let Command::PutVisual { id, node } = command {
                         match &node.visual {
                             crysirror_core::state::Visual::Sprite(sprite) => {
+                                self.images.lock().unwrap().visuals.insert(
+                                    *id,
+                                    (
+                                        node.z,
+                                        sprite.asset.relative().to_string(),
+                                        [
+                                            sprite.bounds.x as u32,
+                                            sprite.bounds.y as u32,
+                                            sprite.bounds.width,
+                                            sprite.bounds.height,
+                                        ],
+                                        sprite.tint.0,
+                                    ),
+                                );
                                 self.log.record(&format!(
                                     "submit.PutVisual.asset:{}",
                                     sprite.asset.relative()
@@ -389,7 +458,11 @@ impl HostServices for Host {
                         }
                     }
                 }
-                Command::RemoveVisual { .. } => self.log.record("submit.RemoveVisual"),
+                Command::RemoveVisual { id } => {
+                    self.images.lock().unwrap().visuals.remove(id);
+                    self.images.lock().unwrap().removed_visuals.push(*id);
+                    self.log.record("submit.RemoveVisual");
+                }
                 other => self.log.record(&format!("submit.{other:?}")),
             }
         }
@@ -430,6 +503,7 @@ impl HostServices for Host {
         self.log.record("image_metadata");
         Ok(Arc::new(TestMetadata {
             log: self.log.clone(),
+            images: self.images.clone(),
         }))
     }
 
@@ -453,7 +527,187 @@ impl HostServices for Host {
 
     fn begin_frame_capture(&mut self, _: ClientId) -> crysirror_core::Result<ImageJob> {
         self.log.record("begin_frame_capture");
+        if let Some((size, rgba)) = self.images.lock().unwrap().captured_frame.clone() {
+            let img = RgbaImage::new(CLIENT, size, Arc::from(rgba))?;
+            return Ok(Box::new(ReadyImageJob(Arc::new(img))));
+        }
         Ok(Box::new(TestImage))
+    }
+
+    fn publish_image_resource(
+        &mut self,
+        client: ClientId,
+        id: u32,
+        image: Arc<dyn ImageResource>,
+    ) -> crysirror_core::Result<UploadedImage> {
+        assert_eq!(client, CLIENT);
+        let rel = format!("__pub/{id}");
+        let size = image.size();
+        let opaque = image.opaque();
+        self.images
+            .lock()
+            .unwrap()
+            .published
+            .insert(rel.clone(), image);
+        self.log.record(&format!("publish_image_resource:{rel}"));
+        let path = VfsPath::new(Mount::Asset, &rel)?;
+        Ok(UploadedImage { path, size, opaque })
+    }
+
+    fn release_image_resource(&mut self, client: ClientId, path: &str) -> crysirror_core::Result<()> {
+        assert_eq!(client, CLIENT);
+        let mut store = self.images.lock().unwrap();
+        store.published.remove(path);
+        store.released.push(path.to_string());
+        self.log.record(&format!("release_image_resource:{path}"));
+        Ok(())
+    }
+
+    fn upload_rgba(
+        &mut self,
+        client: ClientId,
+        id: u32,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> crysirror_core::Result<VfsPath> {
+        assert_eq!(client, CLIENT);
+        let rel = format!("__rgba/{id}");
+        let img = RgbaImage::new(client, [width, height], Arc::from(rgba))?;
+        self.images
+            .lock()
+            .unwrap()
+            .published
+            .insert(rel.clone(), Arc::new(img));
+        self.log.record(&format!("upload_rgba:{rel}"));
+        VfsPath::new(Mount::Asset, &rel)
+    }
+
+    fn media_reader(
+        &mut self,
+        client: ClientId,
+        id: u32,
+        source: Arc<dyn crysirror_core::service::AssetReader>,
+        options: MediaSourceOptions,
+    ) -> crysirror_core::Result<VfsPath> {
+        assert_eq!(client, CLIENT);
+        let len = source.len()?;
+        let mut state = self.media.lock().unwrap();
+        state.options = Some(options);
+        state.reader_len = Some(len);
+        state.cursor = 0;
+        state.removed = false;
+        self.log.record(&format!("media_reader:{id}:len={len}"));
+        VfsPath::new(Mount::Asset, &format!("__media/{id}"))
+    }
+
+    fn media_request(
+        &mut self,
+        client: ClientId,
+        request: MediaRequest,
+    ) -> crysirror_core::Result<VfsPath> {
+        assert_eq!(client, CLIENT);
+        match request {
+            MediaRequest::Remove { id } => {
+                self.media.lock().unwrap().removed = true;
+                self.log.record(&format!("media_request.Remove:{id}"));
+            }
+            other => self.log.record(&format!("media_request:{other:?}")),
+        }
+        VfsPath::new(Mount::Asset, "__media/0")
+    }
+
+    fn media_info(&self, client: ClientId, _id: u32) -> crysirror_core::Result<MediaInfo> {
+        assert_eq!(client, CLIENT);
+        let state = self.media.lock().unwrap();
+        let phase = if state.fail_decode {
+            MediaPhase::Failed
+        } else if state.cursor >= state.frames.len()
+            && !state.options.as_ref().is_some_and(|o| o.looping)
+        {
+            MediaPhase::Ended
+        } else {
+            MediaPhase::Playing
+        };
+        let size = state
+            .frames
+            .get(state.cursor.min(state.frames.len().saturating_sub(1)))
+            .map(|(_, _, size, _)| *size);
+        let position_ms = state
+            .frames
+            .get(state.cursor.saturating_sub(1))
+            .map(|(_, pts, _, _)| (*pts).max(0) as u64)
+            .unwrap_or(0);
+        Ok(MediaInfo {
+            phase,
+            position_ms,
+            published_frames: state.cursor as u64,
+            paused: false,
+            frame_ms: 33,
+            size,
+            duration_ms: Some(state.frames.len() as u64 * 33),
+        })
+    }
+
+    fn media_frame(
+        &self,
+        client: ClientId,
+        _id: u32,
+    ) -> crysirror_core::Result<Option<MediaFrame>> {
+        assert_eq!(client, CLIENT);
+        let mut state = self.media.lock().unwrap();
+        if state.frames.is_empty() {
+            return Ok(None);
+        }
+        let idx = if state.cursor < state.frames.len() {
+            let cur = state.cursor;
+            state.cursor += 1;
+            cur
+        } else if state.options.as_ref().is_some_and(|o| o.looping) {
+            state.cursor = 1;
+            0
+        } else {
+            return Ok(None);
+        };
+        let (rev, pts, size, rgba) = state.frames[idx].clone();
+        self.log.record(&format!("media_frame:rev={rev}"));
+        Ok(Some(MediaFrame::new(size, rgba, rev, pts)?))
+    }
+
+    fn media_image(
+        &self,
+        client: ClientId,
+        _id: u32,
+    ) -> crysirror_core::Result<Option<Arc<dyn ImageResource>>> {
+        assert_eq!(client, CLIENT);
+        let state = self.media.lock().unwrap();
+        let idx = state.cursor.saturating_sub(1);
+        let Some((_, _, size, rgba)) = state.frames.get(idx) else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(RgbaImage::new(
+            client,
+            *size,
+            Arc::from(rgba.clone()),
+        )?)))
+    }
+
+    fn media_audio_clock(
+        &self,
+        client: ClientId,
+        _id: u32,
+    ) -> crysirror_core::Result<MediaAudioClock> {
+        assert_eq!(client, CLIENT);
+        let state = self.media.lock().unwrap();
+        if state.options.as_ref().is_some_and(|o| !o.audio) {
+            return Ok(MediaAudioClock::NoTrack);
+        }
+        let pts = state
+            .frames
+            .get(state.cursor.saturating_sub(1))
+            .map(|(_, pts, _, _)| (*pts).max(0) as u64)
+            .unwrap_or(0);
+        Ok(MediaAudioClock::Playing(pts))
     }
 
     fn begin_encoded_audio_resource(
@@ -639,6 +893,8 @@ fn host() -> Host {
         clock: std::cell::Cell::new(NOW),
         fonts: Arc::default(),
         audio_prep_fail: None,
+        images: Arc::default(),
+        media: Arc::default(),
     }
 }
 
@@ -4332,16 +4588,6 @@ fn text_path(machine: &Machine, path: &str) -> String {
     }
 }
 
-/// Reads one variable-store value as text (the containers hold raw bytes; the
-/// probes store ASCII).
-fn variable(machine: &Machine, name: &str) -> String {
-    machine
-        .variables()
-        .get(name)
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-        .unwrap_or_default()
-}
-
 /// Steps the machine until its stream stops, waits for input or fails; the
 /// returned text is the machine's stop state: `halted` (a `[stop]` park, a
 /// spent container or an engine exit — [Machine::halted]), `input` (a live
@@ -4856,25 +5102,178 @@ fn artemis_print_builds_the_container_text_and_publishes_it() {
     );
 }
 
-/// A `video` tag degrades to the native's completed state: decorative
-/// playback the shared port cannot present (SATD-artemis-video) names the
-/// file once in the machine's degraded list and the script continues.
+/// A `video` tag opens the resolved clip on `HostServices::media_reader`,
+/// publishes a fullscreen sprite (`z = i32::MAX`), polls frames/audio clock
+/// across steps, releases the visual & media slot on completion, and triggers
+/// `setonvideofinish` before the script resumes (while `delonvideofinish` cancels it).
 #[test]
-fn artemis_video_degrades_to_the_completed_state() {
-    let script = queued_boot(
-        "e:tag{\"video\", file=\"movie/op.mpg\"}\n\
-         e:tag{\"video\", file=\"movie/op.mpg\"}",
-    );
-    let (_dir, mut machine) = boot_machine(&script);
-    let mut host = self::host();
-    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
-    let diagnostics: serde_json::Value =
-        serde_json::from_slice(&machine.diagnostics()).expect("diagnostics are JSON");
+fn artemis_video_plays_frames_and_fires_videofinish_callback() {
+    let script = "*top\n\
+[lua]\n\
+function boot(engine) e = engine; finished = 0 end\n\
+function on_vid_end(engine, p) finished = finished + 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[setonvideofinish function=\"on_vid_end\"]\n\
+[video file=\"movie/op.mpg\" gain=\"750\" audio=\"1\"]\n\
+[delonvideofinish]\n\
+[video file=\"movie/op.ogv\"]\n\
+[stop]\n";
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("movie/op.ogv", b"OggS\x00\x02video-companion".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("video boot");
+    let mut host = ticking_host(16);
+    {
+        let mut media = host.media.lock().unwrap();
+        media.frames = vec![
+            (1, 33, [2, 2], vec![10u8; 16]),
+            (2, 66, [2, 2], vec![20u8; 16]),
+        ];
+    }
+
+    // Step 1: starts the first `video` (`movie/op.mpg` resolves `.ogv` companion first).
+    let y = machine.step(&mut host, Default::default(), 256).expect("start video 1");
+    assert!(matches!(y, VmYield::WaitUntil(_)));
+    let active = machine.active_video().expect("video 1 is active");
+    assert_eq!(active.entry(), "movie/op.ogv");
+    assert!(active.allow_skip());
+    assert!(host.log.contains("media_reader:0:len=21"));
+    {
+        let media = host.media.lock().unwrap();
+        let opts = media.options.as_ref().expect("media options recorded");
+        assert!(!opts.looping);
+        assert!(opts.audio);
+        assert!((opts.gain - 0.75).abs() < 1e-4);
+    }
+    let visual = host
+        .images
+        .lock()
+        .unwrap()
+        .visuals
+        .get(&0xFFFF_FFF0)
+        .cloned()
+        .expect("fullscreen video sprite published");
+    assert_eq!(visual.0, i32::MAX);
+    assert_eq!(visual.1, "__media/0");
+    assert_eq!(visual.2, [0, 0, 1280, 720]);
+
+    // Steps 2 & 3: poll two video frames.
+    assert!(matches!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
+    let active = machine.active_video().unwrap();
+    assert_eq!(active.frames(), 1);
+    assert_eq!(active.last_pts_ms(), Some(33));
+    assert_eq!(active.audio_clock_ms(), Some(33));
+
+    assert!(matches!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
+    assert_eq!(machine.active_video().unwrap().frames(), 2);
+
+    // Step 4: media ends, triggers `on_vid_end`, runs `delonvideofinish`, starts video 2.
+    assert!(!host.media.lock().unwrap().removed);
+    assert!(matches!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
     assert_eq!(
-        diagnostics["degraded"],
-        serde_json::json!(["movie/op.mpg"]),
-        "one diagnostic per movie file"
+        format!("{:?}", machine.global("finished")),
+        "Num(1.0)",
+        "setonvideofinish fired once when clip 1 ended"
     );
+    assert!(host.log.contains("media_request.Remove:0"));
+    assert!(machine.active_video().is_some(), "clip 2 started");
+
+    // Finish clip 2: `delonvideofinish` cleared the callback so `finished` remains 1.
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+    assert!(machine.active_video().is_none());
+    assert_eq!(format!("{:?}", machine.global("finished")), "Num(1.0)");
+    assert!(host.media.lock().unwrap().removed);
+    assert!(!host.images.lock().unwrap().visuals.contains_key(&0xFFFF_FFF0));
+}
+
+/// `video` honours `skip`/`input` controls and fails visibly on missing clips or
+/// out-of-range attributes.
+#[test]
+fn artemis_video_skip_controls_and_negative_paths() {
+    // 1) `skip="0"` ignores input until media ends; `skip="1"` skips on press immediately.
+    let script = "*top\n\
+[video file=\"movie/a.ogv\" skip=\"0\" loop=\"0\" audio=\"0\"]\n\
+[video file=\"movie/a.ogv\" input=\"1\"]\n\
+[stop]\n";
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("movie/a.ogv", b"OggS\x00\x02clip-a".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("video boot");
+    let mut host = ticking_host(16);
+    host.media.lock().unwrap().frames = vec![
+        (1, 33, [2, 2], vec![1u8; 16]),
+        (2, 66, [2, 2], vec![2u8; 16]),
+    ];
+
+    assert!(matches!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
+    assert!(!machine.active_video().unwrap().allow_skip());
+    assert!(!host.media.lock().unwrap().options.as_ref().unwrap().audio);
+
+    let press = crysirror_core::service::InputFrame {
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        ..Default::default()
+    };
+    // Input press must NOT skip clip 1 when `skip="0"`.
+    assert!(matches!(
+        machine.step(&mut host, press, 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
+    assert!(machine.active_video().is_some(), "skip=0 must ignore click");
+    assert_eq!(machine.active_video().unwrap().frames(), 1);
+
+    // Finish clip 1 naturally -> starts clip 2 (`input="1"` allows skip).
+    assert!(matches!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
+    assert!(matches!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(_)
+    ));
+    assert!(machine.active_video().unwrap().allow_skip());
+
+    // Pressing on clip 2 skips immediately and reaches `[stop]`.
+    let y = machine.step(&mut host, press, 256).unwrap();
+    assert_eq!(y, VmYield::WaitForInput);
+    assert!(machine.halted());
+    assert!(machine.active_video().is_none());
+
+    // 2) Negative paths: missing clip, `skip="2"`, `gain="1500"`.
+    for (bad_tag, needle) in [
+        ("[video file=\"movie/missing.ogv\"]", "not found"),
+        ("[video file=\"movie/a.ogv\" skip=\"2\"]", "debug-skip"),
+        ("[video file=\"movie/a.ogv\" gain=\"1500\"]", "outside 0..=1000"),
+    ] {
+        let bad_script = format!("*top\n{bad_tag}\n[stop]\n");
+        let (_dir, bad_pack) = mount_entries(&[
+            ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+            ("system/first.iet", bad_script.as_bytes().to_vec()),
+            ("movie/a.ogv", b"OggS\x00\x02clip-a".to_vec()),
+        ]);
+        let mut bad_machine = Machine::boot(CLIENT, bad_pack).expect("boot");
+        let mut bad_host = ticking_host(16);
+        let outcome = bad_machine.step(&mut bad_host, Default::default(), 256);
+        assert!(outcome.is_err(), "{bad_tag}: expected error, got {outcome:?}");
+        let err = format!("{:#}", outcome.unwrap_err());
+        assert!(err.contains(needle), "{bad_tag}: {err}");
+    }
 }
 
 /// Re-opening a message container starts its text over: the framework prints
@@ -8837,5 +9236,285 @@ fn artemis_random_draws_from_the_engine_generator() {
     let (_dir, mut machine) = boot_machine(script);
     let text = drain_to_stop(&mut machine, &mut self::host());
     assert!(text.contains("takes no argument"), "{text}");
+}
+
+// ---- 06.4 animation timeline & screen transition ---------------------------
+
+/// `anime` samples elapsed time across steps, crops `clip` rectangles, applies
+/// `mask` alpha modulation, wraps on `loop="-1"`, and `animedel` clears the visual.
+#[test]
+fn artemis_anime_timeline_switches_frames_crops_clip_and_applies_mask() {
+    let script = queued_boot(
+        "e:tag{\"anime\", id=\"anim1\", mode=\"init\", file=\"anime/sheet.png\", \
+         clip=\"0,0,2,2\", loop=\"-1\"}\n\
+         e:tag{\"anime\", id=\"anim1\", mode=\"add\", file=\"anime/sheet.png\", \
+         clip=\"2,0,2,2\", mask=\"anime/mask.png\", time=\"40\"}\n\
+         e:tag{\"anime\", id=\"anim1\", mode=\"end\", time=\"80\"}",
+    );
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("anime/sheet.png", b"\x89PNG\r\n\x1a\nsheet".to_vec()),
+        ("anime/mask.png", b"\x89PNG\r\n\x1a\nmask".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("boot");
+    let mut host = ticking_host(20);
+    {
+        // Build a 4x2 sheet: left 2x2 is red [200, 10, 20, 255], right 2x2 is blue [10, 20, 220, 255].
+        let mut sheet = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..4 {
+                let off = (y * 4 + x) * 4;
+                if x < 2 {
+                    sheet[off..off + 4].copy_from_slice(&[200, 10, 20, 255]);
+                } else {
+                    sheet[off..off + 4].copy_from_slice(&[10, 20, 220, 255]);
+                }
+            }
+        }
+        // Build a 2x2 mask with mid-gray luminance (128,128,128).
+        let mask = vec![128, 128, 128, 255].repeat(4);
+        let mut store = host.images.lock().unwrap();
+        store
+            .encoded
+            .insert("anime/sheet.png".to_string(), ([4, 2], sheet));
+        store
+            .encoded
+            .insert("anime/mask.png".to_string(), ([2, 2], mask));
+    }
+
+    // Step 1: `[wt]` frame boundary (now = 5000).
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(NOW)
+    );
+    // Step 2: queued `anime` runs at now = 5020 -> frame 0 published (2x2 red crop).
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitForInput
+    );
+    let anim_handle = machine
+        .animation("anim1")
+        .and_then(|a| a.visual_handle)
+        .expect("animation allocated a visual handle");
+    let first_asset = {
+        let store = host.images.lock().unwrap();
+        let vis = store.visuals.get(&anim_handle).expect("frame 0 visual");
+        assert_eq!(vis.2, [0, 0, 2, 2]);
+        let img = store.published.get(&vis.1).expect("cropped frame 0 uploaded");
+        assert_eq!(img.size(), [2, 2]);
+        assert_eq!(&img.rgba()[0..4], &[200, 10, 20, 255]);
+        vis.1.clone()
+    };
+
+    // Step 3: now = 5040 (elapsed = 20ms < 40ms) -> stays on frame 0 (no duplicate upload).
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert_eq!(
+        host.images.lock().unwrap().visuals.get(&anim_handle).unwrap().1,
+        first_asset
+    );
+
+    // Step 4: now = 5060 (elapsed = 40ms) -> switches to frame 1 (2x2 blue crop + mask alpha ~128).
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    let second_asset = {
+        let store = host.images.lock().unwrap();
+        let vis = store.visuals.get(&anim_handle).expect("frame 1 visual");
+        assert_eq!(vis.2, [0, 0, 2, 2]);
+        let img = store.published.get(&vis.1).expect("cropped frame 1 uploaded");
+        assert_eq!(img.size(), [2, 2]);
+        let px = &img.rgba()[0..4];
+        assert_eq!(&px[0..3], &[10, 20, 220]);
+        assert!((125..=130).contains(&px[3]), "masked alpha expected ~128, got {}", px[3]);
+        vis.1.clone()
+    };
+    assert_ne!(first_asset, second_asset);
+
+    // Step 5 (5080, elapsed=60ms) -> frame 1; Step 6 (5100, elapsed=80ms % 80 == 0) -> wraps to frame 0!
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert_eq!(
+        host.images.lock().unwrap().visuals.get(&anim_handle).unwrap().1,
+        first_asset,
+        "loop=-1 wraps timeline back to frame 0"
+    );
+
+    // Negative paths: invalid clip & negative time.
+    for (bad_queue, needle) in [
+        ("e:tag{\"anime\", id=\"x\", mode=\"init\", file=\"anime/sheet.png\", clip=\"0,0,-2,2\"}", "positive extent"),
+        ("e:tag{\"anime\", id=\"x\", mode=\"init\", file=\"anime/sheet.png\", clip=\"bad\"}", "invalid `clip"),
+        ("e:tag{\"anime\", id=\"x\", mode=\"init\", file=\"anime/sheet.png\"}\n\
+          e:tag{\"anime\", id=\"x\", mode=\"add\", file=\"anime/sheet.png\", time=\"-5\"}", "negative"),
+    ] {
+        let bad_script = queued_boot(bad_queue);
+        let (_d, mut bad_m) = boot_machine(&bad_script);
+        let mut bad_h = ticking_host(16);
+        let text = drain_to_stop(&mut bad_m, &mut bad_h);
+        assert!(text.contains(needle), "{bad_queue}: {text}");
+    }
+}
+
+/// `trans type="1"` (fade) ramps the overlay sprite alpha from 255 down to 0
+/// across frames, supports `input` skip, and survives snapshot round-trip.
+#[test]
+fn artemis_trans_fade_ramps_alpha_skips_and_snapshots() {
+    let script = queued_boot(
+        "e:tag{\"trans\", eq=\"1\", type=\"1\", input=\"1\", time=\"100\"}",
+    );
+    let (_dir, mut machine) = boot_machine(&script);
+    let mut host = ticking_host(25);
+    // Step 1: `[wt]` at now=5000.
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitUntil(NOW)
+    );
+    // Step 2: queued `trans` starts at now=5025, duration=100ms, publishes alpha=255.
+    assert_eq!(
+        machine.step(&mut host, Default::default(), 256).unwrap(),
+        VmYield::WaitForInput
+    );
+    assert!(machine.active_transition().is_some());
+    let tints = |host: &Host| -> Vec<[u8; 4]> {
+        host.log
+            .calls()
+            .into_iter()
+            .filter_map(|c| c.strip_prefix("submit.PutVisual.tint:Color(").map(|s| s.to_string()))
+            .filter_map(|s| {
+                let inner = s.trim_end_matches(')').trim_matches(|c| c == '[' || c == ']');
+                let nums: Vec<u8> = inner.split(',').filter_map(|n| n.trim().parse().ok()).collect();
+                nums.try_into().ok()
+            })
+            .collect()
+    };
+    assert_eq!(tints(&host).last().copied(), Some([255, 255, 255, 255]));
+
+    // Step 3 (now=5050, elapsed=25ms -> alpha=191) & Step 4 (now=5075, elapsed=50ms -> alpha=128).
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert_eq!(tints(&host).last().copied(), Some([255, 255, 255, 191]));
+
+    // Snapshot & restore mid-transition preserves active_transition!
+    let snap = machine.snapshot_bytes().expect("snapshot during transition");
+    let (_dir2, mut restored) = boot_machine(&script);
+    restored.restore_bytes(&snap).expect("restore active transition");
+    assert_eq!(
+        restored.active_transition(),
+        machine.active_transition(),
+        "active_transition survives snapshot round-trip"
+    );
+    let mut restored_host = ticking_host(25);
+    restored_host.clock.set(5075);
+    restored.step(&mut restored_host, Default::default(), 256).unwrap();
+    assert!(restored.active_transition().is_some());
+    restored.step(&mut restored_host, Default::default(), 256).unwrap();
+    restored.step(&mut restored_host, Default::default(), 256).unwrap();
+    assert!(
+        restored.active_transition().is_none(),
+        "restored transition completes on schedule"
+    );
+    assert!(restored_host.log.contains("submit.RemoveVisual"));
+
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert_eq!(tints(&host).last().copied(), Some([255, 255, 255, 128]));
+
+    // Step 5 (now=5100, elapsed=75ms -> alpha=64).
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert_eq!(tints(&host).last().copied(), Some([255, 255, 255, 64]));
+
+    // Step 6 (now=5125, elapsed=100ms >= duration) -> completes and removes overlay.
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert!(machine.active_transition().is_none());
+    assert!(host.log.contains("submit.RemoveVisual"));
+
+    // Verify skip input completes an active fade immediately when `input="1"`.
+    let (_d, mut skip_m) = boot_machine(&script);
+    let mut skip_h = ticking_host(25);
+    skip_m.step(&mut skip_h, Default::default(), 256).unwrap();
+    skip_m.step(&mut skip_h, Default::default(), 256).unwrap();
+    assert!(skip_m.active_transition().is_some());
+    let press = crysirror_core::service::InputFrame {
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        ..Default::default()
+    };
+    skip_m.step(&mut skip_h, press, 256).unwrap();
+    assert!(skip_m.active_transition().is_none(), "input=1 skips transition");
+    assert!(skip_h.log.contains("submit.RemoveVisual"));
+}
+
+/// `trans type="2"` (`rule` + `vague`) composites per-pixel feather alpha from
+/// the rule image luminance and cleans up transient textures on completion.
+#[test]
+fn artemis_trans_rule_vague_composites_feather_mask_and_rejects_bad_params() {
+    let script = queued_boot(
+        "e:tag{\"trans\", eq=\"1\", type=\"2\", rule=\"rule/wipe.png\", \
+         vague=\"64\", input=\"0\", time=\"100\"}",
+    );
+    let (_dir, pack) = mount_entries(&[
+        ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+        ("system/first.iet", script.as_bytes().to_vec()),
+        ("rule/wipe.png", b"\x89PNG\r\n\x1a\nwipe".to_vec()),
+    ]);
+    let mut machine = Machine::boot(CLIENT, pack).expect("boot");
+    let mut host = ticking_host(50);
+    {
+        let mut store = host.images.lock().unwrap();
+        // 3x1 opaque red captured old screen.
+        store.captured_frame = Some(([3, 1], [255, 0, 0, 255].repeat(3)));
+        // 3x1 rule image: left=0 (black), mid=128 (gray), right=255 (white).
+        store.encoded.insert(
+            "rule/wipe.png".to_string(),
+            ([3, 1], vec![0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]),
+        );
+    }
+
+    // Step 1: `[wt]` at now=5000.
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    // Step 2: `trans` starts at now=5050 -> t=0.0, all 3 pixels opaque (alpha 255).
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert!(machine.active_transition().is_some());
+    {
+        let store = host.images.lock().unwrap();
+        let vis = store.visuals.get(&0xFFFF_FFE0).expect("rule visual at t=0");
+        let img = store.published.get(&vis.1).expect("rule composite at t=0");
+        assert_eq!(img.size(), [3, 1]);
+        let px = img.rgba();
+        assert_eq!([px[3], px[7], px[11]], [255, 255, 255]);
+    }
+
+    // Step 3: now=5100 (elapsed=50ms, progress=0.5, threshold=159.5, feather=64).
+    // Even with a click press, `input="0"` does NOT skip!
+    let press = crysirror_core::service::InputFrame {
+        buttons_pressed: crysirror_core::service::buttons::MOUSE_LEFT,
+        ..Default::default()
+    };
+    machine.step(&mut host, press, 256).unwrap();
+    assert!(machine.active_transition().is_some(), "input=0 must not skip");
+    {
+        let store = host.images.lock().unwrap();
+        let vis = store.visuals.get(&0xFFFF_FFE0).expect("rule visual at t=50ms");
+        let img = store.published.get(&vis.1).expect("rule composite at t=50ms");
+        let px = img.rgba();
+        assert_eq!(px[3], 0, "left pixel (rule=0) wiped out");
+        assert!((125..=132).contains(&px[7]), "mid pixel (rule=128) feathered: {}", px[7]);
+        assert_eq!(px[11], 255, "right pixel (rule=255) still opaque");
+    }
+
+    // Step 4: now=5150 (elapsed=100ms >= duration) -> completes, removes visual & releases textures.
+    machine.step(&mut host, Default::default(), 256).unwrap();
+    assert!(machine.active_transition().is_none());
+    let store = host.images.lock().unwrap();
+    assert!(!store.visuals.contains_key(&0xFFFF_FFE0));
+    assert!(!store.released.is_empty(), "transient rule textures released");
+
+    // Negative paths for `trans`: invalid `vague` and negative `time`.
+    for (bad_queue, needle) in [
+        ("e:tag{\"trans\", type=\"2\", rule=\"rule/wipe.png\", vague=\"-3\", time=\"100\"}", "non-negative"),
+        ("e:tag{\"trans\", type=\"2\", rule=\"rule/wipe.png\", vague=\"bad\", time=\"100\"}", "not an integer"),
+        ("e:tag{\"trans\", type=\"1\", time=\"-20\"}", "non-negative"),
+    ] {
+        let bad_script = queued_boot(bad_queue);
+        let (_d, mut bad_m) = boot_machine(&bad_script);
+        let mut bad_h = ticking_host(16);
+        let text = drain_to_stop(&mut bad_m, &mut bad_h);
+        assert!(text.contains(needle), "{bad_queue}: {text}");
+    }
 }
 

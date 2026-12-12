@@ -11,6 +11,7 @@
 use crate::pfs::{BASE_VOLUME, Pack};
 use crysirror_core::Error;
 use crysirror_core::Result;
+use crysirror_core::service::AssetReader;
 use crysirror_core::vfs::VfsProvider;
 use crysirror_resource::Archive;
 use std::sync::Arc;
@@ -44,6 +45,14 @@ impl VfsProvider for PackProvider {
         }
         self.pack
             .open(relative)
+            .map_err(|error| Error::Io(format!("{error:#}")))
+    }
+    fn open(&self, relative: &str) -> Result<Arc<dyn AssetReader>> {
+        if self.pack.resolve(relative).is_none() {
+            return Err(Error::NotFound);
+        }
+        self.pack
+            .open_reader(relative)
             .map_err(|error| Error::Io(format!("{error:#}")))
     }
     fn exists(&self, relative: &str) -> bool {

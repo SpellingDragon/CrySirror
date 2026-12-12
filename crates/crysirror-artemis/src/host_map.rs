@@ -41,6 +41,10 @@ pub enum Route {
     /// to prepare, `audio_playing` / `audio_info` for channel transport, and
     /// `AudioRequest::SetPan` for a live channel's stereo position.
     Audio,
+    /// Shared media: `HostServices::media_reader` / `media_request` /
+    /// `media_frame` / `media_image` / `media_info` / `media_audio_clock` for
+    /// movie playback and frame presentation.
+    Media,
     /// Shared text: `font_library` for faces and `text_measurement` for
     /// metrics; the adapter never shapes glyphs itself.
     Text,
@@ -86,6 +90,7 @@ impl Route {
             | Route::Layer
             | Route::Capture
             | Route::Audio
+            | Route::Media
             | Route::Text
             | Route::MessageText
             | Route::Input
@@ -104,6 +109,7 @@ impl Route {
             Route::Layer => "mount_asset_provider (pack entries) + HostServices::submit scene commands",
             Route::Capture => "begin_canvas_image / begin_layer_prefix_image / begin_frame_capture family",
             Route::Audio => "begin_audio_resource / begin_encoded_audio_resource + audio_playing / audio_info + SetPan",
+            Route::Media => "HostServices::media_reader / media_request / media_frame / media_image / media_info",
             Route::Text => "font_library / text_measurement",
             Route::MessageText => "HostServices::submit (shared TextRun)",
             Route::Input => "InputFrame",
@@ -432,8 +438,8 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "delonwindowbutton", route: Route::Control },
     Entry { name: "setondirchg", route: Route::Control },
     Entry { name: "delondirchg", route: Route::Control },
-    Entry { name: "setonvideofinish", route: Route::Unsupported("video completion callback has no shared decoder frame path") },
-    Entry { name: "delonvideofinish", route: Route::Unsupported("video completion callback has no shared decoder frame path") },
+    Entry { name: "setonvideofinish", route: Route::Control },
+    Entry { name: "delonvideofinish", route: Route::Control },
     Entry { name: "setonsoundfinish", route: Route::Control },
     Entry { name: "delonsoundfinish", route: Route::Control },
     Entry { name: "flip", route: Route::Present },
@@ -455,7 +461,7 @@ pub const NATIVE_TAGS: &[Entry] = &[
     Entry { name: "sepan", route: Route::Audio },
     Entry { name: "voice", route: Route::Audio },
     Entry { name: "/voice", route: Route::Audio },
-    Entry { name: "video", route: Route::Control },
+    Entry { name: "video", route: Route::Media },
     Entry { name: "vibrate", route: Route::Unsupported("device vibration outside the host contract") },
     Entry { name: "if", route: Route::Control },
     Entry { name: "elseif", route: Route::Control },
@@ -578,6 +584,16 @@ pub const TRANS_HANDLER: u32 = 0x172830;
 /// queued command's `eq` is exempted at the queue seam for every tag
 /// (`Tag::only`), the same shape `system/extend/image_sys.lua:85` enqueues.
 pub const TRANS_ATTRIBUTES: &[&str] = &["type", "time", "rule", "vague", "input"];
+
+/// The `video` attribute vocabulary (`exe` 0x3d7644).
+///
+/// `file` names the video clip (supporting magic path prefixes and `.ogv`/`.mp4`/
+/// `.mpg`/`.avi` candidates); `skip` and `input` control click/key skipping
+/// (`"0"` disables skipping, `"2"` debug-skip gate is rejected), `loop` selects
+/// looping (`"1"` loops, absent or `"0"` plays once), `gain` is 0..=1000
+/// per-mille audio gain (default 1000) and `audio` toggles the embedded audio
+/// track (`"0"` disables it).
+pub const VIDEO_ATTRIBUTES: &[&str] = &["file", "skip", "loop", "gain", "audio", "input"];
 
 /// The native `splay` handler (RVA 0x173bd0).
 ///

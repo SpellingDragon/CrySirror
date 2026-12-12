@@ -864,15 +864,37 @@ the writer 0x1558a0 with 0 at 0x15085e); a following `[stop]` (0x157690)
 stores that cleared value at `+0xb64` (0x157720) before writing 3 (0x157726).
 
 The adapter records the request (`Transition`: kind, `time`, `input`), writes
-the same status and follows the cell: the instant form arms the zero-length
-window (deadline = the dispatch clock) and yields, while both timed forms
-return to the stream with no VM wait, exactly as the handler does. The visible
-duration is the retail framework's own queued `eqwait{time=p.wait or 1}`
-(`system/extend/image_sys.lua:90`) and the `trans_clear` window
-(`...:102`), never this tag's; the record stays so a future shared transition
-surface can pace the composite (`SATD-artemis-screen-transition`). The
-`input="2"` gate fails by name (`SATD-artemis-wait-predicates`), and the
-status-13 skip is unreachable here because the adapter never writes 13.
+the same status and follows the cell: the instant form (`type="0"`) clears any
+running transition overlay, arms the zero-length window (deadline = the dispatch
+clock) and yields, while both timed forms (`type="1"` fade and `type="2"` rule)
+return to the stream with no VM wait, exactly as the handler does, and start an
+`ActiveTransition` driven across frames in `Machine::step`. Timed transitions
+freeze the outgoing frame via `HostServices::begin_frame_capture`, present the
+fade (`Sprite::tint` alpha along `1 - elapsed / duration`) or `rule`+`vague`
+feather mask composite (`ImageMetadata::begin_encoded` + `publish_image_resource`)
+at `z = i32::MAX - 1`, honour skip input (`input != "0"`), and release the
+overlay on completion. The `input="2"` gate fails by name
+(`SATD-artemis-wait-predicates`), and the status-13 skip is unreachable here
+because the adapter never writes 13.
+
+### Animation timelines (`anime`, `animedel`) and `video` playback (06.4)
+
+* **`anime` / `animedel`**: `Machine::advance_animations` samples each registered
+  timeline at `now - start_ms` (respecting `init`, `add` timestamps, `end` duration,
+  and `loop` repetition counts: `-1` looping, `0` once, `N > 0` `N + 1` passes).
+  Frames without `clip` or `mask` publish pack sprites directly; frames carrying
+  `clip="x,y,w,h"` or `mask` decode via `ImageMetadata::begin_encoded`, crop/modulate
+  RGBA pixels, publish via `publish_image_resource` / `upload_rgba` (cached per
+  `(file, clip, mask)`), and submit `Command::PutVisual` on the shared or dedicated
+  layer handle.
+* **`video` / `setonvideofinish` / `delonvideofinish`**: `VideoTask` resolves the
+  clip (`.ogv` companion ahead of legacy containers from `pf8` via
+  `Pack::open_reader` or client `Asset` storage), binds it to `HostServices::media_reader`
+  with `loop`, `audio`, and `gain` (`0..=1000` per-mille), publishes a fullscreen
+  sprite at `z = i32::MAX`, polls `media_info`/`media_frame`/`media_image`/
+  `media_audio_clock` while yielding `WaitUntil`, honours `skip`/`input` (`"0"`
+  disables skip, `"2"` rejected), releases the visual and media slot on end/skip,
+  and fires any registered `setonvideofinish` callback before resuming the stream.
 
 ### Sound records (`splay`, `span`, batch 8)
 

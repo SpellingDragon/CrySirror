@@ -30,8 +30,9 @@ use std::collections::BTreeMap;
 use crate::bindings::BindingsSave;
 use crate::host_map::NativeEvent;
 use crate::vm::{
-    Animation, Boot, CallbackRecord, ClockWait, GlyphRecord, LayerEvent, MacroTag, MessageLayoutSpec,
-    MessageText, OpenLink, OpenRuby, PropertySheet, SceneTweenParam, Slider, TextLink, Tween,
+    ActiveTransition, Animation, Boot, CallbackRecord, ClockWait, GlyphRecord, LayerEvent,
+    MacroTag, MessageLayoutSpec, MessageText, OpenLink, OpenRuby, PropertySheet, SceneTweenParam,
+    Slider, TextLink, Tween,
 };
 
 /// Envelope magic.
@@ -173,7 +174,6 @@ pub struct Session {
     pub hover: Option<String>,
     pub caption: String,
     pub fonts: BTreeMap<String, String>,
-    pub degraded: Vec<String>,
     pub label: String,
     pub item_index: u64,
     pub queued_index: u64,
@@ -182,6 +182,8 @@ pub struct Session {
     pub click_wait: bool,
     pub clock_wait: Option<ClockWait>,
     pub transition: Option<crate::vm::Transition>,
+    #[serde(default)]
+    pub active_transition: Option<ActiveTransition>,
     pub halted: bool,
     pub exited: bool,
 }
