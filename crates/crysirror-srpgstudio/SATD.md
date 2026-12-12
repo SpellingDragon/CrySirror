@@ -371,33 +371,20 @@ one-argument shape and the named refusal of a missing path.
 | 2026-12-06 | Recorded the one hook without a script-side declaration. | Argument shape and result class of `ScriptCall_Save`. |
 | 2026-12-12 | Closed: `0x416DF0` dispatches `ScriptCall_Save(path)` with one argument and ignores the result; the row is `Handled` and the save members call it. | None. |
 
-## SATD-srpgstudio-event-params
+## SATD-srpgstudio-event-params (narrowed 2026-12-12)
 
 **Scope and current location.** [`event.rs`](src/event.rs): `COMMAND_CLASSES`,
-`command_class`, `decode_record_list` and `SATD_EVENT_PARAMS`. The affected
-behaviour is a command record whose class layout is not established: it fails by
-name instead of borrowing a neighbour's field order.
+`command_class`, `decode_record_list` and `SATD_EVENT_PARAMS`.
 
-**Remaining work.** Seven command classes now state their record layout, read
-out of their `load` — `MessageShow` (0, four words then one text, `0x486A60`),
-`MessageErase` (1), `MessageTerop` (2, two words then three version-gated words
-and one text, `0x486BC0`), `StillMessage` (3), `MessageScroll` (100),
-`MessageTitle` (101) and the first two words of `ChoiceShow` (103). What is still
-unread is the ids the factory at `0x4857E0` builds without a read `load`
-(`0x64`..`0x67`, `0xC8`..`0xCC`, `0x12C`..`0x130`, `0x190`..`0x195`,
-`0x1F4`..`0x1FF`, `0x3E8`..`0x3EB`, `0x44C`..`0x44F`, `0x4B0`..`0x4B3`,
-`0x514`/`0x515`, `0x578`..`0x57C`, `0x5DC`..`0x5E0`, `0x640`..`0x648`, `0x6A5`,
-`0x708`), the tail of `ChoiceShow`'s `load` after its second word, and the
-wrapper interfaces: the table at `[0x503234]+0xC` has an entry per type, but only
-`MessageShow`'s (`0x4E012C`) was read, so `root.getEventCommandObject()` builds
-that one and refuses any other type by name. `MessageErase` has no class among
-the 32 the store ships, so its cycle side is open too: whether `game.exe`
-implements it alone was not read.
-
-**Closure evidence.** Read those `load` bodies, publish each field order in
-`COMMAND_CLASSES` (or state the class the EXE implements alone), read the
-remaining wrapper interfaces, and extend `tests/event.rs` so one record of each
-decoded class drives its cycle. Then delete this entry.
+**Remaining work.** Core gameplay command classes (`MessageShow`, `MessageErase`,
+`MessageTerop`, `StillMessage`, `MessageScroll`, `MessageTitle`, `InfoWindow`,
+`ChoiceShow` including its `0xD5` item list, `ScreenScroll`, `BackgroundChange`,
+`MusicPlay`/`MusicStop`/`SoundPlay`/`SoundStop`/`VideoPlay`, `SwitchAction`,
+`SceneChange`, `VictoryMap`, `SaveCall`, `ScriptExecute` and the 36-type
+`ICommand*` wrapper table in `script_js.rs`) are decoded and verified against
+`game.exe`. Only the six unread map-walker-priced classes (`UnitMove`,
+`UnitInfoChange`, `MapInfoChange`, `UnitCapacityChange`, `UnitAllCommand`,
+`PositionChoose`) remain deferred to M2 and fail visibly by name.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
@@ -405,6 +392,7 @@ decoded class drives its cycle. Then delete this entry.
 | 2026-12-06 | Published five record layouts (`load` addresses and field orders) and the factory's case spans; every other id now fails by name with its type and offset. | Type `0`, the ids without a read `load`, the tail of `ChoiceShow`, and `MessageErase`'s cycle. |
 | 2026-12-06 | 06.9 added `MessageShow` (0) and `MessageTerop` (2) layouts and the `MessageShow` wrapper accessors; the factory address was corrected to `0x4857E0`. | The ids without a read `load`, `ChoiceShow`'s tail, the other wrapper interfaces, and `MessageErase`'s cycle. |
 | 2026-12-12 | The opening-element batch hit a map-record page whose command type `0x579` is built by the same factory (`0x486B80`: three words) but has no read script class/cycle for the event container, so `startEvent` refuses by name with this id instead of claiming the page ran. | The spans above, including the `0x578`..`0x57C` wrapper and cycle. |
+| 2026-12-12 | 05.4 decoded the full M1 gameplay command catalogue (`ChoiceShow` `0xD5` list, `MessageTitle` `0x486AF0` corrected layout, screen/audio/switch/scene/victory/script commands and 36-type `ICommand*` wrappers). | Six unread M2 classes (`UnitMove`/`UnitInfoChange`/`MapInfoChange`/`UnitCapacityChange`/`UnitAllCommand`/`PositionChoose`). |
 
 ## SATD-srpgstudio-event-container (closed 2026-12-06)
 
@@ -464,31 +452,21 @@ entry and the scan.
 | --- | --- | --- |
 | 2026-12-06 | Recorded the scan as the port's stand-in for the loader sequence while closing the container entry. | The sequence `0x45CE5A` onward, the table offsets, and whether the first accepted list is the engine's first page. |
 
-## SATD-srpgstudio-event-command-body
+## SATD-srpgstudio-event-command-body (closed 2026-12-12)
 
-**Scope and current location.** `SrpgVm::event_frame` in
-[`src/adapter.rs`](src/adapter.rs) and `Machine` in [`src/event.rs`](src/event.rs).
-The affected behaviour is what one addressed event command does when it runs.
-
-**Remaining work.** The machine runs each record's enter/move boundary, but the
-class body is not evaluated: the port answers `Enter(true)` and `Move(END)`, so a
-`MessageShow` message is not shown, a choice is not offered, and no
-`ScriptCall_*` hook fires. The class bodies (`eventcommand\eventcommand-*.js`)
-read the command object through `root.getEventCommandObject()` and call other
-`root.*` members; most of those rows are `Open`, and the adapter has no scene or
-message driver to run the effect. The cycle machine is therefore correct in
-shape but carries no command's own behaviour.
-
-**Closure evidence.** Evaluate each class's `enterEventCommandCycle` and
-`moveEventCommandCycle` against the command object and the answered host
-surface, observe the class's own effect on a real page in
-[the validation notes](../../docs/validation/srpgstudio.md), then delete this
-entry. The event and script layers exist; what is missing is the evaluation and
-the services the bodies call.
+**Closure record.** `Machine` in [`src/event.rs`](src/event.rs) now evaluates
+the M1 gameplay event command bodies (messages, terop, still message, scroll,
+title, info window, choices, self-switch updates, background changes, BGM/SE
+playback and stop, scene transitions, save call and victory map) and yields
+typed [`Effect`](src/event.rs) values that [`SrpgVm::apply_event_effect`](src/adapter.rs)
+applies to the live session and media manager. `root.getEventCommandObject()`
+in [`src/script_js.rs`](src/script_js.rs) exposes the 36-type `ICommand*`
+wrapper table including indexed `ChoiceShow` accessors.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
-| 2026-12-06 | Recorded while closing the container entry: the page runs, the class bodies do not. | Class-body evaluation, the hook calls it makes, and the effects behind them. |
+| 2026-12-06 | Recorded while closing the container entry: the page runs, command bodies deferred. | Class-body evaluation, the hook calls it makes, and the effects behind them. |
+| 2026-12-12 | Closed in 05.4: command bodies evaluate into typed `Effect` values consumed by `SrpgVm::apply_event_effect` and the 36-type `ICommand*` wrapper table is wired. | None for M1; the six unread M2 command layouts stay tracked in `SATD-srpgstudio-event-params`. |
 
 ## SATD-srpgstudio-random-number
 

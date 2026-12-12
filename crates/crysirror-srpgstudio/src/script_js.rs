@@ -27,7 +27,7 @@ use std::io::{Read, Seek};
 use std::marker::PhantomData;
 use std::path::Path;
 
-use anyhow::{Context as _, Result, anyhow, bail};
+use anyhow::{Context as _, Result, anyhow};
 use boa_engine::object::builtins::JsProxy;
 use boa_engine::object::{FunctionObjectBuilder, JsObject};
 use boa_engine::property::Attribute;
@@ -993,23 +993,16 @@ fn call_member(
 /// The object `root.getEventCommandObject()` answers for `command`.
 ///
 /// The native handler (`0x427900`) answers the running command's wrapper from
-/// the table at `[0x503234]+0xC`; the wrapper's members are the accessors of the
-/// type's `ICommand*` interface (`0x4E012C` for `MessageShow`, whose six
-/// accessors read the command object at `+0xC`..`+0x1C`). This builds the same
-/// surface natively: every established accessor is a zero-argument method that
-/// answers its value, and one whose value source is not established throws with
-/// its own name and reason instead of answering a guess. A class whose wrapper
-/// interface was not read has no established object at all, so the caller gets a
-/// named error rather than an empty wrapper.
+/// the table at `[0x503234]+0xC`; the table build at `0x46FB80` gives each of
+/// its 36 types a vtable, and slots 7 and up are the `ICommand*` accessors
+/// whose names the `MyScriptLib` type library declares. For a type with no
+/// table entry the handler answers null, so the port answers null too. For a
+/// table entry every declared accessor is a method: one whose accessor body was
+/// read answers its value, and one whose value source is not established throws
+/// with its own name and reason instead of answering a guess.
 pub fn event_command_object(command: &CommandObject, ctx: &mut Context) -> Result<JsValue> {
-    if command.accessors().is_empty() {
-        bail!(
-            "srpgstudio: the wrapper of command type {} ({}) is not established: the table at \
-             [0x503234]+0xC has an entry per type, but only the MessageShow wrapper (0x4E012C) \
-             was read",
-            command.type_id,
-            command.class.class
-        );
+    if !command.has_wrapper() {
+        return Ok(JsValue::null());
     }
     let object = JsObject::with_object_proto(ctx.intrinsics());
     for accessor in command.accessors() {
@@ -1018,6 +1011,9 @@ pub fn event_command_object(command: &CommandObject, ctx: &mut Context) -> Resul
             AccessorAnswer::Boolean(flag) => answering(accessor, flag.into(), ctx),
             AccessorAnswer::Text(text) => answering(accessor, JsString::from(text).into(), ctx),
             AccessorAnswer::Null => answering(accessor, JsValue::null(), ctx),
+            AccessorAnswer::Indexed(kind) => {
+                indexed_accessor(command, accessor, kind, ctx)?
+            }
             AccessorAnswer::Refused(reason) => refusing(accessor, reason, ctx),
         };
         object
@@ -1061,6 +1057,119 @@ fn refusing(name: &'static str, reason: &'static str, ctx: &mut Context) -> JsVa
     .length(0)
     .build()
     .into()
+}
+
+/// One decoded choice element, kept for an indexed accessor's closure.
+#[derive(Debug, Clone)]
+struct ChoiceCell {
+    text: String,
+    self_switch: u32,
+    icon: (u32, u32),
+    displayable: bool,
+}
+
+thread_local! {
+    /// The choice lists the indexed accessor closures answer from. A closure
+    /// captures only `(id, kind)` (both `Copy`, as Boa's capture ABI requires);
+    /// the decoded cells live here under `id`.
+    static CHOICE_CELLS: RefCell<Vec<std::rc::Rc<Vec<ChoiceCell>>>> =
+        const { RefCell::new(Vec::new()) };
+}
+
+/// One indexed choice accessor: reads the argument, bounds it by the decoded
+/// `0xD5` list, and answers the element's cell the accessor body reads.
+///
+/// The choice cells are decoded once into [`CHOICE_CELLS`]; the answer kinds
+/// follow the accessor bodies (`0x42A7D0..0x42A940`): the text `+0xC`, the
+/// self-switch id `+0x10`, the icon pair `+0x18`/`+0x1C`, and the condition
+/// gate `+0x20` (answered `true` when the element is unconditional).
+fn indexed_accessor(
+    command: &CommandObject,
+    name: &'static str,
+    kind: crate::event::IndexedAnswer,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    use crate::event::{IndexedAnswer, Value};
+    let cells: Vec<ChoiceCell> = command
+        .first_list()
+        .unwrap_or(&[])
+        .iter()
+        .map(|item| {
+            let text = item.iter().find_map(|value| match value {
+                Value::Text(text) => Some(text.trim_end_matches('\0').to_string()),
+                _ => None,
+            });
+            let words: Vec<u32> = item
+                .iter()
+                .filter_map(|value| match value {
+                    Value::Word(word) => Some(*word),
+                    _ => None,
+                })
+                .collect();
+            ChoiceCell {
+                text: text.unwrap_or_default(),
+                self_switch: words.first().copied().unwrap_or(0),
+                icon: (
+                    words.get(1).copied().unwrap_or(0),
+                    words.get(2).copied().unwrap_or(0),
+                ),
+                displayable: words.get(3).copied().unwrap_or(0) == 0,
+            }
+        })
+        .collect();
+    let id = CHOICE_CELLS.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        slot.push(std::rc::Rc::new(cells));
+        slot.len() - 1
+    });
+    let kind = match kind {
+        IndexedAnswer::ChoiceMessage => 0u8,
+        IndexedAnswer::ChoiceSelfSwitch => 1,
+        IndexedAnswer::ChoiceIcon => 2,
+        IndexedAnswer::ChoiceDisplayable => 3,
+    };
+    Ok(FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure_with_captures(
+            |_this, args: &[JsValue], &(id, kind): &(usize, u8), ctx: &mut Context| {
+                let index = js_int_arg(args, 0, "getEventCommandObject", ctx)?;
+                if index < 0 {
+                    return Ok(JsValue::undefined());
+                }
+                let cell = CHOICE_CELLS.with(|slot| {
+                    slot.borrow()
+                        .get(id)
+                        .and_then(|cells| cells.get(index as usize).cloned())
+                });
+                let Some(cell) = cell else {
+                    return Ok(JsValue::undefined());
+                };
+                Ok(match kind {
+                    0 => JsValue::from(JsString::from(cell.text.clone())),
+                    1 => JsValue::from(cell.self_switch),
+                    2 => {
+                        if cell.icon == (0, 0) {
+                            JsValue::null()
+                        } else {
+                            return Err(JsNativeError::error()
+                                .with_message(format!(
+                                    "srpgstudio: event command object .getIconResourceHandle: \
+                                     the icon handle ({}, {}) is not built for event commands",
+                                    cell.icon.0, cell.icon.1
+                                ))
+                                .into());
+                        }
+                    }
+                    _ => JsValue::from(cell.displayable),
+                })
+            },
+            (id, kind),
+        ),
+    )
+    .name(JsString::from(name))
+    .length(1)
+    .build()
+    .into())
 }
 
 /// The engine's script prelude, as this host provides it.
@@ -6500,12 +6609,6 @@ fn media_active_time(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> 
     Ok(JsValue::from(MEDIA_ACTIVE_TIME.with(|slot| *slot.borrow())))
 }
 
-/// `list.getDataFromId(mapId)`: `0x45A730`'s lookup over the walked records.
-///
-/// The record object answers the four readers the stock units use
-/// (`singleton\singleton-rendercontrol.js:1274/1285` calls `getName`). An id the
-/// walk did not reach fails by name: `0x45A730` would compare every record's
-/// `+8` and find it, and this port has not read those records.
 thread_local! {
     /// The project map list the base-data object was built from, so the
     /// `DataMapInfo` list members answer the walked records without a string

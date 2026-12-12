@@ -54,12 +54,12 @@ use serde::Deserialize;
 
 use crate::{
     archive::sdts::{Store, read_data_section, read_header, read_store_run},
-    audio::{self, AudioState},
+    audio::{self, AudioState, MediaCall},
     crypto::{derive_data_schedule, record_material},
     draw,
     event::{
-        CommandObject, DataSection, Machine, PageList, VERSION_GATED_TAG, locate_page_list,
-        message_text,
+        CommandObject, DataSection, Effect, Machine, PageList, SoundEffect, VERSION_GATED_TAG,
+        locate_page_list, message_text,
     },
     host_api::{self, RootMember, Status, Variant},
     project::{ProjectConfig, ProjectGraphics, ProjectUi},
@@ -324,6 +324,9 @@ struct Session {
     /// The command object `root.getEventCommandObject()` answers, set while the
     /// event machine runs a command record.
     command: Option<CommandObject>,
+    /// The three cells `VICTORYMAP` (`0x579`) writes at `+0x56FA4`/`+0x56FA8`/
+    /// `+0x56FAC` (`0x40F231..0x40F245`), kept for the next-map install.
+    victory_map: Option<(u32, u32, u32)>,
     /// The end-game request `root.endGame` (`0x426F90`) records: the native
     /// handler posts a window-close message through `[0x4C5390]`, so the port
     /// answers the shared port's terminal yield ([`VmYield::Halted`]) at the
@@ -375,6 +378,7 @@ impl Session {
             chain_slots: 0,
             scenes: Vec::new(),
             command: None,
+            victory_map: None,
             end_game: false,
             title_menu: None,
         }
@@ -1295,7 +1299,7 @@ impl SrpgVm {
         if !top.is_some_and(|scene| scene.scene_type == scene::EVENT_SCENE) {
             return Ok(());
         }
-        let (frame, record, drawn) = {
+        let (frame, record, drawn, effects) = {
             // The frame's select edge is `InputControl.isSelectAction`: the
             // action word's BTN1 entry (`root.isInputAction(InputType.BTN1)`),
             // which the engine sets only on the up→down transition. It is what
@@ -1313,8 +1317,12 @@ impl SrpgVm {
             let drawn = machine
                 .drawn()
                 .and_then(|record| message_text(record).map(str::to_string));
-            (frame, record, drawn)
+            let effects = machine.take_effects();
+            (frame, record, drawn, effects)
         };
+        for effect in effects {
+            self.apply_event_effect(effect)?;
+        }
         log::debug!(
             "srpgstudio: event layer frame {frame:?} ({} frame(s), {} command(s))",
             self.events.as_ref().map_or(0, Machine::frames),
@@ -1348,6 +1356,79 @@ impl SrpgVm {
             return Ok(());
         }
         self.draw.borrow_mut().draw_message_text(&text)
+    }
+
+    /// Apply one effect a command body produced.
+    ///
+    /// The event machine evaluates each command class's enter/move contract and
+    /// hands the resulting effects here. The port carries the cells the native
+    /// session and media manager own (background, self switches, victory-map
+    /// cells, scene, BGM/SE); a message/title/choice effect is the draw layer's
+    /// input and is logged where the layer does not own a view for it.
+    fn apply_event_effect(&mut self, effect: Effect) -> Result<()> {
+        match effect {
+            Effect::EraseMessage => {
+                log::debug!("srpgstudio: event effect: the message window erases");
+            }
+            Effect::ResetSelfSwitches => {
+                self.session.borrow_mut().self_switches.clear();
+            }
+            Effect::SelfSwitch { index, value } => {
+                self.session.borrow_mut().self_switches.insert(index, value);
+            }
+            Effect::Background { change, .. } => {
+                self.session.borrow_mut().background = change as i32;
+            }
+            Effect::Sound(sound) => self.queue_sound(sound)?,
+            Effect::Scene { scene } => {
+                let mut session = self.session.borrow_mut();
+                scene::change_scene(&mut session.scenes, scene as i32);
+            }
+            Effect::VictoryMap {
+                next_map_id,
+                rest_save_type,
+                map_victory_displayable,
+            } => {
+                self.session.borrow_mut().victory_map =
+                    Some((next_map_id, rest_save_type, map_victory_displayable));
+            }
+            other => {
+                log::debug!("srpgstudio: event effect {other:?}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Queue the media manager call of one native audio command.
+    fn queue_sound(&mut self, sound: SoundEffect) -> Result<()> {
+        let call = match sound {
+            SoundEffect::MusicPlay {
+                first,
+                reference,
+                play_type,
+            } => MediaCall::MusicPlay {
+                first,
+                reference,
+                play_type,
+            },
+            SoundEffect::MusicStop { stop_type, speed } => MediaCall::MusicStop { stop_type, speed },
+            SoundEffect::SoundPlay {
+                slot,
+                first,
+                reference,
+            } => MediaCall::SoundPlay {
+                first,
+                reference,
+                slot,
+            },
+            SoundEffect::SoundStop { slot, all } => MediaCall::SoundStop { slot, all },
+            SoundEffect::VideoPlay { words } => {
+                log::info!("srpgstudio: VideoPlay carries {words:?}; the port has no video screen");
+                return Ok(());
+            }
+        };
+        self.audio.borrow_mut().queue(call);
+        Ok(())
     }
 
     /// `SceneController.newGame`'s start-map branch: `0x418A50`'s lookup in the
@@ -1431,7 +1512,11 @@ impl SrpgVm {
         let frame = machine
             .step()
             .context("srpgstudio: the opening event's enter call")?;
+        let effects = machine.take_effects();
         let Some(record) = machine.current().cloned() else {
+            for effect in effects {
+                self.apply_event_effect(effect)?;
+            }
             return Ok(());
         };
         log::info!(
@@ -1448,6 +1533,10 @@ impl SrpgVm {
             command_type: Some(record.type_id as i32),
         });
         session.command = Some(CommandObject::from_record(&record));
+        drop(session);
+        for effect in effects {
+            self.apply_event_effect(effect)?;
+        }
         Ok(())
     }
 

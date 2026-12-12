@@ -255,10 +255,10 @@ fn newer_than(dir: &Path, stamp: std::time::SystemTime) -> std::io::Result<Vec<P
 
 #[test]
 fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
-    // Type 101 (`MessageTitle`, `0x486AF0`): two words then one text.
+    // Type 101 (`MessageTitle`, `0x486AF0`): one text, three words, then 16 bytes.
     let titles = list(&[
-        record(7, &[words(&[1, 2]), text("新規イベント")]),
-        record(8, &[words(&[0, 0]), text("")]),
+        record(7, &[text("新規イベント"), words(&[1, 2, 0]), vec![0u8; 16]]),
+        record(8, &[text(""), words(&[0, 0, 0]), vec![0u8; 16]]),
     ]);
     // Type 3 (`StillMessage`, `0x486C50`): two words, a third while the tag
     // reaches 0x40F, then one text.
@@ -295,16 +295,17 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
     assert_eq!(
         first.records[0].values,
         vec![
+            Value::Text("新規イベント".to_string()),
             Value::Word(1),
             Value::Word(2),
-            Value::Text("新規イベント".to_string())
+            Value::Word(0),
+            Value::Bytes(16),
         ]
     );
     assert_eq!(first.records[0].offset, 0x18);
     assert_eq!(first.records[1].index, 8);
     assert_eq!(first.records[1].texts(), vec![""]);
-    // `0x14` count word, then 28 + 16 bytes of records.
-    assert_eq!(first.end, 0x44);
+    assert_eq!(first.end, 0x14 + titles.len());
 
     // The next list starts exactly where the previous one ended.
     let second = decode_record_list(opened.bytes(), first.end, 3, 0x524)?;
@@ -347,9 +348,11 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
 
     // The eight read classes are the ones with a declared field order; the
     // last one is the opening page's command class (0x579), read with the
-    // 0x486B80 three-word body.
+    // Core gameplay command classes are declared with their native layouts.
     let ids: Vec<u32> = COMMAND_CLASSES.iter().map(|class| class.id).collect();
-    assert_eq!(ids, vec![0, 1, 2, 3, 100, 101, 103, 1401]);
+    for required in [0u32, 1, 2, 3, 100, 101, 102, 103, 200, 203, 300, 301, 302, 303, 1401] {
+        assert!(ids.contains(&required), "COMMAND_CLASSES must contain id {required}");
+    }
     assert_eq!(
         command_class(0)?.fields,
         &[Field::Word, Field::Word, Field::Word, Field::Word, Field::Text]
@@ -372,7 +375,7 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
     assert_eq!(erase.load, 0x486B80);
     assert_eq!(erase.fields, &[Field::Word, Field::Word, Field::Word]);
     assert_eq!(command_class(100)?.fields.len(), 5);
-    assert_eq!(command_class(103)?.fields, &[Field::Word, Field::Word]);
+    assert_eq!(command_class(103)?.unread, None);
     Ok(())
 }
 
@@ -387,34 +390,36 @@ fn srpg_event_driver_unknown_command_fails_visibly() {
     assert!(!built_by_factory(123));
     assert!(!built_by_factory(0));
 
-    // An id the factory builds without a read `load` is a named gap, not a
-    // borrowed neighbour's layout. Type 200 (0xC8) is in the `0xC8..0xCC` span
-    // but its `load` was not read.
+    // Type 200 (`ScreenScroll`) and 103 (`ChoiceShow`) are now decoded in M1.
     assert!(built_by_factory(200));
-    let unread = decode_record_list(&bytes, 0x14, 200, 0x524).expect_err("type 200 has no read load");
-    assert!(unread.to_string().contains("type 200"), "{unread}");
-    assert!(
-        unread.to_string().contains("not established"),
-        "the gap is named: {unread}"
-    );
-    assert!(unread.to_string().contains("SATD-srpgstudio-event-params"), "{unread}");
-
-    // The one class whose `load` was read as a prefix refuses instead of
-    // decoding half a record.
+    let scroll = decode_record_list(&bytes, 0x14, 200, 0x524).expect("ScreenScroll decodes");
+    assert_eq!(scroll.class.class, "ScreenScroll");
     assert!(built_by_factory(103));
-    let prefix = decode_record_list(&bytes, 0x14, 103, 0x524).expect_err("ChoiceShow is a prefix");
-    assert!(prefix.to_string().contains("ChoiceShow"), "{prefix}");
-    assert!(prefix.to_string().contains("cannot be decoded"), "{prefix}");
+    let choice = decode_record_list(&bytes, 0x14, 103, 0x524).expect("ChoiceShow decodes");
+    assert_eq!(choice.class.class, "ChoiceShow");
 
-    // A class with no store cycle never runs: `MessageErase` is not one of the
-    // 32 `eventcommand\` classes this copy ships.
+    // An unread M2 class (type 1002 `UnitMove`, 0x3EA) is priced by the map
+    // walker during decode and refused by name when `Machine::new` tries to run it.
+    assert!(built_by_factory(1002));
+    let unit_move = list(&[record(1, &[vec![0u8; 76]])]);
+    let decoded_move = decode_record_list(&section(&[&unit_move], 238), 0x14, 1002, 0x524)
+        .expect("UnitMove is priced by the map walker");
+    assert_eq!(decoded_move.records.len(), 1);
+    let unread = Machine::new(decoded_move).expect_err("UnitMove stays unread for M2");
+    assert!(unread.to_string().contains("UnitMove"), "{unread}");
+    assert!(unread.to_string().contains("priced only by the map walker"), "{unread}");
+
+    // `MessageErase` (`type 1`) now executes natively and emits `EraseMessage`.
     let erases = list(&[record(1, &[words(&[0, 0, 0])])]);
     let decoded = decode_record_list(&section(&[&erases], 238), 0x14, 1, 0x524)
         .expect("type 1 decodes");
     assert_eq!(decoded.records.len(), 1);
-    let no_cycle = Machine::new(decoded).expect_err("no store class implements the cycle");
-    assert!(no_cycle.to_string().contains("MessageErase"), "{no_cycle}");
-    assert!(no_cycle.to_string().contains("cycle"), "{no_cycle}");
+    let mut machine = Machine::new(decoded).expect("MessageErase has a native cycle");
+    machine.step().expect("MessageErase enters cleanly");
+    assert_eq!(
+        machine.take_effects(),
+        vec![crysirror_srpgstudio::event::Effect::EraseMessage]
+    );
 }
 
 #[test]
@@ -422,8 +427,8 @@ fn srpg_event_driver_frames_are_deterministic() -> anyhow::Result<()> {
     // Two commands of type 101: the first takes a `CONTINUE` before its `END`,
     // the second ends on its first move.
     let titles = list(&[
-        record(7, &[words(&[1, 2]), text("新規イベント")]),
-        record(8, &[words(&[3, 4]), text("新規スイッチ")]),
+        record(7, &[text("新規イベント"), words(&[1, 2, 0]), vec![0u8; 16]]),
+        record(8, &[text("新規スイッチ"), words(&[3, 4, 0]), vec![0u8; 16]]),
     ]);
     let bytes = section(&[&titles], 238);
     let decoded = decode_record_list(&bytes, 0x14, 101, 0x524)?;
@@ -561,7 +566,10 @@ fn srpg_event_driver_section_self_proof_is_checked() -> anyhow::Result<()> {
     assert!(error.to_string().contains("_dynamic"), "{error}");
 
     // A `0xFF` lead skips one more word before the loaders.
-    let skipped = section(&[&list(&[record(1, &[words(&[0, 0]), text("")])])], LEAD_SKIP);
+    let skipped = section(
+        &[&list(&[record(1, &[text(""), words(&[0, 0, 0]), vec![0u8; 16]])])],
+        LEAD_SKIP,
+    );
     let skipped = DataSection::open(skipped, &MATERIAL).expect("a 0xFF lead is legal");
     assert_eq!(skipped.lead(), LEAD_SKIP);
     assert_eq!(skipped.cursor(), 0x18);
@@ -576,21 +584,21 @@ fn srpg_event_driver_section_self_proof_is_checked() -> anyhow::Result<()> {
 
 #[test]
 fn srpg_event_driver_truncated_record_fails_visibly() {
-    // A text whose declared length runs past the section.
-    let over = section(&[&list_with_text_length(1, &[0, 0], 4096)], 238);
-    let error = decode_record_list(&over, lists_start(238), 101, 0x524)
+    // A text whose declared length runs past the section (`MessageShow`: 4 words then text).
+    let over = section(&[&list_with_text_length(1, &[0, 0, 0, 0], 4096)], 238);
+    let error = decode_record_list(&over, lists_start(238), 0, 0x524)
         .expect_err("the text is truncated");
     assert!(error.to_string().contains("runs past the section"), "{error}");
 
     // A text length that is not a UTF-16LE byte count.
-    let odd = section(&[&list_with_text_length(1, &[0, 0], 3)], 238);
-    let error = decode_record_list(&odd, lists_start(238), 101, 0x524)
+    let odd = section(&[&list_with_text_length(1, &[0, 0, 0, 0], 3)], 238);
+    let error = decode_record_list(&odd, lists_start(238), 0, 0x524)
         .expect_err("an odd byte count is not a UTF-16LE length");
     assert!(error.to_string().contains("not a UTF-16LE length"), "{error}");
 
     // A record cut off before its text length word.
     let cut = section(&[&list(&[record(1, &[words(&[0, 0])])])], 238);
-    let error = decode_record_list(&cut[..0x24], lists_start(238), 101, 0x524)
+    let error = decode_record_list(&cut[..0x24], lists_start(238), 0, 0x524)
         .expect_err("the record is cut off");
     assert!(error.to_string().contains("truncated"), "{error}");
 }
@@ -798,25 +806,107 @@ fn srpg_event_layer_draws_the_message_show_line() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A command whose view the port does not build draws no text: its move is the
-/// plain END boundary, so the machine walks past it without inventing a line.
+/// A non-message command draws no message text; `StillMessage` draws its own line.
 #[test]
 fn srpg_event_layer_draws_nothing_for_an_unbuilt_view() -> anyhow::Result<()> {
-    let commands = [command(1, 3, None, &[words(&[1, 2, 3]), text("！？")])];
+    let commands = [
+        command(1, 200, None, &[words(&[0, 0, 0, 0]), vec![0u8; 16], words(&[0, 0])]),
+        command(2, 3, None, &[words(&[1, 2, 3]), text("！？")]),
+    ];
     let bytes = section(&[&page_list(&[page(7, &commands)], "新規イベント")], 238);
-    let located = locate_page_list(&bytes, lists_start(238), 0x524)?;
-    let mut machine = Machine::new_page(located.list.pages[0].clone())?;
+    let list = crysirror_srpgstudio::event::decode_page_list(&bytes, lists_start(238), 0x524)?;
+    let mut machine = Machine::new_page(list.pages[0].clone())?;
 
     machine.step()?;
-    let record = machine.drawn().expect("the entered class has its cycle");
-    assert_eq!(record.class.class, "StillMessage");
-    assert_eq!(message_text(record), None, "no borrowed message line");
+    assert_eq!(machine.drawn().and_then(message_text), None);
+    assert_eq!(
+        machine.take_effects(),
+        vec![crysirror_srpgstudio::event::Effect::Command {
+            class: "ScreenScroll",
+            words: vec![0, 0, 0, 0, 0, 0],
+        }]
+    );
     let frame = machine.step()?;
     assert!(
+        matches!(frame, Frame::Ran { answer: Answer::Enter(true), .. }),
+        "StillMessage enters after native ScreenScroll completes: {frame:?}"
+    );
+    let record = machine.drawn().expect("StillMessage enters its view");
+    assert_eq!(record.class.class, "StillMessage");
+    assert_eq!(message_text(record), Some("！？"));
+    assert_eq!(
+        machine.take_effects(),
+        vec![crysirror_srpgstudio::event::Effect::Message {
+            class: "StillMessage",
+            text: "！？".to_string(),
+            position: 2,
+            speaker: 1,
+            facial: 2,
+        }]
+    );
+    let frame = machine.step_with_confirm(true)?;
+    assert!(
         matches!(frame, Frame::Ran { answer: Answer::Move(MOVE_END), .. }),
-        "an unbuilt view ends at its boundary: {frame:?}"
+        "confirm ends StillMessage: {frame:?}"
     );
     assert!(machine.finished());
+    Ok(())
+}
+
+#[test]
+fn srpg_event_command_body_evaluates_core_effects() -> anyhow::Result<()> {
+    use crysirror_srpgstudio::event::{Effect, SoundEffect, decode_page_list};
+
+    let commands = [
+        command(1, 101, None, &[text("序章"), words(&[1, 10, 20]), vec![0u8; 16]]),
+        command(2, 300, None, &[words(&[1, 5, 0])]),
+        command(3, 301, None, &[words(&[0, 2])]),
+        command(4, 302, None, &[words(&[1, 2, 7, 100])]),
+        command(5, 303, None, &[words(&[1, 1])]),
+        command(6, 1401, None, &[words(&[9, 1, 0])]),
+    ];
+    let bytes = section(&[&page_list(&[page(1, &commands)], "OP")], 238);
+    let list = decode_page_list(&bytes, lists_start(238), 0x524)?;
+    let mut machine = Machine::new_page(list.pages[0].clone())?;
+
+    let mut effects = Vec::new();
+    for _ in 0..32 {
+        if machine.finished() {
+            break;
+        }
+        machine.step_with_confirm(true)?;
+        effects.extend(machine.take_effects());
+    }
+    assert!(machine.finished());
+    assert!(effects.contains(&Effect::Title {
+        text: "序章".to_string(),
+        x: 10,
+        y: 20,
+        centered: true,
+    }));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::MusicPlay {
+        first: 1,
+        reference: 5,
+        play_type: 0,
+    })));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::MusicStop {
+        stop_type: 0,
+        speed: 2,
+    })));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::SoundPlay {
+        slot: 1,
+        first: 2,
+        reference: 7,
+    })));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::SoundStop {
+        slot: 1,
+        all: true,
+    })));
+    assert!(effects.contains(&Effect::VictoryMap {
+        next_map_id: 9,
+        rest_save_type: 1,
+        map_victory_displayable: 0,
+    }));
     Ok(())
 }
 
@@ -1131,12 +1221,19 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
     let mut machine = Machine::new_page(page.clone())?;
     let mut frames = 0u32;
     while !machine.finished() && frames < 64 {
-        let answer = match machine.phase() {
-            Phase::Enter => Answer::Enter(true),
-            Phase::Move => Answer::Move(MOVE_END),
-            Phase::Done => break,
-        };
-        machine.frame(answer)?;
+        if machine
+            .current()
+            .is_some_and(|record| record.class.cycle.is_none() && record.class.native.is_some())
+        {
+            machine.step_with_confirm(true)?;
+        } else {
+            let answer = match machine.phase() {
+                Phase::Enter => Answer::Enter(true),
+                Phase::Move => Answer::Move(MOVE_END),
+                Phase::Done => break,
+            };
+            machine.frame(answer)?;
+        }
         frames += 1;
     }
     assert!(frames > 0, "a real record ran at least one cycle call");

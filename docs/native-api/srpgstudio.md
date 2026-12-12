@@ -668,7 +668,7 @@ The per-type field order is that class's `load`. Five were read in full:
 | 1 | `MessageErase` | `0x486B80` | three `u32`, no text |
 | 3 | `StillMessage` | `0x486C50` | two `u32`, one more `u32` when `[0x503268] >= 0x40F`, then one text |
 | 100 | `MessageScroll` | `0x486A60` | four `u32`, then one text |
-| 101 | `MessageTitle` | `0x486AF0` | two `u32`, then one text |
+| 101 | `MessageTitle` | `0x486AF0` | one text (`+0xC`), three `u32` (`+0x18`/`+0x10`/`+0x14`), then a `0x10`-byte block (`+0x20`) |
 | 103 | `ChoiceShow` | `0x486DC0` | see the unit body for the accessor set; the read order starts with two `u32` |
 
 A text field is `u32 byte length` followed by that many UTF-16LE bytes

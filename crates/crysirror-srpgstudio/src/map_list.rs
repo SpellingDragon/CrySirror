@@ -2271,9 +2271,13 @@ fn command(cursor: &mut Reader, kind: u32, capture: &mut Option<Vec<u32>>) -> Re
             }
         }
         0x65 => {
-            cursor.word("command word +0x10")?;
-            cursor.word("command word +0x14")?;
-            cursor.text("command text +0xC")?;
+            // `0x486AF0` (`MessageTitle`): text `+0xC`, three words `+0x18`/`+0x10`/`+0x14`,
+            // then the `0x10`-byte block `+0x20`.
+            cursor.text("command 0x65 text +0xC")?;
+            for _ in 0..3 {
+                cursor.word("command 0x65 word")?;
+            }
+            cursor.take(0x10, "command 0x65 block +0x20")?;
         }
         0x12C => {
             // `0x4871F0`: two words, then one more (`add [edi+4], 8` then 4).
@@ -2976,6 +2980,29 @@ fn condition_pair(cursor: &mut Reader) -> Result<()> {
         condition_block(cursor)?;
     }
     Ok(())
+}
+
+/// The byte extent of one tagged command record's class body.
+///
+/// `offset` is the first byte the command class's `load` reads, i.e. just past
+/// the record's list index; the walk is the same [`command`] arm the map
+/// reader uses for a `0x1F6` record, so a command's end is priced exactly where
+/// the container prices it. The event layer reads its typed classes itself and
+/// uses this for the classes whose field order its own table does not carry,
+/// so every record of a page is priced by one measured grammar.
+pub fn command_extent(
+    section: &[u8],
+    offset: usize,
+    type_id: u32,
+    tag: u32,
+) -> Result<usize> {
+    let mut cursor = Reader {
+        bytes: section,
+        at: offset,
+        tag,
+    };
+    command(&mut cursor, type_id, &mut None)?;
+    Ok(cursor.at)
 }
 
 /// A byte cursor over the section, carrying the container tag.
