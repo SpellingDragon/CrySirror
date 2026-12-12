@@ -130,6 +130,9 @@ pub enum GameScreen {
     /// `0xa`: the commission execution (`0x9d30` update;
     /// [`crate::rooms::ExecutionRoom`]).
     Execution,
+    /// `0xb`: the per-patient examination (`0xc060` update through the
+    /// controller `0xe2e0`; [`crate::examination::Examination`]).
+    Examination,
     /// `0x14`: the DATA save/load screen (`0x423890` update, `0x424270` draw).
     Data,
     /// `0x15`: the settings screen (`0x42ec50`; [`crate::settings`]).
@@ -146,6 +149,7 @@ impl GameScreen {
             GameScreen::Network => 6,
             GameScreen::Skills => 7,
             GameScreen::Execution => 0xa,
+            GameScreen::Examination => 0xb,
             GameScreen::Data => 0x14,
             GameScreen::Settings => 0x15,
         }
@@ -160,6 +164,7 @@ impl GameScreen {
             GameScreen::Network => "network",
             GameScreen::Skills => "skills",
             GameScreen::Execution => "execution",
+            GameScreen::Examination => "examination",
             GameScreen::Data => "data",
             GameScreen::Settings => "settings",
         }

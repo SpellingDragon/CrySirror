@@ -63,20 +63,24 @@
 //!
 //! What stays `Open` is named, never silent: the scene command stream behind
 //! the intro page's boundary (the page scheduler `0x315a0`, `0x488ad8` ->
-//! `0x488ec8` and its successors) and the rest of the dialogue sequencing, the
-//! examination flow and the per-record update at `0x29480` fail with the
-//! behaviour name and its RVA. The gallery behind title item 2, the commission
-//! board's row actions, the network hub's two pages and the skills purchase are
-//! wired: their models live in [`crate::gallery`], [`crate::rooms`] and
-//! [`crate::game`]. The imported `save.dat` keeps every span the
-//! archive does not fix as the named `Open` of [`crate::save::SLOT_SPANS`]. The
-//! day-advance trigger lives inside the unrecovered flow, so this module
-//! exposes the measured day path instead of inventing a timer or an input
-//! binding for it.
+//! `0x488ec8` and its successors), the rest of the dialogue sequencing and the
+//! per-scene bodies behind it. The examination flow is
+//! [`PastureVm::begin_examination`] over [`crate::examination::Examination`],
+//! the per-record update at `0x29480` is
+//! [`crate::rules::PatientUpdateHook`], and the option menus are the groups
+//! [`crate::story::PageScheduler`] captures and answers. The gallery behind
+//! title item 2, the commission board's row actions, the network hub's two
+//! pages and the skills purchase are wired: their models live in
+//! [`crate::gallery`], [`crate::rooms`] and [`crate::game`]. The imported
+//! `save.dat` keeps every span the archive does not fix as the named `Open` of
+//! [`crate::save::SLOT_SPANS`]. The day-advance trigger lives inside the
+//! unrecovered flow, so this module exposes the measured day path instead of
+//! inventing a timer or an input binding for it.
 
 use crate::{
     audio::{self, Group},
     data::SystemTable,
+    examination::{Examination, ITEM_ROWS},
     game::{
         CommandBar, CommandDispatch, CommissionAction, CommissionScreen, GameScreen, ItemScreen,
         NetworkAction, NetworkScreen, SkillSettlement, SkillsScreen, SKILL_CLOSE_SE_SITE,
@@ -90,7 +94,7 @@ use crate::{
         FormatArg, NativeDraw, PicTable, Scene, TextStyle, DIALOGUE_COLOR, DIALOGUE_SIZE_PX,
         DIALOGUE_SITE, DIALOGUE_TEXT_BOX, NATIVE_FACE,
     },
-    rules::{self, DayChange, GameState, OpenRecordHook, RecordHook, HUD_DAY_FORMAT},
+    rules::{self, DayChange, GameState, PatientUpdateHook, RecordHook, HUD_DAY_FORMAT},
     save::{self, SaveBlob, Slot},
     settings::{self, Settings, SettingsMode, SettingsOutcome, SettingsUpdate},
     story::{read_text_by_id, read_text_run, ScriptPage, Story, Style, INTRO_SCENE_RVA},
@@ -193,7 +197,7 @@ impl Config {
 /// The stage slots one tick runs, over the rules state and the story seam.
 #[derive(Debug)]
 struct Stage {
-    game: GameState<OpenRecordHook>,
+    game: GameState<PatientUpdateHook>,
     story: Story,
     sampled: SampledInput,
     /// Set by the session step when a game sub-screen owns the frame.
@@ -203,9 +207,10 @@ struct Stage {
 impl Stage {
     fn new(system: SystemTable) -> Self {
         Self {
-            // The per-record update at `0x29480` is `Open`; a record that takes
-            // the advance path fails by name instead of being passed through.
-            game: GameState::new(system, OpenRecordHook),
+            // The per-record update at `0x29480` is `rules::PatientUpdateHook`:
+            // a record that takes the advance path runs the measured gates and
+            // draws from the session seed.
+            game: GameState::new(system, PatientUpdateHook::default()),
             story: Story::new(story_style()),
             ui_owns: false,
             sampled: SampledInput::default(),
@@ -220,16 +225,22 @@ impl Stage {
             || self.story.script().is_some()
     }
 
-    /// Swap in a `system.dat` table, keeping the rest of the rules state.
-    ///
-    /// `GameState` only ever takes its table at construction, so the current
-    /// port section is carried across; the bytes just produced cannot fail to
-    /// parse, and any failure leaves the previous table live.
+    /// Swap in a `system.dat` table, keeping the rest of the rules state and
+    /// the session-scoped roll stream.
     fn replace_system(&mut self, system: SystemTable) -> Result<()> {
-        let port = self.game.port_bytes();
-        let mut game = GameState::new(system, OpenRecordHook);
-        game.restore_port(&port)?;
-        self.game = game;
+        self.game.replace_system(system);
+        Ok(())
+    }
+
+    /// Seed the rules roll stream from the host's session-seed service.
+    ///
+    /// A host without that service is not a boot failure: the pass runs until
+    /// a record reaches the random gate, and then the update fails by name
+    /// instead of reading a clock.
+    fn seed_rules(&mut self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        if let Err(error) = self.game.hook_mut().seed(host, client) {
+            log::debug!("pasture session seed unavailable at boot: {error:#}");
+        }
         Ok(())
     }
 }
@@ -263,6 +274,18 @@ impl TickHooks for Stage {
         // per-page answer arm (0x438a0c/0x438a31/0x438a5a for the tutorial
         // page).
         if self.story.current_choice().is_some() {
+            if let Some(option) = self
+                .story
+                .choice_at(input.pointer[0], input.pointer[1])
+            {
+                // The native hit loop stores the 1-based hover from the
+                // pointer; a left press then runs the option's arm.
+                self.story.select_choice(option);
+                if edge {
+                    self.story.answer_choice()?;
+                    return Ok(());
+                }
+            }
             if input.pressed & buttons::UP != 0 {
                 self.story.move_choice(-1);
             }
@@ -303,8 +326,10 @@ impl TickHooks for Stage {
         Ok(())
     }
 
-    /// One admitted tick runs one measured record pass (`rules`).
+    /// One admitted tick runs one measured record pass (`rules`) after polling
+    /// the session seed the update draws from.
     fn advance_rules(&mut self, tick: &Tick) -> Result<()> {
+        self.game.hook_mut().ready()?;
         TickHooks::advance_rules(&mut self.game, tick)
     }
 
@@ -404,6 +429,8 @@ pub struct Screens {
     network: Option<NetworkScreen>,
     skills: Option<SkillsScreen>,
     gallery: Option<GalleryScreen>,
+    /// The five-screen examination (`0xb`, [`Examination`]).
+    examination: Option<Examination>,
     /// The twelve person records the assignment scan walks (`0xc4bce2c`,
     /// `0xc4bc60c`). Save data: the reader seeds it, a fresh session lists
     /// nobody.
@@ -443,6 +470,7 @@ impl Screens {
             network: None,
             skills: None,
             gallery: None,
+            examination: None,
             persons: PersonPool::new(),
             assignments: Assignments::new(),
             assign: None,
@@ -474,6 +502,7 @@ impl Screens {
             || self.network().is_some()
             || self.skills().is_some()
             || self.gallery().is_some()
+            || self.examination().is_some()
             || self.assign().is_some()
             || self.execution().is_some()
             || self.shop().is_some()
@@ -548,6 +577,31 @@ impl Screens {
     /// The open gallery, for mutation.
     pub fn gallery_mut(&mut self) -> Option<&mut GalleryScreen> {
         self.gallery.as_mut()
+    }
+
+    /// The open examination, if any.
+    pub fn examination(&self) -> Option<&Examination> {
+        self.examination.as_ref()
+    }
+
+    /// The open examination, for mutation.
+    pub fn examination_mut(&mut self) -> Option<&mut Examination> {
+        self.examination.as_mut()
+    }
+
+    /// Open the examination and store game screen state `0xb` (`0xc4bcf38`).
+    pub fn open_examination(&mut self, examination: Examination) {
+        self.game = GameScreen::Examination;
+        self.examination = Some(examination);
+    }
+
+    /// Leave the examination, store game screen state 0 and clear the bar
+    /// hover. No record is written here; only [`Examination::finish`] writes.
+    pub fn close_examination(&mut self) -> bool {
+        let open = self.examination.take().is_some();
+        self.game = GameScreen::Map;
+        self.bar.clear();
+        open
     }
 
     /// The twelve person records the assignment scan reads.
@@ -676,6 +730,7 @@ impl Screens {
         self.network = None;
         self.skills = None;
         self.gallery = None;
+        self.examination = None;
         self.assign = None;
         self.execution = None;
         self.shop = None;
@@ -695,6 +750,7 @@ impl Screens {
         self.network = None;
         self.skills = None;
         self.gallery = None;
+        self.examination = None;
         self.assign = None;
         self.execution = None;
         self.shop = None;
@@ -1029,8 +1085,10 @@ impl PastureVm {
         for group in Group::ALL {
             audio::stop(host, self.client, group)?;
         }
+        let mut stage = Stage::new(system);
+        stage.seed_rules(host, self.client)?;
         self.session = Some(Session {
-            machine: Machine::new(Stage::new(system)),
+            machine: Machine::new(stage),
             text: table,
             image,
             scene: Scene::new(self.client, pics),
@@ -1102,6 +1160,24 @@ impl PastureVm {
         let outcome = machine.step(host, input, budget)?;
         if outcome == VmYield::BudgetExhausted {
             return Ok(outcome);
+        }
+        // The examination's test-page ramp runs once per admitted tick; the
+        // native gate 0xc4bc320 > 5 picks the 4% step (0x40d061-0x40d084).
+        if screens.examination().is_some() {
+            let fast = machine.hooks().game.day().day() > 5;
+            let update = screens
+                .examination_mut()
+                .expect("the examination is open")
+                .tick(fast);
+            if let Some(site) = update.se_site {
+                play_exam_site(
+                    host,
+                    self.client,
+                    machine.hooks().game.system(),
+                    site,
+                    update.se_index,
+                )?;
+            }
         }
         // A page-boundary dispatch records its scheduler row's effect on the
         // story; the adapter applies it right after the tick, exactly where the
@@ -1210,11 +1286,12 @@ impl PastureVm {
     /// One native day advance (`0x27b17`) with the autosave the deadline at
     /// `0x27cfb` guards.
     ///
-    /// The native caller of the day path is inside the per-screen flow the port
-    /// does not have yet (`dialogue-sequencing` and `examination-flow` are
-    /// `Open`), so there is no recovered trigger to wire it to. The measured day
-    /// path is exposed here rather than behind an invented timer or input
-    /// binding; the autosave slot it writes is the ordinary `SaveBlob`.
+    /// The native caller of the day path is inside the per-screen flow that is
+    /// still `Open` (`dialogue-sequencing`'s scene chain), so there is no
+    /// recovered trigger to wire it to. The measured day path is exposed here
+    /// rather than behind an invented timer or input binding; the autosave slot
+    /// it writes is the ordinary `SaveBlob`. The hook sees the live week word
+    /// before the day body clears it (`rules::GameState::advance_day`).
     pub fn begin_day(&mut self, host: &mut dyn HostServices) -> Result<DayChange> {
         if self.session.is_none() {
             self.boot(host)?;
@@ -1236,6 +1313,77 @@ impl PastureVm {
             .game
             .advance_day(host, self.client)?;
         Ok(change)
+    }
+
+    /// Start the per-patient examination (`0xb`, update `0xc060`).
+    ///
+    /// The native entry is the controller's `0xb` arm (`0xe2e0`); the screen
+    /// then runs [`Examination`] on the session's roll stream. The day's item
+    /// availability (`0xC4BC3E0`..`0xC4BC3EC`) and patient list (`0x40bfc0`)
+    /// are written by the day/ward flow, which is not recovered, so the caller
+    /// supplies the same two facts rather than this method inventing them. The
+    /// flow draws only from the session seed; a host without one fails here by
+    /// name.
+    pub fn begin_examination(
+        &mut self,
+        host: &mut dyn HostServices,
+        available: [bool; ITEM_ROWS],
+        patients: Vec<usize>,
+    ) -> Result<()> {
+        if self.session.is_none() {
+            self.boot(host)?;
+        }
+        let session = self
+            .session
+            .as_mut()
+            .expect("a session that just booted is present");
+        ensure!(
+            session.screens.screen() == Screen::Game,
+            "the examination screen 0xb runs in game mode (0xc4bc2ec = 2); the screen is {} ({})",
+            session.screens.screen().name(),
+            session.screens.screen().native()
+        );
+        ensure!(
+            !session.screens.subscreen_open(),
+            "another game sub-screen owns the frame; the examination opens over the map"
+        );
+        ensure!(
+            session.machine.hooks().story.script().is_none(),
+            "the examination opens from the map; a scripted page is still waiting \
+             (the native controller 0xe2e0 enters 0xb from game screen state 0)"
+        );
+        {
+            let game = &mut session.machine.hooks_mut().game;
+            game.hook_mut().ready()?;
+            let rolls = game
+                .hook_mut()
+                .rolls_mut()
+                .context(
+                    "the examination needs the session roll stream (srand at RVA 0x41017): \
+                     the host exposes no session-seed service",
+                )?;
+            let examination = Examination::begin(rolls, available, patients)?;
+            session.screens.open_examination(examination);
+        }
+        Ok(())
+    }
+
+    /// Leave the examination without writing a patient record.
+    ///
+    /// The native bodies have no cancel arm (their right-press sites confirm
+    /// the identity and test pages); the delivery frame's ESC is the port's
+    /// cancel binding, like the item box's. [`Examination::finish`] is the only
+    /// writer, so a cancelled flow leaves `GameState` untouched.
+    pub fn cancel_examination(&mut self) -> bool {
+        match self.session.as_mut() {
+            Some(session) => session.screens.close_examination(),
+            None => false,
+        }
+    }
+
+    /// The open examination, if any.
+    pub fn examination(&self) -> Option<&Examination> {
+        self.session.as_ref()?.screens.examination()
     }
 }
 
@@ -1434,7 +1582,16 @@ fn draw_hud(
         )?;
     }
     let script_state = u32::from(stage.story.script().is_some());
-    if let Some(settings) = screens.settings() {
+    if let Some(examination) = screens.examination() {
+        // The native screen state 0xb draws the five submits' values; the quad
+        // art is the README's known difference (examination::Examination).
+        let style = TextStyle {
+            bounds: HUD_BOX,
+            size_px: HUD_SIZE_PX,
+            color: HUD_COLOR,
+        };
+        examination.draw(scene, host, &style)?;
+    } else if let Some(settings) = screens.settings() {
         // The settings screen owns the game frame (`0x42b55c` dispatches
         // state `0x15` to `0x42ec50`; the draw dispatch calls `0x42f7a0`).
         settings.draw(scene, host)?;
@@ -1508,6 +1665,57 @@ fn route_game_ui(
     screens: &mut Screens,
     input: &mut InputFrame,
 ) -> Result<()> {
+    if screens.examination().is_some() {
+        // The native bodies read the right press as a confirm on the identity
+        // and test pages (0x40cf09/0x40d1bf/0x40d3fb) and have no cancel arm;
+        // the delivery frame's ESC is the port's cancel, as in the item box.
+        if input::escape_pressed(input) {
+            screens.close_examination();
+            consume_pointer(input);
+            return Ok(());
+        }
+        let pointer = data_pointer(input);
+        let update = screens
+            .examination_mut()
+            .expect("the examination is open")
+            .update(&pointer);
+        if let Some(site) = update.se_site {
+            play_exam_site(
+                host,
+                client,
+                machine.hooks().game.system(),
+                site,
+                update.se_index,
+            )?;
+        }
+        if let Some(outcome) = update.outcome {
+            let site = crate::examination::SE_OUTCOME[(outcome - 1) as usize];
+            play_exam_site(host, client, machine.hooks().game.system(), site, None)?;
+        }
+        if update.help_opened {
+            log::debug!(
+                "examination help button loads script page 0x48b100; the page waits on the \
+                 story seam"
+            );
+        }
+        if update.finished {
+            let report = screens
+                .examination_mut()
+                .expect("the examination is open")
+                .finish(&mut machine.hooks_mut().game)?;
+            log::debug!(
+                "examination record {} outcome {} wrote duty {}",
+                report.patient,
+                report.outcome,
+                report.wrote_duty
+            );
+            screens.close_examination();
+        }
+        if update.left_hit {
+            consume_pointer(input);
+        }
+        return Ok(());
+    }
     if screens.settings().is_some() {
         let pointer = data_pointer(input);
         let update = screens
@@ -2046,6 +2254,39 @@ fn trigger_gain(table: &SystemTable, site: u32) -> Result<u16> {
     settings::gain_milli(table, group)
 }
 
+/// One examination trigger: the registered site, or the site's own file index
+/// when its block picks between files (test page 1 pushes se 10/9).
+fn play_exam_site(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    table: &SystemTable,
+    site: u32,
+    index: Option<u32>,
+) -> Result<()> {
+    let gain = trigger_gain(table, site)?;
+    match index {
+        Some(index) => {
+            audio::play(
+                host,
+                client,
+                &audio::Play {
+                    site,
+                    group: Group::Se,
+                    index,
+                    looping: false,
+                    gain_milli: gain,
+                },
+            )
+            .with_context(|| format!("examination se trigger {site:#06x} (file {index})"))?;
+        }
+        None => {
+            audio::trigger(host, client, site, false, gain)
+                .with_context(|| format!("examination se trigger {site:#06x}"))?;
+        }
+    }
+    Ok(())
+}
+
 /// Apply the three volume words as shared-mixer gains (native: the changed
 /// word goes to both of the group's source-voice objects as `value / 100` —
 /// `divss` @ `0x2f008`/`0x2f02e`, `+0x30` calls @ `0x2f01b`/`0x2f041` — under
@@ -2262,6 +2503,7 @@ impl VmAdapter for PastureVm {
                 "pool_segments": session.text.len(),
                 "pool_chars": session.text.total_chars(),
                 "pictures": session.pictures,
+                "examination": session.screens.examination().is_some(),
                 "story": if session.machine.hooks().story.script().is_some() {
                     "line"
                 } else if session.machine.hooks().story.page().is_some() {

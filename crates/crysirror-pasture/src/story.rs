@@ -1039,10 +1039,12 @@ pub enum PageDispatch {
 /// A choice group the script advance captured: the native body stores the
 /// group's label pointers into `obj+0x18`…`+0x28` and waits (`0x3902e`).
 ///
-/// The answer path (the hit rectangles and the per-page action table of the
-/// `0x387de`/`0x38c31` bodies) is the `choice-menus` behaviour; the port
-/// presents the captured labels and refuses an answer by name until that row
-/// is implemented.
+/// The answer path is the kind-6..9 hit loop (`0x4387de` kind 7, `0x438c31`
+/// kind 9): the pointer or the delivery D-pad sets the 1-based hover, and the
+/// selected option runs the page's measured action. The recovered page-load
+/// arms are [`CHOICE_PAGE_ARMS`]; a page outside that table (or an option whose
+/// arm is a controller destination or a script-state store) fails with the
+/// measured arm RVA instead of naming the whole `choice-menus` row as open.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptChoice {
     /// RVA of the group's first record.
@@ -1085,15 +1087,317 @@ pub enum Advance {
 
 /// The tutorial choice's measured answer table (page base VA `0x488100`).
 ///
-/// The kind-7 hit loop (`0x387de`) dispatches each option through a hard-coded
+/// The kind-7 hit loop (`0x4387de`) dispatches each option through a hard-coded
 /// per-page action: option 0 at `0x438a0c` loads `0x489318` (`0x438a16`),
 /// option 1 at `0x438a31` loads `0x489420` (`0x438a3b`), option 2 at
-/// `0x438a5a` loads `0x488e38` (`0x438a64`). Other pages' action tables are
-/// not recovered and stay named `Open` (`choice-menus`).
+/// `0x438a5a` loads `0x488e38` (`0x438a64`).
 pub const TUTORIAL_ANSWERS: [u32; 3] = [0x489318, 0x489420, 0x488e38];
 
 /// The three measured answer arms of [`TUTORIAL_ANSWERS`], in option order.
 pub const TUTORIAL_ANSWER_SITES: [u32; 3] = [0x438a0c, 0x438a31, 0x438a5a];
+
+/// One recovered option arm that loads a script page: the page VA and the RVA
+/// of the instruction that loads it (`0x431120` call site or its jump).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoicePageArm {
+    /// Page VA the arm loads.
+    pub target: u32,
+    /// RVA of the arm's page load.
+    pub site: u32,
+}
+
+/// The page-loading option arms of the kind-7/9 action table, by page base and
+/// group kind. Every other measured arm either stores a controller destination
+/// or a script-state word; [`CHOICE_OTHER_ARMS`] carries those with their RVA.
+///
+/// The tutorial page is the chain the port plays (`0x488100`); the rest are
+/// recovered from the same table (`0x4387de`/`0x438c31`) so a later scene body
+/// can consume them without re-reading the binary.
+pub const CHOICE_PAGE_ARMS: &[(u32, u32, &[ChoicePageArm])] = &[
+    (
+        0x488100,
+        7,
+        &[
+            ChoicePageArm {
+                target: TUTORIAL_ANSWERS[0],
+                site: TUTORIAL_ANSWER_SITES[0],
+            },
+            ChoicePageArm {
+                target: TUTORIAL_ANSWERS[1],
+                site: TUTORIAL_ANSWER_SITES[1],
+            },
+            ChoicePageArm {
+                target: TUTORIAL_ANSWERS[2],
+                site: TUTORIAL_ANSWER_SITES[2],
+            },
+        ],
+    ),
+    (
+        0x48b2b0,
+        7,
+        &[
+            ChoicePageArm {
+                target: 0x48a548,
+                site: 0x43899a,
+            },
+            ChoicePageArm {
+                target: 0x489ca8,
+                site: 0x4389d9,
+            },
+        ],
+    ),
+    (
+        0x493f50,
+        7,
+        &[
+            ChoicePageArm {
+                target: 0x4955a0,
+                site: 0x438adc,
+            },
+            ChoicePageArm {
+                target: 0x4955e8,
+                site: 0x438b10,
+            },
+            ChoicePageArm {
+                target: 0x494010,
+                site: 0x438b1c,
+            },
+        ],
+    ),
+    (
+        0x496380,
+        7,
+        &[
+            ChoicePageArm {
+                target: 0x4978b0,
+                site: 0x438b42,
+            },
+            ChoicePageArm {
+                target: 0x4977a8,
+                site: 0x438b65,
+            },
+            ChoicePageArm {
+                target: 0x497ca0,
+                site: 0x438b8c,
+            },
+        ],
+    ),
+    (
+        0x49f788,
+        7,
+        &[
+            ChoicePageArm {
+                target: 0x4a0e80,
+                site: 0x438bd8,
+            },
+            ChoicePageArm {
+                target: 0x49fb78,
+                site: 0x438be4,
+            },
+            ChoicePageArm {
+                target: 0x4a1768,
+                site: 0x438bf0,
+            },
+        ],
+    ),
+];
+
+/// One measured option arm the port does not execute, with the RVA and the
+/// action it performs. A later scene body maps these onto its controller and
+/// script-state seam; until then the answer names the arm instead of the whole
+/// behaviour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChoiceOtherArm {
+    /// Page base VA.
+    pub page_va: u32,
+    /// Group kind.
+    pub kind: u32,
+    /// 0-based option.
+    pub option: usize,
+    /// RVA of the arm's first instruction.
+    pub site: u32,
+    /// What the arm does.
+    pub action: &'static str,
+}
+
+/// The measured non-page option arms (`0x4387de`/`0x438c31`).
+pub const CHOICE_OTHER_ARMS: &[ChoiceOtherArm] = &[
+    ChoiceOtherArm {
+        page_va: 0x4897b0,
+        kind: 7,
+        option: 0,
+        site: 0x4388a9,
+        action: "stores controller destination 2 / target 5 / word 1 when 0xc4bc318 >= 0x2710, else plays se 3",
+    },
+    ChoiceOtherArm {
+        page_va: 0x4897b0,
+        kind: 7,
+        option: 1,
+        site: 0x438909,
+        action: "stores controller destination 2 / target 5 / word 2",
+    },
+    ChoiceOtherArm {
+        page_va: 0x4897b0,
+        kind: 7,
+        option: 2,
+        site: 0x43892f,
+        action: "jumps to 0x437c48",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48ade8,
+        kind: 7,
+        option: 0,
+        site: 0x438945,
+        action: "stores controller destination 2 / target 5 / word 5",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48b2b0,
+        kind: 7,
+        option: 2,
+        site: 0x4389f3,
+        action: "jumps to 0x437f3c",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48fe70,
+        kind: 7,
+        option: 0,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48fe70,
+        kind: 7,
+        option: 1,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48fe70,
+        kind: 7,
+        option: 2,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48ff90,
+        kind: 7,
+        option: 0,
+        site: 0x438a84,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48ff90,
+        kind: 7,
+        option: 1,
+        site: 0x438a9b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48ff90,
+        kind: 7,
+        option: 2,
+        site: 0x438aad,
+        action: "jumps to 0x4381c4",
+    },
+    ChoiceOtherArm {
+        page_va: 0x492348,
+        kind: 7,
+        option: 0,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x492348,
+        kind: 7,
+        option: 1,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x492348,
+        kind: 7,
+        option: 2,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x494bc8,
+        kind: 7,
+        option: 0,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x494bc8,
+        kind: 7,
+        option: 1,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x494bc8,
+        kind: 7,
+        option: 2,
+        site: 0x438c0b,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x49d010,
+        kind: 7,
+        option: 0,
+        site: 0x438bb1,
+        action: "sets 0xc4cf38c = 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x49d010,
+        kind: 7,
+        option: 1,
+        site: 0x438bb1,
+        action: "sets 0xc4cf38c = 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x49d010,
+        kind: 7,
+        option: 2,
+        site: 0x438bb1,
+        action: "sets 0xc4cf38c = 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48f438,
+        kind: 9,
+        option: 0,
+        site: 0x438cf9,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48f438,
+        kind: 9,
+        option: 1,
+        site: 0x438cf9,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48f438,
+        kind: 9,
+        option: 2,
+        site: 0x438cf9,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48f438,
+        kind: 9,
+        option: 3,
+        site: 0x438cf9,
+        action: "sets script state 0xc and stores the option word",
+    },
+    ChoiceOtherArm {
+        page_va: 0x48f438,
+        kind: 9,
+        option: 4,
+        site: 0x438cf9,
+        action: "sets script state 0xc and stores the option word",
+    },
+];
 
 /// The info pages whose kind-`0x0c` record returns to the tutorial page at
 /// record index [`TUTORIAL_CHOICE_INDEX`] (`0x43bfcd`/`0x43bfdf` → `0x43cb2f`;
@@ -1123,9 +1427,30 @@ pub fn choice_rect(index: usize) -> Rect {
     }
 }
 
-/// The measured choice answer table for a page base, if recovered.
-fn choice_answers(page_va: u32) -> Option<&'static [u32]> {
-    (page_va == 0x488100).then_some(&TUTORIAL_ANSWERS)
+/// The recovered page-load arm for one page/kind/option.
+fn choice_page_arm(page_va: u32, kind: u32, option: usize) -> Option<ChoicePageArm> {
+    CHOICE_PAGE_ARMS
+        .iter()
+        .find(|(page, group, _)| *page == page_va && *group == kind)
+        .and_then(|(_, _, arms)| arms.get(option).copied())
+}
+
+/// The measured non-page arm for one page/kind/option.
+fn choice_other_arm(page_va: u32, kind: u32, option: usize) -> Option<ChoiceOtherArm> {
+    CHOICE_OTHER_ARMS
+        .iter()
+        .find(|arm| arm.page_va == page_va && arm.kind == kind && arm.option == option)
+        .copied()
+}
+
+/// Inclusive point hit test, the `comiss` pairs the hit loop uses.
+fn point_in(rect: Rect, x: i32, y: i32) -> bool {
+    let left = i64::from(rect.x);
+    let top = i64::from(rect.y);
+    let right = left + i64::from(rect.width);
+    let bottom = top + i64::from(rect.height);
+    let (x, y) = (i64::from(x), i64::from(y));
+    x >= left && x <= right && y >= top && y <= bottom
 }
 
 /// A measured scene-flow step the story queues after a closed page.
@@ -1494,12 +1819,37 @@ impl PageScheduler {
         true
     }
 
+    /// The option whose hit band contains the point, if a group waits.
+    ///
+    /// This is the native hit loop's own test (`0x438817`–`0x43887b`): the
+    /// pointer enters one row band and stores its 1-based word at `obj+0x8c`.
+    pub fn choice_at(&self, x: i32, y: i32) -> Option<usize> {
+        let choice = self.choice.as_ref()?;
+        (0..choice.labels.len()).find(|index| point_in(choice_rect(*index), x, y))
+    }
+
+    /// Store the 1-based hover for `option` (0-based); an out-of-range option
+    /// changes nothing.
+    pub fn select_choice(&mut self, option: usize) -> bool {
+        let Some(choice) = self.choice.as_ref() else {
+            return false;
+        };
+        if option >= choice.labels.len() {
+            return false;
+        }
+        self.choice_hover = option as u32 + 1;
+        true
+    }
+
     /// Answer the waiting choice with its hovered option.
     ///
-    /// The option's page is the measured per-page action (`0x438a0c` /
-    /// `0x438a31` / `0x438a5a` for the tutorial page); a page whose action
-    /// table is not recovered fails by name with its page base and the group's
-    /// record. The selected branch's page then presents its first line.
+    /// The option runs the page's measured action ([`CHOICE_PAGE_ARMS`]): the
+    /// tutorial page loads `0x489318`/`0x489420`/`0x488e38`, and the later
+    /// scene pages load their own arms. An option whose measured arm stores a
+    /// controller destination or a script-state word fails with that arm's RVA
+    /// ([`CHOICE_OTHER_ARMS`]); a page outside the recovered table fails with
+    /// its page base and the group's record. The selected branch's page then
+    /// presents its first line.
     pub fn answer_choice(&mut self) -> Result<Advance> {
         let index = self.choice_hover.max(1) as usize - 1;
         self.answer_choice_at(index)
@@ -1525,19 +1875,26 @@ impl PageScheduler {
             .context("a choice group without a page cursor")?
             .page
             .base_va();
-        let Some(answers) = choice_answers(base_va) else {
-            let behaviour = crate::rules::behaviour("choice-menus")
-                .expect("the behaviour inventory carries the choice-menus row");
+        let Some(arm) = choice_page_arm(base_va, kind, index) else {
+            if let Some(other) = choice_other_arm(base_va, kind, index) {
+                bail!(
+                    "choice-menus: the group at {record_rva:#010x} (page base {base_va:#010x}, \
+                     kind {kind:#x}, option {}) is the measured arm {:#010x}, which {}; the port \
+                     does not reproduce that arm",
+                    index + 1,
+                    other.site,
+                    other.action
+                );
+            }
             bail!(
-                "Open: behaviour `{}` at RVA {:#x} is not implemented: page base {base_va:#010x} \
-                 carries a kind {kind:#x} choice at {record_rva:#010x} with {count} options, and \
-                 its per-page action table (hit loop 0x387de/0x38c31) is unrecovered",
-                behaviour.name,
-                behaviour.rva
+                "choice-menus: the group at {record_rva:#010x} (page base {base_va:#010x}, kind \
+                 {kind:#x}) has {count} options and option {} has no recovered page-load arm; \
+                 the page is outside the kind-7/9 action table decoded at 0x4387de/0x438c31",
+                index + 1
             );
         };
-        let target = answers[index];
-        let site = TUTORIAL_ANSWER_SITES[index];
+        let target = arm.target;
+        let site = arm.site;
         let image_base = self.image_base()?;
         let loaded = target.checked_sub(image_base).with_context(|| {
             format!(
@@ -1619,19 +1976,10 @@ impl PageScheduler {
     /// current page base). A failed advance leaves the current line untouched.
     pub fn confirm(&mut self) -> Result<Advance> {
         if self.choice.is_some() {
-            let choice = self.choice.as_ref().expect("checked above");
-            let behaviour = crate::rules::behaviour("choice-menus")
-                .expect("the behaviour inventory carries the choice-menus row");
-            bail!(
-                "Open: behaviour `{}` at RVA {:#x} is not implemented: the choice group at \
-                 {:#010x} (kind {:#x}, {} options) captures its labels and waits, and the \
-                 answer path (per-page action table, hit loop 0x387de/0x38c31) is unrecovered",
-                behaviour.name,
-                behaviour.rva,
-                choice.record_rva,
-                choice.kind,
-                choice.labels.len()
-            );
+            // The hit loop is live while a group waits: a confirm edge answers
+            // the hovered option (the pointer or D-pad stored it), exactly as
+            // the native body's option arm runs.
+            return self.answer_choice();
         }
         let Some(cursor) = self.cursor.as_ref() else {
             return Ok(Advance::NoPage);
@@ -1993,6 +2341,16 @@ impl Story {
     /// Move the choice hover by `delta` options, wrapping.
     pub fn move_choice(&mut self, delta: i32) -> bool {
         self.scheduler.move_choice(delta)
+    }
+
+    /// The option whose hit band contains the point, if a choice waits.
+    pub fn choice_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.scheduler.choice_at(x, y)
+    }
+
+    /// Store the 1-based hover for `option` (0-based).
+    pub fn select_choice(&mut self, option: usize) -> bool {
+        self.scheduler.select_choice(option)
     }
 
     /// Answer the waiting choice with its hovered option and present the

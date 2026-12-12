@@ -156,14 +156,18 @@ pub const BEHAVIOURS: [Behaviour; 27] = [
     Behaviour { name: "utf16-string-pool", rva: 0, size: S, status: Open },
     Behaviour { name: "wsprintf-text-draw", rva: 0x24e33, size: S, status: Open },
     Behaviour { name: "fixed-width-wrapping", rva: 0, size: M, status: Open },
-    Behaviour { name: "choice-menus", rva: 0x2b990, size: M, status: Open },
+    Behaviour { name: "choice-menus", rva: 0x387de, size: M, status: Implemented },
     Behaviour { name: "dialogue-sequencing", rva: 0x315a0, size: L, status: Implemented },
     // §4.4 Game rules.
     Behaviour { name: "day-progression-autosave-hud", rva: 0x24e33, size: M, status: Implemented },
-    Behaviour { name: "patient-records", rva: 0x27ce8, size: L, status: Open },
+    Behaviour { name: "patient-records", rva: 0x27ce8, size: L, status: Implemented },
     Behaviour { name: "trust-screen", rva: 0x42c9f, size: M, status: Implemented },
-    // SATD-pasture-examination-flow (ADR 0105): the five-screen flow stays Open.
-    Behaviour { name: "examination-flow", rva: 0x10000a, size: L, status: Open },
+    // 04.2 closes the five-screen flow: the update is `0xc060` (through the
+    // controller `0xe2e0`) and the five submits are `0xed70`/`0xfee0`/`0x10f10`/
+    // `0x118c0`/`0x11430`. The row's previous first anchor `0x10000a` is not a
+    // code RVA (`.text` ends at `0x4b293`); the site it transcribed is the
+    // screen-1 jump target `0x1000a` (`0xffb0 jmp 0x41000a`).
+    Behaviour { name: "examination-flow", rva: 0xed70, size: L, status: Implemented },
     Behaviour { name: "shop-economy", rva: 0x19520, size: M, status: Implemented },
     Behaviour { name: "dark-web-items", rva: 0x4ccc8, size: M, status: Implemented },
     Behaviour { name: "outbreak-counters", rva: 0x47b82, size: M, status: Implemented },
@@ -326,12 +330,17 @@ impl Default for Record {
 
 /// Receives the per-record update the native pass calls at `0x29480`.
 ///
-/// The pass has no implementation for that callee, so the default
-/// ([`OpenRecordHook`]) fails by name and RVA. A caller that owns the behaviour
-/// injects its own hook.
+/// [`OpenRecordHook`] fails by name and RVA, which is what a caller that has
+/// not implemented the update wants; [`PatientUpdateHook`] is the implemented
+/// one the adapter runs.
 pub trait RecordHook {
     /// Called once per record that takes the advance path.
     fn update(&mut self, index: usize, record: &mut Record) -> Result<()>;
+
+    /// The week word beside the day counter (`0xC4BC324`), handed over before
+    /// each pass so a hook that reproduces `0x29480` reads the same gate the
+    /// native body does. The default ignores it.
+    fn observe_week(&mut self, _week: u32) {}
 }
 
 /// The unimplemented per-record update.
@@ -497,6 +506,248 @@ impl Default for RecordBlock {
         Self::zeroed()
     }
 }
+
+// ---------------------------------------------------------------------------
+// A1b. The per-record update (`0x29480`) and the patient-record views
+// ---------------------------------------------------------------------------
+
+/// The 13-slot patient record block (`0xc4bc60c`..`0xc4bce2c`) and the one
+/// per-record update the pass calls.
+///
+/// Offsets here follow [`Record::word`] (measured from `esi = base + 0x50`,
+/// [`RECORD_BASE_OFFSET`]); each constant also names its structure-base offset
+/// (`[record+0x..]`). The update at `0x29480` is the only writer of the alert
+/// word; every other word is a reader that must not invent a meaning.
+pub mod patient {
+    use super::{Record, RecordBlock, RECORD_COUNT, ROLL_PERCENT};
+    use anyhow::Result;
+
+    /// `[esi-0x50]` / `[record+0x00]`: the onset-day counter. The outbreak
+    /// view reads it (`0x47a8e`), the pass gates on it (`0x27c50`) and the
+    /// update requires it positive (`0x2948d`).
+    pub const ONSET: i32 = -0x50;
+    /// `[esi-0x4C]` / `[record+0x04]`: the pass compares it with `1`
+    /// (`0x27c6b`); the update leaves it alone.
+    pub const MODE: i32 = -0x4c;
+    /// `[esi-0x38]` / `[record+0x18]`: cleared on the advance path
+    /// (`0x27ca8`); the update requires it zero (`0x294d1`).
+    pub const KIND: i32 = -0x38;
+    /// `[esi-0x34]` / `[record+0x1c]`: cleared by the pass (`0x27ca1`,
+    /// `0x27cda`); the update requires it zero (`0x294c8`).
+    pub const SLOT: i32 = -0x34;
+    /// `[esi-0x30]` / `[record+0x20]`: the word the update clears at entry and
+    /// sets to `1` when its gate opens (`0x29494`, `0x29520`).
+    pub const ALERT: i32 = -0x30;
+    /// `[esi-0x2C]` / `[record+0x24]`: the cooldown the pass decrements
+    /// (`0x27cdd`–`0x27ce5`).
+    pub const COOLDOWN: i32 = -0x2c;
+    /// `[esi-0x1C]` / `[record+0x34]`: the update requires it zero (`0x294a4`).
+    pub const MARK_A: i32 = -0x1c;
+    /// `[esi-0x8]` / `[record+0x48]`: the advance-path selector
+    /// (`0x27c7b`); the update requires it zero (`0x294f6`).
+    pub const BRANCH: i32 = -0x08;
+    /// `[esi]` / `[record+0x50]`: the duty word. The pass requires it positive
+    /// (`0x27c5a`); the end-of-examination scene body stores `1` into it
+    /// (`0x46162`–`0x4616b`).
+    pub const HEAD: i32 = 0x00;
+    /// `[esi+0x4]` / `[record+0x54]`: the readiness word, positive required by
+    /// the pass (`0x27c5f`) and by the update (`0x294b6`).
+    pub const HEAD_NEXT: i32 = 0x04;
+    /// `[esi+0xC]` / `[record+0x5c]`: a progress word the update requires at least `100`
+    /// (`0x294ff`).
+    pub const PROGRESS: i32 = 0x0c;
+    /// `[esi+0x28]` / `[record+0x78]`: the trust word (`0xc4bc684`, signed
+    /// `0x64` gate at `0x28984`).
+    pub const TRUST: i32 = 0x28;
+    /// `[esi+0x2C]` / `[record+0x7c]`: compared with `5` for onset 2 and 5 (`0x29517`).
+    pub const MARKER: i32 = 0x2c;
+    /// `[esi+0x30]` / `[record+0x80]`: the step word the pass increments
+    /// (`0x27c78`).
+    pub const STEP: i32 = 0x30;
+    /// `[esi-0x3C]` / `[record+0x14]`: the update compares it with `6` (`0x294bf`).
+    pub const MODE_14: i32 = -0x3c;
+
+    /// RVA of the per-record update the pass calls (`0x27cc1`).
+    pub const UPDATE_RVA: u32 = 0x29480;
+    /// The roll bound the update draws against (`idiv 0x64` at `0x294e1`).
+    pub const ROLL_LIMIT: u32 = ROLL_PERCENT;
+    /// `rand() % 100 < 0x32` (`0x294e8`–`0x294eb`).
+    pub const ALERT_CHANCE: u32 = 0x32;
+    /// The week word gate `cmp [0xc4bc324],6` (`0x294ed`–`0x294f4`).
+    pub const WEEK_LIMIT: u32 = 6;
+    /// Onset values the marker branch special-cases (`0x2950d`, `0x29512`).
+    pub const ONSET_BRANCHES: [i32; 2] = [2, 5];
+    /// The marker value that suppresses the alert (`0x29517`).
+    pub const ONSET_MARKER: i32 = 5;
+
+    /// One record as the port's readers see it. Every word is named by the
+    /// offset the native body reads; no unlisted word is interpreted.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct View {
+        /// Record index (`0..13`).
+        pub record: usize,
+        /// Onset days (`+0x00`).
+        pub onset: i32,
+        /// Pass mode (`+0x04`).
+        pub mode: i32,
+        /// Kind (`+0x18`).
+        pub kind: i32,
+        /// Slot (`+0x1c`).
+        pub slot: i32,
+        /// Alert (`+0x20`), written by [`update`].
+        pub alert: i32,
+        /// Cooldown (`+0x24`).
+        pub cooldown: i32,
+        /// Duty (`+0x50`).
+        pub head: i32,
+        /// Readiness (`+0x54`).
+        pub head_next: i32,
+        /// Trust (`+0x78`).
+        pub trust: i32,
+        /// Step (`+0x80`).
+        pub step: i32,
+    }
+
+    /// Read one record's named words; the record is not modified.
+    pub fn view(records: &RecordBlock, index: usize) -> Result<View> {
+        let record = records.get(index)?;
+        Ok(View {
+            record: index,
+            onset: record.word(ONSET)?,
+            mode: record.word(MODE)?,
+            kind: record.word(KIND)?,
+            slot: record.word(SLOT)?,
+            alert: record.word(ALERT)?,
+            cooldown: record.word(COOLDOWN)?,
+            head: record.word(HEAD)?,
+            head_next: record.word(HEAD_NEXT)?,
+            trust: record.word(TRUST)?,
+            step: record.word(STEP)?,
+        })
+    }
+
+    /// Reproduce the per-record update at `0x29480`, in native order.
+    ///
+    /// The alert word is cleared first on every call (`0x29494`), then the ten
+    /// gates are tested; `draw` is called exactly once, at the point the native
+    /// body calls `rand` (`0x294da`), and only when every earlier gate opened.
+    /// The return value is `true` when the alert word was set (`0x29520`).
+    pub fn update(
+        record: &mut Record,
+        week: u32,
+        draw: &mut dyn FnMut() -> Result<u32>,
+    ) -> Result<bool> {
+        record.set_word(ALERT, 0)?;
+        let onset = record.word(ONSET)?;
+        if onset <= 0
+            || record.word(MARK_A)? != 0
+            || record.word(HEAD)? <= 0
+            || record.word(HEAD_NEXT)? <= 0
+            || record.word(MODE_14)? == 6
+            || record.word(SLOT)? != 0
+            || record.word(KIND)? != 0
+        {
+            return Ok(false);
+        }
+        // `0x294da`–`0x294eb`: one draw against 100, then the `< 0x32` gate.
+        let drawn = draw()?;
+        if drawn >= ALERT_CHANCE
+            || week >= WEEK_LIMIT
+            || record.word(BRANCH)? != 0
+            || record.word(PROGRESS)? < i32::try_from(ROLL_LIMIT).unwrap_or(100)
+        {
+            return Ok(false);
+        }
+        if ONSET_BRANCHES.contains(&onset) && record.word(MARKER)? == ONSET_MARKER {
+            return Ok(false);
+        }
+        record.set_word(ALERT, 1)?;
+        Ok(true)
+    }
+
+    /// The number of records one block carries.
+    pub const COUNT: usize = RECORD_COUNT;
+}
+
+/// The implemented per-record update: [`patient::update`] over the session's
+/// roll stream.
+///
+/// The native `rand` stream is process-scoped, not part of `save.dat`, so a
+/// resumed session starts a fresh stream exactly as the original does; this
+/// hook keeps its stream in the hook instead of the port section. A pass whose
+/// records all stay gated never draws, which is why a host without the
+/// session-seed service can still run the tick loop until a record reaches the
+/// roll gate; at that point the update fails by name instead of reading a
+/// clock.
+#[derive(Debug, Default)]
+pub struct PatientUpdateHook {
+    rolls: Option<Rolls>,
+    week: u32,
+}
+
+impl PatientUpdateHook {
+    /// A hook over one explicit stream (the replay and test entry).
+    pub fn with_rolls(rolls: Rolls) -> Self {
+        Self {
+            rolls: Some(rolls),
+            week: 0,
+        }
+    }
+
+    /// Begin the session-seed handover the host's worker samples
+    /// (`srand` at `0x41017` takes one word).
+    pub fn seed(&mut self, host: &mut dyn HostServices, client: ClientId) -> Result<()> {
+        self.rolls = Some(Rolls::from_host(host, client)?);
+        Ok(())
+    }
+
+    /// Whether the stream exists; a hook without one has no seed service.
+    pub const fn has_stream(&self) -> bool {
+        self.rolls.is_some()
+    }
+
+    /// Poll a pending seed handover; `true` once the stream exists.
+    pub fn ready(&mut self) -> Result<bool> {
+        match self.rolls.as_mut() {
+            Some(rolls) => rolls.ready(),
+            None => Ok(false),
+        }
+    }
+
+    /// The stream, for the examination entry that draws its own words from the
+    /// same session seed.
+    pub fn rolls_mut(&mut self) -> Option<&mut Rolls> {
+        self.rolls.as_mut()
+    }
+
+    /// The week word the update reads (`0xC4BC324`).
+    pub const fn week(&self) -> u32 {
+        self.week
+    }
+}
+
+impl RecordHook for PatientUpdateHook {
+    fn update(&mut self, index: usize, record: &mut Record) -> Result<()> {
+        let week = self.week;
+        let Some(rolls) = self.rolls.as_mut() else {
+            bail!(
+                "record {index}: the per-record update at RVA {:#x} reached its random gate \
+                 with no session seed: the host exposes no session-seed service (srand at \
+                 RVA {:#x})",
+                patient::UPDATE_RVA,
+                SRAND_SITE
+            );
+        };
+        let mut draw = || rolls.outcome(patient::ROLL_LIMIT).map(|(drawn, _)| drawn);
+        patient::update(record, week, &mut draw)?;
+        Ok(())
+    }
+
+    fn observe_week(&mut self, week: u32) {
+        self.week = week;
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // A2. Day counter, save deadline, HUD and slot labels
@@ -712,6 +963,22 @@ impl<H: RecordHook> GameState<H> {
         &mut self.hook
     }
 
+    /// Replace the `system.dat` table, keeping the day, the record block, the
+    /// pass count and the injected hook.
+    ///
+    /// The native reader replaces the table before the state block is used;
+    /// the port keeps the hook because its random stream is session-scoped
+    /// (`srand` at `0x41017`) and a table swap does not reseed it.
+    pub fn replace_system(&mut self, system: SystemTable) {
+        self.system = system;
+    }
+
+    /// Hand the live week word to the hook before a day advance clears it
+    /// (`0x427b36`).
+    pub fn sync_hook_week(&mut self) {
+        self.hook.observe_week(self.day.week());
+    }
+
     /// The table the save blob carries.
     pub const fn system(&self) -> &SystemTable {
         &self.system
@@ -725,7 +992,12 @@ impl<H: RecordHook> GameState<H> {
     }
 
     /// One record pass (`0x27c50`–`0x27cf5`), in the native loop order.
+    ///
+    /// The week word is handed to the hook first: the update at `0x29480`
+    /// reads `0xC4BC324` directly, so a hook that reproduces it must see the
+    /// same value the pass is about to leave in place for the day.
     pub fn pass(&mut self) -> Result<PassReport> {
+        let week = self.day.week();
         let Self {
             records,
             hook,
@@ -733,6 +1005,7 @@ impl<H: RecordHook> GameState<H> {
             ..
         } = self;
         *passes += 1;
+        hook.observe_week(week);
         records.advance(hook)
     }
 
@@ -749,6 +1022,9 @@ impl<H: RecordHook> GameState<H> {
         host: &mut dyn HostServices,
         client: ClientId,
     ) -> Result<(DayChange, Option<Slot>)> {
+        // The update at `0x29480` reads `0xC4BC324` directly; the day body
+        // clears it, so the hook sees the value the day path starts from.
+        self.sync_hook_week();
         let change = self.day.advance();
         if !change.deadline_open {
             return Ok((change, None));

@@ -317,7 +317,7 @@ confirm mask `0x438f47`–`0x438f69` reads (`input::InputMap::sample`).
 | UTF-16 string pool addressing: 3,642 NUL-terminated segments, 3,422 reached through pointer slots in `.data`/`.rdata` | `prison_strings` census; pointer tables | S |
 | Text draw with `wsprintfW` formatting (151 sites): `DAY   %d`, `Pt  x%d    ->   %d`, ` %d%%`, `%d/3`, `%d.%dK`, `DATA  %d  -AUTOSAVE-` | `0x24e33`, `0x1f910`, `0x1dfc5`, `0x24270` | S |
 | Fixed-width wrapping (no `\n` or control code anywhere in the pool) and window layout | implied by the zero control-code census | M |
-| Choice/option menus (`选项`, `确定`, `取消`) | `0x2b990`, `0x2f7a0`, `0x17780` | M |
+| Choice/option menus (`选项`, `确定`, `取消`) | `0x387de`, `0x2b990`, `0x2f7a0`, `0x17780` | M |
 | Dialogue display and per-scene text sequencing | page scheduler `0x315a0`, boundary `0x38f6f`; text-heavy bodies e.g. `0x42c9f` (8 refs), `0x10000a` (4), `0x1baa0` (4), `0xf1bd` (3), `0x421d5` (3) | L |
 
 ### 4.4 Game rules
@@ -327,7 +327,7 @@ confirm mask `0x438f47`–`0x438f69` reads (`input::InputMap::sample`).
 | Day/act progression, 60 s autosave, `DAY   %d` HUD | `0x24e33`, `0x27cfb`, `0x27cdd` | M |
 | 160-byte patient/character records: stats, cooldowns at `-0x2C`, relation fields | `0x27ce8`, `0x2894b` | L |
 | Trust/relationship screen (`信赖度`, `关系`, `普通`) | `0x42c9f`, `0x23000` | M |
-| Examination flow: `检查项目`, `身份确认`, `检查部位`, `无异常`, `阴性`/`阳性`, `检查结束` | `0x10000a`, `0xf1bd`, `0x10f10`, `0x11430`, `0x11c93` | L |
+| Examination flow: `检查项目`, `身份确认`, `检查部位`, `无异常`, `阴性`/`阳性`, `检查结束` | `0xed70`, `0x10000a`, `0xf1bd`, `0x10f10`, `0x11430`, `0x11c93` | L |
 | Shop/economy (`网购`, `单价`, `购买数量`, `持有数量`, `费用`, `研究经费`, `%d.%dK`) | `0x19520`, `0x1baa0`, `0x1a720`, `0x1dfc5` | M |
 | Dark-web/contraband and research items (`禁制品交易`, `伪造数据`, `病毒研究`) | pool segments around `.rdata 0x4ccc8`–`0x4cdc4` | M |
 | Incubation/outbreak counters (`发病天数`, `外出中……`) | `0x47b82`, `0x144a0` (`莉莉　 27岁`) | M |

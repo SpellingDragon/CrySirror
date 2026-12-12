@@ -6,6 +6,7 @@ pub mod adapter;
 pub mod audio;
 pub mod audio_sites;
 pub mod data;
+pub mod examination;
 pub mod gallery;
 pub mod game;
 pub mod image;

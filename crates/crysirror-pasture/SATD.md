@@ -30,33 +30,15 @@ accessing body, and a save/load round trip recorded in
 | 2026-12-06 | 08.12: `import_original`/`read_original` import the 21 × `0xC18` image byte-for-byte; the established spans are named and the rest stay `Open`. | The unnamed spans and the mapping into `GameState`. |
 | 2026-12-06 | 08.13: entry renamed `SATD-prison-save-import` → `SATD-pasture-save-import` with the engine-level crate; the record layout is the title archive's and the scope is unchanged. | Unchanged. |
 
-## SATD-pasture-examination-flow
+## SATD-pasture-examination-flow (resolved 2026-12-12)
 
-**Scope and current location.** The `examination-flow` row of
-`rules::BEHAVIOURS` in [`src/rules.rs`](src/rules.rs), anchored at `0x10000a`,
-`0xf1bd`, `0x10f10`, `0x11430` and `0x11c93`, and the same row in the
-implementation table of the [native inventory](../../docs/native-api/pasture.md)
-(§4.4, examination flow). The row is `Status::Open`, so touching it returns a
-named failure carrying the behaviour name and its first RVA
-(`Behaviour::require_implemented`).
-
-**Remaining work.** Recover and implement the whole per-patient examination
-flow: the item list, the identity confirmation, the body-part selection, the
-no-abnormality and negative/positive result branches, and the end-of-examination
-step. The five anchors above are the flow's entry points; the per-screen widget
-lists, the result tables and the branches that write the patient record are not
-recovered. Nothing in the port stands in for them: an `Open` row fails by name
-instead of returning a neutral result.
-
-**Closure evidence.** Implement every branch and verify it through the port's
-normal entry points (the `Machine` tick loop over `GameState`), then compare the
-record writes against the native branches at the same RVAs. Record the result in
-the crate's validation notes and remove this entry and its reference in that
-change (ADR 0105).
-
-| Date | Change | Remaining scope |
-| --- | --- | --- |
-| 2026-12-05 | Recorded the row under ADR 0105 while landing batch C of the rules port, with the reference at the `examination-flow` row in [`src/rules.rs`](src/rules.rs). | All five anchors and the result branches listed above. |
+Closed in `04.2`: `src/examination.rs` implements the five-screen examination
+flow (`0xc060`/`0xed70`, `0xc940`/`0xfee0`, `0xd050`/`0x10f10`,
+`0xd480`/`0x118c0`, `0xd230`/`0x11430`), result computation (`0xc88b`–`0xc8d2`),
+outcome cues (`0x422b10`), and patient duty-word writeback (`0x46162`–`0x4616b`,
+`patient::HEAD`), alongside `patient-records` (`0x27ce8`/`0x29480`) and
+`choice-menus` (`0x387de`) flipped to `Status::Implemented` in `src/rules.rs`
+and covered by `tests/examination.rs` and `tests/rules.rs`.
 
 ## SATD-pasture-dialogue-residual
 

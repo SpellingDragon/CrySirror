@@ -24,7 +24,7 @@ use crysirror_pasture::{
     render::{self, NativeDraw, PicTable, Scene, TextStyle},
     schedule,
     story::{
-        self, Advance, FormatValue, Line, Menu, MenuItem, Overlay, PageDispatch, PageEffect,
+        self, Advance, FormatValue, Line, Menu, MenuItem, Overlay, PageDispatch,
         PageScheduler, PageStep, ScriptChoice, ScriptPage, Story, Style,
     },
     text::{self, TextTable},
@@ -1119,8 +1119,9 @@ fn pasture_scene_stream_decodes_choice_group() {
     );
 
     // The record after the speaker is the choice group, not a line: the open
-    // pass captures the group's labels and waits (`0x3902e`). The answer path
-    // belongs to the `choice-menus` row and fails by name.
+    // pass captures the group's labels and waits (`0x3902e`). The intro page
+    // is outside the decoded kind-7/9 action table, so a confirm reports the
+    // page and the missing page-load arm instead of the whole row.
     let mut story = Story::new(style());
     story.open_page(shared(&image), page).unwrap();
     assert!(story.current_line().is_none(), "no line precedes the choice");
@@ -1133,8 +1134,10 @@ fn pasture_scene_stream_decodes_choice_group() {
     );
     let error = story.confirm_line().unwrap_err();
     let text = format!("{error:#}");
-    assert!(text.contains("Open"), "{text}");
+    assert!(!text.contains("Open:"), "the row is no longer named Open: {text}");
     assert!(text.contains("choice-menus"), "{text}");
+    assert!(text.contains("0x00488a78"), "the page base: {text}");
+    assert!(text.contains("no recovered page-load arm"), "{text}");
 
     // A page whose first presentable record is a command has nothing the
     // story body's state machine reproduces: it fails by name with the
@@ -1471,8 +1474,9 @@ fn prison_dialogue_sequencing_reveals_waits_and_ends() {
 
 #[test]
 fn prison_dialogue_sequencing_choice_waits_for_the_menu_row() {
-    // A choice group stops the line advance and waits; the answer path is the
-    // `choice-menus` row and refuses by name with the group record.
+    // A choice group stops the line advance and waits; a confirm answers the
+    // hovered option. The intro page is outside the decoded action table, so
+    // the answer names the page and the missing arm rather than the row.
     let fixture = page_fixture();
     let mut image = fixture.image.clone();
     write_record(&mut image, 0, story::KIND_SPEAKER, 0, IMAGE_BASE + fixture.name, 0);
@@ -1503,8 +1507,10 @@ fn prison_dialogue_sequencing_choice_waits_for_the_menu_row() {
     );
     let error = story.confirm_line().unwrap_err();
     let text = format!("{error:#}");
+    assert!(!text.contains("Open:"), "{text}");
     assert!(text.contains("choice-menus"), "{text}");
-    assert!(text.contains("0x2b990"), "the choice row: {text}");
+    assert!(text.contains("0x00488a78"), "the page base: {text}");
+    assert!(text.contains("0x00088aa8"), "the group record: {text}");
 }
 
 #[test]
@@ -2053,8 +2059,8 @@ fn pasture_choice_answer_runs_the_measured_tutorial_arms() {
         );
     }
 
-    // A page whose action table is not recovered refuses by name instead of
-    // inventing a success: the intro page carries a kind-6 group and no table.
+    // A page outside the decoded action table reports its page base and the
+    // missing page-load arm instead of inventing a success.
     let mut image = fixture.image.clone();
     write_record_at(
         &mut image,
@@ -2083,6 +2089,78 @@ fn pasture_choice_answer_runs_the_measured_tutorial_arms() {
         story.current_choice().is_some(),
         "a refused answer leaves the group waiting"
     );
+}
+
+#[test]
+fn pasture_choice_confirm_answers_the_hovered_or_clicked_option() {
+    // `PageScheduler::confirm` is the same hit loop's confirm: it answers the
+    // hovered option. The pointer's band sets that hover (0x438817-0x43887b),
+    // and the delivery D-pad moves the same word.
+    let fixture = page_fixture();
+    let mut image = fixture.image.clone();
+    write_record_at(
+        &mut image,
+        story::TUTORIAL_PAGE_RVA,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.first,
+    );
+    for option in 0..3u32 {
+        write_record_at(
+            &mut image,
+            story::TUTORIAL_PAGE_RVA + (1 + option) * story::SCRIPT_RECORD_BYTES as u32,
+            7,
+            0,
+            0,
+            IMAGE_BASE + fixture.second,
+        );
+    }
+    write_record_at(
+        &mut image,
+        story::TUTORIAL_PAGE_RVA + 4 * story::SCRIPT_RECORD_BYTES as u32,
+        story::KIND_PAGE_BREAK,
+        0,
+        0,
+        0,
+    );
+    for target in story::TUTORIAL_ANSWERS {
+        let base = target - IMAGE_BASE;
+        write_record_at(&mut image, base, story::KIND_TEXT, 0, 0, IMAGE_BASE + fixture.second);
+        write_record_at(
+            &mut image,
+            base + story::SCRIPT_RECORD_BYTES as u32,
+            story::KIND_PAGE_BREAK,
+            0,
+            0,
+            0,
+        );
+    }
+    let page = ScriptPage::rebuild(&image, story::TUTORIAL_PAGE_RVA).expect("tutorial page");
+    let mut story = Story::new(style());
+    story.open_page(shared(&image), page).expect("the page opens");
+    assert!(matches!(advance(&mut story), Advance::Choice));
+
+    assert_eq!(story.choice_at(640, 250), Some(1), "the second row band");
+    assert_eq!(story.choice_at(200, 250), None, "left of the measured band");
+    assert_eq!(story.choice_at(640, 140), Some(0), "the first row band");
+    assert_eq!(story.choice_at(640, 420), None, "below a three-option group");
+    assert!(!story.select_choice(3), "a fourth option does not exist");
+    assert!(story.select_choice(1));
+    assert_eq!(story.choice_hover(), 2);
+
+    let line = match story.confirm_line().expect("the confirm answers the hover") {
+        Advance::Line(line) => line,
+        other => panic!("option 2 loads its page: {other:?}"),
+    };
+    assert_eq!(line.segment, fixture.second);
+    assert_eq!(
+        story.script().expect("the answer page waits").base_rva(),
+        story::TUTORIAL_ANSWERS[1] - IMAGE_BASE,
+        "the confirm ran the 0x438a31 arm"
+    );
+    assert!(story.current_choice().is_none(), "the group is answered");
+    assert_eq!(story.choice_hover(), 0);
 }
 
 #[test]

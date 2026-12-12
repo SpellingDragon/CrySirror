@@ -20,8 +20,8 @@ use crysirror_pasture::{
     data::{self, SystemTable},
     rules::{
         self, BEHAVIOURS, Actions, Behaviour, CountingHook, DayLoop, DayOp, DayState, Economy,
-        GameState, Item, Navigation, OpenRecordHook, Purchase, Record, RecordBlock, Rolls, RuleOp,
-        ScreenOp, Size, Status, Transcript, offset,
+        GameState, Item, Navigation, OpenRecordHook, PatientUpdateHook, Purchase, Record,
+        RecordBlock, RecordHook, Rolls, RuleOp, ScreenOp, Size, Status, Transcript, offset, patient,
     },
     save::{self, Slot},
     vm::Machine,
@@ -396,9 +396,12 @@ fn test_open_behaviour_fails_with_rva() {
             // 04.1 closes the dynamic trigger rows: all 186 sites carry a
             // resolution and the computed ten dispatch through `trigger_with`.
             "audio-trigger-sites",
+            "choice-menus",
             "dialogue-sequencing",
             "day-progression-autosave-hud",
+            "patient-records",
             "trust-screen",
+            "examination-flow",
             "shop-economy",
             "dark-web-items",
             "outbreak-counters",
@@ -416,7 +419,7 @@ fn test_open_behaviour_fails_with_rva() {
     }
     assert_eq!(
         rules::behaviour("patient-records").unwrap().status,
-        Status::Open
+        Status::Implemented
     );
     assert_eq!(rules::behaviour("patient-records").unwrap().size, Size::L);
 
@@ -445,6 +448,172 @@ fn test_open_behaviour_fails_with_rva() {
             .require_implemented()
             .is_ok()
     );
+}
+
+#[test]
+fn test_patient_update_reproduces_the_29480_gates() {
+    // The native body (0x29480-0x2952c) clears the alert word before its ten
+    // gates, draws once at 0x294da and sets the alert at 0x29520 only when
+    // every gate and the `%100 < 0x32` roll open.
+    fn open_record() -> Record {
+        let mut record = Record::zeroed();
+        record.set_word(patient::ONSET, 3).unwrap();
+        record.set_word(patient::MARK_A, 0).unwrap();
+        record.set_word(patient::HEAD, 1).unwrap();
+        record.set_word(patient::HEAD_NEXT, 1).unwrap();
+        record.set_word(patient::MODE_14, 0).unwrap();
+        record.set_word(patient::SLOT, 0).unwrap();
+        record.set_word(patient::KIND, 0).unwrap();
+        record.set_word(patient::BRANCH, 0).unwrap();
+        record.set_word(patient::PROGRESS, 100).unwrap();
+        record
+    }
+
+    let mut calls = 0;
+    let mut record = open_record();
+    {
+        let mut draw = || {
+            calls += 1;
+            Ok(0)
+        };
+        assert!(patient::update(&mut record, 0, &mut draw).unwrap());
+    }
+    assert_eq!(calls, 1, "the roll is drawn once");
+    assert_eq!(record.word(patient::ALERT).unwrap(), 1);
+
+    // `drawn >= 0x32` clears the alert and stops before the remaining gates,
+    // but still consumed the draw (`0x294e8`).
+    for (drawn, expect) in [(0u32, true), (49, true), (50, false), (99, false)] {
+        let mut record = open_record();
+        record.set_word(patient::ALERT, 1).unwrap();
+        let mut draw = || Ok(drawn);
+        assert_eq!(
+            patient::update(&mut record, 0, &mut draw).unwrap(),
+            expect,
+            "drawn {drawn}"
+        );
+        assert_eq!(
+            record.word(patient::ALERT).unwrap(),
+            i32::from(expect),
+            "drawn {drawn}"
+        );
+    }
+
+    // Each later gate stops without setting the alert.
+    fn gated(name: &str, set: impl FnOnce(&mut Record)) {
+        let mut record = open_record();
+        set(&mut record);
+        record.set_word(patient::ALERT, 1).unwrap();
+        let mut draw = || Ok(0);
+        assert!(
+            !patient::update(&mut record, 0, &mut draw).unwrap(),
+            "the {name} gate"
+        );
+        assert_eq!(record.word(patient::ALERT).unwrap(), 0, "the {name} gate");
+    }
+    gated("onset", |record| {
+        record.set_word(patient::ONSET, 0).unwrap()
+    });
+    gated("mark", |record| {
+        record.set_word(patient::MARK_A, 1).unwrap()
+    });
+    gated("head", |record| {
+        record.set_word(patient::HEAD, 0).unwrap()
+    });
+    gated("ready", |record| {
+        record.set_word(patient::HEAD_NEXT, 0).unwrap()
+    });
+    gated("mode", |record| {
+        record.set_word(patient::MODE_14, 6).unwrap()
+    });
+    gated("slot", |record| {
+        record.set_word(patient::SLOT, 1).unwrap()
+    });
+    gated("kind", |record| {
+        record.set_word(patient::KIND, 1).unwrap()
+    });
+    gated("branch", |record| {
+        record.set_word(patient::BRANCH, 1).unwrap()
+    });
+    gated("progress", |record| {
+        record.set_word(patient::PROGRESS, 99).unwrap()
+    });
+
+    // `0xC4BC324 >= 6` stops after the draw (`0x294ed`).
+    let mut record = open_record();
+    let mut draw = || Ok(0);
+    assert!(!patient::update(&mut record, 6, &mut draw).unwrap());
+    assert_eq!(record.word(patient::ALERT).unwrap(), 0);
+
+    // Onset 2/5 with marker 5 suppresses the alert (`0x2950d`-`0x2951e`).
+    for onset in patient::ONSET_BRANCHES {
+        let mut record = open_record();
+        record.set_word(patient::ONSET, onset).unwrap();
+        record.set_word(patient::MARKER, patient::ONSET_MARKER).unwrap();
+        let mut draw = || Ok(0);
+        assert!(!patient::update(&mut record, 0, &mut draw).unwrap());
+        assert_eq!(record.word(patient::ALERT).unwrap(), 0);
+    }
+}
+
+#[test]
+fn test_patient_update_hook_uses_the_session_seed_and_week() {
+    fn open_record() -> Record {
+        let mut record = Record::zeroed();
+        record.set_word(patient::ONSET, 1).unwrap();
+        record.set_word(patient::HEAD, 1).unwrap();
+        record.set_word(patient::HEAD_NEXT, 1).unwrap();
+        record.set_word(patient::PROGRESS, 100).unwrap();
+        record
+    }
+
+    let expected = Rolls::with_seed(SEED).outcome(100).unwrap().1;
+    let mut hook = PatientUpdateHook::with_rolls(Rolls::with_seed(SEED));
+    hook.observe_week(0);
+    let mut record = open_record();
+    hook.update(0, &mut record).unwrap();
+    assert_eq!(
+        record.word(patient::ALERT).unwrap(),
+        i32::from(expected),
+        "the hook's stream is the session seed"
+    );
+
+    // The week gate consumes no draw: the same hook then sees the stream's
+    // first roll once the week opens again.
+    hook.observe_week(patient::WEEK_LIMIT);
+    let mut gated = open_record();
+    hook.update(0, &mut gated).unwrap();
+    assert_eq!(gated.word(patient::ALERT).unwrap(), 0);
+    hook.observe_week(0);
+    let mut open = open_record();
+    hook.update(0, &mut open).unwrap();
+    assert_eq!(open.word(patient::ALERT).unwrap(), i32::from(expected));
+
+    // A hook without a stream names the update and the seed site.
+    let mut none = PatientUpdateHook::default();
+    let mut record = open_record();
+    let text = format!("{:#}", none.update(0, &mut record).unwrap_err());
+    assert!(text.contains("0x29480"), "{text}");
+    assert!(text.contains("session seed"), "{text}");
+}
+
+#[test]
+fn test_rules_pass_and_day_hand_the_live_week_to_the_hook() {
+    let mut state = GameState::new(
+        synthetic_system(),
+        PatientUpdateHook::with_rolls(Rolls::with_seed(SEED)),
+    );
+    state.start_campaign();
+    assert_eq!(state.week(), 1);
+    // No record is gated, so the pass draws nothing; observe_week still runs.
+    state.pass().unwrap();
+    assert_eq!(state.hook_mut().week(), 1, "0x29480 reads 0xC4BC324");
+
+    // The day body clears the week word after the hook has seen it.
+    let (mut host, _files) = host();
+    state.advance_day(&mut host, CLIENT).unwrap();
+    assert_eq!(state.week(), 0);
+    assert_eq!(state.hook_mut().week(), 1, "the pre-clear value reached the hook");
 }
 
 /// Script for the batch-A replay: passes and days, batch B/C append more ops.
@@ -1212,21 +1381,22 @@ fn test_rules_batch_c_replay_is_deterministic() {
     let third = rules::replay_screens(&other, &ops).unwrap();
     assert_ne!(first, third, "a different trust word is a different trace");
 
-    // Batch C's four rows are implemented by name; the examination flow stays
-    // a named Open failure and is registered under ADR 0105.
+    // Batch C's four rows are implemented by name; 04.2 closes the
+    // examination flow and the patient records (the first submit body is the
+    // row's anchor, not the old non-code `0x10000a`).
     for name in [
         "trust-screen",
         "dark-web-items",
         "outbreak-counters",
         "gallery-unlock",
+        "patient-records",
+        "examination-flow",
     ] {
         let row = rules::behaviour(name).unwrap();
         assert_eq!(row.status, Status::Implemented, "{name}");
         row.require_implemented().unwrap();
     }
     let exam = rules::behaviour("examination-flow").unwrap();
-    assert_eq!(exam.status, Status::Open);
-    let text = format!("{:#}", exam.require_implemented().unwrap_err());
-    assert!(text.contains("0x10000a"), "{text}");
-    assert!(text.contains("examination-flow"), "{text}");
+    assert_eq!(exam.rva, 0xed70);
+    assert_ne!(exam.rva, 0x10000a, "0x10000a is past the .text end");
 }
