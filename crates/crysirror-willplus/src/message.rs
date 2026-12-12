@@ -387,16 +387,25 @@ impl Machine {
                 consumed = true;
             } else if paused || hit.is_some() {
                 self.lua_call(host, "onLButtonDown", args(false))?;
+                if target != "system" && target != "dialog" {
+                    self.lua_call(host, "__crysirrorMenuButtonDown", args(false))?;
+                }
                 if input.buttons_down & buttons::MOUSE_LEFT != 0 {
                     self.state.mouse_held = true;
                 } else {
                     self.lua_call(host, "onLButtonUp", args(false))?;
+                    if target != "system" && target != "dialog" {
+                        self.lua_call(host, "__crysirrorMenuButtonUp", args(false))?;
+                    }
                 }
                 consumed = true;
             }
         } else if released {
             self.state.mouse_held = false;
             self.lua_call(host, "onLButtonUp", args(false))?;
+            if target != "system" && target != "dialog" {
+                self.lua_call(host, "__crysirrorMenuButtonUp", args(false))?;
+            }
             consumed = true;
         }
         if input.buttons_pressed & buttons::MOUSE_RIGHT != 0 && (paused || self.state.msg.open) {

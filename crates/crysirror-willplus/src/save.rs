@@ -39,6 +39,8 @@ pub struct SaveFile {
     pub time: i64,
     pub date: String,
     pub text: String,
+    #[serde(default)]
+    pub chapter: String,
     pub state: State,
 }
 
@@ -153,7 +155,7 @@ impl Machine {
         let time = unix();
         let text = if self.state.save_comment.is_empty() { self.checkpoint_text.clone() } else { std::mem::take(&mut self.state.save_comment) };
         let date = date_text(time + i64::from(self.state.utc_offset));
-        self.write_save(host, mode, slot, SaveFile { version: 1, time, date, text, state })
+        self.write_save(host, mode, slot, SaveFile { version: 1, time, date, text, chapter: String::new(), state })
     }
 
     /// Replace the game state with a save; the Lua layer, settings and
@@ -170,6 +172,7 @@ impl Machine {
             self.lua_call(host, "closeMessageWindow", vec![V::Bool(true)])?;
         }
         self.lua_call(host, "faceRead", vec![V::str(".png")])?;
+        let now = host.now_ms();
         let current = &mut self.state;
         next.ui = std::mem::take(&mut current.ui);
         next.game_state = std::mem::take(&mut current.game_state);
@@ -193,6 +196,18 @@ impl Machine {
         next.msg = Default::default();
         next.select = None;
         next.channels.clear();
+        // Saved monotonic timestamps belong to the saving session, not this one.
+        next.timers.clear();
+        if let Some(quake) = &mut next.quake {
+            if quake.loops >= 0 {
+                next.quake = None;
+            } else {
+                quake.start = now;
+            }
+        }
+        for tween in &mut next.tweens {
+            tween.start = now;
+        }
         for key in ["LUA_STATE_MSGOPEN", "LUA_STATE_MSGSKIP", "LUA_STATE_MSGAUTO", "LUA_STATE_MSGHIDE"] {
             next.game_state.insert(Self::state_id(key), false);
         }
@@ -202,6 +217,7 @@ impl Machine {
             let channel = crate::vm::sound_channel(&slot);
             self.play(host, channel, &slot, &file, looping, true, volume)?;
         }
+        self.restore_movie(host)?;
         self.checkpoint = None;
         self.dirty = true;
         Ok(())

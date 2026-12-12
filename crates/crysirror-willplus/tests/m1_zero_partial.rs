@@ -6,8 +6,8 @@
 //! invalid operands on a named error.
 
 use crysirror_core::{
-    path::VfsPath,
-    service::{FileSystem, HostServices},
+    path::{Mount, VfsPath},
+    service::{AudioRequest, FileSystem, HostServices, MediaRequest},
     state::{ClientId, Command},
 };
 use crysirror_lua::Value;
@@ -28,6 +28,8 @@ const CLIENT: ClientId = ClientId(1);
 struct Host {
     now: u64,
     submitted: Vec<Json>,
+    audio: Vec<AudioRequest>,
+    media: Vec<MediaRequest>,
 }
 
 impl FileSystem for Host {
@@ -43,6 +45,20 @@ impl HostServices for Host {
     fn submit(&mut self, _client: ClientId, _commands: &[Command]) -> crysirror_core::Result<()> {
         Ok(())
     }
+    fn submit_audio(&mut self, _client: ClientId, request: AudioRequest) -> crysirror_core::Result<()> {
+        self.audio.push(request);
+        Ok(())
+    }
+    fn media_request(&mut self, _client: ClientId, request: MediaRequest) -> crysirror_core::Result<VfsPath> {
+        let surface = match &request {
+            MediaRequest::Play { id, .. } | MediaRequest::PlayAlpha { id, .. } => {
+                format!("media/surface-{id}")
+            }
+            _ => "media/none".to_owned(),
+        };
+        self.media.push(request);
+        VfsPath::new(Mount::Asset, &surface)
+    }
     fn now_ms(&self) -> u64 {
         self.now
     }
@@ -57,7 +73,7 @@ impl HostServices for Host {
 
 impl Host {
     fn new() -> Self {
-        Self { now: 0, submitted: Vec::new() }
+        Self { now: 0, submitted: Vec::new(), audio: Vec::new(), media: Vec::new() }
     }
     /// Layer puts of the last flush keyed by layer id.
     fn layers(&self) -> BTreeMap<u64, Json> {
@@ -116,6 +132,7 @@ fn seed_layer(machine: &mut Machine, name: &str, id: u32, position: [f32; 4]) {
         Layer {
             id,
             source: Source::Image("synthetic.png".into()),
+            asset_name: String::new(),
             position,
             offset: [0.; 4],
             mask: None,
@@ -231,7 +248,7 @@ fn screen_fixed_attribute_cancels_the_quake() {
     let mut machine = machine();
     seed_layer(&mut machine, "fixed", 1, [40.; 4]);
     seed_layer(&mut machine, "moving", 2, [40.; 4]);
-    machine.state.quake = Some(Quake { kind: 3, amplitude: [10., 0.], period: 1., start: 0 });
+    machine.state.quake = Some(Quake { kind: 3, amplitude: [10., 0.], period: 1., start: 0, loops: -1 });
 
     let program = Script::default().byte(0x42).string("fixed").short(ATTRIBUTE_SCREEN_FIXED).byte(0xff).end();
     let instruction = program.instructions()[0].clone();
@@ -433,6 +450,7 @@ fn variable_operator_updates_the_variable_and_reads_a_variable_operand() {
 #[test]
 fn system_screens_cover_the_native_ids() {
     for (code, screen) in [
+        (0, SystemScreen::Config),
         (1, SystemScreen::Config),
         (2, SystemScreen::Sound),
         (3, SystemScreen::Text),
@@ -564,4 +582,278 @@ fn weather_disable_byte_stops_the_effect_too() {
     let instruction = program.instructions()[0].clone();
     machine.execute(&mut host, &program, &instruction, 0).unwrap();
     assert!(machine.state.layers.get("overlay").is_none(), "the disabled effect is removed");
+}
+
+// ---- WillPlus real-save regressions (0x67, 0x35/0x3A, 0x11/0x12, CastOff & retail corpus) ----
+
+#[test]
+fn finite_quake_stops_and_resets_root_offset() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    // 0x67 b4 b2 h1 f0.2 f100 f100 f0 f0 b0 (00_PRO02 0x03b66)
+    let program = Script::default()
+        .byte(0x67).byte(4).byte(2).short(1)
+        .float(0.2).float(100.).float(100.).float(0.).float(0.).byte(0)
+        .byte(0xff).end();
+    let ins = program.instructions()[0].clone();
+    machine.execute(&mut host, &program, &ins, 1000).unwrap();
+    assert_eq!(machine.state.quake.as_ref().map(|q| q.loops), Some(1));
+
+    host.now = 1020;
+    machine.flush(&mut host).unwrap();
+    let root_id = 0x5700_0000u64;
+    let mid_y = host.layers()[&root_id]["rect"][1].as_f64().unwrap();
+    assert!(mid_y.abs() > 1.0, "active finite quake must displace root, got y={mid_y}");
+
+    // Once elapsed >= period * loops (200ms), quake clears itself and restores [0, 0].
+    host.now = 1250;
+    machine.flush(&mut host).unwrap();
+    assert!(machine.state.quake.is_none(), "finite quake must clear after its cycles elapse");
+    assert_eq!(host.layers()[&root_id]["rect"][0].as_f64().unwrap(), 0.0);
+    assert_eq!(host.layers()[&root_id]["rect"][1].as_f64().unwrap(), 0.0);
+}
+
+#[test]
+fn infinite_quake_keeps_shaking_until_0x68() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    let program = Script::default()
+        .byte(0x67).byte(3).byte(2).short(-1)
+        .float(0.3).float(30.).float(30.).float(0.).float(0.).byte(0)
+        .byte(0x68).byte(0)
+        .byte(0xff).end();
+    machine.execute(&mut host, &program, &program.instructions()[0], 0).unwrap();
+    host.now = 5000;
+    machine.flush(&mut host).unwrap();
+    assert!(machine.state.quake.is_some(), "h-1 quake stays active until 0x68");
+    machine.execute(&mut host, &program, &program.instructions()[1], 5016).unwrap();
+    assert!(machine.state.quake.is_none(), "0x68 clears infinite quake");
+}
+
+#[test]
+fn movie_0x35_and_0x3a_support_nonblocking_loop_and_cleanup() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    // 0x35 "st11" "EVD002_A.DAT" b1 b1 b1; 0x3a "st11" b1 b0; 0x37 "st11"
+    let program = Script::default()
+        .byte(0x35).string("st11").string("EVD002_A.DAT").byte(1).byte(1).byte(1)
+        .byte(0x3a).string("st11").byte(1).byte(0)
+        .byte(0x37).string("st11")
+        .byte(0xff).end();
+    let ins = program.instructions();
+    let y0 = machine.execute(&mut host, &program, &ins[0], 0).unwrap();
+    assert!(y0.is_none());
+    let y1 = machine.execute(&mut host, &program, &ins[1], 0).unwrap();
+    assert!(y1.is_none(), "0x3a wait_mode=0 must not block script progression");
+    assert!(matches!(
+        machine.state.layers.get("st11").map(|l| &l.source),
+        Some(Source::Movie { looping: true, .. })
+    ));
+    assert!(host.media.iter().any(|req| matches!(req, MediaRequest::Play { looping: true, .. })));
+
+    machine.execute(&mut host, &program, &ins[2], 16).unwrap();
+    assert!(machine.state.movie.is_none(), "0x37 removing a movie layer must stop the media player");
+    assert!(host.media.iter().any(|req| matches!(req, MediaRequest::Remove { .. })));
+}
+
+#[test]
+fn movie_0x3a_rejects_unknown_wait_mode() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    let program = Script::default().byte(0x3a).string("st11").byte(0).byte(3).byte(0xff).end();
+    let err = machine.execute(&mut host, &program, &program.instructions()[0], 0).expect_err("mode 3 invalid");
+    assert!(format!("{err:#}").contains("0x3A movie wait mode 3"), "{err:#}");
+}
+
+#[test]
+fn timer_0x11_v3_layout_pairs_cleanly_with_0x12() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    let program = Script::default()
+        .byte(0x11).string("timer01").float(1.0)
+        .byte(0x12).string("timer01").byte(1).string("")
+        .byte(0xff).end();
+    let ins = program.instructions();
+    assert_eq!(ins.len(), 3);
+    assert_eq!(ins[0].opcode, 0x11);
+    assert_eq!(ins[1].opcode, 0x12);
+    machine.execute(&mut host, &program, &ins[0], 500).unwrap();
+    assert_eq!(machine.state.timers.get("timer01"), Some(&1500));
+    let yielded = machine.execute(&mut host, &program, &ins[1], 500).unwrap();
+    assert_eq!(yielded, Some(crysirror_core::vm::VmYield::WaitUntil(1500)));
+}
+
+#[test]
+fn tone_0x3d_0x3e_and_erase_0x38_0x53_0x13_work() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    seed_layer(&mut machine, "bg01", 1, [0.; 4]);
+    machine.state.keys.insert("@bg01_DELETE_KEY".into(), "bg01".into());
+    machine.state.keys.insert("@bg01_DELETE_ANIMEKEY".into(), "fx".into());
+
+    let program = Script::default()
+        .byte(0x3d).short(21)
+        .byte(0x3e)
+        .byte(0x38).string("@bg01_DELETE_KEY").byte(0)
+        .byte(0x53).string("@bg01_DELETE_KEY").string("@bg01_DELETE_ANIMEKEY")
+        .byte(0x13)
+        .byte(0xff).end();
+    let ins = program.instructions();
+
+    machine.execute(&mut host, &program, &ins[0], 16).unwrap();
+    assert_eq!(machine.state.screen_tone, Some(21));
+    machine.flush(&mut host).unwrap();
+    let leaf_id = 0x5710_0000u64 + 64 + 1;
+    assert_eq!(host.layers()[&leaf_id]["filter"]["mono"], json!(1.0));
+
+    machine.execute(&mut host, &program, &ins[1], 32).unwrap();
+    assert_eq!(machine.state.screen_tone, None);
+    machine.flush(&mut host).unwrap();
+    assert!(host.layers()[&leaf_id].get("filter").is_none());
+
+    for idx in 2..=4 {
+        machine.execute(&mut host, &program, &ins[idx], 48).unwrap();
+    }
+}
+
+#[test]
+fn legacy_save_json_deserializes_with_defaults() {
+    let raw = r#"{"version":1,"time":1796935405,"date":"2026/12/11 04:43","text":"line","chapter":"","state":{"scene":"00_PRO02","pc":3292,"stack":[],"vars":{},"flags":[],"layers":{"bg01":{"id":2,"source":{"Image":"__willplus/Chip2/evd001cs.png"},"position":[0,0,0,0],"offset":[0,0,0,0],"mask":null,"attributes":[],"rotation":[0,0,0,0],"scale":[1,1,1,0],"color":[1,1,1,1]}},"order":["bg01"],"next_id":10,"timers":{"timer01":620418},"queued":[],"tweens":[],"rule":null,"speaker":"","speaker_raw":"","line_voice":null,"master_volume":null,"master_mute":false,"data_marks":[],"body":"","face":"","keys":{},"quake":{"kind":4,"amplitude":[100,100],"period":0.2,"start":100},"movie":null,"window":true,"wait":"None","halted":false,"channels":[],"executed":1,"game_state":{},"strings":{},"ui":{"text_interval":0,"sets":[],"snaps":{},"force_bg":false,"dirty":false,"overlay":null},"pause_depth":0,"cursor":[0,0],"registry_dwords":{},"measures":{},"system_ready":true,"fonts":[],"lua_sounds":[],"msg":{"open":false,"page":"","shown":0,"pending":[],"clear":false,"start":0,"interval":0,"clicking":false,"clicked_at":0,"id":0,"read":false,"named":false,"effect":false},"select":null,"read":[],"chosen":[],"log":[],"processes":[],"save_comment":"","music":{},"voice":null,"last_frame":692726,"mouse_held":false}}"#;
+    let save: crysirror_willplus::save::SaveFile = serde_json::from_str(raw).expect("deserialize legacy save");
+    assert_eq!(save.state.scene, "00_PRO02");
+    assert_eq!(save.state.pc, 3292);
+    assert_eq!(save.state.quake.as_ref().map(|q| q.loops), Some(-1));
+    assert_eq!(save.state.screen_tone, None);
+    assert_eq!(save.state.layers["bg01"].asset_name, "");
+}
+
+#[test]
+fn castoff_0x75_0x73_0x5b_query_asset_and_toggle_pna_parts() {
+    let mut host = Host::new();
+    let mut machine = machine();
+    machine.state.layers.insert(
+        "st01".into(),
+        Layer {
+            id: 1,
+            source: Source::Pna { file: "CHAR_01.PNA".into(), parts: vec![16] },
+            asset_name: "CHAR_01.PNA".into(),
+            position: [0.; 4],
+            offset: [0.; 4],
+            mask: None,
+            attributes: BTreeSet::new(),
+            clip: None,
+            source_crop: None,
+            rotation: [0.; 4],
+            scale: [1., 1., 1., 0.],
+            color: [1.; 4],
+        },
+    );
+    machine.state.keys.insert("@STKEYNAME".into(), "st01".into());
+
+    let program = Script::default()
+        .byte(0x75).string("@STNAME").string("@STKEYNAME")
+        .byte(0x73).string("@STNAME").string("CHAR_").short(130)
+        .byte(0x73).string("@STNAME").string("").short(131)
+        .byte(0x5b).string("@STKEYNAME").short(12).byte(1)
+        .byte(0x5b).string("@STKEYNAME").short(16).byte(0)
+        .byte(0xff).end();
+    for ins in program.instructions().iter().take(5) {
+        machine.execute(&mut host, &program, ins, 0).unwrap();
+    }
+    assert_eq!(machine.state.keys.get("@STNAME").map(String::as_str), Some("CHAR_01.PNA"));
+    assert!(machine.state.flags.contains(&130), "prefix match sets flag");
+    assert!(!machine.state.flags.contains(&131), "non-empty asset clears empty check flag");
+    assert_eq!(
+        machine.state.layers["st01"].source,
+        Source::Pna { file: "CHAR_01.PNA".into(), parts: vec![12] }
+    );
+}
+
+#[test]
+fn retail_willplus_corpus_has_zero_unconnected_opcodes_and_clears_pro02_repro() {
+    let Ok(dir) = std::env::var("WILLPLUS_CENSUS_GAME") else {
+        eprintln!("WILLPLUS_CENSUS_GAME is not set: skipping retail WillPlus census");
+        return;
+    };
+    let arc_path = std::path::Path::new(&dir).join("Rio.arc");
+    let arc = std::fs::read(&arc_path).expect("read Rio.arc");
+    let count = u32::from_le_bytes(arc[0..4].try_into().unwrap()) as usize;
+    let index = u32::from_le_bytes(arc[4..8].try_into().unwrap()) as usize;
+    let base = 8 + index;
+    let mut at = 8;
+    let mut ws2_count = 0usize;
+    let mut c11 = 0usize;
+    let mut c12 = 0usize;
+    let mut c74 = 0usize;
+    let mut pro02 = None;
+    let mut seen_ops = BTreeSet::new();
+    for _ in 0..count {
+        let size = u32::from_le_bytes(arc[at..at + 4].try_into().unwrap()) as usize;
+        let offset = u32::from_le_bytes(arc[at + 4..at + 8].try_into().unwrap()) as usize;
+        at += 8;
+        let mut units = Vec::new();
+        loop {
+            let unit = u16::from_le_bytes(arc[at..at + 2].try_into().unwrap());
+            at += 2;
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        let name = String::from_utf16(&units).unwrap();
+        if !name.to_ascii_lowercase().ends_with(".ws2") {
+            continue;
+        }
+        ws2_count += 1;
+        let raw = &arc[base + offset..base + offset + size];
+        let bytes: Arc<[u8]> = raw.iter().map(|b| b.rotate_right(2)).collect::<Vec<_>>().into();
+        let program = Program::parse(Profile::V3, bytes, || Ok(())).unwrap_or_else(|e| panic!("parse {name}: {e:#}"));
+        for ins in program.instructions() {
+            seen_ops.insert(ins.opcode);
+            match ins.opcode {
+                0x11 => c11 += 1,
+                0x12 => c12 += 1,
+                0x74 => c74 += 1,
+                _ => {}
+            }
+        }
+        if name.eq_ignore_ascii_case("00_PRO02.ws2") {
+            pro02 = Some(program);
+        }
+    }
+    assert!(ws2_count > 0);
+    assert_eq!(c11, c12, "every 0x11 timer start must pair with a decoded 0x12 wait");
+    assert_eq!(c74, 0, "no misaligned 0x74 instructions should appear after fixing 0x11");
+
+    // Verify the full set of opcodes in the retail corpus is connected in vm.rs.
+    let connected: BTreeSet<u8> = [
+        0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x0d, 0x0e, 0x0f,
+        0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e,
+        0x1f, 0x20, 0x28, 0x29, 0x2a, 0x2d, 0x2e, 0x32, 0x33, 0x34, 0x35, 0x37, 0x38,
+        0x39, 0x3a, 0x3d, 0x3e, 0x3f, 0x40, 0x42, 0x43, 0x45, 0x46, 0x47, 0x48, 0x53,
+        0x56, 0x57, 0x58, 0x5b, 0x5c, 0x64, 0x65, 0x66, 0x67, 0x68, 0x6e, 0x6f, 0x71,
+        0x73, 0x75, 0xe6, 0xfb, 0xfc, 0xfd, 0xff,
+    ].into_iter().collect();
+    let missing: Vec<String> = seen_ops.difference(&connected).map(|op| format!("{op:#04x}")).collect();
+    assert!(missing.is_empty(), "retail corpus contains unconnected opcodes: {missing:?}");
+
+    // Replay the exact 00_PRO02 0x67 quake and 0x35/0x3a EVD002_A.DAT sequence from the real script.
+    let pro02 = pro02.expect("00_PRO02.ws2 present");
+    let mut host = Host::new();
+    let mut machine = machine();
+    let quake_ins = pro02.instructions().iter().find(|i| i.pc == 0x03b66 && i.opcode == 0x67).expect("0x03b66 quake");
+    machine.execute(&mut host, &pro02, quake_ins, 1000).unwrap();
+    host.now = 1250;
+    machine.flush(&mut host).unwrap();
+    assert!(machine.state.quake.is_none(), "00_PRO02 0x03b66 finite quake must stop after 0.2s");
+
+    let movie_ins = pro02.instructions().iter().find(|i| i.pc == 0x040d0 && i.opcode == 0x35).expect("0x040d0 movie");
+    let wait_ins = pro02.instructions().iter().find(|i| i.pc == 0x04114 && i.opcode == 0x3a).expect("0x04114 movie wait");
+    machine.execute(&mut host, &pro02, movie_ins, 2000).unwrap();
+    let yielded = machine.execute(&mut host, &pro02, wait_ins, 2000).unwrap();
+    assert!(yielded.is_none(), "00_PRO02 0x04114 0x3a b1 b0 must run non-blocking without error");
+    assert!(matches!(
+        machine.state.layers.get("st11").map(|l| &l.source),
+        Some(Source::Movie { looping: true, .. })
+    ));
 }

@@ -63,12 +63,16 @@ text; quick save; backlog with JUMP confirm and jump-back; EXTRA gallery;
 
 Inferred, not verified against the executable: the 0x56 operand-field map
 (region, colour, speed, angle, count, length and the enable byte), the 0x1B
-screen ids beyond the script-observed 1/4/5, the 0x42 attribute ids, the 0x46
+screen ids beyond the script-observed 0/1/4/5, the 0x42 attribute ids, the 0x46
 group 10/11 rect meaning and the log's line layout. `0x42` attributes now
 drive the published layer (additive blend, screen-fixed against the 0x67
 quake, excluded from snapshot composition), `0x46` groups 10/11 carry the
-layer's clip and source crop, and `0x56/0x5C` compose and stop a deterministic
-streak overlay from the instruction's operand block. WSC execution is not
+layer's clip and source crop, `0x56/0x5C` compose and stop a deterministic
+streak overlay from the instruction's operand block, `0x67` honours finite
+cycle counts (`o[2] >= 0`) before resetting the root offset, `0x35/0x3A`
+support non-blocking looping movies (`b1 b0`) with layer teardown cleanup,
+V3 `0x11` uses the `"sf"` layout matching `0x12`, and `0x13`/`0x2D`/`0x38`/
+`0x3D`/`0x3E`/`0x53`/`0x5B`/`0x73`/`0x75` are connected. WSC execution is not
 connected.
 
 WS2 operand layouts follow [VNTranslationTools](https://github.com/arcusmaximus/VNTranslationTools/tree/main/VNTextPatch.Shared/Scripts/AdvHd).

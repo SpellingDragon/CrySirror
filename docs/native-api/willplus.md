@@ -44,9 +44,9 @@ Generation establishes documentation consistency, not a platform/game run.
 
 | Status | Entries |
 | --- | ---: |
-| Decode only | 340 |
+| Decode only | 331 |
 | Empty handler | 7 |
-| Handled | 172 |
+| Handled | 182 |
 
 No row is `Partial`: every former gap has an executable branch, and the row's
 condition column states the remaining restriction. These tables cover the
@@ -165,6 +165,7 @@ denominator is not inferred from these rows.
 | --- | --- | --- | --- | --- |
 | `CSaveDataManager__lua_FindNewData` | (mode, ..) -> (mode of the newest data, its slot); slot 0 when empty | Handled | — | [vm.rs:1951](../../crates/crysirror-willplus/src/vm.rs#L1951) |
 | `CSaveDataManager__lua_GetEnabled` | CSave Data Manager lua Get Enabled | Handled | — | [vm.rs:1943](../../crates/crysirror-willplus/src/vm.rs#L1943) |
+| `CSaveDataManager__lua_GetSaveDataChapter` | CSave Data Manager lua Get Save Data Chapter | Handled | — | [vm.rs:2168](../../crates/crysirror-willplus/src/vm.rs#L2168) |
 | `CSaveDataManager__lua_GetSaveDataDate` | CSave Data Manager lua Get Save Data Date | Handled | — | [vm.rs:1944](../../crates/crysirror-willplus/src/vm.rs#L1944) |
 | `CSaveDataManager__lua_GetSaveDataText` | CSave Data Manager lua Get Save Data Text | Handled | — | [vm.rs:1945](../../crates/crysirror-willplus/src/vm.rs#L1945) |
 | `CSaveDataManager__lua_GetSavePath` | CSave Data Manager lua Get Save Path | Handled | — | [vm.rs:1957](../../crates/crysirror-willplus/src/vm.rs#L1957) |
@@ -456,9 +457,9 @@ denominator is not inferred from these rows.
 | `0x0D` | Fill variable range | Handled | — | [vm.rs:1367](../../crates/crysirror-willplus/src/vm.rs#L1367) |
 | `0x0E` | Fill flag range | Handled | — | [vm.rs:1373](../../crates/crysirror-willplus/src/vm.rs#L1373) |
 | `0x0F` | Present choices | Handled | — | [vm.rs:1416](../../crates/crysirror-willplus/src/vm.rs#L1416) |
-| `0x11` | Start named timer | Handled | — | [vm.rs:1384](../../crates/crysirror-willplus/src/vm.rs#L1384) |
-| `0x12` | Wait for named timer | Handled | — | [vm.rs:1389](../../crates/crysirror-willplus/src/vm.rs#L1389) |
-| `0x13` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:275](../../crates/crysirror-willplus/src/tables.rs#L275) |
+| `0x11` | Start named timer (`sf` layout) | Handled | — | [vm.rs:1489](../../crates/crysirror-willplus/src/vm.rs#L1489) |
+| `0x12` | Wait for named timer | Handled | — | [vm.rs:1494](../../crates/crysirror-willplus/src/vm.rs#L1494) |
+| `0x13` | Subscript end sync marker | Handled | — | [vm.rs:1503](../../crates/crysirror-willplus/src/vm.rs#L1503) |
 | `0x14` | Display message | Handled | — | [vm.rs:1406](../../crates/crysirror-willplus/src/vm.rs#L1406) |
 | `0x15` | Set speaker | Handled | — | [vm.rs:1414](../../crates/crysirror-willplus/src/vm.rs#L1414) |
 | `0x16` | Close message window | Handled | — | [vm.rs:1415](../../crates/crysirror-willplus/src/vm.rs#L1415) |
@@ -466,7 +467,7 @@ denominator is not inferred from these rows.
 | `0x18` | Operand layout: bs | Decode only | No extracted executor route | [tables.rs:280](../../crates/crysirror-willplus/src/tables.rs#L280) |
 | `0x19` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:281](../../crates/crysirror-willplus/src/tables.rs#L281) |
 | `0x1A` | Call Lua | Handled | — | [vm.rs:1518](../../crates/crysirror-willplus/src/vm.rs#L1518) |
-| `0x1B` | Open system screen | Handled | Ids 1..9 map through `system_screen`/`screen_action`; other ids fail | [vm.rs:1531](../../crates/crysirror-willplus/src/vm.rs#L1531) |
+| `0x1B` | Open system screen | Handled | Ids 0..9 map through `system_screen`/`screen_action`; other ids fail | [vm.rs:1653](../../crates/crysirror-willplus/src/vm.rs#L1653) |
 | `0x1C` | Call Lua | Handled | — | [vm.rs:1569](../../crates/crysirror-willplus/src/vm.rs#L1569) |
 | `0x1D` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1462](../../crates/crysirror-willplus/src/vm.rs#L1462) |
 | `0x1E` | Play BGM | Handled | — | [vm.rs:1420](../../crates/crysirror-willplus/src/vm.rs#L1420) |
@@ -479,22 +480,22 @@ denominator is not inferred from these rows.
 | `0x2A` | Set volume | Handled | — | [vm.rs:1450](../../crates/crysirror-willplus/src/vm.rs#L1450) |
 | `0x2B` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:294](../../crates/crysirror-willplus/src/tables.rs#L294) |
 | `0x2C` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:295](../../crates/crysirror-willplus/src/tables.rs#L295) |
-| `0x2D` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:296](../../crates/crysirror-willplus/src/tables.rs#L296) |
+| `0x2D` | Pause or resume sound channel | Handled | — | [vm.rs:1549](../../crates/crysirror-willplus/src/vm.rs#L1549) |
 | `0x2E` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1448](../../crates/crysirror-willplus/src/vm.rs#L1448) |
 | `0x2F` | Operand layout: shf | Decode only | No extracted executor route | [tables.rs:298](../../crates/crysirror-willplus/src/tables.rs#L298) |
 | `0x32` | Set face graphic | Handled | — | [vm.rs:1760](../../crates/crysirror-willplus/src/vm.rs#L1760) |
 | `0x33` | Load layer image | Handled | — | [vm.rs:1582](../../crates/crysirror-willplus/src/vm.rs#L1582) |
 | `0x34` | Load PNA | Handled | — | [vm.rs:1588](../../crates/crysirror-willplus/src/vm.rs#L1588) |
-| `0x35` | Movie control | Handled | — | [vm.rs:1496](../../crates/crysirror-willplus/src/vm.rs#L1496) |
+| `0x35` | Movie control (bind/play asset) | Handled | — | [vm.rs:1606](../../crates/crysirror-willplus/src/vm.rs#L1606) |
 | `0x36` | Operand layout: sfffffffbb | Decode only | No extracted executor route | [tables.rs:303](../../crates/crysirror-willplus/src/tables.rs#L303) |
 | `0x37` | Erase layers | Handled | — | [vm.rs:1594](../../crates/crysirror-willplus/src/vm.rs#L1594) |
-| `0x38` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:305](../../crates/crysirror-willplus/src/tables.rs#L305) |
+| `0x38` | Clear layer animation/movie state | Handled | — | [vm.rs:1728](../../crates/crysirror-willplus/src/vm.rs#L1728) |
 | `0x39` | Select PNA parts | Handled | — | [vm.rs:1605](../../crates/crysirror-willplus/src/vm.rs#L1605) |
-| `0x3A` | Movie control | Handled | — | [vm.rs:1509](../../crates/crysirror-willplus/src/vm.rs#L1509) |
+| `0x3A` | Movie loop/wait mode (`0` non-blocking, `1`/`2` blocking) | Handled | Modes `0..=2` handled; other modes fail | [vm.rs:1615](../../crates/crysirror-willplus/src/vm.rs#L1615) |
 | `0x3B` | Operand layout: sshhhffffffff | Decode only | No extracted executor route | [tables.rs:308](../../crates/crysirror-willplus/src/tables.rs#L308) |
 | `0x3C` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:309](../../crates/crysirror-willplus/src/tables.rs#L309) |
-| `0x3D` | Operand layout: h | Decode only | No extracted executor route | [tables.rs:310](../../crates/crysirror-willplus/src/tables.rs#L310) |
-| `0x3E` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:311](../../crates/crysirror-willplus/src/tables.rs#L311) |
+| `0x3D` | Enable screen tone filter | Handled | — | [vm.rs:1751](../../crates/crysirror-willplus/src/vm.rs#L1751) |
+| `0x3E` | Clear screen tone filter | Handled | — | [vm.rs:1755](../../crates/crysirror-willplus/src/vm.rs#L1755) |
 | `0x3F` | Set stacking order | Handled | — | [vm.rs:1616](../../crates/crysirror-willplus/src/vm.rs#L1616) |
 | `0x40` | Set layer mask | Handled | — | [vm.rs:1745](../../crates/crysirror-willplus/src/vm.rs#L1745) |
 | `0x41` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:314](../../crates/crysirror-willplus/src/tables.rs#L314) |
@@ -515,7 +516,7 @@ denominator is not inferred from these rows.
 | `0x50` | Operand layout: ssh | Decode only | No extracted executor route | [tables.rs:329](../../crates/crysirror-willplus/src/tables.rs#L329) |
 | `0x51` | Operand layout: sshfb | Decode only | No extracted executor route | [tables.rs:330](../../crates/crysirror-willplus/src/tables.rs#L330) |
 | `0x52` | Operand layout: ssfhfbs | Decode only | No extracted executor route | [tables.rs:331](../../crates/crysirror-willplus/src/tables.rs#L331) |
-| `0x53` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:332](../../crates/crysirror-willplus/src/tables.rs#L332) |
+| `0x53` | Stop queued/running layer animation | Handled | — | [vm.rs:1843](../../crates/crysirror-willplus/src/vm.rs#L1843) |
 | `0x54` | Operand layout: sss | Decode only | No extracted executor route | [tables.rs:333](../../crates/crysirror-willplus/src/tables.rs#L333) |
 | `0x55` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:334](../../crates/crysirror-willplus/src/tables.rs#L334) |
 | `0x56` | Streak weather | Handled | Region, colour, speed, angle, count, length, enable byte | [vm.rs:1704](../../crates/crysirror-willplus/src/vm.rs#L1704) |
@@ -523,7 +524,7 @@ denominator is not inferred from these rows.
 | `0x58` | Layer name | Handled | — | [vm.rs:1695](../../crates/crysirror-willplus/src/vm.rs#L1695) |
 | `0x59` | Operand layout: ssh | Decode only | No extracted executor route | [tables.rs:338](../../crates/crysirror-willplus/src/tables.rs#L338) |
 | `0x5A` | Operand layout: sh* | Decode only | No extracted executor route | [tables.rs:339](../../crates/crysirror-willplus/src/tables.rs#L339) |
-| `0x5B` | Operand layout: shb | Decode only | No extracted executor route | [tables.rs:340](../../crates/crysirror-willplus/src/tables.rs#L340) |
+| `0x5B` | Toggle individual PNA layer part visibility | Handled | — | [vm.rs:1893](../../crates/crysirror-willplus/src/vm.rs#L1893) |
 | `0x5C` | Streak weather | Handled | Stops the named effect's overlay | [vm.rs:1728](../../crates/crysirror-willplus/src/vm.rs#L1728) |
 | `0x5D` | Operand layout: ssb | Decode only | No extracted executor route | [tables.rs:342](../../crates/crysirror-willplus/src/tables.rs#L342) |
 | `0x5E` | Operand layout: sff | Decode only | No extracted executor route | [tables.rs:343](../../crates/crysirror-willplus/src/tables.rs#L343) |
@@ -535,7 +536,7 @@ denominator is not inferred from these rows.
 | `0x64` | Prepare screen transition | Handled | — | [vm.rs:1777](../../crates/crysirror-willplus/src/vm.rs#L1777) |
 | `0x65` | Run screen transition | Handled | — | [vm.rs:1782](../../crates/crysirror-willplus/src/vm.rs#L1782) |
 | `0x66` | Set transition rule | Handled | — | [vm.rs:1781](../../crates/crysirror-willplus/src/vm.rs#L1781) |
-| `0x67` | Update state / quake | Handled | — | [vm.rs:1768](../../crates/crysirror-willplus/src/vm.rs#L1768) |
+| `0x67` | Start finite/infinite screen quake (`o[2]` cycle count) | Handled | — | [vm.rs:1952](../../crates/crysirror-willplus/src/vm.rs#L1952) |
 | `0x68` | Update state / quake, dirty | Handled | — | [vm.rs:1773](../../crates/crysirror-willplus/src/vm.rs#L1773) |
 | `0x69` | Operand layout: sbbfffffhf | Decode only | No extracted executor route | [tables.rs:354](../../crates/crysirror-willplus/src/tables.rs#L354) |
 | `0x6A` | Operand layout: shbbs | Decode only | No extracted executor route | [tables.rs:355](../../crates/crysirror-willplus/src/tables.rs#L355) |
@@ -546,9 +547,9 @@ denominator is not inferred from these rows.
 | `0x70` | Operand layout: sh | Decode only | No extracted executor route | [tables.rs:360](../../crates/crysirror-willplus/src/tables.rs#L360) |
 | `0x71` | Update state / quake, state / rule, dirty | Handled | — | [vm.rs:1485](../../crates/crysirror-willplus/src/vm.rs#L1485) |
 | `0x72` | Operand layout: shhs | Decode only | No extracted executor route | [tables.rs:362](../../crates/crysirror-willplus/src/tables.rs#L362) |
-| `0x73` | Operand layout: ssh | Decode only | No extracted executor route | [tables.rs:363](../../crates/crysirror-willplus/src/tables.rs#L363) |
+| `0x73` | Match bound layer asset name against prefix/empty into flag | Handled | — | [vm.rs:1963](../../crates/crysirror-willplus/src/vm.rs#L1963) |
 | `0x74` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:364](../../crates/crysirror-willplus/src/tables.rs#L364) |
-| `0x75` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:365](../../crates/crysirror-willplus/src/tables.rs#L365) |
+| `0x75` | Bind key to source layer's loaded asset filename | Handled | — | [vm.rs:1979](../../crates/crysirror-willplus/src/vm.rs#L1979) |
 | `0x78` | Operand layout: ssbbb | Decode only | No extracted executor route | [tables.rs:366](../../crates/crysirror-willplus/src/tables.rs#L366) |
 | `0x79` | Operand layout: ssf | Decode only | No extracted executor route | [tables.rs:367](../../crates/crysirror-willplus/src/tables.rs#L367) |
 | `0x7A` | Operand layout: ssfbbs | Decode only | No extracted executor route | [tables.rs:368](../../crates/crysirror-willplus/src/tables.rs#L368) |

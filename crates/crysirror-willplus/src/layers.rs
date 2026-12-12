@@ -573,7 +573,10 @@ impl Layers {
                 let (set, key) = (s(0)?, s(1)?);
                 let visible = int(a, 3)? != 0;
                 let sub = self.sub_mut(&set, &key, int(a, 2)?)?;
-                *sub = Sub { visible, ..Default::default() };
+                // Hit registration is set independently via setSubLayerHitTest;
+                // visual re-init for previews must preserve it.
+                let hit = sub.hit;
+                *sub = Sub { visible, hit, ..Default::default() };
                 vec![]
             }
             "setSubLayerVisible" => {
