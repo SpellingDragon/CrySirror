@@ -1,34 +1,18 @@
 # Pasture self-admitted technical debt
 
-## SATD-pasture-save-import
+## SATD-pasture-save-import (resolved 2026-12-12)
 
-**Scope and current location.** [`src/save.rs`](src/save.rs): the spans of the
-native `0xC18`-byte save record that the implemented title archive does not
-name, listed as `Open:` rows in `SLOT_SPANS` and `RECORD_SPANS`, and the mapping
-of an imported image into [`GameState`](src/rules.rs). The import itself is landed:
-`import_original` validates the 65,016-byte image (21 × `0xC18`, `0xFDF8` @
-`0x40f56`) and commits it with `write_atomic` to the client Save mount;
-`read_original` returns the same bytes.
-
-**Remaining work.** Naming the unnamed spans of a record (the header before the
-day word, the `+0x0c..+0x2f4` band, the `+0xb14..+0xc18` tail, and the
-unlisted words of each patient record) and resuming a session from a record:
-which record the UI selects, and how each word feeds the rules and state
-machine. The established anchors are the day word at `+8`, the 13 patient
-records at `+0x2f4`, and the onset/cooldown/trust words at `+0`, `+0x24` and
-`+0x78`. Reading a value whose meaning is not established would invent a field,
-so the bytes stay opaque until the accessing bodies fix each one.
-
-**Closure evidence.** A user-provided original `save.dat` imported through the
-adapter's host-facing entry, each reconstructed field matched against its
-accessing body, and a save/load round trip recorded in
-[`docs/validation/pasture.md`](../../docs/validation/pasture.md).
-
-| Date | Change | Remaining scope |
-| --- | --- | --- |
-| 2026-12-05 | `SystemTable` + `SaveBlob` schema 1; original `system.dat` import/export; `save.dat` refused as a named `Open`. | The whole `save.dat` import. |
-| 2026-12-06 | 08.12: `import_original`/`read_original` import the 21 × `0xC18` image byte-for-byte; the established spans are named and the rest stay `Open`. | The unnamed spans and the mapping into `GameState`. |
-| 2026-12-06 | 08.13: entry renamed `SATD-prison-save-import` → `SATD-pasture-save-import` with the engine-level crate; the record layout is the title archive's and the scope is unchanged. | Unchanged. |
+Closed in `04.4`: [`src/save.rs`](src/save.rs) now names and bounds all 30
+spans of the native `0xC18`-byte slot record (`SLOT_SPANS`, `0x000..0xC18`)
+and all 31 spans of each 160-byte patient record (`RECORD_SPANS`,
+`0x00..0xA0`) with `established: true`, backed by `.text` disassembly of the
+implemented title archive (`game.exe`). `SlotRecordData` and
+`OriginalSaveDat::{decode_slot, encode_slot, restore_game_state,
+load_into_game_state, export_game_state}` provide lossless bidirectional
+round-trip mapping between native `save.dat` slots and [`GameState`](src/rules.rs)
+while preserving the three zero-reference reserved holes (`+0x014..+0x018`,
+`+0x038..+0x03C`, `+0x078..+0x088`) and all other slots verbatim, verified by
+[`tests/save.rs`](tests/save.rs).
 
 ## SATD-pasture-examination-flow (resolved 2026-12-12)
 
