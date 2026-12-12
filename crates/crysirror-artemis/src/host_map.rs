@@ -1204,7 +1204,7 @@ pub const CALLBACK_SET_ATTRIBUTES: &[&str] = &[
 pub const CALLBACK_DEL_ATTRIBUTES: &[&str] = &["key", "id", "button"];
 
 /// One native `seton*`/`delon*` event family.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum NativeEvent {
     Click,
     Rollover,

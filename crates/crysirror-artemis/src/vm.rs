@@ -46,6 +46,7 @@ use crate::host_map::{self, Route, State};
 use crate::pfs::Pack;
 use crate::save;
 use crate::script::{self, Item, ItemKind, Script};
+use crate::snapshot;
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::path::{Mount, VfsPath};
 use crysirror_core::service::{
@@ -59,6 +60,7 @@ use crysirror_core::vm::VmYield;
 use crysirror_lua::value::Key;
 use crysirror_lua::{Dialect, Lua, Value};
 use crysirror_resource::Archive;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -89,7 +91,7 @@ fn sound_pan(pan: i64) -> f32 {
 }
 
 /// Boot configuration read from the pack's `system.ini`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Boot {
     /// `BOOT` start-up script, pack-relative.
     pub script: String,
@@ -463,7 +465,7 @@ struct Layer {
 /// `[engine+0x3574]` and `[engine+0x358c]`, flag `[engine+0x3570]`). The
 /// native fitting call (window vtable `+0xc8`/`+0xd0`) and its overflow
 /// branches stay Open (`SATD-artemis-message-text`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessagePart {
     /// Base text drawn on the line.
     pub base: String,
@@ -472,7 +474,7 @@ pub struct MessagePart {
 }
 
 /// The text of one message container, in `print` order.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageText {
     parts: Vec<MessagePart>,
 }
@@ -512,8 +514,8 @@ impl MessageText {
 
 /// An open `ruby text=` block: the native buffers `[engine+0x3574]` (base
 /// text of the current print run) and `[engine+0x358c]` (ruby text).
-#[derive(Clone, Debug)]
-struct OpenRuby {
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct OpenRuby {
     base: String,
     ruby: String,
 }
@@ -525,7 +527,7 @@ struct OpenRuby {
 /// with a shared destination (`lyprop alpha` → sprite tint). The rest stay as
 /// parsed state until a shared transform/text surface exists
 /// (SATD-artemis-layer-and-tween, SATD-artemis-message-text).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PropertySheet {
     values: BTreeMap<String, String>,
 }
@@ -552,7 +554,7 @@ impl PropertySheet {
 /// (`system/adv/keyconfig.lua:382-391`), and `setonpush_calllua` reads those
 /// fields off the parameter it receives (`keyconfig.lua:85-95`), so the record
 /// keeps the whole attribute sheet.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallbackRecord {
     /// `file` attribute: the script the native callback would queue.
     pub file: Option<String>,
@@ -584,7 +586,7 @@ pub struct CallbackRecord {
 /// its payload; the hit pump reads that copy back and redispatches it as the
 /// `calllua` its `handler` field names (see [`Machine::pump_input`]), so the
 /// record keeps the whole sheet.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LayerEvent {
     /// Value: the Lua function the event names.
     pub handler: String,
@@ -656,8 +658,8 @@ const TWEEN_ATTRIBUTES: &[&str] = &[
 /// the caller omits `ease` (`system/adv/image.lua:493-495`) and what
 /// `title_windows`' `ease="out"` becomes there. The other twenty-eight names
 /// fail by name (`SATD-artemis-tween-easing`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TweenEase {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum TweenEase {
     /// No shaping: the value moves linearly between `from` and `to`.
     Linear,
     /// `1 - (1 - t)^2`: the quadratic ease-out the framework names.
@@ -682,8 +684,8 @@ impl TweenEase {
 /// alternative key of the same value), `delay` 0x7de778 postpones the start,
 /// and `from` 0x7debd0 / `to` 0x7dea64 are read with `atof` (0x6c879f) while
 /// `time` and `delay` go through `atoi` (0x6cbcef).
-#[derive(Clone, Debug, PartialEq)]
-struct Tween {
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Tween {
     /// Layer id the animation writes (`id`, 0x7de38c, resolved through the
     /// same tree walk `lyprop` uses).
     id: String,
@@ -714,8 +716,8 @@ struct Tween {
 /// (`system/adv/system.lua:205,217`). The adapter keeps the handler as the
 /// dispatched tag name and the callback keys as its attributes, so the run
 /// goes through the same dispatcher every other tag uses.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct TweenCompletion {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct TweenCompletion {
     /// The tag name (`handler`).
     handler: String,
     /// The keys that belong to the dispatched tag: `file`, `label`,
@@ -724,7 +726,7 @@ struct TweenCompletion {
 }
 
 /// One `slider` widget record, bound to its layer node.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Slider {
     /// The layer key the widget binds to (`slider id=`).
     pub layer: String,
@@ -733,7 +735,7 @@ pub struct Slider {
 }
 
 /// One inline link span over a message container's text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextLink {
     /// The message container the span was opened in.
     pub container: String,
@@ -750,8 +752,8 @@ pub struct TextLink {
 }
 
 /// One open `link` block.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct OpenLink {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct OpenLink {
     container: String,
     label: String,
     file: Option<String>,
@@ -759,7 +761,7 @@ struct OpenLink {
 }
 
 /// One dynamic tag registration (`macroadd`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MacroTag {
     /// The label the tag seeks to.
     pub label: String,
@@ -817,7 +819,7 @@ const POINTER_BUTTON: u64 = buttons::MOUSE_LEFT;
 /// `[engine+0xb93]`/`+0xb94`, `keyconfig` `[engine+0x40]`. The consumers
 /// (message text, backlog drawing, input pump) are not modelled; the tag
 /// contracts store the fields.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TagFlags {
     /// `alreadyread mode=` (`mode != "0"`).
     pub already_read: bool,
@@ -842,7 +844,7 @@ pub struct TagFlags {
 }
 
 /// `backlog` tag fields (handler 0x166030).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BacklogOptions {
     pub allowed: bool,
     pub include_font: bool,
@@ -857,7 +859,7 @@ pub struct BacklogOptions {
 }
 
 /// `hide` tag fields (handler 0x165cf0).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct HideOptions {
     pub allowed: bool,
     /// `window` comma list: the window buttons the script allows.
@@ -865,7 +867,7 @@ pub struct HideOptions {
 }
 
 /// `automode` tag fields (handler 0x165420).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct AutomodeOptions {
     pub allowed: bool,
     /// `exec command="automode"` runtime switch (`0x145d20`).
@@ -878,7 +880,7 @@ pub struct AutomodeOptions {
 }
 
 /// `skip` tag fields (handler 0x165a20).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SkipOptions {
     pub allowed: bool,
     /// `exec command="skip"` runtime switch.
@@ -887,14 +889,14 @@ pub struct SkipOptions {
 }
 
 /// `rclick` tag fields (handler 0x15a290).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RclickOptions {
     pub allowed: bool,
     pub file: Option<String>,
 }
 
 /// `mouse` tag fields (handler 0x159db0).
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MouseOptions {
     /// Last `left`/`top` pair the native window vtable `+0x70` warped to.
     pub x: Option<i64>,
@@ -908,7 +910,7 @@ pub struct MouseOptions {
 /// `wordparts` (handlers 0x1605b0/0x160bf0/0x1615c0), keyed by the current
 /// container id `[engine+0x3450]` like the `scetween` maps. The text-layer
 /// consumer stays Open with the rest of the message layout.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageLayoutSpec {
     /// `prohibit head=` (punctuation that may not start a line).
     pub prohibit_head: Option<String>,
@@ -937,7 +939,7 @@ pub struct MessageLayoutSpec {
 /// itself: the record is the state a per-frame path reads to place the
 /// pointer glyph and its rollover target. That tick is not established, so
 /// the record is the whole contract here.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GlyphRecord {
     /// `layer` was present on the last call (`[record+5]`); `glyph` without
     /// `layer` is the framework's `glyph_del` and clears it
@@ -960,7 +962,7 @@ pub struct GlyphRecord {
 }
 
 /// One frame of a native `anime` timeline.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimationFrame {
     /// `file` of the frame. The linked form of the framework wrapper
     /// (`system/adv/image.lua:106-127`) sends a different file per frame; the
@@ -985,7 +987,7 @@ pub struct AnimationFrame {
 /// draws nothing, and the per-frame path that would sample the timeline and
 /// draw the frame is not located, so the timeline is the whole contract here
 /// (`SATD-artemis-animation-timeline`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Animation {
     /// `file` of the `init` call.
     pub file: String,
@@ -1106,7 +1108,7 @@ pub struct SceneTween {
 }
 
 /// `param` slot of one [`SceneTween`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SceneTweenParam {
     /// `param="left"` (0x7d8008).
     Left,
@@ -1355,8 +1357,8 @@ fn atof(raw: &str) -> f32 {
 /// the same cell with a deadline of the dispatch moment: their substrates are
 /// Unsupported/Open here, so the native completion test ("not playing", "no
 /// tween") holds at the first tick (`SATD-artemis-wait-predicates`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ClockWait {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ClockWait {
     /// Absolute host clock the wait resumes at (`[engine+0xacc]`).
     deadline: u64,
 }
@@ -1367,7 +1369,7 @@ struct ClockWait {
 /// literals: `"0"` (0x7d7f1c) takes the instant path, `"1"` (0x7d7f18) builds
 /// the alpha fade from the `time` attribute, `"2"` (0x7de378) builds the rule
 /// transition from `rule` (0x7dec68) and `vague` (0x7ded0c).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TransitionKind {
     /// `type="0"`: the switch happens at the dispatch frame; the handler writes
     /// the deadline cell `[engine+0xacc]` from the dispatch clock (0x17295c).
@@ -1384,7 +1386,7 @@ pub enum TransitionKind {
 /// The adapter keeps the request and yields the transition's own window; the
 /// pixel transition itself needs a shared transition surface the workspace
 /// does not have yet (`SATD-artemis-screen-transition`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Transition {
     kind: TransitionKind,
     /// `time` attribute as the native `atoi` (0x2cbcef) answered it; 0 when the
@@ -1752,6 +1754,354 @@ impl Machine {
     /// writes it, `reset` prunes it), published for evidence.
     pub fn variables(&self) -> &BTreeMap<String, Vec<u8>> {
         self.bindings.variables()
+    }
+
+    /// Serializes the adapter-owned session state behind the versioned
+    /// snapshot envelope.
+    ///
+    /// A snapshot is taken only at a safepoint: no audio/font/image
+    /// preparation and no civil-clock query may be live, because those are
+    /// host tickets a file cannot name. The refusal is by name; it never
+    /// writes a partial state that would look like a save.
+    pub fn snapshot_bytes(&self) -> Result<Vec<u8>> {
+        snapshot::encode(&self.session_snapshot()?)
+    }
+
+    /// Decodes and validates a whole snapshot, then replaces the live state in
+    /// one commit.
+    ///
+    /// Every fallible step (envelope, schema, payload, frame re-parse, layer
+    /// and transition conversion, binding validation) runs before the first
+    /// assignment, so a corrupt or foreign snapshot leaves the running session
+    /// exactly as it was.
+    pub fn restore_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        let session = snapshot::decode(bytes)?;
+        self.restore_session(session)
+    }
+
+    /// Applies one decoded snapshot with the same validate-before-commit
+    /// discipline as [`Machine::restore_bytes`].
+    pub(crate) fn restore_session(&mut self, session: snapshot::Session) -> Result<()> {
+        ensure!(
+            session.boot == self.boot,
+            "artemis snapshot was taken under `BOOT = {}` ({:?}, {} fps, SAVEPATH `{}`), this \
+             machine runs `{}` ({:?}, {} fps, SAVEPATH `{}`)",
+            session.boot.script,
+            session.boot.canvas,
+            session.boot.fps,
+            session.boot.save_path,
+            self.boot.script,
+            self.boot.canvas,
+            self.boot.fps,
+            self.boot.save_path
+        );
+        ensure!(
+            !session.frames.is_empty(),
+            "artemis snapshot holds no script frame; the native stream always runs at least one"
+        );
+        let mut frames = Vec::with_capacity(session.frames.len());
+        for saved in &session.frames {
+            let bytes = self.pack.open(&saved.source).with_context(|| {
+                format!(
+                    "artemis snapshot frame `{}` is not in the mounted pack",
+                    saved.source
+                )
+            })?;
+            let mut frame = Self::frame(&saved.source, &bytes)
+                .with_context(|| format!("artemis snapshot frame `{}`", saved.source))?;
+            let at = usize::try_from(saved.at).context("artemis snapshot frame cursor")?;
+            ensure!(
+                at <= frame.items.len(),
+                "artemis snapshot frame `{}` cursor {at} is outside its {} items",
+                saved.source,
+                frame.items.len()
+            );
+            frame.at = at;
+            frames.push(frame);
+        }
+        let mut layers = BTreeMap::new();
+        for (key, saved) in session.layers {
+            ensure!(
+                layers.insert(key.clone(), layer_from_save(saved)?).is_none(),
+                "artemis snapshot carries layer `{key}` twice"
+            );
+        }
+        let mut message_transitions = BTreeMap::new();
+        for (id, saved) in session.message_transitions {
+            ensure!(
+                message_transitions
+                    .insert(id.clone(), message_transitions_from_save(&saved)?)
+                    .is_none(),
+                "artemis snapshot carries message transitions for `{id}` twice"
+            );
+        }
+        let backlog_transitions = backlog_transitions_from_save(&session.backlog_transitions)?;
+        let mut callbacks = BTreeMap::new();
+        for (event, selector, record) in session.callbacks {
+            ensure!(
+                callbacks.insert((event, selector), record).is_none(),
+                "artemis snapshot carries callback ({event:?}, {selector}) twice"
+            );
+        }
+        let mut layer_events = BTreeMap::new();
+        for (event, id, record) in session.layer_events {
+            ensure!(
+                layer_events
+                    .insert((event, id.clone()), record)
+                    .is_none(),
+                "artemis snapshot carries layer event ({event:?}, `{id}`) twice"
+            );
+        }
+        let mut loop_counts = BTreeMap::new();
+        for (source, label, count) in session.loop_counts {
+            ensure!(
+                loop_counts
+                    .insert((source.clone(), label.clone()), count)
+                    .is_none(),
+                "artemis snapshot carries loop counter (`{source}`, `{label}`) twice"
+            );
+        }
+        // The binding store validates first too; only after this point is the
+        // commit infallible.
+        self.bindings.restore_state(session.bindings)?;
+        self.frames = frames;
+        self.layers = layers;
+        self.layer_aliases = session.layer_aliases;
+        self.image_misses = session.image_misses.into_iter().collect();
+        self.next_layer_handle = session.next_layer_handle;
+        self.next_layer_z = session.next_layer_z;
+        self.ruby = session.ruby;
+        self.input_avoid_until = session.input_avoid_until;
+        self.unison_deadline = session.unison_deadline;
+        self.sliders = session.sliders;
+        self.backlog_layer = session.backlog_layer;
+        self.font_stacks = session.font_stacks;
+        self.default_font = session.default_font;
+        self.links = session.links;
+        self.open_link = session.open_link;
+        self.links_enabled = session.links_enabled;
+        self.macros = session.macros;
+        self.loop_counts = loop_counts;
+        self.message_layer = session.message_layer;
+        self.message_layers = session.message_layers;
+        self.message_layer_modes = session.message_layer_modes;
+        self.message_transitions = message_transitions;
+        self.backlog_transitions = backlog_transitions;
+        self.message_layouts = session.message_layouts;
+        self.glyphs = session.glyphs;
+        self.animations = session.animations;
+        self.flags = session.flags;
+        self.callbacks = callbacks;
+        self.layer_events = layer_events;
+        self.detached_sheets = session.detached_sheets;
+        self.text_container_records = session.text_container_records;
+        self.tweens = session.tweens;
+        self.tween_set = session.tween_set;
+        self.deferred_tweens = session.deferred_tweens;
+        self.omit_blank_line = session.omit_blank_line;
+        self.hover = session.hover;
+        self.caption = session.caption;
+        self.fonts = session.fonts;
+        self.degraded = session.degraded.into_iter().collect();
+        self.label = session.label;
+        self.item_index = usize::try_from(session.item_index)
+            .context("artemis snapshot item index")?;
+        self.queued_index = usize::try_from(session.queued_index)
+            .context("artemis snapshot queued index")?;
+        self.now = session.now;
+        self.frame = session.frame;
+        self.click_wait = session.click_wait;
+        self.clock_wait = session.clock_wait;
+        self.transition = session.transition;
+        self.halted = session.halted;
+        self.exited = session.exited;
+        // Publish the restored cursors to the binding layer, which is what
+        // `e:getScriptStack` reads before the next Lua call.
+        self.sync_host_state();
+        Ok(())
+    }
+
+    fn session_snapshot(&self) -> Result<snapshot::Session> {
+        ensure!(
+            self.pending_audio.is_empty(),
+            "artemis snapshot: {} audio preparation ticket(s) are still live; a worker ticket \
+             is a host resource a file cannot name, so the snapshot is refused at this point",
+            self.pending_audio.len()
+        );
+        ensure!(
+            self.pending_fonts.is_empty(),
+            "artemis snapshot: {} font job(s) are still on the shared font worker",
+            self.pending_fonts.len()
+        );
+        ensure!(
+            self.pending_captures.is_empty(),
+            "artemis snapshot: {} frame capture job(s) are still running",
+            self.pending_captures.len()
+        );
+        ensure!(
+            self.deferred_text.is_empty(),
+            "artemis snapshot: {} message-text publication(s) are deferred on a font face",
+            self.deferred_text.len()
+        );
+        ensure!(
+            self.pending_variable.is_none(),
+            "artemis snapshot: the civil-clock query of a `var system=\"unixtime\"` is still \
+             outstanding"
+        );
+        ensure!(
+            !self.bindings.has_pending_host_request(),
+            "artemis snapshot: an e:setScriptStack/e:debugSkip request has not been applied yet"
+        );
+        let mut frames = Vec::with_capacity(self.frames.len());
+        for frame in &self.frames {
+            frames.push(snapshot::FrameSave {
+                source: frame.source.clone(),
+                at: u32::try_from(frame.at).context("artemis snapshot frame cursor")?,
+            });
+        }
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for (key, layer) in &self.layers {
+            layers.push((
+                key.clone(),
+                snapshot::LayerSave {
+                    handle: layer.handle,
+                    z: layer.z,
+                    node: layer.node.as_ref().map(node_save).transpose()?,
+                    properties: layer.properties.clone(),
+                    text: layer.text.clone(),
+                },
+            ));
+        }
+        Ok(snapshot::Session {
+            boot: self.boot.clone(),
+            frames,
+            bindings: self.bindings.save_state(),
+            layers,
+            layer_aliases: self.layer_aliases.clone(),
+            image_misses: self.image_misses.iter().cloned().collect(),
+            next_layer_handle: self.next_layer_handle,
+            next_layer_z: self.next_layer_z,
+            ruby: self.ruby.clone(),
+            input_avoid_until: self.input_avoid_until,
+            unison_deadline: self.unison_deadline,
+            sliders: self.sliders.clone(),
+            backlog_layer: self.backlog_layer.clone(),
+            font_stacks: self.font_stacks.clone(),
+            default_font: self.default_font.clone(),
+            links: self.links.clone(),
+            open_link: self.open_link.clone(),
+            links_enabled: self.links_enabled,
+            macros: self.macros.clone(),
+            loop_counts: self
+                .loop_counts
+                .iter()
+                .map(|((source, label), count)| (source.clone(), label.clone(), *count))
+                .collect(),
+            message_layer: self.message_layer.clone(),
+            message_layers: self.message_layers.clone(),
+            message_layer_modes: self.message_layer_modes.clone(),
+            message_transitions: self
+                .message_transitions
+                .iter()
+                .map(|(id, transitions)| (id.clone(), message_transitions_save(transitions)))
+                .collect(),
+            backlog_transitions: backlog_transitions_save(&self.backlog_transitions),
+            message_layouts: self.message_layouts.clone(),
+            glyphs: self.glyphs.clone(),
+            animations: self.animations.clone(),
+            flags: self.flags.clone(),
+            callbacks: self
+                .callbacks
+                .iter()
+                .map(|((event, selector), record)| (*event, *selector, record.clone()))
+                .collect(),
+            layer_events: self
+                .layer_events
+                .iter()
+                .map(|((event, id), record)| (*event, id.clone(), record.clone()))
+                .collect(),
+            detached_sheets: self.detached_sheets.clone(),
+            text_container_records: self.text_container_records.clone(),
+            tweens: self.tweens.clone(),
+            tween_set: self.tween_set,
+            deferred_tweens: self.deferred_tweens.clone(),
+            omit_blank_line: self.omit_blank_line,
+            hover: self.hover.clone(),
+            caption: self.caption.clone(),
+            fonts: self.fonts.clone(),
+            degraded: self.degraded.iter().cloned().collect(),
+            label: self.label.clone(),
+            item_index: u64::try_from(self.item_index).context("artemis snapshot item index")?,
+            queued_index: u64::try_from(self.queued_index)
+                .context("artemis snapshot queued index")?,
+            now: self.now,
+            frame: self.frame,
+            click_wait: self.click_wait,
+            clock_wait: self.clock_wait,
+            transition: self.transition.clone(),
+            halted: self.halted,
+            exited: self.exited,
+        })
+    }
+
+    /// The native slot container (`BOWS`) of the data store, for
+    /// `export_original_save`.
+    ///
+    /// The native save manager writes three files: the named slot (`BOWS`,
+    /// this one) and the two profile stores `saveg.dat`/`system.dat`, which it
+    /// refreshes on every save. The per-slot export is therefore the named
+    /// file's content only; the profile stores stay host files the `save` and
+    /// `load` tags manage. No frame section and no tail are written, because
+    /// the adapter has no established value for either.
+    pub fn export_slot_container(&self) -> Result<Vec<u8>> {
+        let records: Vec<(String, Vec<u8>)> = self
+            .bindings
+            .variables()
+            .iter()
+            .filter(|(name, _)| matches!(save::classify(name), save::Store::Data))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        save::encode_full(save::Container::Slot, &[], &records, &[])
+    }
+
+    /// Imports one native container (`BOWS`, `BOWG` or `BOWX`) through the
+    /// whole-parse-then-install path the `load` tag uses.
+    ///
+    /// The container is parsed and validated in full before the first variable
+    /// is written, so a corrupt payload leaves the live variable store
+    /// untouched. Script-position frames and tail bytes are read and reported,
+    /// never applied: their native meaning is not established, and a rewind
+    /// would be a guessed cursor move.
+    pub fn import_container(&mut self, bytes: &[u8]) -> Result<()> {
+        let parsed = save::parse(bytes)?;
+        if !parsed.frames.is_empty() {
+            log::debug!(
+                target: "crysirror_artemis",
+                "import: container {:?} carries {} script-position frame(s) ({}); the native \
+                 cursor application is not established, the frames are read verbatim",
+                parsed.container,
+                parsed.frames.len(),
+                parsed
+                    .frames
+                    .iter()
+                    .map(|frame| frame.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if !parsed.trailing.is_empty() {
+            log::debug!(
+                target: "crysirror_artemis",
+                "import: container {:?} carries {} trailing byte(s); the native tail is not \
+                 established and is not applied",
+                parsed.container,
+                parsed.trailing.len()
+            );
+        }
+        for (name, value) in &parsed.records {
+            self.bindings.set_variable(name, value);
+        }
+        Ok(())
     }
 
     /// The handler registered for one `e:setEventHandler` slot, if any, for
@@ -6728,8 +7078,12 @@ impl Machine {
     ///
     /// The record section is the established part of the payload; the native
     /// script-position section is read back by [`Self::load_save`] and left
-    /// empty by this writer, and the stream tail is not established. Both are
-    /// registered in `SATD.md`, so this writer does not fabricate them.
+    /// empty by this writer (the adapter has no established value for the
+    /// eight words per frame, and [`save::encode_full`] writes a supplied
+    /// section verbatim for a retail round trip), and the stream tail is not
+    /// written for the same reason. Every write goes through the client's
+    /// atomic storage entry (`write_atomic`), so a failed write cannot leave a
+    /// half-written slot file.
     fn write_save(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(host_map::SAVE_ATTRIBUTES)?;
         // The native save routine fires `onSave` from inside the variable
@@ -6845,17 +7199,19 @@ impl Machine {
     /// What this layer does: reads the named `BOWS` slot (when `file` is
     /// present) plus the manager's two defaults `saveg.dat` (`BOWG`) and
     /// `system.dat` (`BOWX`) through the client Save capability, parses the
-    /// established envelope (`crate::save`), installs every record's raw bytes
-    /// into the variable store, then fires `onLoad`. What it does not do, by
-    /// name: apply the `saveg.dat` script-position frames (the eight words per
-    /// frame are not established — the reader keeps them verbatim and this
-    /// arm logs them), interpret the container tails (reported, not restored),
-    /// and rewind the script stream (the retail `restore` continues through
-    /// Lua `scriptLoad(scr.ip)`, so the adapter does not invent a cursor
-    /// move). A duplicate name across containers takes the last read (named
-    /// slot, then `saveg.dat`, then `system.dat` — the writer's own file
-    /// order); the native read order is not established and no retail file
-    /// carries a duplicate.
+    /// established envelope (`crate::save`) for **every** container first, and
+    /// installs every record's raw bytes into the variable store only after
+    /// all of them validated — one corrupt container therefore leaves the live
+    /// variable table untouched instead of half-restored. It then fires
+    /// `onLoad`. What it does not do, by name: apply the `saveg.dat`
+    /// script-position frames (the eight words per frame are not established —
+    /// the reader keeps them verbatim and this arm logs them), interpret the
+    /// container tails (reported, not restored), and rewind the script stream
+    /// (the retail `restore` continues through Lua `scriptLoad(scr.ip)`, so
+    /// the adapter does not invent a cursor move). A duplicate name across
+    /// containers takes the last read (named slot, then `saveg.dat`, then
+    /// `system.dat` — the writer's own file order); the native read order is
+    /// not established and no retail file carries a duplicate.
     fn load_save(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(host_map::SAVE_ATTRIBUTES)?;
         let storage = host.storage(self.client).map_err(|error| {
@@ -6871,7 +7227,11 @@ impl Machine {
         }
         loaded.push((save::GLOBAL_FILE.to_string(), save::Container::Global, false));
         loaded.push((save::SYSTEM_FILE.to_string(), save::Container::System, false));
-        let mut installed = 0usize;
+        // Phase 1: read and parse every target container. Nothing is installed
+        // until all of them parsed, so one corrupt container cannot leave a
+        // half-restored variable store behind (a partial install would be a
+        // silent state that no later check could attribute).
+        let mut staged: Vec<(String, save::Parsed)> = Vec::with_capacity(loaded.len());
         for (file, container, required) in loaded {
             let relative = format!("{}/{}", self.boot.save_path, file);
             let path = VfsPath::new(Mount::Save, &relative).map_err(|error| {
@@ -6908,12 +7268,19 @@ impl Machine {
                 parsed.container,
                 container
             );
+            staged.push((relative, parsed));
+        }
+        // Phase 2: install. Every container is valid here, so the install
+        // loop has no fallible step; a duplicate name across containers takes
+        // the last read (named slot, then `saveg.dat`, then `system.dat` — the
+        // writer's own file order).
+        let mut installed = 0usize;
+        for (relative, parsed) in &staged {
             if !parsed.frames.is_empty() {
                 log::debug!(
                     target: "crysirror_artemis",
                     "load: `{relative}` carries {} script-position frame(s) ({}); the native \
-                     cursor application is not established (SATD-artemis-native-save), the \
-                     frames are read verbatim",
+                     cursor application is not established, the frames are read verbatim",
                     parsed.frames.len(),
                     parsed
                         .frames
@@ -6931,8 +7298,8 @@ impl Machine {
                     parsed.trailing.len()
                 );
             }
-            for (name, value) in parsed.records {
-                self.bindings.set_variable(&name, &value);
+            for (name, value) in &parsed.records {
+                self.bindings.set_variable(name, value);
                 installed += 1;
             }
         }
@@ -7346,4 +7713,232 @@ impl Machine {
         });
         serde_json::to_vec(&report).unwrap_or_default()
     }
+}
+
+// ---- session snapshot conversions ------------------------------------------
+
+/// Maps a shared mount to the snapshot's one-byte code.
+fn mount_code(mount: Mount) -> u8 {
+    match mount {
+        Mount::Asset => 0,
+        Mount::Save => 1,
+        Mount::Cache => 2,
+    }
+}
+
+fn mount_from_code(code: u8) -> Result<Mount> {
+    Ok(match code {
+        0 => Mount::Asset,
+        1 => Mount::Save,
+        2 => Mount::Cache,
+        other => bail!("artemis snapshot carries mount code {other}, not 0..=2"),
+    })
+}
+
+fn rect_save(rect: Rect) -> Result<[i32; 4]> {
+    Ok([
+        rect.x,
+        rect.y,
+        i32::try_from(rect.width).context("artemis snapshot rect width")?,
+        i32::try_from(rect.height).context("artemis snapshot rect height")?,
+    ])
+}
+
+fn rect_load(value: [i32; 4]) -> Result<Rect> {
+    let [x, y, width, height] = value;
+    ensure!(
+        width >= 0 && height >= 0,
+        "artemis snapshot rect {width}x{height} is negative"
+    );
+    Ok(Rect {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    })
+}
+
+fn visual_save(visual: &Visual) -> Result<snapshot::VisualSave> {
+    Ok(match visual {
+        Visual::Text(run) => snapshot::VisualSave::Text {
+            text: run.text.clone(),
+            font: run.font.clone(),
+            size_px: run.size_px,
+            bounds: rect_save(run.bounds)?,
+            color: run.color.0,
+            layout_profile: run.layout_profile.clone(),
+        },
+        Visual::Sprite(sprite) => snapshot::VisualSave::Sprite {
+            mount: mount_code(sprite.asset.mount()),
+            asset: sprite.asset.relative().to_string(),
+            bounds: rect_save(sprite.bounds)?,
+            tint: sprite.tint.0,
+        },
+    })
+}
+
+fn visual_load(saved: snapshot::VisualSave) -> Result<Visual> {
+    Ok(match saved {
+        snapshot::VisualSave::Text {
+            text,
+            font,
+            size_px,
+            bounds,
+            color,
+            layout_profile,
+        } => Visual::Text(TextRun {
+            text,
+            font,
+            size_px,
+            bounds: rect_load(bounds)?,
+            color: Color(color),
+            layout_profile,
+        }),
+        snapshot::VisualSave::Sprite {
+            mount,
+            asset,
+            bounds,
+            tint,
+        } => Visual::Sprite(Sprite {
+            asset: VfsPath::new(mount_from_code(mount)?, &asset)?,
+            bounds: rect_load(bounds)?,
+            tint: Color(tint),
+        }),
+    })
+}
+
+fn node_save(node: &VisualNode) -> Result<snapshot::NodeSave> {
+    Ok(snapshot::NodeSave {
+        z: node.z,
+        visual: visual_save(&node.visual)?,
+    })
+}
+
+fn layer_from_save(saved: snapshot::LayerSave) -> Result<Layer> {
+    let node = match saved.node {
+        Some(node) => Some(VisualNode {
+            z: node.z,
+            visual: visual_load(node.visual)?,
+        }),
+        None => None,
+    };
+    Ok(Layer {
+        handle: saved.handle,
+        z: saved.z,
+        node,
+        properties: saved.properties,
+        text: saved.text,
+    })
+}
+
+fn scene_tween_save(tween: &SceneTween) -> snapshot::SceneTweenSave {
+    snapshot::SceneTweenSave {
+        param: tween.param,
+        entire: tween.entire,
+        ease: tween.ease.to_string(),
+        diff: tween.diff,
+        time: tween.time,
+        delay: tween.delay,
+        random_delay: tween.random_delay,
+    }
+}
+
+fn scene_tween_from_save(saved: &snapshot::SceneTweenSave) -> Result<SceneTween> {
+    let mut ease = None;
+    for name in host_map::SCETWEEN_EASES {
+        if *name == saved.ease.as_str() {
+            ease = Some(*name);
+            break;
+        }
+    }
+    let ease = ease.with_context(|| {
+        format!(
+            "artemis snapshot carries scetween ease `{}`; the handler's names are {:?}",
+            saved.ease,
+            host_map::SCETWEEN_EASES
+        )
+    })?;
+    Ok(SceneTween {
+        param: saved.param,
+        entire: saved.entire,
+        ease,
+        diff: saved.diff,
+        time: saved.time,
+        delay: saved.delay,
+        random_delay: saved.random_delay,
+    })
+}
+
+fn message_transitions_save(transitions: &MessageTransitions) -> snapshot::MessageTransitionsSave {
+    snapshot::MessageTransitionsSave {
+        enter: transitions.enter.iter().map(scene_tween_save).collect(),
+        exit: transitions.exit.iter().map(scene_tween_save).collect(),
+        show: transitions.show.iter().map(scene_tween_save).collect(),
+        hide: transitions.hide.iter().map(scene_tween_save).collect(),
+    }
+}
+
+fn message_transitions_from_save(
+    saved: &snapshot::MessageTransitionsSave,
+) -> Result<MessageTransitions> {
+    Ok(MessageTransitions {
+        enter: saved
+            .enter
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+        exit: saved
+            .exit
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+        show: saved
+            .show
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+        hide: saved
+            .hide
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+    })
+}
+
+fn backlog_transitions_save(
+    transitions: &BacklogTransitions,
+) -> snapshot::BacklogTransitionsSave {
+    snapshot::BacklogTransitionsSave {
+        down_in: transitions.down_in.iter().map(scene_tween_save).collect(),
+        down_out: transitions.down_out.iter().map(scene_tween_save).collect(),
+        up_in: transitions.up_in.iter().map(scene_tween_save).collect(),
+        up_out: transitions.up_out.iter().map(scene_tween_save).collect(),
+    }
+}
+
+fn backlog_transitions_from_save(
+    saved: &snapshot::BacklogTransitionsSave,
+) -> Result<BacklogTransitions> {
+    Ok(BacklogTransitions {
+        down_in: saved
+            .down_in
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+        down_out: saved
+            .down_out
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+        up_in: saved
+            .up_in
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+        up_out: saved
+            .up_out
+            .iter()
+            .map(scene_tween_from_save)
+            .collect::<Result<Vec<_>>>()?,
+    })
 }

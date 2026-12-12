@@ -53,6 +53,7 @@ use crysirror_core::service::{buttons, InputFrame};
 use crysirror_lua::value::{FuncRef, TableRef};
 use crysirror_lua::{Host, Lua, Value};
 use crysirror_resource::Archive;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -97,7 +98,7 @@ impl ScriptSource for Pack {
 }
 
 /// One queued native tag (`e:tag` / `e:enqueueTag`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedTag {
     /// Tag name, the first element of the Lua table the framework passes.
     pub name: String,
@@ -144,7 +145,7 @@ pub enum MagicPath {
 /// Registration performs no I/O, checks no function and calls nothing: each
 /// face looks its slot up when its own native trigger fires and clears it only
 /// after a successful call (one-shot).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EventSlot {
     /// `onEnterFrame`, `+0x3970`; fired by the frame tick (`0x14f68c`).
     EnterFrame,
@@ -912,6 +913,115 @@ impl Bindings {
     pub fn enqueue_named(&mut self, name: String, attrs: Vec<(String, Option<Vec<u8>>)>) {
         self.queue.push_back(QueuedTag { name, attrs });
     }
+
+    /// The binding state a session snapshot carries.
+    ///
+    /// The Lua heap stays out of it: the tag-filter table, the event/log filter
+    /// functions and the `e` userdata are references into the running VM, and a
+    /// restore keeps that VM. Host facts (the step's `InputFrame`, the previous
+    /// button mask, the sampled clock) are not state: the next step supplies
+    /// them.
+    pub fn save_state(&self) -> BindingsSave {
+        BindingsSave {
+            variables: self
+                .variables
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect(),
+            magic_paths: self.magic_paths.clone(),
+            surfaces: self.surfaces.iter().cloned().collect(),
+            event_handlers: self
+                .event_handlers
+                .iter()
+                .map(|(slot, name)| (*slot, name.clone()))
+                .collect(),
+            key_overrides: self
+                .key_overrides
+                .iter()
+                .map(|(key, word)| (*key, *word))
+                .collect(),
+            script_status: self.script_status,
+            script_status_previous: self.script_status_previous,
+            multi_touch: self.multi_touch,
+            flick_sensitivity: self.flick_sensitivity,
+            touch_hold: self.touch_hold,
+            global_capture: self.global_capture,
+            queue: self.queue.iter().cloned().collect(),
+            rng_state: self.rng.state.to_vec(),
+            rng_index: self.rng.index as u64,
+        }
+    }
+
+    /// Validates and commits one snapshot state.
+    ///
+    /// Validation happens before the first assignment, so a malformed state
+    /// leaves the binding store untouched.
+    pub fn restore_state(&mut self, save: BindingsSave) -> Result<()> {
+        ensure!(
+            save.rng_state.len() == self.rng.state.len(),
+            "binding snapshot carries {} MT19937 words, the generator has {}",
+            save.rng_state.len(),
+            self.rng.state.len()
+        );
+        ensure!(
+            (save.rng_index as usize) <= self.rng.state.len(),
+            "binding snapshot MT19937 index {} is outside 0..={}",
+            save.rng_index,
+            self.rng.state.len()
+        );
+        let mut rng = Mt19937 {
+            state: [0u32; 624],
+            index: save.rng_index as usize,
+        };
+        rng.state.copy_from_slice(&save.rng_state);
+        self.variables = save.variables.into_iter().collect();
+        self.magic_paths = save.magic_paths;
+        self.surfaces = save.surfaces.into_iter().collect();
+        self.event_handlers = save.event_handlers.into_iter().collect();
+        self.key_overrides = save.key_overrides.into_iter().collect();
+        self.script_status = save.script_status;
+        self.script_status_previous = save.script_status_previous;
+        self.multi_touch = save.multi_touch;
+        self.flick_sensitivity = save.flick_sensitivity;
+        self.touch_hold = save.touch_hold;
+        self.global_capture = save.global_capture;
+        self.queue = save.queue.into();
+        self.rng = rng;
+        Ok(())
+    }
+
+    /// Whether a host request the machine has not applied is still waiting.
+    ///
+    /// `e:setScriptStack` and `e:debugSkip` select machine cells and are
+    /// drained inside the same step; a snapshot taken between the Lua call and
+    /// the drain would have to name a request it cannot carry.
+    pub fn has_pending_host_request(&self) -> bool {
+        self.pending_stack_set.is_some() || self.pending_debug_skip.is_some()
+    }
+}
+
+/// The serializable part of [`Bindings`], one field per durable cell.
+///
+/// `released` (the previous step's button mask), `input`, `now`, `frame` and
+/// `canvas` are not here: the first three are host facts of one step, and the
+/// canvas is part of the validated start-up contract the session carries.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingsSave {
+    pub variables: Vec<(String, Vec<u8>)>,
+    pub magic_paths: BTreeMap<String, String>,
+    pub surfaces: Vec<String>,
+    pub event_handlers: Vec<(EventSlot, String)>,
+    pub key_overrides: Vec<(i64, i32)>,
+    pub script_status: i64,
+    pub script_status_previous: i64,
+    pub multi_touch: bool,
+    pub flick_sensitivity: u32,
+    pub touch_hold: bool,
+    pub global_capture: bool,
+    pub queue: Vec<QueuedTag>,
+    pub rng_state: Vec<u32>,
+    pub rng_index: u64,
 }
 
 impl Host for Bindings {

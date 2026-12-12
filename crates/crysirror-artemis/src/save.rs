@@ -27,9 +27,12 @@
 //!   than guessed at.
 //! * the eight frame words are persisted opaquely: their meaning (a block or
 //!   command cursor series per frame) is not established. The reader keeps
-//!   them verbatim so a retail `saveg.dat` round-trips its section; the
-//!   writer emits `u32 0` frames (an empty section) because the adapter does
-//!   not model the native cursor shape (`SATD-artemis-native-save`).
+//!   them verbatim and [`encode_full`] writes a caller-supplied section
+//!   verbatim, so a retail `saveg.dat` round-trips its section; the adapter's
+//!   own `save` writes `u32 0` frames (an empty section) because it does not
+//!   model the native cursor shape, and it never fabricates words it cannot
+//!   source. The trailing bytes are handled the same way: [`parse`] reports
+//!   them and [`encode_full`] writes them back unchanged.
 //!
 //! Record values are raw bytes, not text: the framework stores Pluto streams
 //! (`g.script` is 60,365 B in the sample) through `var` tags, so any lossy
@@ -121,26 +124,61 @@ pub struct Frame {
     pub words: [u32; 8],
 }
 
-/// Encodes the record section into one `BOW?` container.
+/// Encodes one `BOW?` container, including the sections a retail file carries.
 ///
-/// `records` must already be in the order they are written; the caller takes
-/// them from a sorted map, so the file is deterministic. The payload carries
-/// the two established layouts: a `Global` container leads with a
-/// script-position section (written as `u32 0` frames — the adapter persists
-/// no native frame cursors, `SATD-artemis-native-save`), every other container
-/// starts with the record section. No tail is written; the retail tails are
-/// not established.
-pub fn encode(container: Container, records: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+/// `frames` is the script-position section: only a `Global` (`BOWG`) payload
+/// carries one, and a `Slot`/`System` caller must pass an empty slice because
+/// those payloads start with the record section. `trailing` is written after
+/// the record section unchanged, which is what makes a parsed retail
+/// `saveg.dat` (32 tail bytes) and `system.dat` (24 tail bytes) round-trip
+/// through [`parse`] without losing what the reader reported. Neither argument
+/// is interpreted here: the eight frame words and the tail bytes are the
+/// native's, and a caller that has no established value passes an empty
+/// section instead of inventing one.
+pub fn encode_full(
+    container: Container,
+    frames: &[Frame],
+    records: &[(String, Vec<u8>)],
+    trailing: &[u8],
+) -> Result<Vec<u8>> {
+    if container != Container::Global {
+        ensure!(
+            frames.is_empty(),
+            "save: only a `{GLOBAL_FILE}` (`BOWG`) payload leads with the script-position \
+             section; a `{container:?}` payload starts with the record section"
+        );
+    }
     let mut payload = Vec::with_capacity(
-        4 + records
+        4 + frames
             .iter()
-            .map(|(name, value)| 8 + name.len() + value.len())
-            .sum::<usize>(),
+            .map(|frame| 4 + frame.name.len() + 32)
+            .sum::<usize>()
+            + records
+                .iter()
+                .map(|(name, value)| 8 + name.len() + value.len())
+                .sum::<usize>()
+            + trailing.len(),
     );
     if container == Container::Global {
-        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(
+            &u32::try_from(frames.len())
+                .context("save frame count")?
+                .to_le_bytes(),
+        );
+        for frame in frames {
+            payload.extend_from_slice(
+                &u32::try_from(frame.name.len())
+                    .context("save frame name length")?
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(frame.name.as_bytes());
+            for word in frame.words {
+                payload.extend_from_slice(&word.to_le_bytes());
+            }
+        }
     }
     encode_records(&mut payload, records)?;
+    payload.extend_from_slice(trailing);
     let mut encoder = ZlibEncoder::new(Vec::new(), flate2::Compression::default());
     encoder.write_all(&payload).context("save zlib stream")?;
     let compressed = encoder.finish().context("save zlib stream")?;
@@ -155,6 +193,18 @@ pub fn encode(container: Container, records: &[(String, Vec<u8>)]) -> Result<Vec
     );
     out.extend_from_slice(&compressed);
     Ok(out)
+}
+
+/// Encodes the record section into one `BOW?` container.
+///
+/// `records` must already be in the order they are written; the caller takes
+/// them from a sorted map, so the file is deterministic. The payload carries
+/// the two established layouts: a `Global` container leads with a
+/// script-position section (written as `u32 0` frames — the adapter persists
+/// no native frame cursors), every other container starts with the record
+/// section. No tail is written; the retail tails are not established.
+pub fn encode(container: Container, records: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+    encode_full(container, &[], records, &[])
 }
 
 fn encode_records(payload: &mut Vec<u8>, records: &[(String, Vec<u8>)]) -> Result<()> {
@@ -403,6 +453,46 @@ mod tests {
         );
         assert_eq!(parsed.records, vec![("g.script".to_string(), b"payload".to_vec())]);
         assert_eq!(parsed.trailing.len(), 32);
+    }
+
+    #[test]
+    fn encode_full_roundtrips_a_retail_section_and_tail() {
+        // The retail `saveg.dat` shape: one frame with the eight words the
+        // shipped file carries, three records and the 32-byte tail. The model
+        // survives parse -> encode_full -> parse unchanged; only the zlib
+        // stream bytes differ because the native compressor settings are not
+        // established.
+        let frames = vec![Frame {
+            name: "system/first.iet".to_string(),
+            words: [7, 6, 5, 4, 3, 2, 1, 0],
+        }];
+        let records = vec![("g.script".to_string(), b"payload".to_vec())];
+        let trailing = vec![0xaa; 32];
+        let bytes =
+            encode_full(Container::Global, &frames, &records, &trailing).expect("encode_full");
+        let parsed = parse(&bytes).expect("parse");
+        assert_eq!(parsed.frames, frames, "the frame section was not preserved");
+        assert_eq!(parsed.records, records);
+        assert_eq!(parsed.trailing, trailing, "the tail was not preserved");
+        let again = encode_full(parsed.container, &parsed.frames, &parsed.records, &parsed.trailing)
+            .expect("re-encode the parsed model");
+        assert_eq!(parse(&again).expect("parse again"), parsed);
+    }
+
+    #[test]
+    fn only_the_global_container_carries_the_frame_section() {
+        let frame = Frame {
+            name: "system/first.iet".to_string(),
+            words: [0; 8],
+        };
+        for container in [Container::Slot, Container::System] {
+            let error = encode_full(container, std::slice::from_ref(&frame), &[], &[])
+                .expect_err("a non-global payload must refuse a frame section");
+            assert!(
+                error.to_string().contains("script-position"),
+                "the refusal does not name the section: {error}"
+            );
+        }
     }
 
     #[test]
