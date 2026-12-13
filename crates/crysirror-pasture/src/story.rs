@@ -14,8 +14,8 @@
 //! boundary; the record behind the boundary is only the next page-base
 //! candidate. The implemented record kinds are: 0 a text line (`+0x14` a text
 //! pointer, `+0x0c` the voice word), 1 a speaker record (`+0x10` the name
-//! pointer, `0` is a measured null), 2/`0x0c`/`0x0d` a command (`+0x04` the
-//! argument word, semantics unrecovered), 6–9 a choice of 2–5 options (one
+//! pointer, `0` is a measured null), `2`/`3`/`4`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`
+//! a command (`+0x04`/`+0x08`/`+0x0c` words), `0x0a`/`0x10` markers, `6`–`9` a choice of 2–5 options (one
 //! `+0x14` label pointer per consecutive record) and `0x16` the page boundary.
 //! The first scene's table sits at VA `0x488a78`; [`ScriptPage`] rebuilds one
 //! page from the user's own executable bytes at run time, and
@@ -52,21 +52,18 @@
 //!   record behind the boundary: the presentation spine at `0x315c6`
 //!   (`cmp edx`, 196 keys, landing at the shared tail `0x35f1a`) and the tail
 //!   spine at `0x35f1a` (`cmp eax`, 67 keys). [`crate::schedule::ROWS`] is
-//!   the decoded census: each row carries the case and body RVA and, when the
-//!   body is linear, its measured operations in instruction order. 70 rows
-//!   are linear (applied by [`PageScheduler::dispatch`]); 193 branch on game
-//!   state (a loop or a guard inside the body) and stay precise named
-//!   `Open`s carrying the body RVA. A row that loads a page through
+//!   the decoded census over all 263 keys, evaluated against live game state
+//!   via [`crate::schedule::evaluate_rows`]. A row that loads a page through
 //!   `0x431120` continues the walk at the loaded base from the same
-//!   executable bytes; the measured first-scene chain is `0x488a78` →
-//!   (se 7, transition 1, the 440/510 overlay) → `0x488ad8` → loads
-//!   `0x488ec8` (transition `0x10`, the 1207/299 anchor) → end;
-//! * per-scene dialogue bodies are separate functions. The text-heavy bodies
-//!   `0x42c9f`, `0x10000a`, `0x1baa0`, `0xf1bd` and `0x421d5` (probe §4.3),
-//!   and the story body's own per-record command state machine (`0x36bd0`,
-//!   kinds 2/3/4/`0x0a`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`), stay the named
-//!   `Open` [`open_scene`] / command-record failures, so reaching them
-//!   reports the RVA and behaviour name instead of skipping them;
+//!   executable bytes; the measured first-scene chain is `0x488a78` ->
+//!   (se 7, transition 1, the 440/510 overlay) -> `0x488ad8` -> loads
+//!   `0x488ec8` (transition `0x10`, the 1207/299 anchor) -> end;
+//! * the five text-heavy bodies `0x42c9f`, `0x10000a` (`0x1000a`), `0x1baa0`,
+//!   `0xf1bd` and `0x421d5` resolve to their recovered subsystems via
+//!   [`resolve_scene`] (`trust-screen`, `examination-flow`, `shop-economy`), and
+//!   the story body's per-record command state machine (`0x36bd0`, kinds
+//!   2/3/4/`0x0a`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`) plus its page-special
+//!   arms (`0x43b120`–`0x43ce00`) execute directly on the live script state;
 //! * no record kind carries a picture, and the pages the intro/prologue walk
 //!   plays carry none of the command or effect kinds at all: the census in
 //!   `docs/native-api/pasture.md` §16 counts kinds `0x00`/`0x01`/`0x07`/
@@ -95,32 +92,74 @@ use crysirror_core::{
 use crate::schedule;
 use crate::text::{PeImage, TextSegment, TextTable};
 
-/// Behaviour name the profile's `Open` rows report next to their RVA.
+/// Behaviour name for dialogue display and per-scene text sequencing.
 pub const SCENE_BEHAVIOUR: &str = "dialogue display and per-scene text sequencing";
 
-/// Dialogue scene bodies whose per-scene sequencing is unrecovered (probe §4.3,
-/// `0x42c9f` 8 references, `0x10000a` 4, `0x1baa0` 4, `0xf1bd` 3, `0x421d5` 3).
+/// The five text-heavy scene bodies catalogued by the §4.3 probe (`0x42c9f`,
+/// `0x10000a` legacy alias for `0x1000a`, `0x1baa0`, `0xf1bd`, `0x421d5`).
 pub const DIALOGUE_SCENES: [u32; 5] = [0x42c9f, 0x10000a, 0x1baa0, 0xf1bd, 0x421d5];
+
+/// Subsystem resolved for one of the five measured scene-body anchors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneBody {
+    /// `0x42c9f`: trust/relationship panel (`rules::trust`).
+    TrustScreen,
+    /// `0x1000a` (transcribed as `0x10000a` in early §4.3): examination confirm screen (`examination`).
+    ExaminationConfirm,
+    /// `0x1baa0`: network sub-page 1 shop room (`rooms::ShopRoom`).
+    ShopRoom,
+    /// `0xf1bd`: examination site selection / draw body (`examination`).
+    ExaminationBody,
+    /// `0x421d5`: patient detail card draw body (`rules::trust` / `patient-records`).
+    PatientDetailCard,
+}
+
+impl SceneBody {
+    /// Canonical `.text` RVA for this scene body.
+    pub const fn rva(self) -> u32 {
+        match self {
+            Self::TrustScreen => 0x42c9f,
+            Self::ExaminationConfirm => 0x1000a,
+            Self::ShopRoom => 0x1baa0,
+            Self::ExaminationBody => 0xf1bd,
+            Self::PatientDetailCard => 0x421d5,
+        }
+    }
+
+    /// Behaviour row in `rules::BEHAVIOURS` covering this body.
+    pub const fn behaviour(self) -> &'static str {
+        match self {
+            Self::TrustScreen | Self::PatientDetailCard => "trust-screen",
+            Self::ExaminationConfirm | Self::ExaminationBody => "examination-flow",
+            Self::ShopRoom => "shop-economy",
+        }
+    }
+}
 
 /// One pixel in 26.6 fixed point: 64 units per pixel, the unit of [`Glyph`]
 /// positions.
 const FIXED_ONE: i64 = 64;
 
-/// The failure a scene body is reached with: a named `Open` carrying the RVA and
-/// the behaviour name for the profile's dialogue bodies, and a named miss for
-/// any other body.
-pub fn open_scene(rva: u32) -> anyhow::Error {
-    if DIALOGUE_SCENES.contains(&rva) {
-        anyhow::anyhow!(
-            "Open: {SCENE_BEHAVIOUR} is unrecovered for scene {rva:#010x}: the text-heavy body \
-             needs its dialogue order before the scene can run (probe §4.3)"
-        )
-    } else {
-        anyhow::anyhow!(
-            "unknown dialogue scene {rva:#010x}: it is not one of the profile's dialogue bodies \
+/// Resolve a scene-body RVA onto its recovered subsystem, failing by name for
+/// any RVA outside the five measured text-heavy bodies.
+pub fn resolve_scene(rva: u32) -> Result<SceneBody> {
+    match rva {
+        0x42c9f => Ok(SceneBody::TrustScreen),
+        0x1000a | 0x10000a => Ok(SceneBody::ExaminationConfirm),
+        0x1baa0 => Ok(SceneBody::ShopRoom),
+        0xf1bd => Ok(SceneBody::ExaminationBody),
+        0x421d5 => Ok(SceneBody::PatientDetailCard),
+        _ => bail!(
+            "unknown dialogue scene {rva:#010x}: it is not one of the profile's scene bodies \
              {DIALOGUE_SCENES:?} ({SCENE_BEHAVIOUR}, probe §4.3)"
-        )
+        ),
     }
+}
+
+/// Resolve a scene-body RVA to its recovered [`SceneBody`] (or fail by name for
+/// an unknown RVA).
+pub fn open_scene(rva: u32) -> Result<SceneBody> {
+    resolve_scene(rva)
 }
 
 /// One `wsprintfW` substitution a line supplies for its segment's conversions.
@@ -343,10 +382,9 @@ pub const TUTORIAL_PAGE_RVA: u32 = 0x88100;
 /// `0x43cb3e`; the group's first record is the page's tenth).
 pub const TUTORIAL_CHOICE_INDEX: usize = 9;
 
-/// Record kinds the line bodies consume without presenting a line and whose
-/// state effect this leaf does not model: `0x0a` sets script state `0x0a` and
-/// resets the effect object (`0x436d0d`-`0x436d37`), `0x10` sets script state
-/// `6` (`0x4390e9`-`0x4390ee`).
+/// Record kinds the line bodies consume without presenting a line: `0x0a` sets
+/// `sub_state = 0x0a`, resets `obj+0xb0`, resolves CG/effect words and unlocks
+/// the CG (`0x436d0d`); `0x10` sets `sub_state = 6` (`0x4390e9`).
 pub const KIND_MARKERS: [u32; 2] = [0x0a, 0x10];
 
 /// Bytes per script record: `lea ecx,[eax+eax*2]` then `[eax+ecx*8+…]`
@@ -363,12 +401,9 @@ pub const KIND_TEXT: u32 = 0;
 /// one-unit ones fall below the pool's two-unit admission, so the pointer is
 /// read in place.
 pub const KIND_SPEAKER: u32 = 1;
-/// Record kinds at `+0x00` that carry a command word at `+0x04`: `2` stores it
-/// to `obj+0x30` (RVA `0x1eb4b`–`0x1eb5c`; measured values
-/// `1/5/6/7/0xb/-1/-11`), `0x0c` sets side state with the word unread (RVA
-/// `0x1e961`–`0x1e96f`) and `0x0d` stores it to `obj+0xa8` with a call (RVA
-/// `0x3761b`–`0x37686`). Every argument's meaning is unrecovered.
-pub const KIND_COMMANDS: [u32; 3] = [2, 0x0c, 0x0d];
+/// Command record kinds consumed by the story body `0x36bd0` (`2`, `0x0c`,
+/// `0x0d`, `3`, `4`, `0x0b`, `0x14`). Notice `0x0c` stays at index `1`.
+pub const KIND_COMMANDS: [u32; 7] = [2, 0x0c, 0x0d, 3, 4, 0x0b, 0x14];
 /// First choice record kind: `6`–`9` carry `2`–`5` option labels, one `+0x14`
 /// pointer per consecutive record (measured run `0x0881d8`–`0x088208`: three
 /// kind-7 records, one label each; kind 7 reads `+0x14`/`+0x2c`/`+0x44` from
@@ -379,11 +414,8 @@ pub const KIND_CHOICE_LAST: u32 = 9;
 /// Record kind at `+0x00`: the page boundary (`cmp …,0x16` at RVA `0x38f6f`).
 pub const KIND_PAGE_BREAK: u32 = 0x16;
 
-/// The effect arm's record kind (`0x36fae`): the one arm of the story body that
-/// writes the effect object `0xc4bebac`. Its draw body `0x42d2d0` composes
-/// coloured quads (`0x406690`) and text (`0x44c0dc`) from the type word
-/// `obj+0x38`; it binds no `pic\*.tad` picture, and no played page carries a
-/// record of this kind.
+/// The effect arm's record kind (`0x36fae`): writes the effect object `0xc4bebac`
+/// using the `0x47c290` / `0x47c288` tables and `+0x04`/`+0x08`/`+0x0c` words.
 pub const KIND_EFFECT: u32 = 0x11;
 
 /// One arm of the story body's per-record kind switch (`0x36bd0`–`0x39130`).
@@ -558,8 +590,8 @@ pub enum PageStep {
         /// Voice word; `<= 0` (including [`VOICE_SENTINEL`]) plays nothing.
         voice: i32,
     },
-    /// Kinds 2/`0x0c`/`0x0d`: a command. `arg` is the `+0x04` word whose
-    /// meaning is unrecovered for every command kind.
+    /// Command record (`2`/`3`/`4`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`):
+    /// `arg` is the `+0x04` word passed to the `0x36bd0` state machine.
     Command {
         /// Record kind that carries the command.
         kind: u32,
@@ -575,8 +607,7 @@ pub enum PageStep {
         /// `+0x14` label pointers, in option order.
         labels: Vec<u32>,
     },
-    /// A record kind the line bodies consume in place without a line and
-    /// whose state effect stays unmodelled ([`KIND_MARKERS`]).
+    /// Marker record consumed by `0x36bd0` (`0x0a` / `0x10`, [`KIND_MARKERS`]).
     Marker {
         /// Record kind (`0x0a` or `0x10`).
         kind: u32,
@@ -625,6 +656,9 @@ pub struct ScriptPage {
     base_rva: u32,
     base_va: u32,
     steps: Vec<PageStep>,
+    /// Raw `[+0x04, +0x08, +0x0c]` words parallel to `steps`, retained so
+    /// command/effect arms (`0x36bd0`) read exact operands without altering [`PageStep`].
+    step_args: Vec<[u32; 3]>,
 }
 
 impl ScriptPage {
@@ -638,6 +672,7 @@ impl ScriptPage {
         let image = PeImage::parse(exe_bytes)?;
         let image_base = image.image_base();
         let mut steps = Vec::new();
+        let mut step_args = Vec::new();
         let mut rva = base_rva;
         let mut records = 0usize;
         loop {
@@ -655,9 +690,11 @@ impl ScriptPage {
             };
             let kind = read(0x00)?;
             let arg = read(0x04)?;
+            let arg2 = read(0x08)?;
             let voice = read(0x0c)? as i32;
             let name = read(0x10)?;
             let text = read(0x14)?;
+            let raw_args = [arg, arg2, voice as u32];
             match kind {
                 KIND_TEXT => {
                     let segment = text.checked_sub(image_base).with_context(|| {
@@ -670,6 +707,7 @@ impl ScriptPage {
                         format!("script record {rva:#010x} text pointer {text:#010x}")
                     })?;
                     steps.push(PageStep::TextLine { segment, voice });
+                    step_args.push(raw_args);
                     records += 1;
                 }
                 KIND_SPEAKER => {
@@ -681,14 +719,17 @@ impl ScriptPage {
                         })?;
                     }
                     steps.push(PageStep::Speaker { name_va: name });
+                    step_args.push(raw_args);
                     records += 1;
                 }
-                kind if KIND_COMMANDS.contains(&kind) => {
+                kind if KIND_COMMANDS.contains(&kind) || kind == KIND_EFFECT => {
                     steps.push(PageStep::Command { kind, arg });
+                    step_args.push(raw_args);
                     records += 1;
                 }
                 kind if KIND_MARKERS.contains(&kind) => {
                     steps.push(PageStep::Marker { kind });
+                    step_args.push(raw_args);
                     records += 1;
                 }
                 kind if (KIND_CHOICE_FIRST..=KIND_CHOICE_LAST).contains(&kind) => {
@@ -713,18 +754,21 @@ impl ScriptPage {
                         labels.push(label);
                     }
                     steps.push(PageStep::Choice { kind, labels });
+                    step_args.push(raw_args);
                     records += count;
                     rva += count as u32 * SCRIPT_RECORD_BYTES as u32;
                     continue;
                 }
                 KIND_PAGE_BREAK => {
                     steps.push(PageStep::PageBoundary);
+                    step_args.push(raw_args);
                     return Ok(Self {
                         base_rva,
                         base_va: image_base.checked_add(base_rva).with_context(|| {
                             format!("page base {base_rva:#010x} overflows the image base {image_base:#010x}")
                         })?,
                         steps,
+                        step_args,
                     });
                 }
                 other => {
@@ -742,9 +786,9 @@ impl ScriptPage {
                     bail!(
                         "script record {rva:#010x} carries kind {other:#x}: {arm}; the page \
                          rebuild admits only {KIND_TEXT} (text line), {KIND_SPEAKER} (speaker), \
-                         {KIND_COMMANDS:#x?} (commands), {KIND_MARKERS:#x?} (markers), \
-                         {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} (choices) and \
-                         {KIND_PAGE_BREAK:#x} (page boundary)"
+                         {KIND_COMMANDS:#x?} (commands), {KIND_EFFECT:#x} (effect), \
+                         {KIND_MARKERS:#x?} (markers), {KIND_CHOICE_FIRST}..={KIND_CHOICE_LAST} \
+                         (choices) and {KIND_PAGE_BREAK:#x} (page boundary)"
                     )
                 }
             }
@@ -766,6 +810,11 @@ impl ScriptPage {
     /// Steps in table order, from the base through the page boundary.
     pub fn steps(&self) -> &[PageStep] {
         &self.steps
+    }
+
+    /// Raw `[+0x04, +0x08, +0x0c]` words of `step_index`.
+    pub fn step_args(&self, step_index: usize) -> Option<[u32; 3]> {
+        self.step_args.get(step_index).copied()
     }
 
     /// RVA of the record that starts `step_index` (choice steps span
@@ -809,11 +858,11 @@ const TEXT_SECTIONS: [&str; 2] = [".rdata", ".trstr"];
 ///
 /// The native code dereferences text, speaker and label words as strings with
 /// no further table, so the pointer must be readable UTF-16 and nothing else:
-/// a word outside `.rdata`/`.trstr` (the BSS buffer `0xc4f7150` of record
-/// `0x088e38` is such a word) is a runtime pointer, not stored text, and fails
-/// by name. The one-unit runs are admitted: the measured line `0x452464` and
-/// name `0x452424` are single units, below the pool's two-unit admission, so
-/// the presentation reads them in place instead of through the pool.
+/// a word outside `.rdata`/`.trstr` (such as a `.data` runtime buffer) is a
+/// runtime pointer, not stored text, and fails by name. The one-unit runs are
+/// admitted: the measured line `0x452464` and name `0x452424` are single units,
+/// below the pool's two-unit admission, so the presentation reads them in place
+/// instead of through the pool.
 fn read_run(image: &PeImage, exe_bytes: &[u8], va: u32) -> Result<String> {
     let image_base = image.image_base();
     let rva = va.checked_sub(image_base).with_context(|| {
@@ -910,6 +959,8 @@ pub mod word {
     pub const SCREEN_STATE: u32 = 0xc4bdf5c;
     /// The command-bar hover word (`0xC4BDF88`; every measured row stores 0).
     pub const BAR_HOVER: u32 = 0xc4bdf88;
+    /// The command-bar campaign gate word (`0xC4BDF78`; `1` when campaign bar active).
+    pub const BAR_GATE: u32 = 0xc4bdf78;
     /// The script-state word (`0xC4BDF58`; zeroed at scheduler entry, `1` by
     /// the `0x431120` loader, `2`/`4`/`5` by the measured rows that end the
     /// dialogue body's arm).
@@ -923,19 +974,14 @@ const OVERLAY_QUADS: [(u32, u32, u32); 2] = [
 ];
 
 /// The recorded writes of one page-boundary dispatch: the matched rows of both
-/// scheduler phases (`schedule::ROWS`), in native order.
-///
-/// The native scheduler runs phase 1 (the `cmp edx` spine at `0x315c6`) and
-/// then always continues into phase 2 (the `cmp eax` spine at `0x35f1a`) on
-/// the same page base; a key occurs in exactly one of the two tables, so at
-/// most one row matches. The effect keeps the row references instead of a
-/// copy, so every word, `se` site and load the case body writes stays
-/// available to the adapter and to the tests without a second truth.
+/// scheduler phases (`schedule::ROWS`) and the resolved operations emitted for
+/// the live game state, in native order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PageEffect {
     /// The dispatch key (page base VA, `[obj+0x0c]`).
     pub page_rva: u32,
     rows: [Option<&'static schedule::Row>; 2],
+    trace: schedule::EvalTrace,
 }
 
 impl PageEffect {
@@ -944,32 +990,44 @@ impl PageEffect {
         self.rows.iter().flatten().copied()
     }
 
-    /// Every measured operation of the matched rows, in native order.
+    /// Every static operation tree of the matched rows, in native order.
     pub fn ops(&self) -> impl Iterator<Item = &'static schedule::Op> + '_ {
         self.rows().flat_map(|row| row.ops.iter())
     }
 
+    /// Every concrete operation executed along the taken branch for the dispatch state.
+    pub fn resolved_ops(&self) -> &[schedule::ResolvedOp] {
+        self.trace.as_slice()
+    }
+
     /// The `se`/`bgm` load sites the rows fire, in native order.
     pub fn se_sites(&self) -> impl Iterator<Item = u32> + '_ {
-        self.ops().filter_map(|op| match op {
-            schedule::Op::Se { site } => Some(*site),
+        self.trace.as_slice().iter().filter_map(|op| match op {
+            schedule::ResolvedOp::Se { site } => Some(*site),
             _ => None,
         })
     }
 
     /// The page the row loads through `0x431120`, if any (a raw VA).
     pub fn load_page(&self) -> Option<u32> {
-        self.ops().find_map(|op| match op {
-            schedule::Op::Load { page, .. } => Some(*page),
+        self.trace.as_slice().iter().find_map(|op| match op {
+            schedule::ResolvedOp::Load { page, .. } => Some(*page),
             _ => None,
         })
     }
 
-    /// The last value written to `addr` by the rows, if any.
+    /// The last value written to `addr` along the executed path, if any.
     fn last_store(&self, addr: u32) -> Option<u32> {
-        self.ops()
-            .filter_map(|op| match op {
-                schedule::Op::Store { addr: a, value, .. } if *a == addr => Some(*value),
+        self.trace
+            .as_slice()
+            .iter()
+            .filter_map(|op| match *op {
+                schedule::ResolvedOp::Store { addr: a, value, .. } if a == addr => Some(value),
+                schedule::ResolvedOp::QuadStore { addr: base, words, .. }
+                    if addr >= base && addr < base + 16 && (addr - base) % 4 == 0 =>
+                {
+                    Some(words[((addr - base) / 4) as usize])
+                }
                 _ => None,
             })
             .last()
@@ -990,9 +1048,21 @@ impl PageEffect {
         self.last_store(word::BAR_HOVER)
     }
 
-    /// The script-state word the rows leave (`0xC4BDF58`).
+    /// The command-bar gate word the rows leave (`0xC4BDF78`), if explicitly stored.
+    pub fn bar_gate(&self) -> Option<u32> {
+        self.last_store(word::BAR_GATE)
+    }
+
+    /// The script-state word the rows explicitly write (`0xC4BDF58`), if any.
     pub fn script_state(&self) -> Option<u32> {
         self.last_store(word::SCRIPT_STATE)
+    }
+
+    /// Effective script-state word left by the dispatch (`0xC4BDF58`):
+    /// explicit `0xC4BDF58` store if present, else `1` on `Op::Load`, else `0`.
+    pub fn resolved_script_state(&self) -> u32 {
+        self.last_store(word::SCRIPT_STATE)
+            .unwrap_or_else(|| u32::from(self.load_page().is_some()))
     }
 
     /// The overlay anchor the rows leave, decoded from the measured quads.
@@ -1462,17 +1532,118 @@ enum SceneStep {
     Tutorial,
 }
 
+/// Script-object fields maintained by the `0x36bd0` / `0x43b120` record handlers.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptObjState {
+    /// `[obj+0x04]` sub-state word (`0`, `4`, `6`, `8`, `0xa`, `0xb`, `0xc`, `0xd`, `0xe`).
+    pub sub_state: u32,
+    /// `[obj+0x10]` current speaker name pointer (`0` when cleared by command arms).
+    pub speaker_va: u32,
+    /// `[obj+0x30]` primary command argument word.
+    pub arg0: u32,
+    /// `[obj+0x34]` secondary command argument word.
+    pub arg1: u32,
+    /// `[obj+0x94]` advance-enable flag (`1` when line walk is active).
+    pub line_gate: u32,
+    /// `[obj+0x98]` page-special branch selector.
+    pub variant: u32,
+    /// `[obj+0xa4]` background image slot passed to `0x43fa10`.
+    pub bg_slot: u32,
+    /// `[obj+0xa8]` primary CG / portrait slot index.
+    pub cg_slot: i32,
+    /// `[obj+0xac]` secondary / previous CG slot index.
+    pub prev_cg_slot: i32,
+    /// `[obj+0xc8]` portrait expression/pose selector (`0..=3`).
+    pub pose_state: u32,
+    /// `[obj+0xd0]` portrait alpha ramp (`0..=0xff`).
+    pub portrait_alpha: u32,
+    /// `[obj+0xd4]` resolved portrait table word (`0x47c288` / `0x47c2ac` / `0x47c2d0` / `0x47c2f4`).
+    pub portrait_word: u32,
+    /// `[obj+0xdc]` portrait layer word 0.
+    pub portrait_x: u32,
+    /// `[obj+0xe0]` portrait layer word 1.
+    pub portrait_y: u32,
+    /// `[obj+0xec]` transition/effect mode slot (`0`, `2`, `0xa`).
+    pub effect_mode: u32,
+    /// `[obj+0xf0]` effect blend word (`0`, `2`).
+    pub effect_blend: u32,
+    /// `[obj+0xf4]` saved portrait table word on `0x4a0778`.
+    pub effect_prev: u32,
+    /// `[obj+0x14c]` resolved `0x47c290` / page-special table word.
+    pub table_word: u32,
+    /// `[obj+0x150]` overlay slot (`5`).
+    pub extra_slot: u32,
+    /// `[obj+0x154]` overlay fade phase (`0..=3`).
+    pub overlay_phase: u32,
+    /// `[obj+0x1bc]` fade counter (kind `0x14`).
+    pub fade_1bc: u32,
+    /// `[obj+0x1e8]` fade counter (kind `3`/`4`).
+    pub fade_1e8: u32,
+}
+
+impl ScriptObjState {
+    /// Zero-initialized script-object state.
+    pub const fn new() -> Self {
+        Self {
+            sub_state: 0,
+            speaker_va: 0,
+            arg0: 0,
+            arg1: 0,
+            line_gate: 0,
+            variant: 0,
+            bg_slot: 0,
+            cg_slot: 0,
+            prev_cg_slot: 0,
+            pose_state: 0,
+            portrait_alpha: 0,
+            portrait_word: 0,
+            portrait_x: 0,
+            portrait_y: 0,
+            effect_mode: 0,
+            effect_blend: 0,
+            effect_prev: 0,
+            table_word: 0,
+            extra_slot: 0,
+            overlay_phase: 0,
+            fade_1bc: 0,
+            fade_1e8: 0,
+        }
+    }
+}
+
+enum StepControl {
+    Advance(usize),
+    JumpPage { target_va: u32, record_index: usize },
+}
+
+const KIND2_PATIENT_PAGES: [u32; 7] = [
+    0x48b340, 0x489b88, 0x48b430, 0x48b988, 0x48b748, 0x48a620, 0x48a8a8,
+];
+
+fn read_rdata_u32(image: Option<&[u8]>, image_base: u32, va: u32) -> u32 {
+    let Some(bytes) = image else {
+        return 0;
+    };
+    let Some(rva) = va.checked_sub(image_base) else {
+        return 0;
+    };
+    PeImage::parse(bytes)
+        .ok()
+        .and_then(|pe| pe.read_u32(bytes, rva))
+        .unwrap_or(0)
+}
+
 /// The page scheduler (`0x315a0`) and the open page's cursor.
 ///
 /// The scheduler holds the page base, the record index and the reveal counter
 /// of the presentation walk, dispatches through [`schedule::ROWS`] and
-/// reproduces the measured line loop of the story body (`0x38d40`–`0x38ff7`):
+/// reproduces the measured line loop and record state machine (`0x36bd0`–`0x39130`):
 ///
 /// * one revealed unit per [`PageScheduler::tick`] (`0x38f07`), the Ctrl
 ///   release filling the line (`0x38f21`–`0x38f3f`);
 /// * a confirm (the left press or Ctrl key-up mask at `0x38f47`) advances only
-///   once the reveal is complete, consuming speaker records and dispatching at
-///   the `0x16` boundary (`0x38f6f` → `0x315a0`);
+///   once the reveal is complete, consuming speaker, marker and command records
+///   and dispatching at the `0x16` boundary (`0x38f6f` -> `0x315a0`);
 /// * a choice group stops the advance and waits.
 ///
 /// The port presents each line whole through the shared text service; the
@@ -1496,6 +1667,10 @@ pub struct PageScheduler {
     transition: u32,
     /// A measured scene step the closed page queued.
     scene: Option<SceneStep>,
+    /// Live scheduler/game state (`0xC4BDF58` and patient/global words).
+    sched: schedule::SchedState,
+    /// Per-record `0x36bd0` script-object state.
+    script_obj: ScriptObjState,
 }
 
 /// The behaviour row a page scheduler miss reports.
@@ -1516,42 +1691,59 @@ impl PageScheduler {
             intro: false,
             transition: 0,
             scene: None,
+            sched: schedule::SchedState::new(),
+            script_obj: ScriptObjState::new(),
         }
     }
 
-    /// Resolve the rows a page boundary dispatches to.
+    /// Live `0xC4BDF58` script state word (`0` idle / post-scheduler, `1` active page,
+    /// or explicit `2`/`4`/`5` written by a boundary row).
+    pub const fn script_state(&self) -> u32 {
+        self.sched.script_state
+    }
+
+    /// Read-only view of the live scheduler state.
+    pub const fn sched_state(&self) -> &schedule::SchedState {
+        &self.sched
+    }
+
+    /// Mutable access to the live scheduler state for game-state synchronization and tests.
+    pub fn sched_state_mut(&mut self) -> &mut schedule::SchedState {
+        &mut self.sched
+    }
+
+    /// Read-only view of the `0x36bd0` script-object state.
+    pub const fn script_obj(&self) -> &ScriptObjState {
+        &self.script_obj
+    }
+
+    /// Mutable access to the `0x36bd0` script-object state (for setting `variant`, etc.).
+    pub fn script_obj_mut(&mut self) -> &mut ScriptObjState {
+        &mut self.script_obj
+    }
+
+    /// Resolve the rows a page boundary dispatches to against a default scheduler state.
     ///
-    /// The key is the current page base VA (`[obj+0x0c]`). A row whose case
-    /// body branches on game state or computes its page from a register is a
-    /// precise named `Open` carrying the body RVA; a base in neither table is
-    /// a named miss carrying the page base and the boundary record.
+    /// Every key present in `schedule::ROWS` (196 presentation + 67 tail) now evaluates
+    /// against live state instead of failing as `Guarded` or `ComputedPage`. A key
+    /// in neither table fails as an unknown page base.
     pub fn dispatch(page_rva: u32, image_base: u32, boundary_rva: u32) -> Result<PageDispatch> {
+        let mut state = schedule::SchedState::new();
+        Self::dispatch_with_state(page_rva, image_base, boundary_rva, &mut state, None)
+    }
+
+    /// Evaluate the matched `schedule::ROWS` entries for `page_rva` against
+    /// live `state` (and optional executable bytes for `.rdata` table lookups).
+    pub fn dispatch_with_state(
+        page_rva: u32,
+        image_base: u32,
+        boundary_rva: u32,
+        state: &mut schedule::SchedState,
+        image: Option<&[u8]>,
+    ) -> Result<PageDispatch> {
         let behaviour = dialogue_behaviour();
         let row = schedule::row(page_rva, schedule::Phase::Page);
         let tail = schedule::row(page_rva, schedule::Phase::Tail);
-        for (matched, phase) in [(row, "presentation"), (tail, "tail")] {
-            if let Some(matched) = matched {
-                if let Some(kind) = matched.open {
-                    let reason = match kind {
-                        schedule::OpenKind::Guarded => {
-                            "branches on game state (a loop or a guard inside the case body)"
-                        }
-                        schedule::OpenKind::ComputedPage => {
-                            "loads its page from a computed register (cmovge at 0x35ea5)"
-                        }
-                    };
-                    bail!(
-                        "Open: behaviour `{}` at RVA {:#x} is not implemented for page base \
-                         {page_rva:#010x}: the {phase} scheduler case {:#010x} {reason}; its \
-                         body at {:#010x} is not statically reproducible",
-                        behaviour.name,
-                        behaviour.rva,
-                        matched.case_rva,
-                        matched.body_rva
-                    );
-                }
-            }
-        }
         if row.is_none() && tail.is_none() {
             bail!(
                 "Open: behaviour `{}` at RVA {:#x} is not implemented for page base \
@@ -1562,9 +1754,11 @@ impl PageScheduler {
                 behaviour.rva
             );
         }
+        let trace = schedule::evaluate_rows(&[row, tail], state, image);
         let effect = PageEffect {
             page_rva,
             rows: [row, tail],
+            trace,
         };
         match effect.load_page() {
             Some(page_va) => {
@@ -1580,8 +1774,7 @@ impl PageScheduler {
         }
     }
 
-    /// Point the cursor at the page's first text line (the native loader zeroes
-    /// `+0x3c`/`+0x38`; the entry chain then consumes the speaker records).
+    /// Point the cursor at the page's text line (`0x38eea`-`0x38f07`).
     fn begin_line(&mut self) -> Result<()> {
         let Some(cursor) = self.cursor.as_mut() else {
             return Ok(());
@@ -1610,12 +1803,8 @@ impl PageScheduler {
     }
 
     /// Present `page` rebuilt from `image` (the user's own executable bytes):
-    /// the cursor starts at record 0 (the native loader zeroes `+0x3c`) and
-    /// [`PageScheduler::settle`] consumes the leading speaker records.
-    ///
-    /// A page whose first presentable record is a command or its boundary has
-    /// nothing to present and fails by name; the bytes are kept so a
-    /// `NextPage` dispatch reopens the loaded page from the same executable.
+    /// the cursor starts at record 0 (the native loader zeroes `+0x3c` and sets
+    /// `0xC4BDF58 = 1` at `0x431128`).
     pub fn open(&mut self, image: Arc<[u8]>, page: ScriptPage) -> Result<()> {
         self.cursor = Some(ScriptCursor {
             page,
@@ -1630,7 +1819,10 @@ impl PageScheduler {
         self.intro = false;
         self.transition = 0;
         self.scene = None;
-        self.settle()
+        self.script_obj = ScriptObjState::new();
+        self.sched.script_state = 1;
+        let _ = self.advance_or_dispatch(false)?;
+        Ok(())
     }
 
     /// Present the page the new-game arm loads (`0x4082b4`) and set the
@@ -1674,82 +1866,1021 @@ impl PageScheduler {
         self.choice = None;
         self.choice_hover = 0;
         self.transition = 0;
+        self.script_obj = ScriptObjState::new();
+        self.sched.script_state = 1;
         if leaves_intro {
             self.intro = false;
         }
-        self.settle()?;
-        Ok(Some(match self.current_line() {
-            Some(line) => Advance::Line(line),
-            None => {
-                debug_assert!(self.choice.is_some());
-                Advance::Choice
-            }
-        }))
+        Ok(Some(self.advance_or_dispatch(false)?))
     }
 
-    /// Consume the records the story body eats without presenting (speaker
-    /// names at `0x436ced`) until the cursor rests on a text line (the reveal
-    /// starts at 0) or a choice group (the labels are captured and wait).
-    ///
-    /// A kind 2/3/4/`0x0a`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14` command record
-    /// is the story body's per-record state machine (`0x36bd0`), which this
-    /// batch does not reproduce: it fails by name with the record RVA instead
-    /// of being skipped.
-    fn settle(&mut self) -> Result<()> {
-        loop {
-            let Some(cursor) = self.cursor.as_ref() else {
-                return Ok(());
-            };
-            let record_rva = cursor.page.record_rva(cursor.index);
-            match cursor.page.steps().get(cursor.index) {
-                Some(PageStep::TextLine { .. }) => return self.begin_line(),
-                Some(PageStep::Speaker { .. }) => {
-                    self.cursor
-                        .as_mut()
-                        .expect("the cursor was checked before the step was classified")
-                        .index += 1;
+    fn read_rdata_word(&self, image_base: u32, va: u32) -> u32 {
+        read_rdata_u32(self.image.as_deref(), image_base, va)
+    }
+
+    fn active_patient_tag_word(&self) -> i32 {
+        self.sched.read_global(
+            0x0c4bc_580u32.wrapping_add(self.sched.active_patient.wrapping_mul(0xa0)),
+        ) as i32
+    }
+
+    fn sync_cg_lookup(&mut self, image_base: u32) {
+        if let Ok(cg) = u32::try_from(self.script_obj.cg_slot) {
+            let entry_idx = self.script_obj.pose_state.saturating_add(cg.saturating_mul(4));
+            let va = 0x47c290u32.wrapping_add(entry_idx.saturating_mul(36));
+            self.script_obj.table_word = self.read_rdata_word(image_base, va);
+        }
+    }
+
+    fn unlock_cg_if_valid(&mut self, id: i32) {
+        if let Ok(cg) = u32::try_from(id) {
+            self.sched.unlock_cg(cg);
+        }
+    }
+
+    /// Execute one command or marker record via the `0x36bd0` / `0x43b120` state machine.
+    fn execute_record_step(
+        &mut self,
+        base_va: u32,
+        image_base: u32,
+        step_index: usize,
+        kind: u32,
+        args: [u32; 3],
+        steps: &[PageStep],
+        step_args: &[[u32; 3]],
+    ) -> Result<StepControl> {
+        let [arg, arg2, arg3] = args;
+        match kind {
+            2 => {
+                // `0x436be2`: write obj+0x30/0x34, resolve +-0x64 on 7 pages from active patient.
+                let signed_arg = arg as i32;
+                let resolved = if KIND2_PATIENT_PAGES.contains(&base_va)
+                    && (signed_arg == 0x64 || signed_arg == -0x64)
+                {
+                    let w = self.active_patient_tag_word();
+                    if signed_arg == 0x64 {
+                        w as u32
+                    } else {
+                        w.wrapping_neg() as u32
+                    }
+                } else {
+                    arg
+                };
+                self.script_obj.arg0 = resolved;
+                self.script_obj.arg1 = arg2;
+                if self.script_obj.cg_slot > 0 {
+                    self.script_obj.cg_slot = 0;
                 }
-                Some(PageStep::Marker { .. }) => {
-                    // A marker record is consumed in place like a speaker; its
-                    // script-state effect is not modelled (KIND_MARKERS).
-                    self.cursor
-                        .as_mut()
-                        .expect("the cursor was checked before the step was classified")
-                        .index += 1;
+                Ok(StepControl::Advance(1))
+            }
+            3 => {
+                // `0x436c9d` -> `0x43be8d`: set sub_state 8 -> complete ramp (`0x1e8 = 0xff`), return 0.
+                self.script_obj.arg0 = arg;
+                self.script_obj.arg1 = arg2;
+                self.script_obj.fade_1e8 = 0xff;
+                self.script_obj.sub_state = 0;
+                Ok(StepControl::Advance(1))
+            }
+            4 => {
+                // `0x436ccc` -> `0x43cc07`: fade ramp on obj+0x1e8 -> per-page completion.
+                self.script_obj.fade_1e8 = 0;
+                self.script_obj.arg0 = 0;
+                match base_va {
+                    0x48e7a8 => {
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg1 = 0;
+                        self.script_obj.cg_slot = 0x26;
+                        let pose = self.script_obj.pose_state;
+                        self.script_obj.table_word = self.read_rdata_word(
+                            image_base,
+                            0x47d7f0u32.wrapping_add(pose.wrapping_mul(36)),
+                        );
+                        self.unlock_cg_if_valid(0x26);
+                        Ok(StepControl::Advance(1))
+                    }
+                    0x4978b0 => {
+                        let skill2 = self.sched.read_global(0x0c4bc_35c);
+                        let target_va = if skill2 == 1 { 0x4975f8 } else { 0x4987e0 };
+                        Ok(StepControl::JumpPage {
+                            target_va,
+                            record_index: 0,
+                        })
+                    }
+                    0x49f038 => Ok(StepControl::JumpPage {
+                        target_va: 0x4a0328,
+                        record_index: 0,
+                    }),
+                    _ => {
+                        self.script_obj.sub_state = 0;
+                        self.script_obj.line_gate = 1;
+                        Ok(StepControl::Advance(1))
+                    }
+                }
+            }
+            0x0a => {
+                // `0x436d0d` -> `0x43ccf4`: resolve portrait CG slot, lookup 0x47c290, unlock CG.
+                self.script_obj.arg0 = 0;
+                self.script_obj.arg1 = 0;
+                match base_va {
+                    0x48aea8 if arg == 0x64 => {
+                        let w = self.active_patient_tag_word();
+                        if (0x15..0x1e).contains(&w) {
+                            self.script_obj.cg_slot = w + 0xaa;
+                        }
+                    }
+                    0x48a6f8 if arg == 0x64 => {
+                        self.script_obj.cg_slot = self.active_patient_tag_word() + 0xb4;
+                    }
+                    0x489ca8 if arg == 0x64 => {
+                        let c = self.active_patient_tag_word() + 0xa0;
+                        self.script_obj.cg_slot = c;
+                        self.script_obj.pose_state = 3;
+                        if let Ok(cu) = u32::try_from(c) {
+                            self.script_obj.portrait_word = self.read_rdata_word(
+                                image_base,
+                                0x47c2f4u32.wrapping_add(cu.saturating_mul(144)),
+                            );
+                        }
+                        self.script_obj.portrait_x = 0;
+                        self.script_obj.portrait_y = 0;
+                    }
+                    _ => {
+                        self.script_obj.cg_slot = arg as i32;
+                    }
+                }
+                self.sync_cg_lookup(image_base);
+                if base_va != 0x487098 {
+                    self.unlock_cg_if_valid(self.script_obj.cg_slot);
+                }
+                if base_va == 0x496ea8 && self.script_obj.cg_slot == 0x55 {
+                    self.unlock_cg_if_valid(0xbd);
+                }
+                self.script_obj.portrait_alpha = 0xff;
+                self.script_obj.sub_state = 0;
+                self.script_obj.line_gate = 1;
+                let keep_idle = matches!(
+                    base_va,
+                    0x4901d0
+                        | 0x4932c0
+                        | 0x494e98
+                        | 0x498678
+                        | 0x49b4c8
+                        | 0x49d208
+                        | 0x49c968
+                        | 0x49d148
+                        | 0x4a1270
+                ) || (base_va == 0x489ca8 && (step_index + 1) <= 0x0c);
+                if keep_idle {
+                    self.script_obj.overlay_phase = 0;
+                } else {
+                    self.script_obj.overlay_phase = 1;
+                    self.script_obj.extra_slot =
+                        if matches!(self.script_obj.cg_slot, 0xbf | 0xc0) {
+                            3
+                        } else {
+                            5
+                        };
+                }
+                Ok(StepControl::Advance(1))
+            }
+            0x0b => {
+                // `0x436e7a` -> `0x43ccf4`: store prev_cg, pose updates, unlock new CG.
+                self.script_obj.arg0 = 0;
+                self.script_obj.arg1 = 0;
+                if matches!(base_va, 0x489318 | 0x48d680) {
+                    self.script_obj.prev_cg_slot = self.script_obj.cg_slot;
+                    self.script_obj.effect_mode = 0;
+                    self.script_obj.effect_prev = 0;
+                    self.script_obj.cg_slot = arg as i32;
+                    self.script_obj.pose_state = 1;
+                    self.script_obj.portrait_word = 1;
+                    self.script_obj.portrait_x = 0;
+                    self.script_obj.portrait_y = 0;
+                } else if base_va == 0x4a0778 {
+                    self.script_obj.prev_cg_slot = self.script_obj.cg_slot;
+                    self.script_obj.effect_mode = 2;
+                    self.script_obj.effect_prev = self.script_obj.portrait_word;
+                    self.script_obj.cg_slot = arg as i32;
+                    self.script_obj.pose_state = 0;
+                    self.script_obj.portrait_word = 0;
+                    self.script_obj.portrait_x = 0;
+                    self.script_obj.portrait_y = 0;
+                } else {
+                    self.script_obj.cg_slot = arg as i32;
+                }
+                if self.script_obj.cg_slot != self.script_obj.prev_cg_slot {
+                    self.unlock_cg_if_valid(self.script_obj.cg_slot);
+                }
+                self.script_obj.portrait_alpha = 0xff;
+                self.script_obj.sub_state = 0;
+                self.script_obj.line_gate = 1;
+                Ok(StepControl::Advance(1))
+            }
+            0x0c => {
+                // `0x436f99` -> `0x43bf83..0x43cb64`: clear alpha & cg_slot, then page-specials.
+                self.script_obj.portrait_alpha = 0;
+                self.script_obj.cg_slot = 0;
+                self.script_obj.sub_state = 0;
+                self.script_obj.line_gate = 1;
+                let pose_table_lookup = |this: &mut Self, cg: i32, table_va: u32| {
+                    this.script_obj.cg_slot = cg;
+                    let word = this.read_rdata_word(
+                        image_base,
+                        table_va.wrapping_add(this.script_obj.pose_state.wrapping_mul(36)),
+                    );
+                    this.script_obj.table_word = word;
+                    this.unlock_cg_if_valid(cg);
+                };
+                match base_va {
+                    page if TUTORIAL_INFO_PAGES.contains(&page) => {
+                        return Ok(StepControl::JumpPage {
+                            target_va: image_base + TUTORIAL_PAGE_RVA,
+                            record_index: TUTORIAL_CHOICE_INDEX,
+                        });
+                    }
+                    0x48a6f8 => {
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x48ba90,
+                            record_index: 0,
+                        });
+                    }
+                    0x48fee8 => {
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x490d58,
+                            record_index: 0,
+                        });
+                    }
+                    0x491628 => {
+                        self.sched.write_global(0x0c4cf_430, (-4i32) as u32);
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x491b80,
+                            record_index: 0,
+                        });
+                    }
+                    0x4951b0 => {
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x4952e8,
+                            record_index: 0,
+                        });
+                    }
+                    0x497658 => {
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x497aa8,
+                            record_index: 0,
+                        });
+                    }
+                    0x49be40 => {
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x49bf18,
+                            record_index: 0,
+                        });
+                    }
+                    0x49d010 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        self.script_obj.cg_slot = match self.script_obj.variant {
+                            0 => 0x7c,
+                            1 => 0x7e,
+                            2 => 0x7f,
+                            _ => 0,
+                        };
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(self.script_obj.cg_slot);
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x49d148,
+                            record_index: 0,
+                        });
+                    }
+                    0x4a1b70 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        self.script_obj.effect_mode = 0xa;
+                        pose_table_lookup(self, 0x92, 0x4814b0);
+                        return Ok(StepControl::JumpPage {
+                            target_va: 0x4a1930,
+                            record_index: 0,
+                        });
+                    }
+                    0x492948 | 0x4a0778 => {
+                        self.script_obj.cg_slot = -4;
+                    }
+                    0x489ca8 if arg == 1 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        self.script_obj.cg_slot = self.active_patient_tag_word() + 0xaa;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(self.script_obj.cg_slot);
+                    }
+                    0x48f5d0 | 0x48d680 => {
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        if base_va == 0x48d680 && arg == 2 {
+                            self.script_obj.cg_slot = 0x19;
+                            self.script_obj.pose_state = 1;
+                            self.script_obj.portrait_word = self.read_rdata_word(image_base, 0x47d0bc);
+                            self.script_obj.portrait_x = 0;
+                            self.script_obj.portrait_y = 0;
+                            self.unlock_cg_if_valid(0x19);
+                        } else if step_index + 1 < steps.len() {
+                            let next_arg = step_args[step_index + 1][0];
+                            let cg = next_arg as i32;
+                            self.script_obj.cg_slot = cg;
+                            if let Ok(cgu) = u32::try_from(cg) {
+                                let va = 0x47c290u32.wrapping_add(cgu.saturating_mul(144));
+                                self.script_obj.table_word = self.read_rdata_word(image_base, va);
+                            }
+                            self.unlock_cg_if_valid(cg);
+                            return Ok(StepControl::Advance(2));
+                        }
+                    }
+                    0x48ec70 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        pose_table_lookup(self, 0x1b, 0x47d1c0);
+                    }
+                    0x490db8 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        pose_table_lookup(self, 0x17, 0x47cf80);
+                    }
+                    0x48fe70 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = match self.script_obj.variant {
+                            0 => 0x18,
+                            1 => 0x20,
+                            2 => 0x1a,
+                            _ => self.script_obj.cg_slot,
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x490ad0 | 0x48ff90 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = match self.script_obj.variant {
+                            0 => 0x17,
+                            1 => 0x21,
+                            _ => self.script_obj.cg_slot,
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x48f438 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = match self.script_obj.variant {
+                            0 => 0x18,
+                            1 => 0x20,
+                            2 => 0x1a,
+                            3 => 0x1b,
+                            4 => 0x1c,
+                            _ => self.script_obj.cg_slot,
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x492348 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = match self.script_obj.variant {
+                            0 => 0x2c,
+                            1 => 0x2e,
+                            2 => 0x2f,
+                            _ => self.script_obj.cg_slot,
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x492ab0 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        if arg == 1 {
+                            self.script_obj.cg_slot = 0x2b;
+                        } else if arg == 2 {
+                            self.script_obj.cg_slot = 0x2c;
+                            self.script_obj.effect_mode = 0xa;
+                        }
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(self.script_obj.cg_slot);
+                    }
+                    0x495630 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = if (step_index + 1) < 0x0a {
+                            0x3f
+                        } else {
+                            self.script_obj.prev_cg_slot = 0;
+                            0x42
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x4933c8 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        pose_table_lookup(self, 0x40, 0x47e690);
+                    }
+                    0x494bc8 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = match self.script_obj.variant {
+                            0 => 0x42,
+                            1 => 0x43,
+                            2 => 0x44,
+                            _ => self.script_obj.cg_slot,
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x497ca0 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        pose_table_lookup(self, 0x53, 0x47f140);
+                        self.script_obj.effect_mode = 0xa;
+                    }
+                    0x496ea8 if arg != 4 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = match arg {
+                            1 => 0x56,
+                            3 => 0x57,
+                            _ => 0x58,
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x499ad0 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = 0x6a + i32::from((step_index + 1) >= 0x0f);
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x49a538 if step_index + 1 != 0x2b => {
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let cg = if step_index + 1 < 0x0f {
+                            0x66
+                        } else if step_index + 1 < 0x1e {
+                            0x67
+                        } else {
+                            0x68
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x49b708 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let idx = step_index + 1;
+                        let cg = if idx < 5 {
+                            0x67
+                        } else if idx < 0x14 {
+                            0x6d
+                        } else if idx <= 0x37 {
+                            0x6e
+                        } else {
+                            0x72
+                        };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    0x49c968 => {
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg1 = 0;
+                        if arg == 1 {
+                            self.script_obj.speaker_va = 0;
+                            self.script_obj.arg0 = 0;
+                            pose_table_lookup(self, 0x7c, 0x480850);
+                            self.script_obj.effect_mode = 0xa;
+                        } else if arg == 2 {
+                            self.script_obj.arg0 = 0;
+                            pose_table_lookup(self, 0x7d, 0x4808e0);
+                        }
+                    }
+                    0x4a1270 if (step_index + 1) < 0x14 => {
+                        self.script_obj.speaker_va = 0;
+                        self.script_obj.sub_state = 0xa;
+                        self.script_obj.line_gate = 0;
+                        self.script_obj.arg0 = 0;
+                        self.script_obj.arg1 = 0;
+                        let idx = step_index + 1;
+                        let cg = if idx < 5 { 0x93 } else { 0x94 };
+                        self.script_obj.cg_slot = cg;
+                        self.sync_cg_lookup(image_base);
+                        self.unlock_cg_if_valid(cg);
+                    }
+                    _ => {}
+                }
+                Ok(StepControl::Advance(1))
+            }
+            0x0d => {
+                // `0x437620` -> `0x43b228`: reveal overlay and unlock `arg`, completing with marker on 0x4891b0.
+                self.script_obj.arg0 = 0;
+                self.script_obj.arg1 = 0;
+                self.script_obj.cg_slot = arg as i32;
+                self.unlock_cg_if_valid(self.script_obj.cg_slot);
+                self.script_obj.overlay_phase = 0;
+                self.script_obj.portrait_alpha = 0xff;
+                if matches!(base_va, 0x4891b0 | 0x48b850) {
+                    self.script_obj.pose_state = 3;
+                    self.script_obj.portrait_word = 1;
+                    self.script_obj.portrait_x = 0;
+                    self.script_obj.portrait_y = 0;
+                    if base_va == 0x4891b0 {
+                        self.sched.write_global(0x0c4bc_da0, 1);
+                    }
+                } else {
+                    self.script_obj.pose_state = 1;
+                }
+                Ok(StepControl::Advance(1))
+            }
+            0x10 => {
+                // `0x4390e9` -> `0x43bdf1`: sub_state 6 -> 7 -> 0, info page sets pose/portrait 1.
+                if base_va == 0x489318 {
+                    self.script_obj.pose_state = 1;
+                    self.script_obj.portrait_word = 1;
+                    self.script_obj.portrait_x = 0;
+                    self.script_obj.portrait_y = 0;
+                }
+                self.script_obj.sub_state = 0;
+                Ok(StepControl::Advance(1))
+            }
+            KIND_EFFECT => {
+                // `0x436fae`: effect object `0xc4bebac` / pose / table updates.
+                self.script_obj.arg0 = 0;
+                self.script_obj.arg1 = 0;
+                self.script_obj.portrait_alpha = 0xff;
+                let signed_arg = arg as i32;
+                if signed_arg == -1 || signed_arg == -5 {
+                    self.script_obj.cg_slot = signed_arg;
+                } else if arg == 0 && arg2 == 0 && arg3 == 0 {
+                    if matches!(base_va, 0x486918 | 0x497ca0) {
+                        self.script_obj.effect_mode = 0;
+                    } else if matches!(base_va, 0x4a0778 | 0x4a1648) {
+                        self.script_obj.cg_slot = -4;
+                    } else {
+                        self.script_obj.cg_slot = 0;
+                    }
+                } else if arg == 0 {
+                    self.script_obj.pose_state = arg2;
+                    self.script_obj.effect_mode = arg3;
+                    self.sync_cg_lookup(image_base);
+                    if !(base_va == 0x487488 && self.script_obj.cg_slot == 0xdf && arg2 == 1) {
+                        if let Ok(cg) = u32::try_from(self.script_obj.cg_slot) {
+                            let va = 0x47c288u32
+                                .wrapping_add(arg2.saturating_add(cg.saturating_mul(4)).wrapping_mul(36));
+                            self.script_obj.portrait_word = self.read_rdata_word(image_base, va);
+                        }
+                        self.script_obj.portrait_x = 0;
+                        self.script_obj.portrait_y = 0;
+                    }
+                    let slot = self.script_obj.cg_slot;
+                    if base_va == 0x48d680 && slot == 0x1f {
+                        self.script_obj.effect_blend = 2;
+                    } else if (base_va == 0x48d680 && slot == 0x1e)
+                        || (base_va == 0x49ea50 && slot == 0x8d)
+                        || matches!(
+                            base_va,
+                            0x4932c0 | 0x48efb8 | 0x4918c8 | 0x491268 | 0x493da0 | 0x496758 | 0x499398
+                        )
+                    {
+                        self.script_obj.sub_state = 0;
+                        self.script_obj.overlay_phase = 0;
+                        self.script_obj.line_gate = 1;
+                        self.script_obj.portrait_alpha = 0xff;
+                    } else if base_va == 0x487488 && slot == 0xdf && arg2 == 1 {
+                        self.script_obj.portrait_word =
+                            self.script_obj.portrait_word.wrapping_add(0x28);
+                        self.script_obj.extra_slot = 5;
+                        self.script_obj.effect_blend = 0;
+                        self.script_obj.pose_state = 1;
+                    }
+                } else {
+                    self.script_obj.cg_slot = signed_arg;
+                    self.script_obj.pose_state = arg2;
+                    self.script_obj.effect_mode = arg3;
+                    self.sync_cg_lookup(image_base);
+                    if let Ok(cg) = u32::try_from(signed_arg) {
+                        let va = 0x47c288u32
+                            .wrapping_add(arg2.saturating_add(cg.saturating_mul(4)).wrapping_mul(36));
+                        self.script_obj.portrait_word = self.read_rdata_word(image_base, va);
+                        self.unlock_cg_if_valid(signed_arg);
+                    }
+                    self.script_obj.portrait_x = 0;
+                    self.script_obj.portrait_y = 0;
+                }
+                if base_va == 0x492ab0
+                    && self.script_obj.cg_slot == 0x2c
+                    && ((self.script_obj.pose_state == 1 && self.script_obj.effect_mode == 1)
+                        || (self.script_obj.pose_state == 2 && self.script_obj.effect_mode == 0))
+                {
+                    self.script_obj.overlay_phase = 3;
+                    self.script_obj.line_gate = 0;
+                }
+                Ok(StepControl::Advance(1))
+            }
+            0x14 => {
+                // `0x436cfe` -> `0x43b924..0x43bdbf`: fade/background updates.
+                self.script_obj.fade_1bc = 0;
+                self.script_obj.sub_state = 0;
+                let load_cg = |this: &mut Self, cg: i32| {
+                    this.script_obj.cg_slot = cg;
+                    this.script_obj.portrait_alpha = 0xff;
+                    this.sync_cg_lookup(image_base);
+                };
+                match base_va {
+                    0x48f438 => {
+                        self.sched.write_global(0x0c4bc_2e4, 2);
+                        self.sched.write_global(0x0c4bc_2f0, 4);
+                        self.sched.write_global(0x0c4bc_2f4, 5);
+                    }
+                    0x491268 => {
+                        self.script_obj.portrait_alpha = 0xff;
+                    }
+                    0x497ca0 => {
+                        self.sched.write_global(0x0c4bc_2f8, 9);
+                        self.script_obj.cg_slot = -1;
+                        self.script_obj.portrait_alpha = 0xff;
+                        self.script_obj.speaker_va = 0;
+                    }
+                    0x49f038 => {
+                        self.sched.write_global(0x0c4bc_31c, 3);
+                        self.script_obj.arg0 = 0x11;
+                    }
+                    0x4a0328 => {
+                        self.script_obj.bg_slot = u32::MAX;
+                        self.script_obj.arg0 = 0;
+                    }
+                    0x4a20f8 => {
+                        self.script_obj.cg_slot = -2;
+                        self.script_obj.prev_cg_slot = 3;
+                        self.script_obj.portrait_alpha = 0xff;
+                        self.unlock_cg_if_valid(4);
+                    }
+                    0x4a21e8 => {
+                        self.script_obj.bg_slot = arg;
+                        self.script_obj.cg_slot = -1;
+                    }
+                    0x4854a8 => {
+                        self.script_obj.bg_slot = arg;
+                        match arg2 {
+                            1 => self.script_obj.arg0 = 0,
+                            2 => load_cg(self, 0xd3),
+                            3 => {
+                                self.script_obj.arg0 = 0;
+                                self.script_obj.cg_slot = 0;
+                            }
+                            _ => {}
+                        }
+                    }
+                    0x487908 => {
+                        self.script_obj.bg_slot = arg;
+                        load_cg(self, 0xd8);
+                    }
+                    0x485b50 => {
+                        self.script_obj.bg_slot = arg;
+                        if arg2 == 1 {
+                            load_cg(self, 0xd9);
+                        } else if arg2 == 2 {
+                            self.script_obj.speaker_va = 0;
+                            self.script_obj.cg_slot = 0;
+                            self.script_obj.arg0 = 0;
+                        }
+                    }
+                    0x486918 => {
+                        self.script_obj.bg_slot = arg;
+                        self.script_obj.arg0 = 0xc;
+                        self.script_obj.speaker_va = 0;
+                    }
+                    0x486090 => {
+                        self.script_obj.bg_slot = arg;
+                        self.script_obj.speaker_va = 0;
+                        load_cg(self, 0xdd);
+                    }
+                    0x4850e8 => {
+                        self.script_obj.bg_slot = arg;
+                        self.script_obj.speaker_va = 0;
+                        load_cg(self, 0xda);
+                    }
+                    0x486498 => {
+                        self.script_obj.bg_slot = arg;
+                        self.script_obj.speaker_va = 0;
+                        load_cg(self, 0xde);
+                    }
+                    _ => {
+                        self.script_obj.bg_slot = arg;
+                    }
+                }
+                Ok(StepControl::Advance(1))
+            }
+            other => bail!(
+                "Open: behaviour `{}` at RVA {:#x} has no handler for script record kind {other:#x}",
+                dialogue_behaviour().name,
+                dialogue_behaviour().rva
+            ),
+        }
+    }
+
+    fn dispatch_boundary_loaded(
+        &mut self,
+        base_rva: u32,
+        base_va: u32,
+        boundary_rva: u32,
+    ) -> Result<Option<Advance>> {
+        let image_base = self.image_base()?;
+        let image_bytes = self.image.clone();
+        match Self::dispatch_with_state(
+            base_va,
+            image_base,
+            boundary_rva,
+            &mut self.sched,
+            image_bytes.as_deref(),
+        )? {
+            PageDispatch::NextPage {
+                base_rva: loaded,
+                effect,
+            } => {
+                let image = image_bytes.with_context(|| {
+                    format!(
+                        "the page scheduler at {base_rva:#010x} has no executable bytes: a page \
+                         opens from the user's game.exe .data"
+                    )
+                })?;
+                let page = ScriptPage::rebuild(&image, loaded).with_context(|| {
+                    format!("reopen the page the scheduler row loaded at {loaded:#010x}")
+                })?;
+                self.cursor = Some(ScriptCursor {
+                    page,
+                    index: 0,
+                    revealed: 0,
+                    line_len: 0,
+                });
+                self.pending = Some(effect);
+                self.choice = None;
+                self.choice_hover = 0;
+                self.transition = effect.transition().unwrap_or(self.transition);
+                self.sched.script_state = effect.resolved_script_state();
+                Ok(None)
+            }
+            PageDispatch::End { effect } => {
+                self.transition = effect.transition().unwrap_or(self.transition);
+                self.pending = Some(effect);
+                self.choice = None;
+                self.choice_hover = 0;
+                // Intro-to-prologue gate (`0x1b909`/`0x1ba3f`): if intro active & transition 0x0f,
+                // load PROLOGUE_PAGE_RVA and clear transition (`0x1b91b`-`0x1b92f`).
+                if self.intro && self.transition == PROLOGUE_GATE_TRANSITION {
+                    let image = image_bytes.with_context(|| {
+                        format!(
+                            "the prologue gate {PROLOGUE_GATE_RVAS:#x?} has no executable bytes: \
+                             its page opens from the user's game.exe"
+                        )
+                    })?;
+                    let page =
+                        ScriptPage::rebuild(&image, PROLOGUE_PAGE_RVA).with_context(|| {
+                            format!(
+                                "the prologue gate {PROLOGUE_GATE_RVAS:#x?} loads page \
+                                 {PROLOGUE_PAGE_RVA:#010x}"
+                            )
+                        })?;
+                    self.cursor = Some(ScriptCursor {
+                        page,
+                        index: 0,
+                        revealed: 0,
+                        line_len: 0,
+                    });
+                    self.transition = 0;
+                    self.sched.script_state = 1;
+                    return Ok(None);
+                }
+                self.scene = if self.intro {
+                    match base_rva {
+                        INTRO_SCENE_RVA => Some(SceneStep::Briefing),
+                        PROLOGUE_TAIL_RVA => Some(SceneStep::Tutorial),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                self.cursor = None;
+                Ok(Some(Advance::Ended))
+            }
+        }
+    }
+
+    fn advance_or_dispatch(&mut self, from_confirm: bool) -> Result<Advance> {
+        let mut consumed_any = false;
+        let mut index = {
+            let cursor = self
+                .cursor
+                .as_ref()
+                .context("the page scheduler has no open cursor")?;
+            if from_confirm {
+                cursor.index + 1
+            } else {
+                cursor.index
+            }
+        };
+        loop {
+            let Some((base_rva, base_va, boundary_rva, image_base, page)) = (|| -> Result<_> {
+                let cursor = self
+                    .cursor
+                    .as_ref()
+                    .context("the page scheduler has no open cursor")?;
+                let image_base = self.image_base()?;
+                Ok((
+                    cursor.page.base_rva(),
+                    cursor.page.base_va(),
+                    cursor.page.boundary_rva(),
+                    image_base,
+                    cursor.page.clone(),
+                ))
+            })().ok()
+            else {
+                return Ok(Advance::NoPage);
+            };
+            let steps = page.steps();
+            match steps.get(index) {
+                Some(PageStep::TextLine { .. }) => {
+                    if let Some(cursor) = self.cursor.as_mut() {
+                        cursor.index = index;
+                    }
+                    self.begin_line()?;
+                    return Ok(match self.current_line() {
+                        Some(line) => Advance::Line(line),
+                        None => bail!(
+                            "script page at {base_rva:#010x} lost its text line at index {index}"
+                        ),
+                    });
+                }
+                Some(PageStep::Speaker { name_va }) => {
+                    self.script_obj.speaker_va = *name_va;
+                    index += 1;
+                    consumed_any = true;
                 }
                 Some(PageStep::Choice { kind, labels }) => {
-                    let (kind, labels) = (*kind, labels.clone());
+                    let record_rva = page.record_rva(index);
+                    if let Some(cursor) = self.cursor.as_mut() {
+                        cursor.index = index;
+                    }
                     self.choice = Some(ScriptChoice {
                         record_rva,
-                        kind,
-                        labels,
+                        kind: *kind,
+                        labels: labels.clone(),
                     });
-                    // The port's D-pad binding starts on the first option; the
-                    // native word stays 0 until the pointer enters a band.
                     self.choice_hover = 1;
-                    return Ok(());
+                    return Ok(Advance::Choice);
                 }
-                Some(PageStep::Command { kind, arg }) => {
-                    let behaviour = dialogue_behaviour();
-                    bail!(
-                        "Open: behaviour `{}` at RVA {:#x} is not implemented for script record \
-                         {record_rva:#010x}: a kind {kind:#x} command record (argument {arg:#x}) \
-                         is consumed by the story body's per-record state machine (0x36bd0), \
-                         which is not reproduced yet",
-                        behaviour.name,
-                        behaviour.rva
-                    )
+                Some(PageStep::Marker { kind }) | Some(PageStep::Command { kind, .. }) => {
+                    let record_rva = page.record_rva(index);
+                    let raw_args = page.step_args(index).unwrap_or([0, 0, 0]);
+                    match self.execute_record_step(
+                        base_va,
+                        image_base,
+                        index,
+                        *kind,
+                        raw_args,
+                        steps,
+                        &page.step_args,
+                    )? {
+                        StepControl::Advance(delta) => {
+                            index += delta;
+                            consumed_any = true;
+                        }
+                        StepControl::JumpPage {
+                            target_va,
+                            record_index,
+                        } => {
+                            let target_rva = target_va.checked_sub(image_base).with_context(|| {
+                                format!(
+                                    "the kind {kind:#x} record {record_rva:#010x} of page \
+                                     {base_va:#010x} loads {target_va:#010x}, below image base \
+                                     {image_base:#010x}"
+                                )
+                            })?;
+                            let image = self.image.clone().with_context(|| {
+                                format!(
+                                    "the kind {kind:#x} record {record_rva:#010x} needs the \
+                                     executable bytes the page opened from"
+                                )
+                            })?;
+                            let loaded = ScriptPage::rebuild(&image, target_rva).with_context(|| {
+                                format!(
+                                    "the kind {kind:#x} record {record_rva:#010x} of page \
+                                     {base_va:#010x} loads page {target_va:#010x}"
+                                )
+                            })?;
+                            let target_record =
+                                loaded.base_rva() + record_index as u32 * SCRIPT_RECORD_BYTES as u32;
+                            let resolved_index = (0..loaded.steps().len())
+                                .find(|&i| loaded.record_rva(i) == target_record)
+                                .with_context(|| {
+                                    format!(
+                                        "the target page {target_va:#010x} has no record at \
+                                         {target_record:#010x} (index {record_index})"
+                                    )
+                                })?;
+                            self.cursor = Some(ScriptCursor {
+                                page: loaded,
+                                index: resolved_index,
+                                revealed: 0,
+                                line_len: 0,
+                            });
+                            self.choice = None;
+                            self.choice_hover = 0;
+                            self.sched.script_state = 1;
+                            index = resolved_index;
+                            consumed_any = true;
+                        }
+                    }
                 }
-                Some(PageStep::PageBoundary) => bail!(
-                    "script page at {:#010x} starts with its boundary record: nothing to \
-                     present",
-                    cursor.page.base_rva()
-                ),
+                Some(PageStep::PageBoundary) => {
+                    if !from_confirm && !consumed_any {
+                        bail!(
+                            "script page at {base_rva:#010x} starts with its boundary record: \
+                             nothing to present"
+                        );
+                    }
+                    if let Some(ended) =
+                        self.dispatch_boundary_loaded(base_rva, base_va, boundary_rva)?
+                    {
+                        return Ok(ended);
+                    }
+                    index = 0;
+                    consumed_any = false;
+                }
                 None => bail!(
-                    "script page at {:#010x} is truncated at index {}: the rebuild guarantees a \
-                     boundary",
-                    cursor.page.base_rva(),
-                    cursor.index
+                    "script page at {base_rva:#010x} ends without a page boundary: the rebuild \
+                     guarantees one before a page is opened"
                 ),
             }
         }
@@ -1921,11 +3052,8 @@ impl PageScheduler {
             revealed: 0,
             line_len: 0,
         });
-        self.settle()?;
-        Ok(match self.current_line() {
-            Some(line) => Advance::Line(line),
-            None => Advance::Choice,
-        })
+        self.sched.script_state = 1;
+        self.advance_or_dispatch(false)
     }
 
     /// Units revealed of the current line.
@@ -1970,10 +3098,10 @@ impl PageScheduler {
     /// Advances one line on a host confirmation edge.
     ///
     /// Returns [`Advance::Waiting`] until the reveal is complete, consumes
-    /// speaker records in place, presents the next text line, captures a choice
-    /// group, or dispatches at the page boundary (the native `0x38f6f` test on
-    /// the next record's `0x16` kind, then [`PageScheduler::dispatch`] on the
-    /// current page base). A failed advance leaves the current line untouched.
+    /// speaker, marker and command records via [`Self::execute_record_step`],
+    /// presents the next text line, captures a choice group, or dispatches at the
+    /// page boundary (`0x38f6f` -> `0x315a0`). A failed advance leaves the current
+    /// line untouched.
     pub fn confirm(&mut self) -> Result<Advance> {
         if self.choice.is_some() {
             // The hit loop is live while a group waits: a confirm edge answers
@@ -1987,223 +3115,7 @@ impl PageScheduler {
         if cursor.revealed < cursor.line_len {
             return Ok(Advance::Waiting);
         }
-        let base_rva = cursor.page.base_rva();
-        let base_va = cursor.page.base_va();
-        let index = cursor.index;
-        let boundary_rva = cursor.page.boundary_rva();
-        // The record kinds the confirm walk consumes or stops on. A speaker
-        // record is consumed in place (`0x436ced`); a choice group is captured
-        // and waits (`0x3902e`); a command record is the per-record state
-        // machine of the story body, which this batch does not reproduce.
-        enum Step {
-            Line,
-            Boundary,
-            Choice { kind: u32, labels: Vec<u32> },
-            Command { kind: u32, arg: u32 },
-            Truncated,
-        }
-        let mut at = index;
-        let step = loop {
-            match cursor.page.steps().get(at + 1) {
-                Some(PageStep::Speaker { .. }) | Some(PageStep::Marker { .. }) => {
-                    at += 1;
-                    continue;
-                }
-                Some(PageStep::TextLine { .. }) => break (at + 1, Step::Line),
-                Some(PageStep::PageBoundary) => break (at + 1, Step::Boundary),
-                Some(PageStep::Choice { kind, labels }) => break (
-                    at + 1,
-                    Step::Choice {
-                        kind: *kind,
-                        labels: labels.clone(),
-                    },
-                ),
-                Some(PageStep::Command { kind, arg }) => {
-                    break (at + 1, Step::Command { kind: *kind, arg: *arg })
-                }
-                None => break (at + 1, Step::Truncated),
-            }
-        };
-        let (next_index, step) = step;
-        match step {
-            Step::Line => {
-                let cursor = self
-                    .cursor
-                    .as_mut()
-                    .expect("the cursor was checked before the step was classified");
-                cursor.index = next_index;
-                self.begin_line()?;
-                Ok(match self.current_line() {
-                    Some(line) => Advance::Line(line),
-                    None => bail!(
-                        "script page at {base_rva:#010x} lost its text line at index {next_index}"
-                    ),
-                })
-            }
-            Step::Boundary => {
-                let image_base = self.image_base()?;
-                match Self::dispatch(base_va, image_base, boundary_rva)? {
-                    PageDispatch::NextPage {
-                        base_rva: loaded,
-                        effect,
-                    } => {
-                        let image = self.image.clone().with_context(|| {
-                            format!(
-                                "the page scheduler at {base_rva:#010x} has no executable bytes: \
-                                 a page opens from the user's game.exe .data"
-                            )
-                        })?;
-                        let page = ScriptPage::rebuild(&image, loaded).with_context(|| {
-                            format!("reopen the page the scheduler row loaded at {loaded:#010x}")
-                        })?;
-                        self.cursor = Some(ScriptCursor {
-                            page,
-                            index: 0,
-                            revealed: 0,
-                            line_len: 0,
-                        });
-                        self.pending = Some(effect);
-                        self.choice = None;
-                        self.choice_hover = 0;
-                        // A row that wrote no transition leaves the live word
-                        // where the last writer put it.
-                        self.transition = effect.transition().unwrap_or(self.transition);
-                        self.settle()?;
-                        Ok(match self.current_line() {
-                            Some(line) => Advance::Line(line),
-                            None => {
-                                debug_assert!(self.choice.is_some());
-                                Advance::Choice
-                            }
-                        })
-                    }
-                    PageDispatch::End { effect } => {
-                        self.transition = effect.transition().unwrap_or(self.transition);
-                        self.pending = Some(effect);
-                        self.choice = None;
-                        self.choice_hover = 0;
-                        // The intro-to-prologue gate (0x1b909/0x1ba3f): the
-                        // flag `0xc4bc338` is set and the transition word is
-                        // `0x0f`, so the prologue page is loaded and the
-                        // transition cleared (0x1b91b-0x1b92f).
-                        if self.intro && self.transition == PROLOGUE_GATE_TRANSITION {
-                            let image = self.image.clone().with_context(|| {
-                                format!(
-                                    "the prologue gate {PROLOGUE_GATE_RVAS:#x?} has no \
-                                     executable bytes: its page opens from the user's game.exe"
-                                )
-                            })?;
-                            let page = ScriptPage::rebuild(&image, PROLOGUE_PAGE_RVA)
-                                .with_context(|| {
-                                    format!(
-                                        "the prologue gate {PROLOGUE_GATE_RVAS:#x?} loads page \
-                                         {PROLOGUE_PAGE_RVA:#010x}"
-                                    )
-                                })?;
-                            self.cursor = Some(ScriptCursor {
-                                page,
-                                index: 0,
-                                revealed: 0,
-                                line_len: 0,
-                            });
-                            self.transition = 0;
-                            self.settle()?;
-                            return Ok(match self.current_line() {
-                                Some(line) => Advance::Line(line),
-                                None => Advance::Choice,
-                            });
-                        }
-                        // The two measured scene loaders that continue the
-                        // prologue chain after a loadless row.
-                        self.scene = if self.intro {
-                            match base_rva {
-                                INTRO_SCENE_RVA => Some(SceneStep::Briefing),
-                                PROLOGUE_TAIL_RVA => Some(SceneStep::Tutorial),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
-                        self.cursor = None;
-                        Ok(Advance::Ended)
-                    }
-                }
-            }
-            Step::Choice { kind, labels } => {
-                // The native advance increments the line index first
-                // (0x43901d) and then stores the group's labels, so the
-                // cursor rests on the group's first record and no line is on
-                // screen.
-                let record_rva = cursor.page.record_rva(next_index);
-                if let Some(cursor) = self.cursor.as_mut() {
-                    cursor.index = next_index;
-                }
-                self.choice = Some(ScriptChoice {
-                    record_rva,
-                    kind,
-                    labels,
-                });
-                self.choice_hover = 1;
-                Ok(Advance::Choice)
-            }
-            Step::Command { kind, arg } => {
-                let record_rva = cursor.page.record_rva(next_index);
-                // The measured return arm: the info page's kind-0x0c record
-                // reopens the tutorial page at the choice record
-                // (0x43bfb2-0x43bfdf -> 0x43cb2f, index store 0x43cb3e).
-                if kind == 0x0c && TUTORIAL_INFO_PAGES.contains(&base_va) {
-                    let image = self.image.clone().with_context(|| {
-                        format!(
-                            "the info-page return arm at {record_rva:#010x} needs the executable \
-                             bytes the page opened from"
-                        )
-                    })?;
-                    let page = ScriptPage::rebuild(&image, TUTORIAL_PAGE_RVA).with_context(|| {
-                        format!(
-                            "the kind {kind:#x} record {record_rva:#010x} of page {base_va:#010x} \
-                             returns to page {TUTORIAL_PAGE_RVA:#010x} at record \
-                             {TUTORIAL_CHOICE_INDEX} (0x43bfcd/0x43cb3e)"
-                        )
-                    })?;
-                    let target = TUTORIAL_PAGE_RVA
-                        + TUTORIAL_CHOICE_INDEX as u32 * SCRIPT_RECORD_BYTES as u32;
-                    let index = (0..page.steps().len())
-                        .find(|index| page.record_rva(*index) == target)
-                        .with_context(|| {
-                            format!(
-                                "the tutorial page has no record {target:#010x} at index \
-                                 {TUTORIAL_CHOICE_INDEX}"
-                            )
-                        })?;
-                    self.cursor = Some(ScriptCursor {
-                        page,
-                        index,
-                        revealed: 0,
-                        line_len: 0,
-                    });
-                    self.choice = None;
-                    self.choice_hover = 0;
-                    self.settle()?;
-                    return Ok(match self.current_line() {
-                        Some(line) => Advance::Line(line),
-                        None => Advance::Choice,
-                    });
-                }
-                let behaviour = dialogue_behaviour();
-                bail!(
-                    "Open: behaviour `{}` at RVA {:#x} is not implemented for script record \
-                     {record_rva:#010x}: a kind {kind:#x} command record (argument {arg:#x}) is \
-                     consumed by the story body's per-record state machine (0x36bd0), which is \
-                     not reproduced yet",
-                    behaviour.name,
-                    behaviour.rva
-                )
-            }
-            Step::Truncated => bail!(
-                "script page at {base_rva:#010x} ends without a page boundary: the rebuild \
-                 guarantees one before a page is opened"
-            ),
-        }
+        self.advance_or_dispatch(true)
     }
 
     /// The PE image base of the kept executable bytes.
@@ -2378,6 +3290,32 @@ impl Story {
     /// The captured choice group waiting for an answer, if any.
     pub fn current_choice(&self) -> Option<&ScriptChoice> {
         self.scheduler.choice()
+    }
+
+    /// Live `0xC4BDF58` script state word (`0` idle / post-scheduler, `1` active page,
+    /// or explicit `2`/`4`/`5` written by a boundary row).
+    pub const fn script_state(&self) -> u32 {
+        self.scheduler.script_state()
+    }
+
+    /// Read-only view of the live page scheduler state.
+    pub const fn sched_state(&self) -> &schedule::SchedState {
+        self.scheduler.sched_state()
+    }
+
+    /// Mutable access to the live page scheduler state for game-state synchronization.
+    pub fn sched_state_mut(&mut self) -> &mut schedule::SchedState {
+        self.scheduler.sched_state_mut()
+    }
+
+    /// Read-only view of the `0x36bd0` script-object state.
+    pub const fn script_obj(&self) -> &ScriptObjState {
+        self.scheduler.script_obj()
+    }
+
+    /// Mutable access to the `0x36bd0` script-object state.
+    pub fn script_obj_mut(&mut self) -> &mut ScriptObjState {
+        self.scheduler.script_obj_mut()
     }
 
     /// Take the effect the last page-boundary dispatch recorded, if the

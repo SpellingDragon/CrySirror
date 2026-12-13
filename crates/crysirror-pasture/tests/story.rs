@@ -22,10 +22,10 @@ use crysirror_core::{
 };
 use crysirror_pasture::{
     render::{self, NativeDraw, PicTable, Scene, TextStyle},
-    schedule,
+    schedule::{self, SchedState},
     story::{
-        self, Advance, FormatValue, Line, Menu, MenuItem, Overlay, PageDispatch,
-        PageScheduler, PageStep, ScriptChoice, ScriptPage, Story, Style,
+        self, Advance, FormatValue, Line, Menu, MenuItem, Overlay, PageDispatch, PageScheduler,
+        PageStep, SceneBody, ScriptChoice, ScriptPage, Story, Style,
     },
     text::{self, TextTable},
 };
@@ -471,24 +471,44 @@ fn test_story_formats_day_header_through_shared_layout() {
 
 #[test]
 fn test_story_unknown_scene_fails_with_rva() {
-    // A dialogue body is the named `Open`: the RVA and the behaviour name are
-    // both in the failure, so a reached scene is never skipped silently.
-    let error = story::open_scene(0x42c9f).to_string();
-    assert!(error.contains("Open"), "{error}");
-    assert!(error.contains("0x00042c9f"), "{error}");
-    assert!(error.contains(story::SCENE_BEHAVIOUR), "{error}");
-
-    // A body that is not a dialogue scene is still reported by its RVA.
-    let error = story::open_scene(0x00123456).to_string();
-    assert!(error.contains("0x00123456"), "{error}");
-    assert!(error.contains(story::SCENE_BEHAVIOUR), "{error}");
-    for rva in story::DIALOGUE_SCENES {
-        let error = story::open_scene(rva).to_string();
-        assert!(error.contains(&format!("{rva:#010x}")), "{error}");
-        assert!(error.contains("Open"), "{error}");
+    // The five recovered dialogue scene bodies map to their concrete subsystems,
+    // including the early 0x10000a alias of examination body 0x1000a.
+    assert_eq!(story::open_scene(0x42c9f).unwrap(), SceneBody::TrustScreen);
+    assert_eq!(
+        story::open_scene(0x1000a).unwrap(),
+        SceneBody::ExaminationConfirm
+    );
+    let expected = [
+        (0x42c9f, SceneBody::TrustScreen, 0x42c9f, "trust-screen"),
+        (
+            0x10000a,
+            SceneBody::ExaminationConfirm,
+            0x1000a,
+            "examination-flow",
+        ),
+        (0x1baa0, SceneBody::ShopRoom, 0x1baa0, "shop-economy"),
+        (0xf1bd, SceneBody::ExaminationBody, 0xf1bd, "examination-flow"),
+        (
+            0x421d5,
+            SceneBody::PatientDetailCard,
+            0x421d5,
+            "trust-screen",
+        ),
+    ];
+    for (rva, body, canonical_rva, behaviour) in expected {
+        assert!(story::DIALOGUE_SCENES.contains(&rva));
+        let opened = story::open_scene(rva).unwrap();
+        assert_eq!(opened, body);
+        assert_eq!(opened.rva(), canonical_rva);
+        assert_eq!(opened.behaviour(), behaviour);
     }
 
-    // A failed scene does not disturb the waiting page, and the page holds no
+    // A body outside the recovered scene table is still refused with its RVA.
+    let error = story::open_scene(0x00123456).unwrap_err().to_string();
+    assert!(error.contains("0x00123456"), "{error}");
+    assert!(error.contains(story::SCENE_BEHAVIOUR), "{error}");
+
+    // A failed scene lookup does not disturb the waiting page, and the page holds no
     // borrow of the table it was presented from: the table may go away.
     let page = {
         let pool = synthetic_pool();
@@ -498,6 +518,7 @@ fn test_story_unknown_scene_fails_with_rva() {
         let line = Line { segment: pool.header, values: &values };
         story.present(&mut service, &pool.table, line).unwrap();
         let before = story.page().cloned().expect("a page waits");
+        let _ = story::open_scene(0x00999999).unwrap_err();
         assert_eq!(
             story.page(),
             Some(&before),
@@ -508,8 +529,8 @@ fn test_story_unknown_scene_fails_with_rva() {
     assert_eq!(page.rows.len(), 2);
 }
 
-/// A reached scene fails, and neither the wait nor the page is consumed by that
-/// failure: only a host input edge ends a wait.
+/// A failed unknown scene lookup leaves the presented wait untouched: only a
+/// host input edge ends a wait.
 #[test]
 fn test_story_failed_scene_keeps_the_wait() {
     let mut story = Story::new(style());
@@ -519,8 +540,12 @@ fn test_story_failed_scene_keeps_the_wait() {
     let line = Line { segment: pool.header, values: &values };
     story.present(&mut service, &pool.table, line).unwrap();
 
-    let error = story::open_scene(0x10000a).to_string();
-    assert!(error.contains("0x0010000a"), "{error}");
+    assert_eq!(
+        story::open_scene(0x10000a).unwrap(),
+        SceneBody::ExaminationConfirm
+    );
+    let error = story::open_scene(0x00999999).unwrap_err().to_string();
+    assert!(error.contains("0x00999999"), "{error}");
     assert!(story.page().is_some(), "a failed scene keeps the presented page");
 
     // An idle frame consumes nothing; the input edge ends the wait once.
@@ -700,35 +725,37 @@ fn pasture_story_page_scene_record_fails_by_name() {
     assert_eq!(effect.transition(), Some(1));
     assert_eq!(boundary, story::INTRO_SCENE_RVA + 3 * story::SCRIPT_RECORD_BYTES as u32);
 
-    // A consumer step after the presented line still fails by name: a kind-2
-    // command record behind the line is never skipped by the line advance.
+    // A kind-2 command record after the presented line now executes via 0x36bd0
+    // and advances into the page boundary cleanly.
     let mut image = fixture.image.clone();
     write_record(&mut image, 2, 2, 0, 0, 0);
     let page = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap();
     let mut story = Story::new(style());
     story.open_page(shared(&image), page).unwrap();
     story.fill_line();
-    let error = story.confirm_line().unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("Open"), "{text}");
-    assert!(text.contains("dialogue-sequencing"), "{text}");
-    assert!(text.contains("kind 0x2 command record"), "{text}");
-    assert!(text.contains("0x00088aa8"), "the record RVA: {text}");
-    assert_eq!(
-        story.current_line().unwrap().segment,
-        fixture.first,
-        "a failed advance does not replace the current line"
+    assert_eq!(story.confirm_line().unwrap(), Advance::Ended);
+    assert!(story.script().is_none(), "boundary closes after kind-2 execution");
+    assert!(
+        story.take_effect().is_some(),
+        "boundary dispatch records intro effect after kind-2 execution"
     );
 
-    // An unknown record kind fails by name with the record RVA. The record
-    // families 3–5, 0x0a/0x0b and 0x0e/0x0f occur in `.data` without a
-    // recovered handler, so they are never skipped.
+    // Kind 3 is now admitted by the command state machine (`0x436c9d`).
     let mut image = fixture.image.clone();
-    write_record(&mut image, 1, 3, 0, 0, IMAGE_BASE + fixture.first);
-    let error = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("kind 0x3"), "{text}");
-    assert!(text.contains("0x00088a90"), "the record RVA: {text}");
+    write_record(&mut image, 1, 3, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap();
+    assert_eq!(page.steps()[1], PageStep::Command { kind: 3, arg: 0 });
+
+    // Unknown or unadmitted record kinds (`0x0f`, `0xfe`) still fail by name
+    // with the record RVA.
+    for kind in [0x0fu32, 0xfeu32] {
+        let mut image = fixture.image.clone();
+        write_record(&mut image, 1, kind, 0, 0, IMAGE_BASE + fixture.first);
+        let error = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains(&format!("kind {kind:#x}")), "{text}");
+        assert!(text.contains("0x00088a90"), "the record RVA: {text}");
+    }
 
     // A text pointer that lies in no readable text section fails by name too
     // (0x1fff is the gap between `.rdata` and `.trstr`): a runtime buffer is
@@ -985,27 +1012,53 @@ fn pasture_scene_stream_decodes_first_chain() {
     assert_eq!(fourth.boundary_rva(), 0x88fe8);
 
     // Page 0x488e38 is a measured kind-0 base whose first line pointer
-    // 0xc4f7150 is a BSS runtime buffer: not stored text, so it fails by name
-    // with the record RVA instead of reading whatever the buffer holds. The
-    // word also aliases into `.trstr`'s high RVA range by numeric coincidence,
-    // and the unit check rejects the bytes found there.
-    let error = ScriptPage::rebuild(&bytes, 0x88e38).unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("0x00088e38"), "the record RVA: {text}");
-    assert!(text.contains("0x0c4f7150"), "the runtime pointer: {text}");
-    assert!(
-        text.contains("text repertoire") || text.contains("no readable"),
-        "the pointer fails the stored-text predicate: {text}"
+    // 0x0c4f7150 lives in the `.trstr` translated-string section (carrying the
+    // admitted em-dash 0x2014), followed by four `.rdata` lines and a boundary.
+    let fifth = ScriptPage::rebuild(&bytes, 0x88e38)
+        .expect("page 0x488e38 decodes its `.trstr` and `.rdata` lines");
+    assert_eq!(
+        fifth.steps(),
+        &[
+            PageStep::TextLine {
+                segment: 0x0c0f_7150,
+                voice: 0
+            },
+            PageStep::TextLine {
+                segment: 0x574b0,
+                voice: 0
+            },
+            PageStep::TextLine {
+                segment: 0x57500,
+                voice: 0
+            },
+            PageStep::TextLine {
+                segment: 0x57544,
+                voice: 0
+            },
+            PageStep::TextLine {
+                segment: 0x57580,
+                voice: 0
+            },
+            PageStep::PageBoundary,
+        ]
     );
 }
 
 #[test]
 fn pasture_scene_stream_unknown_kind_fails_by_name() {
     let fixture = page_fixture();
-    // Kinds 3–5, 0x0b and 0x0e/0x0f occur in `.data` without a recovered
-    // consumer; the page rebuild admits none of them and names the record.
-    // (0x0a is admitted: the intro gate chain reads it as a marker.)
-    for kind in [3u32, 0x0b, 0x0f] {
+    // Every `0x36bd0` command/marker/effect kind rebuilds cleanly.
+    for kind in [2u32, 3, 4, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x11, 0x14] {
+        let mut image = fixture.image.clone();
+        write_record(&mut image, 1, kind, 0, 0, 0);
+        let page = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA)
+            .unwrap_or_else(|e| panic!("kind {kind:#x} must rebuild: {e:#}"));
+        assert_eq!(page.steps()[1].kind(), kind);
+    }
+
+    // Unadmitted/unknown kinds (`0x0e`, `0x0f`, `0xfe`) still fail by name and
+    // report the record RVA and admitted set.
+    for kind in [0x0eu32, 0x0f, 0xfe] {
         let mut image = fixture.image.clone();
         write_record(&mut image, 1, kind, 0, 0, IMAGE_BASE + fixture.first);
         let error = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap_err();
@@ -1139,9 +1192,8 @@ fn pasture_scene_stream_decodes_choice_group() {
     assert!(text.contains("0x00488a78"), "the page base: {text}");
     assert!(text.contains("no recovered page-load arm"), "{text}");
 
-    // A page whose first presentable record is a command has nothing the
-    // story body's state machine reproduces: it fails by name with the
-    // record RVA and never skips the command.
+    // A leading kind-2 command record executes in place and advances to the
+    // following text line without error.
     let mut image = fixture.image.clone();
     write_record(&mut image, 0, story::KIND_SPEAKER, 0, IMAGE_BASE + fixture.name, 0);
     write_record(&mut image, 1, 2, 0, 0, 0);
@@ -1156,25 +1208,24 @@ fn pasture_scene_stream_decodes_choice_group() {
     write_record(&mut image, 3, story::KIND_PAGE_BREAK, 0, 0, 0);
     let page = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap();
     let mut story = Story::new(style());
-    let error = story.open_page(shared(&image), page).unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("kind 0x2 command record"), "{text}");
-    assert!(text.contains("0x00088a90"), "the record RVA: {text}");
+    story.open_page(shared(&image), page).unwrap();
+    assert_eq!(
+        story.current_line().expect("kind 2 executes before line").segment,
+        fixture.first
+    );
 }
 
 #[test]
 fn pasture_scene_scheduler_runs_intro_boundary() {
     // The decoded scheduler census: 196 presentation-phase keys (`cmp edx` at
-    // 0x315c6) and 67 tail-phase keys (`cmp eax` at 0x35f1a); 70 linear case
-    // bodies apply their measured ops, 193 branch on game state and stay
-    // precise named Opens carrying the body RVA.
+    // 0x315c6) and 67 tail-phase keys (`cmp eax` at 0x35f1a); all 263 case
+    // bodies carry decoded op trees evaluated against live scheduler state.
     assert_eq!(schedule::ROWS.len(), 263);
     let count = |phase| schedule::ROWS.iter().filter(|row| row.phase == phase).count();
     assert_eq!(count(schedule::Phase::Page), 196);
     assert_eq!(count(schedule::Phase::Tail), 67);
-    let linear = schedule::ROWS.iter().filter(|row| row.open.is_none()).count();
-    assert_eq!(linear, 70, "58 presentation + 12 tail linear bodies");
-    assert_eq!(schedule::ROWS.len() - linear, 193);
+    let decoded = schedule::ROWS.iter().filter(|row| row.open.is_none()).count();
+    assert_eq!(decoded, 263, "196 presentation + 67 tail decoded bodies");
 
     // The pure data row for the intro key: dispatch on the page base VA only.
     let intro = PageScheduler::dispatch(0x488a78, IMAGE_BASE, 0x88ac0).unwrap();
@@ -1421,15 +1472,20 @@ fn pasture_scene_scheduler_unknown_page_fails_by_name() {
     );
     assert_eq!(effect.transition(), None);
 
-    // A guarded case body is a precise named Open carrying its body RVA: the
-    // row at 0x487d40 runs a fixed-count loop over an effect array.
-    let error = PageScheduler::dispatch(0x487d40, IMAGE_BASE, 0x87d58).unwrap_err();
-    let text = format!("{error:#}");
-    assert!(text.contains("Open"), "{text}");
-    assert!(text.contains("dialogue-sequencing"), "{text}");
-    assert!(text.contains("0x00487d40"), "{text}");
-    assert!(text.contains("0x000318ee"), "the case body: {text}");
-    assert!(text.contains("branches on game state"), "{text}");
+    // Previously guarded case body `0x487d40` now evaluates cleanly against
+    // scheduler state (`transition = 0xa`, CG unlock, loadless End).
+    let guarded = PageScheduler::dispatch(0x487d40, IMAGE_BASE, 0x87d58).unwrap();
+    let PageDispatch::End { effect } = guarded else {
+        panic!("the 0x487d40 row loads no page");
+    };
+    assert_eq!(effect.transition(), Some(0xa));
+    assert!(
+        effect
+            .resolved_ops()
+            .iter()
+            .any(|op| matches!(op, schedule::ResolvedOp::CgUnlock { .. })),
+        "0x487d40 unlocks CG from live state"
+    );
 }
 
 #[test]
@@ -2633,20 +2689,31 @@ fn pasture_story_scene_draws_no_picture_on_the_played_pages() {
 
 #[test]
 fn pasture_story_picture_kind_fails_by_name() {
-    // Every kind with an arm is carried by `story::KIND_ARMS`, so a page that
-    // does carry one fails by name with the record and the arm RVA instead of
-    // drawing nothing. The effect arm (kind 0x11, `0x36fae`) is the only arm
-    // that writes the effect object, and its draw body composes quads and text
-    // only; a kind the body never dispatches says exactly that.
+    // Effect record (kind 0x11, `0x36fae`) now decodes and executes cleanly
+    // without binding a picture; unknown or unadmitted record kinds (`0x0f`
+    // and `0x2a`) still fail by name with the record/arm RVA.
     let fixture = page_fixture();
     let mut image = fixture.image.clone();
     write_record(&mut image, 1, story::KIND_EFFECT, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap();
+    assert_eq!(
+        page.steps()[1],
+        PageStep::Command {
+            kind: story::KIND_EFFECT,
+            arg: 0,
+        }
+    );
+    let arm = story::kind_arm(story::KIND_EFFECT).expect("the effect arm is recorded");
+    assert_eq!(arm.arm_rva, 0x36fae);
+
+    // An unadmitted arm (`0x0f`) names its `0x36bd0` arm RVA; an unmapped kind
+    // (`0x2a`) reports no arm in `0x36bd0`.
+    write_record(&mut image, 1, 0x0f, 0, 0, 0);
     let error = ScriptPage::rebuild(&image, story::INTRO_SCENE_RVA).unwrap_err();
     let text = format!("{error:#}");
-    assert!(text.contains("kind 0x11"), "{text}");
+    assert!(text.contains("kind 0xf"), "{text}");
     assert!(text.contains("0x00088a90"), "the record RVA: {text}");
-    assert!(text.contains("0x36fae"), "the effect arm RVA: {text}");
-    assert!(text.contains("0xc4bebac"), "the effect object it writes: {text}");
+    assert!(text.contains("0x390db"), "the kind-0x0f arm RVA: {text}");
 
     // A kind no arm of the story body dispatches reports the missing arm.
     write_record(&mut image, 1, 0x2a, 0, 0, 0);
@@ -2682,4 +2749,206 @@ fn pasture_story_picture_kind_fails_by_name() {
     // The two kinds the line loop consumes have no arm of their own.
     assert_eq!(story::kind_arm(story::KIND_TEXT), None);
     assert_eq!(story::kind_arm(story::KIND_PAGE_BREAK), None);
+}
+
+fn write_record_args_at(
+    image: &mut [u8],
+    rva: u32,
+    kind: u32,
+    arg0: u32,
+    arg1: u32,
+    arg2: u32,
+    aux: u32,
+    text: u32,
+) {
+    let inside = rva
+        .checked_sub(DATA_VA)
+        .expect("the record RVA lies above the fixture .data");
+    let offset = DATA_RAW + inside as usize;
+    assert!(
+        offset + story::SCRIPT_RECORD_BYTES <= DATA_RAW + DATA_SIZE,
+        "record {rva:#010x} lies outside the fixture .data"
+    );
+    image[offset..offset + 4].copy_from_slice(&kind.to_le_bytes());
+    image[offset + 4..offset + 8].copy_from_slice(&arg0.to_le_bytes());
+    image[offset + 8..offset + 0xc].copy_from_slice(&arg1.to_le_bytes());
+    image[offset + 0xc..offset + 0x10].copy_from_slice(&arg2.to_le_bytes());
+    image[offset + 0x10..offset + 0x14].copy_from_slice(&aux.to_le_bytes());
+    image[offset + 0x14..offset + 0x18].copy_from_slice(&text.to_le_bytes());
+}
+
+#[test]
+fn pasture_story_command_kinds_execute_and_preserve_patient_updates() {
+    let fixture = page_fixture();
+    let step = story::SCRIPT_RECORD_BYTES as u32;
+
+    // Kind 2 on page 0x489b88 with arg = 0x64 resolves the active patient tag
+    // word (`-0x3c`) into `script_obj().arg0`.
+    let mut image = fixture.image.clone();
+    write_record_args_at(&mut image, 0x89b88, 2, 0x64, 7, 0, 0, 0);
+    write_record_at(
+        &mut image,
+        0x89b88 + step,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.first,
+    );
+    write_record_at(&mut image, 0x89b88 + 2 * step, story::KIND_PAGE_BREAK, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, 0x89b88).unwrap();
+    let mut story = Story::new(style());
+    story.sched_state_mut().active_patient = 1;
+    story
+        .sched_state_mut()
+        .records
+        .get_mut(0)
+        .unwrap()
+        .set_word(-0x3c, 19)
+        .unwrap();
+    assert_eq!(story.script_state(), 0);
+    story.open_page(shared(&image), page).unwrap();
+    assert_eq!(story.script_state(), 1);
+    assert_eq!(story.script_obj().arg0, 19);
+    assert_eq!(story.script_obj().arg1, 7);
+    assert_eq!(story.current_line().unwrap().segment, fixture.first);
+
+    // Kinds 3, 4, 0x0a, 0x0b, 0x0c, 0x0d, 0x10, 0x11, 0x14 on `0x4891b0` /
+    // `0x489318` / `0x489ca8` update script_obj, CG unlocks, and global markers.
+    let mut image = fixture.image.clone();
+    write_record_args_at(&mut image, 0x891b0, 3, 11, 22, 0, 0, 0);
+    write_record_args_at(&mut image, 0x891b0 + step, 4, 0, 0, 0, 0, 0);
+    write_record_args_at(&mut image, 0x891b0 + 2 * step, 0x0d, 0x12, 0, 0, 0, 0);
+    write_record_args_at(&mut image, 0x891b0 + 3 * step, story::KIND_EFFECT, 0x15, 2, 1, 0, 0);
+    write_record_args_at(&mut image, 0x891b0 + 4 * step, 0x14, 4, 0, 0, 0, 0);
+    write_record_at(
+        &mut image,
+        0x891b0 + 5 * step,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.second,
+    );
+    write_record_at(&mut image, 0x891b0 + 6 * step, story::KIND_PAGE_BREAK, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, 0x891b0).unwrap();
+    let mut story = Story::new(style());
+    story.open_page(shared(&image), page).unwrap();
+    assert!(story.sched_state().cg_unlocked[0x12]);
+    assert!(story.sched_state().cg_unlocked[0x15]);
+    assert_eq!(story.script_obj().cg_slot, 0x15);
+    assert_eq!(story.script_obj().pose_state, 2);
+    assert_eq!(story.script_obj().effect_mode, 1);
+    assert_eq!(story.script_obj().bg_slot, 4);
+    assert_eq!(story.sched_state().read_global(0x0c4bc_da0), 1);
+
+    // Kind 0x0a + 0x0c on `0x489ca8` with `arg = 0x64` resolves `tag + 0xa0`,
+    // then `arg = 1` on kind 0x0c resolves `tag + 0xaa` and unlocks CGs.
+    let mut image = fixture.image.clone();
+    write_record_args_at(&mut image, 0x89ca8, 0x0a, 0x64, 0, 0, 0, 0);
+    write_record_args_at(&mut image, 0x89ca8 + step, 0x0c, 1, 0, 0, 0, 0);
+    write_record_at(
+        &mut image,
+        0x89ca8 + 2 * step,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.first,
+    );
+    write_record_at(&mut image, 0x89ca8 + 3 * step, story::KIND_PAGE_BREAK, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, 0x89ca8).unwrap();
+    let mut story = Story::new(style());
+    story.sched_state_mut().active_patient = 1;
+    story
+        .sched_state_mut()
+        .records
+        .get_mut(0)
+        .unwrap()
+        .set_word(-0x3c, 5)
+        .unwrap();
+    story.open_page(shared(&image), page).unwrap();
+    assert!(story.sched_state().cg_unlocked[0xa5]);
+    assert!(story.sched_state().cg_unlocked[0xaf]);
+    assert_eq!(story.script_obj().cg_slot, 0xaf);
+
+    // Kind 0x0b + 0x10 + 0x0c return arm on `TUTORIAL_INFO_PAGES[0]` (`0x489318`)
+    // updates CG/pose state and jumps back to `TUTORIAL_PAGE_RVA` record 9.
+    let mut image = fixture.image.clone();
+    for idx in 0..9u32 {
+        write_record_at(
+            &mut image,
+            story::TUTORIAL_PAGE_RVA + idx * step,
+            story::KIND_TEXT,
+            0,
+            0,
+            IMAGE_BASE + fixture.first,
+        );
+    }
+    write_record_at(
+        &mut image,
+        story::TUTORIAL_PAGE_RVA + 9 * step,
+        story::KIND_TEXT,
+        0,
+        0,
+        IMAGE_BASE + fixture.second,
+    );
+    write_record_at(
+        &mut image,
+        story::TUTORIAL_PAGE_RVA + 10 * step,
+        story::KIND_PAGE_BREAK,
+        0,
+        0,
+        0,
+    );
+    write_record_args_at(&mut image, 0x89318, 0x0b, 0x20, 0, 0, 0, 0);
+    write_record_args_at(&mut image, 0x89318 + step, 0x10, 0, 0, 0, 0, 0);
+    write_record_args_at(&mut image, 0x89318 + 2 * step, 0x0c, 0, 0, 0, 0, 0);
+    write_record_at(&mut image, 0x89318 + 3 * step, story::KIND_PAGE_BREAK, 0, 0, 0);
+    let page = ScriptPage::rebuild(&image, 0x89318).unwrap();
+    let mut story = Story::new(style());
+    story.open_page(shared(&image), page).unwrap();
+    assert!(story.sched_state().cg_unlocked[0x20]);
+    assert_eq!(
+        story.script().unwrap().base_rva(),
+        story::TUTORIAL_PAGE_RVA,
+        "kind 0x0c on tutorial info page returns to tutorial page"
+    );
+    assert_eq!(story.current_line().unwrap().segment, fixture.second);
+}
+
+#[test]
+fn pasture_schedule_evaluates_guarded_and_computed_rows() {
+    let image_base = 0x400000;
+
+    // `0x48b928` (`cmovge at 0x35ea5`): branches on day (`0x0c4bc_320 >= 0x15`).
+    let mut early = SchedState::new();
+    early.day = 3;
+    let dispatch = PageScheduler::dispatch_with_state(0x48b928, image_base, 0x8b928, &mut early, None).unwrap();
+    let PageDispatch::NextPage { base_rva, effect } = dispatch else {
+        panic!("0x48b928 must load a computed target page");
+    };
+    assert_eq!(base_rva, 0x89720);
+    assert_eq!(effect.resolved_script_state(), 1);
+    assert_eq!(early.script_state, 1);
+
+    let mut late = SchedState::new();
+    late.day = 0x15;
+    let dispatch = PageScheduler::dispatch_with_state(0x48b928, image_base, 0x8b928, &mut late, None).unwrap();
+    let PageDispatch::NextPage { base_rva, effect } = dispatch else {
+        panic!("0x48b928 must load a computed target page");
+    };
+    assert_eq!(base_rva, 0x897b0);
+    assert_eq!(effect.resolved_script_state(), 1);
+
+    // `0x48b088` (`PatientCmp`): active patient `-0x3c` word selects CG unlock formula.
+    let mut low = SchedState::new();
+    low.active_patient = 1;
+    low.records.get_mut(0).unwrap().set_word(-0x3c, 3).unwrap();
+    let dispatch = PageScheduler::dispatch_with_state(0x48b088, image_base, 0x8b088, &mut low, None).unwrap();
+    assert!(matches!(dispatch, PageDispatch::End { .. }));
+    assert!(low.cg_unlocked[3 * 20 + 18]);
+
+    let mut mid = SchedState::new();
+    mid.active_patient = 1;
+    mid.records.get_mut(0).unwrap().set_word(-0x3c, 22).unwrap();
+    PageScheduler::dispatch_with_state(0x48b088, image_base, 0x8b088, &mut mid, None).unwrap();
+    assert!(mid.cg_unlocked[22 + 160]);
 }

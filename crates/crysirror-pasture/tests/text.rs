@@ -283,18 +283,20 @@ fn test_scan_pool_real_exe_matches_probe_counts() {
     };
     let table = scan_real_pool(Path::new(&dir));
 
-    assert_eq!(table.len(), 3642);
-    assert_eq!(table.total_chars(), 51997);
+    // Admitting em-dash U+2014 recovers 40 additional pointer-referenced
+    // translated dialogue lines (34 in `.rdata`, 6 in `.trstr`).
+    assert_eq!(table.len(), 3682);
+    assert_eq!(table.total_chars(), 52893);
     assert_eq!(table.kana_segments(), 226);
     assert_eq!(table.format_segments(FormatKind::S), 21);
     assert_eq!(table.format_segments(FormatKind::D), 11);
-    assert_eq!(table.pointer_referenced(), 3422);
+    assert_eq!(table.pointer_referenced(), 3462);
     assert_eq!(
         table
             .iter()
             .filter(|segment| segment.section() == ".trstr")
             .count(),
-        97
+        103
     );
     let kana_chars: usize = table
         .iter()
@@ -307,7 +309,7 @@ fn test_scan_pool_real_exe_matches_probe_counts() {
         .filter(|segment| segment.section() == ".trstr")
         .map(|segment| segment.chars())
         .sum();
-    assert_eq!(trstr_chars, 1396);
+    assert_eq!(trstr_chars, 1488);
     // The census premise behind layout-driven wrapping: the pool has no
     // control units and no embedded newlines.
     assert!(

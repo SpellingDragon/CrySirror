@@ -37,9 +37,8 @@
 //!   same DATA screen in the save direction (`0x42a2b8`), whose confirmations
 //!   write, load or clear one record through the client Save mount (design
 //!   08.16); slot 5 opens the settings screen (`0x42a3aa` stores screen state
-//!   `0x15`, design 08.19). The bar runs before the dialogue advance and is
-//!   drawn on every game frame while `dialogue-sequencing` is open (README
-//!   delivery bridge).
+//!   `0x15`, design 08.19). The bar runs before the dialogue advance and draws
+//!   under the native gate (`0xc4bdf78 == 1 && 0xc4bdf58 == 0`, `0x42e230`).
 //! - **settings** — the settings body (`0x42ec50` update, `0x42f7a0` draw,
 //!   [`crate::settings`]) edits the four `system.dat` words (slot 1 two-state,
 //!   slots 2–4 volume 0..=100). The volumes are the native gain words: every
@@ -61,10 +60,12 @@
 //!   [`save::import_original`](crate::save::import_original), which needs the
 //!   client Save mount.
 //!
-//! What stays `Open` is named, never silent: the scene command stream behind
-//! the intro page's boundary (the page scheduler `0x315a0`, `0x488ad8` ->
-//! `0x488ec8` and its successors), the rest of the dialogue sequencing and the
-//! per-scene bodies behind it. The examination flow is
+//! [`crate::story::PageScheduler`] drives the script-record state machine
+//! (`0x36bd0`–`0x39130`) and evaluates the conditional/computed page-scheduler
+//! rows (`schedule::ROWS`), gating the command bar on live `0xC4BDF58` and
+//! `0xC4BDF78`. What stays `Open` is named, never silent: unlocated runtime
+//! callers (such as the per-screen trigger of the day path) and unimplemented
+//! page keys outside `schedule::ROWS`. The examination flow is
 //! [`PastureVm::begin_examination`] over [`crate::examination::Examination`],
 //! the per-record update at `0x29480` is
 //! [`crate::rules::PatientUpdateHook`], and the option menus are the groups
@@ -274,6 +275,11 @@ impl TickHooks for Stage {
         // per-page answer arm (0x438a0c/0x438a31/0x438a5a for the tutorial
         // page).
         if self.story.current_choice().is_some() {
+            self.story.sched_state_mut().sync_from_records(
+                self.game.day().day(),
+                self.game.week(),
+                self.game.records(),
+            );
             if let Some(option) = self
                 .story
                 .choice_at(input.pointer[0], input.pointer[1])
@@ -283,6 +289,9 @@ impl TickHooks for Stage {
                 self.story.select_choice(option);
                 if edge {
                     self.story.answer_choice()?;
+                    self.story
+                        .sched_state()
+                        .sync_to_records(self.game.records_mut());
                     return Ok(());
                 }
             }
@@ -294,6 +303,9 @@ impl TickHooks for Stage {
             }
             if input.pressed & buttons::ENTER != 0 {
                 self.story.answer_choice()?;
+                self.story
+                    .sched_state()
+                    .sync_to_records(self.game.records_mut());
             }
             return Ok(());
         }
@@ -306,11 +318,27 @@ impl TickHooks for Stage {
                 if self.story.fill_line() {
                     return Ok(());
                 }
+                self.story.sched_state_mut().sync_from_records(
+                    self.game.day().day(),
+                    self.game.week(),
+                    self.game.records(),
+                );
                 self.story.confirm_line()?;
+                self.story
+                    .sched_state()
+                    .sync_to_records(self.game.records_mut());
                 return Ok(());
             }
             if edge {
+                self.story.sched_state_mut().sync_from_records(
+                    self.game.day().day(),
+                    self.game.week(),
+                    self.game.records(),
+                );
                 self.story.confirm_line()?;
+                self.story
+                    .sched_state()
+                    .sync_to_records(self.game.records_mut());
                 return Ok(());
             }
         }
@@ -343,7 +371,15 @@ impl TickHooks for Stage {
         // A closed page queues the measured next scene step (the start
         // controller's event page 0x4088f6 or the rest screen's first page
         // 0x41745c); it opens on the tick after the page ended.
+        self.story.sched_state_mut().sync_from_records(
+            self.game.day().day(),
+            self.game.week(),
+            self.game.records(),
+        );
         self.story.advance_scene()?;
+        self.story
+            .sched_state()
+            .sync_to_records(self.game.records_mut());
         Ok(())
     }
 
@@ -360,6 +396,11 @@ impl TickHooks for Stage {
     fn restore(&mut self, bytes: &[u8]) -> Result<()> {
         self.game.restore_port(bytes)?;
         self.story = Story::new(story_style());
+        self.story.sched_state_mut().sync_from_records(
+            self.game.day().day(),
+            self.game.week(),
+            self.game.records(),
+        );
         self.sampled = SampledInput::default();
         Ok(())
     }
@@ -446,6 +487,8 @@ pub struct Screens {
     shop: Option<ShopRoom>,
     /// Network sub-page 2, the live grid.
     live: Option<LiveRoom>,
+    /// Native campaign command-bar gate `0xc4bdf78` (`1` active on game entry, `0` in boot/title).
+    bar_gate: u32,
     halted: bool,
 }
 
@@ -477,6 +520,7 @@ impl Screens {
             execution: None,
             shop: None,
             live: None,
+            bar_gate: 0,
             halted: false,
         }
     }
@@ -688,16 +732,26 @@ impl Screens {
         }
     }
 
+    /// Live campaign command-bar gate word `0xc4bdf78` (`1` active, `0` inactive).
+    pub const fn bar_gate(&self) -> u32 {
+        self.bar_gate
+    }
+
+    /// Update the live campaign command-bar gate word `0xc4bdf78`.
+    pub fn set_bar_gate(&mut self, value: u32) {
+        self.bar_gate = value;
+    }
+
     /// The native command-bar gate `0xc4bdf78 == 1 && 0xc4bdf58 == 0`
     /// (draw body `0x42e230`/`0x42e23d`/`0x42e244`).
     ///
-    /// The campaign word `0xc4bdf78` is set by the new-game/continue stores
-    /// (`0x83bb`, `0x85b2`), which the port represents with the game mode; the
-    /// script-state word `0xc4bdf58` is 1 while the page loader `0x431120`
-    /// holds a scripted page and 0 after the page scheduler `0x315a0` runs,
-    /// which the port reads from its open script page.
+    /// The campaign word `0xc4bdf78` is set to `1` by the new-game/continue stores
+    /// (`0x83bb`, `0x85b2`) and updated by boundary rows; the script-state word
+    /// `0xc4bdf58` is `1` while the page loader `0x431120` holds a scripted page,
+    /// `0` after the page scheduler `0x315a0` clears it, or explicit `2`/`4`/`5`
+    /// stored by a scheduler row.
     pub const fn command_bar_gate(&self, script_state: u32) -> bool {
-        matches!(self.screen, Screen::Game) && script_state == 0
+        matches!(self.screen, Screen::Game) && self.bar_gate == 1 && script_state == 0
     }
 
     /// The command-bar object (`0xc4bdf88` hover).
@@ -723,6 +777,7 @@ impl Screens {
     /// commission, network and skills screens.
     pub fn enter_title(&mut self) {
         self.screen = Screen::Title;
+        self.bar_gate = 0;
         self.title.clear();
         self.data = None;
         self.settings = None;
@@ -738,11 +793,12 @@ impl Screens {
     }
 
     /// The game stores (`0x408381`, `0x408578`): enter the game with the map
-    /// screen (`0xc4bdf5c = 0`) and leave the DATA, settings, commission,
-    /// network and skills screens.
+    /// screen (`0xc4bdf5c = 0`), set the command-bar gate word (`0xc4bdf78 = 1`),
+    /// and leave the sub-screens closed.
     pub fn enter_game(&mut self) {
         self.screen = Screen::Game;
         self.game = GameScreen::Map;
+        self.bar_gate = 1;
         self.bar.clear();
         self.data = None;
         self.settings = None;
@@ -1286,12 +1342,10 @@ impl PastureVm {
     /// One native day advance (`0x27b17`) with the autosave the deadline at
     /// `0x27cfb` guards.
     ///
-    /// The native caller of the day path is inside the per-screen flow that is
-    /// still `Open` (`dialogue-sequencing`'s scene chain), so there is no
-    /// recovered trigger to wire it to. The measured day path is exposed here
-    /// rather than behind an invented timer or input binding; the autosave slot
-    /// it writes is the ordinary `SaveBlob`. The hook sees the live week word
-    /// before the day body clears it (`rules::GameState::advance_day`).
+    /// The measured day path is exposed directly rather than behind an invented
+    /// timer or input binding; the autosave slot it writes is the ordinary
+    /// `SaveBlob`. The hook sees the live week word before the day body clears
+    /// it (`rules::GameState::advance_day`).
     pub fn begin_day(&mut self, host: &mut dyn HostServices) -> Result<DayChange> {
         if self.session.is_none() {
             self.boot(host)?;
@@ -1440,13 +1494,17 @@ fn start_or_continue(
         StartOutcome::NewCampaign => {
             let page = ScriptPage::rebuild(image, INTRO_SCENE_RVA)
                 .context("rebuild the intro script page from game.exe .data")?;
-            machine
-                .hooks_mut()
-                .story
-                .open_intro(Arc::clone(image), page)?;
+            let stage = machine.hooks_mut();
+            stage.story.sched_state_mut().sync_from_records(
+                stage.game.day().day(),
+                stage.game.week(),
+                stage.game.records(),
+            );
+            stage.story.open_intro(Arc::clone(image), page)?;
         }
     }
     screens.enter_game();
+    machine.hooks_mut().story.sched_state_mut().bar_gate = screens.bar_gate();
     Ok(())
 }
 
@@ -1486,6 +1544,10 @@ fn apply_story_effect(
     let Some(effect) = machine.hooks_mut().story.take_effect() else {
         return Ok(());
     };
+    {
+        let stage = machine.hooks_mut();
+        stage.story.sched_state().sync_to_records(stage.game.records_mut());
+    }
     for site in effect.se_sites() {
         let gain = trigger_gain(machine.hooks().game.system(), site)?;
         audio::trigger(host, client, site, false, gain)
@@ -1496,6 +1558,9 @@ fn apply_story_effect(
         // The measured non-map words select unported screens; the effect keeps
         // them so a later row can consume the same record.
         Some(_) | None => {}
+    }
+    if let Some(gate) = effect.bar_gate() {
+        screens.set_bar_gate(gate);
     }
     if let Some(word) = effect.bar_hover() {
         ensure!(
@@ -1519,13 +1584,10 @@ fn apply_story_effect(
 /// frame (`0x42e93d`/`0x42e947`). Everything is one command batch, which is
 /// what the native tick does.
 ///
-/// The bar follows the native gate (`0xc4bdf78 == 1`, script state 0, draw
-/// body `0x42e230`–`0x42e244`) with one exception: while a scripted page waits,
-/// the 08.16 delivery bridge keeps the bar drawable so the save step can still
-/// reach the DATA screen (README known difference; removal belongs to the
-/// delivery-step rework). A line whose id is outside the pool (a one-unit run)
-/// is read from the executable's text sections by the same predicate instead
-/// of failing.
+/// The bar follows the native gate (`0xc4bdf78 == 1 && 0xc4bdf58 == 0`, draw
+/// body `0x42e230`–`0x42e244`). A line whose id is outside the pool (a one-unit
+/// run) is read from the executable's text sections by the same predicate
+/// instead of failing.
 fn draw_hud(
     stage: &Stage,
     screens: &Screens,
@@ -1581,7 +1643,7 @@ fn draw_hud(
             },
         )?;
     }
-    let script_state = u32::from(stage.story.script().is_some());
+    let script_state = stage.story.script_state();
     if let Some(examination) = screens.examination() {
         // The native screen state 0xb draws the five submits' values; the quad
         // art is the README's known difference (examination::Examination).
@@ -1621,7 +1683,7 @@ fn draw_hud(
         skills.draw(scene, host, text, image)?;
     } else if let Some(data) = screens.data() {
         data.draw(scene, host, text)?;
-    } else if screens.command_bar_gate(script_state) || script_state != 0 {
+    } else if screens.command_bar_gate(script_state) {
         screens.bar().draw(scene, host)?;
     }
     scene.finish(host)
@@ -1803,9 +1865,7 @@ fn route_game_ui(
             match action {
                 // Commission ids 1..=5 (`0x41a4ac`–`0x41a52d`): the
                 // destination-3 branch runs the 12-slot free-person scan and
-                // opens the picker. A board whose pool lists nobody takes the
-                // native failure arm (se 3 + page `0x489990`, a script page the
-                // delivery bridge owns) and stays put.
+                // opens the picker. When the pool lists nobody, keep the board open.
                 CommissionAction::Assign { target, .. } => {
                     let id = target.saturating_sub(1);
                     match AssignRoom::new(id, screens.persons()) {
@@ -1883,15 +1943,14 @@ fn route_game_ui(
     if screens.live().is_some() {
         let pointer = data_pointer(input);
         // The live body `0x416380`: the record grid, the hover and the close
-        // paths. A cell click names the script page its kind loads (`0x4854a8`
-        // and the eight siblings); that page is a delivery-bridge item (04.3),
-        // so the click is consumed and the grid stays.
+        // paths. A cell click reports the script page VA (`0x4854a8` and siblings);
+        // page execution runs when the live caller hands that VA to `PageScheduler`.
         let update = screens
             .live_mut()
             .expect("the live grid is open")
             .update(&pointer);
         if let Some(page) = update.page {
-            log::debug!("live page {page:#x} waits on the story delivery bridge");
+            log::debug!("live grid selected page {page:#x}");
         }
         if update.close {
             screens.close_live();
@@ -2013,52 +2072,55 @@ fn route_game_ui(
         }
         return Ok(());
     }
-    // The command bar's hover is stored every frame; a left press on a slot is
-    // dispatched there and consumed, including slot 5 (settings).
-    let hit = screens
-        .bar_mut()
-        .pointer(input.pointer_x, input.pointer_y);
-    if hit.is_some() && input.buttons_pressed & buttons::MOUSE_LEFT != 0 {
-        if let Some(item) = screens.bar().click(input.pointer_x, input.pointer_y)? {
-            match item.dispatch()? {
-                Some(CommandDispatch::Commission) => {
-                    // `0x42a19f`: screen state 4 with the two hover words
-                    // cleared. The record writer is unlocated, so the board
-                    // opens empty.
-                    screens.open_commission(CommissionScreen::new());
+    let script_state = machine.hooks().story.script_state();
+    if screens.command_bar_gate(script_state) {
+        // The command bar's hover and clicks are active only when 0xc4bdf78 == 1
+        // and 0xc4bdf58 == 0 (`0x42e230`–`0x42e244`).
+        let hit = screens
+            .bar_mut()
+            .pointer(input.pointer_x, input.pointer_y);
+        if hit.is_some() && input.buttons_pressed & buttons::MOUSE_LEFT != 0 {
+            if let Some(item) = screens.bar().click(input.pointer_x, input.pointer_y)? {
+                match item.dispatch()? {
+                    Some(CommandDispatch::Commission) => {
+                        // `0x42a19f`: screen state 4 with the two hover words
+                        // cleared. The record writer is unlocated, so the board
+                        // opens empty.
+                        screens.open_commission(CommissionScreen::new());
+                    }
+                    Some(CommandDispatch::Item) => {
+                        // `0x42a1d1`: screen state 5 with both hover words cleared.
+                        screens.open_item(ItemScreen::new());
+                    }
+                    Some(CommandDispatch::Network) => {
+                        // `0x42a22c`: screen state 6 with the hover, the sub-page
+                        // word and the close hover cleared. The unlock and badge
+                        // arrays belong to the save reader, so the hub opens empty.
+                        screens.open_network(NetworkScreen::new());
+                    }
+                    Some(CommandDispatch::Skills) => {
+                        // `0x42a266`: screen state 7 with the two hover words
+                        // cleared. The learned array belongs to the save reader, so
+                        // the page opens with every skill unlearned.
+                        screens.open_skills(SkillsScreen::new());
+                    }
+                    Some(CommandDispatch::Data) => {
+                        let list = SlotList::scan(host, client)?;
+                        screens.open_game_data(DataScreen::new(list, DataDirection::Save));
+                    }
+                    Some(CommandDispatch::Settings) => {
+                        // `0x42a3aa`: screen state 0x15 with the settings object
+                        // cleared and the live `system.dat` words loaded. Like the
+                        // title entry, the native applies no gain here; the words
+                        // are read at each voice creation.
+                        let settings = Settings::from_table(machine.hooks().game.system())?;
+                        screens.open_settings(settings);
+                    }
+                    None => {}
                 }
-                Some(CommandDispatch::Item) => {
-                    // `0x42a1d1`: screen state 5 with both hover words cleared.
-                    screens.open_item(ItemScreen::new());
-                }
-                Some(CommandDispatch::Network) => {
-                    // `0x42a22c`: screen state 6 with the hover, the sub-page
-                    // word and the close hover cleared. The unlock and badge
-                    // arrays belong to the save reader, so the hub opens empty.
-                    screens.open_network(NetworkScreen::new());
-                }
-                Some(CommandDispatch::Skills) => {
-                    // `0x42a266`: screen state 7 with the two hover words
-                    // cleared. The learned array belongs to the save reader, so
-                    // the page opens with every skill unlearned.
-                    screens.open_skills(SkillsScreen::new());
-                }
-                Some(CommandDispatch::Data) => {
-                    let list = SlotList::scan(host, client)?;
-                    screens.open_game_data(DataScreen::new(list, DataDirection::Save));
-                }
-                Some(CommandDispatch::Settings) => {
-                    // `0x42a3aa`: screen state 0x15 with the settings object
-                    // cleared and the live `system.dat` words loaded. Like the
-                    // title entry, the native applies no gain here; the words
-                    // are read at each voice creation.
-                    let settings = Settings::from_table(machine.hooks().game.system())?;
-                    screens.open_settings(settings);
-                }
-                None => {}
             }
+            input.buttons_pressed &= !buttons::MOUSE_LEFT;
         }
-        input.buttons_pressed &= !buttons::MOUSE_LEFT;
     }
     Ok(())
 }
@@ -2354,6 +2416,14 @@ fn load_into_game(
     machine.hooks_mut().replace_system(table)?;
     machine.hooks_mut().story = Story::new(story_style());
     screens.enter_game();
+    let gate = screens.bar_gate();
+    let stage = machine.hooks_mut();
+    stage.story.sched_state_mut().bar_gate = gate;
+    stage.story.sched_state_mut().sync_from_records(
+        stage.game.day().day(),
+        stage.game.week(),
+        stage.game.records(),
+    );
     Ok(())
 }
 
