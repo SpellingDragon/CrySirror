@@ -59,3 +59,32 @@ v.stop();
         at = found;
     }
 }
+
+#[test]
+fn prepare_without_open_video_is_noop_like_native_krkr() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("assets")).unwrap();
+    std::fs::write(
+        d.path().join("assets/startup.tjs"),
+        r#"
+var w = new Window();
+var v = new VideoOverlay(w);
+try { v.open("missing_op.mpg"); } catch(e) {}
+v.prepare();
+Debug.message("prepare_noop_ok " + v.status);
+"#,
+    )
+    .unwrap();
+    let p = serde_json::from_value(json!({"schema":2,"name":"video-noop","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-video-noop","config":{"canvas":[32,32]}}]})).unwrap();
+    let path = d.path().join("project.json");
+    std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
+    let mut a = AdapterRegistry::default();
+    crysirror_krkr::register(&mut a).unwrap();
+    let mut r = Runtime::with_registry(p, &path, &d.path().join("state"), a).unwrap();
+    for _ in 0..4 {
+        let result = r.tick(16, InputFrame::default());
+        assert!(result.is_ok(), "{result:?}");
+    }
+    let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("prepare_noop_ok unload"), "unexpected log: {log}");
+}
