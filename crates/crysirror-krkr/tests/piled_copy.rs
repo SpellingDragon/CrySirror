@@ -182,3 +182,30 @@ source.fillRect(0,0,3,1,0xff000000);
         pixels
     );
 }
+
+#[test]
+fn piled_copy_allows_cleared_visible_opaque_child_with_straight_alpha() {
+    let (_dir, mut runtime) = fixture(
+        r#"
+var w=new Window();var base=new Layer(w,null);w.visible=true;
+var source=new Layer(w,base);source.setImageSize(8,8);source.setSizeToImageSize();source.type=ltOpaque;
+source.fillRect(0,0,8,8,0xff112233);
+var child=new Layer(w,source);child.setSize(4,4);child.setImageSize(4,4);
+child.face=dfAlpha;child.fillRect(0,0,4,4,0);child.type=ltOpaque;child.visible=true;
+var dest=new Layer(w,base);dest.setImageSize(8,8);dest.setSizeToImageSize();dest.visible=true;
+dest.piledCopy(0,0,source,0,0,8,8);
+var alphaParent=new Layer(w,base);alphaParent.setImageSize(8,8);alphaParent.setSizeToImageSize();alphaParent.type=ltAlpha;
+var child2=new Layer(w,alphaParent);child2.setSize(4,4);child2.setImageSize(4,4);
+child2.face=dfAlpha;child2.fillRect(0,0,4,4,0);child2.type=ltCoverRect;child2.visible=true;
+dest.piledCopy(0,0,alphaParent,0,0,8,8);
+Debug.message('opaque-child-piled-ok');
+"#,
+    );
+    runtime.tick(0, InputFrame::default()).unwrap();
+    let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("opaque-child-piled-ok"), "{log}");
+    assert!(
+        log.contains("opaque child composed with straight alpha"),
+        "{log}"
+    );
+}

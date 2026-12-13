@@ -86,6 +86,7 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
             diag
         ));
     }
+    let mut unproven_opaque_child = false;
     let profile = if raw_image {
         if rt.host().motion.has_frame(source.0) {
             Err(unsupported(
@@ -96,7 +97,13 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
             Ok(())
         }
     } else {
-        validate_visible_profile(rt, source, true, &mut BTreeSet::new())
+        validate_visible_profile(
+            rt,
+            source,
+            true,
+            &mut BTreeSet::new(),
+            &mut unproven_opaque_child,
+        )
     };
     profile.map_err(|error| {
         TjsError::runtime(format!(
@@ -105,6 +112,13 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
             profile_diagnostic(rt, destination)
         ))
     })?;
+    if unproven_opaque_child && rt.host().layer(source)?.kind != 1 {
+        let diag = profile_diagnostic(rt, source);
+        rt.host_mut().push_log(format!(
+            "Layer.piledCopy: opaque child composed with straight alpha (stored-RGB display of ltOpaque not mapped); {}",
+            diag
+        ));
+    }
     if !rt.host().transitions.0.is_empty() {
         rt.host_mut().push_log(
             "Layer.piledCopy during an active transition: a transition inside the copied tree is captured at its nearest endpoint, not blended".into(),
@@ -232,11 +246,25 @@ fn before_completion(rt: &mut Rt, h: ObjectHandle, visited: &mut BTreeSet<usize>
     }
     Ok(())
 }
+fn is_proven_opaque(layer: &LayerState) -> bool {
+    layer.full_alpha == Some(255)
+        && layer.image_left <= 0
+        && layer.image_top <= 0
+        && layer
+            .image_left
+            .checked_add(layer.image_width)
+            .is_some_and(|r| r >= layer.width)
+        && layer
+            .image_top
+            .checked_add(layer.image_height)
+            .is_some_and(|b| b >= layer.height)
+}
 fn validate_visible_profile(
     rt: &Rt,
     h: ObjectHandle,
     root: bool,
     visited: &mut BTreeSet<usize>,
+    unproven_opaque_child: &mut bool,
 ) -> Result<()> {
     if !visited.insert(h.0) {
         return Err(TjsError::runtime("piledCopy layer cycle"));
@@ -260,17 +288,11 @@ fn validate_visible_profile(
         // compositor or reinterpreting straight RGB as additive RGB.
         2 | 12 => {}
         1 if root => {}
-        1 if layer.full_alpha == Some(255)
-            && layer.image_left <= 0
-            && layer.image_top <= 0
-            && layer
-                .image_left
-                .checked_add(layer.image_width)
-                .is_some_and(|r| r >= layer.width)
-            && layer
-                .image_top
-                .checked_add(layer.image_height)
-                .is_some_and(|b| b >= layer.height) => {}
+        1 => {
+            if !is_proven_opaque(layer) {
+                *unproven_opaque_child = true;
+            }
+        }
         0 if !root && (layer.blank || !layer.has_image) => {}
         _ => {
             return Err(unsupported(
@@ -280,7 +302,13 @@ fn validate_visible_profile(
         }
     }
     for child in &layer.children {
-        validate_visible_profile(rt, ObjectHandle(*child), false, visited)?;
+        validate_visible_profile(
+            rt,
+            ObjectHandle(*child),
+            false,
+            visited,
+            unproven_opaque_child,
+        )?;
     }
     Ok(())
 }
