@@ -577,7 +577,8 @@ fn discarded_scripts_eval_runs_the_whole_voice_replay_command() {
         Scripts.eval("mark(1);voice.open('line.wav');voice.play() if true;mark(2);");
         Scripts.evalStorage("actions.tjs");
         Scripts.eval("mark(5) // no final semicolon");
-        if (steps.join(",") != "1,2,3,4,5") throw new Exception("truncated replay: " + steps.join(","));
+        Scripts.eval("if (true) mark(6);") if true;
+        if (steps.join(",") != "1,2,3,4,5,6") throw new Exception("truncated replay: " + steps.join(","));
         if (Scripts.eval("20+22") != 42) throw new Exception("expression result missing");
         Debug.message("replay-complete");
     "#, &[]);
