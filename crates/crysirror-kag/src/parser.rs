@@ -2344,7 +2344,7 @@ impl KagParser {
             .map_or((spec.as_str(), None), |(name, default)| {
                 (name, Some(default.to_owned()))
             });
-        for param in &self.macro_params {
+        for param in self.macro_params.iter().rev() {
             if let Attribute::Named {
                 name: param_name,
                 value,
@@ -4017,5 +4017,27 @@ mod tests {
         // continues in first.ks instead of skipping the control tag.
         assert_eq!(next_with(&mut parser, &mut host).tagname, "wait");
         assert_eq!(parser.call_stack_depth(), 0);
+    }
+
+    #[test]
+    fn duplicate_attributes_use_last_written_value() {
+        let mut parser = KagParser::new();
+        parser
+            .load_scenario_text(
+                "system_config.ks",
+                "[jump target=\"system_config\" target=*config_redraw]\n[fail]\n*config_redraw\n[wait cond=false cond=true][macro name=m][show val=%x][endmacro][m x=1 x=2]",
+            )
+            .unwrap();
+        let mut host = TestHost::default();
+        host.bools.insert("false".into(), false);
+        host.bools.insert("true".into(), true);
+
+        let wait = next_with(&mut parser, &mut host);
+        assert_eq!(wait.tagname, "wait");
+        assert!(wait.attr("cond").is_none());
+
+        let show = next_with(&mut parser, &mut host);
+        assert_eq!(show.tagname, "show");
+        assert_eq!(lit(&show, "val"), Some("2"));
     }
 }
