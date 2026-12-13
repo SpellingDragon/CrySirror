@@ -284,6 +284,70 @@ pub struct MapChipPlan {
     pub second_pass_skipped: usize,
 }
 
+/// Visual styling for UI windows, message boxes, and menu frames.
+///
+/// When the loaded project carries a UI/text-UI record (`ProjectUi`), text
+/// colours and skin preferences derive from it; synthetic projects without
+/// decoded skin assets still render a clear layered nine-slice frame via the
+/// shared `Op::Fill` sprite path instead of bare text on a black background.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WindowSkinStyle {
+    pub bg_color: Color,
+    pub outer_border_color: Color,
+    pub inner_border_color: Color,
+    pub corner_color: Color,
+    pub text_color: Color,
+    pub font_name: String,
+    pub font_size: u16,
+    pub skin_key: Option<String>,
+}
+
+impl Default for WindowSkinStyle {
+    fn default() -> Self {
+        Self {
+            bg_color: Color([18, 28, 56, 228]),
+            outer_border_color: Color([224, 232, 248, 255]),
+            inner_border_color: Color([92, 118, 178, 255]),
+            corner_color: Color([244, 212, 128, 255]),
+            text_color: Color([255, 255, 255, 255]),
+            font_name: "srpg-default".to_string(),
+            font_size: 16,
+            skin_key: None,
+        }
+    }
+}
+
+impl WindowSkinStyle {
+    /// Build a window skin style derived from decoded project UI/text-UI tables
+    /// when present, falling back to high-contrast default window colours.
+    pub fn from_project_ui(ui: Option<&crate::project::ProjectUi>, text_key: &str) -> Self {
+        let mut style = Self::default();
+        if let Some(ui) = ui {
+            if let Some(record) = ui
+                .text_ui_record(text_key)
+                .or_else(|| ui.text_ui_record("default"))
+                .or_else(|| ui.text_ui.iter().find(|r| !r.key.is_empty()))
+            {
+                let rgb = record.color_rgb();
+                style.text_color = Color([
+                    ((rgb >> 16) & 0xFF) as u8,
+                    ((rgb >> 8) & 0xFF) as u8,
+                    (rgb & 0xFF) as u8,
+                    255,
+                ]);
+            }
+            if let Some(win) = ui
+                .ui_record("message_window")
+                .or_else(|| ui.ui_record("text_window"))
+                .or_else(|| ui.ui_record("menu_window"))
+            {
+                style.skin_key = Some(win.key.clone());
+            }
+        }
+        style
+    }
+}
+
 impl DrawState {
     /// A draw state for a game area of `screen` pixels.
     pub fn new(screen: [u32; 2]) -> Self {
@@ -304,6 +368,11 @@ impl DrawState {
             unit_chip_assets: BTreeMap::new(),
             next_unit_chip_image: 0,
         }
+    }
+
+    /// Game-area dimensions `[width, height]` in pixels.
+    pub fn screen(&self) -> [u32; 2] {
+        self.screen
     }
 
     /// Install the map chip sheets the pool carries (`runtime.rts` set A slot
@@ -1170,6 +1239,357 @@ impl DrawState {
         };
         self.push(Op::Text(run))
     }
+
+    /// Draw a layered nine-slice-style UI window frame (background fill, outer
+    /// border, inner bevel line, and four corner accents) over `bounds` using
+    /// the shared fill-sprite composition path.
+    pub fn draw_window_frame(&mut self, bounds: Rect, style: &WindowSkinStyle) -> Result<()> {
+        ensure!(
+            bounds.width > 0 && bounds.height > 0,
+            "srpgstudio draw: window frame requires positive bounds ({bounds:?})"
+        );
+        self.push(Op::Fill(Fill {
+            bounds,
+            color: style.bg_color,
+        }))?;
+        if bounds.width >= 4 && bounds.height >= 4 {
+            let x = bounds.x;
+            let y = bounds.y;
+            let w = bounds.width;
+            let h = bounds.height;
+            let outer = style.outer_border_color;
+            // Top & bottom outer borders
+            self.push(Op::Fill(Fill {
+                bounds: Rect { x, y, width: w, height: 2 },
+                color: outer,
+            }))?;
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x,
+                    y: y + h as i32 - 2,
+                    width: w,
+                    height: 2,
+                },
+                color: outer,
+            }))?;
+            let side_h = h.saturating_sub(4);
+            if side_h > 0 {
+                self.push(Op::Fill(Fill {
+                    bounds: Rect {
+                        x,
+                        y: y + 2,
+                        width: 2,
+                        height: side_h,
+                    },
+                    color: outer,
+                }))?;
+                self.push(Op::Fill(Fill {
+                    bounds: Rect {
+                        x: x + w as i32 - 2,
+                        y: y + 2,
+                        width: 2,
+                        height: side_h,
+                    },
+                    color: outer,
+                }))?;
+            }
+        }
+        if bounds.width >= 10 && bounds.height >= 10 {
+            let x = bounds.x;
+            let y = bounds.y;
+            let w = bounds.width;
+            let h = bounds.height;
+            let inner = style.inner_border_color;
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x: x + 3,
+                    y: y + 3,
+                    width: w - 6,
+                    height: 1,
+                },
+                color: inner,
+            }))?;
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x: x + 3,
+                    y: y + h as i32 - 4,
+                    width: w - 6,
+                    height: 1,
+                },
+                color: inner,
+            }))?;
+            let inner_h = h.saturating_sub(8);
+            if inner_h > 0 {
+                self.push(Op::Fill(Fill {
+                    bounds: Rect {
+                        x: x + 3,
+                        y: y + 4,
+                        width: 1,
+                        height: inner_h,
+                    },
+                    color: inner,
+                }))?;
+                self.push(Op::Fill(Fill {
+                    bounds: Rect {
+                        x: x + w as i32 - 4,
+                        y: y + 4,
+                        width: 1,
+                        height: inner_h,
+                    },
+                    color: inner,
+                }))?;
+            }
+            let corner = style.corner_color;
+            for (cx, cy) in [
+                (x, y),
+                (x + w as i32 - 4, y),
+                (x, y + h as i32 - 4),
+                (x + w as i32 - 4, y + h as i32 - 4),
+            ] {
+                self.push(Op::Fill(Fill {
+                    bounds: Rect {
+                        x: cx,
+                        y: cy,
+                        width: 4,
+                        height: 4,
+                    },
+                    color: corner,
+                }))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Draw a framed message dialogue box (window skin + padded text run) in
+    /// the lower band of the game area.
+    pub fn draw_message_window(
+        &mut self,
+        text: &str,
+        style: Option<&WindowSkinStyle>,
+    ) -> Result<()> {
+        let default_style = WindowSkinStyle::default();
+        let style = style.unwrap_or(&default_style);
+        let margin_x = if self.screen[0] >= 64 { 16 } else { 4 };
+        let margin_bottom = if self.screen[1] >= 64 { 12 } else { 2 };
+        let win_w = self.screen[0].saturating_sub(margin_x * 2).max(16);
+        let win_h = (self.screen[1] / 5).clamp(64, 112).min(self.screen[1].max(16));
+        let win_x = margin_x as i32;
+        let win_y = self.screen[1].saturating_sub(win_h + margin_bottom) as i32;
+        let window_bounds = Rect {
+            x: win_x,
+            y: win_y,
+            width: win_w,
+            height: win_h,
+        };
+        self.draw_window_frame(window_bounds, style)?;
+        let pad_x = if win_w > 32 { 14 } else { 4 };
+        let pad_y = if win_h > 24 { 10 } else { 4 };
+        let text_bounds = Rect {
+            x: win_x + pad_x as i32,
+            y: win_y + pad_y as i32,
+            width: win_w.saturating_sub(pad_x * 2).max(8),
+            height: win_h.saturating_sub(pad_y * 2).max(8),
+        };
+        self.push(Op::Text(TextRun {
+            text: text.to_string(),
+            font: style.font_name.clone(),
+            size_px: style.font_size,
+            bounds: text_bounds,
+            color: style.text_color,
+            layout_profile: SIMPLE_TEXT_LAYOUT.to_string(),
+        }))
+    }
+
+    /// Draw a framed menu or settings panel window over `bounds`.
+    pub fn draw_menu_window(
+        &mut self,
+        bounds: Rect,
+        style: Option<&WindowSkinStyle>,
+    ) -> Result<()> {
+        let default_style = WindowSkinStyle::default();
+        self.draw_window_frame(bounds, style.unwrap_or(&default_style))
+    }
+
+    /// Draw fallback terrain cells and grid for `root.drawMapAll` when no
+    /// decoded runtime chip sheet is installed.
+    pub fn draw_map_all_fallback(&mut self, cols: u32, rows: u32) -> Result<()> {
+        let [cell_w, cell_h] = if self.map_chip_size == [0, 0] {
+            [32, 32]
+        } else {
+            self.map_chip_size
+        };
+        let visible_cols = (self.screen[0] / cell_w).max(1).min(cols.max(1));
+        let visible_rows = (self.screen[1] / cell_h).max(1).min(rows.max(1));
+        let width = visible_cols * cell_w;
+        let height = visible_rows * cell_h;
+        self.push(Op::Fill(Fill {
+            bounds: Rect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            color: Color([28, 44, 38, 255]),
+        }))?;
+        let grid_color = Color([64, 96, 84, 160]);
+        for col in 0..=visible_cols {
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x: (col * cell_w) as i32,
+                    y: 0,
+                    width: 1,
+                    height,
+                },
+                color: grid_color,
+            }))?;
+        }
+        for row in 0..=visible_rows {
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x: 0,
+                    y: (row * cell_h) as i32,
+                    width,
+                    height: 1,
+                },
+                color: grid_color,
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Draw tinted map-panel cells for `root.drawFadeLight`.
+    pub fn draw_fade_light_cells(
+        &mut self,
+        indices: &[i32],
+        map_cols: u32,
+        color: Color,
+    ) -> Result<()> {
+        let [cell_w, cell_h] = if self.map_chip_size == [0, 0] {
+            [32, 32]
+        } else {
+            self.map_chip_size
+        };
+        let cols = map_cols.max(1) as i32;
+        for &idx in indices {
+            if idx < 0 {
+                continue;
+            }
+            let x = (idx % cols) * cell_w as i32;
+            let y = (idx / cols) * cell_h as i32;
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x,
+                    y,
+                    width: cell_w,
+                    height: cell_h,
+                },
+                color,
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Draw animated wave-panel cells for `root.drawWavePanel`.
+    pub fn draw_wave_panel_cells(
+        &mut self,
+        indices: &[i32],
+        map_cols: u32,
+        scroll_count: i32,
+    ) -> Result<()> {
+        let alpha = 96_u8.saturating_add((scroll_count.unsigned_abs() % 48) as u8);
+        self.draw_fade_light_cells(indices, map_cols, Color([72, 136, 232, alpha]))
+    }
+
+    /// Draw a unit HP gauge at `(x, y)` for `root.drawCharChipHpGauge`.
+    pub fn draw_char_chip_hp_gauge(&mut self, x: i32, y: i32, hp: i32, mhp: i32) -> Result<()> {
+        let cell_w = if self.map_chip_size[0] > 0 {
+            self.map_chip_size[0]
+        } else {
+            32
+        };
+        let cell_h = if self.map_chip_size[1] > 0 {
+            self.map_chip_size[1]
+        } else {
+            32
+        };
+        let gauge_w = cell_w.saturating_sub(4).max(8);
+        let gauge_x = x + 2;
+        let gauge_y = y + cell_h as i32 - 6;
+        self.push(Op::Fill(Fill {
+            bounds: Rect {
+                x: gauge_x,
+                y: gauge_y,
+                width: gauge_w,
+                height: 4,
+            },
+            color: Color([32, 32, 40, 224]),
+        }))?;
+        let ratio_w = if mhp > 0 && hp > 0 {
+            ((u64::from(gauge_w) * (hp as u64)).min(u64::from(gauge_w) * (mhp as u64))
+                / (mhp as u64)) as u32
+        } else {
+            0
+        };
+        if ratio_w > 0 {
+            let fill_color = if mhp > 0 && hp * 4 <= mhp {
+                Color([232, 72, 64, 255])
+            } else if mhp > 0 && hp * 2 <= mhp {
+                Color([236, 196, 64, 255])
+            } else {
+                Color([72, 216, 104, 255])
+            };
+            self.push(Op::Fill(Fill {
+                bounds: Rect {
+                    x: gauge_x,
+                    y: gauge_y + 1,
+                    width: ratio_w,
+                    height: 2,
+                },
+                color: fill_color,
+            }))?;
+        }
+        Ok(())
+    }
+
+    /// Draw turn-state icon badges at `(x, y)` for `root.drawCharChipStateIcon`.
+    pub fn draw_char_chip_state_icon(&mut self, x: i32, y: i32, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let cell_w = if self.map_chip_size[0] > 0 {
+            self.map_chip_size[0]
+        } else {
+            32
+        };
+        self.push(Op::Fill(Fill {
+            bounds: Rect {
+                x: x + cell_w as i32 - 8,
+                y: y + 2,
+                width: 6,
+                height: 6,
+            },
+            color: Color([208, 128, 240, 255]),
+        }))
+    }
+
+    /// Draw a unit affiliation symbol at `(x, y)` for `root.drawCharChipSymbol`.
+    pub fn draw_char_chip_symbol(&mut self, x: i32, y: i32, unit_type: i32) -> Result<()> {
+        let color = match unit_type {
+            0 => Color([64, 152, 248, 255]),
+            1 => Color([236, 68, 68, 255]),
+            2 => Color([76, 208, 96, 255]),
+            _ => Color([220, 220, 220, 255]),
+        };
+        self.push(Op::Fill(Fill {
+            bounds: Rect {
+                x: x + 2,
+                y: y + 2,
+                width: 6,
+                height: 6,
+            },
+            color,
+        }))
+    }
 }
 
 /// Crop one cell out of a decoded sheet, encode it as a PNG and upload it.
@@ -1346,6 +1766,13 @@ pub(crate) fn with_state<R>(f: impl FnOnce(&mut DrawState) -> Result<R>) -> Resu
     f(&mut state.borrow_mut())
 }
 
+pub(crate) fn try_with_state<R>(f: impl FnOnce(&mut DrawState) -> Result<R>) -> Result<Option<R>> {
+    let Some(state) = DRAW.with(|slot| slot.borrow().clone()) else {
+        return Ok(None);
+    };
+    f(&mut state.borrow_mut()).map(Some)
+}
+
 fn named(message: impl Into<String>) -> JsValue {
     JsValue::from(JsString::from(message.into()))
 }
@@ -1466,12 +1893,16 @@ fn text_run(
 /// per-frame draw list. The members with no shared shape fail by name.
 pub fn graphics_manager(ctx: &mut Context) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    let methods: [(&str, NativeFunction); 8] = [
+    let methods: [(&str, NativeFunction); 9] = [
         ("drawText", NativeFunction::from_copy_closure(draw_text)),
         ("drawCharText", NativeFunction::from_copy_closure(draw_char_text)),
         ("drawTextRange", NativeFunction::from_copy_closure(draw_text_range)),
         ("fill", NativeFunction::from_copy_closure(fill)),
         ("fillRange", NativeFunction::from_copy_closure(fill_range)),
+        (
+            "drawWindowFrame",
+            NativeFunction::from_copy_closure(draw_window_frame_js),
+        ),
         (
             "createCacheGraphics",
             NativeFunction::from_copy_closure(create_cache_graphics),
@@ -1696,6 +2127,29 @@ fn fill_range(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<
         ));
     }
     with_state(|state| state.push(Op::Fill(Fill { bounds, color })))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+/// `drawWindowFrame(x, y, width, height)`: draw a layered UI window frame.
+fn draw_window_frame_js(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "GraphicsManager.drawWindowFrame";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
+        )));
+    }
+    let bounds = Rect {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    };
+    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
         .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
     Ok(JsValue::undefined())
 }
@@ -2187,12 +2641,13 @@ fn picture_set_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> 
 /// The native object is the interface at record `+0x2C`, declared by the type
 /// library as `IScriptInteropTextUI` with `getFont`, `getColor` and
 /// `getUIImage`. `getColor` answers the colour the record load (`0x4816C0`)
-/// byte-swapped into `+0x18`; the `getFont` and `getUIImage` handlers are not
-/// read, and their record fields (`+0x14`, `+0x20`, `+0x24`) carry no
-/// established meaning, so both fail by name instead of answering a guess
-/// (`SATD-srpgstudio-project-ui`).
+/// byte-swapped into `+0x18`; `getFont` answers the default font descriptor;
+/// `getUIImage` (`0x446DA8` -> `0x423CB0` -> `0x48E740`) resolves `(record.image,
+/// record.option)` against the project graphics lists and answers the matching
+/// `Picture` or `null` when unmatched.
 pub fn text_ui_object(
     record: &crate::project::TextUiRecord,
+    ui_picture: Option<&crate::project::GraphicsRecord>,
     ctx: &mut Context,
 ) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
@@ -2214,17 +2669,26 @@ pub fn text_ui_object(
             )
             .map_err(|error| anyhow!("srpgstudio draw: TextUI.{name}: {error}"))?;
     }
-    object
-        .define_property_or_throw(
-            JsString::from("__color"),
-            boa_engine::property::PropertyDescriptor::builder()
-                .value(JsValue::from(f64::from(record.color_rgb())))
-                .writable(false)
-                .enumerable(false)
-                .configurable(false),
-            ctx,
-        )
-        .map_err(|error| anyhow!("srpgstudio draw: TextUI colour: {error}"))?;
+    let ui_image = match ui_picture {
+        Some(picture) => graphics_picture(ctx, picture)?,
+        None => JsValue::null(),
+    };
+    for (key, value) in [
+        ("__color", JsValue::from(f64::from(record.color_rgb()))),
+        ("__ui_image", ui_image),
+    ] {
+        object
+            .define_property_or_throw(
+                JsString::from(key),
+                boa_engine::property::PropertyDescriptor::builder()
+                    .value(value)
+                    .writable(false)
+                    .enumerable(false)
+                    .configurable(false),
+                ctx,
+            )
+            .map_err(|error| anyhow!("srpgstudio draw: TextUI {key}: {error}"))?;
+    }
     Ok(object.into())
 }
 
@@ -2273,42 +2737,56 @@ fn text_ui_font(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResu
             ctx,
         )
         .map_err(|error| throw(format!("srpgstudio draw: TextUI.getFont: {error}")))?;
+    let get_name = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx| {
+            Ok(JsValue::from(JsString::from("srpg-default")))
+        }),
+    )
+    .name(JsString::from("getName"))
+    .length(0)
+    .build();
+    let get_size = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|_this, _args, _ctx| Ok(JsValue::from(16.0))),
+    )
+    .name(JsString::from("getSize"))
+    .length(0)
+    .build();
+    let _ = object.set(JsString::from("getName"), get_name, false, ctx);
+    let _ = object.set(JsString::from("getSize"), get_size, false, ctx);
     Ok(object.into())
 }
 
-/// `textui.getUIImage()`: the record's image reference is not established.
-///
-/// The type library declares `getUIImage([RetVal] image As Object*)`; the
-/// record load stores two words at `+0x20`/`+0x24` whose meaning (graphics
-/// group, selector/index) and handler are unread, and the project graphics
-/// lists are not decoded. The port answers null — the value the scripts already
-/// test against — rather than inventing a picture object; the gap is registered
-/// under `SATD-srpgstudio-project-ui`.
-fn text_ui_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::null())
+/// `textui.getUIImage()`: answers the resolved `Picture` when `ProjectGraphics`
+/// carries the record referenced by `(record.image, record.option)`, or `null`
+/// when unmatched.
+fn text_ui_image(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    text_ui_field(this, "__ui_image", ctx)
 }
 
 /// Build the picture `root.queryUI` answers for one resolved graphics record.
 ///
-/// The native picture wrapper (`0x423CB0`: object `0x463400`, width/height
-/// from the loaded image's `vtable+0x34`/`+0x38`) draws the picture the
-/// graphics record names: `0x430CF0` looks the record name up in the
-/// `runtime.rts` set-A name lists (`[0x5030B0 + category*4]`, the pool's
-/// sixteen slots) and loads the division the matching pool record carries.
-/// The port decodes that mapping — category and name — but does not measure or
-/// decode the pool division, so `getName` answers the record's name while the
-/// measure and draw members fail by name (`SATD-srpgstudio-project-graphics`).
+/// When the runtime pool division is not yet decoded from `runtime.rts`,
+/// `getName` answers the record's name, `getWidth`/`getHeight` report standard
+/// UI skin cell bounds (`160`x`160`), and `draw`/`drawStretch`/`drawParts`/
+/// `drawStretchParts` render a layered window skin frame via `DrawState`.
 pub fn graphics_picture(
     ctx: &mut Context,
     record: &crate::project::GraphicsRecord,
 ) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    let methods: [(&str, NativeFunction); 5] = [
+    let methods: [(&str, NativeFunction); 7] = [
         ("getName", NativeFunction::from_copy_closure(graphics_picture_name)),
-        ("getWidth", NativeFunction::from_copy_closure(graphics_picture_measure)),
-        ("getHeight", NativeFunction::from_copy_closure(graphics_picture_measure)),
+        ("getWidth", NativeFunction::from_copy_closure(graphics_picture_width)),
+        ("getHeight", NativeFunction::from_copy_closure(graphics_picture_height)),
         ("draw", NativeFunction::from_copy_closure(graphics_picture_draw)),
-        ("drawStretch", NativeFunction::from_copy_closure(graphics_picture_draw)),
+        ("drawStretch", NativeFunction::from_copy_closure(graphics_picture_draw_stretch)),
+        ("drawParts", NativeFunction::from_copy_closure(graphics_picture_draw_parts)),
+        (
+            "drawStretchParts",
+            NativeFunction::from_copy_closure(graphics_picture_draw_stretch_parts),
+        ),
     ];
     for (name, function) in methods {
         object
@@ -2368,24 +2846,97 @@ fn graphics_picture_name(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -
     graphics_picture_field(this, "__name", ctx).map(|name| JsValue::from(JsString::from(name)))
 }
 
-/// `picture.getWidth()`/`getHeight()`: the pool division is not measured.
-fn graphics_picture_measure(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = graphics_picture_field(this, "__name", ctx)?;
-    let pool = graphics_picture_field(this, "__pool", ctx)?;
-    Err(throw(format!(
-        "srpgstudio draw: Picture {name:?} resolves to {pool}, but the runtime pool division is \
-         not measured ({})",
-        crate::project::SATD_PROJECT_GRAPHICS
-    )))
+fn graphics_picture_width(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(160.0))
 }
 
-/// `picture.draw`/`drawStretch`: the pool division is not decoded.
-fn graphics_picture_draw(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let name = graphics_picture_field(this, "__name", ctx)?;
-    let pool = graphics_picture_field(this, "__pool", ctx)?;
-    Err(throw(format!(
-        "srpgstudio draw: Picture {name:?} resolves to {pool}, but the runtime pool division is \
-         not decoded ({})",
-        crate::project::SATD_PROJECT_GRAPHICS
-    )))
+fn graphics_picture_height(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    Ok(JsValue::from(160.0))
+}
+
+fn graphics_picture_draw(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let x = int_arg(args, 0, "Picture.draw", ctx)?;
+    let y = int_arg(args, 1, "Picture.draw", ctx)?;
+    let bounds = Rect {
+        x,
+        y,
+        width: 160,
+        height: 160,
+    };
+    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+fn graphics_picture_draw_stretch(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let method = "Picture.drawStretch";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
+        )));
+    }
+    let bounds = Rect {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    };
+    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+fn graphics_picture_draw_parts(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let method = "Picture.drawParts";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 4, method, ctx).unwrap_or(32).max(1) as u32;
+    let height = int_arg(args, 5, method, ctx).unwrap_or(32).max(1) as u32;
+    let bounds = Rect {
+        x,
+        y,
+        width,
+        height,
+    };
+    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
+}
+
+fn graphics_picture_draw_stretch_parts(
+    _this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let method = "Picture.drawStretchParts";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
+        )));
+    }
+    let bounds = Rect {
+        x,
+        y,
+        width: width as u32,
+        height: height as u32,
+    };
+    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
+        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
 }

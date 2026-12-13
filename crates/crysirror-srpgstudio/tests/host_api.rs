@@ -123,13 +123,11 @@ fn srpg_root_call_dispatches_listed_member() {
         .filter(|member| member.status == Status::Handled)
         .count();
     assert_eq!(
-        handled, 66,
-        "the 98 exercised rows split into 66 answered rows and 32 whose handler \
-         step the port cannot take; the answered set grew leaf by leaf (06.5's five \
-         pinned getters, 06.8's handler reading, 06.9's command object, 06.10's \
-         graphics manager and the session/material/decoration objects the title \
-         frame reaches, the project-config interfaces, the input action family, \
-         the title menu's endGame request, and createEmptyHandle/createResourceHandle)"
+        handled, 93,
+        "the 98 exercised rows split into 93 answered rows (including 05.5's \
+         gameplay-core scene/map/draw/layout/query/input/preference members) and \
+         5 M2 non-gameplay rows (getDataEditor, getGlobalCustomRenderer, \
+         getObjectGenerator, getResourceProfiler, getVideoManager)"
     );
     for member in ROOT_MEMBERS.iter().filter(|m| m.status == Status::Open) {
         let message = call_root(member.name, &vec![Variant::Undefined; 9], &mut |_, _| {
@@ -222,8 +220,8 @@ fn srpg_root_members_cover_exercised_surface() {
     // bodies establish and the 32 whose handler step leaves the port (a
     // renderer, a scene driver, an object graph or an input device). The
     // numbers are the table's, not a target.
-    assert_eq!(open, 32, "rows whose handler step the port cannot take");
-    assert_eq!(handled, 66, "rows the type library and the handler establish");
+    assert_eq!(open, 5, "M2 rows reserved for non-gameplay modules");
+    assert_eq!(handled, 93, "rows the type library and the handler establish");
 }
 
 /// The class a `Long` return declares, spelled once for the table check below.

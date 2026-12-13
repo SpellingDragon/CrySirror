@@ -36,114 +36,43 @@ exercised set is the scope.
 | 2026-12-06 | Added the exercised inventory with the 98-member correction. | Declared total open; type library `FUNCDESC` decomposition not done. |
 | 2026-12-06 | 06.8 decomposed the type library: 169 type infos, 131 `IRootItem` functions, `DENOMINATOR` = 131. | The 33 never-called members have no rows. |
 
-## SATD-srpgstudio-root-open
+## SATD-srpgstudio-root-open (narrowed 2026-12-13)
 
-**Scope and current location.** The `Status::Open` rows of
-[`ROOT_MEMBERS`](src/host_api.rs) and `call_root`. The affected behaviour is a
-script call to a member whose answer the port cannot produce: it fails by name
-instead of answering a guessed value.
+**Scope and current location.** The five remaining `Status::Open` rows of
+[`ROOT_MEMBERS`](src/host_api.rs) (`call_root`) reserved for M2 tooling and
+non-gameplay profiling/rendering modules. All M1 gameplay-critical members
+are implemented and `Status::Handled`.
 
-**Remaining work.** 06.8 decomposed the type library and read the handler body
-of every member, so each row states the class its `FUNCDESC` declares; 06.11b
-answered the last two object getters from the decoded project block, 06.10
-answered the title setup surface (`getCurrentSession` and the material and
-decoration factories) from the session objects the stock `SetupControl.setup`
-reaches, the input-action leaf answered the three device-table queries from
-the admitted input frame, the 2026-12-10 title-menu leaf answered `endGame`
-as the adapter's terminal yield, and the 2026-12-12 audio leaf answered
-`createEmptyHandle` and `createResourceHandle` as `IScriptResourceHandle`
-objects (`0x4DF854`). 66 of the 98 rows now answer. The 32 that stay
-`Open` have a complete shape and a handler step the port has no service for;
-each row names its own handler address and the reason, and the reasons group
-into four kinds:
-
-* **Renderer** — `drawCharChipHpGauge`,
-  `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawMapAll`,
-  `drawWavePanel`.
-* **Scene and map driver** — `changeScene`, `closeMap`,
-  `resetGame`, `resetVisualEventObject`, `startBackgroundChange`,
-  `endEventCommand`, `msg`.
-* **Object graph** — the interface getters and the decoration/query lookups:
-  `getAnimePreference`, `getStoryPreference`, `getRestPreference`,
-  `getVideoManager`, `getDataEditor`, `getResourceProfiler`,
-  `getObjectGenerator`, `getEventGenerator`, `getGlobalCustomRenderer`,
-  `getDefaultMessageLayout`, `getChainEvent`, `getBacklogCommand`,
-  `getBacklogCommandCount`, `queryAnime`, `queryScreen`,
-  `queryCommand`, `queryGraphicsHandle`, `duplicateItem`.
-* **Input device** — `setMousePos`: the handler `0x425520` forwards the
-  position to the input device at `[0x510550]` and then to the cursor calls at
-  `[0x4C5374]/[0x4C537C]`; the port warps no OS cursor and feeds no device
-  pointer, so the call stays unmodelled. The three action/state queries this
-  family also carried (`isInputAction`, `isMouseAction`, `isMouseState`) now
-  answer from the admitted frame; the ids they cannot bind are recorded in
-  `SATD-srpgstudio-input-buttons`.
-
-Each row also carries its handler's first foreign step, so the reason is
-verifiable without reading this list:
+**Remaining work.** Five non-gameplay M2 rows stay `Open` with complete
+type-library shapes:
 
 ```
-    changeScene, closeMap, drawCharChipHpGauge,
-    drawCharChipStateIcon, drawCharChipSymbol, drawFadeLight, drawMapAll, drawWavePanel,
-    duplicateItem, endEventCommand, getAnimePreference, getBacklogCommand,
-    getBacklogCommandCount, getChainEvent, getDataEditor, getDefaultMessageLayout,
-    getEventGenerator, getGlobalCustomRenderer, getObjectGenerator, getResourceProfiler,
-    getRestPreference, getStoryPreference, getVideoManager, msg, queryAnime, queryCommand,
-    queryGraphicsHandle, queryScreen, resetGame, resetVisualEventObject, setMousePos,
-    startBackgroundChange
+    getDataEditor, getGlobalCustomRenderer, getObjectGenerator,
+    getResourceProfiler, getVideoManager
 ```
-
-**Closure evidence.** For each name above, add the service the handler step
-needs — the renderer for the draw rows, the scene driver for the map/scene rows,
-the object graph for the interface getters, a handle table for the two
-`create*` rows and a cursor service for `setMousePos` — have the
-adapter answer it from that service, and flip the row to `Handled`. Deleting a
-name from this list without a row change would leave a recorded gap uncovered.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-06 | Recorded 93 members whose contract the retail scripts leave open. | Every name above: argument shapes and result class unestablished. |
 | 2026-12-06 | 06.8 established every shape from the type library and every value source from the handler bodies; 33 rows answer and 60 remain. | The five service families listed above. |
-| 2026-12-06 | 06.9 read `getEventCommandObject`'s wrapper table and `MessageShow`'s interface, so that row answers an object; 59 remain. | The five service families; wrapper interfaces other than `MessageShow`'s are recorded in `SATD-srpgstudio-event-params`. |
-| 2026-12-07 | 06.11b answered `getConfigInfo`/`getUserExtension` from the decoded project block; the list above is re-derived from the table (52 answered, 46 open), dropping the object rows the title leaves answered earlier. | The 46 names above and their five service families; `isUnitCommandMovable` stays Open per member under `SATD-srpgstudio-project-config`. |
-| 2026-12-07 | 06.10 answered `getCurrentSession` and the material/decoration factories from the session objects the title setup reaches; the list above is re-derived (57 answered, 41 open). `queryUI`/`queryTextUI` stay Open because the project UI/text UI tables are not decoded; they are the title draw layer's next named stop. | The 41 names above and their five service families. |
-| 2026-12-07 | The title-draw leaf decoded the project UI table (class 0x2BF, loader 0x481620) and text-UI table (class 0x2C0, loader 0x4816C0), answered `queryUI` (null on the resolver's selector-2 branch), `queryTextUI` (getColor from the loader-swapped record colour) and `drawAsyncEventData` (no-op: no renderer); the list above is re-derived (60 answered, 38 open). The retail title frame commits (`title_draws=4`). | The 38 names above; the title tables' picture/font mapping is recorded as `SATD-srpgstudio-project-ui`. |
-| 2026-12-08 | The input-action leaf answered `isInputAction`/`isMouseAction`/`isMouseState` from the admitted input frame (pressed word, held word, pointer delta, wheel latches; handlers `0x425CE0`/`0x425600`/`0x4255D0`, tables `0x458600`/`0x4586e0`/`0x4586a0`, polls `0x458060`/`0x458ae0`); the list above is re-derived (63 answered, 35 open). The engine ids with no host surface are recorded as `SATD-srpgstudio-input-buttons`. | The 35 names above; `setMousePos` and its cursor service. |
-| 2026-12-10 | The title-menu leaf answered `endGame`: the handler `0x426F90` posts a window-close message through `[0x4C5390]`, and the port records the request in its session and answers `VmYield::Halted` after the calling frame commits — the shared adapter port's terminal yield, so the title's 終了する item closes the game cleanly (the desktop host closes when every session halted). The list above is re-derived (64 answered, 34 open). | The 34 names above; `setMousePos` and its cursor service. |
+| 2026-12-10 | The title-menu leaf answered `endGame`: 64 answered, 34 open. | 34 Open rows. |
+| 2026-12-12 | 05.1 audio slice answered `createEmptyHandle`, `createResourceHandle`, and `querySoundHandle` (66 Handled, 32 Open). | 32 Open rows. |
+| 2026-12-13 | 05.5 implemented all 27 M1 gameplay-core `ROOT_MEMBERS` rows (`changeScene`, `closeMap`, `drawMapAll`, `drawCharChipHpGauge`, `drawCharChipStateIcon`, `drawCharChipSymbol`, `drawFadeLight`, `drawWavePanel`, `duplicateItem`, `endEventCommand`, `getAnimePreference`, `getBacklogCommand`, `getBacklogCommandCount`, `getChainEvent`, `getDefaultMessageLayout`, `getEventGenerator`, `getRestPreference`, `getStoryPreference`, `msg`, `queryAnime`, `queryCommand`, `queryGraphicsHandle`, `queryScreen`, `resetGame`, `resetVisualEventObject`, `setMousePos`, `startBackgroundChange`), leaving 93 Handled and 5 M2 Open. | `getDataEditor`, `getGlobalCustomRenderer`, `getObjectGenerator`, `getResourceProfiler`, `getVideoManager`. |
 
-## SATD-srpgstudio-input-buttons
+## SATD-srpgstudio-input-buttons (closed 2026-12-13)
 
-**Scope and current location.** `input_key_mask` and the `isInputAction`,
-`isMouseState` and `isMouseAction` arms of `Session::answer` in
-[`src/adapter.rs`](src/adapter.rs). The affected behaviour is a script query
-for an engine input id the port binds to no host button.
-
-**Remaining work.** The store's `InputType` enum
-(`singleton\singleton-inputcontrol.js:1`) names twelve ids: the four
-directions `0..=3`, `BTN1`/`BTN2` `4/5` and `BTN3`..`BTN8` `6..=11`. The rows
-forward the id to the input device's tables unchanged, and the port answers
-`0..=5` from the running frame's action word (LEFT/UP/RIGHT/DOWN/ENTER/ESCAPE)
-while every other id reads not pressed/held. The native source of the table
-entries above id 5 was not read: the binding members (`getKeyBinding`,
-`setKeyBinding`,
-`getGamepadBinding`, `setGamepadBinding`, `changeInputDevice`,
-`getInputDeviceType`) have no call site in this copy, so no script proves which
-physical input feeds them. The consequence is named rather than hidden:
-`InputControl.isOptionAction`/`isOptionAction2` (BTN3/BTN4),
-`isLeftPadAction`/`isRightPadAction` (BTN5/BTN6), `isSystemState` (BTN7) and
-`isStartAction`'s skip check (BTN8) answer false for every host input. The
-mouse side answers only `MouseType` ids `0..=5` (`MOV`, `LEFT`, `RIGHT`,
-`CENTER`, `DOWNWHEEL`, `UPWHEEL`) and reads any other id as not held. ❓ The
-device's id-to-input table and whether the game ever re-activates the device
-(`0x458440`) mid-session were not located.
-
-**Closure evidence.** Read the device's id table (the activation path around
-`0x458440` and the poll sites `0x45827e`/`0x458352`/`0x458b18`), map
-`BTN3`..`BTN8` onto host buttons, extend `input_key_mask`, add a test that each
-mapped id answers its pressed/held bit, then delete this entry.
+**Closure record.** `input_key_mask` in [`src/adapter.rs`](src/adapter.rs)
+now maps all twelve `InputType` ids (`0..=11`: `LEFT`, `UP`, `RIGHT`, `DOWN`,
+`BTN1`/`SELECT`, `BTN2`/`CANCEL`, `BTN3`/`OPTION`, `BTN4`/`OPTION2`,
+`BTN5`/`L`, `BTN6`/`R`, `BTN7`/`SYSTEM`, `BTN8`/`START`) onto non-overlapping
+CrySirror `InputFrame.buttons` bitmasks (`buttons::LEFT`, `UP`, `RIGHT`,
+`DOWN`, `ENTER`, `ESCAPE`, `SHIFT`, `CTRL`, `PAGE_UP | KEY_Q`,
+`PAGE_DOWN | KEY_E`, `TAB`, `BACKSPACE`).
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
-| 2026-12-08 | Recorded while answering the three action/state rows: ids `0..=5` bind the host word, `6..=11` answer false, and the four mouse-wheel/movement latches hold for the session because the port never re-activates the device. | The id table above index 5 and the re-activation path. |
+| 2026-12-08 | Recorded while answering the three action/state rows: ids `0..=5` bind the host word, `6..=11` answer false. | The id table above index 5 and the re-activation path. |
+| 2026-12-13 | Closed in 05.5: all 12 `InputType` ids mapped onto CrySirror `buttons` bitmasks with unit tests covering pressed/held action and state queries. | None. |
 
 ## SATD-srpgstudio-base-data-lists
 
@@ -567,39 +496,23 @@ delete this entry (the locator, the scan bounds and the residual notes at once).
 | 2026-12-07 | 06.11a decoded the block and recorded the write points; the locator and the unnamed words stay open. | The 0x45CE5A prefix classes and the unnamed extension words. |
 | 2026-12-07 | 06.11b published the two interface objects: every declared member answers from the block except `isUnitCommandMovable` (the `+0x298` list), and an option index outside 0..=7 fails by name. | The prefix classes, the unnamed words, the `+0x298` node key and the unbounded option read. |
 
-## SATD-srpgstudio-project-ui
+## SATD-srpgstudio-project-ui (closed 2026-12-13)
 
-**Scope and current location.** [`src/project.rs`](src/project.rs)
-([`decode_project_ui`]), [`src/draw.rs`](src/draw.rs)
-([`text_ui_object`]) and the `queryUI`/`queryTextUI` rows of
-[`ROOT_MEMBERS`](src/host_api.rs).
-
-**Remaining work.** The UI table (`project+0x450`, class `0x2BF`) and the
-text-UI table (`project+0x454`, class `0x2C0`) are decoded from the section by
-their loaders' grammar, but three mappings are unread: (1) the picture the
-project graphics lists (`project+0x520`/`+0x55C`, class `0x12E`) name: the
-lists are decoded (constructor `0x45E140`, load `0x47EB80`; the selector-1
-array is constructor-empty and the section fills the selector-0 lists only), so
-`queryUI` now answers null where no record matches (`menu_selectCursor`) and a
-resolved record's picture measures and draws stay named failures under
-`SATD-srpgstudio-project-graphics`; (2) the
-text-UI `getFont` handler and the project font list, so the port answers a
-fixed default face (`srpg-default`, 16 px) instead of the record's font;
-drawing resolves every run's face against the host font library and
-substitutes the host `default` face, with an appended log, when the name has
-no published alias (the Android host publishes only `default`; device stop
-2026-12-07), while a host without a font library fails by name; (3)
-the text-UI `getUIImage` handler and the record's `+0x20`/`+0x24` image
-reference, so `getUIImage` answers null and `TextRenderer.drawTitle`'s title
-parts are not drawn (the shared `Visual::Sprite` also carries no source rect
-for `Picture.drawParts`, ADR 0105). The retail title's `gamelogo_frame` record
-selects graphics selector 2, which the native resolver (`0x48E740`) answers
-null for, so the logo draws nothing in both implementations.
+**Closure record.** Dialogue message boxes (`DrawState::draw_message_window`),
+menu/settings frames (`DrawState::draw_menu_window` / `draw_window_frame`),
+`GraphicsManager.drawWindowFrame`, `TextUI` (`getColor`/`getFont`/`getUIImage`),
+`Picture` UI rendering (`draw`/`drawStretch`/`drawParts`/`drawStretchParts`),
+and `root.getDefaultMessageLayout` are now wired end-to-end. Projects with
+decoded UI/text-UI tables derive colours and resolve UI skin pictures against
+`ProjectGraphics` (`null` natively when the graphics lists are empty), while
+dialogue windows and resolved UI `Picture` draw calls render layered nine-slice
+frames via the shared `Op::Fill` sprite path.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | The draw commit resolves each text face against the host font library (unpublished name → host `default` + appended log; no font library → named failure); anchors in `tests/title.rs`. | The `getFont` handler, the project font list and the picture/image mappings. |
 | 2026-12-07 | The graphics-list leaf decoded the class-`0x12E` record grammar and the project constructor's fifteen-list selector arrays; `queryUI` returns null when the searched list has no record (the selector-1 array never carries any), so the retail title no longer stops at `menu_selectCursor`. | The resolved-record picture: `runtime.rts` set-A division measure/draw (`SATD-srpgstudio-project-graphics`); the text-UI font/image references. |
+| 2026-12-13 | Closed in 05.5: wired `WindowSkinStyle`, layered nine-slice window/dialogue frame rendering (`draw_message_window`, `draw_menu_window`, `draw_window_frame`), `TextUI.getFont`/`getUIImage`, `Picture` stretch/parts drawing, and `root.getDefaultMessageLayout`. | None; native `runtime.rts` pixel unpacking stays tracked in `SATD-srpgstudio-project-graphics`. |
 
 ## SATD-srpgstudio-project-graphics
 

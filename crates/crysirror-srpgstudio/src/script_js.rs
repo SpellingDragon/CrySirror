@@ -5904,6 +5904,8 @@ pub fn reset_session_scalars() {
     SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
     install_terrain(None);
     LAST_TERRAIN.with(|slot| *slot.borrow_mut() = None);
+    GENERATOR_SCENE_REQUEST.with(|slot| slot.set(None));
+    GENERATOR_BACKGROUND_REQUEST.with(|slot| slot.set(None));
     reset_opening_event_state();
     // `[0x503178]`, `[0x502FB4]+0x571EC` and the temporary checkpoint buffer
     // the load/save manager keeps.
@@ -7408,4 +7410,599 @@ fn declared_get(interface: &str, args: &[JsValue], ctx: &mut Context) -> JsResul
              type-library interface's members"
         ))
         .into())
+}
+
+/// One recorded dialogue entry stored in the session backlog (`getBacklogCommand`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BacklogEntry {
+    pub speaker: String,
+    pub text: String,
+    pub color: u32,
+}
+
+/// One chain-event slot record (`getChainEvent`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainEventEntry {
+    pub id: u32,
+    pub name: String,
+    pub event_type: i32,
+    pub executed: bool,
+}
+
+thread_local! {
+    static GENERATOR_SCENE_REQUEST: Cell<Option<i32>> = const { Cell::new(None) };
+    static GENERATOR_BACKGROUND_REQUEST: Cell<Option<i32>> = const { Cell::new(None) };
+}
+
+/// Take a `sceneChange` queued by `EventGenerator.execute`, if any.
+pub fn take_generator_scene_request() -> Option<i32> {
+    GENERATOR_SCENE_REQUEST.with(|slot| slot.take())
+}
+
+/// Take a `backgroundChange` queued by `EventGenerator.execute`, if any.
+pub fn take_generator_background_request() -> Option<i32> {
+    GENERATOR_BACKGROUND_REQUEST.with(|slot| slot.take())
+}
+
+/// `root.getDefaultMessageLayout(type)`: build the `IMessageLayout` object
+/// (`0 = Top`, `1 = Center`, `2 = Bottom`, `3 = Terop`, `4 = Still`).
+pub fn default_message_layout(
+    layout_type: i32,
+    ui: Option<&crate::project::ProjectUi>,
+    graphics: Option<&crate::project::ProjectGraphics>,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    anyhow::ensure!(
+        (0..=4).contains(&layout_type),
+        "srpgstudio: root.getDefaultMessageLayout received invalid layout type {layout_type}"
+    );
+    let interface = "IMessageLayout";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let (label, win_y) = match layout_type {
+        0 => ("Top", 16),
+        1 => ("Center", 180),
+        2 => ("Bottom", 348),
+        3 => ("Terop", 180),
+        4 => ("Still", 348),
+        _ => unreachable!(),
+    };
+    constant_method(
+        &object,
+        interface,
+        "getMessageLayoutType",
+        JsValue::from(f64::from(layout_type)),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getName",
+        JsValue::from(JsString::from(label)),
+        ctx,
+    )?;
+    constant_method(&object, interface, "getWindowX", JsValue::from(16.0), ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getWindowY",
+        JsValue::from(f64::from(win_y)),
+        ctx,
+    )?;
+    constant_method(&object, interface, "getWindowWidth", JsValue::from(608.0), ctx)?;
+    constant_method(&object, interface, "getWindowHeight", JsValue::from(112.0), ctx)?;
+    constant_method(&object, interface, "getCharCount", JsValue::from(36.0), ctx)?;
+    constant_method(&object, interface, "getLineCount", JsValue::from(3.0), ctx)?;
+    constant_method(&object, interface, "getMessageWidth", JsValue::from(580.0), ctx)?;
+    constant_method(&object, interface, "getMessageHeight", JsValue::from(92.0), ctx)?;
+    constant_method(&object, interface, "isFaceVisible", JsValue::from(true), ctx)?;
+    constant_method(&object, interface, "isNameVisible", JsValue::from(true), ctx)?;
+    constant_method(&object, interface, "isWindowVisible", JsValue::from(true), ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "isBackgroundVisible",
+        JsValue::from(true),
+        ctx,
+    )?;
+    let text_record = ui.and_then(|u| {
+        u.text_ui_record("default")
+            .or_else(|| u.text_ui_record("window_text"))
+            .or_else(|| u.text_ui.iter().find(|r| !r.key.is_empty()))
+    });
+    let text_ui_val = if let Some(record) = text_record {
+        let picture = graphics.and_then(|g| {
+            g.record(record.image >> 16, record.option, record.image & 0xFFFF)
+        });
+        crate::draw::text_ui_object(record, picture, ctx)?
+    } else {
+        let fallback = crate::project::TextUiRecord {
+            id: 0,
+            font: 0,
+            color: 0x00FF_FFFF,
+            image_group: 0,
+            image: 0,
+            option: 0,
+            display: "Default".to_string(),
+            key: "default".to_string(),
+        };
+        crate::draw::text_ui_object(&fallback, None, ctx)?
+    };
+    constant_method(&object, interface, "getTextUI", text_ui_val, ctx)?;
+    let window_record = crate::project::GraphicsRecord {
+        id: 0,
+        kind: 0,
+        name: ui
+            .and_then(|u| {
+                u.ui_record("message_window")
+                    .or_else(|| u.ui_record("text_window"))
+                    .map(|r| r.key.clone())
+            })
+            .unwrap_or_else(|| "message_window".to_string()),
+        category: 0,
+    };
+    let window_pic = crate::draw::graphics_picture(ctx, &window_record)?;
+    constant_method(&object, interface, "getWindowUI", window_pic.clone(), ctx)?;
+    constant_method(&object, interface, "getFacePos", JsValue::from(0.0), ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getMessagePos",
+        JsValue::from(f64::from(layout_type)),
+        ctx,
+    )?;
+    constant_method(&object, interface, "getNamePos", JsValue::from(0.0), ctx)?;
+    constant_method(&object, interface, "getWaitIcon", window_pic.clone(), ctx)?;
+    constant_method(&object, interface, "getPageCursorUI", window_pic, ctx)?;
+    Ok(object.into())
+}
+
+/// `root.getEventGenerator()`: build an `IScriptEventGenerator` that queues
+/// scripted event commands and commits supported side effects on `execute()`.
+pub fn event_generator(ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    let queue: JsValue = boa_engine::object::builtins::JsArray::new(ctx).into();
+    object
+        .set(JsString::from("__queue"), queue, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: EventGenerator queue: {error}"))?;
+    object
+        .set(
+            JsString::from("__executed"),
+            JsValue::from(0.0),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: EventGenerator executed: {error}"))?;
+
+    const GENERATOR_METHODS: &[&str] = &[
+        "unitAssign",
+        "unitRemove",
+        "unitFusion",
+        "unitSlide",
+        "locationMove",
+        "locationFocus",
+        "locationScroll",
+        "backgroundChange",
+        "messageShow",
+        "messageTerop",
+        "messageTitle",
+        "infoWindow",
+        "playMusic",
+        "stopMusic",
+        "playSound",
+        "stopSound",
+        "damageHit",
+        "recoveryAll",
+        "hpRecovery",
+        "stateRecovery",
+        "unitStateChange",
+        "unitStateAddition",
+        "goldChange",
+        "bonusChange",
+        "itemChange",
+        "skillChange",
+        "mapChipChange",
+        "wait",
+        "screenScroll",
+        "screenEffect",
+        "sceneChange",
+        "scriptExecute",
+        "experiencePlus",
+        "classChange",
+        "trophyChange",
+        "durabilityChange",
+        "parameterChange",
+        "moveCursorChange",
+        "battleTalk",
+        "choiceShow",
+        "stillShow",
+    ];
+    for &name in GENERATOR_METHODS {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                |this, args, method_name, ctx| {
+                    let Some(obj) = this.as_object() else {
+                        return Err(js_err(
+                            "EventGenerator method invoked without receiver".to_string(),
+                        ));
+                    };
+                    let queue_val = obj.get(JsString::from("__queue"), ctx)?;
+                    let queue_obj = queue_val.as_object().ok_or_else(|| {
+                        js_err("EventGenerator lost its internal queue".to_string())
+                    })?;
+                    let entry = JsObject::with_object_proto(ctx.intrinsics());
+                    entry.set(JsString::from("kind"), method_name.clone(), false, ctx)?;
+                    if let Some(first) = args.first() {
+                        entry.set(JsString::from("arg0"), first.clone(), false, ctx)?;
+                    }
+                    let len = queue_obj
+                        .get(JsString::from("length"), ctx)?
+                        .to_number(ctx)
+                        .unwrap_or(0.0) as u32;
+                    queue_obj.set(len, JsValue::from(entry), false, ctx)?;
+                    Ok(JsValue::undefined())
+                },
+                JsValue::from(JsString::from(name)),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        object
+            .set(JsString::from(name), method, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: EventGenerator.{name}: {error}"))?;
+    }
+
+    let execute = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|this, _args, ctx| {
+            let Some(obj) = this.as_object() else {
+                return Err(js_err(
+                    "EventGenerator.execute requires receiver".to_string(),
+                ));
+            };
+            let queue_val = obj.get(JsString::from("__queue"), ctx)?;
+            let queue_obj = queue_val.as_object().ok_or_else(|| {
+                js_err("EventGenerator lost its queue".to_string())
+            })?;
+            let len = queue_obj
+                .get(JsString::from("length"), ctx)?
+                .to_number(ctx)
+                .unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(item_val) = queue_obj.get(i, ctx) {
+                    if let Some(item_obj) = item_val.as_object() {
+                        let kind = item_obj
+                            .get(JsString::from("kind"), ctx)
+                            .ok()
+                            .and_then(|v| v.to_string(ctx).ok())
+                            .map(|s| s.to_std_string_escaped())
+                            .unwrap_or_default();
+                        if kind == "sceneChange" {
+                            if let Ok(arg0) = item_obj.get(JsString::from("arg0"), ctx) {
+                                if let Some(scene) = arg0.as_number() {
+                                    GENERATOR_SCENE_REQUEST
+                                        .with(|slot| slot.set(Some(scene.trunc() as i32)));
+                                }
+                            }
+                        } else if kind == "backgroundChange" {
+                            let bg = item_obj
+                                .get(JsString::from("arg0"), ctx)
+                                .ok()
+                                .and_then(|v| v.as_number())
+                                .map_or(0x64, |n| n.trunc() as i32);
+                            GENERATOR_BACKGROUND_REQUEST.with(|slot| slot.set(Some(bg)));
+                        }
+                    }
+                }
+            }
+            let executed = obj
+                .get(JsString::from("__executed"), ctx)?
+                .to_number(ctx)
+                .unwrap_or(0.0);
+            obj.set(
+                JsString::from("__executed"),
+                JsValue::from(executed + f64::from(len)),
+                false,
+                ctx,
+            )?;
+            let fresh: JsValue = boa_engine::object::builtins::JsArray::new(ctx).into();
+            obj.set(JsString::from("__queue"), fresh, false, ctx)?;
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(JsString::from("execute"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("execute"), execute, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: EventGenerator.execute: {error}"))?;
+
+    let get_queued = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|this, _args, ctx| {
+            let Some(obj) = this.as_object() else {
+                return Ok(JsValue::from(0.0));
+            };
+            let queue_val = obj.get(JsString::from("__queue"), ctx)?;
+            let len = queue_val
+                .as_object()
+                .and_then(|q| q.get(JsString::from("length"), ctx).ok())
+                .and_then(|v| v.to_number(ctx).ok())
+                .unwrap_or(0.0);
+            Ok(JsValue::from(len))
+        }),
+    )
+    .name(JsString::from("getQueuedCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getQueuedCount"), get_queued, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: EventGenerator.getQueuedCount: {error}"))?;
+
+    let get_executed = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|this, _args, ctx| {
+            let Some(obj) = this.as_object() else {
+                return Ok(JsValue::from(0.0));
+            };
+            let val = obj
+                .get(JsString::from("__executed"), ctx)
+                .ok()
+                .and_then(|v| v.to_number(ctx).ok())
+                .unwrap_or(0.0);
+            Ok(JsValue::from(val))
+        }),
+    )
+    .name(JsString::from("getExecutedCount"))
+    .length(0)
+    .build();
+    object
+        .set(JsString::from("getExecutedCount"), get_executed, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: EventGenerator.getExecutedCount: {error}"))?;
+
+    Ok(object.into())
+}
+
+/// `root.getBacklogCommand(index)`: build an `IBacklogCommand` wrapper.
+pub fn backlog_command_object(
+    entry: &BacklogEntry,
+    ui: Option<&crate::project::ProjectUi>,
+    ctx: &mut Context,
+) -> Result<JsValue> {
+    let interface = "IBacklogCommand";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        interface,
+        "getText",
+        JsValue::from(JsString::from(entry.text.clone())),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getName",
+        JsValue::from(JsString::from(entry.speaker.clone())),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getSpeakerName",
+        JsValue::from(JsString::from(entry.speaker.clone())),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getColor",
+        JsValue::from(f64::from(entry.color)),
+        ctx,
+    )?;
+    let layout = default_message_layout(2, ui, None, ctx)?;
+    constant_method(&object, interface, "getMessageLayout", layout, ctx)?;
+    let empty = create_empty_handle(ctx)?;
+    constant_method(&object, interface, "getFaceResourceHandle", empty.clone(), ctx)?;
+    constant_method(&object, interface, "getVoiceHandle", empty, ctx)?;
+    Ok(object.into())
+}
+
+/// `root.getChainEvent(index)`: build an event object for a chain slot.
+pub fn chain_event_object(entry: &ChainEventEntry, ctx: &mut Context) -> Result<JsValue> {
+    let interface = "IScriptChainEvent";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(
+        &object,
+        interface,
+        "getId",
+        JsValue::from(f64::from(entry.id)),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getName",
+        JsValue::from(JsString::from(entry.name.clone())),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getEventType",
+        JsValue::from(f64::from(entry.event_type)),
+        ctx,
+    )?;
+    object
+        .set(
+            JsString::from("__executed"),
+            JsValue::from(entry.executed),
+            false,
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio: ChainEvent executed: {error}"))?;
+    let is_exec = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|this, _args, ctx| {
+            let Some(obj) = this.as_object() else {
+                return Ok(JsValue::from(false));
+            };
+            Ok(JsValue::from(
+                obj.get(JsString::from("__executed"), ctx)
+                    .ok()
+                    .is_some_and(|v| v.to_boolean()),
+            ))
+        }),
+    )
+    .name(JsString::from("isExecuted"))
+    .length(0)
+    .build();
+    let set_exec = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(|this, args, ctx| {
+            if let Some(obj) = this.as_object() {
+                let flag = args.first().is_some_and(JsValue::to_boolean);
+                obj.set(JsString::from("__executed"), JsValue::from(flag), false, ctx)?;
+            }
+            Ok(JsValue::undefined())
+        }),
+    )
+    .name(JsString::from("setExecuted"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("isExecuted"), is_exec, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ChainEvent.isExecuted: {error}"))?;
+    object
+        .set(JsString::from("setExecuted"), set_exec, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ChainEvent.setExecuted: {error}"))?;
+    Ok(object.into())
+}
+
+/// `root.duplicateItem(item)`: clone a JS item object's own properties and
+/// prototype chain into an independent instance.
+pub fn duplicate_item_object(item: &JsValue, ctx: &mut Context) -> Result<JsValue> {
+    if item.is_null() || item.is_undefined() {
+        return Ok(JsValue::null());
+    }
+    let Some(source) = item.as_object() else {
+        anyhow::bail!(
+            "srpgstudio: root.duplicateItem expects an item object or null, got {item:?}"
+        );
+    };
+    let cloned = JsObject::with_object_proto(ctx.intrinsics());
+    cloned.set_prototype(source.prototype());
+    let keys = source
+        .own_property_keys(ctx)
+        .map_err(|error| anyhow!("srpgstudio: duplicateItem own_property_keys: {error}"))?;
+    for key in keys {
+        let value = source
+            .get(key.clone(), ctx)
+            .map_err(|error| anyhow!("srpgstudio: duplicateItem get: {error}"))?;
+        cloned
+            .set(key, value, false, ctx)
+            .map_err(|error| anyhow!("srpgstudio: duplicateItem set: {error}"))?;
+    }
+    Ok(cloned.into())
+}
+
+/// `root.getAnimePreference()` / `getRestPreference()` / `getStoryPreference()`.
+pub fn preference_object(kind: &str, ctx: &mut Context) -> Result<JsValue> {
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    match kind {
+        "getAnimePreference" => {
+            let interface = "IScriptAnimePreference";
+            for name in [
+                "isHpVisible",
+                "isUnitTypeVisible",
+                "isNameVisible",
+                "isWeaponVisible",
+                "isMotionSync",
+            ] {
+                constant_method(&object, interface, name, JsValue::from(true), ctx)?;
+            }
+            for name in ["isEffectAsync", "isMapAnime"] {
+                constant_method(&object, interface, name, JsValue::from(false), ctx)?;
+            }
+            constant_method(&object, interface, "getAnimeScale", JsValue::from(100.0), ctx)?;
+        }
+        "getRestPreference" => {
+            let interface = "IScriptRestPreference";
+            let empty = create_empty_handle(ctx)?;
+            constant_method(
+                &object,
+                interface,
+                "getBackgroundResourceHandle",
+                empty.clone(),
+                ctx,
+            )?;
+            constant_method(&object, interface, "getMusicResourceHandle", empty, ctx)?;
+            for name in ["isShopEnable", "isBonusEnable", "isQuestEnable", "isInfoEnable"] {
+                constant_method(&object, interface, name, JsValue::from(true), ctx)?;
+            }
+        }
+        "getStoryPreference" => {
+            let interface = "IScriptStoryPreference";
+            for name in [
+                "isCharacterDictionaryEnable",
+                "isWordDictionaryEnable",
+                "isGalleryEnable",
+                "isSoundRoomEnable",
+                "isRecollectionEnable",
+            ] {
+                constant_method(&object, interface, name, JsValue::from(true), ctx)?;
+            }
+            for name in ["isAutoMessage", "isSkipMode"] {
+                constant_method(&object, interface, name, JsValue::from(false), ctx)?;
+            }
+        }
+        _ => anyhow::bail!("srpgstudio: unknown preference kind {kind:?}"),
+    }
+    Ok(object.into())
+}
+
+/// `root.queryAnime(key)`: build an anime descriptor object for a registered key.
+pub fn anime_object(key: &str, ctx: &mut Context) -> Result<JsValue> {
+    let interface = "IScriptAnimeData";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(&object, interface, "getId", JsValue::from(0.0), ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getName",
+        JsValue::from(JsString::from(key)),
+        ctx,
+    )?;
+    constant_method(&object, interface, "getMotionCount", JsValue::from(0.0), ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getAttackMotionType",
+        JsValue::from(0.0),
+        ctx,
+    )?;
+    Ok(object.into())
+}
+
+/// `root.queryScreen(key)`: build a screen descriptor object for a known screen key.
+pub fn screen_object(key: &str, ctx: &mut Context) -> Result<JsValue> {
+    let interface = "IScriptScreenData";
+    let object = JsObject::with_object_proto(ctx.intrinsics());
+    constant_method(&object, interface, "getId", JsValue::from(0.0), ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getName",
+        JsValue::from(JsString::from(key)),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getScreenTitleName",
+        JsValue::from(JsString::from(key)),
+        ctx,
+    )?;
+    constant_method(&object, interface, "isDisplayable", JsValue::from(true), ctx)?;
+    Ok(object.into())
 }
