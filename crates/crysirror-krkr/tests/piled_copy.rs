@@ -136,6 +136,7 @@ dest.fillRect(0,0,3,1,0xffffffff);dest.face=dfMask;dest.holdAlpha=true;
 dest.piledCopy(0,0,source,0,0,3,1);
 if(paints!=0)throw new Exception('raw Complete must not call onPaint');
 source.fillRect(0,0,3,1,0xff000000);
+Debug.message('raw-piled-complete');
 "#,
     );
     let pixels = vec![17, 34, 51, 0, 68, 85, 102, 128, 119, 136, 153, 255];
@@ -143,7 +144,18 @@ source.fillRect(0,0,3,1,0xff000000);
         .unwrap()
         .save(dir.path().join("assets/raw.png"))
         .unwrap();
-    runtime.tick(0, InputFrame::default()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        runtime.tick(1, InputFrame::default()).unwrap();
+        if runtime.inspect()["sessions"][0]["native"]["log_tail"]
+            .to_string()
+            .contains("raw-piled-complete")
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "image preparation timeout");
+        std::thread::yield_now();
+    }
     let dest = runtime
         .host
         .engine
@@ -192,7 +204,7 @@ var source=new Layer(w,base);source.setImageSize(8,8);source.setSizeToImageSize(
 source.fillRect(0,0,8,8,0xff112233);
 var child=new Layer(w,source);child.setSize(4,4);child.setImageSize(4,4);
 child.face=dfAlpha;child.fillRect(0,0,4,4,0);child.type=ltOpaque;child.visible=true;
-var dest=new Layer(w,base);dest.setImageSize(8,8);dest.setSizeToImageSize();dest.visible=true;
+var dest=new Layer(w,base);dest.setImageSize(8,8);dest.setSizeToImageSize();dest.setPos(20,20);dest.visible=true;
 dest.piledCopy(0,0,source,0,0,8,8);
 var alphaParent=new Layer(w,base);alphaParent.setImageSize(8,8);alphaParent.setSizeToImageSize();alphaParent.type=ltAlpha;
 var child2=new Layer(w,alphaParent);child2.setSize(4,4);child2.setImageSize(4,4);
