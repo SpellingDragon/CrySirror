@@ -2627,7 +2627,7 @@ impl Resources {
 }
 
 ///`{base:reading}` ruby: plain text and (first, end, reading) spans over
-///the plain text's non-newline characters.
+///the plain text's non-control characters.
 pub(crate) fn ruby_spans(text: &str) -> (String, Vec<(usize, usize, String)>) {
     let mut plain = String::new();
     let mut spans = Vec::new();
@@ -2639,10 +2639,10 @@ pub(crate) fn ruby_spans(text: &str) -> (String, Vec<(usize, usize, String)>) {
         let Some((base, reading)) = inner.split_once(':') else { break };
         let before = &rest[..open];
         plain.push_str(before);
-        count += before.chars().filter(|c| *c != '\n').count();
+        count += before.chars().filter(|c| !c.is_control()).count();
         let first = count;
         plain.push_str(base);
-        count += base.chars().filter(|c| *c != '\n').count();
+        count += base.chars().filter(|c| !c.is_control()).count();
         spans.push((first, count, reading.trim().to_owned()));
         rest = &rest[close + 1..];
     }
@@ -2658,14 +2658,20 @@ pub(crate) fn with_ruby(glyphs: Vec<Json>, spans: &[(usize, usize, String)], siz
     for (n, glyph) in glyphs.iter().enumerate() {
         out.push(glyph.clone());
         for (first, end, reading) in spans.iter().filter(|s| s.1 == n + 1 && s.0 < s.1) {
-            let base = &glyphs[*first..(*end).min(glyphs.len())];
+            let chars: Vec<char> = reading.chars().filter(|c| !c.is_control()).collect();
+            let first = (*first).min(glyphs.len());
+            let end = (*end).min(glyphs.len());
+            if first >= end || chars.is_empty() {
+                continue;
+            }
+            let base = &glyphs[first..end];
             let left = base.first().and_then(|g| g["baseline"][0].as_f64()).unwrap_or(0.);
             let right = base.last().and_then(|g| g["baseline"][0].as_f64()).unwrap_or(left) + size;
             let y = base.first().and_then(|g| g["baseline"][1].as_f64()).unwrap_or(0.) - size;
-            let count = reading.chars().count() as f64;
+            let count = chars.len() as f64;
             let pitch = ((right - left) / count.max(1.)).min(small * 1.5);
             let start = left + ((right - left) - pitch * count) / 2.;
-            for (k, c) in reading.chars().enumerate() {
+            for (k, c) in chars.into_iter().enumerate() {
                 out.push(json!({"character":c.to_string(),"baseline":[start + pitch * k as f64 + (pitch - small) / 2., y + small / 8.],"size":small}));
             }
         }
@@ -2724,7 +2730,11 @@ pub(crate) fn layout_glyphs(text: &str, width: f64, size: f64, line_margin: f64,
         indent_pairs: vec![['「', '」'], ['『', '』'], ['（', '）']],
         cell_widths: Vec::new(),
     };
-    let layout = layout_cells(text, &options, &mut CellCursor::at_start())?;
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(*c, '\r' | '\n' | '\u{7}'))
+        .collect();
+    let layout = layout_cells(&clean, &options, &mut CellCursor::at_start())?;
     let mut rows: BTreeMap<i32, i32> = BTreeMap::new();
     for glyph in &layout.glyphs {
         let half = glyph.character.is_ascii() || ('\u{ff61}'..='\u{ff9f}').contains(&glyph.character);
@@ -2888,5 +2898,37 @@ mod tests {
                 AudioRequest::Pause { channel: c2, paused: false, .. }
             ] if *c1 == ch && *c2 == ch
         ));
+    }
+    #[test]
+    fn control_chars_are_filtered_in_layout_glyphs_and_with_ruby() {
+        let (plain, spans) = ruby_spans("\u{0008}{AB:\u{0008}cd}E\n{FG:\u{0008}}");
+        assert_eq!(spans, vec![
+            (0, 2, "\u{0008}cd".to_owned()),
+            (3, 5, "\u{0008}".to_owned()),
+        ]);
+        let glyphs = layout_glyphs(&plain, 400., 24., 0., 0).unwrap();
+        let base_chars: Vec<&str> = glyphs
+            .iter()
+            .filter_map(|g| g["character"].as_str())
+            .collect();
+        assert_eq!(base_chars, vec!["A", "B", "E", "F", "G"]);
+        let with = with_ruby(glyphs, &spans, 24.);
+        let out_chars: Vec<&str> = with
+            .iter()
+            .filter_map(|g| g["character"].as_str())
+            .collect();
+        assert_eq!(out_chars, vec!["A", "B", "c", "d", "E", "F", "G"]);
+        assert!(
+            out_chars
+                .iter()
+                .all(|s| s.chars().all(|c| !c.is_control()))
+        );
+        assert!(layout_glyphs("\u{0008}", 400., 24., 0., 0).unwrap().is_empty());
+        let line_only = layout_glyphs("\u{0008}\u{0000}\u{0007}X\r\n", 400., 24., 0., 0).unwrap();
+        let line_chars: Vec<&str> = line_only
+            .iter()
+            .filter_map(|g| g["character"].as_str())
+            .collect();
+        assert_eq!(line_chars, vec!["X"]);
     }
 }

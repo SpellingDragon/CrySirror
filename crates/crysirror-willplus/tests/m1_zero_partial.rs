@@ -857,3 +857,193 @@ fn retail_willplus_corpus_has_zero_unconnected_opcodes_and_clears_pro02_repro() 
         Some(Source::Movie { looping: true, .. })
     ));
 }
+
+#[test]
+fn text_layers_filter_control_chars_and_ruby_controls_before_scene_validation() {
+    use crysirror_core::service::ClientStorage;
+    use crysirror_runtime::{runtime::SharedHost, AdapterRegistry, Project, Runtime};
+
+    struct EmptyStorage;
+    impl ClientStorage for EmptyStorage {
+        fn read(&self, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            Err(crysirror_core::Error::NotFound)
+        }
+        fn write_atomic(&self, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+        fn remove(&self, _: &VfsPath) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+        fn list(&self, _: Mount, _: &str) -> crysirror_core::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct ValidatingHost<'a> {
+        inner: &'a mut SharedHost,
+        submitted: Vec<Json>,
+    }
+    impl FileSystem for ValidatingHost<'_> {
+        fn read(&mut self, client: ClientId, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            self.inner.read(client, path)
+        }
+        fn write_atomic(&mut self, client: ClientId, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+            self.inner.write_atomic(client, path, data)
+        }
+    }
+    impl HostServices for ValidatingHost<'_> {
+        fn submit(&mut self, client: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
+            self.inner.submit(client, commands)
+        }
+        fn now_ms(&self) -> u64 {
+            self.inner.now_ms()
+        }
+        fn submit_engine(&mut self, client: ClientId, schema: u32, data: &[u8]) -> crysirror_core::Result<()> {
+            self.inner.submit_engine(client, schema, data)?;
+            self.submitted.push(serde_json::from_slice(data).expect("engine payload is JSON"));
+            Ok(())
+        }
+    }
+
+    let make_runtime = || {
+        let project: Project = serde_json::from_value(json!({
+            "schema": 2,
+            "name": "willplus glyph guard",
+            "content_revision": "1",
+            "canvas": [1280, 720],
+            "assets": "assets",
+            "clients": [{
+                "name": "native",
+                "adapter": "crysirror-script-v1",
+                "game": "synthetic"
+            }]
+        }))
+        .unwrap();
+        let storage: Arc<dyn ClientStorage> = Arc::new(EmptyStorage);
+        Runtime::with_storage(
+            project,
+            storage.clone(),
+            BTreeMap::from([(CLIENT, storage)]),
+            AdapterRegistry::default(),
+        )
+        .unwrap()
+    };
+
+    let glyph_chars = |submitted: &[Json]| -> Vec<Vec<String>> {
+        let layers = submitted.last().expect("flush batch")["layers"]
+            .as_array()
+            .expect("layer ops");
+        layers
+            .iter()
+            .filter_map(|op| op["layer"]["paint"].as_object())
+            .filter(|paint| paint.get("kind").and_then(Json::as_str) == Some("glyph_run"))
+            .map(|paint| {
+                paint["glyphs"]
+                    .as_array()
+                    .expect("glyphs")
+                    .iter()
+                    .map(|g| g["character"].as_str().expect("glyph char").to_owned())
+                    .collect()
+            })
+            .collect()
+    };
+
+    let mut rt = make_runtime();
+    let mut host = ValidatingHost { inner: &mut rt.host, submitted: Vec::new() };
+    let mut m = machine();
+    m.state.msg.page = "\u{0008}".into();
+    m.state.ui.sets.push(Set {
+        name: "system".into(),
+        items: vec![Item {
+            key: "Txt01".into(),
+            kind: Kind::Text {
+                size: [400., 100.],
+                margins: [0.; 4],
+                line: 0.2,
+                text: String::new(),
+                font_size: 24.,
+                color: [255; 4],
+                edge: None,
+                reveal: None,
+            },
+            visible: true,
+            params: Params::default(),
+            effects: BTreeMap::new(),
+            subs: BTreeMap::new(),
+            animations: BTreeMap::new(),
+        }],
+        opacity: 1.,
+        transition: None,
+    });
+    m.flush(&mut host).unwrap();
+    let runs = glyph_chars(&host.submitted);
+    assert_eq!(runs, vec![Vec::<String>::new()]);
+
+    let mut rt = make_runtime();
+    let mut host = ValidatingHost { inner: &mut rt.host, submitted: Vec::new() };
+    let mut m = machine();
+    m.state.msg.page = "A\u{0008}B".into();
+    m.state.ui.sets.push(Set {
+        name: "system".into(),
+        items: vec![
+            Item {
+                key: "Txt01".into(),
+                kind: Kind::Text {
+                    size: [400., 100.],
+                    margins: [0.; 4],
+                    line: 0.2,
+                    text: String::new(),
+                    font_size: 24.,
+                    color: [255; 4],
+                    edge: None,
+                    reveal: None,
+                },
+                visible: true,
+                params: Params::default(),
+                effects: BTreeMap::new(),
+                subs: BTreeMap::new(),
+                animations: BTreeMap::new(),
+            },
+            Item {
+                key: "Ruby01".into(),
+                kind: Kind::Text {
+                    size: [400., 100.],
+                    margins: [0.; 4],
+                    line: 0.2,
+                    text: "\u{0008}{AB:\u{0008}cd}{EF:\u{0008}}".into(),
+                    font_size: 24.,
+                    color: [255; 4],
+                    edge: None,
+                    reveal: None,
+                },
+                visible: true,
+                params: Params::default(),
+                effects: BTreeMap::new(),
+                subs: BTreeMap::new(),
+                animations: BTreeMap::new(),
+            },
+        ],
+        opacity: 1.,
+        transition: None,
+    });
+    m.flush(&mut host).unwrap();
+    let runs = glyph_chars(&host.submitted);
+    assert_eq!(
+        runs,
+        vec![
+            vec!["A".to_owned(), "B".to_owned()],
+            vec![
+                "A".to_owned(),
+                "B".to_owned(),
+                "c".to_owned(),
+                "d".to_owned(),
+                "E".to_owned(),
+                "F".to_owned(),
+            ],
+        ]
+    );
+    assert!(runs
+        .iter()
+        .flatten()
+        .all(|s| s.chars().all(|c| !c.is_control())));
+}
