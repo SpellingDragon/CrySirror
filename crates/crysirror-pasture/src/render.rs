@@ -302,6 +302,26 @@ pub const DATA_TEXT_SITES: &[TextSite] = &[
         name: "skills-description",
         rva: 0x42064a,
     },
+    TextSite {
+        name: "choice-option-label",
+        rva: 0x43d3bf,
+    },
+    TextSite {
+        name: "settings-window-title",
+        rva: 0x42f940,
+    },
+    TextSite {
+        name: "settings-label",
+        rva: 0x42f980,
+    },
+    TextSite {
+        name: "settings-button-label",
+        rva: 0x43086b,
+    },
+    TextSite {
+        name: "settings-confirm-prompt",
+        rva: 0x4308b0,
+    },
 ];
 
 /// Resolve one screen text draw site the same way [`text_site`] resolves
@@ -617,6 +637,13 @@ impl PicTable {
                 )
             })
     }
+
+    pub fn site_by_path(&self, path: &str) -> Option<u32> {
+        self.entries
+            .iter()
+            .find(|entry| entry.path.eq_ignore_ascii_case(path))
+            .map(|entry| entry.rva)
+    }
 }
 
 /// Read one NUL-terminated UTF-16LE ASCII run, returning it and the offset just
@@ -671,6 +698,14 @@ impl Scene {
     /// The commands queued for the frame that is not submitted yet.
     pub fn queued(&self) -> &[Command] {
         &self.queued
+    }
+
+    pub fn has_site(&self, site: u32) -> bool {
+        self.pics.path(site).is_ok()
+    }
+
+    pub fn site_by_path(&self, path: &str) -> Option<u32> {
+        self.pics.site_by_path(path)
     }
 
     /// Draw one native call into the current frame.
@@ -747,10 +782,19 @@ impl Scene {
                     return Ok(());
                 };
                 // The native body queues the black pass first and the white
-                // pass second (RVA 0x1f090 then 0x1f0ed), so the white glyphs
-                // are the visible text and the black box the underlay.
+                let use_native_boxes = style.bounds == DIALOGUE_TEXT_BOX;
+                let shadow_box = if use_native_boxes {
+                    DIALOGUE_SHADOW_BOX
+                } else {
+                    Rect {
+                        x: style.bounds.x + 2,
+                        y: style.bounds.y + 2,
+                        width: style.bounds.width,
+                        height: style.bounds.height,
+                    }
+                };
                 self.push_rows(
-                    DIALOGUE_SHADOW_BOX,
+                    shadow_box,
                     &font,
                     &lines,
                     height,
@@ -758,18 +802,33 @@ impl Scene {
                     DIALOGUE_SHADOW_COLOR,
                 )?;
                 self.push_rows(style.bounds, &font, &lines, height, style, style.color)?;
-                // The speaker name is the same two-pass pair at its own box
-                // (name white (232,672,1000,40), shadow (230,670)); the name
-                // pointer is read in place by the caller, so the text arrives
-                // already resolved.
                 if let Some(speaker) = speaker {
                     let Some((font, lines, height)) =
                         prepare_text(host, self.client, *site, speaker, style)?
                     else {
                         return Ok(());
                     };
+                    let (name_shadow, name_box) = if use_native_boxes {
+                        (DIALOGUE_NAME_SHADOW_BOX, DIALOGUE_NAME_TEXT_BOX)
+                    } else {
+                        let nb = Rect {
+                            x: style.bounds.x,
+                            y: style.bounds.y - 62,
+                            width: style.bounds.width,
+                            height: 40,
+                        };
+                        (
+                            Rect {
+                                x: nb.x + 2,
+                                y: nb.y + 2,
+                                width: nb.width,
+                                height: nb.height,
+                            },
+                            nb,
+                        )
+                    };
                     self.push_rows(
-                        DIALOGUE_NAME_SHADOW_BOX,
+                        name_shadow,
                         &font,
                         &lines,
                         height,
@@ -777,7 +836,7 @@ impl Scene {
                         DIALOGUE_SHADOW_COLOR,
                     )?;
                     self.push_rows(
-                        DIALOGUE_NAME_TEXT_BOX,
+                        name_box,
                         &font,
                         &lines,
                         height,

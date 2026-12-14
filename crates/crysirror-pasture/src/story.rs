@@ -1486,6 +1486,24 @@ pub const CHOICE_ROW_STEP: f32 = 90.0;
 /// Half height of one hit band.
 pub const CHOICE_HALF_HEIGHT: f32 = 35.0;
 
+/// The hit rectangle of option `index` (0-based) for a choice group with
+/// `count` options (`0x43d9ea` = 220 for 2, `0x43db90` = 160 for 3,
+/// `0x43d338` = 130 for 4).
+pub fn choice_rect_for(count: usize, index: usize) -> Rect {
+    let first = match count {
+        2 => 220.0,
+        4 => 130.0,
+        _ => CHOICE_ROW_FIRST,
+    };
+    let centre = first + CHOICE_ROW_STEP * index as f32;
+    Rect {
+        x: 285,
+        y: (centre - CHOICE_HALF_HEIGHT) as i32,
+        width: 710,
+        height: (CHOICE_HALF_HEIGHT * 2.0) as u32,
+    }
+}
+
 /// The hit rectangle of option `index` (0-based), as the native loop builds it.
 pub fn choice_rect(index: usize) -> Rect {
     let centre = CHOICE_ROW_FIRST + CHOICE_ROW_STEP * index as f32;
@@ -2956,7 +2974,8 @@ impl PageScheduler {
     /// pointer enters one row band and stores its 1-based word at `obj+0x8c`.
     pub fn choice_at(&self, x: i32, y: i32) -> Option<usize> {
         let choice = self.choice.as_ref()?;
-        (0..choice.labels.len()).find(|index| point_in(choice_rect(*index), x, y))
+        let count = choice.labels.len();
+        (0..count).find(|index| point_in(choice_rect_for(count, *index), x, y))
     }
 
     /// Store the 1-based hover for `option` (0-based); an out-of-range option

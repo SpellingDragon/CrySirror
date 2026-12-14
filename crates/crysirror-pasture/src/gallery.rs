@@ -54,9 +54,9 @@ use crate::text::TextTable;
 use crate::title::DataPointer;
 
 /// The menu/thumbnail container literal (`pic\menu\gal.tad`, 18 segments).
-pub const MENU_SITE: u32 = 0x52224;
+pub const MENU_SITE: u32 = 0x76504;
 /// The per-case icon container literal (`pic\icon\gal.tad`, 233 segments).
-pub const ICON_SITE: u32 = 0x52D8;
+pub const ICON_SITE: u32 = 0x766C0;
 
 /// Strips the menu shows (`0x1b98`–`0x1bc1`: indices clamp to 0..7).
 pub const STRIP_CELLS: usize = 8;
@@ -496,7 +496,28 @@ impl GalleryScreen {
             self.variants = 3;
         }
         // The close box and the two close paths.
-        self.close_hover = game::in_box(&CLOSE_BOX, pointer.x, pointer.y);
+        const OUTFIT_BOX: Rect = Rect {
+            x: 20,
+            y: 642,
+            width: 60,
+            height: 60,
+        };
+        const NATIVE_CLOSE_BOX: Rect = Rect {
+            x: 1045,
+            y: 636,
+            width: 116,
+            height: 52,
+        };
+        if pointer.left_pressed
+            && self.active().portraits.len() > 1
+            && game::in_box(&OUTFIT_BOX, pointer.x, pointer.y)
+        {
+            self.portrait = (self.portrait + 1) % self.active().portraits.len();
+            update.hit = true;
+            update.se_site = Some(TAB_SE_SITE);
+        }
+        self.close_hover = game::in_box(&CLOSE_BOX, pointer.x, pointer.y)
+            || game::in_box(&NATIVE_CLOSE_BOX, pointer.x, pointer.y);
         if (self.close_hover && pointer.left_pressed) || pointer.right_pressed {
             update.hit = true;
             update.close = true;
@@ -544,8 +565,11 @@ impl GalleryScreen {
         scene: &mut Scene,
         host: &mut dyn HostServices,
         _table: &TextTable,
-        _image: &[u8],
+        image: &[u8],
     ) -> Result<()> {
+        if scene.has_site(MENU_SITE) {
+            return self.draw_native(scene, host, image);
+        }
         game::draw_item_frame(scene, host, game::PANEL_SEGMENT, PANEL)?;
         match self.mode {
             GalleryMode::Viewer => {
@@ -617,6 +641,228 @@ impl GalleryScreen {
         game::draw_item_frame(scene, host, CLOSE_SEGMENT, CLOSE_BOX)
     }
 
+    fn draw_native(
+        &self,
+        scene: &mut Scene,
+        host: &mut dyn HostServices,
+        image: &[u8],
+    ) -> Result<()> {
+        const STAND_SITE: u32 = 0x76364;
+        const CANVAS: Rect = Rect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 720,
+        };
+        const OUTFIT_BOX: Rect = Rect {
+            x: 20,
+            y: 642,
+            width: 60,
+            height: 60,
+        };
+        const NATIVE_CLOSE_BOX: Rect = Rect {
+            x: 1045,
+            y: 636,
+            width: 116,
+            height: 52,
+        };
+        let draw_menu = |scene: &mut Scene, host: &mut dyn HostServices, segment: usize, dest: Rect| -> Result<()> {
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: MENU_SITE,
+                    segment,
+                    dest,
+                    tint: game::TINT,
+                },
+            )
+        };
+        draw_menu(scene, host, 0, CANVAS)?;
+        match self.mode {
+            GalleryMode::Viewer => {
+                self.draw_case(scene, host, self.case, VIEW_BOX)?;
+            }
+            GalleryMode::Menu => {
+                if scene.has_site(STAND_SITE) {
+                    if let Some(&stand_seg) = self
+                        .active()
+                        .portraits
+                        .get(self.portrait)
+                        .or_else(|| self.active().portraits.first())
+                    {
+                        let (w, h) = read_stand_size(image, stand_seg).unwrap_or((360, 720));
+                        let dest = Rect {
+                            x: 205 - (w as i32) / 2,
+                            y: (720 - h as i32) / 2,
+                            width: w,
+                            height: h,
+                        };
+                        let _ = scene.draw(
+                            host,
+                            &NativeDraw::Frame {
+                                site: STAND_SITE,
+                                segment: stand_seg as usize,
+                                dest,
+                                tint: game::TINT,
+                            },
+                        );
+                    }
+                }
+                if self.active().portraits.len() > 1 {
+                    draw_menu(scene, host, 1, OUTFIT_BOX)?;
+                }
+                for cat_idx in 1..CATEGORIES.len() {
+                    let index = cat_idx - 1;
+                    let centre = TAB_CENTRE_X + TAB_STEP_X * index as i32;
+                    if self.category == cat_idx {
+                        draw_menu(
+                            scene,
+                            host,
+                            2,
+                            Rect {
+                                x: centre - 12,
+                                y: 21,
+                                width: 24,
+                                height: 18,
+                            },
+                        )?;
+                    }
+                    draw_menu(
+                        scene,
+                        host,
+                        7,
+                        Rect {
+                            x: centre - 50,
+                            y: 37,
+                            width: 100,
+                            height: 130,
+                        },
+                    )?;
+                    if let Some(&icon_id) = CATEGORIES[cat_idx].portraits.first() {
+                        if (1..=10).contains(&icon_id) {
+                            let _ = self.draw_case(
+                                scene,
+                                host,
+                                icon_id,
+                                Rect {
+                                    x: centre - 40,
+                                    y: 62,
+                                    width: 80,
+                                    height: 80,
+                                },
+                            );
+                        }
+                    }
+                }
+                draw_menu(
+                    scene,
+                    host,
+                    11,
+                    Rect {
+                        x: 437,
+                        y: 185,
+                        width: 762,
+                        height: 14,
+                    },
+                )?;
+                let bar_offset = ((self.category.saturating_sub(1)) as i32 * 45).min(320);
+                draw_menu(
+                    scene,
+                    host,
+                    12,
+                    Rect {
+                        x: 437 + bar_offset,
+                        y: 187,
+                        width: 442,
+                        height: 10,
+                    },
+                )?;
+                draw_menu(
+                    scene,
+                    host,
+                    13,
+                    Rect {
+                        x: ARROW_CENTRE_X[0] - ARROW_HALF,
+                        y: ARROW_CENTRE_Y - ARROW_HALF,
+                        width: 32,
+                        height: 32,
+                    },
+                )?;
+                draw_menu(
+                    scene,
+                    host,
+                    15,
+                    Rect {
+                        x: ARROW_CENTRE_X[1] - ARROW_HALF,
+                        y: ARROW_CENTRE_Y - ARROW_HALF,
+                        width: 32,
+                        height: 32,
+                    },
+                )?;
+                for row in 0..GRID_ROWS {
+                    for column in 0..GRID_COLUMNS {
+                        let index = row * GRID_COLUMNS + column;
+                        let case = self.cell(index);
+                        if case == 0 {
+                            continue;
+                        }
+                        let centre_x = GRID_LEFT + GRID_STEP * column as i32;
+                        let centre_y = GRID_TOP + GRID_STEP * row as i32;
+                        draw_menu(
+                            scene,
+                            host,
+                            3,
+                            Rect {
+                                x: centre_x - GRID_HALF,
+                                y: centre_y - GRID_HALF,
+                                width: 82,
+                                height: 82,
+                            },
+                        )?;
+                        if self.unlocked(case) {
+                            let _ = self.draw_case(
+                                scene,
+                                host,
+                                case,
+                                Rect {
+                                    x: centre_x - 40,
+                                    y: centre_y - 40,
+                                    width: 80,
+                                    height: 80,
+                                },
+                            );
+                        }
+                        if self.cell_hover == index as u32 + 1 {
+                            draw_menu(
+                                scene,
+                                host,
+                                4,
+                                Rect {
+                                    x: centre_x - 46,
+                                    y: centre_y - 46,
+                                    width: 92,
+                                    height: 92,
+                                },
+                            )?;
+                        }
+                    }
+                }
+                draw_menu(
+                    scene,
+                    host,
+                    6,
+                    Rect {
+                        x: 951,
+                        y: 663,
+                        width: 290,
+                        height: 30,
+                    },
+                )?;
+            }
+        }
+        draw_menu(scene, host, 17, NATIVE_CLOSE_BOX)
+    }
+
     /// Draw one case's picture from the icon atlas. A case outside the atlas
     /// fails in the shared image decode rather than drawing nothing.
     fn draw_case(
@@ -674,3 +920,15 @@ pub const TEXT_STYLE: TextStyle = TextStyle {
     size_px: TITLE_SIZE_PX,
     color: crate::render::DATA_TEXT_COLOR,
 };
+
+fn read_stand_size(image: &[u8], seg: u32) -> Option<(u32, u32)> {
+    let pe = crate::text::PeImage::parse(image).ok()?;
+    let base_rva = 0x0a3528u32.checked_add(seg.checked_mul(12)?)?;
+    let w = f32::from_bits(pe.read_u32(image, base_rva.checked_add(4)?)?);
+    let h = f32::from_bits(pe.read_u32(image, base_rva.checked_add(8)?)?);
+    if (1.0..=1280.0).contains(&w) && (1.0..=720.0).contains(&h) {
+        Some((w.round() as u32, h.round() as u32))
+    } else {
+        None
+    }
+}

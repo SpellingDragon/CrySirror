@@ -1667,7 +1667,13 @@ fn draw_text(
     text: &str,
     bounds: Rect,
     size_px: u16,
-) -> Result<()> {    scene.draw(
+) -> Result<()> {
+    let color = if scene.has_site(ITEM_SITE) {
+        Color([238, 242, 246, 255])
+    } else {
+        DATA_TEXT_COLOR
+    };
+    scene.draw(
         host,
         &NativeDraw::DataText {
             site,
@@ -1675,7 +1681,7 @@ fn draw_text(
             style: &TextStyle {
                 bounds,
                 size_px,
-                color: DATA_TEXT_COLOR,
+                color,
             },
         },
     )

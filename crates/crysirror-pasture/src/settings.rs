@@ -67,13 +67,16 @@
 use anyhow::{Context, Result, bail};
 use crysirror_core::{
     service::HostServices,
-    state::Rect,
+    state::{Color, Rect},
 };
 
 use crate::{
     data::SystemTable,
+    game::{CLOSE_HOVER_SEGMENT, CLOSE_SEGMENT, ITEM_SITE, SITE as MAP_SITE},
     render::{NativeDraw, Scene, TextStyle, DATA_TEXT_COLOR},
-    title::DataPointer,
+    story::read_text_by_id,
+    text::TextTable,
+    title::{DataPointer, DATA_SITE as SYS_SITE, TINT},
 };
 
 /// Update body RVA (`0x42ec50` in objdump addresses).
@@ -485,13 +488,307 @@ impl Settings {
         update
     }
 
-    /// Queue the three volume values at the measured boxes (RVA `0x3060f`); the
-    /// container art behind them is the known difference of this leaf.
+    /// Queue the native `0x42f7a0` settings panel, controls, labels and volume values.
     pub fn draw(
         &self,
         scene: &mut Scene,
         host: &mut dyn HostServices,
+        mode: SettingsMode,
+        text: &TextTable,
+        image: &[u8],
     ) -> Result<()> {
+        const PANEL_BOX: Rect = Rect {
+            x: 187,
+            y: 91,
+            width: 906,
+            height: 530,
+        };
+        const ICON_BOX: Rect = Rect {
+            x: 197,
+            y: 97,
+            width: 50,
+            height: 50,
+        };
+        const LABEL_SITE: u32 = 0x42f980;
+        const BUTTON_LABEL_SITE: u32 = 0x43086b;
+        const CONFIRM_PROMPT_SITE: u32 = 0x4308b0;
+        const WHITE: Color = Color([255, 255, 255, 255]);
+        const MUTED: Color = Color([215, 220, 228, 255]);
+
+        let resolve_label = |rva: u32| -> Option<String> {
+            if let Some(seg) = text.get(rva) {
+                return Some(seg.text().to_owned());
+            }
+            read_text_by_id(image, rva).ok()
+        };
+
+        let draw_label = |scene: &mut Scene,
+                          host: &mut dyn HostServices,
+                          site: u32,
+                          rva: u32,
+                          bounds: Rect,
+                          size_px: u16,
+                          color: Color|
+         -> Result<()> {
+            let Some(label) = resolve_label(rva) else {
+                return Ok(());
+            };
+            scene.draw(
+                host,
+                &NativeDraw::DataText {
+                    site,
+                    text: &label,
+                    style: &TextStyle {
+                        bounds,
+                        size_px,
+                        color,
+                    },
+                },
+            )
+        };
+
+        if scene.has_site(SYS_SITE) {
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: SYS_SITE,
+                    segment: 0,
+                    dest: PANEL_BOX,
+                    tint: TINT,
+                },
+            )?;
+            if scene.has_site(MAP_SITE) {
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: MAP_SITE,
+                        segment: 0xc,
+                        dest: ICON_BOX,
+                        tint: TINT,
+                    },
+                )?;
+            }
+
+            // Display mode row (0x75fc0, 0x75fcc, 0x75fd8).
+            draw_label(
+                scene,
+                host,
+                LABEL_SITE,
+                0x75fc0,
+                Rect {
+                    x: 245,
+                    y: 190,
+                    width: 240,
+                    height: 36,
+                },
+                24,
+                WHITE,
+            )?;
+            for (idx, rva) in [0x75fccu32, 0x75fd8u32].into_iter().enumerate() {
+                let centre = RADIO_X + RADIO_STEP * idx as i32;
+                let selected = self.radio == idx as u32;
+                let hovered = self.radio_hover == idx as u32 + 1;
+                if selected || hovered {
+                    scene.draw(
+                        host,
+                        &NativeDraw::Frame {
+                            site: SYS_SITE,
+                            segment: 0xd,
+                            dest: Rect {
+                                x: centre - RADIO_HALF,
+                                y: RADIO_TOP,
+                                width: (RADIO_HALF * 2) as u32,
+                                height: (RADIO_BOTTOM - RADIO_TOP) as u32,
+                            },
+                            tint: TINT,
+                        },
+                    )?;
+                }
+                draw_label(
+                    scene,
+                    host,
+                    LABEL_SITE,
+                    rva,
+                    Rect {
+                        x: centre - 48,
+                        y: RADIO_TOP + 6,
+                        width: 120,
+                        height: 32,
+                    },
+                    22,
+                    if selected { WHITE } else { MUTED },
+                )?;
+            }
+
+            // Three volume slider rows (0x75fe8 BGM, 0x75ff0 SE, 0x75ff8 VOICE).
+            for (slider, &label_rva) in [0x75fe8u32, 0x75ff0u32, 0x75ff8u32].iter().enumerate() {
+                let row = SLIDER_Y + SLIDER_STEP * slider as i32;
+                let vol = self.volumes[slider].min(VOLUME_MAX);
+                draw_label(
+                    scene,
+                    host,
+                    LABEL_SITE,
+                    label_rva,
+                    Rect {
+                        x: 245,
+                        y: row - 16,
+                        width: 110,
+                        height: 34,
+                    },
+                    24,
+                    WHITE,
+                )?;
+                // Track frame (`sys.tad` seg 0xe: 508x38) and fill bar (seg 0xf: 502x30).
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: SYS_SITE,
+                        segment: 0xe,
+                        dest: Rect {
+                            x: TRACK_LEFT - 3,
+                            y: row - 19,
+                            width: 508,
+                            height: 38,
+                        },
+                        tint: TINT,
+                    },
+                )?;
+                let fill_w = ((TRACK_RIGHT - TRACK_LEFT) as u32 * vol) / VOLUME_MAX;
+                if fill_w > 0 {
+                    scene.draw(
+                        host,
+                        &NativeDraw::Frame {
+                            site: SYS_SITE,
+                            segment: 0xf,
+                            dest: Rect {
+                                x: TRACK_LEFT,
+                                y: row - 15,
+                                width: fill_w,
+                                height: 30,
+                            },
+                            tint: TINT,
+                        },
+                    )?;
+                }
+                // `-` button (seg 0x10) and `+` button (seg 0x11).
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: SYS_SITE,
+                        segment: 0x10,
+                        dest: Rect {
+                            x: SLIDER_MINUS_X - SLIDER_BUTTON_HALF,
+                            y: row - SLIDER_HALF,
+                            width: (SLIDER_BUTTON_HALF * 2) as u32,
+                            height: (SLIDER_HALF * 2) as u32,
+                        },
+                        tint: TINT,
+                    },
+                )?;
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: SYS_SITE,
+                        segment: 0x11,
+                        dest: Rect {
+                            x: SLIDER_PLUS_X - SLIDER_BUTTON_HALF,
+                            y: row - SLIDER_HALF,
+                            width: (SLIDER_BUTTON_HALF * 2) as u32,
+                            height: (SLIDER_HALF * 2) as u32,
+                        },
+                        tint: TINT,
+                    },
+                )?;
+            }
+
+            // Bottom buttons (Reset / Return to Title, or Confirm Yes / No) and Close `X`.
+            if scene.has_site(ITEM_SITE) {
+                if self.confirm {
+                    draw_label(
+                        scene,
+                        host,
+                        CONFIRM_PROMPT_SITE,
+                        0x7600c,
+                        Rect {
+                            x: 245,
+                            y: BUTTON_TOP + 20,
+                            width: 380,
+                            height: 36,
+                        },
+                        24,
+                        WHITE,
+                    )?;
+                }
+                let btn_count = if self.confirm || mode == SettingsMode::Game {
+                    2
+                } else {
+                    1
+                };
+                let btn_rvas: [u32; 2] = if self.confirm {
+                    [0x75208, 0x760a4]
+                } else {
+                    [0x76004, 0x751f8]
+                };
+                for btn in 0..btn_count {
+                    let centre = BUTTON_X + BUTTON_STEP * btn as i32;
+                    let hovered = self.button_hover == btn as u32 + 1;
+                    scene.draw(
+                        host,
+                        &NativeDraw::Frame {
+                            site: ITEM_SITE,
+                            segment: if hovered { 9 } else { 8 },
+                            dest: Rect {
+                                x: centre - BUTTON_HALF,
+                                y: BUTTON_TOP,
+                                width: (BUTTON_HALF * 2) as u32,
+                                height: (BUTTON_BOTTOM - BUTTON_TOP) as u32,
+                            },
+                            tint: TINT,
+                        },
+                    )?;
+                    draw_label(
+                        scene,
+                        host,
+                        BUTTON_LABEL_SITE,
+                        btn_rvas[btn],
+                        Rect {
+                            x: centre - BUTTON_HALF + 28,
+                            y: BUTTON_TOP + 22,
+                            width: (BUTTON_HALF * 2 - 56) as u32,
+                            height: 32,
+                        },
+                        24,
+                        WHITE,
+                    )?;
+                }
+                if self.close_hover {
+                    scene.draw(
+                        host,
+                        &NativeDraw::Frame {
+                            site: ITEM_SITE,
+                            segment: CLOSE_HOVER_SEGMENT,
+                            dest: CLOSE_BOX,
+                            tint: TINT,
+                        },
+                    )?;
+                }
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: ITEM_SITE,
+                        segment: CLOSE_SEGMENT,
+                        dest: CLOSE_BOX,
+                        tint: TINT,
+                    },
+                )?;
+            }
+        }
+
+        let value_color = if scene.has_site(SYS_SITE) {
+            WHITE
+        } else {
+            DATA_TEXT_COLOR
+        };
         for (slider, volume) in self.volumes.iter().enumerate() {
             let row = SLIDER_Y + SLIDER_STEP * slider as i32;
             scene.draw(
@@ -507,7 +804,7 @@ impl Settings {
                             height: VALUE_HEIGHT,
                         },
                         size_px: VALUE_SIZE_PX,
-                        color: DATA_TEXT_COLOR,
+                        color: value_color,
                     },
                 },
             )?;

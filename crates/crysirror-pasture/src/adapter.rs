@@ -98,7 +98,9 @@ use crate::{
     rules::{self, DayChange, GameState, PatientUpdateHook, RecordHook, HUD_DAY_FORMAT},
     save::{self, SaveBlob, Slot},
     settings::{self, Settings, SettingsMode, SettingsOutcome, SettingsUpdate},
-    story::{read_text_by_id, read_text_run, ScriptPage, Story, Style, INTRO_SCENE_RVA},
+    story::{
+        choice_rect_for, read_text_by_id, read_text_run, ScriptPage, Story, Style, INTRO_SCENE_RVA,
+    },
     text::{self, TextTable},
     title::{DataDirection, DataOutcome, DataPointer, DataScreen, SlotList, TitleItem, TitleScreen},
     vm::{Machine, Tick, TickHooks},
@@ -1311,12 +1313,9 @@ impl PastureVm {
                         gallery.draw(scene, host, text, &**image)?;
                     }
                 } else if screens.settings().is_some() {
-                    // The settings screen replaces the menu; the title art
-                    // stays behind it and the container art remains the known
-                    // difference of this leaf (README).
                     screens.title().draw_background(scene, host)?;
                     if let Some(settings) = screens.settings() {
-                        settings.draw(scene, host)?;
+                        settings.draw(scene, host, SettingsMode::Title, text, &**image)?;
                     }
                 } else if screens.data().is_some() {
                     // The DATA screen's containers (sys/ward/item art) are the
@@ -1596,6 +1595,111 @@ fn draw_hud(
     scene: &mut Scene,
     host: &mut dyn HostServices,
 ) -> Result<()> {
+    const MAP_BG_SITE: u32 = 0x76380;
+    const BLACK_SITE: u32 = 0x523b8;
+    const BG_SITES: [u32; 5] = [0x5096c, 0x50988, 0x509a4, 0x509c0, 0x509dc];
+    const STAND_SITE: u32 = 0x76364;
+    const TALK_SITE: u32 = 0x763e0;
+    const CHOICE_TEXT_SITE: u32 = 0x43d3bf;
+    const FULLSCREEN: Rect = Rect {
+        x: 0,
+        y: 0,
+        width: 1280,
+        height: 720,
+    };
+    const TALK_BOX: Rect = Rect {
+        x: 170,
+        y: 459,
+        width: 940,
+        height: 234,
+    };
+    const TALK_TEXT_BOX: Rect = Rect {
+        x: 210,
+        y: 548,
+        width: 860,
+        height: 100,
+    };
+    const TINT_WHITE: Color = Color([255, 255, 255, 255]);
+    const SHADOW_BLACK: Color = Color([0, 0, 0, 255]);
+
+    // 1. Base background: explicit story bg (`pic\bg\1..5.tad`), explicit black (`bg_slot == -1`),
+    // or the native map background (`pic\map.tad` segment `[0xc4bc31c]`, draw body `0x42d890`).
+    let sobj = stage.story.script_obj();
+    if sobj.bg_slot == u32::MAX {
+        if scene.has_site(BLACK_SITE) {
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: BLACK_SITE,
+                    segment: 0,
+                    dest: FULLSCREEN,
+                    tint: TINT_WHITE,
+                },
+            )?;
+        }
+    } else if (1..=5).contains(&sobj.bg_slot) {
+        let bg_site = BG_SITES[(sobj.bg_slot - 1) as usize];
+        if scene.has_site(bg_site) {
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: bg_site,
+                    segment: 0,
+                    dest: FULLSCREEN,
+                    tint: TINT_WHITE,
+                },
+            )?;
+        }
+    } else if scene.has_site(MAP_BG_SITE) {
+        let raw_seg = stage.story.sched_state().read_global(0x0c4bc_31c) as usize;
+        let map_seg = if raw_seg < 6 { raw_seg } else { 0 };
+        scene.draw(
+            host,
+            &NativeDraw::Frame {
+                site: MAP_BG_SITE,
+                segment: map_seg,
+                dest: FULLSCREEN,
+                tint: TINT_WHITE,
+            },
+        )?;
+    }
+
+    // 2. Story CG (`pic\hframe\{cg}.tad`) or standing portrait (`pic\stand.tad` seg `arg0`).
+    let mut drew_cg = false;
+    if sobj.cg_slot > 0 {
+        let path = format!("pic\\hframe\\{}.tad", sobj.cg_slot);
+        if let Some(cg_site) = scene.site_by_path(&path) {
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: cg_site,
+                    segment: 0,
+                    dest: FULLSCREEN,
+                    tint: TINT_WHITE,
+                },
+            )?;
+            drew_cg = true;
+        }
+    }
+    if !drew_cg && (1..=76).contains(&sobj.arg0) && scene.has_site(STAND_SITE) {
+        let (w, h) = read_stand_dimensions(image, sobj.arg0).unwrap_or((360, 720));
+        let dest = Rect {
+            x: (1280 - w as i32) / 2,
+            y: 720 - h as i32,
+            width: w,
+            height: h,
+        };
+        scene.draw(
+            host,
+            &NativeDraw::Frame {
+                site: STAND_SITE,
+                segment: sobj.arg0 as usize,
+                dest,
+                tint: TINT_WHITE,
+            },
+        )?;
+    }
+
     let day = i32::try_from(stage.game.day().day()).context("day counter")?;
     let style = TextStyle {
         bounds: HUD_BOX,
@@ -1611,10 +1715,20 @@ fn draw_hud(
             style: &style,
         },
     )?;
+
     if let Some(line) = stage.story.current_line() {
-        // A pool id resolves in the rebuilt table; a one-unit run outside the
-        // pool (e.g. 0x452464) is read in place, exactly as the native body
-        // dereferences the line pointer.
+        let has_talk = scene.has_site(TALK_SITE);
+        if has_talk {
+            scene.draw(
+                host,
+                &NativeDraw::Frame {
+                    site: TALK_SITE,
+                    segment: 0,
+                    dest: TALK_BOX,
+                    tint: TINT_WHITE,
+                },
+            )?;
+        }
         let direct;
         let drawn = match text.get(line.segment) {
             Some(segment) => segment.text(),
@@ -1633,20 +1747,97 @@ fn draw_hud(
             .current_speaker()
             .map(|va| read_text_run(image, va))
             .transpose()?;
+        let line_style = if has_talk {
+            TextStyle {
+                bounds: TALK_TEXT_BOX,
+                size_px: DIALOGUE_SIZE_PX,
+                color: DIALOGUE_COLOR,
+            }
+        } else {
+            dialogue_style()
+        };
         scene.draw(
             host,
             &NativeDraw::DialogueLine {
                 site: DIALOGUE_SITE,
                 text: drawn,
                 speaker: speaker.as_deref(),
-                style: &dialogue_style(),
+                style: &line_style,
             },
         )?;
     }
+
+    // 3. Choice menu boxes (`pic\menu\talk.tad` seg 2/3) and option labels (`0x43d2ac`–`0x43db90`).
+    if let Some(choice) = stage.story.current_choice() {
+        let count = choice.labels.len();
+        let hover = stage.story.choice_hover();
+        let has_talk = scene.has_site(TALK_SITE);
+        for (index, &label_rva) in choice.labels.iter().enumerate() {
+            let rect = choice_rect_for(count, index);
+            if has_talk {
+                let seg = if hover == index as u32 + 1 { 3 } else { 2 };
+                scene.draw(
+                    host,
+                    &NativeDraw::Frame {
+                        site: TALK_SITE,
+                        segment: seg,
+                        dest: rect,
+                        tint: TINT_WHITE,
+                    },
+                )?;
+            }
+            let direct;
+            let label_text = match text.get(label_rva) {
+                Some(segment) => segment.text(),
+                None => {
+                    direct = read_text_run(image, label_rva)
+                        .or_else(|_| read_text_by_id(image, label_rva))
+                        .unwrap_or_default();
+                    &direct
+                }
+            };
+            if !label_text.is_empty() {
+                let text_box = Rect {
+                    x: rect.x + 36,
+                    y: rect.y + 20,
+                    width: rect.width.saturating_sub(72),
+                    height: 36,
+                };
+                scene.draw(
+                    host,
+                    &NativeDraw::DataText {
+                        site: CHOICE_TEXT_SITE,
+                        text: label_text,
+                        style: &TextStyle {
+                            bounds: Rect {
+                                x: text_box.x + 2,
+                                y: text_box.y + 2,
+                                width: text_box.width,
+                                height: text_box.height,
+                            },
+                            size_px: 24,
+                            color: SHADOW_BLACK,
+                        },
+                    },
+                )?;
+                scene.draw(
+                    host,
+                    &NativeDraw::DataText {
+                        site: CHOICE_TEXT_SITE,
+                        text: label_text,
+                        style: &TextStyle {
+                            bounds: text_box,
+                            size_px: 24,
+                            color: TINT_WHITE,
+                        },
+                    },
+                )?;
+            }
+        }
+    }
+
     let script_state = stage.story.script_state();
     if let Some(examination) = screens.examination() {
-        // The native screen state 0xb draws the five submits' values; the quad
-        // art is the README's known difference (examination::Examination).
         let style = TextStyle {
             bounds: HUD_BOX,
             size_px: HUD_SIZE_PX,
@@ -1654,9 +1845,7 @@ fn draw_hud(
         };
         examination.draw(scene, host, &style)?;
     } else if let Some(settings) = screens.settings() {
-        // The settings screen owns the game frame (`0x42b55c` dispatches
-        // state `0x15` to `0x42ec50`; the draw dispatch calls `0x42f7a0`).
-        settings.draw(scene, host)?;
+        settings.draw(scene, host, SettingsMode::Game, text, image)?;
     } else if let Some(item) = screens.item() {
         item.draw(scene, host, text)?;
     } else if let Some(assign) = screens.assign() {
@@ -1687,6 +1876,20 @@ fn draw_hud(
         screens.bar().draw(scene, host)?;
     }
     scene.finish(host)
+}
+
+/// Look up the native standing-portrait pixel extent from the `.data` table at
+/// VA `0x4a3528` (`0x43e73d`: 12 bytes per segment — id, width f32, height f32).
+fn read_stand_dimensions(image: &[u8], seg: u32) -> Option<(u32, u32)> {
+    let pe = text::PeImage::parse(image).ok()?;
+    let base_rva = 0x0a3528u32.checked_add(seg.checked_mul(12)?)?;
+    let w = f32::from_bits(pe.read_u32(image, base_rva.checked_add(4)?)?);
+    let h = f32::from_bits(pe.read_u32(image, base_rva.checked_add(8)?)?);
+    if (1.0..=1280.0).contains(&w) && (1.0..=720.0).contains(&h) {
+        Some((w.round() as u32, h.round() as u32))
+    } else {
+        None
+    }
 }
 
 /// One host frame reduced to what the DATA screen's update reads.

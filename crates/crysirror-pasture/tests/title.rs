@@ -1137,20 +1137,38 @@ fn pasture_title_tap_draws_the_game_hud_in_the_same_tick() {
     let started = vm.step(&mut host, tap, 64).expect("the start tick");
     assert_eq!(started, VmYield::WaitForInput, "the intro page waits for the confirm edge");
 
+    let title_bg_assets: Vec<_> = title_frame
+        .iter()
+        .filter_map(|command| match command {
+            Command::PutVisual { node, .. } => match &node.visual {
+                Visual::Sprite(sprite) if sprite.bounds == title::CANVAS => {
+                    Some(sprite.asset.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        title_bg_assets.len(),
+        1,
+        "the title frame draws one full-canvas background"
+    );
+
     let game_frame = host.batches.pop().expect("the start frame was submitted");
     assert_ne!(game_frame, title_frame, "the click tick must replace the title frame");
-    let mut sprites = Vec::new();
+    let mut sprite_assets = Vec::new();
     let mut texts = Vec::new();
     for command in &game_frame {
         if let Command::PutVisual { node, .. } = command {
             match &node.visual {
                 Visual::Text(run) => texts.push(run.text.clone()),
-                Visual::Sprite(sprite) => sprites.push(sprite.bounds),
+                Visual::Sprite(sprite) => sprite_assets.push(sprite.asset.clone()),
             }
         }
     }
     assert!(
-        !sprites.contains(&title::CANVAS),
+        !sprite_assets.contains(&title_bg_assets[0]),
         "the full-canvas title background is gone in the click's own tick"
     );
     assert!(
