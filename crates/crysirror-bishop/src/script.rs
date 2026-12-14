@@ -104,6 +104,12 @@ const OBJECT_NAMES_DESCRIPTOR: usize = 3;
 /// exactly this table.
 const VARIABLE_INDEX_DESCRIPTOR: usize = 6;
 const VARIABLE_NAMES_DESCRIPTOR: usize = 7;
+/// Speaker-name table: a `u32` index of UTF-16 code-unit offsets into
+/// [`SPEAKER_NAMES_DESCRIPTOR`]. The sample carries 43 names (`？？？`,
+/// `日本史教師`, …), and every `0x1D` variant `>= 1` speaker id indexes this
+/// table.
+const SPEAKER_INDEX_DESCRIPTOR: usize = 10;
+const SPEAKER_NAMES_DESCRIPTOR: usize = 11;
 /// Message table: a `u32` index of UTF-16 code-unit offsets into
 /// [`MESSAGE_BLOCK_DESCRIPTOR`]. The sample carries 37,086 entries (`@0x34` =
 /// 0x90DE records the same count) and the 37,000 `0x1D` sites index it
@@ -183,7 +189,7 @@ pub struct MessageOperands {
     pub variant: u8,
     /// The message-table index (the localization key's `<index>`).
     pub message: u32,
-    /// The speaker-name index (descriptor 2/3) a variant `>= 1` site carries.
+    /// The speaker-name index (descriptor 10/11) a variant `>= 1` site carries.
     pub character: Option<u32>,
 }
 
@@ -277,6 +283,9 @@ pub struct BsxProgram {
     names: Vec<String>,
     /// Descriptor 6/7 names, the operands the `0x12` variable form indexes.
     variables: Vec<String>,
+    /// Descriptor 10/11 speaker names, the operands `0x1D` variant `>= 1`
+    /// sites index.
+    speakers: Vec<String>,
     /// The header's API-variable alias table (0x20/0x28), in file order.
     aliases: Vec<BsxVariableAlias>,
     /// Descriptor 12 message offsets (UTF-16 code units).
@@ -379,6 +388,12 @@ impl BsxProgram {
             descriptors[VARIABLE_NAMES_DESCRIPTOR],
             "variable",
         )?;
+        let speakers = name_table(
+            bytes,
+            descriptors[SPEAKER_INDEX_DESCRIPTOR],
+            descriptors[SPEAKER_NAMES_DESCRIPTOR],
+            "speaker",
+        )?;
 
         // The API-variable alias table the engine resolves ids through
         // (`0x44B7A0`): header @0x20 offset / @0x28 count, 8-byte entries.
@@ -445,6 +460,7 @@ impl BsxProgram {
             edges_from,
             names,
             variables,
+            speakers,
             aliases,
             message_offsets,
             message_block,
@@ -575,6 +591,17 @@ impl BsxProgram {
         self.variables.get(id as usize).map(String::as_str)
     }
 
+    /// Descriptor 10/11 speaker names, in id order: the operands `0x1D` variant
+    /// `>= 1` sites index (43 in the sample).
+    pub fn speakers(&self) -> &[String] {
+        &self.speakers
+    }
+
+    /// One descriptor 10/11 speaker name by id.
+    pub fn speaker(&self, id: u32) -> Option<&str> {
+        self.speakers.get(id as usize).map(String::as_str)
+    }
+
     /// The decoded instruction list, in stream order.
     pub fn instructions(&self) -> &[BsxInstruction] {
         &self.instructions
@@ -637,7 +664,8 @@ impl BsxProgram {
     /// `crskycode/BSXScript_Tool`'s `OpcodeDisplayMessage` ⚠️): variant byte at
     /// +1 in `0..=2`; message index `u32` at +2; a variant `>= 1` site carries a
     /// speaker-name index `u32` at +6. The 37,000 sample sites index the
-    /// 37,086-entry message table and the descriptor 2/3 name table respectively.
+    /// 37,086-entry message table and the descriptor 10/11 speaker table
+    /// respectively.
     pub fn message_operands(&self, instruction: &BsxInstruction) -> Result<MessageOperands> {
         ensure!(
             instruction.op == MESSAGE,

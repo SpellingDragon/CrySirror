@@ -794,7 +794,7 @@ const RETURN_STACK_LIMIT: usize = 65_536;
 /// `index` is the message-table operand and [`MessageLine::translation_key`] is
 /// the localization key the 09.1e extractor produces
 /// (`bishop:bsxx.dat#msg:<index>`); `character` is the variant `>= 1` speaker
-/// index into the descriptor 2/3 name table. `text` is the decoded UTF-16LE
+/// index into the descriptor 10/11 speaker table. `text` is the decoded UTF-16LE
 /// body of the message pool — the script's own string, never an adapter
 /// caption.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3181,13 +3181,13 @@ impl Machine {
         let character_name = match operands.character {
             Some(id) => Some(
                 program
-                    .name(id)
+                    .speaker(id)
                     .map(str::to_owned)
                     .with_context(|| {
                         format!(
-                            "Bishop BSXScript pc 0x{:x}: 0x1d speaker name {id} is outside the {}-entry descriptor 2/3 table (SATD-bishop-game-scene)",
+                            "Bishop BSXScript pc 0x{:x}: 0x1d speaker name {id} is outside the {}-entry descriptor 10/11 table (SATD-bishop-game-scene)",
                             instruction.offset,
-                            program.names().len()
+                            program.speakers().len()
                         )
                     })?,
             ),

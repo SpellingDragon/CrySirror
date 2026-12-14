@@ -157,66 +157,62 @@ fn build_program_with_tables(
     }
     out.extend_from_slice(&names_blob);
 
-    // Descriptor 2/3 (object names) and 6/7 (script variables): a u32 index
-    // of UTF-16 code-unit offsets into a NUL-terminated UTF-16LE blob.
-    for (index_descriptor, blob_descriptor, entries) in [
-        (2usize, 3usize, names),
-        (6usize, 7usize, variables),
-    ] {
-        let index_at = out.len() as u32;
-        let mut blob = Vec::new();
-        let mut offsets = Vec::with_capacity(entries.len());
-        for entry in entries {
-            offsets.push((blob.len() / 2) as u32);
-            for unit in entry.encode_utf16() {
-                blob.extend_from_slice(&unit.to_le_bytes());
-            }
-            blob.extend_from_slice(&[0, 0]);
-        }
-        for offset in &offsets {
-            out.extend_from_slice(&offset.to_le_bytes());
-        }
-        put(index_at, &mut out, 0x38 + index_descriptor * 8);
-        put((offsets.len() * 4) as u32, &mut out, 0x38 + index_descriptor * 8 + 4);
-        put(out.len() as u32, &mut out, 0x38 + blob_descriptor * 8);
-        put(blob.len() as u32, &mut out, 0x38 + blob_descriptor * 8 + 4);
-        out.extend_from_slice(&blob);
-    }
+    // Descriptor 2/3 (object names) and 6/7 (script variables).
+    append_name_table(&mut out, 2, 3, names);
+    append_name_table(&mut out, 6, 7, variables);
     out
+}
+
+/// Appends one `(u32 index, UTF-16LE blob)` descriptor pair to a synthetic
+/// `BSXScript 3.3` container.
+fn append_name_table(
+    out: &mut Vec<u8>,
+    index_descriptor: usize,
+    blob_descriptor: usize,
+    entries: &[&str],
+) {
+    let index_at = out.len() as u32;
+    let mut blob = Vec::new();
+    let mut offsets = Vec::with_capacity(entries.len());
+    for entry in entries {
+        offsets.push((blob.len() / 2) as u32);
+        for unit in entry.encode_utf16() {
+            blob.extend_from_slice(&unit.to_le_bytes());
+        }
+        blob.extend_from_slice(&[0, 0]);
+    }
+    for offset in &offsets {
+        out.extend_from_slice(&offset.to_le_bytes());
+    }
+    put(index_at, out, 0x38 + index_descriptor * 8);
+    put(
+        (offsets.len() * 4) as u32,
+        out,
+        0x38 + index_descriptor * 8 + 4,
+    );
+    put(out.len() as u32, out, 0x38 + blob_descriptor * 8);
+    put(blob.len() as u32, out, 0x38 + blob_descriptor * 8 + 4);
+    out.extend_from_slice(&blob);
 }
 
 // ---- bytecode fixtures (design §02.10.6) -----------------------------------
 
-/// The same container plus the descriptor 12/13 message pool: a `u32` index of
-/// UTF-16 code-unit offsets into a NUL-terminated UTF-16LE block (the layout
-/// 09.1e extracts and the `0x1d` operand indexes).
+/// The same container plus the descriptor 10/11 speaker-name table and the
+/// descriptor 12/13 message pool: each a `u32` index of UTF-16 code-unit
+/// offsets into a NUL-terminated UTF-16LE block (the layout 09.1e extracts and
+/// the `0x1d` operands index).
 fn build_program_with_messages(
     version: &[u8],
     code: &[u8],
     labels: &[(&str, u32)],
     names: &[&str],
     variables: &[&str],
+    speakers: &[&str],
     messages: &[&str],
 ) -> Vec<u8> {
     let mut out = build_program_with_tables(version, code, labels, names, variables);
-    let index_at = out.len() as u32;
-    let mut block = Vec::new();
-    let mut offsets = Vec::with_capacity(messages.len());
-    for message in messages {
-        offsets.push((block.len() / 2) as u32);
-        for unit in message.encode_utf16() {
-            block.extend_from_slice(&unit.to_le_bytes());
-        }
-        block.extend_from_slice(&[0, 0]);
-    }
-    for offset in &offsets {
-        out.extend_from_slice(&offset.to_le_bytes());
-    }
-    put(index_at, &mut out, 0x38 + 12 * 8);
-    put((offsets.len() * 4) as u32, &mut out, 0x38 + 12 * 8 + 4);
-    put(out.len() as u32, &mut out, 0x38 + 13 * 8);
-    put(block.len() as u32, &mut out, 0x38 + 13 * 8 + 4);
-    out.extend_from_slice(&block);
+    append_name_table(&mut out, 10, 11, speakers);
+    append_name_table(&mut out, 12, 13, messages);
     out
 }
 
@@ -3942,17 +3938,18 @@ fn bishop_bsx_mov_operand_misuse_fails_by_name() {
     }
 }
 
-/// The descriptor 2/3 and 6/7 tables decode into the names the `0x12` forms
-/// index; an index entry outside the blob fails by name.
+/// The descriptor 2/3, 6/7 and 10/11 tables decode into object names, script
+/// variables and speaker names; an index entry outside the blob fails by name.
 #[test]
 fn bishop_bsx_symbol_tables_decode() {
-    let pack = build_program_with_tables(
+    let mut pack = build_program_with_tables(
         b"3.3",
         &program(&[marker(0)]),
         &[("boot", 0)],
         &["black", "warning", "title"],
         &["#day", "#time"],
     );
+    append_name_table(&mut pack, 10, 11, &["？？？", "日本史教師", "\\B"]);
     let decoded = BsxProgram::open(&pack).expect("the symbol tables decode");
     assert_eq!(decoded.names(), ["black", "warning", "title"]);
     assert_eq!(decoded.name(1), Some("warning"));
@@ -3960,6 +3957,11 @@ fn bishop_bsx_symbol_tables_decode() {
     assert_eq!(decoded.variables(), ["#day", "#time"]);
     assert_eq!(decoded.variable(0), Some("#day"));
     assert_eq!(decoded.variable(2), None);
+    assert_eq!(decoded.speakers(), ["？？？", "日本史教師", "\\B"]);
+    assert_eq!(decoded.speaker(0), Some("？？？"));
+    assert_eq!(decoded.speaker(1), Some("日本史教師"));
+    assert_eq!(decoded.speaker(2), Some("\\B"));
+    assert_eq!(decoded.speaker(3), None);
 
     let mut broken = build_program_with_tables(
         b"3.3",
@@ -4367,6 +4369,7 @@ fn bishop_bsxx_title_handoff_starts_the_scene_body() {
         &code,
         &labels,
         &["title", "op"],
+        &[],
         &[],
         &["the first measured line"],
     );
@@ -4786,6 +4789,7 @@ fn bishop_bsxx_title_menu_script_surface_stops_by_name() {
         &labels,
         &["title"],
         &[],
+        &[],
         &["the title line"],
     );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
@@ -4846,6 +4850,7 @@ fn bishop_bsxx_title_menu_script_surface_stops_by_name() {
         &labels,
         &["title"],
         &[],
+        &[],
         &["option caption"],
     );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
@@ -4892,8 +4897,9 @@ fn bishop_bsxx_message_advance_steps_one_line_per_confirm() {
         b"3.3",
         &code,
         &labels,
-        &["title", "speaker"],
         &[],
+        &[],
+        &["unused", "speaker"],
         &["line one", "line two", "line three"],
     );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
@@ -4941,7 +4947,7 @@ fn bishop_bsxx_message_advance_steps_one_line_per_confirm() {
             assert_eq!(
                 line.character_name.as_deref(),
                 Some("speaker"),
-                "the variant-1 line names its speaker from the descriptor 2/3 table"
+                "the variant-1 line names its speaker from the descriptor 10/11 table"
             );
         }
         assert_eq!(
@@ -5848,8 +5854,9 @@ fn bishop_message_line_reaches_shared_text() {
         b"3.3",
         &code,
         &labels,
-        &["title", "ナナコ"],
+        &["black", "warning"],
         &["#day", "#time"],
+        &["？？？", "ナナコ"],
         &["最初の行です。", "二番目の行です。"],
     );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
@@ -6045,8 +6052,9 @@ fn bishop_game_scene_first_line_reaches_shared_text() {
         b"3.3",
         &code,
         &labels,
-        &["title", "ナナコ"],
+        &["title"],
         &["#day", "#time"],
+        &["？？？", "ナナコ"],
         &["最初の行です。", "二番目の行です。"],
     );
 
@@ -6229,6 +6237,7 @@ fn bishop_message_outside_pool_fails_by_name() {
         &labels,
         &[],
         &["#day"],
+        &[],
         &["唯一の行です。"],
     );
     let (mut machine, mut host) = machine_with_pack(BOOT, pack);
@@ -6247,6 +6256,115 @@ fn bishop_message_outside_pool_fails_by_name() {
         "{text}"
     );
     assert!(text.contains("bishop:bsxx.dat#msg:5"), "{text}");
+    assert!(text.contains("SATD-bishop-game-scene"), "{text}");
+}
+
+/// Positive regression: `0x1D` variant `>= 1` resolves its speaker index via
+/// descriptor 10/11 (`program.speaker(id)`) rather than descriptor 2/3
+/// (`program.name(id)`), so distinct tables never collide on `"black"` /
+/// `"warning"` instead of `"？？？"` / `"日本史教師"`.
+#[test]
+fn bishop_speaker_name_resolves_from_descriptor_10_11() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    code.extend(message_line_with_speaker(0, 0));
+    code.extend(message_line_with_speaker(1, 1));
+    let labels = [("boot", 0x00), ("scene", scene as u32)];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["black", "warning", "title"],
+        &[],
+        &["？？？", "日本史教師"],
+        &["台詞一", "台詞二"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_declared_game_text()
+        .expect("the declared game text starts");
+
+    let speaker_visual_text = |commands: &[Command]| -> String {
+        commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::PutVisual { id, node } if *id == SPEAKER_VISUAL_ID => match &node.visual {
+                    Visual::Text(run) => Some(run.text.clone()),
+                    Visual::Sprite(_) => None,
+                },
+                _ => None,
+            })
+            .expect("the speaker visual layer is submitted")
+    };
+
+    // Speaker 0 resolves to descriptor 10/11[0] = "？？？", not descriptor 2/3[0] = "black".
+    let before = host.commands.len();
+    machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect("the first speaker line displays");
+    let line0 = machine.message().expect("first displayed line");
+    assert_eq!(line0.character, Some(0));
+    assert_eq!(line0.character_name.as_deref(), Some("？？？"));
+    assert_eq!(speaker_visual_text(&host.commands[before..]), "？？？");
+
+    // Speaker 1 resolves to descriptor 10/11[1] = "日本史教師", not descriptor 2/3[1] = "warning".
+    let before = host.commands.len();
+    machine
+        .step(
+            &mut host,
+            InputFrame {
+                buttons_pressed: buttons::ENTER,
+                ..Default::default()
+            },
+            100,
+        )
+        .expect("confirming advances to the second speaker line");
+    let line1 = machine.message().expect("second displayed line");
+    assert_eq!(line1.character, Some(1));
+    assert_eq!(line1.character_name.as_deref(), Some("日本史教師"));
+    assert_eq!(speaker_visual_text(&host.commands[before..]), "日本史教師");
+}
+
+/// Negative regression: a `0x1D` speaker index that is in bounds of descriptor
+/// 2/3 (3 entries) but outside descriptor 10/11 (2 entries) must fail by name
+/// citing `SATD-bishop-game-scene` and `descriptor 10/11`.
+#[test]
+fn bishop_speaker_outside_descriptor_10_11_fails_by_name() {
+    let mut code = marker(0);
+    let scene = code.len();
+    code.extend(marker(1));
+    code.extend(message_line_with_speaker(0, 2));
+    let labels = [("boot", 0x00), ("scene", scene as u32)];
+    let pack = build_program_with_messages(
+        b"3.3",
+        &code,
+        &labels,
+        &["black", "warning", "title"],
+        &[],
+        &["？？？", "日本史教師"],
+        &["唯一の台詞"],
+    );
+    let (mut machine, mut host) = machine_with_pack(BOOT, pack);
+    machine
+        .step(&mut host, InputFrame::default(), 100_000)
+        .expect("the boot script runs");
+    machine
+        .begin_declared_game_text()
+        .expect("the declared game text starts");
+    let error = machine
+        .step(&mut host, InputFrame::default(), 100)
+        .expect_err("speaker 2 is outside the two-entry descriptor 10/11 table");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("0x1d speaker name 2 is outside the 2-entry descriptor 10/11 table"),
+        "{text}"
+    );
+    assert!(text.contains("descriptor 10/11"), "{text}");
     assert!(text.contains("SATD-bishop-game-scene"), "{text}");
 }
 
@@ -6331,8 +6449,9 @@ fn execution_arc_program() -> Vec<u8> {
         b"3.3",
         &code,
         &labels,
-        &["title", "ナナコ"],
+        &["title"],
         &["#day", "#time"],
+        &["？？？", "ナナコ"],
         &["最初の行です。", "二番目の行です。"],
     )
 }
@@ -7174,6 +7293,7 @@ fn select_program() -> Vec<u8> {
         &[("boot", 0), ("done", done as u32)],
         &[],
         &["#day", "#time", "#result", "#select_value", "#select_type"],
+        &[],
         &["選択肢A", "選択肢B"],
     );
     // The header alias table: offset 0xA8 (@0x20), one entry (@0x28).
@@ -7331,6 +7451,7 @@ fn select_cells_program() -> Vec<u8> {
         &[("boot", 0), ("done", done as u32)],
         &[],
         &["#day", "#time", "#result", "#select_value", "#select_type"],
+        &[],
         &["選択肢A", "選択肢B"],
     );
     pack[0x28..0x2C].copy_from_slice(&1u32.to_le_bytes());
@@ -7438,8 +7559,9 @@ fn text_ui_pack() -> Vec<u8> {
         b"3.3",
         &code,
         &[("boot", 0), ("done", done as u32)],
-        &["ナナ"],
         &[],
+        &[],
+        &["ナナ"],
         &["一行目", "二行目", "三行目"],
     )
 }
@@ -9439,8 +9561,9 @@ fn playable_arc_pack() -> Vec<u8> {
         b"3.3",
         &code,
         &labels,
-        &["title", "ナナコ"],
+        &["title"],
         &["#day", "#time"],
+        &["？？？", "ナナコ"],
         &["最初の行です。", "二番目の行です。", "三番目の行です。"],
     )
 }

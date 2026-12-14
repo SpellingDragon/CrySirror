@@ -257,13 +257,15 @@ impl BishopVm {
             }
             return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
-        if input.buttons_pressed & IN_GAME_SAVE_KEY != 0 {
+        if input.buttons_pressed & (IN_GAME_SAVE_KEY | buttons::SHIFT) != 0 {
             if let Err(error) = self.save_session(host, IN_GAME_SAVE_SLOT) {
                 self.error = Some(format!("in-game save: {error:#}"));
             }
             return Ok(VmYield::WaitUntil(host.now_ms() + FRAME_MS));
         }
-        if input.buttons_pressed & IN_GAME_LOAD_KEY != 0 {
+        if input.buttons_pressed & IN_GAME_LOAD_KEY != 0
+            || (!self.machine.backlog_open() && input.buttons_pressed & buttons::PAGE_DOWN != 0)
+        {
             if let Err(error) = self.load_session(host, IN_GAME_SAVE_SLOT) {
                 self.error = Some(format!("in-game load: {error:#}"));
             }
