@@ -468,8 +468,34 @@ pub fn decode(
     Ok(terrain)
 }
 
+#[inline]
+fn peek_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
 /// One run of [`CHIP_LISTS`] class-`0x12C` lists at `at`, all inside `limit`.
 fn chip_run_at(bytes: &[u8], at: usize, limit: usize) -> Option<(usize, Vec<Vec<ChipRecord>>)> {
+    let count = peek_u32(bytes, at)?;
+    if count == 0 || count > MAX_RECORDS {
+        return None;
+    }
+    let second = peek_u32(bytes, at + 8)?;
+    if second > 0x10_0000 {
+        return None;
+    }
+    let name_len = peek_u32(bytes, at + 12)?;
+    if name_len > MAX_TEXT_BYTES || name_len % 2 != 0 {
+        return None;
+    }
+    let trailing_at = at.checked_add(16)?.checked_add(name_len as usize)?;
+    if trailing_at.checked_add(4)? > limit {
+        return None;
+    }
+    let trailing = peek_u32(bytes, trailing_at)?;
+    if trailing > 0x10_0000 {
+        return None;
+    }
     let mut cursor = Cursor { bytes, at };
     let mut lists = Vec::with_capacity(CHIP_LISTS);
     for _ in 0..CHIP_LISTS {
@@ -495,6 +521,29 @@ fn table_pair_at(
     at: usize,
     tag: u32,
 ) -> Option<(usize, Vec<TerrainTable>, usize, Vec<TerrainTable>)> {
+    let count = peek_u32(bytes, at)?;
+    if count == 0 || count > MAX_RECORDS {
+        return None;
+    }
+    let width = peek_u32(bytes, at + 8)?;
+    if width == 0 || width > 0x100 {
+        return None;
+    }
+    let name_len = peek_u32(bytes, at + 16)?;
+    if name_len == 0 || name_len > MAX_TEXT_BYTES || name_len % 2 != 0 {
+        return None;
+    }
+    let arr_len_at = at.checked_add(20)?.checked_add(name_len as usize)?;
+    let arr_bytes = peek_u32(bytes, arr_len_at)?;
+    if arr_bytes == 0 || arr_bytes > 0x8000 || arr_bytes % 2 != 0 {
+        return None;
+    }
+    let after_arrays = arr_len_at
+        .checked_add(4)?
+        .checked_add((arr_bytes as usize).checked_mul(2)?)?;
+    if after_arrays > bytes.len() {
+        return None;
+    }
     let mut cursor = Cursor { bytes, at };
     let by_name = cursor.table_list(tag).ok()?;
     let second = cursor.at;

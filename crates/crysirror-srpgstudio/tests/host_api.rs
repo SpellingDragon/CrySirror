@@ -2073,6 +2073,7 @@ fn srpg_opening_event_element_answers_the_battle_setup_members() -> anyhow::Resu
             pages: vec![crysirror_srpgstudio::map_list::MapEventPage {
                 index: 0,
                 condition: 0,
+                condition_data: None,
                 commands: vec![crysirror_srpgstudio::map_list::MapEventCommand {
                     index: 0,
                     type_id: 0x579,

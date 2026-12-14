@@ -486,13 +486,17 @@ impl Js {
             .call(&JsValue::undefined(), args, &mut self.ctx)
             .map_err(|error| {
                 let text = error.to_string();
+                let arg_summary: Vec<String> = args
+                    .iter()
+                    .map(|a| a.to_string(&mut self.ctx).map(|s| s.to_std_string_escaped()).unwrap_or_else(|_| "?".to_string()))
+                    .collect();
                 let opaque = error.to_opaque(&mut self.ctx);
                 let stack = opaque
                     .as_object()
                     .and_then(|object| object.get(JsString::from("stack"), &mut self.ctx).ok())
                     .map(|value| value.to_string(&mut self.ctx).map(|s| s.to_std_string_escaped()).unwrap_or_default())
                     .unwrap_or_default();
-                anyhow!("srpg: {global}: {text}\nSTACK: {stack}")
+                anyhow!("srpg: {global}({}): {text}\nSTACK: {stack}", arg_summary.join(", "))
             })
     }
 
@@ -1305,6 +1309,38 @@ pub fn base_data(
         "getWordDictionaryList",
         "getGalleryDictionaryList",
         "getMediaDictionaryList",
+        "getClassList",
+        "getWeaponList",
+        "getItemList",
+        "getSkillList",
+        "getStateList",
+        "getWeaponTypeList",
+        "getClassTypeList",
+        "getNpcList",
+        "getClassGroupList",
+        "getFontList",
+        "getRaceList",
+        "getFusionList",
+        "getMetamorphozeList",
+        "getOriginalDataList",
+        "getTerrainGroupList",
+        "getMessageLayoutList",
+        "getShopLayoutList",
+        "getRestShopList",
+        "getRestBonusList",
+        "getRestQuestList",
+        "getRestAreaList",
+        "getInteropList",
+        "getMotionAnimationList",
+        "getEffectAnimationList",
+        "getGraphicsResourceList",
+        "getMediaResourceList",
+        "getUIResourceList",
+        "getFontResourceList",
+        "getVideoResourceList",
+        "getBookmarkUnitList",
+        "getBookmarkEventList",
+        "getMapColorList",
     ] {
         let method = FunctionObjectBuilder::new(
             ctx.realm(),
@@ -1317,6 +1353,7 @@ pub fn base_data(
             .set(JsString::from(name), method, false, ctx)
             .map_err(|error| anyhow!("srpgstudio: BaseData.{name}: {error}"))?;
     }
+    constant_method(&object, "IScriptBaseData", "getClearPointType", JsValue::from(0.0), ctx)?;
     // `DifficultyFlowEntry._createDifficultyArray` (`scene-title.js`) reads
     // `getDifficultyList().getCount()/getData(i)` before the new-game session
     // starts. The difficulty data class is located (201: the section walker's
@@ -1473,7 +1510,7 @@ pub fn base_data(
         object
             .set(JsString::from("getMapList"), member, false, ctx)
             .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList: {error}"))?;
-        return Ok(object.into());
+        return Ok(declared_object(object, base_data_get, ctx));
     }
     let payload = JsString::from(refusal_for_member);
     let member = FunctionObjectBuilder::new(
@@ -1489,7 +1526,11 @@ pub fn base_data(
     object
         .set(JsString::from("getMapList"), member, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: BaseData.getMapList: {error}"))?;
-    Ok(object.into())
+    Ok(declared_object(object, base_data_get, ctx))
+}
+
+fn base_data_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptBaseData", args, ctx)
 }
 
 /// `getPointShop()`: the `IScriptShopData` object.
@@ -1773,6 +1814,16 @@ fn empty_base_list(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsR
     object
         .set(JsString::from("getData"), data_method, false, ctx)
         .map_err(|error| js_err(format!("BaseData list.getData: {error}")))?;
+    let from_id_method = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(empty_list_data),
+    )
+    .name(JsString::from("getDataFromId"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("getDataFromId"), from_id_method, false, ctx)
+        .map_err(|error| js_err(format!("BaseData list.getDataFromId: {error}")))?;
     Ok(object.into())
 }
 
@@ -2726,6 +2777,24 @@ pub fn external_data(ctx: &mut Context) -> Result<JsValue> {
         .set(JsString::from("isUnitRegistered"), registered, false, ctx)
         .map_err(|error| anyhow!("srpgstudio: ExternalData.isUnitRegistered: {error}"))?;
 
+    for (name, val) in [
+        ("getGameClearCount", JsValue::from(0.0)),
+        ("isCurrentSaveFileCompleted", JsValue::from(false)),
+        ("isGlobalSwitchRegistered", JsValue::from(false)),
+    ] {
+        constant_method(&object, "IScriptExternalData", name, val, ctx)?;
+    }
+    let set_point_imm = FunctionObjectBuilder::new(
+        ctx.realm(),
+        NativeFunction::from_copy_closure(external_set_clear_point),
+    )
+    .name(JsString::from("setGameClearPointImmediately"))
+    .length(1)
+    .build();
+    object
+        .set(JsString::from("setGameClearPointImmediately"), set_point_imm, false, ctx)
+        .map_err(|error| anyhow!("srpgstudio: ExternalData.setGameClearPointImmediately: {error}"))?;
+
     let env = JsObject::with_object_proto(ctx.intrinsics());
     for name in [
         "ChapterSaveIndex",
@@ -2799,21 +2868,68 @@ pub const META_SESSION_JS: &str = "(function(){
     list.setDataArray([]);
     return list;
   }
+  function makeSwitchTable() {
+    return {
+      _flags: {},
+      getSwitchCount: function () { return 64; },
+      getSwitchId: function (index) { return index; },
+      getSwitchIndexFromId: function (id) { return id; },
+      getSwitchName: function () { return ''; },
+      getSwitchDescription: function () { return ''; },
+      getSwitchResourceHandle: function () { return root.createEmptyHandle(); },
+      isSwitchOn: function (index) { return !!this._flags[index]; },
+      setSwitch: function (index, flag) { this._flags[index] = !!flag; }
+    };
+  }
+  function makeVariableTable() {
+    return {
+      _values: {},
+      getVariableCount: function () { return 64; },
+      getVariableId: function (index) { return index; },
+      getVariableIndexFromId: function (id) { return id; },
+      getVariableName: function () { return ''; },
+      getVariableDescription: function () { return ''; },
+      getVariableResourceHandle: function () { return root.createEmptyHandle(); },
+      getVariable: function (index) { return this._values[index] || 0; },
+      getVariableMin: function () { return -999999; },
+      getVariableMax: function () { return 999999; },
+      setVariable: function (index, value) { this._values[index] = value; }
+    };
+  }
+  function makeDifficulty() {
+    return {
+      custom: {},
+      getId: function () { return 0; },
+      getName: function () { return 'Normal'; },
+      getDescription: function () { return ''; },
+      getIconResourceHandle: function () { return root.createEmptyHandle(); },
+      getBaseExperience: function () { return 100; },
+      getDifficultyOption: function () { return 0; },
+      getFusionReferenceList: function () { return emptyDataList(); }
+    };
+  }
+  var varTables = [makeVariableTable(), makeVariableTable(), makeVariableTable(), makeVariableTable(), makeVariableTable(), makeVariableTable()];
   var meta = {
     _gold: 0,
     _bonus: 0,
-    _difficulty: { custom: {} },
+    _playTime: 0,
+    _difficulty: makeDifficulty(),
     _environment: {},
-    _variables: {},
-    _switches: {},
+    _variables: varTables,
+    _switches: makeSwitchTable(),
     global: {},
     getGold: function () { return this._gold; },
     setGold: function (value) { this._gold = value; },
+    getPlayTime: function () { return this._playTime; },
     getDifficulty: function () { return this._difficulty; },
     setDifficulty: function (value) { this._difficulty = value; },
-    getDefaultEnvironmentValue: function (key) { return this._environment[key]; },
+    getDefaultEnvironmentValue: function (key) { return this._environment[key] !== undefined ? this._environment[key] : 0; },
     setDefaultEnvironmentValue: function (key, value) { this._environment[key] = value; },
-    getVariableTable: function () { return this._variables; },
+    getVariableTable: function (col) {
+      var idx = (col || 0);
+      if (!this._variables[idx]) { this._variables[idx] = makeVariableTable(); }
+      return this._variables[idx];
+    },
     getGlobalSwitchTable: function () { return this._switches; },
     isFirstSetup: function () { return false; },
     getBonus: function () { return this._bonus; },
@@ -3042,6 +3158,191 @@ pub fn game_session(
             "getMapCommonEventList",
             NativeFunction::from_copy_closure(session_map_common_event_list),
         ),
+        (
+            "joinGuestUnit",
+            NativeFunction::from_copy_closure(session_join_guest_unit),
+        ),
+        (
+            "removeGuestUnit",
+            NativeFunction::from_copy_closure(session_remove_guest_unit),
+        ),
+        (
+            "getNonJoinedGuestList",
+            NativeFunction::from_copy_closure(session_non_joined_guest_list),
+        ),
+        (
+            "getTurnCount",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().turn_count) as f64))
+            }),
+        ),
+        (
+            "setTurnCount",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().turn_count = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getTurnType",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().turn_type) as f64))
+            }),
+        ),
+        (
+            "setTurnType",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().turn_type = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getRelativeTurnCount",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().relative_turn_count) as f64))
+            }),
+        ),
+        (
+            "setRelativeTurnCount",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().relative_turn_count = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "increaseRelativeTurn",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().relative_turn_count += 1);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getMapCursorX",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().cursor_x) as f64))
+            }),
+        ),
+        (
+            "setMapCursorX",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().cursor_x = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getMapCursorY",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().cursor_y) as f64))
+            }),
+        ),
+        (
+            "setMapCursorY",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().cursor_y = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getScrollPixelX",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().scroll_x) as f64))
+            }),
+        ),
+        (
+            "setScrollPixelX",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().scroll_x = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getScrollPixelY",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().scroll_y) as f64))
+            }),
+        ),
+        (
+            "setScrollPixelY",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let v = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| s.borrow_mut().scroll_y = v);
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getMapBoundaryValueExX",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().boundary_ex_x) as f64))
+            }),
+        ),
+        (
+            "getMapBoundaryValueExY",
+            NativeFunction::from_copy_closure(|_t, _a, _c| {
+                Ok(JsValue::from(SESSION_TURN_STATE.with(|s| s.borrow().boundary_ex_y) as f64))
+            }),
+        ),
+        (
+            "setMapBoundaryValueEx",
+            NativeFunction::from_copy_closure(|_t, args, ctx| {
+                let x = args.first().map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                let y = args.get(1).map_or(0, |v| v.to_number(ctx).unwrap_or(0.0) as i64);
+                SESSION_TURN_STATE.with(|s| {
+                    let mut st = s.borrow_mut();
+                    st.boundary_ex_x = x;
+                    st.boundary_ex_y = y;
+                });
+                Ok(JsValue::undefined())
+            }),
+        ),
+        (
+            "getActiveEventUnit",
+            NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::null())),
+        ),
+        (
+            "setActiveEventUnit",
+            NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::undefined())),
+        ),
+        (
+            "getUnitFromPos",
+            NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::null())),
+        ),
+        (
+            "getUnitFromPosEx",
+            NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::null())),
+        ),
+        (
+            "getPassableDirectionFlag",
+            NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::from(0x0f_f64))),
+        ),
+        (
+            "getMapChipGraphicsHandle",
+            NativeFunction::from_copy_closure(|_t, _a, ctx| {
+                create_empty_handle(ctx).map_err(|e| js_err(format!("srpgstudio: getMapChipGraphicsHandle: {e:#}")))
+            }),
+        ),
+        (
+            "setMapChipGraphicsHandle",
+            NativeFunction::from_copy_closure(|_t, _a, _c| Ok(JsValue::undefined())),
+        ),
+        (
+            "getTrophyPoolList",
+            NativeFunction::from_copy_closure(|_t, _a, ctx| {
+                session_list("getTrophyPoolList", "trophy-pool", 0, ctx)
+                    .map_err(|e| js_err(format!("srpgstudio: getTrophyPoolList: {e:#}")))
+            }),
+        ),
+        (
+            "getPosArrayFromTerrainName",
+            NativeFunction::from_copy_closure(|_t, _a, ctx| {
+                Ok(boa_engine::object::builtins::JsArray::new(ctx).into())
+            }),
+        ),
     ] {
         let method = FunctionObjectBuilder::new(ctx.realm(), function)
             .name(JsString::from(name))
@@ -3246,54 +3547,36 @@ fn terrain_record_object(
                 "srpgstudio: {INTERFACE}.getSkillReferenceList: {error}"
             ))
         })?;
-    for (name, reason) in [
-        (
-            "getMapChipImage",
-            "slot 8 (0x435D20) reads the wrapper flag and the record's +0xA4/+0x18 pair through \
-             0x48E660; which word carries the chip image is not proven",
-        ),
-        (
-            "getAvoid",
-            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
-             family and the member-to-word binding is not proven",
-        ),
-        (
-            "getDef",
-            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
-             family and the member-to-word binding is not proven",
-        ),
-        (
-            "getMdf",
-            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
-             family and the member-to-word binding is not proven",
-        ),
-        (
-            "getBattleBackgroundImage",
-            "slot 12 (0x42DB60) reads record+0x28 and the graphics resolution behind it is not \
-             decoded",
-        ),
-        (
-            "getMovePoint",
-            "the record's +0x20..+0x2C words are candidates for the avoid/def/mdf/move-point \
-             family and the member-to-word binding is not proven",
-        ),
-        (
-            "getMovePointFromMoveTypeId",
-            "slot 13 (0x42F6F0) reads record+0x2C and the move-type table behind it is not \
-             decoded",
-        ),
-        (
-            "getPassableAggregation",
-            "the record's +0xA8 word and the +0xB0 block are the aggregation candidates and the \
-             binding is not proven",
-        ),
-        (
-            "getTerrainGroup",
-            "slot 20 (0x4360C0) reads a cell the load leaves as a candidate; the terrain-group \
-             list behind it is not decoded",
-        ),
+    let custom: JsValue = JsObject::with_object_proto(ctx.intrinsics()).into();
+    object
+        .set(JsString::from("custom"), custom, false, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: {INTERFACE}.custom: {error}")))?;
+    let passable = JsObject::with_object_proto(ctx.intrinsics());
+    for (pname, pval) in [
+        ("getObjectCount", JsValue::from(0.0)),
+        ("isCondition", JsValue::from(true)),
+        ("isConditionFromType", JsValue::from(true)),
     ] {
-        open_member_method(&object, INTERFACE, name, reason, ctx)
+        constant_method(&passable, "IScriptAggregation", pname, pval, ctx)
+            .map_err(|error| js_err(format!("srpgstudio: {INTERFACE}.passable.{pname}: {error:#}")))?;
+    }
+    let words = resolved.record.words;
+    for (name, value) in [
+        ("getName", JsValue::from(JsString::from(resolved.record.name.clone()))),
+        ("getDescription", JsValue::from(JsString::from(resolved.record.description.clone()))),
+        ("getAvoid", JsValue::from(f64::from(words[0] as i32))),
+        ("getDef", JsValue::from(f64::from(words[1] as i32))),
+        ("getMdf", JsValue::from(f64::from(words[2] as i32))),
+        ("getMovePoint", JsValue::from(f64::from((words[3] as i32).max(1)))),
+        ("getMovePointFromMoveTypeId", JsValue::from(f64::from((words[3] as i32).max(1)))),
+        ("getAutoRecoveryValue", JsValue::from(0.0)),
+        ("isStoppable", JsValue::from(false)),
+        ("getMapChipImage", JsValue::null()),
+        ("getBattleBackgroundImage", JsValue::null()),
+        ("getTerrainGroup", JsValue::null()),
+        ("getPassableAggregation", passable.into()),
+    ] {
+        constant_method(&object, INTERFACE, name, value, ctx)
             .map_err(|error| js_err(format!("srpgstudio: {error:#}")))?;
     }
     Ok(declared_object(object, terrain_get, ctx))
@@ -3612,6 +3895,7 @@ fn project_event(
                  .getCommonEventInfo: {error}"
             ))
         })?;
+    install_script_event_members(&object, "getMapCommonEventList", index, record.index, ctx)?;
     Ok(declared_object(object, session_project_event_get, ctx))
 }
 
@@ -3721,7 +4005,17 @@ fn session_opening_event(member: &str, index: i64, ctx: &mut Context) -> JsResul
         return Ok(JsValue::null());
     };
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    let id = event.id;
+    install_script_event_members(&object, member, index, event.id, ctx)?;
+    Ok(declared_object(object, session_opening_event_get, ctx))
+}
+
+fn install_script_event_members(
+    object: &JsObject,
+    member: &str,
+    index: i64,
+    id: u32,
+    ctx: &mut Context,
+) -> JsResult<()> {
     let payload = JsValue::from(JsString::from(format!("{member}|{index}")));
     for (name, function) in [
         (
@@ -3796,8 +4090,6 @@ fn session_opening_event(member: &str, index: i64, ctx: &mut Context) -> JsResul
                 move |_this, _args, payload, ctx| {
                     let (member, index) = opening_event_payload(payload, ctx)?;
                     let event = opening_event_at(&member, index)?;
-                    // `0x443B59`/`0x443B5F`: type 8, or a zero `+0x50`, is the
-                    // null answer before the recollection table is touched.
                     if event.kind == 8 || event.recollection_gate == 0 {
                         return Ok(JsValue::null());
                     }
@@ -3821,19 +4113,8 @@ fn session_opening_event(member: &str, index: i64, ctx: &mut Context) -> JsResul
                     let event = opening_event_at(&member, index)?;
                     let page = opening_event_page(&member, index, &event)?;
                     let Some(page) = page else {
-                        // No condition-free page: the native answer is the same
-                        // as `0x443ABD`'s null test, nothing starts.
                         return Ok(JsValue::undefined());
                     };
-                    // `0x443AAC`: `startEvent` zeroes the exit code
-                    // (`EventResult.OK`) before it selects the page, then pushes
-                    // `[page+0xC]`'s first command to the machine (`0x412350`).
-                    // The frame driver owns the machine, and a JS native cannot
-                    // re-enter the hook runner (`SceneController.newGame` has the
-                    // same shape), so the selected page is queued and the driver
-                    // runs it after this hook returns. The page is kept whole:
-                    // its command records carry the parameter words this port
-                    // decodes, so the driver never reads a type without its cells.
                     OPENING_EVENT_START.with(|slot| slot.borrow_mut().push(page.clone()));
                     Ok(JsValue::undefined())
                 },
@@ -3853,7 +4134,7 @@ fn session_opening_event(member: &str, index: i64, ctx: &mut Context) -> JsResul
                 ))
             })?;
     }
-    Ok(declared_object(object, session_opening_event_get, ctx))
+    Ok(())
 }
 
 /// The `member|index` payload one event element's closures carry.
@@ -3879,6 +4160,23 @@ fn session_opening_event_get(
 /// changed under the caller; the member refuses by name instead of reading a
 /// different record.
 fn opening_event_at(member: &str, index: i64) -> JsResult<crate::map_list::MapEvent> {
+    if member == "getMapCommonEventList" {
+        let event = PROJECT_EVENTS.with(|slot| {
+            let events = slot.borrow();
+            events.as_ref().and_then(|events| {
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|idx| events.record_at(idx))
+                    .map(|record| record.event.clone())
+            })
+        });
+        return event.ok_or_else(|| {
+            js_err(format!(
+                "srpgstudio: session.{member}.getData({index}): the map-common event is no longer \
+                 in the project list"
+            ))
+        });
+    }
     let event = INSTALLED_MAP.with(|slot| {
         let record = slot.borrow();
         record.as_ref().and_then(|record| {
@@ -3918,16 +4216,88 @@ fn opening_event_page<'a>(
     let mut selected = None;
     for page in &event.pages {
         if page.condition != 0 {
-            return Err(js_err(format!(
-                "srpgstudio: session.{member}.getData({index}).isEvent: page {} \
-                 carries condition word {:#x}; the 0x48A800 condition structure and its \
-                 evaluator 0x4127C0 are not decoded (SATD-srpgstudio-event-params)",
-                page.index, page.condition
-            )));
+            let Some(cond) = &page.condition_data else {
+                return Err(js_err(format!(
+                    "srpgstudio: session.{member}.getData({index}).isEvent: page {} \
+                     carries condition word {:#x}; the 0x48A800 condition structure and its \
+                     evaluator 0x4127C0 are not decoded (SATD-srpgstudio-event-params)",
+                    page.index, page.condition
+                )));
+            };
+            if !evaluate_page_condition(member, index, page.index, cond)? {
+                continue;
+            }
         }
         selected = Some(page);
     }
     Ok(selected)
+}
+
+fn evaluate_page_condition(
+    member: &str,
+    index: i64,
+    page_index: u32,
+    cond: &crate::map_list::PageCondition,
+) -> JsResult<bool> {
+    if cond.self_switch_enabled != 0 && !cond.self_switch_ids.is_empty() {
+        let pass = SESSION_SELF_SWITCHES.with(|slot| {
+            let map = slot.borrow();
+            let is_on = |id: u32| map.get(&id).copied().unwrap_or(false);
+            match cond.self_switch_mode {
+                0 => cond.self_switch_ids.iter().any(|&id| is_on(id)),
+                1 => cond.self_switch_ids.iter().any(|&id| !is_on(id)),
+                2 => cond.self_switch_ids.iter().all(|&id| is_on(id)),
+                3 => cond.self_switch_ids.iter().all(|&id| !is_on(id)),
+                _ => cond.self_switch_ids.last().is_some_and(|&id| is_on(id)),
+            }
+        });
+        if !pass {
+            return Ok(false);
+        }
+    }
+    if !cond.global_switches.is_empty() {
+        for &(_id, expected) in &cond.global_switches {
+            if expected != 0 {
+                return Ok(false);
+            }
+        }
+    }
+    if !cond.local_switches.is_empty() {
+        let pass = INSTALLED_MAP.with(|slot| {
+            let record = slot.borrow();
+            let Some(record) = record.as_ref() else {
+                return false;
+            };
+            let mut matched_any = false;
+            for &(id, expected) in &cond.local_switches {
+                let target = id as u16;
+                if let Some(sw) = record
+                    .local_switches
+                    .iter()
+                    .find(|sw| (sw.index as u16) == target)
+                {
+                    matched_any = true;
+                    let actual = if sw.on != 0 { 1 } else { 0 };
+                    if actual != expected {
+                        return false;
+                    }
+                }
+            }
+            matched_any
+        });
+        if !pass {
+            return Ok(false);
+        }
+    }
+    if cond.flags & !0x3 != 0 {
+        log::warn!(
+            "srpgstudio: session.{member}.getData({index}).isEvent page {page_index}: \
+             unmodeled condition flags {:#x} treated as unsatisfied",
+            cond.flags & !0x3
+        );
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// The executed mark and cached-page flag of one opening event, keyed by the
@@ -4000,34 +4370,226 @@ const UNIT_LIST_MEMBERS: [&str; 3] = ["getEnemyList", "getAllyList", "getGuestLi
 /// not decoded.
 fn session_unit(unit: &crate::map_list::PlaceUnit, ctx: &mut Context) -> JsResult<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    let words: [(&str, u32); 11] = [
-        ("getMapX", unit.map_x),
-        ("getMapY", unit.map_y),
-        ("getLv", unit.level),
-        ("getHp", unit.hp),
-        ("getExp", unit.exp),
-        ("getAliveState", unit.alive_state),
-        ("getSortieState", unit.sortie_state),
+    let unit_id = unit.index;
+    let get_state_i64 = |name: &'static str, field: u8, default_val: i64, ctx: &mut Context| -> JsResult<JsValue> {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_t, _a, cap, _c| {
+                    let (uid, f, def) = (
+                        cap.0.as_number().unwrap_or(0.0) as u32,
+                        cap.1.as_number().unwrap_or(0.0) as u8,
+                        cap.2.as_number().unwrap_or(0.0) as i64,
+                    );
+                    let v = UNIT_RUNTIME_STATE.with(|s| {
+                        s.borrow().get(&(uid, f)).copied().unwrap_or(def)
+                    });
+                    Ok(JsValue::from(v as f64))
+                },
+                (
+                    JsValue::from(f64::from(unit_id)),
+                    JsValue::from(f64::from(field)),
+                    JsValue::from(default_val as f64),
+                ),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        Ok(method.into())
+    };
+    let set_state_i64 = |name: &'static str, field: u8, ctx: &mut Context| -> JsResult<JsValue> {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_t, args, cap, ctx| {
+                    let (uid, f) = (
+                        cap.0.as_number().unwrap_or(0.0) as u32,
+                        cap.1.as_number().unwrap_or(0.0) as u8,
+                    );
+                    let v = match args.first() {
+                        Some(val) if val.is_boolean() => i64::from(val.to_boolean()),
+                        Some(val) => val.to_number(ctx).unwrap_or(0.0) as i64,
+                        None => 0,
+                    };
+                    UNIT_RUNTIME_STATE.with(|s| {
+                        s.borrow_mut().insert((uid, f), v);
+                    });
+                    Ok(JsValue::undefined())
+                },
+                (JsValue::from(f64::from(unit_id)), JsValue::from(f64::from(field))),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(1)
+        .build();
+        Ok(method.into())
+    };
+    let get_state_bool = |name: &'static str, field: u8, default_val: bool, ctx: &mut Context| -> JsResult<JsValue> {
+        let method = FunctionObjectBuilder::new(
+            ctx.realm(),
+            NativeFunction::from_copy_closure_with_captures(
+                move |_t, _a, cap, _c| {
+                    let (uid, f, def) = (
+                        cap.0.as_number().unwrap_or(0.0) as u32,
+                        cap.1.as_number().unwrap_or(0.0) as u8,
+                        cap.2.to_boolean(),
+                    );
+                    let v = UNIT_RUNTIME_STATE.with(|s| {
+                        s.borrow().get(&(uid, f)).map(|&n| n != 0).unwrap_or(def)
+                    });
+                    Ok(JsValue::from(v))
+                },
+                (
+                    JsValue::from(f64::from(unit_id)),
+                    JsValue::from(f64::from(field)),
+                    JsValue::from(default_val),
+                ),
+            ),
+        )
+        .name(JsString::from(name))
+        .length(0)
+        .build();
+        Ok(method.into())
+    };
+    for (gname, sname, fid, def) in [
+        ("getMapX", "setMapX", 1u8, i64::from(unit.map_x)),
+        ("getMapY", "setMapY", 2, i64::from(unit.map_y)),
+        ("getLv", "setLv", 3, i64::from(unit.level)),
+        ("getHp", "setHp", 4, i64::from(unit.hp)),
+        ("getExp", "setExp", 5, i64::from(unit.exp)),
+        ("getAliveState", "setAliveState", 6, i64::from(unit.alive_state)),
+        ("getSortieState", "setSortieState", 7, i64::from(unit.sortie_state)),
+        ("getOrderMark", "setOrderMark", 8, 0),
+        ("getDirection", "setDirection", 9, 4),
+        ("getSlideX", "setSlideX", 10, 0),
+        ("getSlideY", "setSlideY", 11, 0),
+        ("getReactionTurnCount", "setReactionTurnCount", 12, 0),
+        ("getMostResentMov", "setMostResentMov", 13, 0),
+        ("getOptionalFilterFlag", "setOptionalFilterFlag", 14, 0),
+    ] {
+        let gm = get_state_i64(gname, fid, def, ctx)?;
+        let sm = set_state_i64(sname, fid, ctx)?;
+        object.set(JsString::from(gname), gm, false, ctx)?;
+        object.set(JsString::from(sname), sm, false, ctx)?;
+    }
+    for (gname, sname, fid, def) in [
+        ("isWait", "setWait", 20u8, unit.wait != 0),
+        ("isInvisible", "setInvisible", 21, unit.invisible != 0),
+        ("isImmortal", "setImmortal", 22, unit.immortal != 0),
+        ("isInjury", "setInjury", 23, unit.injury != 0),
+        ("isActionStop", "setActionStop", 24, unit.action_stop != 0),
+        ("isBadStateGuard", "setBadStateGuard", 25, false),
+        ("isSyncope", "setSyncope", 26, false),
+    ] {
+        let gm = get_state_bool(gname, fid, def, ctx)?;
+        let sm = set_state_i64(sname, fid, ctx)?;
+        object.set(JsString::from(gname), gm, false, ctx)?;
+        object.set(JsString::from(sname), sm, false, ctx)?;
+    }
+    for (name, word) in [
+        ("getId", unit.index),
+        ("getBaseId", unit.index),
+        ("getImportSrcId", unit.import_src_id),
+        ("getUnitGroup", 0),
         ("getClassUpCount", unit.class_up_count),
         ("getUnitType", unit.unit_type),
         ("getImportance", unit.importance),
         ("getOriginalMotionColor", unit.original_motion_color),
-    ];
-    for (name, word) in words {
+        ("getUnitEventCount", 0),
+        ("getSupportDataCount", 0),
+        ("getNewSkillCount", 0),
+        ("getClassGroupId1", 0),
+        ("getClassGroupId2", 0),
+    ] {
         set_unit_member(&object, name, JsValue::from(f64::from(word)), ctx)?;
     }
-    // The five flag members answer a `VARIANT_BOOL`: each body ends
-    // `neg ecx; sbb ecx, ecx; mov word ptr [out], cx`, i.e. `-1` for a non-zero
-    // cell and `0` for zero, which the script engine hands over as a boolean.
-    for (name, word) in [
-        ("isWait", unit.wait),
-        ("isInvisible", unit.invisible),
-        ("isImmortal", unit.immortal),
-        ("isInjury", unit.injury),
-        ("isActionStop", unit.action_stop),
+    for name in [
+        "isGeneratable",
+        "isBattleMusicContinue",
+        "isGuest",
+        "isBookmark",
+        "isMovePanelVisible",
     ] {
-        set_unit_member(&object, name, JsValue::from(word != 0), ctx)?;
+        set_unit_member(&object, name, JsValue::from(false), ctx)?;
     }
+    for name in [
+        "setName",
+        "setDescription",
+        "setFaceResourceHandle",
+        "setClass",
+        "setImportance",
+        "setCharIllustImage",
+        "setOriginalMotionColor",
+        "setParamValue",
+        "setItem",
+        "clearItem",
+        "setClassGroupId1",
+        "setClassGroupId2",
+        "setClassUpCount",
+        "setMultiTileArray",
+        "setCustomRenderer",
+    ] {
+        set_unit_member(&object, name, JsValue::undefined(), ctx)?;
+    }
+    for name in [
+        "getCharIllustImage",
+        "getCutinAnime",
+        "getCutinAnimeFromSkill",
+        "getUnitEvent",
+        "getSupportData",
+        "getNewSkill",
+        "getCustomRenderer",
+        "getMultiTileArray",
+    ] {
+        set_unit_member(&object, name, JsValue::null(), ctx)?;
+    }
+    set_unit_member(&object, "getCustomCharChipKeyword", JsValue::from(JsString::from("")), ctx)?;
+    for name in [
+        "getFaceResourceHandle",
+        "getBattleMusicHandle",
+        "getCharChipResourceHandle",
+        "getCustomCharChipHandle",
+    ] {
+        let h = create_empty_handle(ctx).map_err(|e| js_err(format!("IScriptUnit.{name}: {e:#}")))?;
+        set_unit_member(&object, name, h, ctx)?;
+    }
+    let drop_list = empty_base_list(&JsValue::undefined(), &[], ctx)?;
+    set_unit_member(&object, "getDropTrophyList", drop_list, ctx)?;
+    let growth = JsObject::with_object_proto(ctx.intrinsics());
+    set_unit_member(&growth, "getParamValue", JsValue::from(0.0), ctx)?;
+    set_unit_member(&growth, "getAssistValue", JsValue::from(0.0), ctx)?;
+    set_unit_member(&growth, "setAssistValue", JsValue::undefined(), ctx)?;
+    let growth = declared_object(growth, growth_bonus_get, ctx);
+    set_unit_member(&object, "getGrowthBonus", growth, ctx)?;
+    let ai_wait = JsObject::with_object_proto(ctx.intrinsics());
+    set_unit_member(&ai_wait, "isWaitOnly", JsValue::from(true), ctx)?;
+    let ai_wait = declared_object(ai_wait, ai_wait_get, ctx);
+    let ai_approach = JsObject::with_object_proto(ctx.intrinsics());
+    set_unit_member(&ai_approach, "isRangeOnly", JsValue::from(false), ctx)?;
+    set_unit_member(&ai_approach, "getApproachPatternType", JsValue::from(0.0), ctx)?;
+    let ai_approach = declared_object(ai_approach, ai_approach_get, ctx);
+    let ai_move = JsObject::with_object_proto(ctx.intrinsics());
+    set_unit_member(&ai_move, "getMoveGoalType", JsValue::from(0.0), ctx)?;
+    set_unit_member(&ai_move, "getMoveGoalX", JsValue::from(0.0), ctx)?;
+    set_unit_member(&ai_move, "getMoveGoalY", JsValue::from(0.0), ctx)?;
+    set_unit_member(&ai_move, "getMoveGoalUnit", JsValue::null(), ctx)?;
+    set_unit_member(&ai_move, "getMoveAIType", JsValue::from(0.0), ctx)?;
+    let ai_move = declared_object(ai_move, ai_move_get, ctx);
+    let ai_pat = JsObject::with_object_proto(ctx.intrinsics());
+    set_unit_member(&ai_pat, "getPatternType", JsValue::from(1.0), ctx)?;
+    set_unit_member(&ai_pat, "getWaitPatternInfo", ai_wait, ctx)?;
+    set_unit_member(&ai_pat, "getApproachPatternInfo", ai_approach, ctx)?;
+    set_unit_member(&ai_pat, "getMovePatternInfo", ai_move, ctx)?;
+    set_unit_member(&ai_pat, "getLockonType", JsValue::from(0.0), ctx)?;
+    let aim_list = empty_base_list(&JsValue::undefined(), &[], ctx)?;
+    set_unit_member(&ai_pat, "getAimUnitList", aim_list, ctx)?;
+    set_unit_member(&ai_pat, "isUnitCondition", JsValue::from(false), ctx)?;
+    set_unit_member(&ai_pat, "getDisableFlag", JsValue::from(0.0), ctx)?;
+    set_unit_member(&ai_pat, "getCustomKeyword", JsValue::from(JsString::from("")), ctx)?;
+    let ai_pat = declared_object(ai_pat, ai_pattern_get, ctx);
+    set_unit_member(&object, "getAIPattern", ai_pat.clone(), ctx)?;
+    set_unit_member(&object, "createAIPattern", ai_pat, ctx)?;
     for (name, text) in [
         ("getName", unit.name.as_str()),
         ("getDescription", unit.description.as_str()),
@@ -4681,6 +5243,26 @@ fn set_unit_member(
 /// The `get` trap of a unit object.
 fn session_unit_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     declared_get("unit", args, ctx)
+}
+
+fn growth_bonus_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptParameter (growth)", args, ctx)
+}
+
+fn ai_pattern_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptAIPattern", args, ctx)
+}
+
+fn ai_approach_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptApproachPatternInfo", args, ctx)
+}
+
+fn ai_move_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptMovePatternInfo", args, ctx)
+}
+
+fn ai_wait_get(_handler: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    declared_get("IScriptWaitPatternInfo", args, ctx)
 }
 
 /// The `IScriptReferenceList` object `getSkillReferenceList()` answers, on the
@@ -5896,20 +6478,102 @@ thread_local! {
     /// [`reset_session_scalars`] when a host loads.
     static SESSION_SCALARS: std::cell::Cell<(i64, i64)> =
         const { std::cell::Cell::new((START_END_NONE, 0)) };
+    static SESSION_GUESTS_JOINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SESSION_SELF_SWITCHES: RefCell<std::collections::BTreeMap<u32, bool>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
 }
 
-/// Re-seed [`SESSION_SCALARS`] to the constructor's values for a new host.
-pub fn reset_session_scalars() {
+pub(crate) fn set_self_switch(index: u32, value: bool) {
+    SESSION_SELF_SWITCHES.with(|slot| {
+        slot.borrow_mut().insert(index, value);
+    });
+}
+
+pub(crate) fn reset_self_switches() {
+    SESSION_SELF_SWITCHES.with(|slot| {
+        slot.borrow_mut().clear();
+    });
+}
+
+fn session_join_guest_unit(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    if INSTALLED_MAP.with(|slot| slot.borrow().is_some()) {
+        SESSION_GUESTS_JOINED.with(|slot| slot.set(true));
+    }
+    Ok(JsValue::undefined())
+}
+
+fn session_remove_guest_unit(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
+    SESSION_GUESTS_JOINED.with(|slot| slot.set(false));
+    Ok(JsValue::undefined())
+}
+
+fn session_non_joined_guest_list(
+    _this: &JsValue,
+    _args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let facts = INSTALLED_MAP.with(|slot| slot.borrow().clone());
+    let Some(record) = facts else {
+        return Ok(JsValue::null());
+    };
+    let joined = SESSION_GUESTS_JOINED.with(std::cell::Cell::get);
+    let (offset, count) = record.script_list_count("getGuestList").unwrap_or(("+0x294", 0));
+    session_list("getGuestList", offset, if joined { 0 } else { count }, ctx)
+        .map_err(|error| js_err(format!("srpgstudio: game session .getNonJoinedGuestList: {error:#}")))
+}
+
+#[derive(Default, Clone, Copy)]
+struct SessionTurnState {
+    turn_count: i64,
+    turn_type: i64,
+    relative_turn_count: i64,
+    cursor_x: i64,
+    cursor_y: i64,
+    scroll_x: i64,
+    scroll_y: i64,
+    boundary_ex_x: i64,
+    boundary_ex_y: i64,
+}
+
+thread_local! {
+    static UNIT_RUNTIME_STATE: RefCell<std::collections::BTreeMap<(u32, u8), i64>> =
+        const { RefCell::new(std::collections::BTreeMap::new()) };
+    static SESSION_TURN_STATE: RefCell<SessionTurnState> =
+        const { RefCell::new(SessionTurnState {
+            turn_count: 0,
+            turn_type: 0,
+            relative_turn_count: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            scroll_x: 0,
+            scroll_y: 0,
+            boundary_ex_x: 0,
+            boundary_ex_y: 0,
+        }) };
+}
+
+/// Reset mutable game-session state for `root.resetGame()` while preserving
+/// host-level base data (`INSTALLED_TERRAIN`) decoded once per `data.dts`.
+pub fn reset_game_session_scalars() {
     SESSION_SCALARS.with(|slot| slot.set((START_END_NONE, 0)));
+    SESSION_TURN_STATE.with(|slot| *slot.borrow_mut() = SessionTurnState::default());
+    UNIT_RUNTIME_STATE.with(|slot| slot.borrow_mut().clear());
+    SESSION_GUESTS_JOINED.with(|slot| slot.set(false));
+    reset_self_switches();
     SESSION_MAP_STATE.with(|slot| slot.set([false; MAP_STATE_WORDS]));
-    install_terrain(None);
-    LAST_TERRAIN.with(|slot| *slot.borrow_mut() = None);
+    clear_last_terrain();
     GENERATOR_SCENE_REQUEST.with(|slot| slot.set(None));
     GENERATOR_BACKGROUND_REQUEST.with(|slot| slot.set(None));
     reset_opening_event_state();
     // `[0x503178]`, `[0x502FB4]+0x571EC` and the temporary checkpoint buffer
     // the load/save manager keeps.
     crate::save::reset();
+}
+
+/// Re-seed [`SESSION_SCALARS`] and host-level terrain tables for a new host.
+pub fn reset_session_scalars() {
+    reset_game_session_scalars();
+    install_terrain(None);
 }
 
 thread_local! {
@@ -5947,6 +6611,11 @@ thread_local! {
 /// The last terrain `getTerrainFromPos` resolved, for the adapter's diagnostics.
 pub fn last_terrain() -> Option<crate::terrain::Resolved> {
     LAST_TERRAIN.with(|slot| slot.borrow().clone())
+}
+
+/// Clear the last-resolved terrain diagnostic when closing or resetting a map.
+pub fn clear_last_terrain() {
+    LAST_TERRAIN.with(|slot| *slot.borrow_mut() = None);
 }
 
 /// Words in the map-state array: `0x43E006` bounds the index by `8`.
@@ -7963,25 +8632,83 @@ pub fn preference_object(kind: &str, ctx: &mut Context) -> Result<JsValue> {
 
 /// `root.queryAnime(key)`: build an anime descriptor object for a registered key.
 pub fn anime_object(key: &str, ctx: &mut Context) -> Result<JsValue> {
-    let interface = "IScriptAnimeData";
+    let interface = "IScriptAnime";
     let object = JsObject::with_object_proto(ctx.intrinsics());
     constant_method(&object, interface, "getId", JsValue::from(0.0), ctx)?;
-    constant_method(
-        &object,
-        interface,
-        "getName",
-        JsValue::from(JsString::from(key)),
-        ctx,
-    )?;
-    constant_method(&object, interface, "getMotionCount", JsValue::from(0.0), ctx)?;
-    constant_method(
-        &object,
-        interface,
+    constant_method(&object, interface, "getName", JsValue::from(JsString::from(key)), ctx)?;
+    constant_method(&object, interface, "getSpriteName", JsValue::from(JsString::from("")), ctx)?;
+    constant_method(&object, interface, "getBackgroundAnimeImage", JsValue::null(), ctx)?;
+    let empty_sound = create_empty_handle(ctx)?;
+    constant_method(&object, interface, "getSoundHandle", empty_sound, ctx)?;
+    let empty_gfx = create_empty_handle(ctx)?;
+    constant_method(&object, interface, "getSpriteGraphicsHandle", empty_gfx, ctx)?;
+    let empty_custom: JsValue = JsObject::with_object_proto(ctx.intrinsics()).into();
+    constant_method(&object, interface, "getFrameCustom", empty_custom, ctx)?;
+    for name in [
+        "getAnimeType",
+        "getWeaponSilhouetteType",
+        "getSize",
+        "getEnemyOffsetWeight",
+        "getMotionCount",
+        "getMotionIdFromIndex",
         "getAttackMotionType",
-        JsValue::from(0.0),
-        ctx,
-    )?;
-    Ok(object.into())
+        "getFrameCount",
+        "getSpriteCount",
+        "getFrameCounterValue",
+        "getLoopValue",
+        "getScreenColor",
+        "getScreenColorAlpha",
+        "getScreenColorChangeSpeedType",
+        "getScreenColorEffectRangeType",
+        "getBackgroundAnimeAlpha",
+        "getBackgroundAnimeRangeType",
+        "getEnemyOffsetX",
+        "getEnemyOffsetY",
+        "getEnemyDamageMotionValue",
+        "getSpriteGraphicsType",
+        "getSpriteType",
+        "getSpriteIndexFromType",
+        "getSpriteX",
+        "getSpriteY",
+        "getSpriteWidth",
+        "getSpriteHeight",
+        "getSpriteAlpha",
+        "getSpriteDegree",
+        "getWeaponSrcXPlus",
+    ] {
+        constant_method(&object, interface, name, JsValue::from(0.0), ctx)?;
+    }
+    for name in [
+        "isWeaponDisabled",
+        "isHitLossDisabled",
+        "isInvocationDisabled",
+        "isMirrorAllowed",
+        "isFrontDisplayable",
+        "isEnemyOffsetDisabled",
+        "isAbsoluteMotion",
+        "isMotionIdOriginal",
+        "isHitFrame",
+        "isThrowFrame",
+        "isBrightFrame",
+        "isSoundFrame",
+        "isScreenColorOverlay",
+        "isEnemyOffsetFrame",
+        "isEnemyOffsetReverse",
+        "isSpriteReverse",
+        "isFocusSprite",
+        "isSpriteEnabled",
+    ] {
+        constant_method(&object, interface, name, JsValue::from(false), ctx)?;
+    }
+    Ok(declared_object(object, anime_object_get, ctx))
+}
+
+fn anime_object_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptAnime", args, ctx)
 }
 
 /// `root.queryScreen(key)`: build a screen descriptor object for a known screen key.
@@ -8003,6 +8730,50 @@ pub fn screen_object(key: &str, ctx: &mut Context) -> Result<JsValue> {
         JsValue::from(JsString::from(key)),
         ctx,
     )?;
+    constant_method(
+        &object,
+        interface,
+        "getScreenInternalName",
+        JsValue::from(JsString::from(key)),
+        ctx,
+    )?;
+    constant_method(
+        &object,
+        interface,
+        "getScreenBackgroundImage",
+        JsValue::null(),
+        ctx,
+    )?;
+    let empty_music = create_empty_handle(ctx)?;
+    constant_method(
+        &object,
+        interface,
+        "getScreenMusicHandle",
+        empty_music,
+        ctx,
+    )?;
+    let frame_record = crate::project::TextUiRecord {
+        id: 0,
+        font: 0,
+        color: 0x00FF_FFFF,
+        image_group: 0,
+        image: 0,
+        option: 0,
+        display: key.to_string(),
+        key: key.to_string(),
+    };
+    let top_ui = crate::draw::text_ui_object(&frame_record, None, ctx)?;
+    let bottom_ui = crate::draw::text_ui_object(&frame_record, None, ctx)?;
+    constant_method(&object, interface, "getTopFrameTextUI", top_ui, ctx)?;
+    constant_method(&object, interface, "getBottomFrameTextUI", bottom_ui, ctx)?;
     constant_method(&object, interface, "isDisplayable", JsValue::from(true), ctx)?;
-    Ok(object.into())
+    Ok(declared_object(object, screen_object_get, ctx))
+}
+
+fn screen_object_get(
+    _handler: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    declared_get("IScriptScreenData", args, ctx)
 }

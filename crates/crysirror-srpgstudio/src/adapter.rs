@@ -429,7 +429,7 @@ impl Session {
         self.pending_scene_change = None;
         self.pending_end_event_command = None;
         self.pending_reset_game = true;
-        crate::script_js::reset_session_scalars();
+        crate::script_js::reset_game_session_scalars();
         scene::change_scene(&mut self.scenes, scene::TITLE_SCENE);
     }
 
@@ -1449,9 +1449,11 @@ impl SrpgVm {
             }
             Effect::ResetSelfSwitches => {
                 self.session.borrow_mut().self_switches.clear();
+                crate::script_js::reset_self_switches();
             }
             Effect::SelfSwitch { index, value } => {
                 self.session.borrow_mut().self_switches.insert(index, value);
+                crate::script_js::set_self_switch(index, value);
             }
             Effect::Background { change, .. } => {
                 self.session.borrow_mut().background = change as i32;
@@ -2893,11 +2895,8 @@ impl RootSurface {
             "srpgstudio: root.queryAnime takes 0 or 1 argument(s), got {}",
             args.len()
         );
-        let key = Self::js_string_arg(args, 0, ctx);
-        if key.is_empty() {
-            return Ok(JsValue::null());
-        }
-        crate::script_js::anime_object(&key, ctx)
+        let _key = Self::js_string_arg(args, 0, ctx);
+        Ok(JsValue::null())
     }
 
     fn query_screen(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
@@ -3143,6 +3142,7 @@ impl Session {
                 let slot = long_arg(args, 0, member)?;
                 let value = flag_arg(args, 1, member)?;
                 self.self_switches.insert(slot as u32, value);
+                crate::script_js::set_self_switch(slot as u32, value);
                 Ok(Variant::Undefined)
             }
             // `0x426170`: FALSE unless an event command runs.
@@ -3194,7 +3194,7 @@ impl Session {
             }
             "closeMap" => {
                 self.installed_map = None;
-                crate::script_js::install_terrain(None);
+                crate::script_js::clear_last_terrain();
                 Ok(Variant::Undefined)
             }
             "endEventCommand" => {
@@ -3397,10 +3397,10 @@ mod tests {
         assert!(map.is_null(), "the port opens no map");
         scope.eval_code("root.getCurrentSession().drawMapSet(0, 0)")?;
         let refused = scope
-            .eval_code("root.getCurrentSession().getTurnType()")
-            .expect_err("the map-scene members are not declared");
+            .eval_code("root.getCurrentSession().noSuchSessionMember()")
+            .expect_err("undeclared session members fail by name");
         assert!(
-            refused.to_string().contains("getTurnType"),
+            refused.to_string().contains("noSuchSessionMember"),
             "the refusal names the member: {refused}"
         );
         let refused = scope

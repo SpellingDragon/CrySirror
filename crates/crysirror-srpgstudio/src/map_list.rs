@@ -478,13 +478,26 @@ pub struct MapEvent {
 
 /// One `0x1F5` page of a [`MapEvent`]: the condition word `0x48A760` reads and
 /// the `0x1F6` command records.
+/// Decoded fields of a `0x48A800` page-condition block (`0x4127C0` evaluator).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageCondition {
+    pub flags: u32,
+    pub self_switch_enabled: u32,
+    pub self_switch_mode: u32,
+    pub self_switch_ids: Vec<u32>,
+    pub global_switches: Vec<(u32, u32)>,
+    pub local_switches: Vec<(u32, u32)>,
+    pub rest_switches: Vec<(u32, u32)>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapEventPage {
     /// The list index `0x48F120` writes to the page's `+8`.
     pub index: u32,
-    /// The condition word. Non-zero selects the `0x48A800` condition block,
-    /// which the walk prices but the port does not evaluate.
+    /// The condition word. Non-zero selects the `0x48A800` condition block.
     pub condition: u32,
+    /// Decoded `0x48A800` condition data when `condition != 0`.
+    pub condition_data: Option<PageCondition>,
     /// The `0x1F6` command records in stored order.
     pub commands: Vec<MapEventCommand>,
     /// Offset of the page's first byte inside the section.
@@ -909,6 +922,9 @@ pub struct CommonEvent {
     /// The seven-word type-9 block at `+0x44` for a map-common event: word 0
     /// is `getCommonEventInfo().getEventType()` and word 1 `isFirst()`.
     pub info: Option<[u32; 7]>,
+    /// The full decoded `IScriptEvent` cells so map-common events answer
+    /// `getExecutedMark`, `setExecutedMark`, `isEvent`, and `startEvent`.
+    pub event: MapEvent,
 }
 
 /// The project block's map-common-event list (`project+0xB0`, class `0x1F4`).
@@ -1058,6 +1074,14 @@ fn common_event(cursor: &mut Reader) -> Result<CommonEvent> {
         index,
         kind: head.kind,
         info: head.map_common,
+        event: MapEvent {
+            id: index,
+            kind: head.kind,
+            enabled: head.enabled,
+            recollection_gate: head.recollection_gate,
+            recollection_id: head.recollection_id,
+            pages: head.pages,
+        },
     })
 }
 
@@ -1980,13 +2004,16 @@ fn event_pages(cursor: &mut Reader, depth: usize) -> Result<Vec<MapEventPage>> {
         let page_at = cursor.at;
         let index = cursor.word("event page index")?;
         let condition_word = cursor.word("0x1F5 condition word")?;
-        if condition_word != 0 {
-            condition(cursor, depth)?;
-        }
+        let condition_data = if condition_word != 0 {
+            Some(condition(cursor, depth)?)
+        } else {
+            None
+        };
         let commands = event_command_list(cursor, depth + 1)?;
         pages.push(MapEventPage {
             index,
             condition: condition_word,
+            condition_data,
             commands,
             offset: page_at,
         });
@@ -2851,7 +2878,7 @@ fn block_47c2f0(cursor: &mut Reader) -> Result<()> {
 
 /// The `0x48A800` condition object: one flags word, then only the bits set read
 /// anything (`0x48A81B..0x48AEAC`, bit order ascending).
-fn condition(cursor: &mut Reader, depth: usize) -> Result<()> {
+fn condition(cursor: &mut Reader, depth: usize) -> Result<PageCondition> {
     let at = cursor.at;
     let flags = cursor.word("condition flags")?;
     if cursor.tag < CONDITION_TAG {
@@ -2861,15 +2888,19 @@ fn condition(cursor: &mut Reader, depth: usize) -> Result<()> {
             cursor.tag
         );
     }
+    let mut parsed = PageCondition {
+        flags,
+        ..PageCondition::default()
+    };
     if flags & 0x1 != 0 {
-        cursor.word("condition bit-1 word")?;
-        cursor.word("condition bit-1 word")?;
-        cursor.list(R_9C6, depth + 1, "condition bit-1 0x9C6 list")?;
+        parsed.self_switch_enabled = cursor.word("condition bit-1 word")?;
+        parsed.self_switch_mode = cursor.word("condition bit-1 word")?;
+        parsed.self_switch_ids = cursor.list_9c6_words("condition bit-1 0x9C6 list")?;
     }
     if flags & 0x2 != 0 {
-        for _ in 0..3 {
-            cursor.list(R_1F7, depth + 1, "condition bit-2 0x1F7 list")?;
-        }
+        parsed.global_switches = cursor.list_1f7_pairs("condition bit-2 global 0x1F7 list")?;
+        parsed.local_switches = cursor.list_1f7_pairs("condition bit-2 local 0x1F7 list")?;
+        parsed.rest_switches = cursor.list_1f7_pairs("condition bit-2 rest 0x1F7 list")?;
     }
     if flags & 0x4 != 0 && cursor.tag >= 0x4CE {
         cursor.list(R_1FE, depth + 1, "condition bit-4 0x1FE list")?;
@@ -2953,7 +2984,7 @@ fn condition(cursor: &mut Reader, depth: usize) -> Result<()> {
         cursor.take(0x10, "condition bit-0x100000 block")?;
         condition_pair(cursor)?;
     }
-    Ok(())
+    Ok(parsed)
 }
 
 /// `0x483F60`: `0x30` bytes at tag `>= 0x418`, `0x30` more through `0x4747C0` at
@@ -3075,6 +3106,36 @@ impl Reader<'_> {
     /// One list at the cursor: its count, then its records (`0x48F120`).
     fn list(&mut self, class: u32, depth: usize, what: &str) -> Result<u32> {
         list(self, class, depth, what)
+    }
+
+    fn list_9c6_words(&mut self, what: &str) -> Result<Vec<u32>> {
+        let at = self.at;
+        let count = self.word(what)?;
+        if count > MAX_RECORDS {
+            bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let _index = self.word("0x9C6 index")?;
+            out.push(self.word("0x9C6 word")?);
+        }
+        Ok(out)
+    }
+
+    fn list_1f7_pairs(&mut self, what: &str) -> Result<Vec<(u32, u32)>> {
+        let at = self.at;
+        let count = self.word(what)?;
+        if count > MAX_RECORDS {
+            bail!("the {what} at {at:#x} declares {count} records (limit {MAX_RECORDS})");
+        }
+        let mut out = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let _index = self.word("0x1F7 index")?;
+            let id = self.word("0x1F7 switch id")?;
+            let expected = self.word("0x1F7 expected state")?;
+            out.push((id, expected));
+        }
+        Ok(out)
     }
 
     /// One class-`0` list whose elements are kept: the count, then each record's

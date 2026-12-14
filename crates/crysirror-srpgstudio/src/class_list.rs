@@ -352,11 +352,54 @@ pub fn decode(section: &DataSection, tag: u32, from: usize) -> Result<ClassList>
     }
 }
 
+#[inline]
+fn peek_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    let slice = bytes.get(at..at.checked_add(4)?)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
 /// One scan position: the class-0 list at `at`, then a class-1 list at its end.
 fn pair_at(bytes: &[u8], at: usize, tag: u32) -> Option<ClassList> {
-    let mut cursor = Cursor { bytes, at, tag };
-    let count = cursor.word("class-0 list count").ok()?;
+    let count = peek_u32(bytes, at)?;
     if count == 0 || count > MAX_RECORDS {
+        return None;
+    }
+    let min_needed = (count as usize).saturating_mul(0x1A0);
+    if min_needed > bytes.len().saturating_sub(at + 4) {
+        return None;
+    }
+    // Zero-allocation pre-check of the first class-0 place record's three UTF-16LE
+    // text lengths and skill-reference count before invoking the full walker.
+    let mut off = at
+        .checked_add(4 + 4 + 16 + 0x50 + 0x28 + 24 + 32)?
+        .checked_add(if tag >= 0x429 { 2 } else { 0 })?
+        .checked_add(if tag >= 0x46B { 4 } else { 0 })?;
+    let name_len = peek_u32(bytes, off)?;
+    if name_len > MAX_TEXT_BYTES || name_len % 2 != 0 {
+        return None;
+    }
+    off = off.checked_add(4)?.checked_add(name_len as usize)?;
+    let desc_len = peek_u32(bytes, off)?;
+    if desc_len > MAX_TEXT_BYTES || desc_len % 2 != 0 {
+        return None;
+    }
+    off = off
+        .checked_add(4)?
+        .checked_add(desc_len as usize)?
+        .checked_add(40)?
+        .checked_add(if tag >= 0x418 { 44 } else { 40 })?;
+    let flag = peek_u32(bytes, off)?;
+    off = off.checked_add(4)?;
+    if flag == 0 {
+        off = off.checked_add(0x2C)?;
+    }
+    let script_len = peek_u32(bytes, off)?;
+    if script_len > MAX_TEXT_BYTES || script_len % 2 != 0 {
+        return None;
+    }
+    off = off.checked_add(4)?.checked_add(script_len as usize)?;
+    let skill_count = peek_u32(bytes, off)?;
+    if skill_count > MAX_RECORDS {
         return None;
     }
     let unit_end = crate::map_list::walk_place_list(bytes, at, tag).ok()?;

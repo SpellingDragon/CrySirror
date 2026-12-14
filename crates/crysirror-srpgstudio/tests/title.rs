@@ -2320,3 +2320,29 @@ fn srpg_battle_map_units_name_an_unloaded_graphics_set() -> anyhow::Result<()> {
     assert!(error.contains("SATD-srpgstudio-unit-chip"), "{error}");
     Ok(())
 }
+
+#[test]
+fn srpg_retail_title_config_and_battle_map_continue() -> anyhow::Result<()> {
+    let Some(dir) = retail_dir_or_skip("srpg_retail_title_config_and_battle_map_continue") else {
+        return Ok(());
+    };
+    // 1. Open Config row (index 2: 環境) from title and return via ESC.
+    let (mut vm, mut host, _) = retail_title_select(&dir, "srpg_retail_config_probe")?;
+    tap_title(vm.as_mut(), &mut host, buttons::DOWN)?;
+    run_frames(vm.as_mut(), &mut host, 15)?;
+    let row2 = tap_title(vm.as_mut(), &mut host, buttons::DOWN)?;
+    anyhow::ensure!(row2["index"].as_i64() == Some(2), "expected config row 2: {row2}");
+    tap_title(vm.as_mut(), &mut host, buttons::ENTER)?;
+    run_frames(vm.as_mut(), &mut host, 30)?;
+    tap_title(vm.as_mut(), &mut host, buttons::ESCAPE)?;
+    run_frames(vm.as_mut(), &mut host, 20)?;
+
+    // 2. Enter New Game, advance through opening dialogue & map common events into battle map.
+    let (mut vm2, mut host2, _) = retail_title_select(&dir, "srpg_retail_battle_probe")?;
+    enter_title_new_game(vm2.as_mut(), &mut host2)?;
+    for _ in 0..8 {
+        tap_title(vm2.as_mut(), &mut host2, buttons::ENTER)?;
+        run_frames(vm2.as_mut(), &mut host2, 30)?;
+    }
+    Ok(())
+}
