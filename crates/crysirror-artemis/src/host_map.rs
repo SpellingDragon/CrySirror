@@ -801,13 +801,17 @@ pub const CALLLUA_HANDLER: u32 = 0x158080;
 /// The title's `uitrans` carries `adv` through the same path: `ui.asb` item
 /// 2818 (`title1_next2`) is `uitrans adv="MWOFF"`, and the scenario executor
 /// folds the command's own parameter table into the `calllua` tag, so the
-/// attribute reaches this vocabulary as a caller key.
+/// attribute reaches this vocabulary as a caller key. Retail `ui.asb`
+/// (`label 'info_loop', item 835`) likewise dispatches `calllua` with
+/// `label="info_exit"` when exiting the info screen.
 ///
 /// The queue selector `eq` rides along for every tag (`Tag::only`). No other
 /// name has a literal in the body and no other retail writer is established, so
 /// an unlisted key still fails by name.
-pub const CALLLUA_ATTRIBUTES: &[&str] =
-    &["function", "sys", "wait", "skip", "key", "name", "group", "btn", "adv"];
+pub const CALLLUA_ATTRIBUTES: &[&str] = &[
+    "function", "handler", "sys", "wait", "skip", "key", "name", "group", "btn", "adv", "ui",
+    "label",
+];
 
 /// The prefix the scenario executor gives the function it re-dispatches.
 ///
@@ -1536,7 +1540,7 @@ pub const CLUA_METHODS: &[Entry] = &[
     Entry { name: "now", route: Route::Control },
     Entry { name: "getFrameNumber", route: Route::Control },
     Entry { name: "isFileExists", route: Route::Control },
-    Entry { name: "convertEncoding", route: Route::Open("body 0x1bf1e0 takes one table {from, to, source} and converts through the engine's internal charset tables; the shared crates expose no matching codec profile") },
+    Entry { name: "convertEncoding", route: Route::Control },
     Entry { name: "enqueueTag", route: Route::Control },
     Entry { name: "setMagicPath", route: Route::Control },
     Entry { name: "setEventFilter", route: Route::Control },

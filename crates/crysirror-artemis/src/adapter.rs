@@ -141,7 +141,11 @@ impl ArtemisVm {
             fps: self.config.fps,
             save_path: self.config.save_path.clone(),
         };
-        let machine = Machine::boot_with(self.client, pack, boot)?;
+        let mut machine = Machine::boot_with(self.client, pack, boot)?;
+        machine.set_save_storage(storage.clone());
+        if self.pending_restore.is_none() {
+            machine.preload_profile_saves(storage.as_ref())?;
+        }
         // The native layer tree draws pack entries where they are stored, so
         // the pack is mounted in the client's asset namespace once: every
         // later `lyc` references the entry by path instead of publishing a

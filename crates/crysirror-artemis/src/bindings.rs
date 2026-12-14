@@ -49,7 +49,8 @@ use crate::host_map;
 use crate::pfs::Pack;
 use crate::script;
 use anyhow::{bail, ensure, Context, Result};
-use crysirror_core::service::{buttons, InputFrame};
+use crysirror_core::path::{Mount, VfsPath};
+use crysirror_core::service::{buttons, ClientStorage, InputFrame};
 use crysirror_lua::value::{FuncRef, TableRef};
 use crysirror_lua::{Host, Lua, Value};
 use crysirror_resource::Archive;
@@ -143,8 +144,9 @@ pub enum MagicPath {
 /// (`[CLua+0x20]+0x3970`..`+0x3a00`) from eight literal keys; `onClickWait`
 /// and `onClickWaitIn` both name `+0x3988`, so they share one slot.
 /// Registration performs no I/O, checks no function and calls nothing: each
-/// face looks its slot up when its own native trigger fires and clears it only
-/// after a successful call (one-shot).
+/// face looks its slot up when its own native trigger fires and keeps the
+/// registration active across subsequent fires (the native `test al, al; je
+/// <skip_clear>` skips clearing when `0x1bc7a0` returns `al = 0` on success).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum EventSlot {
     /// `onEnterFrame`, `+0x3970`; fired by the frame tick (`0x14f68c`).
@@ -286,6 +288,9 @@ pub struct Bindings {
     pending_debug_skip: Option<(Option<i64>, Option<String>)>,
     /// The native random generator (`[engine+0xa64]`, body 0x17ed00).
     rng: Mt19937,
+    /// Optional client storage capability for `e:isFileExists` probes against
+    /// `Mount::Save` when a path is absent from the asset pack.
+    save_storage: Option<Arc<dyn ClientStorage>>,
 }
 
 /// The engine's random generator: standard MT19937 (624-word state, 32-bit
@@ -398,7 +403,14 @@ impl Bindings {
             pending_stack_set: None,
             pending_debug_skip: None,
             rng: Mt19937::seeded(5489),
+            save_storage: None,
         }
+    }
+
+    /// Wires the client storage capability so `e:isFileExists` can probe
+    /// persisted files under `Mount::Save`.
+    pub fn set_save_storage(&mut self, storage: Arc<dyn ClientStorage>) {
+        self.save_storage = Some(storage);
     }
 
     /// Sets the stage extent read by `e:var("game.width"/"game.height")`.
@@ -441,6 +453,21 @@ impl Bindings {
     /// (`SATD-artemis-input-keys`).
     pub fn override_push(&self) -> bool {
         self.key_overrides.values().any(|word| word & 0x20 != 0)
+    }
+
+    /// Whether `e:overrideKey` synthesizes a push for `code` this frame.
+    pub fn override_key_push(&self, code: i64) -> bool {
+        self.key_overrides
+            .get(&code)
+            .is_some_and(|word| word & 0x20 != 0)
+    }
+
+    /// Whether `e:overrideKey` suppresses physical down-edge input for `code`.
+    pub fn key_suppressed(&self, code: i64) -> bool {
+        self.key_overrides
+            .range(..=code)
+            .next_back()
+            .is_some_and(|(_, word)| *word != 0 && (*word & 0x8) == 0)
     }
 
     /// The script status cell (`[engine+0xb60]`).
@@ -526,6 +553,12 @@ impl Bindings {
         self.queue.is_empty()
     }
 
+    /// Drops every pending queued tag, used when `[reset]` discards the current
+    /// scene and reloads `boot.script`.
+    pub fn clear_queue(&mut self) {
+        self.queue.clear();
+    }
+
     pub fn take_tag(&mut self) -> Option<QueuedTag> {
         self.queue.pop_front()
     }
@@ -539,6 +572,16 @@ impl Bindings {
     /// deque, so the arrival index is what separates the two populations.
     pub fn take_queued_from(&mut self, pending: usize) -> Vec<QueuedTag> {
         self.queue.split_off(pending.min(self.queue.len())).into()
+    }
+
+    /// Takes the next queued entry at or after arrival index `pending`, leaving
+    /// any later entries in the queue so a yielding tag does not drop them.
+    pub fn take_one_queued_from(&mut self, pending: usize) -> Option<QueuedTag> {
+        if pending < self.queue.len() {
+            self.queue.remove(pending)
+        } else {
+            None
+        }
     }
 
     /// Installs the tag handler table, the state `e:setTagFilter` keeps.
@@ -689,10 +732,9 @@ impl Bindings {
 
     /// Takes the handler out of `slot`.
     ///
-    /// The native trigger clears its slot only after a successful call
-    /// (`0x14f6d8` for `onEnterFrame`), so one registration fires at most
-    /// once; a failed call keeps the registration (native「指定された
-    /// functionが見つかりません」, `0x1bc9a6`, skips the clear).
+    /// Normal native event triggers keep the slot registered across successful
+    /// fires (`test al, al; je <skip_clear>` skips clearing when `0x1bc7a0`
+    /// returns `al = 0`); this helper explicitly removes and returns the entry.
     pub fn take_event_handler(&mut self, slot: EventSlot) -> Option<String> {
         self.event_handlers.remove(&slot)
     }
@@ -793,6 +835,34 @@ impl Bindings {
             }
         }
         None
+    }
+
+    fn save_file_exists(&self, plain: &str) -> bool {
+        let Some(storage) = self.save_storage.as_ref() else {
+            return false;
+        };
+        let normalized = plain.replace('\\', "/");
+        let mut trimmed = normalized.as_str();
+        loop {
+            if let Some(rest) = trimmed.strip_prefix("./") {
+                trimmed = rest;
+            } else if let Some(rest) = trimmed.strip_prefix('/') {
+                trimmed = rest;
+            } else {
+                break;
+            }
+        }
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(vfs) = VfsPath::new(Mount::Save, trimmed) else {
+            return false;
+        };
+        match storage.metadata(Mount::Save, vfs.relative()) {
+            Ok(meta) => meta.is_some(),
+            Err(crysirror_core::Error::Unsupported(_)) => storage.exists(&vfs),
+            Err(_) => false,
+        }
     }
 
     /// Drops the `e` receiver a colon call passes as the first argument.
@@ -1102,11 +1172,57 @@ impl Host for Bindings {
                 // answers false when the name is unbound (`0x1aad2c` miss ->
                 // `sete` inverted); only a plain path keeps the candidate walk.
                 let exists = match self.resolve_magic_path(&path) {
-                    MagicPath::Plain(plain) => self.resolve(&plain).is_some(),
+                    MagicPath::Plain(plain) => {
+                        self.resolve(&plain).is_some() || self.save_file_exists(&plain)
+                    }
                     MagicPath::Resolved(resolved) => self.source.has_script(&resolved),
                     MagicPath::Unknown { .. } => false,
                 };
                 Ok(vec![Value::Bool(exists)])
+            }
+            "convertEncoding" => {
+                let table = match args.first() {
+                    Some(Value::Table(table)) => *table,
+                    Some(other) => bail!(
+                        "e:convertEncoding takes a table {{from, to, source}}, not a {} value",
+                        other.type_name()
+                    ),
+                    None => bail!(
+                        "e:convertEncoding takes a table {{from, to, source}} as its first argument"
+                    ),
+                };
+                let read_str = |key: &str| -> Result<Vec<u8>> {
+                    match lua.table(table)?.get_str(key) {
+                        Value::Str(bytes) => Ok(bytes.to_vec()),
+                        Value::Nil => Ok(Vec::new()),
+                        other => bail!(
+                            "e:convertEncoding: `{key}` is {}, not a string",
+                            other.type_name()
+                        ),
+                    }
+                };
+                let from = String::from_utf8_lossy(&read_str("from")?).to_ascii_lowercase();
+                let to = String::from_utf8_lossy(&read_str("to")?).to_ascii_lowercase();
+                let source = read_str("source")?;
+                let resolve_enc = |label: &str| -> &'static encoding_rs::Encoding {
+                    match label {
+                        "sjis" | "shift_jis" | "shift-jis" | "cp932" | "ms932" => {
+                            encoding_rs::SHIFT_JIS
+                        }
+                        "gbk" | "gb2312" | "cp936" | "gb18030" => encoding_rs::GBK,
+                        "utf16" | "utf-16" | "utf-16le" | "utf16le" => encoding_rs::UTF_16LE,
+                        "utf16be" | "utf-16be" => encoding_rs::UTF_16BE,
+                        _ => encoding_rs::UTF_8,
+                    }
+                };
+                let (decoded, _, _) = resolve_enc(&from).decode(&source);
+                let out = if to == "utf8" || to == "utf-8" || to.is_empty() {
+                    decoded.as_bytes().to_vec()
+                } else {
+                    let (encoded, _, _) = resolve_enc(&to).encode(&decoded);
+                    encoded.into_owned()
+                };
+                Ok(vec![Value::bytes(&out)])
             }
             "setMagicPath" => {
                 let table = match args.first() {

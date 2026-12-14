@@ -10,9 +10,13 @@
 //! `if`/`elseif` handler (RVA 0x17d3f0) only `atoi`s its `estimate` value —
 //! the substitution has already turned `$t.load != 0` into `1` or `0`.
 //!
-//! Only the surface the retail corpus exercises is established here:
-//! `system/first.iet:40` writes `estimate="$t.load != 0"`, so one comparison,
-//! `!=`, over a dotted variable name and a number is the frozen language.
+//! The retail corpus exercises four operators over operands:
+//! - comparisons: `!=` (`system/first.iet:40`), `==` (`system/ui.asb:82,98,388,422,454`
+//!   and `.ast` `cond=`), and `>=` (`.ast` `cond=`, e.g. `f.由乃フラグ>=6`);
+//! - left-associative `+` at higher precedence than comparisons, used for both
+//!   string concatenation (`$t.path+'02'`, `$':bgm/'+t.bgm`, `$t.sc_y+','+t.sc_m`)
+//!   and numeric addition (`$0+1` from `exp="f.由乃フラグ=f.由乃フラグ+1"`).
+//!
 //! The tokenizer behind 0x1e47e0 also reads other operator tokens, but their
 //! identities and precedence are not established, so they fail visibly by
 //! token instead of being guessed (`SATD-artemis-estimate-expression`).
@@ -24,9 +28,6 @@
 
 use anyhow::{bail, ensure, Result};
 use std::collections::BTreeMap;
-
-/// Operators `eval` understands. `!=` is the one the shipped corpus uses.
-const ESTABLISHED_OPERATORS: &[&str] = &["!="];
 
 /// Evaluates one attribute value the way the dispatcher does.
 ///
@@ -48,41 +49,47 @@ pub fn substitute(value: &str, variables: &BTreeMap<String, Vec<u8>>) -> Result<
 
 /// Evaluates one expression body (the text after its leading `$` bytes).
 ///
-/// Grammar established by the retail use: `operand [!= operand]`.
+/// Grammar established by the retail corpus:
+/// `additive [ ('!=' | '==' | '>=') additive ]`
+/// where `additive := operand ('+' operand)*`.
 /// * A bare operand is the variable's stored text (`0` when unset, the
 ///   established native default) or the number/string literal itself.
-/// * `a != b` compares numerically when both sides are numbers and textually
-///   otherwise, and answers `1` (true) or `0` (false).
+/// * `a + b` adds numerically when neither side is a quoted string and both
+///   parse as finite numbers, and concatenates textually otherwise.
+/// * `!=`, `==`, `>=` compare numerically when both sides parse as finite
+///   numbers and textually/lexicographically otherwise, answering `1` or `0`.
 pub fn eval(text: &str, variables: &BTreeMap<String, Vec<u8>>) -> Result<String> {
     let mut parser = Parser {
         text: text.as_bytes(),
         at: 0,
         variables,
     };
-    let left = parser.operand()?;
+    let left = parser.additive()?;
     parser.skip_space();
     if parser.at == parser.text.len() {
-        return Ok(left);
+        return Ok(left.text);
     }
     let operator = parser.operator()?;
-    if !ESTABLISHED_OPERATORS.contains(&operator.as_str()) {
+    if !matches!(operator.as_str(), "!=" | "==" | ">=") {
         bail!(
-            "expression operator `{operator}` is Open: only `!=` is established \
-             (system/first.iet:40); the dispatcher tokenizer (RVA 0x1e47e0) reads more \
-             operators but their set and precedence are not established \
-             (SATD-artemis-estimate-expression)"
+            "expression operator `{operator}` is Open: only `!=`, `==`, `>=`, and `+` \
+             are established by the retail corpus; the dispatcher tokenizer \
+             (RVA 0x1e47e0) reads more operators but their set and precedence are not \
+             established (SATD-artemis-estimate-expression)"
         );
     }
-    let right = parser.operand()?;
+    let right = parser.additive()?;
     parser.skip_space();
     ensure!(
         parser.at == parser.text.len(),
-        "expression has trailing tokens after `{left} != {right}`: `{}` \
-         (the established language is a single comparison, \
+        "expression has trailing tokens after `{}` {operator} `{}`: `{}` \
+         (the established language is at most one comparison over `+` expressions, \
          SATD-artemis-estimate-expression)",
+        left.text,
+        right.text,
         String::from_utf8_lossy(&parser.text[parser.at..])
     );
-    Ok(if compared_unequal(&left, &right) {
+    Ok(if compare(&operator, &left.text, &right.text) {
         "1".to_string()
     } else {
         "0".to_string()
@@ -115,10 +122,54 @@ pub fn atoi(text: &str) -> i64 {
     }
 }
 
-fn compared_unequal(left: &str, right: &str) -> bool {
-    match (number(left), number(right)) {
-        (Some(left), Some(right)) => left != right,
-        _ => left != right,
+struct Value {
+    text: String,
+    quoted: bool,
+}
+
+fn add_values(left: Value, right: Value) -> Value {
+    if !left.quoted && !right.quoted {
+        if let (Some(l), Some(r)) = (number(&left.text), number(&right.text)) {
+            let sum = l + r;
+            if sum.is_finite() {
+                return Value {
+                    text: format_number(sum),
+                    quoted: false,
+                };
+            }
+        }
+    }
+    Value {
+        text: format!("{}{}", left.text, right.text),
+        quoted: true,
+    }
+}
+
+fn format_number(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    if value.fract() == 0.0 && value >= i64::MIN as f64 && value < (1u64 << 63) as f64 {
+        return (value as i64).to_string();
+    }
+    value.to_string()
+}
+
+fn compare(operator: &str, left: &str, right: &str) -> bool {
+    match operator {
+        "==" => match (number(left), number(right)) {
+            (Some(left), Some(right)) => left == right,
+            _ => left == right,
+        },
+        "!=" => match (number(left), number(right)) {
+            (Some(left), Some(right)) => left != right,
+            _ => left != right,
+        },
+        ">=" => match (number(left), number(right)) {
+            (Some(left), Some(right)) => left >= right,
+            _ => left >= right,
+        },
+        _ => unreachable!("comparison operator checked before dispatch"),
     }
 }
 
@@ -144,21 +195,48 @@ impl Parser<'_> {
         }
     }
 
-    fn operand(&mut self) -> Result<String> {
+    fn additive(&mut self) -> Result<Value> {
+        let mut value = self.operand()?;
+        loop {
+            self.skip_space();
+            if self.at >= self.text.len() {
+                break;
+            }
+            if self.operator_len() == 1 && self.text[self.at] == b'+' {
+                self.at += 1;
+                let right = self.operand()?;
+                value = add_values(value, right);
+            } else {
+                break;
+            }
+        }
+        Ok(value)
+    }
+
+    fn operand(&mut self) -> Result<Value> {
         self.skip_space();
         let Some(&first) = self.text.get(self.at) else {
             bail!("expression ends where an operand is required");
         };
         if first == b'\'' || first == b'"' {
-            return self.string(first);
+            return Ok(Value {
+                text: self.string(first)?,
+                quoted: true,
+            });
         }
         if first.is_ascii_digit() || matches!(first, b'+' | b'-') {
             if let Some(number) = self.number() {
-                return Ok(number);
+                return Ok(Value {
+                    text: number,
+                    quoted: false,
+                });
             }
         }
         if first == b'$' || first.is_ascii_alphabetic() || first == b'_' {
-            return self.identifier();
+            return Ok(Value {
+                text: self.identifier()?,
+                quoted: false,
+            });
         }
         bail!(
             "expression token `{}` is Open: the established operands are numbers, quoted \
@@ -241,21 +319,33 @@ impl Parser<'_> {
         String::from_utf8(value).with_context_variable(&name)
     }
 
-    fn operator(&mut self) -> Result<String> {
-        let start = self.at;
-        while self.at < self.text.len()
+    fn operator_len(&self) -> usize {
+        let rest = &self.text[self.at..];
+        if rest.len() >= 2
+            && matches!(&rest[..2], b"!=" | b"==" | b">=" | b"<=" | b"&&" | b"||")
+        {
+            return 2;
+        }
+        if let Some(&byte) = rest.first()
             && matches!(
-                self.text[self.at],
+                byte,
                 b'!' | b'=' | b'<' | b'>' | b'&' | b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'(' | b')'
             )
         {
-            self.at += 1;
+            return 1;
         }
+        0
+    }
+
+    fn operator(&mut self) -> Result<String> {
+        let len = self.operator_len();
         ensure!(
-            self.at > start,
+            len > 0,
             "expression has text where an operator is required: `{}`",
-            String::from_utf8_lossy(&self.text[start..])
+            String::from_utf8_lossy(&self.text[self.at..])
         );
+        let start = self.at;
+        self.at += len;
         Ok(String::from_utf8_lossy(&self.text[start..self.at]).into_owned())
     }
 }

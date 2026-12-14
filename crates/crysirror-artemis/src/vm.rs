@@ -182,6 +182,7 @@ struct Frame {
     labels: BTreeMap<String, usize>,
     at: usize,
     source: String,
+    label: String,
 }
 
 /// Name of the synthetic end-of-branch jump the native compiler installs.
@@ -467,6 +468,9 @@ struct Layer {
     properties: PropertySheet,
     /// Message text of a text container (`print`, `ruby`…`/ruby`).
     text: MessageText,
+    source_file: Option<String>,
+    natural_size: Option<[u32; 2]>,
+    shown: bool,
 }
 
 /// One accumulated run of message text.
@@ -1646,6 +1650,12 @@ pub struct Machine {
     transition_runtime: Option<TransitionRuntime>,
     /// Decoded/cropped texture cache for `anime` frames carrying `clip`/`mask`.
     animation_cache: BTreeMap<(String, Option<[i32; 4]>, Option<String>), AnimationPrep>,
+    /// Sprite layers waiting for an async clipped image decode to complete.
+    pending_clip_layers: BTreeSet<String>,
+    /// Scene handles retired by an imported/loaded slot awaiting host removal.
+    stale_visual_handles: Vec<u32>,
+    /// True after a slot scene install when `HostServices` needs visual sync.
+    pending_visual_resync: bool,
     /// Label of the executing item, used in failure locations.
     label: String,
     item_index: usize,
@@ -1660,6 +1670,10 @@ pub struct Machine {
     /// A click wait (`[wait]`/`[@]`) yielded `WaitForInput`; the next step
     /// leaves status 1 before the stream resumes.
     click_wait: bool,
+    /// Per-step transient flag: true once this `step()`'s push edge has already
+    /// consumed one `@` click wait (or was consumed by `pump_input()` opening/
+    /// activating a handler), so a single tap cannot skip two `@` waits.
+    click_consumed: bool,
     /// A `wait` predicate is engaged (`wait{time=…}` and its siblings); the
     /// next step resumes when the deadline has been reached and leaves the
     /// wait status 0 (the native tick 0x1507d4 clears it there).
@@ -1700,10 +1714,13 @@ impl Machine {
         // framework reads `s.engineversion` (`system/init.lua:507`) and never
         // writes it, and both appear as the first two records of the shipped
         // `savedata/system.dat` with the values the identity strings carry
-        // (`Rev.3083`, container version 1003). `s.savepath`/`s.datapath` hold
-        // host directory names in the sample and are not seeded here.
+        // (`Rev.3083`, container version 1003). `s.savepath` is seeded from
+        // `boot.save_path` (`Mount::Save` relative scope) and preserved when
+        // loading `system.dat`; `s.datapath` holds a host directory name in
+        // the sample and is not seeded here.
         bindings.set_variable("s.engineversion", "3083");
         bindings.set_variable("s.savedataversion", "1003");
+        bindings.set_variable("s.savepath", &boot.save_path);
         // The engine registers `pluto` as a static module next to the `CLua`
         // class (module table VA 0x89411c); the framework calls it from
         // `system/adv/fileio.lua` and boot stops at the first call without it.
@@ -1719,7 +1736,7 @@ impl Machine {
             layer_aliases: BTreeMap::new(),
             image_misses: BTreeSet::new(),
             next_layer_handle: 0x8000_0000,
-            next_layer_z: 2_000,
+            next_layer_z: 2_050_000_000,
             ruby: None,
             message_layer: None,
             message_layers: Vec::new(),
@@ -1751,6 +1768,9 @@ impl Machine {
             active_transition: None,
             transition_runtime: None,
             animation_cache: BTreeMap::new(),
+            pending_clip_layers: BTreeSet::new(),
+            stale_visual_handles: Vec::new(),
+            pending_visual_resync: false,
             input_avoid_until: 0,
             unison_deadline: None,
             sliders: BTreeMap::new(),
@@ -1769,6 +1789,7 @@ impl Machine {
             frame: 0,
             input: InputFrame::default(),
             click_wait: false,
+            click_consumed: false,
             clock_wait: None,
             transition: None,
             halted: false,
@@ -1796,6 +1817,7 @@ impl Machine {
             labels,
             at: 0,
             source: name.to_string(),
+            label: String::new(),
         })
     }
 
@@ -1887,24 +1909,25 @@ impl Machine {
                 frame.items.len()
             );
             frame.at = at;
+            frame.label = frame.items[..at]
+                .iter()
+                .rev()
+                .find_map(|item| match &item.kind {
+                    ItemKind::Label(name) => Some(name.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
             frames.push(frame);
         }
-        let mut layers = BTreeMap::new();
-        for (key, saved) in session.layers {
-            ensure!(
-                layers.insert(key.clone(), layer_from_save(saved)?).is_none(),
-                "artemis snapshot carries layer `{key}` twice"
-            );
-        }
-        let mut message_transitions = BTreeMap::new();
-        for (id, saved) in session.message_transitions {
-            ensure!(
-                message_transitions
-                    .insert(id.clone(), message_transitions_from_save(&saved)?)
-                    .is_none(),
-                "artemis snapshot carries message transitions for `{id}` twice"
-            );
-        }
+        let layers = decode_layers_map(
+            session
+                .layers
+                .into_iter()
+                .map(|(key, layer)| (key, layer, None)),
+            "artemis snapshot",
+        )?;
+        let message_transitions =
+            decode_message_transitions_map(&session.message_transitions, "artemis snapshot")?;
         let backlog_transitions = backlog_transitions_from_save(&session.backlog_transitions)?;
         let mut callbacks = BTreeMap::new();
         for (event, selector, record) in session.callbacks {
@@ -1913,15 +1936,7 @@ impl Machine {
                 "artemis snapshot carries callback ({event:?}, {selector}) twice"
             );
         }
-        let mut layer_events = BTreeMap::new();
-        for (event, id, record) in session.layer_events {
-            ensure!(
-                layer_events
-                    .insert((event, id.clone()), record)
-                    .is_none(),
-                "artemis snapshot carries layer event ({event:?}, `{id}`) twice"
-            );
-        }
+        let layer_events = decode_layer_events_map(session.layer_events, "artemis snapshot")?;
         let mut loop_counts = BTreeMap::new();
         for (source, label, count) in session.loop_counts {
             ensure!(
@@ -1976,6 +1991,9 @@ impl Machine {
         self.active_transition = session.active_transition;
         self.transition_runtime = None;
         self.animation_cache.clear();
+        self.pending_clip_layers.clear();
+        self.stale_visual_handles.clear();
+        self.pending_visual_resync = false;
         self.label = session.label;
         self.item_index = usize::try_from(session.item_index)
             .context("artemis snapshot item index")?;
@@ -1984,6 +2002,7 @@ impl Machine {
         self.now = session.now;
         self.frame = session.frame;
         self.click_wait = session.click_wait;
+        self.click_consumed = false;
         self.clock_wait = session.clock_wait;
         self.transition = session.transition;
         self.halted = session.halted;
@@ -2036,19 +2055,7 @@ impl Machine {
                 at: u32::try_from(frame.at).context("artemis snapshot frame cursor")?,
             });
         }
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for (key, layer) in &self.layers {
-            layers.push((
-                key.clone(),
-                snapshot::LayerSave {
-                    handle: layer.handle,
-                    z: layer.z,
-                    node: layer.node.as_ref().map(node_save).transpose()?,
-                    properties: layer.properties.clone(),
-                    text: layer.text.clone(),
-                },
-            ));
-        }
+        let layers = self.layer_saves()?;
         Ok(snapshot::Session {
             boot: self.boot.clone(),
             frames,
@@ -2077,11 +2084,7 @@ impl Machine {
             message_layer: self.message_layer.clone(),
             message_layers: self.message_layers.clone(),
             message_layer_modes: self.message_layer_modes.clone(),
-            message_transitions: self
-                .message_transitions
-                .iter()
-                .map(|(id, transitions)| (id.clone(), message_transitions_save(transitions)))
-                .collect(),
+            message_transitions: self.message_transitions_saves(),
             backlog_transitions: backlog_transitions_save(&self.backlog_transitions),
             message_layouts: self.message_layouts.clone(),
             glyphs: self.glyphs.clone(),
@@ -2092,11 +2095,7 @@ impl Machine {
                 .iter()
                 .map(|((event, selector), record)| (*event, *selector, record.clone()))
                 .collect(),
-            layer_events: self
-                .layer_events
-                .iter()
-                .map(|((event, id), record)| (*event, id.clone(), record.clone()))
-                .collect(),
+            layer_events: self.layer_events_saves(),
             detached_sheets: self.detached_sheets.clone(),
             text_container_records: self.text_container_records.clone(),
             tweens: self.tweens.clone(),
@@ -2121,6 +2120,243 @@ impl Machine {
         })
     }
 
+    fn layer_saves(&self) -> Result<Vec<(String, snapshot::LayerSave)>> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for (key, layer) in &self.layers {
+            layers.push((key.clone(), layer_save(layer)?));
+        }
+        Ok(layers)
+    }
+
+    fn message_transitions_saves(&self) -> BTreeMap<String, snapshot::MessageTransitionsSave> {
+        self.message_transitions
+            .iter()
+            .map(|(id, transitions)| (id.clone(), message_transitions_save(transitions)))
+            .collect()
+    }
+
+    fn layer_events_saves(&self) -> Vec<(host_map::NativeEvent, String, LayerEvent)> {
+        self.layer_events
+            .iter()
+            .map(|((event, id), record)| (*event, id.clone(), record.clone()))
+            .collect()
+    }
+
+    fn slot_scene_state(&self) -> Result<snapshot::SlotSceneState> {
+        let mut layers = Vec::with_capacity(self.layers.len());
+        for (key, layer) in &self.layers {
+            layers.push((
+                key.clone(),
+                snapshot::SlotLayerSave {
+                    layer: layer_save(layer)?,
+                    natural_size: layer.natural_size,
+                },
+            ));
+        }
+        Ok(snapshot::SlotSceneState {
+            saved_now: self.now,
+            layers,
+            layer_aliases: self.layer_aliases.clone(),
+            image_misses: self.image_misses.iter().cloned().collect(),
+            next_layer_handle: self.next_layer_handle,
+            next_layer_z: self.next_layer_z,
+            ruby: self.ruby.clone(),
+            sliders: self.sliders.clone(),
+            backlog_layer: self.backlog_layer.clone(),
+            font_stacks: self.font_stacks.clone(),
+            default_font: self.default_font.clone(),
+            links: self.links.clone(),
+            open_link: self.open_link.clone(),
+            links_enabled: self.links_enabled,
+            message_layer: self.message_layer.clone(),
+            message_layers: self.message_layers.clone(),
+            message_layer_modes: self.message_layer_modes.clone(),
+            message_transitions: self.message_transitions_saves(),
+            backlog_transitions: backlog_transitions_save(&self.backlog_transitions),
+            message_layouts: self.message_layouts.clone(),
+            glyphs: self.glyphs.clone(),
+            animations: self.animations.clone(),
+            layer_events: self.layer_events_saves(),
+            detached_sheets: self.detached_sheets.clone(),
+            text_container_records: self.text_container_records.clone(),
+            tweens: self.tweens.clone(),
+            tween_set: self.tween_set,
+            deferred_tweens: self.deferred_tweens.clone(),
+            omit_blank_line: self.omit_blank_line,
+        })
+    }
+
+    fn encode_slot_container(&self, records: &[(String, Vec<u8>)]) -> Result<Vec<u8>> {
+        let slot_state = self.slot_scene_state()?;
+        let trailing = snapshot::encode_slot_state(&slot_state)?;
+        save::encode_full(save::Container::Slot, &[], records, &trailing)
+    }
+
+    fn prepare_slot_scene(&self, slot: snapshot::SlotSceneState) -> Result<PreparedSlotScene> {
+        let mut layers = decode_layers_map(
+            slot.layers
+                .into_iter()
+                .map(|(key, entry)| (key, entry.layer, entry.natural_size)),
+            "artemis slot scene",
+        )?;
+        for layer in layers.values_mut() {
+            layer.shown = false;
+        }
+        let message_transitions =
+            decode_message_transitions_map(&slot.message_transitions, "artemis slot scene")?;
+        let backlog_transitions = backlog_transitions_from_save(&slot.backlog_transitions)?;
+        let layer_events = decode_layer_events_map(slot.layer_events, "artemis slot scene")?;
+        let mut animations = slot.animations;
+        for anim in animations.values_mut() {
+            let elapsed = slot.saved_now.saturating_sub(anim.start_ms);
+            anim.start_ms = self.now.saturating_sub(elapsed);
+            anim.last_frame_index = None;
+        }
+        let mut tweens = slot.tweens;
+        for tween in &mut tweens {
+            let elapsed = slot.saved_now.saturating_sub(tween.start);
+            tween.start = self.now.saturating_sub(elapsed);
+        }
+        let mut deferred_tweens = slot.deferred_tweens;
+        for tween in &mut deferred_tweens {
+            let elapsed = slot.saved_now.saturating_sub(tween.start);
+            tween.start = self.now.saturating_sub(elapsed);
+        }
+        Ok(PreparedSlotScene {
+            layers,
+            layer_aliases: slot.layer_aliases,
+            image_misses: slot.image_misses.into_iter().collect(),
+            next_layer_handle: slot.next_layer_handle,
+            next_layer_z: slot.next_layer_z,
+            ruby: slot.ruby,
+            sliders: slot.sliders,
+            backlog_layer: slot.backlog_layer,
+            font_stacks: slot.font_stacks,
+            default_font: slot.default_font,
+            links: slot.links,
+            open_link: slot.open_link,
+            links_enabled: slot.links_enabled,
+            message_layer: slot.message_layer,
+            message_layers: slot.message_layers,
+            message_layer_modes: slot.message_layer_modes,
+            message_transitions,
+            backlog_transitions,
+            message_layouts: slot.message_layouts,
+            glyphs: slot.glyphs,
+            animations,
+            layer_events,
+            detached_sheets: slot.detached_sheets,
+            text_container_records: slot.text_container_records,
+            tweens,
+            tween_set: slot.tween_set,
+            deferred_tweens,
+            omit_blank_line: slot.omit_blank_line,
+        })
+    }
+
+    fn commit_slot_scene(
+        &mut self,
+        prepared: PreparedSlotScene,
+        host: Option<&mut dyn HostServices>,
+        tag: Option<&Tag>,
+    ) -> Result<()> {
+        for layer in self.layers.values() {
+            if layer.shown && !self.stale_visual_handles.contains(&layer.handle) {
+                self.stale_visual_handles.push(layer.handle);
+            }
+        }
+        for (id, anim) in &self.animations {
+            if anim.last_frame_index.is_some()
+                && !self.layers.contains_key(&self.node_key(id))
+                && let Some(handle) = anim.visual_handle
+                && !self.stale_visual_handles.contains(&handle)
+            {
+                self.stale_visual_handles.push(handle);
+            }
+        }
+        self.layers = prepared.layers;
+        self.layer_aliases = prepared.layer_aliases;
+        self.image_misses = prepared.image_misses;
+        self.next_layer_handle = prepared.next_layer_handle;
+        self.next_layer_z = prepared.next_layer_z;
+        self.ruby = prepared.ruby;
+        self.sliders = prepared.sliders;
+        self.backlog_layer = prepared.backlog_layer;
+        self.font_stacks = prepared.font_stacks;
+        self.default_font = prepared.default_font;
+        self.links = prepared.links;
+        self.open_link = prepared.open_link;
+        self.links_enabled = prepared.links_enabled;
+        self.message_layer = prepared.message_layer;
+        self.message_layers = prepared.message_layers;
+        self.message_layer_modes = prepared.message_layer_modes;
+        self.message_transitions = prepared.message_transitions;
+        self.backlog_transitions = prepared.backlog_transitions;
+        self.message_layouts = prepared.message_layouts;
+        self.glyphs = prepared.glyphs;
+        self.animations = prepared.animations;
+        self.layer_events = prepared.layer_events;
+        self.detached_sheets = prepared.detached_sheets;
+        self.text_container_records = prepared.text_container_records;
+        self.tweens = prepared.tweens;
+        self.tween_set = prepared.tween_set;
+        self.deferred_tweens = prepared.deferred_tweens;
+        self.omit_blank_line = prepared.omit_blank_line;
+        self.hover = None;
+        self.active_transition = None;
+        self.transition_runtime = None;
+        self.animation_cache.clear();
+        self.pending_clip_layers.clear();
+        self.deferred_text.clear();
+        self.pending_visual_resync = true;
+        if let Some(host) = host {
+            self.flush_pending_visual_sync(host, tag)?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_visual_sync(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: Option<&Tag>,
+    ) -> Result<()> {
+        if self.stale_visual_handles.is_empty() && !self.pending_visual_resync {
+            return Ok(());
+        }
+        let stale = std::mem::take(&mut self.stale_visual_handles);
+        if !stale.is_empty() {
+            let removals: Vec<Command> = stale
+                .into_iter()
+                .map(|id| Command::RemoveVisual { id })
+                .collect();
+            host.submit(self.client, &removals)
+                .context("artemis slot scene visual cleanup")?;
+        }
+        if std::mem::take(&mut self.pending_visual_resync) {
+            let sync_tag = tag.cloned().unwrap_or_else(|| Tag {
+                name: "load".to_string(),
+                attrs: Vec::new(),
+                source: "slot_restore".to_string(),
+                line: None,
+                index: self.queued_index,
+                label: self.label.clone(),
+            });
+            let keys: Vec<String> = self
+                .layers
+                .iter()
+                .filter(|(key, layer)| {
+                    !self.layer_hidden(key) && (layer.source_file.is_some() || !layer.text.is_empty())
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                self.sync_layer_visual(host, &sync_tag, &key)?;
+            }
+            self.advance_animations(host)?;
+        }
+        Ok(())
+    }
+
     /// The native slot container (`BOWS`) of the data store, for
     /// `export_original_save`.
     ///
@@ -2128,8 +2364,7 @@ impl Machine {
     /// this one) and the two profile stores `saveg.dat`/`system.dat`, which it
     /// refreshes on every save. The per-slot export is therefore the named
     /// file's content only; the profile stores stay host files the `save` and
-    /// `load` tags manage. No frame section and no tail are written, because
-    /// the adapter has no established value for either.
+    /// `load` tags manage.
     pub fn export_slot_container(&self) -> Result<Vec<u8>> {
         let records: Vec<(String, Vec<u8>)> = self
             .bindings
@@ -2138,19 +2373,25 @@ impl Machine {
             .filter(|(name, _)| matches!(save::classify(name), save::Store::Data))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        save::encode_full(save::Container::Slot, &[], &records, &[])
+        self.encode_slot_container(&records)
     }
 
     /// Imports one native container (`BOWS`, `BOWG` or `BOWX`) through the
     /// whole-parse-then-install path the `load` tag uses.
     ///
     /// The container is parsed and validated in full before the first variable
-    /// is written, so a corrupt payload leaves the live variable store
-    /// untouched. Script-position frames and tail bytes are read and reported,
-    /// never applied: their native meaning is not established, and a rewind
-    /// would be a guessed cursor move.
+    /// or slot scene extension is committed, so a corrupt payload leaves the
+    /// live state untouched. Script-position frames and unrecognized retail tail
+    /// bytes are read and reported, never applied.
     pub fn import_container(&mut self, bytes: &[u8]) -> Result<()> {
         let parsed = save::parse(bytes)?;
+        let prepared_slot = if parsed.container == save::Container::Slot {
+            snapshot::decode_slot_state(&parsed.trailing)?
+                .map(|slot| self.prepare_slot_scene(slot))
+                .transpose()?
+        } else {
+            None
+        };
         if !parsed.frames.is_empty() {
             log::debug!(
                 target: "crysirror_artemis",
@@ -2166,7 +2407,7 @@ impl Machine {
                     .join(", ")
             );
         }
-        if !parsed.trailing.is_empty() {
+        if !parsed.trailing.is_empty() && prepared_slot.is_none() {
             log::debug!(
                 target: "crysirror_artemis",
                 "import: container {:?} carries {} trailing byte(s); the native tail is not \
@@ -2178,6 +2419,36 @@ impl Machine {
         for (name, value) in &parsed.records {
             self.bindings.set_variable(name, value);
         }
+        if parsed.container == save::Container::System {
+            self.bindings
+                .set_variable("s.savepath", &self.boot.save_path);
+        }
+        if let Some(prepared) = prepared_slot {
+            self.commit_slot_scene(prepared, None, None)?;
+        }
+        Ok(())
+    }
+
+    /// Wires the client storage capability into the Lua bindings so
+    /// `e:isFileExists` can also probe files under `Mount::Save`.
+    pub fn set_save_storage(&mut self, storage: Arc<dyn ClientStorage>) {
+        self.bindings.set_save_storage(storage);
+    }
+
+    /// Preloads `saveg.dat` (`BOWG`) and `system.dat` (`BOWX`) from
+    /// `Mount::Save` before the boot stream runs, while keeping `s.savepath`
+    /// bound to `self.boot.save_path`.
+    pub fn preload_profile_saves(&mut self, storage: &dyn ClientStorage) -> Result<()> {
+        self.load_container_files(
+            storage,
+            &[
+                (save::GLOBAL_FILE, save::Container::Global, false),
+                (save::SYSTEM_FILE, save::Container::System, false),
+            ],
+            "artemis preload",
+            None,
+            None,
+        )?;
         Ok(())
     }
 
@@ -2422,6 +2693,36 @@ impl Machine {
         self.input.buttons_pressed != 0 || self.bindings.override_push()
     }
 
+    fn consume_click_push(&mut self) -> bool {
+        if self.click_consumed || !self.frame_push() {
+            return false;
+        }
+        self.click_consumed = true;
+        true
+    }
+
+    fn resume_click_wait(&mut self) -> Result<bool> {
+        if !self.click_wait || !self.consume_click_push() {
+            return Ok(false);
+        }
+        self.click_wait = false;
+        if let Some(top) = self.frames.last_mut() {
+            if matches!(
+                top.items.get(top.at),
+                Some(Item { kind: ItemKind::Tag { name, .. }, .. }) if name == "@"
+            ) {
+                top.at += 1;
+            }
+        }
+        self.set_script_status(0)?;
+        // The delivery harness judges an in-scene advance press by the
+        // click wait being consumed — the deterministic effect of the
+        // press regardless of what the time-driven Motion content draws
+        // next (2026-12-09 flow drift).
+        log::info!(target: "crysirror_artemis", "P2AClick resumed");
+        Ok(true)
+    }
+
     /// Advances the tag stream and the tag queue.
     pub fn step(
         &mut self,
@@ -2430,9 +2731,11 @@ impl Machine {
         budget: u32,
     ) -> Result<VmYield> {
         self.input = input;
+        self.click_consumed = false;
         self.now = host.now_ms();
         self.frame = self.frame.wrapping_add(1);
         self.bindings.advance(input, self.now, self.frame);
+        self.flush_pending_visual_sync(host, None)?;
         // The frame-update list the tick walks at 0x14f644 runs before
         // `onEnterFrame` (0x14f68c): the tween records live there, so an
         // animation keeps stepping while the stream is parked at a `[stop]`
@@ -2443,6 +2746,7 @@ impl Machine {
             return Ok(yielded);
         }
         self.advance_animations(host)?;
+        self.advance_layer_clips(host)?;
         self.advance_transition(host)?;
         // The engine's frame tick fires the registered `onEnterFrame`
         // callback once per tick (`0x14f68c`); `step` is that tick here, so
@@ -2484,19 +2788,47 @@ impl Machine {
         // (`...:192`, `system/adv/system.lua:221-226`). Without this drain the
         // pump reports a hit and nothing visible or scripted follows.
         let pending = self.bindings.queued().len();
-        self.pump_input()?;
-        let pumped = self.run_pump_tags(host, pending, budget)?;
+        // Native `0x1cf561` dispatches input handlers in an empty reserved
+        // frame (`file == ""`) above the running stream so `fn.push`'s
+        // `jump` to `system/script.asb` preserves an underlying `script.asb`
+        // frame and `ReturnStack()` (`ss[i].file == ""`) pops only the
+        // handler frame.
+        let pushed_pump_frame = if !self.frames.is_empty()
+            && !self.frames.last().is_some_and(|frame| frame.source.is_empty())
+        {
+            self.frames.push(Frame {
+                items: Arc::new(Vec::new()),
+                labels: BTreeMap::new(),
+                at: 0,
+                source: String::new(),
+                label: String::new(),
+            });
+            true
+        } else {
+            false
+        };
+        let had_click_wait = self.click_wait;
+        let pump_outcome = (|| -> Result<Option<VmYield>> {
+            if self.pump_input()? {
+                self.click_consumed = true;
+            }
+            let outcome = self.run_pump_tags(host, pending, budget)?;
+            if had_click_wait && !self.click_wait {
+                self.click_consumed = true;
+            }
+            Ok(outcome)
+        })();
+        if pushed_pump_frame && self.frames.last().is_some_and(|frame| frame.source.is_empty()) {
+            self.frames.pop();
+        }
+        let pumped = pump_outcome?;
         // A push that arrives in this frame releases the click wait in this
         // frame even when the pump's own dispatches yielded — the button the
         // press rang opens a screen whose first tag can be an `@` or a
         // `lyprop` hold. The native tick polls input before it dispatches the
         // script status, so the release belongs to the same frame as the
         // press (`docs/validation/artemis-title-interaction.md` §1, §18).
-        if self.click_wait && self.frame_push() {
-            self.click_wait = false;
-            self.set_script_status(0)?;
-            log::info!(target: "crysirror_artemis", "P2AClick resumed");
-        }
+        self.resume_click_wait()?;
         if let Some(yielded) = pumped {
             return Ok(yielded);
         }
@@ -2537,17 +2869,8 @@ impl Machine {
         // that resumed without a press would run the whole ADV at one line per
         // frame and no progress would ever depend on the player
         // (docs/validation/artemis-title-interaction.md §4, §18).
-        if self.click_wait {
-            if !self.frame_push() {
-                return Ok(VmYield::WaitForInput);
-            }
-            self.click_wait = false;
-            self.set_script_status(0)?;
-            // The delivery harness judges an in-scene advance press by the
-            // click wait being consumed — the deterministic effect of the
-            // press regardless of what the time-driven Motion content draws
-            // next (2026-12-09 flow drift).
-            log::info!(target: "crysirror_artemis", "P2AClick resumed");
+        if !self.resume_click_wait()? && self.click_wait {
+            return Ok(VmYield::WaitForInput);
         }
         // An engaged `wait` predicate resumes once its deadline cell has been
         // reached (tick 0x1507d4 expires it when the clock passes
@@ -2610,6 +2933,9 @@ impl Machine {
             match item.kind {
                 ItemKind::Label(name) => {
                     self.label = name.clone();
+                    if let Some(top) = self.frames.last_mut() {
+                        top.label = name.clone();
+                    }
                 }
                 ItemKind::Lua(bytes) => {
                     let located = Located {
@@ -2696,13 +3022,15 @@ impl Machine {
     ///
     /// The native trigger looks the registered name up as a Lua global and
     /// calls it with `(e, argument table)` (`0x146940` builds the table via
-    /// `0x1bc7a0`) and clears the slot only after a successful call
-    /// (`0x14f6d8` for `onEnterFrame`), so one registration fires at most
-    /// once. A missing or non-function global is the native error
-    /// 「指定されたfunctionが見つかりません」(`0x1bc9a6`), which the engine
-    /// logs while keeping the slot; this port fails the step by name instead
-    /// (fail-visible) and likewise keeps the registration — recovery is a
-    /// script fix or a re-registration.
+    /// `0x1bc7a0`). `0x1bc7a0` returns `al = 0` (`xor al, al` at `0x1bd196`) on
+    /// a successful call and `al = 1` on a missing function or Lua error; every
+    /// trigger (`0x14f6aa` for `onEnterFrame`, `0x15593f`/`0x1559be` for click
+    /// waits, `0x1cd4ec` for `onSave`, `0x1ce490` for `onLoad`, `0x150fa5` for
+    /// `onDebugSkipOut`) executes `test al, al; je <skip_clear>`, so a
+    /// successful call keeps the registration active across subsequent fires
+    /// (`system/init.lua:219` registers all six handlers once at boot). A
+    /// missing or failing handler fails the step visibly by name while keeping
+    /// the slot for explicit diagnostics.
     ///
     /// Fires one registered event handler with an empty argument table.
     fn fire_event(&mut self, slot: EventSlot) -> Result<()> {
@@ -2727,8 +3055,8 @@ impl Machine {
         ensure!(
             matches!(function, Value::Function(_)),
             "{}: the registered handler `{name}` is not a Lua function; the \
-             native trigger reports the missing function and keeps the slot \
-             (0x146940/0x1bc9a6)",
+             native trigger reports the missing function (`0x1bc9a6`) and \
+             keeps the slot for explicit diagnostics",
             slot.name()
         );
         let arguments = self.lua.new_table();
@@ -2744,7 +3072,6 @@ impl Machine {
                 &mut self.bindings,
             )
             .with_context(|| format!("{}: registered handler `{name}` failed", slot.name()))?;
-        self.bindings.take_event_handler(slot);
         Ok(())
     }
 
@@ -2890,23 +3217,29 @@ impl Machine {
         budget: u32,
     ) -> Result<Option<VmYield>> {
         let mut used = 0u32;
-        while self.bindings.queued().len() > pending {
-            let tags = self.bindings.take_queued_from(pending);
-            for queued in tags {
-                ensure!(
-                    used < budget,
-                    "the input pump's dispatches queued more than {budget} tags in one frame; \
-                     the native `e:tag` dispatches each one immediately (0x1c0691) and cannot \
-                     leave work for a later frame"
-                );
-                used += 1;
-                let tag = self.tag_from_queued(queued);
-                if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
-                    return Ok(Some(yielded));
+        let mut deferred_yield = None;
+        while let Some(queued) = self.bindings.take_one_queued_from(pending) {
+            ensure!(
+                used < budget,
+                "the input pump's dispatches queued more than {budget} tags in one frame; \
+                 the native `e:tag` dispatches each one immediately (0x1c0691) and cannot \
+                 leave work for a later frame"
+            );
+            used += 1;
+            let defer_frame_hold = matches!(
+                queued.name.as_str(),
+                "lyprop" | "rt" | "print" | "/ruby" | "lysave" | "takess" | "var"
+            );
+            let tag = self.tag_from_queued(queued);
+            if let Some(yielded) = self.run_tag(host, tag, Origin::Queue)? {
+                if defer_frame_hold && matches!(yielded, VmYield::WaitUntil(_)) {
+                    deferred_yield = Some(yielded);
+                    continue;
                 }
+                return Ok(Some(yielded));
             }
         }
-        Ok(None)
+        Ok(deferred_yield)
     }
 
     /// Wraps one already-popped queue entry as the dispatcher's input.
@@ -2984,7 +3317,10 @@ impl Machine {
         match tag.name.as_str() {
             "video" => self.begin_video(host, &tag),
             "jump" => {
-                tag.only(&["label", "file"])?;
+                // `tags.jump` (`system/adv/system.lua:61-70`) evaluates `cond`
+                // and returns 0 when true so execution falls through to the
+                // native handler with `cond` still attached.
+                tag.only(&["label", "file", "cond"])?;
                 let label = tag.required_attr("label")?.to_string();
                 match tag.attr("file") {
                     Some(file) => {
@@ -3016,7 +3352,10 @@ impl Machine {
                         // target runs in is the one `getScriptStack` reports with
                         // its dispatching command.
                         let reserved = origin == Origin::Queue
-                            && self.frames.last().is_some_and(|top| top.source != file);
+                            && self
+                                .frames
+                                .last()
+                                .is_some_and(|top| !top.source.is_empty() && top.source != file);
                         if reserved {
                             self.frames.push(frame);
                         } else if let Some(top) = self.frames.last_mut() {
@@ -3026,7 +3365,19 @@ impl Machine {
                         }
                         self.seek(&label, &tag)?;
                     }
-                    None => self.seek(&label, &tag)?,
+                    None => {
+                        if origin == Origin::Queue
+                            && self.frames.len() > 1
+                            && self.frames.last().is_some_and(|top| top.source.is_empty())
+                        {
+                            // A same-file queued jump (such as `title_start` ->
+                            // `e:tag{"jump", label="game_start"}`) seeks the
+                            // underlying stream rather than the temporary empty
+                            // pump frame.
+                            self.frames.pop();
+                        }
+                        self.seek(&label, &tag)?;
+                    }
                 }
                 // A jump is a cursor move, and a cursor move is what takes a
                 // script off `[stop]`: `stop` (0x157690) writes status 3 and
@@ -3037,8 +3388,9 @@ impl Machine {
                 // registered as `SATD-artemis-script-stop-resume`: without it
                 // the title could never leave its stop, which is the whole
                 // point of `title_start`'s `jump` (`system/ui/title.lua:303-308`).
-                if self.halted {
+                if self.halted || self.click_wait {
                     self.halted = false;
+                    self.click_wait = false;
                     self.set_script_status(0)?;
                 }
                 Ok(None)
@@ -3050,7 +3402,10 @@ impl Machine {
                 // stream is reused. `system/first.iet:213-215` pre-caches the
                 // three ASB scripts this way (`call file="system/ui.asb"
                 // label="last"`), which is the real boot's item-469 path.
-                tag.only(&["label", "file"])?;
+                // `tags.call` (`system/adv/system.lua:72-81`) evaluates `cond`
+                // and returns 0 when true so execution falls through here with
+                // `cond` still attached.
+                tag.only(&["label", "file", "cond"])?;
                 let label = tag.required_attr("label")?.to_string();
                 let frame = match tag.attr("file") {
                     Some(file) => {
@@ -3076,11 +3431,16 @@ impl Machine {
                             labels: caller.labels.clone(),
                             at: 0,
                             source: caller.source.clone(),
+                            label: String::new(),
                         }
                     }
                 };
                 self.frames.push(frame);
                 self.seek(&label, &tag)?;
+                if self.click_wait {
+                    self.click_wait = false;
+                    self.set_script_status(0)?;
+                }
                 Ok(None)
             }
             "return" => {
@@ -3091,6 +3451,11 @@ impl Machine {
                 // The native handler (0x157df0) pops one frame either way, so
                 // the attribute is accepted and not interpreted.
                 self.frames.pop();
+                if let Some(top) = self.frames.last() {
+                    if !top.label.is_empty() {
+                        self.label = top.label.clone();
+                    }
+                }
                 if self.frames.is_empty() {
                     // The pop helper (0x155c40) answers `[engine+0xb78] == 0`
                     // to an emptied stack and the handler takes its status-14
@@ -3137,6 +3502,11 @@ impl Machine {
                 // so the park keeps the `halted` flag and hands the host the
                 // park yield instead of a terminal one.
                 let exiting = tag.name != "stop";
+                if !exiting && origin == Origin::Stream {
+                    if let Some(top) = self.frames.last_mut() {
+                        top.at = top.at.saturating_sub(1);
+                    }
+                }
                 self.set_script_status(if exiting { 14 } else { 3 })?;
                 self.halted = true;
                 self.exited = exiting;
@@ -3197,8 +3567,14 @@ impl Machine {
             // instead of being implemented off-screen (`SATD-artemis-native-save`).
             "@" => {
                 tag.only(&[])?;
+                self.halted = false;
                 self.set_script_status(1)?;
-                if !self.frame_push() {
+                if !self.consume_click_push() {
+                    if origin == Origin::Stream {
+                        if let Some(top) = self.frames.last_mut() {
+                            top.at = top.at.saturating_sub(1);
+                        }
+                    }
                     self.click_wait = true;
                     return Ok(Some(VmYield::WaitForInput));
                 }
@@ -3236,18 +3612,82 @@ impl Machine {
             // `+0x1c` (0x15b026) — the variable store (the `var` handler
             // reaches the same object at 0x17845e) clearing every name that
             // does not begin with `g.` (0x7d8304) or `s.` (0x7d8308), i.e. the
-            // temporary `t.` class. Only the last has an adapter substrate:
-            // the manager's slot table is rebuilt from the Save mount on
-            // demand (`SATD-artemis-native-save`) and `Boot` is read once at
-            // boot, so the first two calls are named here instead of
-            // fabricated.
+            // temporary `t.` class. The save slot table is rebuilt from the
+            // Save mount on demand (`SATD-artemis-native-save`); here we reload
+            // `self.boot.script` onto a fresh frame stack, clear transient
+            // variables, queued tags and per-scene state while keeping Lua
+            // globals (`systemreset`/`androidreset`), `g.*`/`s.*` variables and
+            // loaded font library aliases (`self.fonts`).
             "reset" => {
                 tag.only(&[])?;
+                let bytes = self.pack.open(&self.boot.script).with_context(|| {
+                    format!(
+                        "{}: tag `reset`: BOOT script `{}` is missing from the pack",
+                        tag.origin(),
+                        self.boot.script
+                    )
+                })?;
+                let boot_frame = Self::frame(&self.boot.script, &bytes).with_context(|| {
+                    format!(
+                        "{}: tag `reset`: BOOT script `{}`",
+                        tag.origin(),
+                        self.boot.script
+                    )
+                })?;
+                self.frames = vec![boot_frame];
+                self.label.clear();
+                self.halted = false;
+                self.click_wait = false;
+                self.clock_wait = None;
+                self.transition = None;
+                self.set_script_status(0)?;
+                self.bindings.clear_queue();
                 let cleared = self.bindings.clear_transient_variables();
-                // The widget, link, face-stack and macro records are per-scene
-                // state as well: the quick return to title must not leave a
-                // slider binding, span, registration or stacked sheet behind
-                // (06.2 acceptance row).
+                // Remove any active host visuals (needed when `reset` runs
+                // without a preceding `alldelete`, e.g. quick title / `end`)
+                // and clear per-scene state while preserving Lua globals,
+                // persistent `g.*`/`s.*` variables and loaded font aliases.
+                let mut removals: Vec<Command> = self
+                    .stale_visual_handles
+                    .drain(..)
+                    .map(|id| Command::RemoveVisual { id })
+                    .collect();
+                for (_, layer) in std::mem::take(&mut self.layers) {
+                    if layer.shown {
+                        removals.push(Command::RemoveVisual { id: layer.handle });
+                    }
+                }
+                for (_, anim) in std::mem::take(&mut self.animations) {
+                    if anim.last_frame_index.is_some()
+                        && let Some(handle) = anim.visual_handle
+                        && !removals
+                            .iter()
+                            .any(|cmd| matches!(cmd, Command::RemoveVisual { id } if *id == handle))
+                    {
+                        removals.push(Command::RemoveVisual { id: handle });
+                    }
+                }
+                if !removals.is_empty() {
+                    host.submit(self.client, &removals)
+                        .with_context(|| format!("{}: tag `reset` visual cleanup", tag.origin()))?;
+                }
+                self.layer_aliases.clear();
+                self.detached_sheets.clear();
+                self.text_container_records.clear();
+                self.pending_clip_layers.clear();
+                self.pending_visual_resync = false;
+                self.callbacks.clear();
+                self.layer_events.clear();
+                self.tweens.clear();
+                self.deferred_tweens.clear();
+                self.tween_set = false;
+                self.deferred_text.clear();
+                self.hover = None;
+                self.ruby = None;
+                self.message_layer = None;
+                self.message_layers.clear();
+                self.pending_captures.clear();
+                self.pending_variable = None;
                 self.sliders.clear();
                 self.backlog_layer = None;
                 self.font_stacks.clear();
@@ -3266,10 +3706,10 @@ impl Machine {
                 self.clear_animation_cache(host);
                 log::debug!(
                     target: "crysirror_artemis",
-                    "{}: tag `reset`: {cleared} temporary variable(s) cleared; the save \
-                     discard (0x1cd3c0(0,1,\"\")) and the `ini.Boot` reload (0x14dcb0) have \
-                     no adapter substrate",
-                    tag.origin()
+                    "{}: tag `reset`: reloaded `{}` and cleared {cleared} temporary variable(s); \
+                     the save discard (0x1cd3c0(0,1,\"\")) rebuilds on demand from Save mount",
+                    tag.origin(),
+                    self.boot.script
                 );
                 Ok(None)
             }
@@ -3994,6 +4434,7 @@ impl Machine {
             )
         })?;
         frame.at = at;
+        frame.label = label.to_string();
         self.label = label.to_string();
         Ok(())
     }
@@ -4157,7 +4598,14 @@ impl Machine {
             }
         }
         let id = tag.required_attr("id")?.into_owned();
-        let handle = self.layer_handle(tag, &id)?;
+        let existing = self
+            .layers
+            .get(&id)
+            .map(|layer| (layer.handle, layer.shown));
+        let (handle, was_shown) = match existing {
+            Some(prev) => prev,
+            None => (self.layer_handle(tag, &id)?, false),
+        };
         let file = self.resolve_pack_path(tag, &tag.required_attr("file")?.into_owned())?;
         // The delivery harness reads content edges from named lines: the
         // framework's `bg` maps to `lyc` calls, so the scene crossing is the
@@ -4187,15 +4635,26 @@ impl Machine {
                     .collect::<Vec<_>>()
                     .join(" or ")
             );
+            self.pending_clip_layers.remove(&id);
+            if was_shown {
+                host.submit(self.client, &[Command::RemoveVisual { id: handle }])
+                    .with_context(|| {
+                        format!("{}: tag `lyc` clear replaced visual `{id}`", tag.origin())
+                    })?;
+            }
             self.layer_aliases.remove(&id);
+            let properties = self.detached_sheets.remove(&id).unwrap_or_default();
             self.layers.insert(
                 id,
                 Layer {
                     handle,
                     z,
                     node: None,
-                    properties: PropertySheet::default(),
+                    properties,
                     text: MessageText::default(),
+                    source_file: None,
+                    natural_size: None,
+                    shown: false,
                 },
             );
             return Ok(());
@@ -4224,18 +4683,21 @@ impl Machine {
             }),
         };
         self.layer_aliases.remove(&id);
+        let properties = self.detached_sheets.remove(&id).unwrap_or_default();
         self.layers.insert(
-            id,
+            id.clone(),
             Layer {
                 handle,
                 z,
-                node: Some(node.clone()),
-                properties: PropertySheet::default(),
+                node: Some(node),
+                properties,
                 text: MessageText::default(),
+                source_file: Some(file),
+                natural_size: Some([width, height]),
+                shown: was_shown,
             },
         );
-        host.submit(self.client, &[Command::PutVisual { id: handle, node }])
-            .with_context(|| format!("{}: tag `lyc` scene submission", tag.origin()))?;
+        self.sync_layer_visual(host, tag, &id)?;
         Ok(())
     }
 
@@ -4285,8 +4747,41 @@ impl Machine {
     /// the next adapter order. The native tree's sibling order is not
     /// established (`SATD-artemis-layer-path`).
     fn layer_z(&mut self, id: &str) -> i32 {
-        if let Some(z) = leading_index(id) {
-            return z;
+        if let Some(s0) = leading_index(id) {
+            let mut parts = id.split('.');
+            let _ = parts.next();
+            let Some(seg1) = parts.next() else {
+                return s0;
+            };
+            if (-1_000..=1_000).contains(&s0) {
+                let s1 = seg1
+                    .parse::<i32>()
+                    .map(|v| v.clamp(0, 199))
+                    .unwrap_or(50);
+                let s2 = match parts.next() {
+                    None => 0,
+                    Some("bg") => 10,
+                    Some("fg") => 30,
+                    Some(seg) => seg
+                        .parse::<i32>()
+                        .map(|v| v.clamp(0, 99))
+                        .unwrap_or(50),
+                };
+                let mut extra = id
+                    .rsplit('.')
+                    .next()
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .map(|v| v.clamp(0, 9))
+                    .unwrap_or(0);
+                if id.contains(".btn.") {
+                    extra += 20;
+                }
+                if id.ends_with(".adv") || id.ends_with(".name") || id.contains(".adv.") {
+                    extra += 40;
+                }
+                return s0 * 2_000_000 + s1 * 10_000 + s2 * 100 + extra;
+            }
+            return s0;
         }
         let z = self.next_layer_z;
         self.next_layer_z += 1;
@@ -4368,6 +4863,9 @@ impl Machine {
                     node: None,
                     properties,
                     text: MessageText::default(),
+                    source_file: None,
+                    natural_size: None,
+                    shown: false,
                 },
             );
         }
@@ -4427,15 +4925,20 @@ impl Machine {
             );
             alpha = Some(value as u8);
         }
+        let _ = alpha;
         let node_key = self.node_key(&id);
-        let Some(layer) = self.layers.get_mut(&node_key) else {
-            // The native walk over an absent node applies nothing (the node
-            // vector is tested at 0x569067) and never fails; keep the same
-            // tolerance as `lydel`. The sheet is still recorded because the
-            // native tree *does* hold the parent a dotted id names (see
-            // `detached_sheets`): the button placement `csvbtn3` tags on
-            // `500.bt.2` is the only origin its image child has.
-            let sheet = self.detached_sheets.entry(id).or_default();
+        if let Some(layer) = self.layers.get_mut(&node_key) {
+            for (name, value) in &tag.attrs {
+                layer.properties.values.insert(
+                    name.clone(),
+                    value
+                        .as_deref()
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .unwrap_or_default(),
+                );
+            }
+        } else {
+            let sheet = self.detached_sheets.entry(id.clone()).or_default();
             for (name, value) in &tag.attrs {
                 sheet.values.insert(
                     name.clone(),
@@ -4445,36 +4948,300 @@ impl Machine {
                         .unwrap_or_default(),
                 );
             }
+        }
+        const VISUAL_ATTRS: &[&str] = &[
+            "visible", "left", "top", "clip", "alpha", "color", "size", "width", "height", "face",
+        ];
+        let touches_visual = tag
+            .attrs
+            .iter()
+            .any(|(name, _)| VISUAL_ATTRS.contains(&name.as_str()));
+        if !touches_visual {
+            return Ok(false);
+        }
+        let id_prefix = format!("{id}.");
+        let key_prefix = format!("{node_key}.");
+        let affected: Vec<String> = self
+            .layers
+            .keys()
+            .filter(|candidate| {
+                *candidate == &node_key
+                    || candidate.starts_with(&id_prefix)
+                    || candidate.starts_with(&key_prefix)
+            })
+            .cloned()
+            .collect();
+        let mut deferred = false;
+        for key in affected {
+            if self.sync_layer_visual(host, tag, &key)? {
+                deferred = true;
+            }
+        }
+        Ok(deferred)
+    }
+
+    fn layer_origin(&self, id: &str) -> (i32, i32) {
+        let mut x: i64 = 0;
+        let mut y: i64 = 0;
+        let mut current = id;
+        loop {
+            if let Some(sheet) = self.sheet(current) {
+                if let Some(raw) = sheet.get("left").map(str::trim).filter(|s| !s.is_empty()) {
+                    x += atof(raw).round() as i64;
+                }
+                if let Some(raw) = sheet.get("top").map(str::trim).filter(|s| !s.is_empty()) {
+                    y += atof(raw).round() as i64;
+                }
+            }
+            match current.rsplit_once('.') {
+                Some((parent, _)) => current = parent,
+                None => break,
+            }
+        }
+        (x as i32, y as i32)
+    }
+
+    fn layer_effective_alpha(&self, id: &str) -> u8 {
+        let mut acc: u32 = 255;
+        let mut current = id;
+        let mut is_self = true;
+        loop {
+            if let Some(raw) = self
+                .sheet(current)
+                .and_then(|sheet| sheet.get("alpha"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if is_self || raw.parse::<f64>().is_ok() {
+                    let a = atof(raw).round().clamp(0.0, 255.0) as u32;
+                    acc = (acc * a + 127) / 255;
+                }
+            }
+            is_self = false;
+            match current.rsplit_once('.') {
+                Some((parent, _)) => current = parent,
+                None => break,
+            }
+        }
+        acc as u8
+    }
+
+    fn parse_layer_clip(&self, id: &str) -> Option<[i32; 4]> {
+        let raw = self
+            .sheet(id)?
+            .get("clip")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let parts: Vec<i32> = raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<i32>().ok())
+            .collect();
+        if parts.len() == 4 && parts[2] > 0 && parts[3] > 0 {
+            Some([parts[0], parts[1], parts[2], parts[3]])
+        } else {
+            None
+        }
+    }
+
+    fn sync_layer_visual(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: &Tag,
+        key: &str,
+    ) -> Result<bool> {
+        let Some(layer) = self.layers.get(key) else {
             return Ok(false);
         };
-        for (name, value) in &tag.attrs {
-            layer.properties.values.insert(
-                name.clone(),
-                value
-                    .as_deref()
-                    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-                    .unwrap_or_default(),
-            );
-        }
+        let handle = layer.handle;
+        let z = layer.z;
+        let shown = layer.shown;
         let is_text = !layer.text.is_empty()
             || layer
                 .node
                 .as_ref()
                 .is_some_and(|node| matches!(node.visual, Visual::Text(_)));
-        if is_text {
-            return self.publish_message_text(host, tag, &id);
-        } else if let Some(alpha) = alpha {
-            if let Some(node) = layer.node.as_ref() {
-                let mut node = node.clone();
-                if let Visual::Sprite(sprite) = &mut node.visual {
-                    sprite.tint.0[3] = alpha;
+        let source_file = layer.source_file.clone();
+        let natural_size = layer.natural_size;
+
+        if self.layer_hidden(key) {
+            self.pending_clip_layers.remove(key);
+            if shown {
+                host.submit(self.client, &[Command::RemoveVisual { id: handle }])
+                    .with_context(|| format!("{}: hide layer `{key}`", tag.origin()))?;
+                if let Some(layer) = self.layers.get_mut(key) {
+                    layer.shown = false;
                 }
-                let handle = layer.handle;
-                host.submit(self.client, &[Command::PutVisual { id: handle, node }])
-                    .with_context(|| format!("{}: tag `lyprop` scene submission", tag.origin()))?;
             }
+            return Ok(false);
         }
+
+        if is_text {
+            return self.publish_message_text(host, tag, key);
+        }
+
+        let (Some(source_file), Some([nat_w, nat_h])) = (source_file, natural_size) else {
+            return Ok(false);
+        };
+        let (left, top) = self.layer_origin(key);
+        let alpha = self.layer_effective_alpha(key);
+        let clip = self.parse_layer_clip(key);
+        let needs_crop = clip.is_some_and(|[cx, cy, cw, ch]| {
+            !(cx == 0 && cy == 0 && cw as u32 == nat_w && ch as u32 == nat_h)
+        });
+
+        let (draw_asset, width, height) = if needs_crop {
+            let clip_rect = clip.expect("checked");
+            let cache_key = (source_file.clone(), Some(clip_rect), None);
+            if !self.animation_cache.contains_key(&cache_key) {
+                let file_bytes = self
+                    .pack
+                    .open(&source_file)
+                    .with_context(|| format!("{}: clip layer `{key}` open `{source_file}`", tag.origin()))?;
+                let meta = host
+                    .image_metadata(self.client)
+                    .with_context(|| format!("{}: clip layer `{key}` image metadata", tag.origin()))?;
+                match meta.begin_encoded(&source_file, Arc::from(file_bytes)) {
+                    Ok(file_job) => {
+                        self.animation_cache.insert(
+                            cache_key.clone(),
+                            AnimationPrep::Decoding {
+                                file_entry: source_file.clone(),
+                                clip: Some(clip_rect),
+                                mask_entry: None,
+                                file_job: Some(file_job),
+                                file_img: None,
+                                mask_job: None,
+                                mask_img: None,
+                            },
+                        );
+                    }
+                    Err(CoreError::Unsupported(_)) => {
+                        let asset = VfsPath::new(Mount::Asset, &source_file)?;
+                        self.animation_cache.insert(
+                            cache_key.clone(),
+                            AnimationPrep::Ready {
+                                asset,
+                                size: [clip_rect[2] as u32, clip_rect[3] as u32],
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        return Err(anyhow::Error::from(error)).with_context(|| {
+                            format!("{}: clip layer `{key}` decode `{source_file}`", tag.origin())
+                        });
+                    }
+                }
+            }
+            let prep = self.animation_cache.remove(&cache_key);
+            let next_prep = match prep {
+                Some(AnimationPrep::Decoding {
+                    file_entry,
+                    clip,
+                    mask_entry,
+                    mut file_job,
+                    mut file_img,
+                    mask_job,
+                    mask_img,
+                }) => {
+                    if file_img.is_none() {
+                        file_img = poll_image_job(&mut file_job, &format!("layer `{file_entry}`"))?;
+                    }
+                    if let Some(ref src) = file_img {
+                        let src_rgba = src.rgba();
+                        let ([dw, dh], pixels) =
+                            materialize_animation_pixels(src.size(), &src_rgba, clip, None)?;
+                        let asset = self.publish_rgba_surface(host, dw, dh, pixels)?;
+                        AnimationPrep::Ready {
+                            asset,
+                            size: [dw, dh],
+                        }
+                    } else {
+                        AnimationPrep::Decoding {
+                            file_entry,
+                            clip,
+                            mask_entry,
+                            file_job,
+                            file_img,
+                            mask_job,
+                            mask_img,
+                        }
+                    }
+                }
+                Some(ready) => ready,
+                None => return Ok(false),
+            };
+            let ready_out = match &next_prep {
+                AnimationPrep::Ready { asset, size } => Some((asset.clone(), size[0], size[1])),
+                AnimationPrep::Decoding { .. } => None,
+            };
+            self.animation_cache.insert(cache_key, next_prep);
+            match ready_out {
+                Some(out) => {
+                    self.pending_clip_layers.remove(key);
+                    out
+                }
+                None => {
+                    self.pending_clip_layers.insert(key.to_string());
+                    return Ok(false);
+                }
+            }
+        } else {
+            self.pending_clip_layers.remove(key);
+            let asset = VfsPath::new(Mount::Asset, &source_file)
+                .with_context(|| format!("{}: layer `{key}` image `{source_file}`", tag.origin()))?;
+            (asset, nat_w, nat_h)
+        };
+
+        let bounds = Rect {
+            x: left,
+            y: top,
+            width,
+            height,
+        };
+        let tint = Color([255, 255, 255, alpha]);
+        let submitted = VisualNode {
+            z,
+            visual: Visual::Sprite(Sprite {
+                asset: draw_asset,
+                bounds,
+                tint,
+            }),
+        };
+        let pack_asset = VfsPath::new(Mount::Asset, &source_file)
+            .with_context(|| format!("{}: layer `{key}` image `{source_file}`", tag.origin()))?;
+        if let Some(layer) = self.layers.get_mut(key) {
+            layer.node = Some(VisualNode {
+                z,
+                visual: Visual::Sprite(Sprite {
+                    asset: pack_asset,
+                    bounds,
+                    tint,
+                }),
+            });
+            layer.shown = true;
+        }
+        host.submit(self.client, &[Command::PutVisual { id: handle, node: submitted }])
+            .with_context(|| format!("{}: tag `{}` scene submission", tag.origin(), tag.name))?;
         Ok(false)
+    }
+
+    fn advance_layer_clips(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.pending_clip_layers.is_empty() {
+            return Ok(());
+        }
+        let pending: Vec<String> = self.pending_clip_layers.iter().cloned().collect();
+        let synthetic = Tag {
+            name: "lyprop".to_string(),
+            attrs: Vec::new(),
+            source: "clip_poll".to_string(),
+            line: None,
+            index: self.queued_index,
+            label: self.label.clone(),
+        };
+        for key in pending {
+            self.sync_layer_visual(host, &synthetic, &key)?;
+        }
+        Ok(())
     }
 
     /// Starts one `lytween` animation (handler RVA 0x16c600).
@@ -4762,15 +5529,16 @@ impl Machine {
     /// (`SATD-artemis-event-callbacks`): the native walk is not located, so a
     /// candidate layer contributes the rectangle its sheet states — `clip`'s
     /// width and height at the origin of its nearest ancestor with `left`/`top`.
-    fn pump_input(&mut self) -> Result<()> {
+    fn pump_input(&mut self) -> Result<bool> {
         // `avoid`'s window reads no event: the native suppression form is the
         // tag's whole effect, so the pump is skipped rather than filtered.
         if self.now < self.input_avoid_until {
-            return Ok(());
+            return Ok(false);
         }
         if self.layer_events.is_empty() && self.callbacks.is_empty() && self.sliders.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
+        let mut consumed_press = false;
         if !self.sliders.is_empty()
             && self.input.buttons_pressed & POINTER_BUTTON != 0
         {
@@ -4787,6 +5555,7 @@ impl Machine {
                                 .get_mut(&key)
                                 .expect("the key was just found")
                                 .value = value;
+                            consumed_press = true;
                         }
                     }
                 }
@@ -4804,7 +5573,9 @@ impl Machine {
         }
         if self.input.buttons_pressed & POINTER_BUTTON != 0 {
             if let Some(pressed) = hit {
-                self.fire_layer_event(host_map::NativeEvent::Click, &pressed)?;
+                if self.fire_layer_event(host_map::NativeEvent::Click, &pressed)? {
+                    consumed_press = true;
+                }
             }
         }
         // The key family fires the records of the keys pressed this step; a
@@ -4820,11 +5591,14 @@ impl Machine {
         for code in codes {
             // The canonical bit and any host surrogate press the code
             // (`host_map::SURROGATE_KEYS`: TAB→F7 SAVE, SHIFT→F8 LOAD).
-            if host_map::key_press_mask(code).is_some_and(|bit| pressed & bit != 0) {
-                self.fire_key_push(code)?;
+            if host_map::key_press_mask(code).is_some_and(|bit| pressed & bit != 0)
+                && self.fire_key_push(code)?
+                && !self.click_wait
+            {
+                consumed_press = true;
             }
         }
-        Ok(())
+        Ok(consumed_press)
     }
 
     /// Dispatches one registered `lyevent` handler with the tag it stored.
@@ -4838,9 +5612,9 @@ impl Machine {
         &mut self,
         event: host_map::NativeEvent,
         id: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(record) = self.layer_events.get(&(event, id.to_string())).cloned() else {
-            return Ok(());
+            return Ok(false);
         };
         let tag = Tag {
             name: "calllua".to_string(),
@@ -4856,17 +5630,18 @@ impl Machine {
             event.stem(),
             record.handler
         );
-        self.invoke_lua_handler(&record.handler, &tag)
+        self.invoke_lua_handler(&record.handler, &tag)?;
+        Ok(true)
     }
 
     /// Dispatches the `setonpush` record of one Artemis key code.
-    fn fire_key_push(&mut self, code: i64) -> Result<()> {
+    fn fire_key_push(&mut self, code: i64) -> Result<bool> {
         let Some(record) = self
             .callbacks
             .get(&(host_map::NativeEvent::Push, code))
             .cloned()
         else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(function) = record
             .attrs
@@ -4888,7 +5663,8 @@ impl Machine {
             index: self.queued_index,
             label: self.label.clone(),
         };
-        self.invoke_lua_handler(&function, &tag)
+        self.invoke_lua_handler(&function, &tag)?;
+        Ok(true)
     }
 
     /// One Lua function by the name a `function` attribute carries.
@@ -5158,6 +5934,7 @@ impl Machine {
             // nothing any more; the adapter keeps the store consistent instead
             // of leaving a dangling alias.
             self.layer_aliases.retain(|_, target| *target != doomed_key);
+            self.pending_clip_layers.remove(&doomed_key);
             host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
                 .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
         }
@@ -6115,6 +6892,21 @@ impl Machine {
 
         for (id, frame_idx, frame, existing_handle, anim_z, last_frame_idx) in samples {
             if self.layer_hidden(&id) {
+                if last_frame_idx.is_some() {
+                    let node_key = self.node_key(&id);
+                    let handle = self
+                        .layers
+                        .get(&node_key)
+                        .map(|layer| layer.handle)
+                        .or(existing_handle);
+                    if let Some(handle) = handle {
+                        host.submit(self.client, &[Command::RemoveVisual { id: handle }])
+                            .with_context(|| format!("anime `{id}` hide removal"))?;
+                    }
+                    if let Some(anim) = self.animations.get_mut(&id) {
+                        anim.last_frame_index = None;
+                    }
+                }
                 continue;
             }
             let Some(resolved_file) = self.open_layer_image(&frame.file)? else {
@@ -6129,23 +6921,10 @@ impl Machine {
             };
 
             let node_key = self.node_key(&id);
+            let (left, top) = self.layer_origin(&id);
+            let alpha = self.layer_effective_alpha(&id);
             let (handle, z, left, top, alpha) =
                 if let Some(layer) = self.layers.get(&node_key) {
-                    let sheet = &layer.properties;
-                    let left = sheet
-                        .get("left")
-                        .and_then(|v| v.trim().parse::<i64>().ok())
-                        .or_else(|| self.ancestor_value(&id, "left"))
-                        .unwrap_or(0) as i32;
-                    let top = sheet
-                        .get("top")
-                        .and_then(|v| v.trim().parse::<i64>().ok())
-                        .or_else(|| self.ancestor_value(&id, "top"))
-                        .unwrap_or(0) as i32;
-                    let alpha = sheet
-                        .get("alpha")
-                        .map(|raw| atof(raw).round().clamp(0.0, 255.0) as u8)
-                        .unwrap_or(255);
                     (layer.handle, layer.z, left, top, alpha)
                 } else {
                     let handle = match existing_handle {
@@ -6159,7 +6938,7 @@ impl Machine {
                             h
                         }
                     };
-                    (handle, anim_z, 0, 0, 255)
+                    (handle, anim_z, left, top, alpha)
                 };
 
             let resolved_mask = match &frame.mask {
@@ -6963,6 +7742,18 @@ impl Machine {
         let Some(layer) = self.layers.get(&node_key) else {
             return Ok(false);
         };
+        if self.layer_hidden(&node_key) {
+            let handle = layer.handle;
+            let shown = layer.shown;
+            if shown {
+                host.submit(self.client, &[Command::RemoveVisual { id: handle }])
+                    .with_context(|| format!("{}: hide text container `{id}`", tag.origin()))?;
+                if let Some(layer) = self.layers.get_mut(&node_key) {
+                    layer.shown = false;
+                }
+            }
+            return Ok(false);
+        }
         if layer.text.is_empty() {
             return Ok(false);
         }
@@ -7082,8 +7873,7 @@ impl Machine {
                 tag.name
             )
         })?;
-        let left = atoi(&field("left"));
-        let top = atoi(&field("top"));
+        let (left, top) = self.layer_origin(&node_key);
         let width = u32::try_from(atoi(&field("width"))).with_context(|| {
             format!(
                 "{}: tag `{}`: container `{id}` has no positive `width` in its record",
@@ -7118,10 +7908,7 @@ impl Machine {
             }
             None => Color([255, 255, 255, 255]),
         };
-        let alpha = sheet
-            .get("alpha")
-            .filter(|value| !value.is_empty())
-            .map_or(255, |raw| atoi(raw).clamp(0, 255) as u8);
+        let alpha = self.layer_effective_alpha(&node_key);
         let run = TextRun {
             text,
             font,
@@ -7141,6 +7928,7 @@ impl Machine {
         };
         if let Some(layer) = self.layers.get_mut(&node_key) {
             layer.node = Some(node.clone());
+            layer.shown = true;
         }
         host.submit(self.client, &[Command::PutVisual { id: handle, node }])
             .with_context(|| format!("{}: tag `{}` text submission", tag.origin(), tag.name))?;
@@ -7948,7 +8736,7 @@ impl Machine {
         tag.only(host_map::SAVE_ATTRIBUTES)?;
         // The native save routine fires `onSave` from inside the variable
         // manager's save entry (0x1cd42a) with `{file=…}` before the
-        // containers are written; the registration is one-shot. The retail
+        // containers are written; the registration stays active on success. The retail
         // registration is `onSave = "store"` (`system/init.lua:219`), and
         // `store` runs `saveconv(true)`, whose `e:tag{"var"}` writes are what
         // the manager then reads. The native `e:tag` dispatches immediately
@@ -8028,8 +8816,11 @@ impl Machine {
                 tag.origin()
             )
         })?;
-        let bytes = save::encode(container, records)
-            .with_context(|| format!("{}: tag `save`: `{relative}`", tag.origin()))?;
+        let bytes = match container {
+            save::Container::Slot => self.encode_slot_container(records),
+            save::Container::Global | save::Container::System => save::encode(container, records),
+        }
+        .with_context(|| format!("{}: tag `save`: `{relative}`", tag.origin()))?;
         storage.write_atomic(&path, &bytes).map_err(|error| {
             anyhow::anyhow!(
                 "{}: tag `save`: writing `{relative}` to the client Save mount failed: {error}",
@@ -8059,47 +8850,38 @@ impl Machine {
     /// What this layer does: reads the named `BOWS` slot (when `file` is
     /// present) plus the manager's two defaults `saveg.dat` (`BOWG`) and
     /// `system.dat` (`BOWX`) through the client Save capability, parses the
-    /// established envelope (`crate::save`) for **every** container first, and
-    /// installs every record's raw bytes into the variable store only after
-    /// all of them validated — one corrupt container therefore leaves the live
-    /// variable table untouched instead of half-restored. It then fires
-    /// `onLoad`. What it does not do, by name: apply the `saveg.dat`
-    /// script-position frames (the eight words per frame are not established —
-    /// the reader keeps them verbatim and this arm logs them), interpret the
-    /// container tails (reported, not restored), and rewind the script stream
-    /// (the retail `restore` continues through Lua `scriptLoad(scr.ip)`, so
-    /// the adapter does not invent a cursor move). A duplicate name across
-    /// containers takes the last read (named slot, then `saveg.dat`, then
-    /// `system.dat` — the writer's own file order); the native read order is
-    /// not established and no retail file carries a duplicate.
-    fn load_save(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
-        tag.only(host_map::SAVE_ATTRIBUTES)?;
-        let storage = host.storage(self.client).map_err(|error| {
-            anyhow::anyhow!(
-                "{}: tag `load`: the client Save capability is unavailable: {error}",
-                tag.origin()
-            )
-        })?;
-        let mut loaded = Vec::new();
-        if let Some(file) = tag.attr("file") {
-            let file = save::file_name(&file)?.to_string();
-            loaded.push((file, save::Container::Slot, true));
-        }
-        loaded.push((save::GLOBAL_FILE.to_string(), save::Container::Global, false));
-        loaded.push((save::SYSTEM_FILE.to_string(), save::Container::System, false));
+    /// established envelope (`crate::save`) and any `ARTMSLOT` scene extension
+    /// for **every** container first, and installs every record's raw bytes and
+    /// slot scene state only after all of them validated — one corrupt
+    /// container therefore leaves live variables and scene layers untouched
+    /// instead of half-restored. It then fires `onLoad`. What it does not do,
+    /// by name: apply the `saveg.dat` script-position frames (the eight words
+    /// per frame are not established — the reader keeps them verbatim and this
+    /// arm logs them), interpret unrecognized retail container tails (reported,
+    /// not restored), and rewind the script stream (the retail `restore`
+    /// continues through Lua `scriptLoad(scr.ip)`, so the adapter does not
+    /// invent a cursor move). A duplicate name across containers takes the last
+    /// read (named slot, then `saveg.dat`, then `system.dat` — the writer's own
+    /// file order); the native read order is not established and no retail file
+    /// carries a duplicate.
+    fn load_container_files(
+        &mut self,
+        storage: &dyn ClientStorage,
+        targets: &[(&str, save::Container, bool)],
+        op: &str,
+        host: Option<&mut dyn HostServices>,
+        tag: Option<&Tag>,
+    ) -> Result<usize> {
         // Phase 1: read and parse every target container. Nothing is installed
         // until all of them parsed, so one corrupt container cannot leave a
         // half-restored variable store behind (a partial install would be a
         // silent state that no later check could attribute).
-        let mut staged: Vec<(String, save::Parsed)> = Vec::with_capacity(loaded.len());
-        for (file, container, required) in loaded {
+        let mut staged: Vec<(String, save::Parsed, Option<PreparedSlotScene>)> =
+            Vec::with_capacity(targets.len());
+        for &(file, container, required) in targets {
             let relative = format!("{}/{}", self.boot.save_path, file);
-            let path = VfsPath::new(Mount::Save, &relative).map_err(|error| {
-                anyhow::anyhow!(
-                    "{}: tag `load`: `{relative}` is not a client Save path: {error}",
-                    tag.origin()
-                )
-            })?;
+            let path = VfsPath::new(Mount::Save, &relative)
+                .map_err(|error| anyhow::anyhow!("{op}: `{relative}` is not a client Save path: {error}"))?;
             let bytes = match storage.read(&path) {
                 Ok(bytes) => bytes,
                 Err(crysirror_core::Error::NotFound) if !required => {
@@ -8107,39 +8889,45 @@ impl Machine {
                     // profile; a named slot the caller asked for must.
                     log::debug!(
                         target: "crysirror_artemis",
-                        "load: `{relative}` is not present; skipped"
+                        "{op}: `{relative}` is not present; skipped"
                     );
                     continue;
                 }
                 Err(error) => {
                     bail!(
-                        "{}: tag `load`: reading `{relative}` from the client Save mount failed: \
-                         {error}",
-                        tag.origin()
+                        "{op}: reading `{relative}` from the client Save mount failed: {error}"
                     );
                 }
             };
-            let parsed = save::parse(&bytes)
-                .with_context(|| format!("{}: tag `load`: `{relative}`", tag.origin()))?;
+            let parsed = save::parse(&bytes).with_context(|| format!("{op}: `{relative}`"))?;
             ensure!(
                 parsed.container == container,
-                "{}: tag `load`: `{relative}` carries container {:?}, not {:?}",
-                tag.origin(),
+                "{op}: `{relative}` carries container {:?}, not {:?}",
                 parsed.container,
                 container
             );
-            staged.push((relative, parsed));
+            let prepared_slot = if parsed.container == save::Container::Slot {
+                snapshot::decode_slot_state(&parsed.trailing)
+                    .with_context(|| format!("{op}: `{relative}`"))?
+                    .map(|slot| self.prepare_slot_scene(slot))
+                    .transpose()
+                    .with_context(|| format!("{op}: `{relative}`"))?
+            } else {
+                None
+            };
+            staged.push((relative, parsed, prepared_slot));
         }
         // Phase 2: install. Every container is valid here, so the install
         // loop has no fallible step; a duplicate name across containers takes
         // the last read (named slot, then `saveg.dat`, then `system.dat` — the
         // writer's own file order).
         let mut installed = 0usize;
-        for (relative, parsed) in &staged {
+        let mut slot_scene = None;
+        for (relative, parsed, prepared_slot) in staged {
             if !parsed.frames.is_empty() {
                 log::debug!(
                     target: "crysirror_artemis",
-                    "load: `{relative}` carries {} script-position frame(s) ({}); the native \
+                    "{op}: `{relative}` carries {} script-position frame(s) ({}); the native \
                      cursor application is not established, the frames are read verbatim",
                     parsed.frames.len(),
                     parsed
@@ -8150,10 +8938,10 @@ impl Machine {
                         .join(", ")
                 );
             }
-            if !parsed.trailing.is_empty() {
+            if !parsed.trailing.is_empty() && prepared_slot.is_none() {
                 log::debug!(
                     target: "crysirror_artemis",
-                    "load: `{relative}` carries {} trailing byte(s); the native tail is not \
+                    "{op}: `{relative}` carries {} trailing byte(s); the native tail is not \
                      established and is not applied",
                     parsed.trailing.len()
                 );
@@ -8162,7 +8950,46 @@ impl Machine {
                 self.bindings.set_variable(name, value);
                 installed += 1;
             }
+            if let Some(prepared) = prepared_slot {
+                slot_scene = Some(prepared);
+            }
         }
+        // A PC/retail `system.dat` carries a host-specific path in `s.savepath`;
+        // keep it on `self.boot.save_path` so `Mount::Save` paths stay valid.
+        self.bindings
+            .set_variable("s.savepath", &self.boot.save_path);
+        if let Some(prepared) = slot_scene {
+            self.commit_slot_scene(prepared, host, tag)?;
+        }
+        Ok(installed)
+    }
+
+    fn load_save(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
+        tag.only(host_map::SAVE_ATTRIBUTES)?;
+        let storage = host.storage(self.client).map_err(|error| {
+            anyhow::anyhow!(
+                "{}: tag `load`: the client Save capability is unavailable: {error}",
+                tag.origin()
+            )
+        })?;
+        let slot_file = tag
+            .attr("file")
+            .map(|file| save::file_name(&file).map(str::to_string))
+            .transpose()?;
+        let mut targets: Vec<(&str, save::Container, bool)> = Vec::with_capacity(3);
+        if let Some(ref file) = slot_file {
+            targets.push((file.as_str(), save::Container::Slot, true));
+        }
+        targets.push((save::GLOBAL_FILE, save::Container::Global, false));
+        targets.push((save::SYSTEM_FILE, save::Container::System, false));
+        let op = format!("{}: tag `load`", tag.origin());
+        let installed = self.load_container_files(
+            storage.as_ref(),
+            &targets,
+            &op,
+            Some(host),
+            Some(tag),
+        )?;
         let file = tag.attr("file").map(|value| value.into_owned()).unwrap_or_default();
         // `onLoad` fires after the read (`0x1ce3d9`; `system/init.lua:219`
         // registers `restore`, whose comment reads ロード直後に呼ばれる).
@@ -8668,11 +9495,102 @@ fn visual_load(saved: snapshot::VisualSave) -> Result<Visual> {
     })
 }
 
+struct PreparedSlotScene {
+    layers: BTreeMap<String, Layer>,
+    layer_aliases: BTreeMap<String, String>,
+    image_misses: BTreeSet<String>,
+    next_layer_handle: u32,
+    next_layer_z: i32,
+    ruby: Option<OpenRuby>,
+    sliders: BTreeMap<String, Slider>,
+    backlog_layer: Option<String>,
+    font_stacks: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    default_font: BTreeMap<String, String>,
+    links: BTreeMap<String, Vec<TextLink>>,
+    open_link: Option<OpenLink>,
+    links_enabled: bool,
+    message_layer: Option<String>,
+    message_layers: Vec<String>,
+    message_layer_modes: BTreeMap<String, i32>,
+    message_transitions: BTreeMap<String, MessageTransitions>,
+    backlog_transitions: BacklogTransitions,
+    message_layouts: BTreeMap<String, MessageLayoutSpec>,
+    glyphs: BTreeMap<String, GlyphRecord>,
+    animations: BTreeMap<String, Animation>,
+    layer_events: BTreeMap<(host_map::NativeEvent, String), LayerEvent>,
+    detached_sheets: BTreeMap<String, PropertySheet>,
+    text_container_records: BTreeMap<String, PropertySheet>,
+    tweens: Vec<Tween>,
+    tween_set: bool,
+    deferred_tweens: Vec<Tween>,
+    omit_blank_line: bool,
+}
+
 fn node_save(node: &VisualNode) -> Result<snapshot::NodeSave> {
     Ok(snapshot::NodeSave {
         z: node.z,
         visual: visual_save(&node.visual)?,
     })
+}
+
+fn layer_save(layer: &Layer) -> Result<snapshot::LayerSave> {
+    Ok(snapshot::LayerSave {
+        handle: layer.handle,
+        z: layer.z,
+        node: layer.node.as_ref().map(node_save).transpose()?,
+        properties: layer.properties.clone(),
+        text: layer.text.clone(),
+    })
+}
+
+fn decode_layers_map(
+    items: impl IntoIterator<Item = (String, snapshot::LayerSave, Option<[u32; 2]>)>,
+    what: &str,
+) -> Result<BTreeMap<String, Layer>> {
+    let mut layers = BTreeMap::new();
+    for (key, saved, natural_size) in items {
+        let mut layer = layer_from_save(saved)?;
+        if natural_size.is_some() {
+            layer.natural_size = natural_size;
+        }
+        ensure!(
+            layers.insert(key.clone(), layer).is_none(),
+            "{what} carries layer `{key}` twice"
+        );
+    }
+    Ok(layers)
+}
+
+fn decode_message_transitions_map(
+    items: &BTreeMap<String, snapshot::MessageTransitionsSave>,
+    what: &str,
+) -> Result<BTreeMap<String, MessageTransitions>> {
+    let mut message_transitions = BTreeMap::new();
+    for (id, saved) in items {
+        ensure!(
+            message_transitions
+                .insert(id.clone(), message_transitions_from_save(saved)?)
+                .is_none(),
+            "{what} carries message transitions for `{id}` twice"
+        );
+    }
+    Ok(message_transitions)
+}
+
+fn decode_layer_events_map(
+    items: impl IntoIterator<Item = (host_map::NativeEvent, String, LayerEvent)>,
+    what: &str,
+) -> Result<BTreeMap<(host_map::NativeEvent, String), LayerEvent>> {
+    let mut layer_events = BTreeMap::new();
+    for (event, id, record) in items {
+        ensure!(
+            layer_events
+                .insert((event, id.clone()), record)
+                .is_none(),
+            "{what} carries layer event ({event:?}, `{id}`) twice"
+        );
+    }
+    Ok(layer_events)
 }
 
 fn layer_from_save(saved: snapshot::LayerSave) -> Result<Layer> {
@@ -8683,12 +9601,25 @@ fn layer_from_save(saved: snapshot::LayerSave) -> Result<Layer> {
         }),
         None => None,
     };
+    let (source_file, natural_size) = match &node {
+        Some(VisualNode {
+            visual: Visual::Sprite(sprite),
+            ..
+        }) => (
+            Some(sprite.asset.relative().to_string()),
+            Some([sprite.bounds.width, sprite.bounds.height]),
+        ),
+        _ => (None, None),
+    };
     Ok(Layer {
         handle: saved.handle,
         z: saved.z,
+        shown: node.is_some(),
         node,
         properties: saved.properties,
         text: saved.text,
+        source_file,
+        natural_size,
     })
 }
 

@@ -2009,6 +2009,7 @@ dependencies = [
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
+ "encoding_rs",
  "flate2",
  "log",
  "serde",

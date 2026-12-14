@@ -41,6 +41,12 @@ pub const MAGIC: [u8; 8] = *b"ARTMSNAP";
 /// Snapshot schema. Only this value is written and read.
 pub const SCHEMA: u32 = 1;
 
+/// Slot scene extension envelope magic stored in `BOWS` trailing bytes.
+pub const SLOT_MAGIC: [u8; 8] = *b"ARTMSLOT";
+
+/// Slot scene extension schema.
+pub const SLOT_SCHEMA: u32 = 1;
+
 /// One script frame: the pack entry and the item cursor. The item list itself
 /// is re-parsed from the pack on restore, which is what keeps script bytes out
 /// of the snapshot and makes the file small.
@@ -188,16 +194,101 @@ pub struct Session {
     pub exited: bool,
 }
 
-/// Encodes one session behind the versioned envelope.
-pub fn encode(session: &Session) -> Result<Vec<u8>> {
-    let payload = serde_json::to_vec(session).context("artemis snapshot payload")?;
-    let length = u32::try_from(payload.len()).context("artemis snapshot payload length")?;
+/// One retained layer entry inside a native `BOWS` slot extension.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotLayerSave {
+    pub layer: LayerSave,
+    pub natural_size: Option<[u32; 2]>,
+}
+
+/// Visual and message-container scene state persisted with a `BOWS` slot save.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SlotSceneState {
+    pub saved_now: u64,
+    pub layers: Vec<(String, SlotLayerSave)>,
+    pub layer_aliases: BTreeMap<String, String>,
+    pub image_misses: Vec<String>,
+    pub next_layer_handle: u32,
+    pub next_layer_z: i32,
+    pub ruby: Option<OpenRuby>,
+    pub sliders: BTreeMap<String, Slider>,
+    pub backlog_layer: Option<String>,
+    pub font_stacks: BTreeMap<String, Vec<BTreeMap<String, String>>>,
+    pub default_font: BTreeMap<String, String>,
+    pub links: BTreeMap<String, Vec<TextLink>>,
+    pub open_link: Option<OpenLink>,
+    pub links_enabled: bool,
+    pub message_layer: Option<String>,
+    pub message_layers: Vec<String>,
+    pub message_layer_modes: BTreeMap<String, i32>,
+    pub message_transitions: BTreeMap<String, MessageTransitionsSave>,
+    pub backlog_transitions: BacklogTransitionsSave,
+    pub message_layouts: BTreeMap<String, MessageLayoutSpec>,
+    pub glyphs: BTreeMap<String, GlyphRecord>,
+    pub animations: BTreeMap<String, Animation>,
+    pub layer_events: Vec<(NativeEvent, String, LayerEvent)>,
+    pub detached_sheets: BTreeMap<String, PropertySheet>,
+    pub text_container_records: BTreeMap<String, PropertySheet>,
+    pub tweens: Vec<Tween>,
+    pub tween_set: bool,
+    pub deferred_tweens: Vec<Tween>,
+    pub omit_blank_line: bool,
+}
+
+fn encode_envelope<T: Serialize>(
+    magic: &[u8; 8],
+    schema: u32,
+    label: &str,
+    value: &T,
+) -> Result<Vec<u8>> {
+    let payload = serde_json::to_vec(value).with_context(|| format!("{label} payload"))?;
+    let length = u32::try_from(payload.len())
+        .with_context(|| format!("{label} payload length"))?;
     let mut out = Vec::with_capacity(16 + payload.len());
-    out.extend_from_slice(&MAGIC);
-    out.extend_from_slice(&SCHEMA.to_le_bytes());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&schema.to_le_bytes());
     out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(&payload);
     Ok(out)
+}
+
+fn decode_envelope<T: for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    magic: &[u8; 8],
+    schema: u32,
+    label: &str,
+) -> Result<T> {
+    ensure!(
+        bytes.len() >= 16,
+        "{label} is {} bytes, shorter than the 16-byte header",
+        bytes.len()
+    );
+    let magic_str = std::str::from_utf8(magic).unwrap_or("?");
+    ensure!(
+        &bytes[..8] == magic,
+        "{label} magic {:02x?} is not `{magic_str}`",
+        &bytes[..8]
+    );
+    let found_schema = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
+    ensure!(
+        found_schema == schema,
+        "{label} schema {found_schema} is not {schema}; an older or newer payload is \
+         never reinterpreted"
+    );
+    let length = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")) as usize;
+    ensure!(
+        bytes.len() == 16 + length,
+        "{label} payload is {} bytes, the header says {length}",
+        bytes.len() - 16
+    );
+    serde_json::from_slice(&bytes[16..]).with_context(|| format!("{label} payload"))
+}
+
+/// Encodes one session behind the versioned envelope.
+pub fn encode(session: &Session) -> Result<Vec<u8>> {
+    encode_envelope(&MAGIC, SCHEMA, "artemis snapshot", session)
 }
 
 /// Decodes and validates the envelope and the whole payload.
@@ -205,28 +296,22 @@ pub fn encode(session: &Session) -> Result<Vec<u8>> {
 /// Every check happens before the caller sees a value, so a truncated,
 /// foreign or wrong-schema snapshot never reaches live state.
 pub fn decode(bytes: &[u8]) -> Result<Session> {
-    ensure!(
-        bytes.len() >= 16,
-        "artemis snapshot is {} bytes, shorter than the 16-byte header",
-        bytes.len()
-    );
-    ensure!(
-        bytes[..8] == MAGIC,
-        "artemis snapshot magic {:02x?} is not `ARTMSNAP`",
-        &bytes[..8]
-    );
-    let schema = u32::from_le_bytes(bytes[8..12].try_into().expect("4 bytes"));
-    ensure!(
-        schema == SCHEMA,
-        "artemis snapshot schema {schema} is not {SCHEMA}; an older or newer payload is \
-         never reinterpreted"
-    );
-    let length = u32::from_le_bytes(bytes[12..16].try_into().expect("4 bytes")) as usize;
-    ensure!(
-        bytes.len() == 16 + length,
-        "artemis snapshot payload is {} bytes, the header says {length}",
-        bytes.len() - 16
-    );
-    let session = serde_json::from_slice(&bytes[16..]).context("artemis snapshot payload")?;
-    Ok(session)
+    decode_envelope(bytes, &MAGIC, SCHEMA, "artemis snapshot")
+}
+
+/// Encodes one slot scene extension for `BOWS` trailing bytes.
+pub fn encode_slot_state(state: &SlotSceneState) -> Result<Vec<u8>> {
+    encode_envelope(&SLOT_MAGIC, SLOT_SCHEMA, "artemis slot scene", state)
+}
+
+/// Decodes a `BOWS` slot scene extension when `bytes` carries [`SLOT_MAGIC`].
+///
+/// An empty tail or a retail native tail without [`SLOT_MAGIC`] returns `Ok(None)`
+/// so native containers keep parsing variables without inventing scene state;
+/// a payload that claims [`SLOT_MAGIC`] is validated strictly before commit.
+pub fn decode_slot_state(bytes: &[u8]) -> Result<Option<SlotSceneState>> {
+    if !bytes.starts_with(&SLOT_MAGIC) {
+        return Ok(None);
+    }
+    decode_envelope(bytes, &SLOT_MAGIC, SLOT_SCHEMA, "artemis slot scene").map(Some)
 }
