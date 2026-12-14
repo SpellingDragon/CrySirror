@@ -6,6 +6,82 @@ original program is never executed in any of them.
 
 ## 实现
 
+2026-12-07 — dialogue-sequencing page scheduler (08.18b).
+
+- `story::PageScheduler` implements the measured first-scene rows of the page
+  scheduler `0x315a0` and the presentation cursor (page base, line index,
+  boundary advance; the native revealed count is the whole line because the
+  typewriter is not ported). Dispatch key = the current page base
+  (`[obj+0x0c]`), never the record behind the boundary:
+  `0x488a78` -> `SceneEnd` (se site `0x315e9` = `sound\se\7.wav`, transition
+  word 1, overlay 440.0/510.0 scale 1.0), `0x488ad8` -> `NextPage(0x488ec8)`
+  (the `0x431120` load, then screen state 0 and hover 0), `0x488ec8` ->
+  `EffectOnly` (transition `0x10`, overlay 1207.0/299.0 scale 1.0). An
+  unlisted base fails as the named `Open` `dialogue-sequencing` with the page
+  base and the boundary record.
+- `Story::advance_line` dispatches at the boundary: a loaded page is reopened
+  from the same `game.exe` bytes and presents its first line; a scene-end or
+  effect-only row closes the page. The adapter applies a recorded effect after
+  the tick through `HostServices` (plays the se site on the shared mixer,
+  stores map screen state and clears the hover). The line and speaker name
+  draw through the native body `0x1ed90` (line boxes 122/544 and 120/542, name
+  boxes 230/670 and 232/672); a one-unit name or line outside the pool is read
+  in place with the same repertoire predicate.
+- Input: the confirm mask mirrors `0x38f47` (left press byte `0x4a3ff1` or
+  Ctrl key-up bytes `0x4a3d8a/8b`); whole-line presentation makes the Ctrl
+  release a plain confirm. The command bar uses the native gate
+  `0xc4bdf78 == 1 ∧ 0xc4bdf58 == 0`; the 08.16 delivery bridge stays while a
+  scripted page waits (README known difference).
+- Behaviour row erratum: `dialogue-sequencing` now anchors at `0x315a0` (the
+  scheduler) instead of the `0x42c9f` probe text-density anchor, and §4.3 of
+  the native reference follows.
+- Deferred/`Open`: the remaining ≈200 scheduler keys, transition rendering,
+  the kind 2/`0x0c`/`0x0d` argument meanings, and how the prologue's
+  `0x488ad8` load is reached from the intro row.
+
+2026-12-07 — in-game save/load screen (08.16).
+
+- `game` is new: the six-slot command bar (`0x42a0d0` update, `0x42bf10`
+  draw, `pic\menu\map.tad` at RVA `0x76398`). Hits are
+  `x in [1168,1246]` and `y = 135 + 82i +/- 39`; a hit stores the 1-based
+  hover word (`0x42a152`); the hovered slot draws highlight segment 6 and the
+  icons are segments `7 + i`. Slot 4 stores game screen state `0x14`
+  (`0x42a2b8`) and opens the DATA screen in the save direction; slots 0–3
+  store states 4–7 whose screens are unrecovered and fail by name; slot 5 has
+  no dispatch. `GameScreen` carries the state word (`0`, `0x14`, `0x15`).
+- `title::DataScreen` upgrades the 08.14 slot list into the shared screen
+  object (`0xc4bde84`): direction 0/1, five-row viewport over
+  `y = 193 + 80i +/- 40`, top `0..16`, wheel, scrollbar `[1097,1131] x
+  [132,580]` at `448/17` per step, its two arrows, the delete strip
+  `[1043,1077]` on occupied rows, row actions (save only on the game side and
+  never on the autosave row; load and delete direction-independent), the
+  two-button confirmations (states 4/5/6/7) and the close button
+  `[1029,1067] x [102,140]`. The label-table texts are referenced by pool id
+  (`0x4a2eac`), never embedded; rows draw through the measured DATA text
+  boxes and `NativeDraw::DataText`.
+- `save` adds the native metadata semantics: `record_last_slot` stores the
+  written record index in `system.dat[0]` (`0x430b07`), `release_last_slot`
+  and `clear_slot` store `-1` when the deleted record is the tracked one
+  (`0x4310be`; a missing file counts as an already empty record),
+  `load_slot` copies a record back over the live rules block
+  (`0x40856a`/`0x4085bc`) and returns the table it carries.
+- `adapter::step_inner` routes the game's command bar and the DATA screen
+  before the dialogue advance, so a left press that hits their rectangles does
+  not consume a script line; the DATA confirmation outcomes run the native
+  write/load/delete arms against `Mount::Save` only.
+- Delivery bridge recorded in the crate README: the native bar gates
+  (`0xc4bdf78 == 1`, script state 0 at `0x42e230`/`0x42e244`) are relaxed so
+  the save step is reachable after the intro's first line; the bridge goes
+  when `dialogue-sequencing` lands. No F5/F9 exists natively and none was
+  invented; the delivery steps' `quicksave`/`quickload` map onto the DATA
+  screen's save and load confirmations.
+- Deferred/`Open`: the screen's sys/ward/item container art, the two unnamed
+  record fields (`+0` `%d`, `+0x18` `%d%%`), the hovered-icon segment
+  `13 + i`, the alert badge `0x2b`, the hover tooltip table `0x4a348c`, and
+  the settings screen (state `0x15`). Design prose `115`/`573`/close `132`
+  contradict their own cited constants; the port uses the measured
+  `135`/`563`/`140`.
+
 2026-12-06 — engine-level refactor (08.13).
 
 - The crate is `crates/crysirror-pasture` (engine id `pasture`, ABI profile
@@ -117,6 +193,12 @@ The tests use synthetic fixtures only. `tests/adapter.rs` builds a folder with
 the Pasture structural fingerprint and a synthetic executable to check the title
 selection and its refusal; no game file is copied into the repository.
 
+2026-12-07 — 08.18b rerun, same host and profile:
+`cargo test -p crysirror-pasture --release` → 87 passed, 2 ignored across the
+library and twelve test binaries; `--test story` 16 passed (including the
+three scheduler anchors and the `PRISON_GAME_DIR`-gated page tests), `--test
+game` 8 passed. The new scheduler tests were repeated ten times (see 行为).
+
 ## 行为
 
 2026-12-05 — `game.exe` 未执行: no debugger, tracer, emulator, screen capture or
@@ -146,6 +228,37 @@ identity (§1), the 210 `.tad` containers with 7,727 PNG segments (§7), the
 3,642-segment text pool with 51,997 characters (§8) and the 261-slot
 `system.dat` (§9). The picture tree and the save blob were listed before and
 after the run and were identical, so the tool wrote nothing to the installation.
+
+The 08.16 save/load screen is likewise established only by fixtures: the
+command-bar hit/hover/dispatch geometry, the shared DATA screen's viewport,
+scroll stepping, confirmations and delete path, and the `system.dat[0]`
+tracking word are pinned by `tests/game.rs` against synthetic containers and a
+client Save double; no frame of the original screen was observed.
+
+2026-12-07 — page scheduler (08.18b), synthetic fixtures and the read-only
+`PRISON_GAME_DIR` byte gate; the original program was not executed:
+
+- `pasture_scene_scheduler_runs_intro_boundary` pins the row table and the
+  intro row: page `0x488a78` through its boundary dispatches `SceneEnd`, the
+  effect (se site `0x315e9`, transition 1, overlay 440/510/1.0) is recorded
+  once, the record behind the boundary reopens as its own page, and a
+  one-unit run outside the pool reads in place.
+- `pasture_scene_scheduler_loads_next_page` walks `0x488ad8` -> boundary ->
+  `NextPage(0x488ec8)`: the loaded page is rebuilt from the same bytes, its
+  first line and speaker present, the row's screen-state/hover stores are
+  recorded, and the loaded page's own boundary reaches the effect-only row
+  (transition `0x10`, overlay 1207/299/1.0) and closes the page.
+- `pasture_scene_scheduler_unknown_page_fails_by_name` drives a base outside
+  the rows (and the measured `0x488f58` key) into the named `Open`
+  `dialogue-sequencing` carrying the page base, the boundary record and
+  `0x315a0`; the presented line survives the failed dispatch and no effect is
+  recorded.
+- `pasture_command_bar_follows_native_gates` pins the draw gate
+  (`0xc4bdf78 == 1 ∧ 0xc4bdf58 == 0`): boot/title draw no bar, game mode with
+  script state 0 opens it, states 1–3 close it, and the load row's map
+  screen-state store is the only measured one.
+- Each new test ran ten times with the same result. Still not established: any
+  original frame, the transition render itself and the remaining page chain.
 
 Established by fixtures rather than observation: the `.tad` decode contract and
 its three named failures, the pool scan, the `system.dat` round trip, one tick
@@ -200,6 +313,73 @@ nothing here is evidence about one.
   verbatim. No real save file is used, and no game save data is stored in the
   repository.
 
+2026-12-06 — title screen, menu and DATA list (08.14), synthetic fixtures only:
+
+- `pasture_title_menu_hit_maps_five_items` pins the recovered geometry:
+  `pic\title.tad` literal RVA `0x76348`, five bar segments 3–7, hit rectangle
+  `x in [902,1152]` and `y` within `+/-30` of `238 + 85i`, the 1-based
+  selection store, and the bar/selected-strip draw quads (`882..1172`; strip
+  centre `254 + 85i`, 26 px tall).
+  > 2026-12-08 勘误：该句把两矩形写成同一范围。原生命中/标签矩形为
+  > `902..1152`（250×60），选中飘带矩形为 `882..1172`（290×26、段 2）；
+  > 端口曾把飘带矩形错给标签导致整条遮挡，已按原生常量改正（提交
+  > `58764d0b`，详见 `docs/native-api/pasture.md` §2.1）。历史段不改写。
+- `pasture_title_frame_draws_native_segments` draws the title frame through
+  `NativeDraw::Frame` over a synthetic 8-segment container rebuilt from a
+  synthetic PE whose literal sits at RVA `0x76348`: background across the
+  canvas, logo at its 338x106 quad, five bars, and the selected item's strip
+  before its bar; each segment is published once and a redraw re-addresses the
+  same resources.
+- `pasture_title_start_reaches_begin_day` shows the boot→title terminal store,
+  the start item's route, the new-game pair day = 1 (`0x4084c6`) /
+  week = 1 (`0x4084e4`), and the day path (`begin_day`, `0x27b17`) advancing
+  that state to day 2 while clearing the week word (`0x427b36`) and writing
+  the autosave.
+- `pasture_save_slot_list_roundtrips` reads the 21-row list over the client
+  Save namespace: record 0 is the `DATA  0  -AUTOSAVE-` row, an empty record
+  prints `-NO DATA-` and is save-only, an occupied one prints `DAY   %d` and
+  is loadable; a save and a load round-trip the same blob, an occupied-record
+  overwrite is a named refusal, and every write lands on `Mount::Save` (the
+  host double refuses owner-level writes, so the installation saw none).
+- Negative anchors: `pasture_title_menu_unknown_item_fails_by_name` refuses an
+  index the loop never produces with the loop and compare sites, and
+  `pasture_title_click_outside_menu_is_ignored` shows a press outside every
+  rectangle neither selects nor dispatches while a miss keeps the selection.
+- The DATA screen's own containers, its per-row geometry and the overwrite
+  confirmation are not recovered; no original screen was observed.
+
 Not established: any comparison with the original program's screens, audio,
 timing or save files; the retail (unpatched) layout; a Windows build of the
 port.
+
+2026-12-11 — 剧情记录普查与画面面（08.23），只读字节普查 + 真实副本门控测试；
+原程序未执行：
+
+- 设备验收（同日）把每个剧情帧记为黑底 + 对话行 + 右侧指令栏 + `DAY   %d` HUD。
+  本轮回答"黑底是不是缺失的绘制"：`schedule::ROWS` 的 263 个页键按 24 字节记录
+  走到各自的 `0x16` 边界，共 4,041 条记录（kind `0x00` 2259、`0x01` 973、
+  `0x02` 293、`0x03` 5、`0x04` 13、`0x05` 87、`0x0a` 23、`0x0b` 1、`0x0c` 35、
+  `0x0d` 1、`0x0e` 9、`0x0f` 3、`0x11` 22、`0x12` 3、`0x13` 39、`0x14` 12、
+  `0x16` 263）。同一张表见原生清单 §16。
+- 走查页（开场 `0x488a78`、简报 `0x488340`、序章 `0x488ad8`、序章尾 `0x488ec8`）
+  共 20 条记录，只有 kind `0x00`/`0x01`/`0x16`；休息画面的页 `0x488100` 有 15 条，
+  另含三记录的 kind `0x07` 选项组；两张说明页 `0x489318`/`0x489420` 共 20 条，
+  另含 marker `0x0a`/`0x10` 与命令 `0x0c`。没有走查页带 kind
+  `0x02`/`0x03`/`0x04`/`0x05`/`0x0b`/`0x0d`/`0x11`/`0x14`。
+- 剧情体 `0x36bd0`–`0x39130` 的每个 kind 分支只写脚本对象或效果对象的字，不绑定
+  `pic\*.tad`：221 个图片字面量 push 只落在 `0x416502`–`0x4167b3`（病房/病人画面）、
+  `0x43fa46`–`0x4410c8`（索引到路径的选择器）与 `0x445161`–`0x4453d7`（标题/菜单）；
+  剧情帧的合成体（`0x42d890`、`0x42db80`–`0x42ec46`、`0x42d2d0`、`0x43e510`、
+  `0x41ed90`、`0x41f210`）的调用集合里既没有图片字面量，也没有对选择器簇的调用。
+  效果臂（kind `0x11`）写的对象 `0xc4bebac` 由 `0x42d2d0` 用彩色四边形加文字绘制。
+- 每帧的清屏在 `0x425dce`/`0x425de3`，颜色字面量 `0x477780` = (0,0,0,1)。因此黑底
+  是数据而非缺失的绘制，端口不补画背景。
+- 测试：`pasture_story_scene_draws_no_picture_on_the_played_pages`
+  （`PC2A_PASTURE_GAME`/`PRISON_GAME_DIR` 门控，真实副本）钉住四个走查页的 kind
+  序列与边界、休息画面页 `0x488100` 的 15 条记录/13 步（含三记录 kind-7 选项组与
+  其 `0x088118` 运行时缓冲字 `0xc4f7140`；该字在运行时落在 `.data` BSS，端口只认
+  两个文件段，故别名到 `.trstr+0x140` 的存储串并重建，属文本解析发现，本轮不改）、
+  两张说明页的 kind 序列，并断言效果臂 `0x36fae` 已记录；
+  `pasture_story_picture_kind_fails_by_name`（合成夹具）要求 kind `0x11`、kind
+  `0x2a` 按名失败并报出 `0x36fae`/记录 RVA。
+- 仍未确立：任何原程序画面；命令与效果臂、五个场景体的行为；`0x12`/`0x13` 的消费者。

@@ -65,6 +65,7 @@ impl Tag {
     pub fn attr(&self, name: &str) -> Option<&AttributeValue> {
         self.attributes
             .iter()
+            .rev()
             .find_map(|attribute| match attribute {
                 Attribute::Named {
                     name: attr_name,
@@ -75,14 +76,18 @@ impl Tag {
     }
 
     pub fn take_attr(&mut self, name: &str) -> Option<AttributeValue> {
-        let index = self
-            .attributes
-            .iter()
-            .position(|attribute| matches!(attribute, Attribute::Named { name: attr_name, .. } if attr_name == name))?;
-        match self.attributes.remove(index) {
-            Attribute::Named { value, .. } => Some(value),
-            Attribute::Spread => None,
+        let mut taken = None;
+        let mut index = 0;
+        while index < self.attributes.len() {
+            if self.attributes[index].name() == Some(name) {
+                if let Attribute::Named { value, .. } = self.attributes.remove(index) {
+                    taken = Some(value);
+                }
+            } else {
+                index += 1;
+            }
         }
+        taken
     }
 
     pub fn literal_attr(&self, name: &str) -> Option<&str> {

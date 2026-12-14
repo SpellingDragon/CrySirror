@@ -246,7 +246,11 @@ fn srpg_js_single_interpreter_only() {
             continue;
         }
         let source = fs::read_to_string(&path).expect("source");
-        if source.contains("boa_engine") {
+        // The invariant is one interpreter *instance per session*: only the
+        // script host builds a `Context`. `draw.rs` builds native objects
+        // inside the context it is handed, so it names the crate without
+        // constructing a second interpreter.
+        if source.contains("Context::default") {
             owners.push(
                 path.file_name()
                     .expect("name")
@@ -340,3 +344,4 @@ fn srpg_js_loads_retail_store_when_gated() -> Result<()> {
     assert_eq!(report.root_members, Vec::<String>::new());
     Ok(())
 }
+

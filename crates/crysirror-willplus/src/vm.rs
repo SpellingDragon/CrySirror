@@ -6,17 +6,20 @@
 //! below is one whose effect the scripts make observable:
 //!
 //! * control: 0x01 conditional branch (operator byte: bit 7 selects a
-//!   variable, else a flag; 2 `==`, 3 `!=`; target 0 = next), 0x02/0x06 jump,
-//!   0x04 call script, 0x05 return, 0x07 jump to script, 0xFF script end;
-//! * values: 0x09 variable operator (0 `=`, 1 `-`, 2 `+`, 3 `*`; bit 7 =
-//!   operand is a variable index), 0x0B flag set, 0x0D/0x0E variable/flag
-//!   range fill (start, count, value);
+//!   variable, else a flag; `compare` lists 0-5 `>= <= == != > <`; address 0
+//!   in the else or end slot falls through), 0x02/0x06 jump, 0x04 call
+//!   script, 0x05 return, 0x07 jump to script, 0xFF script end;
+//! * values: 0x09 variable operator (bit 7 = operand is a variable index;
+//!   `arithmetic` lists 0-11 `= - + * / % & | ^ << >> neg`), 0x0B flag set,
+//!   0x0D/0x0E variable/flag range fill (start, count, value);
 //! * layers: 0x33 image, 0x34 PNA, 0x39 PNA part ids, 0x37 erase (`*` all),
-//!   0x3F stacking order (LAYER_ORDER.ws2), 0x46 set property group (0
-//!   position, 1 rotation, 2 scale, 6 colour; flag byte bits 7..4 mark
-//!   variable operands), 0x45 read a group into variables, 0x47 queue a
-//!   tween (group 0 colour, 1 position, 2 scale, 3 rotation; seconds),
-//!   0x48 start a named tween queue, 0x57 wait for a layer's tweens;
+//!   0x3F stacking order (LAYER_ORDER.ws2), 0x42 layer attributes (additive
+//!   blend, screen-fixed, snapshot-excluded), 0x46 set property group (0
+//!   position, 1 rotation, 2 scale, 6 colour, 10 clip rect, 11 source crop;
+//!   flag byte bits 7..4 mark variable operands), 0x45 read a group into
+//!   variables, 0x47 queue a tween (group 0 colour, 1 position, 2 scale, 3
+//!   rotation; seconds), 0x48 start a named tween queue, 0x57 wait for a
+//!   layer's tweens;
 //! * screen: 0x64 prepare transition, 0x66 transition rule, 0x65 run it
 //!   (duration seconds; last byte 1 waits);
 //! * text (`message`): 0x15 speaker, 0x14 message into the Lua window
@@ -25,11 +28,15 @@
 //!   0x1E BGM, 0x1F BGM stop, 0x20/0x2A volume, 0x28 sound/voice, 0x29
 //!   sound stop, 0x35/0x3A movies;
 //! * system: 0x1A/0x1C Lua calls (menus hold the script while paused),
-//!   0x1B title system screens, 0x40 screen-space layer masks, 0x56/0x5C
-//!   streak weather (inferred from its two uses).
+//!   0x1B system screens (`system_screen` lists the screen ids), 0x40
+//!   screen-space layer masks, 0x56/0x5C streak weather (operands below).
 //!
-//! 0x42 layer attributes and 0x46 groups 10/11 are recorded without a
-//! visible meaning; all other unlisted opcodes fail visibly.
+//! 0x56 weather operands: o0 effect name, o3..o6 region [x,y,w,h] (empty
+//! size = canvas), o11..o13 RGB, o15 fall speed (x1200 px/s), o16 angle in
+//! degrees from vertical (the streak slant), o17 particle count, o18 streak
+//! length (x8 px), o19 nonzero to start / zero to stop, o21 overlay layer.
+//! The same operand block carries the values the reviewed script use reads;
+//! every other field is ignored. All other unlisted opcodes fail visibly.
 use crate::program::{Instruction, Operand, Profile, Program};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::{
@@ -57,24 +64,58 @@ pub enum Source {
     Image(String),
     Pna { file: String, parts: Vec<i32> },
     /// Shared media surface of a playing movie.
-    Movie { surface: String },
-    /// 0x56 falling-streak overlay (rain), drawn from crysirror-vfx streaks.
-    Streaks { effect: String, seed: u32, count: u32, speed: f32, length: f32, start: u64 },
+    Movie {
+        surface: String,
+        #[serde(default)]
+        asset: String,
+        #[serde(default)]
+        looping: bool,
+    },
+    /// 0x56 falling-streak weather, drawn from crysirror-vfx streaks.
+    Streaks {
+        effect: String,
+        seed: u32,
+        count: u32,
+        speed: f32,
+        length: f32,
+        start: u64,
+        /// Horizontal drift per vertical pixel (o16 angle).
+        #[serde(default)]
+        slant: f32,
+        /// Streak colour (o11..o13); `None` keeps the layer colour.
+        #[serde(default)]
+        color: Option<[f32; 3]>,
+        /// Emission rect [x, y, w, h] (o3..o6); `None` is the whole canvas.
+        #[serde(default)]
+        region: Option<[f32; 4]>,
+    },
 }
+
+/// 0x42 attribute ids that drive the published layer.
+pub const ATTRIBUTE_ADDITIVE: i16 = 1;
+pub const ATTRIBUTE_SCREEN_FIXED: i16 = 2;
+pub const ATTRIBUTE_SNAPSHOT_EXCLUDED: i16 = 3;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
     pub id: u32,
     pub source: Source,
+    /// Original script-supplied resource filename (queried by 0x75/0x73).
+    #[serde(default)]
+    pub asset_name: String,
     pub position: [f32; 4],
     /// Tween-space position (tween group 1), added to `position`.
     pub offset: [f32; 4],
     /// 0x40 screen-space mask image (coverage around the layer).
     pub mask: Option<String>,
-    /// 0x42 attribute ids (recorded; see module notes).
+    /// 0x42 attribute ids (see `ATTRIBUTE_*`; unknown ids are recorded).
     pub attributes: BTreeSet<i16>,
-    /// 0x46 groups without a connected meaning (10, 11).
-    pub extra: BTreeMap<i16, [f32; 4]>,
+    /// 0x46 group 10 clip rect [x, y, w, h] in layer pixels.
+    #[serde(default)]
+    pub clip: Option<[f32; 4]>,
+    /// 0x46 group 11 source crop [x, y, w, h] in layer pixels.
+    #[serde(default)]
+    pub source_crop: Option<[f32; 4]>,
     pub rotation: [f32; 4],
     pub scale: [f32; 4],
     pub color: [f32; 4],
@@ -103,12 +144,19 @@ pub struct Tween {
     pub loops: i32,
 }
 
+fn default_quake_loops() -> i16 {
+    -1
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Quake {
     pub kind: u8,
     pub amplitude: [f32; 2],
     pub period: f32,
     pub start: u64,
+    /// Cycle count from 0x67 o[2]: `< 0` repeats until 0x68, `>= 0` stops after `loops.max(1)` cycles.
+    #[serde(default = "default_quake_loops")]
+    pub loops: i16,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -182,6 +230,8 @@ pub struct State {
     /// 0x6E layer keys (`@NAME` -> layer name).
     pub keys: BTreeMap<String, String>,
     pub quake: Option<Quake>,
+    #[serde(default)]
+    pub screen_tone: Option<i16>,
     pub movie: Option<String>,
     pub window: bool,
     pub wait: Wait,
@@ -297,12 +347,8 @@ pub struct Machine {
 pub(crate) fn string(program: &Program, operand: &Operand) -> Result<String> {
     let Operand::String(range) = operand else { bail!("WS2 string operand expected") };
     let bytes = &program.bytes()[range.clone()];
-    if let Some(tunnel) = program.tunnel() {
-        return tunnel.decode(bytes);
-    }
-    let (text, _, errors) = encoding_rs::SHIFT_JIS.decode(bytes);
-    ensure!(!errors, "WS2 string is not CP932");
-    Ok(text.into_owned())
+    crate::tunnel::decode(bytes, program.tunnel().map(Arc::as_ref))
+        .context("WS2 string")
 }
 fn float(operand: &Operand) -> Result<f32> {
     match operand {
@@ -336,6 +382,121 @@ fn ease(mode: u8, t: f32) -> f32 {
     }
 }
 
+/// 0x01 comparison operators (`op` without the variable bit): 0 `>=`, 1 `<=`,
+/// 2 `==`, 3 `!=`, 4 `>`, 5 `<`. Other encodings are an explicit error.
+pub fn compare(op: u8, current: f32, value: f32) -> Result<bool> {
+    Ok(match op & 0x7f {
+        0 => current >= value,
+        1 => current <= value,
+        2 => current == value,
+        3 => current != value,
+        4 => current > value,
+        5 => current < value,
+        other => bail!("AdvHD 0x01 comparison operator {other} is not connected"),
+    })
+}
+
+/// 0x09 variable operators (`op` without the variable bit): 0 `=`, 1 `-`,
+/// 2 `+`, 3 `*`, 4 `/`, 5 `%`, 6 `&`, 7 `|`, 8 `^`, 9 `<<`, 10 `>>`,
+/// 11 unary negation. Bitwise and shift forms convert through the variable's
+/// integer value; division/modulo by zero and shifts outside 0..=63 are
+/// explicit errors.
+pub fn arithmetic(op: u8, current: f32, operand: f32) -> Result<f32> {
+    let integer = |v: f32| v.trunc() as i64;
+    Ok(match op & 0x7f {
+        0 => operand,
+        1 => current - operand,
+        2 => current + operand,
+        3 => current * operand,
+        4 => {
+            ensure!(operand != 0., "AdvHD 0x09 division by zero");
+            current / operand
+        }
+        5 => {
+            ensure!(operand != 0., "AdvHD 0x09 modulo by zero");
+            current % operand
+        }
+        6 => (integer(current) & integer(operand)) as f32,
+        7 => (integer(current) | integer(operand)) as f32,
+        8 => (integer(current) ^ integer(operand)) as f32,
+        9 => {
+            ensure!((0..64).contains(&integer(operand)), "AdvHD 0x09 shift count {}", integer(operand));
+            integer(current).wrapping_shl(integer(operand) as u32) as f32
+        }
+        10 => {
+            ensure!((0..64).contains(&integer(operand)), "AdvHD 0x09 shift count {}", integer(operand));
+            integer(current).wrapping_shr(integer(operand) as u32) as f32
+        }
+        11 => -current,
+        other => bail!("AdvHD 0x09 operator {other} is not connected"),
+    })
+}
+
+/// 0x1B system screens. 1, 4 and 5 are the ids the reviewed scripts pass
+/// (config after CONFIG, the save and load pages after LOAD); 2/3 continue the
+/// config window's page ids and 6..9 are the adapter's other system screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SystemScreen {
+    /// 1: config, SYSTEM page.
+    Config,
+    /// 2: config, SOUND page.
+    Sound,
+    /// 3: config, TEXT page.
+    Text,
+    /// 4: save page.
+    Save,
+    /// 5: load page.
+    Load,
+    /// 6: backlog.
+    Backlog,
+    /// 7: CG/scene gallery.
+    Gallery,
+    /// 8: title.
+    Title,
+    /// 9: quit.
+    Quit,
+}
+
+pub fn system_screen(code: u8) -> Result<SystemScreen> {
+    Ok(match code {
+        0 | 1 => SystemScreen::Config,
+        2 => SystemScreen::Sound,
+        3 => SystemScreen::Text,
+        4 => SystemScreen::Save,
+        5 => SystemScreen::Load,
+        6 => SystemScreen::Backlog,
+        7 => SystemScreen::Gallery,
+        8 => SystemScreen::Title,
+        9 => SystemScreen::Quit,
+        other => bail!("AdvHD 0x1B system screen {other} is not connected"),
+    })
+}
+
+/// What a system screen opens: the config window's page, the backlog, the
+/// gallery, or the title/quit process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScreenAction {
+    OpenConfig(u8),
+    OpenBacklog,
+    OpenGallery,
+    ReturnToTitle,
+    Quit,
+}
+
+pub fn screen_action(screen: SystemScreen) -> ScreenAction {
+    match screen {
+        SystemScreen::Config => ScreenAction::OpenConfig(0),
+        SystemScreen::Sound => ScreenAction::OpenConfig(1),
+        SystemScreen::Text => ScreenAction::OpenConfig(2),
+        SystemScreen::Save => ScreenAction::OpenConfig(4),
+        SystemScreen::Load => ScreenAction::OpenConfig(5),
+        SystemScreen::Backlog => ScreenAction::OpenBacklog,
+        SystemScreen::Gallery => ScreenAction::OpenGallery,
+        SystemScreen::Title => ScreenAction::ReturnToTitle,
+        SystemScreen::Quit => ScreenAction::Quit,
+    }
+}
+
 impl Machine {
     pub fn new(client: ClientId, archives: Vec<String>, scene: &str) -> Self {
         Self {
@@ -345,7 +506,7 @@ impl Machine {
             //integral floats without a `.0` suffix, or names the scripts
             //build (`"sys_config_P" .. page .. ".pna"`) miss real files.
             system: crate::system::System { lua: crysirror_lua::Lua::with_dialect(crysirror_lua::Dialect::Lua51), ..Default::default() },
-            res: Resources { client, archives, index: BTreeMap::new(), pna: BTreeMap::new() },
+            res: Resources { client, archives, index: BTreeMap::new(), root_index: BTreeMap::new(), root_indexed: false, pna: BTreeMap::new() },
             programs: BTreeMap::new(),
             tunnel: None,
             tunnel_loaded: false,
@@ -465,12 +626,9 @@ impl Machine {
         if self.tunnel_loaded {
             return Ok(());
         }
-        self.tunnel_loaded = true;
         let storage = host.storage(self.client)?;
-        let path = VfsPath::new(Mount::Asset, "sjis_ext.bin")?;
-        if let Ok(bytes) = storage.read(&path) {
-            self.tunnel = Some(Arc::new(crate::tunnel::Tunnel::parse(&bytes)?));
-        }
+        self.tunnel = crate::tunnel::Tunnel::load(storage.as_ref())?.map(Arc::new);
+        self.tunnel_loaded = true;
         Ok(())
     }
 
@@ -532,7 +690,7 @@ impl Machine {
         })
     }
 
-    fn put_layer(&mut self, name: &str, source: Source) {
+    fn put_layer(&mut self, name: &str, source: Source, asset_name: String) {
         self.state.tweens.retain(|tween| tween.layer != name);
         self.state.queued.retain(|(layer, _), _| layer != name);
         let id = match self.state.layers.get(name) {
@@ -545,7 +703,7 @@ impl Machine {
         };
         self.state.layers.insert(
             name.to_owned(),
-            Layer { id, source, position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), extra: BTreeMap::new(), rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4] },
+            Layer { id, source, asset_name, position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), clip: None, source_crop: None, rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4] },
         );
         self.dirty = true;
     }
@@ -577,7 +735,7 @@ impl Machine {
 
     ///Publish the retained layer state.
     pub fn flush(&mut self, host: &mut dyn HostServices) -> Result<()> {
-        if !self.dirty {
+        if !self.dirty && self.state.quake.is_none() {
             return Ok(());
         }
         let shake = self.shake(host.now_ms());
@@ -587,7 +745,7 @@ impl Machine {
         let order = self.state.order.clone();
         for (name, layer) in layers {
             let root = 0x5710_0000 + layer.id * 64;
-            self.scene_layer(host, &name, &layer, &order, root, ROOT, &mut ops, &mut live)?;
+            self.scene_layer(host, &name, &layer, &order, root, ROOT, shake, &mut ops, &mut live)?;
         }
         self.flush_system(host, &mut ops, &mut live)?;
         flatten_order(&mut ops);
@@ -624,16 +782,17 @@ impl Machine {
         Ok(())
     }
 
-    ///Ops for one WS2 layer under `parent` (ids root..root+63).
+    ///Ops for one WS2 layer under `parent` (ids root..root+63). `shake` is
+    ///the screen quake offset the parent already carries.
     #[allow(clippy::too_many_arguments)]
-    fn scene_layer(&mut self, host: &mut dyn HostServices, name: &str, layer: &Layer, order: &[String], root: u32, parent: u32, ops: &mut Vec<Json>, live: &mut BTreeSet<u32>) -> Result<()> {
+    fn scene_layer(&mut self, host: &mut dyn HostServices, name: &str, layer: &Layer, order: &[String], root: u32, parent: u32, shake: [f32; 2], ops: &mut Vec<Json>, live: &mut BTreeSet<u32>) -> Result<()> {
             let mut leaves: Vec<(String, [u32; 2], [i32; 2])> = Vec::new();
             match &layer.source {
                 Source::Image(path) => {
                     let size = host.image_size(self.client, path)?;
                     leaves.push((path.clone(), size, [0, 0]));
                 }
-                Source::Movie { surface } => leaves.push((surface.clone(), [CANVAS[0] as u32, CANVAS[1] as u32], [0, 0])),
+                Source::Movie { surface, .. } => leaves.push((surface.clone(), [CANVAS[0] as u32, CANVAS[1] as u32], [0, 0])),
                 Source::Streaks { .. } => {}
                 Source::Pna { file, parts } => {
                     let pna = self.pna(host, file)?;
@@ -654,6 +813,9 @@ impl Machine {
                 Source::Pna { file, .. } => self.pna(host, file)?.0.canvas,
             };
             let [r, g, b, a] = layer.color.map(|v| (v.clamp(0., 1.) * 255.).round() as u8);
+            //0x42 screen-fixed: cancel the quake the parent rect carries.
+            let fixed = layer.attributes.contains(&ATTRIBUTE_SCREEN_FIXED);
+            let [sx, sy] = if fixed { shake } else { [0.; 2] };
             let rank = order.iter().position(|item| item.eq_ignore_ascii_case(name)).map_or(500, |n| n as i32 + 1);
             //0x40 mask: a screen-space image (white shows, black hides) in
             //the client coverage plane around this layer's draws only.
@@ -665,28 +827,53 @@ impl Machine {
                 live.insert(root + 62);
                 live.insert(root + 63);
             }
-            ops.push(json!({"op":"put","layer":{
-                "id":root,"parent":parent,"rect":[layer.position[0]+layer.offset[0],layer.position[1]+layer.offset[1],extent[0],extent[1]],
+            let mut base = json!({
+                "id":root,"parent":parent,"rect":[layer.position[0]+layer.offset[0]-sx,layer.position[1]+layer.offset[1]-sy,extent[0],extent[1]],
                 "order":[rank,1],"opacity":a,"paint":{"kind":"solid","color":[0,0,0,0]},
                 "transform":{"scale_x":layer.scale[0],"scale_y":layer.scale[1],"rotate":layer.rotation[2].to_radians(),
-                    "pivot_x":extent[0] as f32/2.,"pivot_y":extent[1] as f32/2.}}}));
+                    "pivot_x":extent[0] as f32/2.,"pivot_y":extent[1] as f32/2.}});
+            //0x42 additive: the layer's leaves compose additively.
+            if layer.attributes.contains(&ATTRIBUTE_ADDITIVE) {
+                base["blend"] = json!("add");
+            }
+            //0x46 group 10 clip: layer-local [x, y, w, h].
+            if let Some([x, y, w, h]) = layer.clip {
+                base["clip"] = json!([x, y, w, h]);
+            }
+            //0x46 group 11 source crop: layer-local [x, y, w, h].
+            if let Some([x, y, w, h]) = layer.source_crop {
+                base["source_crop"] = json!([x, y, w, h]);
+            }
+            ops.push(json!({"op":"put","layer":base}));
             live.insert(root);
-            if let Source::Streaks { seed, count, speed, length, start, .. } = &layer.source {
-                let field = crysirror_vfx::streaks::StreakField { seed: *seed, count: *count, area: CANVAS, speed: *speed, slant: 0.08, length: *length };
+            if let Source::Streaks { seed, count, speed, length, start, slant, color, region, .. } = &layer.source {
+                let [ox, oy, w, h] = region.map_or([0., 0., CANVAS[0], CANVAS[1]], |[x, y, w, h]| [x, y, w, h]);
+                let field = crysirror_vfx::streaks::StreakField { seed: *seed, count: *count, area: [w.max(1.), h.max(1.)], speed: *speed, slant: *slant, length: *length };
+                //The overlay tints with the effect colour when the script
+                //gives one; the layer colour otherwise.
+                let [r, g, b] = color.map_or([r, g, b], |c| c.map(|v| (v.clamp(0., 1.) * 255.).round() as u8));
                 let base = 0x5c00_0000 + (layer.id & 0xff) * 0x1000;
                 for (n, streak) in field.at(host.now_ms().saturating_sub(*start)).into_iter().enumerate() {
                     let id = base + n as u32;
                     let alpha = (streak.opacity * 160.) as u8;
-                    ops.push(json!({"op":"put","layer":{"id":id,"parent":root,"rect":[streak.from[0],streak.from[1],1.5,streak.to[1]-streak.from[1]],
+                    ops.push(json!({"op":"put","layer":{"id":id,"parent":root,"rect":[streak.from[0]+ox,streak.from[1]+oy,1.5,streak.to[1]-streak.from[1]],
                         "order":[n as i32,0],"transform":{"rotate":-(streak.to[0]-streak.from[0]).atan2(streak.to[1]-streak.from[1]),"pivot_x":0,"pivot_y":0},
                         "paint":{"kind":"solid","color":[r,g,b,alpha]}}}));
                     live.insert(id);
                 }
             }
+            let tone_filter = self.state.screen_tone.map(|tone| match tone {
+                21 => json!({"mono": 1.0, "color_rate": 0.35, "color": [0.44, 0.26, 0.08]}),
+                _ => json!({"mono": 0.6}),
+            });
             for (n, (path, size, offset)) in leaves.into_iter().enumerate() {
                 let id = root + 1 + n as u32;
-                ops.push(json!({"op":"put","layer":{"id":id,"parent":root,"rect":[offset[0],offset[1],size[0],size[1]],
-                    "order":[n as i32,0],"paint":{"kind":"image","asset":path,"tint":[r,g,b,255]}}}));
+                let mut leaf = json!({"id":id,"parent":root,"rect":[offset[0],offset[1],size[0],size[1]],
+                    "order":[n as i32,0],"paint":{"kind":"image","asset":path,"tint":[r,g,b,255]}});
+                if let Some(filter) = &tone_filter {
+                    leaf["filter"] = filter.clone();
+                }
+                ops.push(json!({"op":"put","layer":leaf}));
                 live.insert(id);
             }
         Ok(())
@@ -807,7 +994,12 @@ impl Machine {
                             live.insert(group);
                             let mut base = 0x5b00_0000 + (group & 0xff) * 0x10000;
                             for (name, layer) in &layers {
-                                self.scene_layer(host, name, layer, &order, base, group, ops, live)?;
+                                //0x42 snapshot-excluded layers stay out of the
+                                // thumbnail/preview composition.
+                                if layer.attributes.contains(&ATTRIBUTE_SNAPSHOT_EXCLUDED) {
+                                    continue;
+                                }
+                                self.scene_layer(host, name, layer, &order, base, group, [0.; 2], ops, live)?;
                                 base += 64;
                             }
                         }
@@ -995,12 +1187,22 @@ impl Machine {
     }
     ///Screen quake offset (0x67): damped alternating displacement.
     fn shake(&mut self, now: u64) -> [f32; 2] {
-        let Some(quake) = &self.state.quake else { return [0.; 2] };
+        let Some(quake) = self.state.quake.clone() else { return [0.; 2] };
         let elapsed = now.saturating_sub(quake.start) as f32 / 1000.;
         let period = quake.period.max(0.016);
-        let phase = (elapsed / period * 4.).floor() as i64;
+        let cycles = elapsed / period;
+        let damp = if quake.loops >= 0 {
+            let total = quake.loops.max(1) as f32;
+            if cycles >= total {
+                self.state.quake = None;
+                return [0.; 2];
+            }
+            (1. - (cycles / total).clamp(0., 1.) * 0.5).max(0.)
+        } else {
+            (1. - cycles.fract() * 0.5).max(0.)
+        };
+        let phase = (cycles * 4.).floor() as i64;
         let sign = if phase % 2 == 0 { 1. } else { -1. };
-        let damp = (1. - (elapsed / period).fract() * 0.5).max(0.);
         self.dirty = true;
         [quake.amplitude[0] * sign * damp * if quake.kind == 4 { 0. } else { 1. }, quake.amplitude[1] * -sign * damp]
     }
@@ -1165,11 +1367,54 @@ impl Machine {
         }
         Ok(())
     }
-    fn animating(&self) -> bool {
-        !self.state.tweens.is_empty() || self.state.quake.is_some() || self.state.layers.values().any(|l| matches!(l.source, Source::Streaks { .. }))
+
+    /// Re-acquire the host media stream when loading a save that captured a live movie layer.
+    pub(crate) fn restore_movie(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        let target = self
+            .state
+            .movie
+            .clone()
+            .filter(|name| matches!(self.state.layers.get(name).map(|l| &l.source), Some(Source::Movie { .. })))
+            .or_else(|| {
+                self.state
+                    .layers
+                    .iter()
+                    .find_map(|(name, layer)| matches!(layer.source, Source::Movie { .. }).then(|| name.clone()))
+            });
+        let Some(name) = target else {
+            self.state.movie = None;
+            return Ok(());
+        };
+        let (asset, looping) = match self.state.layers.get(&name).map(|l| &l.source) {
+            Some(Source::Movie { asset, looping, .. }) if !asset.is_empty() => (asset.clone(), *looping),
+            _ => {
+                self.state.layers.remove(&name);
+                self.state.movie = None;
+                return Ok(());
+            }
+        };
+        let surface = host.media_request(
+            self.client,
+            crysirror_core::service::MediaRequest::Play { id: MOVIE_MEDIA, asset: asset.clone(), looping, audio: true, gain: 1. },
+        )?;
+        if let Some(layer) = self.state.layers.get_mut(&name) {
+            layer.source = Source::Movie { surface: surface.relative().to_owned(), asset, looping };
+        }
+        self.state.movie = Some(name);
+        Ok(())
     }
 
-    pub(crate) fn execute(&mut self, host: &mut dyn HostServices, program: &Program, i: &Instruction, now: u64) -> Result<Option<VmYield>> {
+    fn animating(&self) -> bool {
+        !self.state.tweens.is_empty()
+            || self.state.quake.is_some()
+            || self.state.movie.is_some()
+            || self.state.layers.values().any(|l| matches!(l.source, Source::Streaks { .. }))
+    }
+
+    /// Execute one decoded instruction. `step` drives this over the script;
+    /// the entry is public so a caller (and the regression tests) can apply a
+    /// single decoded instruction to a machine.
+    pub fn execute(&mut self, host: &mut dyn HostServices, program: &Program, i: &Instruction, now: u64) -> Result<Option<VmYield>> {
         let o = &i.operands;
         self.state.pc = i.next;
         match i.opcode {
@@ -1183,13 +1428,7 @@ impl Machine {
                 } else {
                     f32::from(u8::from(u16::try_from(index).is_ok_and(|i| self.state.flags.contains(&i))))
                 };
-                let truth = match op & 0x7f {
-                    0 => current >= value,
-                    1 => current <= value,
-                    2 => current == value,
-                    3 => current != value,
-                    other => bail!("AdvHD 0x01 comparison operator {other} is not connected"),
-                };
+                let truth = compare(op & 0x7f, current, value)?;
                 //True falls through; false goes to the else target, or the
                 //end target when the block has no else (else target 0).
                 if !truth {
@@ -1229,13 +1468,7 @@ impl Machine {
                 let raw = float(&o[2])?;
                 let operand = if op & 0x80 != 0 { self.var(raw as i16) } else { raw };
                 let current = self.var(index);
-                let value = match op & 0x7f {
-                    0 => operand,
-                    1 => current - operand,
-                    2 => current + operand,
-                    3 => current * operand,
-                    other => bail!("AdvHD 0x09 operator {other} is not connected"),
-                };
+                let value = arithmetic(op & 0x7f, current, operand)?;
                 self.set_var(index, value)?;
             }
             0x0b => {
@@ -1265,7 +1498,7 @@ impl Machine {
             }
             0x11 => {
                 let name = string(program, &o[0])?;
-                let seconds = float(&o[2])?;
+                let seconds = float(&o[1])?;
                 self.state.timers.insert(name, now + (seconds.max(0.) * 1000.) as u64);
             }
             0x12 => {
@@ -1277,33 +1510,8 @@ impl Machine {
                     return Ok(Some(VmYield::WaitUntil(deadline)));
                 }
             }
-            0x74 => {
-                // Observed in 00_pro01 right after 0x11 starts a timer:
-                // operands are a timer label and a one-byte mode string. The
-                // native notification does not change the deadline that 0x12
-                // waits for, so consume both strings without extra state.
-                let _timer = string(program, &o[0])?;
-                let _mode = string(program, &o[1])?;
-            }
-            0x73 => {
-                //0x73 key group slot: face-image set of a layer key. In
-                //CastOff every set sits behind `if flag130` and flag130's only
-                //write is 0x0B=0, so the reachable form is the empty-group
-                //clear right before that test; the slot operand names the
-                //variable the scripts would branch on. Nothing to unload —
-                //the port has no face-set state yet — but keep it visible.
-                let key = string(program, &o[0])?;
-                let group = string(program, &o[1])?;
-                let _slot = short(&o[2])?;
-                log::info!("AdvHD 0x73 face set key={key:?} group={group:?} (no state)");
-            }
-            0x75 => {
-                //0x75 alias source: bind the first layer key to the layer the
-                //second key currently names (CastOff sets @STKEYNAME per
-                //var140, then aliases @STNAME onto it; 0x2100 unbinds both).
-                let alias = string(program, &o[0])?;
-                let source = string(program, &o[1])?;
-                alias_layer_key(&mut self.state.keys, &alias, &source);
+            0x13 => {
+                self.dirty = true;
             }
             0x14 => {
                 let id = match o[0] {
@@ -1342,9 +1550,18 @@ impl Machine {
                 let id = string(program, &o[0])?;
                 let file = string(program, &o[1])?;
                 let channel = self.channel(&id);
-                self.play(host, channel, &id, &file, false, false, short(&o[5])?)?;
+                let looping = short(&o[4])? == -1;
+                self.play(host, channel, &id, &file, looping, false, short(&o[5])?)?;
                 if id.starts_with("char") {
                     self.state.voice = Some((id.clone(), file.clone()));
+                }
+            }
+            0x2d => {
+                let id = string(program, &o[0])?;
+                let paused = byte(&o[1])? != 0;
+                let channel = self.channel(&id);
+                if self.state.channels.contains(&channel) {
+                    host.submit_audio(self.client, AudioRequest::Pause { channel, paused, fade_ms: 0. })?;
                 }
             }
             0x2e => {}
@@ -1387,6 +1604,7 @@ impl Machine {
             0x71 => {
                 self.state.quake = None;
                 self.state.rule = None;
+                self.state.screen_tone = None;
                 self.dirty = true;
             }
             0x19 => {
@@ -1396,23 +1614,35 @@ impl Machine {
                 // needed here.
             }
             0x35 => {
-                let layer = string(program, &o[0])?;
+                let layer = self.layer_name(&string(program, &o[0])?)?;
                 let file = string(program, &o[1])?;
                 self.stop_movie(host)?;
-                //Movies sit beside AdvHD.exe (OP.DAT/ED.DAT), not in an ARC.
-                let asset = match self.resolve(host, &file) {
-                    Ok(path) => path,
-                    Err(_) => VfsPath::new(Mount::Asset, &file)?.relative().to_owned(),
-                };
-                let surface = host.media_request(self.client, crysirror_core::service::MediaRequest::Play { id: MOVIE_MEDIA, asset, looping: false, audio: true, gain: 1. })?;
-                self.put_layer(&layer, Source::Movie { surface: surface.relative().to_owned() });
+                let asset = self.res.resolve_loose(host, &file)?;
+                let surface = host.media_request(self.client, crysirror_core::service::MediaRequest::Play { id: MOVIE_MEDIA, asset: asset.clone(), looping: false, audio: true, gain: 1. })?;
+                self.put_layer(&layer, Source::Movie { surface: surface.relative().to_owned(), asset, looping: false }, file);
                 self.state.movie = Some(layer);
             }
             0x3a => {
+                let target = self.layer_name(&string(program, &o[0])?)?;
+                let looping = byte(&o[1])? != 0;
                 let mode = byte(&o[2])?;
-                ensure!(matches!(mode, 1 | 2), "AdvHD 0x3A movie wait mode {mode}");
-                if self.state.movie.is_some() {
-                    //1: first viewing (flag 1016 unset) cannot be skipped.
+                ensure!(matches!(mode, 0 | 1 | 2), "AdvHD 0x3A movie wait mode {mode}");
+                let restart = match self.state.layers.get(&target).map(|l| &l.source) {
+                    Some(Source::Movie { asset, looping: current, .. }) if *current != looping && !asset.is_empty() => Some(asset.clone()),
+                    _ => None,
+                };
+                if let Some(asset) = restart {
+                    host.media_request(self.client, crysirror_core::service::MediaRequest::Stop { id: MOVIE_MEDIA })?;
+                    host.media_request(self.client, crysirror_core::service::MediaRequest::Remove { id: MOVIE_MEDIA })?;
+                    let surface = host.media_request(self.client, crysirror_core::service::MediaRequest::Play { id: MOVIE_MEDIA, asset: asset.clone(), looping, audio: true, gain: 1. })?;
+                    if let Some(layer) = self.state.layers.get_mut(&target) {
+                        layer.source = Source::Movie { surface: surface.relative().to_owned(), asset, looping };
+                    }
+                    self.state.movie = Some(target);
+                    self.dirty = true;
+                }
+                if mode != 0 && self.state.movie.is_some() {
+                    // 1: first viewing cannot be skipped; 2: click skips.
                     self.state.wait = Wait::Movie { skippable: mode == 2 };
                     return Ok(Some(VmYield::WaitUntil(now + 16)));
                 }
@@ -1426,15 +1656,32 @@ impl Machine {
                     return Ok(Some(VmYield::WaitUntil(now + 16)));
                 }
             }
-            //0x1B b: title-menu system screens -> openConfig page (b0/b1
-            //system 0, b4 save, b5 load). mainmenu reaches b0 on the CONFIG
-            //entry and b5 on the LOAD entry; b1 was the config return path
-            //seen earlier, so both open page 0.
+            //0x1B b: system screens. 0/1 open config at the SYSTEM page (after
+            //CONFIG on the title), 4/5 the save/load pages (after LOAD); the
+            //remaining ids open the config pages, backlog, gallery or the
+            //title/quit processes.
             0x1b => {
-                let raw = byte(&o[0])?;
-                let page = system_screen_page(raw)
-                    .with_context(|| format!("AdvHD 0x1B system screen {raw} is not connected"))?;
-                self.lua_call(host, "openConfig", vec![crysirror_lua::Value::Int(page), crysirror_lua::Value::Bool(false)])?;
+                let screen = system_screen(byte(&o[0])?)?;
+                match screen_action(screen) {
+                    ScreenAction::OpenConfig(page) => {
+                        self.lua_call(host, "openConfig", vec![crysirror_lua::Value::Int(i64::from(page)), crysirror_lua::Value::Bool(false)])?;
+                    }
+                    ScreenAction::OpenBacklog => {
+                        self.lua_call(host, "openMessageLog", vec![])?;
+                    }
+                    ScreenAction::OpenGallery => {
+                        self.lua_call(host, "openGalleryTitle", vec![])?;
+                    }
+                    ScreenAction::ReturnToTitle => {
+                        self.to_title(host)?;
+                        return Ok(Some(VmYield::WaitUntil(now + 16)));
+                    }
+                    ScreenAction::Quit => {
+                        self.save_global(host)?;
+                        self.state.halted = true;
+                        return Ok(Some(VmYield::Halted));
+                    }
+                }
                 self.dirty = true;
                 if self.state.is_paused() {
                     self.state.wait = Wait::System;
@@ -1455,29 +1702,52 @@ impl Machine {
                 }
             }
             0x33 => {
-                let layer = string(program, &o[0])?;
+                let layer = self.layer_name(&string(program, &o[0])?)?;
                 let file = string(program, &o[1])?;
                 let path = self.resolve(host, &file)?;
-                self.put_layer(&layer, Source::Image(path));
+                if self.state.movie.as_deref() == Some(layer.as_str()) {
+                    self.stop_movie(host)?;
+                }
+                self.put_layer(&layer, Source::Image(path), file);
             }
             0x34 => {
-                let layer = string(program, &o[0])?;
+                let layer = self.layer_name(&string(program, &o[0])?)?;
                 let file = string(program, &o[1])?;
                 self.pna(host, &file)?;
-                self.put_layer(&layer, Source::Pna { file, parts: Vec::new() });
+                if self.state.movie.as_deref() == Some(layer.as_str()) {
+                    self.stop_movie(host)?;
+                }
+                self.put_layer(&layer, Source::Pna { file: file.clone(), parts: Vec::new() }, file);
             }
             0x37 => {
-                let pattern = string(program, &o[0])?;
-                if pattern == "*" {
+                let raw = string(program, &o[0])?;
+                if raw == "*" {
+                    self.stop_movie(host)?;
                     self.state.layers.clear();
                     self.state.tweens.clear();
                     self.state.queued.clear();
                 } else {
+                    let pattern = self.layer_name(&raw).unwrap_or(raw);
+                    if self.state.movie.as_deref() == Some(pattern.as_str()) {
+                        self.stop_movie(host)?;
+                    }
                     self.state.layers.remove(&pattern);
                     self.state.tweens.retain(|tween| tween.layer != pattern);
                     self.state.queued.retain(|(layer, _), _| layer != &pattern);
                 }
                 self.dirty = true;
+            }
+            0x38 => {
+                let raw = string(program, &o[0])?;
+                let _mode = byte(&o[1])?;
+                if let Some(name) = resolve_optional_key(&self.state.keys, &raw) {
+                    if self.state.movie.as_deref() == Some(name.as_str()) {
+                        self.stop_movie(host)?;
+                    }
+                    self.state.tweens.retain(|tween| tween.layer != name);
+                    self.state.queued.retain(|(layer, _), _| layer != &name);
+                    self.dirty = true;
+                }
             }
             0x39 => {
                 let name = string(program, &o[0])?;
@@ -1490,6 +1760,14 @@ impl Machine {
                 *parts = ids;
                 self.dirty = true;
             }
+            0x3d => {
+                self.state.screen_tone = Some(short(&o[0])?);
+                self.dirty = true;
+            }
+            0x3e => {
+                self.state.screen_tone = None;
+                self.dirty = true;
+            }
             0x3f => {
                 let Some(Operand::Array(items)) = o.first() else { bail!("AdvHD 0x3F order list") };
                 self.state.order = items.iter().map(|item| string(program, item)).collect::<Result<_>>()?;
@@ -1500,10 +1778,16 @@ impl Machine {
                 let group = short(&o[1])?;
                 //Reading an absent layer yields its defaults (scenes started
                 //mid-route read layers an earlier scene created).
-                let mut layer = self.state.layers.get(&name).cloned().unwrap_or(Layer { id: 0, source: Source::Image(String::new()), position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4], extra: BTreeMap::new() });
+                let mut layer = self.state.layers.get(&name).cloned().unwrap_or(Layer { id: 0, source: Source::Image(String::new()), asset_name: String::new(), position: [0.; 4], offset: [0.; 4], mask: None, attributes: BTreeSet::new(), clip: None, source_crop: None, rotation: [0.; 4], scale: [1., 1., 1., 0.], color: [1.; 4] });
                 //Reads use tween numbering for position (the offset) and set
-                //numbering otherwise (h6 colour in the scripts).
-                let values = if group == 0 { layer.offset } else { *Self::group(&mut layer, group, false)? };
+                //numbering otherwise (h6 colour in the scripts); groups 10/11
+                //read back the 0x46 clip and source crop.
+                let values = match group {
+                    0 => layer.offset,
+                    10 => layer.clip.unwrap_or([0.; 4]),
+                    11 => layer.source_crop.unwrap_or([0.; 4]),
+                    _ => *Self::group(&mut layer, group, false)?,
+                };
                 for n in 0..4 {
                     let index = float(&o[2 + n])? as i16;
                     self.set_var(index, values[n])?;
@@ -1516,11 +1800,14 @@ impl Machine {
                 let values = self.operands4(flags, [float(&o[3])?, float(&o[4])?, float(&o[5])?, float(&o[6])?]);
                 let name = self.layer_name(&name)?;
                 let Some(layer) = self.state.layers.get_mut(&name) else { return Ok(None) };
-                if matches!(group, 10 | 11) {
-                    //Groups 10/11 have no connected visual meaning; retained.
-                    layer.extra.insert(group, values);
-                } else {
-                    *Self::group(layer, group, false)? = values;
+                //Groups 10/11 carry the two 4-value geometry properties the
+                //composed layer has besides position/rotation/scale/colour;
+                //an empty extent clears the property.
+                let rect = |v: [f32; 4]| (v[2] > 0. && v[3] > 0.).then_some(v);
+                match group {
+                    10 => layer.clip = rect(values),
+                    11 => layer.source_crop = rect(values),
+                    _ => *Self::group(layer, group, false)? = values,
                 }
                 self.dirty = true;
             }
@@ -1565,18 +1852,74 @@ impl Machine {
                 let queue = string(program, &o[1])?;
                 self.state.tweens.retain(|tween| !(tween.layer == name && tween.queue == queue));
             }
-            //0x56: named weather effect whose output is layer o[21] (the
-            //scripts tween that layer afterwards); o[17] particle count,
-            //o[15] speed and o[18] size. Drawn as falling streaks; 0x5C
-            //stops it by effect name. Inferred from the two uses only.
+            0x53 => {
+                let raw_layer = string(program, &o[0])?;
+                let raw_queue = string(program, &o[1])?;
+                if let Some(layer) = resolve_optional_key(&self.state.keys, &raw_layer) {
+                    if let Some(queue) = resolve_optional_key(&self.state.keys, &raw_queue) {
+                        if queue.is_empty() {
+                            self.state.tweens.retain(|tween| tween.layer != layer);
+                            self.state.queued.retain(|(l, _), _| l != &layer);
+                        } else {
+                            self.state.tweens.retain(|tween| !(tween.layer == layer && tween.queue == queue));
+                            self.state.queued.remove(&(layer, queue));
+                        }
+                    } else {
+                        self.state.tweens.retain(|tween| tween.layer != layer);
+                        self.state.queued.retain(|(l, _), _| l != &layer);
+                    }
+                    self.dirty = true;
+                }
+            }
+            //0x56: weather effect whose output is layer o[21] (the scripts
+            //tween that layer afterwards). The operand block carries region
+            //o3..o6, colour o11..o13, speed o15, angle o16, count o17, length
+            //o18 and an enable byte at o19; 0x5C stops it by effect name.
             0x56 => {
                 let effect = string(program, &o[0])?;
                 let layer = string(program, &o[21])?;
-                let count = float(&o[17])?.clamp(0., 4096.) as u32;
+                if byte(&o[19])? == 0 {
+                    self.state.layers.retain(|_, l| !matches!(&l.source, Source::Streaks { effect: e, .. } if *e == effect));
+                    self.dirty = true;
+                    return Ok(None);
+                }
+                let [x, y, w, h] = [float(&o[3])?, float(&o[4])?, float(&o[5])?, float(&o[6])?];
+                let color = [float(&o[11])?, float(&o[12])?, float(&o[13])?];
                 let speed = float(&o[15])?.max(0.05) * 1200.;
+                let angle = float(&o[16])?;
+                let count = float(&o[17])?.clamp(0., 4096.) as u32;
                 let length = float(&o[18])?.max(1.) * 8.;
                 let seed = effect.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193));
-                self.put_layer(&layer, Source::Streaks { effect, seed, count, speed, length, start: now });
+                //Angle from vertical becomes the streak slope; clamped so a
+                //script value in degrees cannot fold the field over itself.
+                let slant = angle.to_radians().tan().clamp(-2.5, 2.5);
+                //The colour is a normalized RGB triple; values outside 0..=1
+                //are not a colour and leave the layer colour in place.
+                let color = (color.iter().all(|c| (0. ..=1.).contains(c)) && color.iter().any(|c| *c != 0.)).then_some(color);
+                let region = (w > 0. && h > 0.).then_some([x, y, w, h]);
+                if self.state.movie.as_deref() == Some(layer.as_str()) {
+                    self.stop_movie(host)?;
+                }
+                self.put_layer(&layer, Source::Streaks { effect, seed, count, speed, length, start: now, slant, color, region }, String::new());
+            }
+            0x5b => {
+                let raw = string(program, &o[0])?;
+                let part_id = i32::from(short(&o[1])?);
+                let visible = byte(&o[2])? != 0;
+                if let Some(name) = resolve_optional_key(&self.state.keys, &raw) {
+                    if let Some(layer) = self.state.layers.get_mut(&name) {
+                        if let Source::Pna { parts, .. } = &mut layer.source {
+                            if visible {
+                                if !parts.contains(&part_id) {
+                                    parts.push(part_id);
+                                }
+                            } else {
+                                parts.retain(|id| *id != part_id);
+                            }
+                            self.dirty = true;
+                        }
+                    }
+                }
             }
             0x5c => {
                 let effect = string(program, &o[0])?;
@@ -1606,6 +1949,9 @@ impl Machine {
                 let name = string(program, &o[0])?;
                 let attribute = short(&o[1])?;
                 self.layer_mut(&name)?.attributes.insert(attribute);
+                //A known attribute changes the published layer immediately;
+                //an unknown id is recorded and changes nothing.
+                self.dirty = true;
             }
             0x32 => {
                 //Face chip of the next line: the scripts' faceRead loads
@@ -1617,12 +1963,51 @@ impl Machine {
             }
             0x67 => {
                 let kind = byte(&o[0])?;
+                let loops = short(&o[2])?;
                 ensure!(matches!(kind, 3 | 4), "AdvHD 0x67 quake kind {kind}");
-                self.state.quake = Some(Quake { kind, amplitude: [float(&o[4])?, float(&o[5])?], period: float(&o[3])?, start: now });
+                self.state.quake = Some(Quake { kind, amplitude: [float(&o[4])?, float(&o[5])?], period: float(&o[3])?, start: now, loops });
+                self.dirty = true;
             }
             0x68 => {
                 self.state.quake = None;
                 self.dirty = true;
+            }
+            0x73 => {
+                let key = string(program, &o[0])?;
+                let pattern = string(program, &o[1])?;
+                let flag = u16::try_from(short(&o[2])?).context("AdvHD 0x73 flag index")?;
+                let value = self.state.keys.get(&key).map(String::as_str).unwrap_or("");
+                let matched = if pattern.is_empty() {
+                    value.is_empty()
+                } else {
+                    value.to_ascii_uppercase().starts_with(&pattern.to_ascii_uppercase())
+                };
+                if matched {
+                    self.state.flags.insert(flag);
+                } else {
+                    self.state.flags.remove(&flag);
+                }
+            }
+            0x75 => {
+                let alias = string(program, &o[0])?;
+                let source = string(program, &o[1])?;
+                let asset = resolve_optional_key(&self.state.keys, &source)
+                    .and_then(|layer_name| self.state.layers.get(&layer_name))
+                    .map(|layer| {
+                        if !layer.asset_name.is_empty() {
+                            layer.asset_name.clone()
+                        } else if let Source::Pna { file, .. } = &layer.source {
+                            file.clone()
+                        } else {
+                            String::new()
+                        }
+                    })
+                    .unwrap_or_default();
+                if asset.is_empty() {
+                    self.state.keys.remove(&alias);
+                } else {
+                    self.state.keys.insert(alias, asset);
+                }
             }
             0x64 => {
                 //Prepare: the presented frame is the transition source.
@@ -2036,6 +2421,14 @@ fn unpremultiply_and_bleed_rgba(rgba: &mut [u8], width: u32, height: u32) {
     }
 }
 
+fn resolve_optional_key(keys: &BTreeMap<String, String>, raw: &str) -> Option<String> {
+    if raw.starts_with('@') {
+        keys.get(raw).cloned()
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
 ///`save\\name` paths address the client's Save mount; others read the
 ///game directory (Asset). Writes go to the save overlay under the same
 ///relative name: the scripts keep CWD bookkeeping (`savenmsBookMark.dat`)
@@ -2143,7 +2536,7 @@ impl Bridge<'_> {
             ("os", "remove") => {
                 let raw = text(args, 0)?;
                 let (save, path) = lua_path(&raw)?;
-                let (_, path) = if save { (save, path) } else { (true, lua_overlay_path(&raw)?) };
+                let path = if save { path } else { lua_overlay_path(&raw)? };
                 match self.services.storage(self.client)?.remove(&path) {
                     Ok(()) => vec![V::Bool(true)],
                     Err(e) => vec![V::Nil, V::str(&e.to_string())],
@@ -2215,6 +2608,8 @@ pub struct Resources {
     pub client: ClientId,
     pub archives: Vec<String>,
     index: BTreeMap<String, String>,
+    root_index: BTreeMap<String, String>,
+    root_indexed: bool,
     pna: BTreeMap<String, Arc<(Pna, Vec<u8>)>>,
 }
 impl Resources {
@@ -2236,6 +2631,27 @@ impl Resources {
             .cloned()
             .with_context(|| format!("AdvHD resource {name:?} is absent from the mounted archives"))
     }
+    /// Resolve an archive asset or a loose file beside AdvHD.exe (e.g. `EVD002_A.DAT` -> `EVD002_A.dat`).
+    pub fn resolve_loose(&mut self, host: &mut dyn HostServices, name: &str) -> Result<String> {
+        if let Ok(path) = self.resolve(host, name) {
+            return Ok(path);
+        }
+        if !self.root_indexed {
+            self.root_indexed = true;
+            if let Ok(storage) = host.storage(self.client) {
+                if let Ok(entries) = storage.list(Mount::Asset, "") {
+                    for entry in entries {
+                        self.root_index.entry(entry.to_ascii_lowercase()).or_insert(entry);
+                    }
+                }
+            }
+        }
+        let folded = name.replace('\\', "/").to_ascii_lowercase();
+        if let Some(matched) = self.root_index.get(&folded) {
+            return Ok(VfsPath::new(Mount::Asset, matched)?.relative().to_owned());
+        }
+        Ok(VfsPath::new(Mount::Asset, name)?.relative().to_owned())
+    }
     pub fn pna(&mut self, host: &mut dyn HostServices, file: &str) -> Result<Arc<(Pna, Vec<u8>)>> {
         if let Some(pna) = self.pna.get(file) {
             return Ok(pna.clone());
@@ -2249,7 +2665,7 @@ impl Resources {
 }
 
 ///`{base:reading}` ruby: plain text and (first, end, reading) spans over
-///the plain text's non-newline characters.
+///the plain text's non-control characters.
 pub(crate) fn ruby_spans(text: &str) -> (String, Vec<(usize, usize, String)>) {
     let mut plain = String::new();
     let mut spans = Vec::new();
@@ -2261,10 +2677,10 @@ pub(crate) fn ruby_spans(text: &str) -> (String, Vec<(usize, usize, String)>) {
         let Some((base, reading)) = inner.split_once(':') else { break };
         let before = &rest[..open];
         plain.push_str(before);
-        count += before.chars().filter(|c| *c != '\n').count();
+        count += before.chars().filter(|c| !c.is_control()).count();
         let first = count;
         plain.push_str(base);
-        count += base.chars().filter(|c| *c != '\n').count();
+        count += base.chars().filter(|c| !c.is_control()).count();
         spans.push((first, count, reading.trim().to_owned()));
         rest = &rest[close + 1..];
     }
@@ -2280,14 +2696,20 @@ pub(crate) fn with_ruby(glyphs: Vec<Json>, spans: &[(usize, usize, String)], siz
     for (n, glyph) in glyphs.iter().enumerate() {
         out.push(glyph.clone());
         for (first, end, reading) in spans.iter().filter(|s| s.1 == n + 1 && s.0 < s.1) {
-            let base = &glyphs[*first..(*end).min(glyphs.len())];
+            let chars: Vec<char> = reading.chars().filter(|c| !c.is_control()).collect();
+            let first = (*first).min(glyphs.len());
+            let end = (*end).min(glyphs.len());
+            if first >= end || chars.is_empty() {
+                continue;
+            }
+            let base = &glyphs[first..end];
             let left = base.first().and_then(|g| g["baseline"][0].as_f64()).unwrap_or(0.);
             let right = base.last().and_then(|g| g["baseline"][0].as_f64()).unwrap_or(left) + size;
             let y = base.first().and_then(|g| g["baseline"][1].as_f64()).unwrap_or(0.) - size;
-            let count = reading.chars().count() as f64;
+            let count = chars.len() as f64;
             let pitch = ((right - left) / count.max(1.)).min(small * 1.5);
             let start = left + ((right - left) - pitch * count) / 2.;
-            for (k, c) in reading.chars().enumerate() {
+            for (k, c) in chars.into_iter().enumerate() {
                 out.push(json!({"character":c.to_string(),"baseline":[start + pitch * k as f64 + (pitch - small) / 2., y + small / 8.],"size":small}));
             }
         }
@@ -2346,7 +2768,11 @@ pub(crate) fn layout_glyphs(text: &str, width: f64, size: f64, line_margin: f64,
         indent_pairs: vec![['「', '」'], ['『', '』'], ['（', '）']],
         cell_widths: Vec::new(),
     };
-    let layout = layout_cells(text, &options, &mut CellCursor::at_start())?;
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(*c, '\r' | '\n' | '\u{7}'))
+        .collect();
+    let layout = layout_cells(&clean, &options, &mut CellCursor::at_start())?;
     let mut rows: BTreeMap<i32, i32> = BTreeMap::new();
     for glyph in &layout.glyphs {
         let half = glyph.character.is_ascii() || ('\u{ff61}'..='\u{ff9f}').contains(&glyph.character);
@@ -2422,59 +2848,20 @@ pub(crate) fn sound_channel(name: &str) -> u32 {
     16 + hash % 4000
 }
 
-///openConfig page a 0x1B value selects (b0/b1 system, b4 save, b5 load).
-fn system_screen_page(value: u8) -> Option<i64> {
-    match value {
-        0 | 1 => Some(0),
-        n @ (4 | 5) => Some(i64::from(n)),
-        _ => None,
-    }
-}
-
-///Bind ``alias`` to the layer ``source`` currently names (WS2 0x75). An
-///unbound or empty source clears the alias, mirroring the 0x6E empty form.
-fn alias_layer_key(keys: &mut BTreeMap<String, String>, alias: &str, source: &str) {
-    match keys.get(source).cloned() {
-        Some(target) if !target.is_empty() => {
-            keys.insert(alias.to_owned(), target);
-        }
-        _ => {
-            keys.remove(alias);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn system_screen_values_map_to_openconfig_pages() {
-        // mainmenu: b0 CONFIG entry, b5 LOAD entry; b1 was the earlier config
-        // return path, b4 the save page.
-        assert_eq!(system_screen_page(0), Some(0));
-        assert_eq!(system_screen_page(1), Some(0));
-        assert_eq!(system_screen_page(4), Some(4));
-        assert_eq!(system_screen_page(5), Some(5));
-        assert_eq!(system_screen_page(2), None);
-        assert_eq!(system_screen_page(0xff), None);
+        assert_eq!(screen_action(system_screen(0).unwrap()), ScreenAction::OpenConfig(0));
+        assert_eq!(screen_action(system_screen(1).unwrap()), ScreenAction::OpenConfig(0));
+        assert_eq!(screen_action(system_screen(4).unwrap()), ScreenAction::OpenConfig(4));
+        assert_eq!(screen_action(system_screen(5).unwrap()), ScreenAction::OpenConfig(5));
+        assert_eq!(screen_action(system_screen(2).unwrap()), ScreenAction::OpenConfig(1));
+        assert!(system_screen(0xff).is_err());
     }
 
-    #[test]
-    fn alias_layer_key_follows_the_source_binding() {
-        use std::collections::BTreeMap;
-        let mut keys = BTreeMap::new();
-        keys.insert("@STKEYNAME".to_owned(), "bg02".to_owned());
-        alias_layer_key(&mut keys, "@STNAME", "@STKEYNAME");
-        assert_eq!(keys.get("@STNAME").map(String::as_str), Some("bg02"));
-        // An unbound source clears the alias, mirroring the 0x6E empty form.
-        alias_layer_key(&mut keys, "@STNAME", "@MISSING");
-        assert!(!keys.contains_key("@STNAME"));
-        keys.insert("@STNAME".to_owned(), "stale".to_owned());
-        keys.insert("@STKEYNAME".to_owned(), String::new());
-        alias_layer_key(&mut keys, "@STNAME", "@STKEYNAME");
-        assert!(!keys.contains_key("@STNAME"));
-    }
     #[test]
     fn ruby_spans_index_plain_characters() {
         let (plain, spans) = ruby_spans("{表示:ひょうじ}の\n{漢字:かんじ}");
@@ -2779,7 +3166,7 @@ end
     #[test]
     fn put_layer_clears_running_tweens_of_replaced_layer() {
         let mut vm = Machine::new(ClientId(1), vec![], "START");
-        vm.put_layer("bg01", Source::Image("bg_wide.png".into()));
+        vm.put_layer("bg01", Source::Image("bg_wide.png".into()), "bg_wide.png".into());
         vm.state.tweens.push(Tween {
             layer: "bg01".into(),
             queue: "effect01".into(),
@@ -2792,7 +3179,7 @@ end
         vm.tick_tweens(5_000).unwrap();
         assert!(vm.state.layers["bg01"].offset[0] < -100.);
 
-        vm.put_layer("bg01", Source::Image("bg_std.png".into()));
+        vm.put_layer("bg01", Source::Image("bg_std.png".into()), "bg_std.png".into());
         vm.tick_tweens(10_000).unwrap();
         assert_eq!(vm.state.layers["bg01"].offset, [0.; 4], "replacing a layer must not inherit the old layer's running tween");
         assert!(vm.state.tweens.is_empty());
@@ -2824,5 +3211,85 @@ end
         vm.lua_call(&mut host, "openBackLog", vec![]).unwrap();
         let count = vm.lua_call(&mut host, "getDrawCount", vec![]).unwrap();
         assert_eq!(count.first().and_then(|v| v.as_i64()), Some(1));
+    }
+
+    #[test]
+    fn pause_0x2d_toggles_active_channel() {
+        struct AudioHost(Vec<AudioRequest>);
+        impl crysirror_core::service::FileSystem for AudioHost {
+            fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+                Err(crysirror_core::Error::Unsupported("read"))
+            }
+            fn write_atomic(&mut self, _: ClientId, _: &VfsPath, _: &[u8]) -> crysirror_core::Result<()> {
+                Err(crysirror_core::Error::Unsupported("write"))
+            }
+        }
+        impl HostServices for AudioHost {
+            fn submit(&mut self, _: ClientId, _: &[crysirror_core::state::Command]) -> crysirror_core::Result<()> {
+                Ok(())
+            }
+            fn now_ms(&self) -> u64 {
+                0
+            }
+            fn submit_audio(&mut self, _: ClientId, req: AudioRequest) -> crysirror_core::Result<()> {
+                self.0.push(req);
+                Ok(())
+            }
+        }
+        let mut host = AudioHost(Vec::new());
+        let mut m = Machine::new(ClientId(1), Vec::new(), "TEST");
+        let ch = sound_channel("bgvyuu");
+        m.state.channels.insert(ch);
+        let mut bytes = Vec::new();
+        bytes.push(0x2d);
+        bytes.extend_from_slice(b"bgvyuu\0");
+        bytes.push(1);
+        bytes.push(0x2d);
+        bytes.extend_from_slice(b"bgvyuu\0");
+        bytes.push(0);
+        bytes.push(0xff);
+        bytes.extend_from_slice(&[0; 8]);
+        let program = Program::parse(Profile::V3, Arc::from(bytes), || Ok(())).unwrap();
+        m.execute(&mut host, &program, &program.instructions()[0], 0).unwrap();
+        m.execute(&mut host, &program, &program.instructions()[1], 16).unwrap();
+        assert!(matches!(
+            host.0.as_slice(),
+            [
+                AudioRequest::Pause { channel: c1, paused: true, .. },
+                AudioRequest::Pause { channel: c2, paused: false, .. }
+            ] if *c1 == ch && *c2 == ch
+        ));
+    }
+    #[test]
+    fn control_chars_are_filtered_in_layout_glyphs_and_with_ruby() {
+        let (plain, spans) = ruby_spans("\u{0008}{AB:\u{0008}cd}E\n{FG:\u{0008}}");
+        assert_eq!(spans, vec![
+            (0, 2, "\u{0008}cd".to_owned()),
+            (3, 5, "\u{0008}".to_owned()),
+        ]);
+        let glyphs = layout_glyphs(&plain, 400., 24., 0., 0).unwrap();
+        let base_chars: Vec<&str> = glyphs
+            .iter()
+            .filter_map(|g| g["character"].as_str())
+            .collect();
+        assert_eq!(base_chars, vec!["A", "B", "E", "F", "G"]);
+        let with = with_ruby(glyphs, &spans, 24.);
+        let out_chars: Vec<&str> = with
+            .iter()
+            .filter_map(|g| g["character"].as_str())
+            .collect();
+        assert_eq!(out_chars, vec!["A", "B", "c", "d", "E", "F", "G"]);
+        assert!(
+            out_chars
+                .iter()
+                .all(|s| s.chars().all(|c| !c.is_control()))
+        );
+        assert!(layout_glyphs("\u{0008}", 400., 24., 0., 0).unwrap().is_empty());
+        let line_only = layout_glyphs("\u{0008}\u{0000}\u{0007}X\r\n", 400., 24., 0., 0).unwrap();
+        let line_chars: Vec<&str> = line_only
+            .iter()
+            .filter_map(|g| g["character"].as_str())
+            .collect();
+        assert_eq!(line_chars, vec!["X"]);
     }
 }

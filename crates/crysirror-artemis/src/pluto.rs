@@ -26,26 +26,46 @@
 //! kind 3 := f64                             -- number
 //! kind 4 := u32 len, len bytes              -- string
 //! kind 5 := u32 0, meta:value, (key:value, value:value)*, nil
+//!         | u32 1, proxy:value                -- `__persist` result
 //! ```
 //!
 //! `index` is a per-stream counter in serialization order, starting at 1 and
 //! allotted to every object (boolean, number, string, table) when it is first
 //! written; `0x640950-0x640981` bumps and writes it, `0x641250` records the
-//! reverse mapping when reading. The first table word is the body marker that
-//! `0x63fc10` writes: `0` means "definition follows", a non-zero marker is the
-//! duplicate/reference form. A table's metatable is persisted as a value before
-//! its pairs (`0x63ffad-0x64001a`), and the pair list ends with a nil value,
-//! which is what the reader loop `0x641490-0x6414c3` stops on.
+//! reverse mapping when reading. Every table is written as a full definition:
+//! the writer has no reference form, so a table the persisted graph reaches
+//! twice is written twice (two indices, two definitions) and unpersists as two
+//! distinct tables. A table's metatable is persisted as a value before its
+//! pairs (`0x63ffad-0x64001a`), and the pair list ends with a nil value, which
+//! is what the reader loop `0x641490-0x6414c3` stops on.
 //!
-//! Not recovered, and therefore a named failure instead of a guessed encoding:
-//! the reference/duplicate form (a non-zero table marker, an out-of-order or
-//! repeated object index), functions (the native `Attempt to persist a C
-//! function` / `__persist` paths at `0x63fc10`), userdata and threads (`Can't
-//! persist currently running thread`, string VA `0x80206c`). None of these
-//! occur in the shipped `savedata/` samples; see `SATD-artemis-pluto`.
+//! The first table word is a body marker. `0` means "definition follows" and
+//! is what the writer emits for an ordinary table (`0x63fe0a`). A non-zero
+//! marker is the `__persist` proxy form, not a duplicate reference: when a
+//! value's metatable carries `__persist`, `0x63ff1e` writes marker `1` and
+//! then the value the metamethod returned, and the reader (`0x641381`) reads
+//! that value and calls it (`0x62b730`) with one argument to rebuild the
+//! object. The shared Lua host has no `__persist` metatables and this module
+//! has no Lua call surface inside a wire decode, so that form fails by name
+//! instead of being guessed.
+//!
+//! A cyclic table has no encoding at all: the native writer would recurse
+//! through the graph until the stack ends. [`to_wire`] refuses a table already
+//! on its own encoding path, by name, instead of overflowing the stack.
+//!
+//! Functions, userdata and threads stay named refusals: the native paths are
+//! `Attempt to persist a C function` (bytecode/`__persist`), `Type not
+//! literally persistable by default` and `Can't persist currently running
+//! thread` (string VA `0x80206c`). None occurs in the shipped `savedata/`
+//! samples, and no Lua-side representation of them can be rebuilt from bytes
+//! this module is able to write.
 //!
 //! Integer 0 is written the way the native writer writes it, `u32 0, u32 0`,
 //! which the reader also takes as nil: the format cannot carry integer zero.
+//! The remaining integer head is a **signed** 32-bit field: every recovered
+//! sample carries positives, but the reader sign-extends (`payload as i32`), so
+//! [`encode`] refuses a value outside `i32` instead of writing bits a native
+//! read would turn into another number.
 
 use anyhow::{Result, bail, ensure};
 use crysirror_lua::{Lua, TableRef, Value};
@@ -177,16 +197,16 @@ impl<'a> Reader<'a> {
         ensure!(
             head == NEW_OBJECT,
             "pluto: value tag {head} at byte {start} is neither 0 (nil/integer) nor 1 \
-             (new object); the duplicate/reference encoding is not recovered, so this \
-             value fails instead of being guessed"
+             (new object); the writer always starts an object with 1, so this tag is \
+             malformed"
         );
         let index = self.u32()?;
         self.objects += 1;
         ensure!(
             index == self.objects,
-            "pluto: object #{index} at byte {start} is out of order (expected #{}); a \
-             repeated or back-referenced object is the duplicate/reference form, which \
-             is not recovered",
+            "pluto: object #{index} at byte {start} is out of order (the writer allots \
+             #{}); the native writer gives every object a fresh index in write order and \
+             has no reference form, so a repeated or back-referenced index is malformed",
             self.objects
         );
         let kind = self.u32()?;
@@ -217,7 +237,9 @@ impl<'a> Reader<'a> {
                 ensure!(
                     marker == TABLE_DEFINITION,
                     "pluto: table #{index} has body marker {marker}; a non-zero marker is \
-                     the duplicate/reference table form, which is not recovered"
+                     the `__persist` proxy form (the writer follows it with the value the \
+                     metamethod returned, 0x63ff1e, and the reader calls that value, \
+                     0x641381), which a pure wire decode cannot rebuild"
                 );
                 let meta = Box::new(self.value(depth + 1)?);
                 let mut pairs = Vec::new();
@@ -289,12 +311,14 @@ impl Writer {
                 self.u32(0);
             }
             WireValue::Int(number) => {
+                // The head is a signed 32-bit field: the reader sign-extends, so a
+                // value outside `i32` would come back as a different number.
                 ensure!(
-                    *number >= i64::from(i32::MIN) && *number <= i64::from(u32::MAX),
-                    "pluto: integer {number} does not fit the 32-bit wire field"
+                    *number >= i64::from(i32::MIN) && *number <= i64::from(i32::MAX),
+                    "pluto: integer {number} does not fit the signed 32-bit wire field"
                 );
                 self.u32(0);
-                self.u32(*number as u32);
+                self.u32(*number as i32 as u32);
             }
             WireValue::Bool(flag) => {
                 self.new_object(KIND_BOOLEAN)?;
@@ -343,20 +367,58 @@ pub fn encode(value: &WireValue) -> Result<Vec<u8>> {
 
 /// Copies a Lua value into the wire model.
 ///
-/// A table that is reached twice is the duplicate/reference form and fails by
-/// name; functions, userdata and threads fail with the native diagnostics they
-/// hit (`Attempt to persist a C function`, `Type not literally persistable by
-/// default`, `Can't persist currently running thread`).
+/// A table the value graph reaches twice is legal: the native writer allots a
+/// fresh object index and writes the definition again, so [`copy`] duplicates
+/// it. A table that contains itself (directly or through a child) has no
+/// encoding at all and fails by name; the native writer has no reference form
+/// and would recurse until the stack ends. Functions, userdata and threads
+/// fail with the native diagnostics they hit (`Attempt to persist a C
+/// function`, `Type not literally persistable by default`, `Can't persist
+/// currently running thread`).
 pub fn to_wire(lua: &Lua, value: &Value) -> Result<WireValue> {
-    let mut seen = BTreeSet::new();
-    WireValue::copy(lua, value, &mut seen, 0)
+    let mut path = BTreeSet::new();
+    WireValue::copy(lua, value, &mut path, 0)
 }
 
 impl WireValue {
+    /// Copies one table definition. The caller has already put `table` on the
+    /// encoding path, so a child that leads back to it is refused instead of
+    /// recursing.
+    fn copy_table(
+        lua: &Lua,
+        table: TableRef,
+        path: &mut BTreeSet<TableRef>,
+        depth: usize,
+    ) -> Result<WireValue> {
+        let (meta, pairs) = {
+            let table = lua.table(table)?;
+            let meta = table.meta;
+            let pairs: Vec<(Value, Value)> = table
+                .values()
+                .map(|(key, value)| (key, value.clone()))
+                .collect();
+            (meta, pairs)
+        };
+        let meta = match meta {
+            Some(meta) => Box::new(WireValue::copy(lua, &Value::Table(meta), path, depth + 1)?),
+            None => Box::new(WireValue::Nil),
+        };
+        let mut copied = Vec::with_capacity(pairs.len());
+        for (key, item) in pairs {
+            let key = WireValue::copy(lua, &key, path, depth + 1)?;
+            let item = WireValue::copy(lua, &item, path, depth + 1)?;
+            copied.push((key, item));
+        }
+        Ok(WireValue::Table {
+            meta,
+            pairs: copied,
+        })
+    }
+
     fn copy(
         lua: &Lua,
         value: &Value,
-        seen: &mut BTreeSet<TableRef>,
+        path: &mut BTreeSet<TableRef>,
         depth: usize,
     ) -> Result<WireValue> {
         ensure!(
@@ -371,38 +433,16 @@ impl WireValue {
             Value::Str(bytes) => WireValue::Str(bytes.to_vec()),
             Value::Table(table) => {
                 ensure!(
-                    seen.insert(*table),
-                    "pluto cannot persist table #{}: it is reached twice, which is the \
-                     duplicate/reference form; that encoding is not recovered, so the save \
-                     fails instead of writing a value the original reader cannot rebuild \
-                     (SATD-artemis-pluto)",
+                    !path.contains(table),
+                    "pluto cannot persist table #{}: it contains itself (a cycle), and the \
+                     native writer has no reference form; it would recurse until the stack \
+                     ends, so this save fails instead of overflowing (SATD-artemis-pluto)",
                     table.0
                 );
-                let (meta, pairs) = {
-                    let table = lua.table(*table)?;
-                    let meta = table.meta;
-                    let pairs: Vec<(Value, Value)> = table
-                        .values()
-                        .map(|(key, value)| (key, value.clone()))
-                        .collect();
-                    (meta, pairs)
-                };
-                let meta = match meta {
-                    Some(meta) => {
-                        Box::new(WireValue::copy(lua, &Value::Table(meta), seen, depth + 1)?)
-                    }
-                    None => Box::new(WireValue::Nil),
-                };
-                let mut copied = Vec::with_capacity(pairs.len());
-                for (key, item) in pairs {
-                    let key = WireValue::copy(lua, &key, seen, depth + 1)?;
-                    let item = WireValue::copy(lua, &item, seen, depth + 1)?;
-                    copied.push((key, item));
-                }
-                WireValue::Table {
-                    meta,
-                    pairs: copied,
-                }
+                path.insert(*table);
+                let copied = Self::copy_table(lua, *table, path, depth);
+                path.remove(table);
+                copied?
             }
             Value::Function(_) => bail!(
                 "pluto cannot persist a function: the native `__persist`/bytecode encoding \
@@ -512,4 +552,94 @@ pub fn unpersist(lua: &mut Lua, args: &[Value]) -> Result<Vec<Value>> {
     };
     let wire = decode(bytes)?;
     Ok(vec![from_wire(lua, &wire)?])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn word(out: &mut Vec<u8>, value: u32) {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    fn signed_32_bit_integers_roundtrip() {
+        for value in [-1i64, -7, i64::from(i32::MIN), i64::from(i32::MAX), 1, 65536] {
+            let bytes = encode(&WireValue::Int(value)).expect("encode");
+            assert_eq!(
+                decode(&bytes).expect("decode"),
+                WireValue::Int(value),
+                "integer {value} did not round-trip"
+            );
+        }
+    }
+
+    #[test]
+    fn integers_outside_the_signed_field_fail_by_name() {
+        for value in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+            let error = encode(&WireValue::Int(value)).expect_err("must refuse");
+            assert!(
+                error.to_string().contains("signed 32-bit"),
+                "the refusal does not name the field: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_zero_table_marker_is_named_as_the_persist_proxy() {
+        // table #1, kind 5, body marker 1 followed by the proxy value the
+        // native writer stores.
+        let mut bytes = Vec::new();
+        word(&mut bytes, 1);
+        word(&mut bytes, 1);
+        word(&mut bytes, KIND_TABLE);
+        word(&mut bytes, 1);
+        word(&mut bytes, 0);
+        word(&mut bytes, 0);
+        let error = decode(&bytes).expect_err("the proxy form has no pure decode");
+        assert!(
+            error.to_string().contains("__persist"),
+            "the refusal does not name the proxy form: {error}"
+        );
+    }
+
+    #[test]
+    fn a_repeated_object_index_is_named_malformed() {
+        // Table #1 whose first key also claims object #1.
+        let mut bytes = Vec::new();
+        word(&mut bytes, 1);
+        word(&mut bytes, 1);
+        word(&mut bytes, KIND_TABLE);
+        word(&mut bytes, 0);
+        word(&mut bytes, 0);
+        word(&mut bytes, 0);
+        word(&mut bytes, 1);
+        word(&mut bytes, 1);
+        word(&mut bytes, KIND_BOOLEAN);
+        word(&mut bytes, 1);
+        let error = decode(&bytes).expect_err("the writer allots fresh indices");
+        assert!(
+            error.to_string().contains("out of order"),
+            "the refusal does not name the index order: {error}"
+        );
+    }
+
+    #[test]
+    fn table_definitions_reproduce_their_pairs() {
+        let value = WireValue::Table {
+            meta: Box::new(WireValue::Nil),
+            pairs: vec![
+                (WireValue::Str(b"a".to_vec()), WireValue::Int(-3)),
+                (
+                    WireValue::Str(b"b".to_vec()),
+                    WireValue::Table {
+                        meta: Box::new(WireValue::Nil),
+                        pairs: vec![(WireValue::Int(1), WireValue::Bool(true))],
+                    },
+                ),
+            ],
+        };
+        let bytes = encode(&value).expect("encode");
+        assert_eq!(decode(&bytes).expect("decode"), value);
+    }
 }

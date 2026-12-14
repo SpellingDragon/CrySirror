@@ -5,6 +5,8 @@
 //! so a mount there could only use an ambient filesystem path. Keeping the
 //! stream handles client-scoped also keeps network sources working.
 use crate::pfs::{self, Pack};
+use crate::provider::PackProvider;
+use crate::snapshot;
 use crate::vm::{Boot, Machine};
 use anyhow::{bail, ensure, Result};
 use crysirror_core::{
@@ -93,6 +95,13 @@ pub struct ArtemisVm {
     /// Present once the capability streams are mounted and the boot stream is
     /// loaded; every `Open` contract surfaces through `step` errors.
     machine: Option<Machine>,
+    /// A snapshot whose envelope and payload were validated by [`restore`]
+    /// before the volumes were mounted (the runtime restores into a freshly
+    /// created adapter). The frames' pack entries are checked when the machine
+    /// mounts, before any instruction runs.
+    ///
+    /// [`restore`]: VmAdapter::restore
+    pending_restore: Option<Vec<u8>>,
     /// Last step failure, repeated in diagnostics.
     last_error: Option<String>,
 }
@@ -103,6 +112,7 @@ impl ArtemisVm {
             client,
             config,
             machine: None,
+            pending_restore: None,
             last_error: None,
         }
     }
@@ -131,7 +141,22 @@ impl ArtemisVm {
             fps: self.config.fps,
             save_path: self.config.save_path.clone(),
         };
-        self.machine = Some(Machine::boot_with(self.client, pack, boot)?);
+        let mut machine = Machine::boot_with(self.client, pack, boot)?;
+        machine.set_save_storage(storage.clone());
+        if self.pending_restore.is_none() {
+            machine.preload_profile_saves(storage.as_ref())?;
+        }
+        // The native layer tree draws pack entries where they are stored, so
+        // the pack is mounted in the client's asset namespace once: every
+        // later `lyc` references the entry by path instead of publishing a
+        // copy through `upload_encoded_image`.
+        host.mount_asset_provider(
+            self.client,
+            "",
+            Arc::new(PackProvider::new(machine.pack().clone())),
+        )
+        .map_err(|error| anyhow::anyhow!("Artemis asset provider: {error}"))?;
+        self.machine = Some(machine);
         Ok(())
     }
 
@@ -139,6 +164,14 @@ impl ArtemisVm {
         let error = format!("{error:#}");
         self.last_error = Some(error.clone());
         Error::Io(error)
+    }
+
+    /// A refusal that keeps the detailed reason in [`Self::last_error`]: the
+    /// core error variants carry `&'static str`, so the typed answer names the
+    /// operation while `diagnostics` keeps the whole cause.
+    fn refusal(&mut self, kind: &'static str, error: anyhow::Error) -> Error {
+        self.last_error = Some(format!("{kind}: {error:#}"));
+        Error::Invalid(kind)
     }
 }
 
@@ -171,6 +204,15 @@ impl VmAdapter for ArtemisVm {
             if let Err(error) = self.mount(host) {
                 return Err(self.failure(error));
             }
+            // A snapshot staged before the mount is applied here, before any
+            // instruction of the freshly booted stream runs. The mount tick
+            // still yields without executing, exactly like a plain boot.
+            if let Some(bytes) = self.pending_restore.take() {
+                let machine = self.machine.as_mut().expect("machine mounted above");
+                if let Err(error) = machine.restore_bytes(&bytes) {
+                    return Err(self.refusal("artemis snapshot restore", error));
+                }
+            }
             // Ready now; the boot stream itself starts on the next tick.
             return Ok(VmYield::BudgetExhausted);
         }
@@ -180,13 +222,101 @@ impl VmAdapter for ArtemisVm {
             Err(error) => Err(self.failure(error)),
         }
     }
-    /// No native snapshot strategy exists: `BOWG`/`BOWX` plus a Pluto payload
-    /// is registered in SATD, so this stays a visible refusal.
+    /// Serializes the adapter-owned session state: the script stack (source
+    /// and cursor per frame), the native variable store, the declarative layer
+    /// tree and the tag/flag records. No raw GPU or host handle enters the
+    /// payload.
+    ///
+    /// A snapshot is taken only at a safepoint. While an audio/font/image
+    /// worker ticket, a civil-clock query or an unapplied
+    /// `e:setScriptStack`/`e:debugSkip` request is live the machine refuses by
+    /// name; the exact cause is logged and repeated in `diagnostics`.
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
-        Err(Error::Unsupported("Artemis snapshot"))
+        let Some(machine) = &self.machine else {
+            return Err(Error::Unsupported(
+                "Artemis snapshot before boot: the volumes are mounted on the first step, so \
+                 the session has no state to capture yet",
+            ));
+        };
+        machine.snapshot_bytes().map_err(|error| {
+            log::debug!(
+                target: "crysirror_artemis",
+                "snapshot refused: {error:#}"
+            );
+            Error::Unsupported(
+                "Artemis snapshot: the machine is not at a safepoint (a worker ticket or an \
+                 unapplied host request is live); the reason is in diagnostics and the log",
+            )
+        })
     }
-    fn restore(&mut self, _bytes: &[u8]) -> crysirror_core::Result<()> {
-        Err(Error::Unsupported("Artemis restore"))
+
+    /// Validates the whole snapshot and then replaces the live session state in
+    /// one commit.
+    ///
+    /// A truncated payload, a foreign magic, a wrong schema, a missing script
+    /// entry, an out-of-range cursor or a malformed binding state all fail
+    /// before the first assignment, so the running session keeps its variables,
+    /// layers and cursors unchanged. When the machine is not mounted yet (the
+    /// runtime restores into a freshly created adapter), the validated bytes
+    /// are staged and applied by the mount tick before any instruction runs.
+    fn restore(&mut self, bytes: &[u8]) -> crysirror_core::Result<()> {
+        let session = match snapshot::decode(bytes) {
+            Ok(session) => session,
+            Err(error) => return Err(self.refusal("artemis snapshot restore", error)),
+        };
+        match self.machine.as_mut() {
+            Some(machine) => match machine.restore_session(session) {
+                Ok(()) => Ok(()),
+                Err(error) => Err(self.refusal("artemis snapshot restore", error)),
+            },
+            None => {
+                self.pending_restore = Some(bytes.to_vec());
+                Ok(())
+            }
+        }
+    }
+
+    /// No generated asset exists after a restore: every layer names a pack
+    /// entry and the mount publishes the pack once as the client asset
+    /// provider, which the mount tick after a staged restore repeats. Nothing
+    /// is uploaded, so there is nothing to rebuild at the restricted host.
+    fn restore_resources(&mut self, _host: &mut dyn HostServices) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+
+    /// Exports the native named slot container (`BOWS`) of the data store.
+    ///
+    /// The native manager writes three files; `saveg.dat`/`system.dat` are
+    /// profile stores it refreshes on every save, so the per-slot original file
+    /// is the `BOWS` container alone. The bytes parse back through
+    /// [`crate::save::parse`] to the same records.
+    fn export_original_save(&mut self) -> crysirror_core::Result<Vec<u8>> {
+        let Some(machine) = self.machine.as_mut() else {
+            return Err(Error::Unsupported(
+                "Artemis original save export before boot: there is no variable store yet",
+            ));
+        };
+        machine
+            .export_slot_container()
+            .map_err(|error| Error::Io(format!("Artemis original save export: {error:#}")))
+    }
+
+    /// Imports one native container (`BOWS`, `BOWG` or `BOWX`) after parsing
+    /// and validating it in full; a corrupt payload leaves the live variable
+    /// store untouched, which is what makes the import transactional.
+    fn import_original_save(&mut self, bytes: &[u8]) -> crysirror_core::Result<()> {
+        let Some(machine) = self.machine.as_mut() else {
+            return Err(Error::Unsupported(
+                "Artemis original save import before boot: there is no variable store yet",
+            ));
+        };
+        machine
+            .import_container(bytes)
+            .map_err(|error| Error::Io(format!("Artemis original save import: {error:#}")))
+    }
+
+    fn original_save_import_is_transactional(&self) -> bool {
+        true
     }
     fn diagnostics(&self) -> Vec<u8> {
         let mut report = match &self.machine {
@@ -207,6 +337,8 @@ impl VmAdapter for ArtemisVm {
                 "volumes": self.config.volumes,
             }),
         };
+        report["snapshot_schema"] = serde_json::Value::from(self.snapshot_schema());
+        report["restore_staged"] = serde_json::Value::Bool(self.pending_restore.is_some());
         if let Some(error) = &self.last_error {
             report["error"] = serde_json::Value::String(error.clone());
         }

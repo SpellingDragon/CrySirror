@@ -396,7 +396,10 @@ fn is_ideograph(unit: u16) -> bool {
 }
 
 /// The character repertoire the census accepts inside one segment.
-fn is_text_unit(unit: u16) -> bool {
+///
+/// Shared with [`crate::story`], which reads speaker and option-label
+/// pointers in place with the same predicate (design 08.18a).
+pub(crate) fn is_text_unit(unit: u16) -> bool {
     is_kana(unit)
         || is_ideograph(unit)
         || (0x3000..=0x303f).contains(&unit)
@@ -404,7 +407,11 @@ fn is_text_unit(unit: u16) -> bool {
         || (0x20..=0x7e).contains(&unit)
         || matches!(
             unit,
-            0x2015
+            // 0x2014 occurs twice in the retail Briefing page text run
+            // (record 0x883a0 -> pointer 0x4586cc); the 0x2015-only set
+            // refused that page by name.
+            0x2014
+                | 0x2015
                 | 0x2018
                 | 0x2019
                 | 0x201c
@@ -518,7 +525,12 @@ impl PeImage {
         ))
     }
 
-    fn read_u32(&self, exe_bytes: &[u8], rva: u32) -> Option<u32> {
+    /// The image base every `.data`/`.rdata` pointer word is stored against.
+    pub(crate) fn image_base(&self) -> u32 {
+        self.image_base
+    }
+
+    pub(crate) fn read_u32(&self, exe_bytes: &[u8], rva: u32) -> Option<u32> {
         let section = self.sections.iter().find(|section| {
             rva >= section.virtual_address
                 && ((rva - section.virtual_address) as usize)

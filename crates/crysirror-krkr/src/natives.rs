@@ -3700,6 +3700,7 @@ fn layer_draw_text(rt: &mut Rt, t: Option<ObjectHandle>, a: Vec<Variant>) -> Res
             "shared glyph blur radius 0..=64",
         ));
     }
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
     if text.is_empty() || opa <= 0 {
         return Ok(Variant::Void);
     }

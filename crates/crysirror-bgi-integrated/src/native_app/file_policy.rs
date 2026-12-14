@@ -1825,12 +1825,12 @@ mod tests {
     fn scoped_policy_is_restored_on_unwind() {
         let (base, p) = roots("scope");
         assert!(!restricted());
-        let _ = std::panic::catch_unwind(|| {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scope(&p, || {
                 assert!(restricted());
                 panic!("injected")
             })
-        });
+        }));
         assert!(!restricted());
         std::fs::remove_dir_all(base).unwrap();
     }

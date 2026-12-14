@@ -2,8 +2,13 @@
 
 pub mod adapter;
 pub mod bindings;
+pub mod expr;
 pub mod host_map;
 pub mod pfs;
 pub mod pluto;
+pub mod provider;
+pub mod save;
 pub mod script;
+mod snapshot;
+pub mod video;
 pub mod vm;

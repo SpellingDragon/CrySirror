@@ -4,8 +4,9 @@
 //! engine library beside its 19 archives — and it does not collide with another
 //! adapter's marker. Nothing is executed: `AGS.dll` is only *named*, and the
 //! archives are opened by the adapter at boot through the shared `aoi/vfs`
-//! reader. The boot script is the native one (`0x422d72` opens
-//! `pro.box/pro00.txt`), so detection does not guess an entry.
+//! reader. The configured script is the native `GameStart` payload
+//! (`0x422d72` opens `pro.box/pro00.txt`); the adapter parks it until the
+//! title menu dispatches `GameStart`, so detection does not guess an entry.
 use super::*;
 
 pub(super) fn detect(dir: &SourcePath, names: &[String], name: &str) -> Result<Option<Plan>> {

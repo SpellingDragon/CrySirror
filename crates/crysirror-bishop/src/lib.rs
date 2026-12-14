@@ -2,10 +2,15 @@
 
 pub mod adapter;
 pub mod archive;
+pub mod audio;
 pub mod bootstrap;
+pub mod config;
+pub mod entry;
 pub mod image;
 pub mod layout;
 pub mod save;
 pub mod script;
 pub mod system;
+pub mod title_scene;
+pub mod units;
 pub mod vm;

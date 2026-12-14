@@ -9,22 +9,6 @@ use std::{
         Arc, Mutex, OnceLock,
     },
 };
-/// Android has no stderr; route Rust engine diagnostics to logcat once.
-#[cfg(target_os = "android")]
-fn init_logging() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        android_logger::init_once(
-            android_logger::Config::default()
-                .with_max_level(log::LevelFilter::Info)
-                .with_tag("crysirror"),
-        );
-    });
-}
-#[cfg(not(target_os = "android"))]
-fn init_logging() {}
-
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static SESSIONS: OnceLock<Mutex<BTreeMap<u64, Arc<Session>>>> = OnceLock::new();
 fn sessions() -> &'static Mutex<BTreeMap<u64, Arc<Session>>> {
@@ -61,9 +45,10 @@ fn session(id: u64) -> anyhow::Result<Arc<Session>> {
 fn insert_session(
     options: Options,
     size: [u32; 2],
+    fullscreen: Option<bool>,
     factory: embedded::SurfaceFactory,
 ) -> anyhow::Result<serde_json::Value> {
-    let session = Session::start(options, size, factory)?;
+    let session = Session::start(options, size, fullscreen, factory)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     sessions().lock().unwrap().insert(id, Arc::new(session));
     Ok(serde_json::json!({"session":id,"surface_generation":1}))
@@ -105,13 +90,13 @@ pub unsafe extern "C" fn crysirror_start(
     height: u32,
 ) -> *mut c_char {
     guarded(|| {
-        init_logging();
         let options: Options = serde_json::from_str(unsafe { read(request)? })?;
         anyhow::ensure!(!view.is_null(), "native surface is null");
         let address = view as usize;
         insert_session(
             options,
             [width, height],
+            None,
             Box::new(move |instance| native_surface(instance, address)),
         )
     })
@@ -158,6 +143,12 @@ pub unsafe extern "C" fn crysirror_command(id: u64, request: *const c_char) -> *
                 q["down"].as_u64().unwrap_or(0),
             ),
             "pause" => s.pause(q["paused"].as_bool().unwrap_or(true)),
+            "fullscreen" => {
+                let Some(fullscreen) = q.get("fullscreen").and_then(|v| v.as_bool()) else {
+                    anyhow::bail!("fullscreen command needs a boolean payload");
+                };
+                s.set_fullscreen(fullscreen)
+            }
             "close" => s.request_close(),
             _ => anyhow::bail!("unknown native host command"),
         }
@@ -180,3 +171,42 @@ pub unsafe extern "C" fn crysirror_string_free(ptr: *mut c_char) {
 }
 #[cfg(target_os = "android")]
 mod android;
+
+#[cfg(test)]
+mod tests {
+    use crysirror_player::embedded;
+
+    fn status(translation: Option<crysirror_runtime::translation::Status>) -> embedded::Status {
+        embedded::Status {
+            phase: "running",
+            message: String::new(),
+            frames: 9,
+            attached: true,
+            surface_generation: 1,
+            translation,
+        }
+    }
+
+    /// `op=status` returns `serde_json::to_value(session.status())`, so the
+    /// translation counters ride that payload additively: no mounted table
+    /// keeps the key present and null, a mounted one carries the counters
+    /// under the runtime's names.
+    #[test]
+    fn status_json_carries_translation_additively() {
+        let mounted = serde_json::to_value(status(Some(
+            crysirror_runtime::translation::Status {
+                matched: 3,
+                missed: 5,
+                missing_glyphs: 2,
+            },
+        )))
+        .unwrap();
+        assert_eq!(mounted["translation"]["matched"], 3);
+        assert_eq!(mounted["translation"]["missed"], 5);
+        assert_eq!(mounted["translation"]["missing_glyphs"], 2);
+        let absent = serde_json::to_value(status(None)).unwrap();
+        assert!(absent["translation"].is_null());
+        assert_eq!(absent["phase"], "running");
+        assert_eq!(absent["surface_generation"], 1);
+    }
+}

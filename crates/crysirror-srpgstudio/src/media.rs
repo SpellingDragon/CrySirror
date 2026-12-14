@@ -1,29 +1,26 @@
 // SPDX-License-Identifier: MPL-2.0
 //! Pool payload classification and routing into the shared media services.
 //!
-//! `runtime.rts` divisions carry no per-resource type tag: neither the loader
-//! path (`game.exe` `0x492F20`, `0x492A40`, `0x492BF3`) nor the bytes hold one,
-//! so a division is labelled by its own leading signature and handed to the
-//! shared services. Pictures go to `crysirror-image`, Ogg streams to
-//! `crysirror-audio`; this crate holds no codec of its own.
+//! `runtime.rts` divisions and `data.dts` audio bulk records carry no per-resource
+//! type tag: neither the loader path (`game.exe` `0x492F20`, `0x492A40`,
+//! `0x492BF3`) nor the bytes hold one, so a payload is labelled by its own leading
+//! signature and handed to the shared services. Pictures go to `crysirror-image`,
+//! audio streams (Ogg, MP3, WAV) to `crysirror-audio`; this crate holds no codec
+//! of its own.
 
 use anyhow::{Result, anyhow, bail};
 use crysirror_audio::decoder::{self, AudioSource};
 use crysirror_image::{DecoderRegistry, ImageSurface};
 use std::sync::Arc;
 
-/// Self-admitted technical-debt id for the MPEG audio gap (ADR 0105). The gap
-/// is in the shared audio service, not in this adapter: an MP3 division can be
-/// addressed and copied, but no shared decoder accepts it yet.
-pub const MP3_SATD: &str = "SATD-srpgstudio-mp3-pool";
-
-/// Payload class of one pool division, taken from its leading bytes.
+/// Payload class of one media division, taken from its leading bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MediaKind {
     Png,
     Jpeg,
     Ogg,
     Mp3,
+    Wav,
 }
 
 impl MediaKind {
@@ -39,6 +36,9 @@ impl MediaKind {
         if bytes.starts_with(b"OggS") {
             return Some(MediaKind::Ogg);
         }
+        if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+            return Some(MediaKind::Wav);
+        }
         if bytes.starts_with(b"ID3")
             || (bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0)
         {
@@ -53,6 +53,17 @@ impl MediaKind {
             MediaKind::Jpeg => "jpeg",
             MediaKind::Ogg => "ogg",
             MediaKind::Mp3 => "mp3",
+            MediaKind::Wav => "wav",
+        }
+    }
+
+    /// Suffix that steers the shared audio decoder to the matching format.
+    pub fn audio_suffix(self) -> Option<&'static str> {
+        match self {
+            MediaKind::Ogg => Some("ogg"),
+            MediaKind::Mp3 => Some("mp3"),
+            MediaKind::Wav => Some("wav"),
+            _ => None,
         }
     }
 
@@ -85,18 +96,16 @@ pub fn decode_image(registry: &DecoderRegistry, bytes: &[u8]) -> Result<ImageSur
         })
 }
 
-/// Open one pool Ogg stream through the shared audio decoder.
+/// Open one audio payload (Ogg, MP3, or WAV) through the shared audio decoder.
 pub fn open_audio(bytes: &[u8]) -> Result<Box<dyn AudioSource>> {
     match MediaKind::sniff(bytes) {
-        Some(MediaKind::Ogg) => decoder::open_memory(Arc::from(bytes.to_vec()), Some("ogg")),
-        Some(MediaKind::Mp3) => bail!(
-            "srpgstudio media: mp3 division is a shared codec gap ({MP3_SATD}, ADR 0105), \
-             not an adapter gap"
-        ),
-        Some(other) => bail!(
-            "srpgstudio media: {} payload is not an audio stream",
-            other.label()
-        ),
+        Some(kind) => match kind.audio_suffix() {
+            Some(ext) => decoder::open_memory(Arc::from(bytes.to_vec()), Some(ext)),
+            None => bail!(
+                "srpgstudio media: {} payload is not an audio stream",
+                kind.label()
+            ),
+        },
         None => bail!("srpgstudio media: unrecognised payload has no shared decoder"),
     }
 }

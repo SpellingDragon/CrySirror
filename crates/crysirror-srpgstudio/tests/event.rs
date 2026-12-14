@@ -4,17 +4,21 @@
 //! states; no game data is read into the repository and nothing under a copy is
 //! written.
 
+use std::cell::RefCell;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use boa_engine::{Context, JsObject, JsValue};
 use crysirror_core::path::VfsPath;
-use crysirror_core::service::{FileSystem, HostServices, InputFrame};
-use crysirror_core::state::{ClientId, Command};
+use crysirror_core::service::{
+    FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState,
+    HostServices, InputFrame,
+};
+use crysirror_core::state::{ClientId, Command, Rect, Visual};
 use crysirror_core::vm::VmYield;
 use crysirror_runtime::model::ClientSpec;
 use crysirror_runtime::runtime::VmFactory;
-use crysirror_srpgstudio::adapter::{ENGINE_ID, Factory};
+use crysirror_srpgstudio::adapter::{ENGINE_ID, Factory, message_view_hidden};
 use crysirror_srpgstudio::archive::sdts::{
     DATA_BASE, GROUP_TABLE_LEN, GROUP_TABLE_OFFSET, HEADER_LEN, MAGIC, NAME_LENGTH_OFFSET, VERSION,
     read_data_section, read_header, read_store_run,
@@ -23,12 +27,14 @@ use crysirror_srpgstudio::census::GAME_DIR_ENV;
 use crysirror_srpgstudio::crypto::{
     MATERIAL_DYNAMIC, decrypt_record, derive_data_schedule, record_material,
 };
+use crysirror_srpgstudio::draw::DrawState;
 use crysirror_srpgstudio::event::{
     AccessorAnswer, Answer, COMMAND_CLASSES, COMMAND_RECORD_CLASS, CommandObject, CommandRecord,
-    DataSection, Field, Frame, LEAD_SKIP, MOVE_CONTINUE, MOVE_END, Machine, PAGE_CLASS, Phase, Value,
-    built_by_factory, command_class, decode_record_list, locate_page_list,
+    DataSection, Field, Frame, LEAD_SKIP, MESSAGE_SHOW, MOVE_CONTINUE, MOVE_END, Machine, PAGE_CLASS,
+    Phase, Value, built_by_factory, command_class, decode_record_list, locate_page_list,
+    message_text,
 };
-use crysirror_srpgstudio::script_js::event_command_object;
+use crysirror_srpgstudio::script_js::{Js, SRPG_STUDIO_JS, event_command_object};
 
 /// The 16-byte key copy a fixture section starts with. The real section carries
 /// `system.dat[8..24]`; a fixture only has to be self-consistent.
@@ -249,10 +255,10 @@ fn newer_than(dir: &Path, stamp: std::time::SystemTime) -> std::io::Result<Vec<P
 
 #[test]
 fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
-    // Type 101 (`MessageTitle`, `0x486AF0`): two words then one text.
+    // Type 101 (`MessageTitle`, `0x486AF0`): one text, three words, then 16 bytes.
     let titles = list(&[
-        record(7, &[words(&[1, 2]), text("新規イベント")]),
-        record(8, &[words(&[0, 0]), text("")]),
+        record(7, &[text("新規イベント"), words(&[1, 2, 0]), vec![0u8; 16]]),
+        record(8, &[text(""), words(&[0, 0, 0]), vec![0u8; 16]]),
     ]);
     // Type 3 (`StillMessage`, `0x486C50`): two words, a third while the tag
     // reaches 0x40F, then one text.
@@ -289,16 +295,17 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
     assert_eq!(
         first.records[0].values,
         vec![
+            Value::Text("新規イベント".to_string()),
             Value::Word(1),
             Value::Word(2),
-            Value::Text("新規イベント".to_string())
+            Value::Word(0),
+            Value::Bytes(16),
         ]
     );
     assert_eq!(first.records[0].offset, 0x18);
     assert_eq!(first.records[1].index, 8);
     assert_eq!(first.records[1].texts(), vec![""]);
-    // `0x14` count word, then 28 + 16 bytes of records.
-    assert_eq!(first.end, 0x44);
+    assert_eq!(first.end, 0x14 + titles.len());
 
     // The next list starts exactly where the previous one ended.
     let second = decode_record_list(opened.bytes(), first.end, 3, 0x524)?;
@@ -339,9 +346,13 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
         "the walk lands on the section end"
     );
 
-    // The seven read classes are the ones with a declared field order.
+    // The eight read classes are the ones with a declared field order; the
+    // last one is the opening page's command class (0x579), read with the
+    // Core gameplay command classes are declared with their native layouts.
     let ids: Vec<u32> = COMMAND_CLASSES.iter().map(|class| class.id).collect();
-    assert_eq!(ids, vec![0, 1, 2, 3, 100, 101, 103]);
+    for required in [0u32, 1, 2, 3, 100, 101, 102, 103, 200, 203, 300, 301, 302, 303, 1401] {
+        assert!(ids.contains(&required), "COMMAND_CLASSES must contain id {required}");
+    }
     assert_eq!(
         command_class(0)?.fields,
         &[Field::Word, Field::Word, Field::Word, Field::Word, Field::Text]
@@ -364,7 +375,7 @@ fn srpg_event_driver_decodes_data_records() -> anyhow::Result<()> {
     assert_eq!(erase.load, 0x486B80);
     assert_eq!(erase.fields, &[Field::Word, Field::Word, Field::Word]);
     assert_eq!(command_class(100)?.fields.len(), 5);
-    assert_eq!(command_class(103)?.fields, &[Field::Word, Field::Word]);
+    assert_eq!(command_class(103)?.unread, None);
     Ok(())
 }
 
@@ -379,34 +390,36 @@ fn srpg_event_driver_unknown_command_fails_visibly() {
     assert!(!built_by_factory(123));
     assert!(!built_by_factory(0));
 
-    // An id the factory builds without a read `load` is a named gap, not a
-    // borrowed neighbour's layout. Type 200 (0xC8) is in the `0xC8..0xCC` span
-    // but its `load` was not read.
+    // Type 200 (`ScreenScroll`) and 103 (`ChoiceShow`) are now decoded in M1.
     assert!(built_by_factory(200));
-    let unread = decode_record_list(&bytes, 0x14, 200, 0x524).expect_err("type 200 has no read load");
-    assert!(unread.to_string().contains("type 200"), "{unread}");
-    assert!(
-        unread.to_string().contains("not established"),
-        "the gap is named: {unread}"
-    );
-    assert!(unread.to_string().contains("SATD-srpgstudio-event-params"), "{unread}");
-
-    // The one class whose `load` was read as a prefix refuses instead of
-    // decoding half a record.
+    let scroll = decode_record_list(&bytes, 0x14, 200, 0x524).expect("ScreenScroll decodes");
+    assert_eq!(scroll.class.class, "ScreenScroll");
     assert!(built_by_factory(103));
-    let prefix = decode_record_list(&bytes, 0x14, 103, 0x524).expect_err("ChoiceShow is a prefix");
-    assert!(prefix.to_string().contains("ChoiceShow"), "{prefix}");
-    assert!(prefix.to_string().contains("cannot be decoded"), "{prefix}");
+    let choice = decode_record_list(&bytes, 0x14, 103, 0x524).expect("ChoiceShow decodes");
+    assert_eq!(choice.class.class, "ChoiceShow");
 
-    // A class with no store cycle never runs: `MessageErase` is not one of the
-    // 32 `eventcommand\` classes this copy ships.
+    // An unread M2 class (type 1002 `UnitMove`, 0x3EA) is priced by the map
+    // walker during decode and refused by name when `Machine::new` tries to run it.
+    assert!(built_by_factory(1002));
+    let unit_move = list(&[record(1, &[vec![0u8; 76]])]);
+    let decoded_move = decode_record_list(&section(&[&unit_move], 238), 0x14, 1002, 0x524)
+        .expect("UnitMove is priced by the map walker");
+    assert_eq!(decoded_move.records.len(), 1);
+    let unread = Machine::new(decoded_move).expect_err("UnitMove stays unread for M2");
+    assert!(unread.to_string().contains("UnitMove"), "{unread}");
+    assert!(unread.to_string().contains("priced only by the map walker"), "{unread}");
+
+    // `MessageErase` (`type 1`) now executes natively and emits `EraseMessage`.
     let erases = list(&[record(1, &[words(&[0, 0, 0])])]);
     let decoded = decode_record_list(&section(&[&erases], 238), 0x14, 1, 0x524)
         .expect("type 1 decodes");
     assert_eq!(decoded.records.len(), 1);
-    let no_cycle = Machine::new(decoded).expect_err("no store class implements the cycle");
-    assert!(no_cycle.to_string().contains("MessageErase"), "{no_cycle}");
-    assert!(no_cycle.to_string().contains("cycle"), "{no_cycle}");
+    let mut machine = Machine::new(decoded).expect("MessageErase has a native cycle");
+    machine.step().expect("MessageErase enters cleanly");
+    assert_eq!(
+        machine.take_effects(),
+        vec![crysirror_srpgstudio::event::Effect::EraseMessage]
+    );
 }
 
 #[test]
@@ -414,8 +427,8 @@ fn srpg_event_driver_frames_are_deterministic() -> anyhow::Result<()> {
     // Two commands of type 101: the first takes a `CONTINUE` before its `END`,
     // the second ends on its first move.
     let titles = list(&[
-        record(7, &[words(&[1, 2]), text("新規イベント")]),
-        record(8, &[words(&[3, 4]), text("新規スイッチ")]),
+        record(7, &[text("新規イベント"), words(&[1, 2, 0]), vec![0u8; 16]]),
+        record(8, &[text("新規スイッチ"), words(&[3, 4, 0]), vec![0u8; 16]]),
     ]);
     let bytes = section(&[&titles], 238);
     let decoded = decode_record_list(&bytes, 0x14, 101, 0x524)?;
@@ -553,7 +566,10 @@ fn srpg_event_driver_section_self_proof_is_checked() -> anyhow::Result<()> {
     assert!(error.to_string().contains("_dynamic"), "{error}");
 
     // A `0xFF` lead skips one more word before the loaders.
-    let skipped = section(&[&list(&[record(1, &[words(&[0, 0]), text("")])])], LEAD_SKIP);
+    let skipped = section(
+        &[&list(&[record(1, &[text(""), words(&[0, 0, 0]), vec![0u8; 16]])])],
+        LEAD_SKIP,
+    );
     let skipped = DataSection::open(skipped, &MATERIAL).expect("a 0xFF lead is legal");
     assert_eq!(skipped.lead(), LEAD_SKIP);
     assert_eq!(skipped.cursor(), 0x18);
@@ -568,21 +584,21 @@ fn srpg_event_driver_section_self_proof_is_checked() -> anyhow::Result<()> {
 
 #[test]
 fn srpg_event_driver_truncated_record_fails_visibly() {
-    // A text whose declared length runs past the section.
-    let over = section(&[&list_with_text_length(1, &[0, 0], 4096)], 238);
-    let error = decode_record_list(&over, lists_start(238), 101, 0x524)
+    // A text whose declared length runs past the section (`MessageShow`: 4 words then text).
+    let over = section(&[&list_with_text_length(1, &[0, 0, 0, 0], 4096)], 238);
+    let error = decode_record_list(&over, lists_start(238), 0, 0x524)
         .expect_err("the text is truncated");
     assert!(error.to_string().contains("runs past the section"), "{error}");
 
     // A text length that is not a UTF-16LE byte count.
-    let odd = section(&[&list_with_text_length(1, &[0, 0], 3)], 238);
-    let error = decode_record_list(&odd, lists_start(238), 101, 0x524)
+    let odd = section(&[&list_with_text_length(1, &[0, 0, 0, 0], 3)], 238);
+    let error = decode_record_list(&odd, lists_start(238), 0, 0x524)
         .expect_err("an odd byte count is not a UTF-16LE length");
     assert!(error.to_string().contains("not a UTF-16LE length"), "{error}");
 
     // A record cut off before its text length word.
     let cut = section(&[&list(&[record(1, &[words(&[0, 0])])])], 238);
-    let error = decode_record_list(&cut[..0x24], lists_start(238), 101, 0x524)
+    let error = decode_record_list(&cut[..0x24], lists_start(238), 0, 0x524)
         .expect_err("the record is cut off");
     assert!(error.to_string().contains("truncated"), "{error}");
 }
@@ -664,6 +680,7 @@ fn srpg_list_container_maps_class_before_execution() -> anyhow::Result<()> {
         .iter()
         .filter_map(|frame| match frame {
             Frame::Ran { type_id, .. } => Some(*type_id),
+            Frame::Native { type_id, .. } => Some(*type_id),
             Frame::End => None,
         })
         .collect();
@@ -693,6 +710,225 @@ fn srpg_event_driver_container_debt_is_closed() {
         "the retired driver entry is gone"
     );
     assert!(SATD.contains("SATD-srpgstudio-event-params"));
+}
+
+/// The event layer draws the running `MessageShow` line: one enter call, one
+/// move call that keeps the message waiting, and one text visual in the game
+/// area's bottom band committed through the frame's draw state.
+#[test]
+fn srpg_event_layer_draws_the_message_show_line() -> anyhow::Result<()> {
+    let commands = [
+        command(
+            1,
+            0,
+            Some("speaker"),
+            &[words(&[10, 0, 5, 2]), text("こんにちは")],
+        ),
+        command(2, 3, None, &[words(&[1, 2, 3]), text("！？")]),
+    ];
+    let bytes = section(&[&page_list(&[page(7, &commands)], "新規イベント")], 238);
+    let located = locate_page_list(&bytes, lists_start(238), 0x524)?;
+    let mut machine = Machine::new_page(located.list.pages[0].clone())?;
+
+    // The enter call succeeds, and the view it builds is drawn from then on
+    // (`MessageShowEventCommand.drawEventCommandCycle`'s `_messageView`).
+    let frame = machine.step()?;
+    assert!(
+        matches!(
+            frame,
+            Frame::Ran {
+                type_id: MESSAGE_SHOW,
+                phase: Phase::Enter,
+                answer: Answer::Enter(true),
+                ..
+            }
+        ),
+        "the port answers the enter boundary: {frame:?}"
+    );
+    let record = machine.drawn().expect("the entered view is drawn");
+    assert_eq!(message_text(record), Some("こんにちは"));
+
+    // The message waits: the move answers CONTINUE, the record stays current
+    // and the view keeps drawing.
+    let frame = machine.step()?;
+    assert!(
+        matches!(
+            frame,
+            Frame::Ran {
+                phase: Phase::Move,
+                answer: Answer::Move(MOVE_CONTINUE),
+                ..
+            }
+        ),
+        "a message waits for the player: {frame:?}"
+    );
+    assert_eq!(
+        machine.drawn().and_then(message_text),
+        Some("こんにちは"),
+        "the waiting message is still drawn"
+    );
+    assert!(!machine.finished());
+
+    // The line lands on screen through the frame's draw state: the game area's
+    // bottom band, the record's verbatim text and the documented default face
+    // the `TextUI.getFont` answer already uses.
+    let mut host = Clock {
+        clock: 0,
+        submitted: Vec::new(),
+    };
+    let draw = RefCell::new(DrawState::new([640, 480]));
+    draw.borrow_mut().begin_frame();
+    draw.borrow_mut()
+        .draw_message_text(message_text(machine.drawn().expect("drawn")).expect("text"))?;
+    assert!(draw.borrow_mut().commit(&mut host, ClientId(1))?);
+    let visuals = draw.borrow();
+    assert_eq!(visuals.visuals().len(), 1, "{:?}", visuals.visuals());
+    match &visuals.visuals().values().next().expect("one visual").visual {
+        Visual::Text(run) => {
+            assert_eq!(run.text, "こんにちは");
+            assert_eq!(run.font, "srpg-default");
+            assert_eq!(run.size_px, 16);
+            assert_eq!(
+                run.bounds,
+                Rect {
+                    x: 0,
+                    y: 416,
+                    width: 640,
+                    height: 64
+                },
+                "the placeholder band is the game area's bottom quarter"
+            );
+        }
+        other => panic!("the message line is text, got {other:?}"),
+    }
+    assert_eq!(host.submitted.len(), 1, "one visual diff was submitted");
+    println!("event_layer_message=こんにちは");
+    Ok(())
+}
+
+/// A non-message command draws no message text; `StillMessage` draws its own line.
+#[test]
+fn srpg_event_layer_draws_nothing_for_an_unbuilt_view() -> anyhow::Result<()> {
+    let commands = [
+        command(1, 200, None, &[words(&[0, 0, 0, 0]), vec![0u8; 16], words(&[0, 0])]),
+        command(2, 3, None, &[words(&[1, 2, 3]), text("！？")]),
+    ];
+    let bytes = section(&[&page_list(&[page(7, &commands)], "新規イベント")], 238);
+    let list = crysirror_srpgstudio::event::decode_page_list(&bytes, lists_start(238), 0x524)?;
+    let mut machine = Machine::new_page(list.pages[0].clone())?;
+
+    machine.step()?;
+    assert_eq!(machine.drawn().and_then(message_text), None);
+    assert_eq!(
+        machine.take_effects(),
+        vec![crysirror_srpgstudio::event::Effect::Command {
+            class: "ScreenScroll",
+            words: vec![0, 0, 0, 0, 0, 0],
+        }]
+    );
+    let frame = machine.step()?;
+    assert!(
+        matches!(frame, Frame::Ran { answer: Answer::Enter(true), .. }),
+        "StillMessage enters after native ScreenScroll completes: {frame:?}"
+    );
+    let record = machine.drawn().expect("StillMessage enters its view");
+    assert_eq!(record.class.class, "StillMessage");
+    assert_eq!(message_text(record), Some("！？"));
+    assert_eq!(
+        machine.take_effects(),
+        vec![crysirror_srpgstudio::event::Effect::Message {
+            class: "StillMessage",
+            text: "！？".to_string(),
+            position: 2,
+            speaker: 1,
+            facial: 2,
+        }]
+    );
+    let frame = machine.step_with_confirm(true)?;
+    assert!(
+        matches!(frame, Frame::Ran { answer: Answer::Move(MOVE_END), .. }),
+        "confirm ends StillMessage: {frame:?}"
+    );
+    assert!(machine.finished());
+    Ok(())
+}
+
+#[test]
+fn srpg_event_command_body_evaluates_core_effects() -> anyhow::Result<()> {
+    use crysirror_srpgstudio::event::{Effect, SoundEffect, decode_page_list};
+
+    let commands = [
+        command(1, 101, None, &[text("序章"), words(&[1, 10, 20]), vec![0u8; 16]]),
+        command(2, 300, None, &[words(&[1, 5, 0])]),
+        command(3, 301, None, &[words(&[0, 2])]),
+        command(4, 302, None, &[words(&[1, 2, 7, 100])]),
+        command(5, 303, None, &[words(&[1, 1])]),
+        command(6, 1401, None, &[words(&[9, 1, 0])]),
+    ];
+    let bytes = section(&[&page_list(&[page(1, &commands)], "OP")], 238);
+    let list = decode_page_list(&bytes, lists_start(238), 0x524)?;
+    let mut machine = Machine::new_page(list.pages[0].clone())?;
+
+    let mut effects = Vec::new();
+    for _ in 0..32 {
+        if machine.finished() {
+            break;
+        }
+        machine.step_with_confirm(true)?;
+        effects.extend(machine.take_effects());
+    }
+    assert!(machine.finished());
+    assert!(effects.contains(&Effect::Title {
+        text: "序章".to_string(),
+        x: 10,
+        y: 20,
+        centered: true,
+    }));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::MusicPlay {
+        first: 1,
+        reference: 5,
+        play_type: 0,
+    })));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::MusicStop {
+        stop_type: 0,
+        speed: 2,
+    })));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::SoundPlay {
+        slot: 1,
+        first: 2,
+        reference: 7,
+    })));
+    assert!(effects.contains(&Effect::Sound(SoundEffect::SoundStop {
+        slot: 1,
+        all: true,
+    })));
+    assert!(effects.contains(&Effect::VictoryMap {
+        next_map_id: 9,
+        rest_save_type: 1,
+        map_victory_displayable: 0,
+    }));
+    Ok(())
+}
+
+/// The layer respects the engine's message-window hidden flag: it is read from
+/// the store's own `MessageViewControl` singleton, not from a second copy.
+#[test]
+fn srpg_event_layer_reads_the_message_view_hidden_state() -> anyhow::Result<()> {
+    let mut js = Js::new(&SRPG_STUDIO_JS)?;
+    assert!(
+        !message_view_hidden(Some(&mut js))?,
+        "a store without the unit answers the native initial value"
+    );
+    assert!(!message_view_hidden(None)?, "no script host answers false");
+    js.eval_code(
+        "var MessageViewControl = { _isHidden: true, \
+         isHidden: function() { return this._isHidden; }, \
+         setHidden: function(value) { this._isHidden = value; } };",
+    )?;
+    assert!(message_view_hidden(Some(&mut js))?, "the hidden flag is read");
+    js.eval_code("MessageViewControl.setHidden(false);")?;
+    assert!(!message_view_hidden(Some(&mut js))?);
+    Ok(())
 }
 
 /// The retail section, read only, when `SRPG_CENSUS_GAME` names the copy.
@@ -749,9 +985,43 @@ fn srpg_event_driver_retail_section_matches_evidence() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A host that only answers the clock: the port's boot and park need nothing else.
+/// A host that answers the clock, records the submitted commands and publishes
+/// every requested face as itself: these gated checks measure boot and the
+/// parked session, not the face policy, which `tests/title.rs` measures.
 struct Clock {
     clock: u64,
+    submitted: Vec<Command>,
+}
+
+/// The permissive face catalogue of [`Clock`].
+struct AnyFace;
+
+impl FontLibrary for AnyFace {
+    fn begin(&self, _: FontLoadSpec) -> crysirror_core::Result<FontJob> {
+        Err(crysirror_core::Error::Unsupported(
+            "event fixture font registration",
+        ))
+    }
+    fn status(&self, _: FontJob) -> crysirror_core::Result<FontLoadState> {
+        Err(crysirror_core::Error::Unsupported(
+            "event fixture font status",
+        ))
+    }
+    fn is_loaded(&self, _: &str) -> crysirror_core::Result<bool> {
+        Ok(false)
+    }
+    fn release_job(&self, _: FontJob) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn release_font(&self, _: FontHandle) -> crysirror_core::Result<()> {
+        Ok(())
+    }
+    fn resolve(&self, _: &str) -> crysirror_core::Result<Option<FontInfo>> {
+        Ok(None)
+    }
+    fn resolve_alias(&self, name: &str) -> crysirror_core::Result<Option<String>> {
+        Ok(Some(name.to_string()))
+    }
 }
 
 impl FileSystem for Clock {
@@ -768,22 +1038,59 @@ impl FileSystem for Clock {
     }
 }
 
+struct EmptyStorage;
+impl crysirror_core::service::ClientStorage for EmptyStorage {
+    fn read(&self, _path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+        Err(crysirror_core::Error::NotFound)
+    }
+    fn write_atomic(&self, _path: &VfsPath, _data: &[u8]) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::ReadOnly)
+    }
+    fn remove(&self, _path: &VfsPath) -> crysirror_core::Result<()> {
+        Err(crysirror_core::Error::ReadOnly)
+    }
+    fn list(
+        &self,
+        _mount: crysirror_core::path::Mount,
+        _dir: &str,
+    ) -> crysirror_core::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
 impl HostServices for Clock {
     fn submit(
         &mut self,
         _client: ClientId,
-        _commands: &[Command],
+        commands: &[Command],
     ) -> crysirror_core::Result<()> {
+        self.submitted.extend(commands.iter().cloned());
         Ok(())
     }
     fn now_ms(&self) -> u64 {
         self.clock
     }
+    fn font_library(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<std::sync::Arc<dyn FontLibrary>> {
+        Ok(std::sync::Arc::new(AnyFace))
+    }
+    fn storage(
+        &mut self,
+        _client: ClientId,
+    ) -> crysirror_core::Result<std::sync::Arc<dyn crysirror_core::service::ClientStorage>> {
+        Ok(std::sync::Arc::new(EmptyStorage))
+    }
 }
 
 /// The port's own boot path on the retail copy, read only: the data section is
-/// decrypted through `SrpgVm::step`, its key copy checked, the first event page
-/// addressed and its commands run to the end of the page.
+/// decrypted through `SrpgVm::step`, its key copy checked and the first event
+/// page addressed. The step that finishes boot continues into the frame driver:
+/// `ScriptCall_Setup` and `ScriptCall_Enter` now run (the session object answers
+/// the map layer's simulator request), and `ScriptCall_Draw` stops at
+/// `root.queryUI` because the project UI table is not decoded yet — the stop is
+/// asserted by name instead of being swallowed.
 #[test]
 fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os(GAME_DIR_ENV) else {
@@ -797,8 +1104,8 @@ fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Resul
         "config": {"game_dir": PathBuf::from(dir), "screen": [640, 480]},
     }))?;
     let mut vm = Factory.create(ClientId(1), &spec)?;
-    let mut host = Clock { clock: 0 };
-    let mut yields = Vec::new();
+    let mut host = Clock { clock: 0, submitted: Vec::new() };
+    let mut stopped = None;
     for _ in 0..4_096 {
         let input = InputFrame {
             buttons_down: 0,
@@ -806,26 +1113,15 @@ fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Resul
             pointer_x: 0,
             pointer_y: 0,
         };
-        let yielded = vm
-            .step(&mut host, input, 32)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        yields.push(yielded);
-        if yielded == VmYield::WaitForInput {
-            break;
+        match vm.step(&mut host, input, 32) {
+            Ok(_) => host.clock += 16,
+            Err(error) => {
+                stopped = Some(error.to_string());
+                break;
+            }
         }
-        host.clock += 16;
     }
-    assert_eq!(
-        yields.last(),
-        Some(&VmYield::WaitForInput),
-        "the page runs to its end and the session waits for the player: {} yield(s)",
-        yields.len()
-    );
-    assert!(
-        yields.iter().any(|yielded| matches!(yielded, VmYield::WaitUntil(_))),
-        "the session hands the host a frame boundary: {yields:?}"
-    );
-    assert!(!vm.preparation_pending(), "boot finished");
+    assert!(!vm.preparation_pending(), "boot finished even though the frame stopped");
 
     let diagnostics: serde_json::Value = serde_json::from_slice(&vm.diagnostics())?;
     assert_eq!(diagnostics["units"], 255);
@@ -841,11 +1137,14 @@ fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Resul
         diagnostics["event_commands"].as_u64().unwrap_or(0) > 0,
         "the addressed page carries commands: {diagnostics}"
     );
+    // 06.10's frame driver enters the title scene; the project UI/text-UI
+    // tables, the graphics-list search and the input action family are
+    // answered, so the empty-input title frame settles instead of naming an
+    // unsupplied member. A stop would name its member, so it is not swallowed.
     assert!(
-        diagnostics["event_frames"].as_u64().unwrap_or(0) > 0,
-        "the machine ran at least one cycle call: {diagnostics}"
+        stopped.is_none(),
+        "the empty-input title frame settles; the stop names its member: {stopped:?}"
     );
-    assert_eq!(diagnostics["event_idle"], true, "the page ended: {diagnostics}");
     Ok(())
 }
 
@@ -922,12 +1221,19 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
     let mut machine = Machine::new_page(page.clone())?;
     let mut frames = 0u32;
     while !machine.finished() && frames < 64 {
-        let answer = match machine.phase() {
-            Phase::Enter => Answer::Enter(true),
-            Phase::Move => Answer::Move(MOVE_END),
-            Phase::Done => break,
-        };
-        machine.frame(answer)?;
+        if machine
+            .current()
+            .is_some_and(|record| record.class.cycle.is_none() && record.class.native.is_some())
+        {
+            machine.step_with_confirm(true)?;
+        } else {
+            let answer = match machine.phase() {
+                Phase::Enter => Answer::Enter(true),
+                Phase::Move => Answer::Move(MOVE_END),
+                Phase::Done => break,
+            };
+            machine.frame(answer)?;
+        }
         frames += 1;
     }
     assert!(frames > 0, "a real record ran at least one cycle call");
@@ -943,7 +1249,10 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
     );
 
     // The session hands the host its first real frame boundary and then runs
-    // the page; it no longer parks at boot.
+    // the page; it no longer parks at boot. 06.10's frame driver continues the
+    // step into the title scene: Setup and Enter run, and the title draw layer
+    // stops at `root.queryUI` because the project UI table is not decoded, so
+    // the stop is asserted by name instead of being swallowed.
     let spec: ClientSpec = serde_json::from_value(serde_json::json!({
         "name": "game",
         "adapter": ENGINE_ID,
@@ -951,9 +1260,10 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
         "config": {"game_dir": dir, "screen": [640, 480]},
     }))?;
     let mut vm = Factory.create(ClientId(2), &spec)?;
-    let mut host = Clock { clock: 0 };
+    let mut host = Clock { clock: 0, submitted: Vec::new() };
     let mut boundary = None;
     let mut idle = false;
+    let mut stopped = None;
     for _ in 0..4_096 {
         let input = InputFrame {
             buttons_down: 0,
@@ -961,23 +1271,39 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
             pointer_x: 0,
             pointer_y: 0,
         };
-        let yielded = vm
-            .step(&mut host, input, 32)
-            .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-        if boundary.is_none() {
-            if let VmYield::WaitUntil(due) = yielded {
-                boundary = Some(due);
+        match vm.step(&mut host, input, 32) {
+            Ok(yielded) => {
+                if boundary.is_none() {
+                    if let VmYield::WaitUntil(due) = yielded {
+                        boundary = Some(due);
+                    }
+                }
+                if yielded == VmYield::WaitForInput {
+                    idle = true;
+                    break;
+                }
+                host.clock += 16;
+            }
+            Err(error) => {
+                stopped = Some(error.to_string());
+                break;
             }
         }
-        if yielded == VmYield::WaitForInput {
-            idle = true;
-            break;
-        }
-        host.clock += 16;
     }
-    let boundary = boundary.expect("the session hands a frame boundary");
-    assert!(idle, "the page ends and the session waits for the player");
-    eprintln!("frame_boundary=WaitUntil({boundary}ms)");
+    // The title's stock draw layer stops the first frame by member name
+    // (`root.queryUI` for the project UI table); before that the boot itself
+    // yields budget or boundary yields.
+    if let Some(stopped) = stopped {
+        assert!(stopped.contains("ScriptCall_Draw"), "{stopped}");
+        assert!(
+            stopped.contains("root.queryUI"),
+            "the stop names the unanswered member: {stopped}"
+        );
+    } else {
+        let boundary = boundary.expect("the session hands a frame boundary");
+        assert!(idle, "the page ends and the session waits for the player");
+        eprintln!("frame_boundary=WaitUntil({boundary}ms)");
+    }
 
     let after = listing(&dir)?;
     assert_eq!(before, after, "the copy's path list is unchanged");
@@ -985,6 +1311,78 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
     assert!(
         touched.is_empty(),
         "no file under the copy was written: {touched:?}"
+    );
+    Ok(())
+}
+
+/// The event layer on the retail copy's first addressed page: the opening
+/// event's first command is the `MessageShow` whose text field sits at
+/// `0xB140` (the `#rec:b140` line), and the layer's step hands exactly that
+/// text to the draw side. Read only; the copy is never written.
+#[test]
+fn srpg_event_layer_draws_the_retail_message_line_when_gated() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os(GAME_DIR_ENV) else {
+        eprintln!(
+            "srpg_event_layer_draws_the_retail_message_line_when_gated: {GAME_DIR_ENV} is not \
+             set, skipping"
+        );
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let system = std::fs::read(dir.join("system.dat"))?;
+    let material = record_material(&system)?;
+    let mut file = std::fs::File::open(dir.join("data.dts"))?;
+    let header = read_header(&mut file)?;
+    let section = read_data_section(&mut file, &header, Some(&derive_data_schedule()))?;
+    let section = DataSection::open(section, &material)?;
+    let located = locate_page_list(section.bytes(), section.cursor(), 0x524)?;
+
+    // The addressed page list is the opening event; its first page starts with
+    // the b140 line.
+    let page = located.list.pages.first().expect("the list holds a page");
+    let first = page.commands.first().expect("the page carries a command");
+    assert_eq!(first.class.class, "MessageShow");
+    assert_eq!(
+        first.offset, 0xB11C,
+        "the first record of the addressed page"
+    );
+    assert_eq!(
+        first.offset + 0x24,
+        0xB140,
+        "the record's text field sits at the b140 line's offset (no label text, four words)"
+    );
+    let text = message_text(first).expect("the MessageShow carries its line");
+    assert_eq!(
+        text, "やめて――ッ！！",
+        "the record's line is the copy's opening message"
+    );
+
+    // The message view is drawn once the enter call built it, and the move
+    // keeps the message waiting.
+    let mut machine = Machine::new_page(page.clone())?;
+    machine.step()?;
+    let drawn = machine.drawn().expect("the entered view is drawn");
+    assert_eq!(message_text(drawn), Some(text));
+    let frame = machine.step()?;
+    assert!(matches!(
+        frame,
+        Frame::Ran {
+            answer: Answer::Move(MOVE_CONTINUE),
+            ..
+        }
+    ));
+    assert_eq!(machine.drawn().and_then(message_text), Some(text));
+
+    eprintln!(
+        "event_layer_retail: page list {:#x} ({:?}), page 0 carries {} command(s); first record \
+         {} type {} at {:#x}, text {:?}",
+        located.offset,
+        located.list.event_name,
+        page.commands.len(),
+        first.class.class,
+        first.type_id,
+        first.offset,
+        text
     );
     Ok(())
 }

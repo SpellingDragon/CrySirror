@@ -916,7 +916,7 @@ mod tests {
     #[test]
     fn borrowed_movie_probe_matches_owned_demux() {
         let bytes = tiny_movie();
-        let mut demux = crysirror_codec_mpeg::Demuxer::new_auto();
+        let mut demux = na_mpeg2_decoder::Demuxer::new_auto();
         let owned = demux.push(&bytes, None);
         let borrowed = packet_ranges(&bytes);
         assert_eq!(owned.len(), borrowed.len());

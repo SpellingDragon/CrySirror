@@ -55,6 +55,29 @@ pub struct MoveFrame {
     pub native_command: i32,
 }
 impl MoveFrame {
+    /// A fresh MOVE frame for external callers (tests, other crates): geometry
+    /// counts as assigned, no source clip, and the real MOVE command lifecycle
+    /// (52). The bridge keeps its own field-by-field construction for loaded
+    /// pictures.
+    pub fn new(
+        slot: i32,
+        state: crate::native_move::NativeMoveState,
+        source: Option<Arc<dyn ImageResource>>,
+        math: crysirror_core::image_processing::ImageCompositeMath,
+        visible: bool,
+    ) -> Self {
+        Self {
+            geometry_assigned: true,
+            source_clip: None,
+            slot,
+            state,
+            source,
+            math,
+            visible,
+            native_command: 52,
+        }
+    }
+
     pub(crate) fn command(&self) -> i32 {
         if self.native_command == 0 {
             0

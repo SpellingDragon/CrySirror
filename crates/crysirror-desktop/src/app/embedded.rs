@@ -36,6 +36,10 @@ pub struct Options {
     /// Host cache directory for empty capability roots (Android app cache).
     #[serde(default)]
     pub cache_dir: Option<PathBuf>,
+    /// Explicit `pc2android-l10n.tsv` override artifact. Absent means no
+    /// translation; no directory scan is performed.
+    #[serde(default)]
+    pub translation: Option<PathBuf>,
 }
 #[derive(Clone, Serialize)]
 pub struct Status {
@@ -44,6 +48,8 @@ pub struct Status {
     pub frames: u64,
     pub attached: bool,
     pub surface_generation: u64,
+    /// Translation override counters; absent while no table is mounted.
+    pub translation: Option<crysirror_runtime::translation::Status>,
 }
 pub type SurfaceFactory =
     Box<dyn Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>> + Send + Sync + 'static>;
@@ -58,6 +64,8 @@ struct Mailbox {
     pressed: u64,
     pointer_activity: u64,
     paused: bool,
+    /// The platform's multi-window observation; absent until reported.
+    fullscreen: Option<bool>,
     stop: bool,
     close: bool,
     status: Status,
@@ -96,6 +104,7 @@ impl Session {
     pub fn start(
         options: Options,
         size: [u32; 2],
+        fullscreen: Option<bool>,
         surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>> + Send + Sync + 'static,
     ) -> Result<Self> {
         anyhow::ensure!(
@@ -110,6 +119,7 @@ impl Session {
                 pressed: 0,
                 pointer_activity: 0,
                 paused: false,
+                fullscreen,
                 stop: false,
                 close: false,
                 status: Status {
@@ -118,6 +128,7 @@ impl Session {
                     frames: 0,
                     attached: false,
                     surface_generation: 0,
+                    translation: None,
                 },
                 surface_request: Some(SurfaceRequest {
                     generation: 1,
@@ -246,6 +257,13 @@ impl Session {
         self.shared.state.lock().unwrap().close = true;
         self.shared.changed.notify_one();
     }
+    /// The platform's multi-window observation; the worker publishes it to
+    /// `SharedHost.window_fullscreen` on its next tick.
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        let mut m = self.shared.state.lock().unwrap();
+        m.fullscreen = Some(fullscreen);
+        self.shared.changed.notify_one();
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -341,6 +359,12 @@ fn prepare(options: &Options, shared: &Shared) -> Result<Core> {
         crate::integrated_roots::bind(&mut project, &root, &state, options.font.as_deref())?;
         Runtime::with_asset_root(project, &root, &state, crate::adapter_registry()?)?
     };
+    // A configured override installs before any VM starts; a malformed table
+    // terminates the session by name instead of silently rendering the source.
+    if let Some(path) = &options.translation {
+        rt.install_translation_override(path)
+            .context("translation override")?;
+    }
     // Interactive OS services need a presenter-specific implementation. Do not
     // invoke desktop subprocess dialogs from a mobile application.
     #[cfg(target_os = "macos")]
@@ -439,11 +463,32 @@ fn attach_surface(
         .as_ref()
         .is_none_or(|(_, format)| *format != config.format)
     {
-        let next = Renderer::new(gpu, config.format);
+        let mut next = Renderer::new(gpu, config.format);
+        // Embedded sessions target mobile GPUs (Android/iOS) where the shared
+        // system memory comfortably holds a larger texture set than the
+        // desktop-class 256 MiB default; the Artemis 七人 boot legitimately
+        // referenced 325 textures / 268 MB in one scene and the first game
+        // frame referenced 540 textures / 534 MB and the Motion opening's
+        // frame sequence peaked at 588 textures / 803 MB and the tachie
+        // animation reached 1410 textures / 2 GB — the animation's frames are
+        // live layers until the scene ends (2026-12-09). The budget is
+        // host-side GPU memory; the guest CPU lease catalog keeps its 2 GiB
+        // bound inside the 4 GB emulator. Console
+        // hosts keep the default through the console player path.
+        next.set_texture_budget(6144 * 1024 * 1024);
         core.rt().host.mesh_frame_history = Some(next.mesh_frame_history_provider());
         *renderer = Some((next, config.format));
     }
     core.rt().set_canvas_image_presenter(true);
+    // Same platform-budget reasoning as the GPU texture budget above: the
+    // resident CPU lease catalog carries the same Motion working set, so the
+    // embedded mobile host raises its 512 MiB desktop default.
+    core.rt().set_published_image_budget(2048 * 1024 * 1024);
+    // The encoded-byte cache carries the same working set's PNG copies; the
+    // embedded host raises the desktop-class 256 MiB default with the same
+    // reasoning (2026-12-09: the opening's live uploads alone reached
+    // 255 MiB of generated bytes).
+    core.rt().assets.set_byte_limit(1024 * 1024 * 1024);
     Ok(AttachedSurface {
         surface,
         _factory: factory,
@@ -534,8 +579,11 @@ fn run(options: Options, shared: &Shared) -> Result<()> {
                 if m.stop {
                     break;
                 }
-                core.rt().host.window_focused = Some(!m.paused && attached.is_some());
-                core.rt().host.window_minimized = Some(m.paused);
+                let observation = window_observation(&m, attached.is_some());
+                core.rt().host.window_focused = observation.focused;
+                core.rt().host.window_minimized = observation.minimized;
+                core.rt().host.window_fullscreen = observation.fullscreen;
+                m.status.translation = core.rt().translation_status();
                 let suspend = m.paused || m.size.contains(&0) || attached.is_none();
                 if suspend {
                     if !paused {
@@ -748,6 +796,7 @@ mod lifecycle_tests {
                     pressed: 0,
                     pointer_activity: 0,
                     paused: false,
+                    fullscreen: None,
                     stop: false,
                     close: false,
                     status: Status {
@@ -756,6 +805,7 @@ mod lifecycle_tests {
                         frames: 73,
                         attached: false,
                         surface_generation: 0,
+                        translation: None,
                     },
                     surface_request: Some(SurfaceRequest {
                         generation: 1,
@@ -840,5 +890,85 @@ mod lifecycle_tests {
         assert_eq!(m.surface_in_use, Some(5));
         assert!(m.surface_request.is_none());
         assert_eq!(m.down, 3);
+    }
+}
+
+/// The window state one worker tick publishes to [`crysirror_runtime`]'s host.
+///
+/// `fullscreen` stays absent until the platform reports one: an unreported
+/// state is never read as windowed and never as fullscreen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WindowObservation {
+    pub focused: Option<bool>,
+    pub minimized: Option<bool>,
+    pub fullscreen: Option<bool>,
+}
+
+fn window_observation(m: &Mailbox, attached: bool) -> WindowObservation {
+    WindowObservation {
+        focused: Some(!m.paused && attached),
+        minimized: Some(m.paused),
+        fullscreen: m.fullscreen,
+    }
+}
+
+#[cfg(test)]
+mod window_observation_tests {
+    use super::*;
+
+    fn mailbox(paused: bool, fullscreen: Option<bool>) -> Mailbox {
+        Mailbox {
+            size: [1280, 720],
+            pointer: [0.; 2],
+            down: 0,
+            pressed: 0,
+            pointer_activity: 0,
+            paused,
+            fullscreen,
+            stop: false,
+            close: false,
+            status: Status {
+                phase: "running",
+                message: String::new(),
+                frames: 0,
+                attached: true,
+                surface_generation: 1,
+                translation: None,
+            },
+            surface_request: None,
+            surface_revision: 1,
+            surface_in_use: None,
+            worker_done: false,
+        }
+    }
+
+    /// The projection the worker writes into `SharedHost.window_fullscreen`.
+    #[test]
+    fn fullscreen_observation_reaches_host_services() {
+        let observed = window_observation(&mailbox(false, Some(true)), true);
+        assert_eq!(observed.fullscreen, Some(true));
+        let windowed = window_observation(&mailbox(false, Some(false)), true);
+        assert_eq!(windowed.fullscreen, Some(false));
+        assert_eq!(observed.focused, Some(true));
+        assert_eq!(observed.minimized, Some(false));
+    }
+
+    /// A platform that never reports a mode must not read as windowed.
+    #[test]
+    fn fullscreen_observation_absent_never_reads_as_windowed() {
+        let observed = window_observation(&mailbox(false, None), true);
+        assert_eq!(observed.fullscreen, None);
+    }
+
+    /// The same mailbox projects the same observation on every tick.
+    #[test]
+    fn window_observation_repeat_is_stable() {
+        let m = mailbox(true, Some(false));
+        let first = window_observation(&m, false);
+        let second = window_observation(&m, false);
+        assert_eq!(first, second);
+        assert_eq!(first.fullscreen, Some(false));
+        assert_eq!(first.focused, Some(false));
+        assert_eq!(first.minimized, Some(true));
     }
 }

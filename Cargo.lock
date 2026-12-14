@@ -1994,6 +1994,7 @@ dependencies = [
  "crysirror-image",
  "crysirror-resource",
  "crysirror-runtime",
+ "encoding_rs",
  "log",
  "serde",
  "serde_json",
@@ -2008,6 +2009,7 @@ dependencies = [
  "crysirror-lua",
  "crysirror-resource",
  "crysirror-runtime",
+ "encoding_rs",
  "flate2",
  "log",
  "serde",
@@ -2822,9 +2824,10 @@ dependencies = [
 name = "crysirror-mobile"
 version = "0.2.0"
 dependencies = [
- "android_logger 0.14.1",
+ "android_logger 0.15.1",
  "anyhow",
  "crysirror-desktop",
+ "crysirror-runtime",
  "jni 0.21.1",
  "log",
  "ndk-context",

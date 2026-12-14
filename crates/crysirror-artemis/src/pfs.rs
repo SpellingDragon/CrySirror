@@ -9,6 +9,7 @@
 //! them by name.
 use anyhow::{Context, Result, anyhow, ensure};
 use crysirror_core::service::AssetReader;
+use crysirror_core::state::ClientId;
 use crysirror_resource::io::xor_region;
 use crysirror_resource::{
     Archive, ArchiveEntry, ArchiveFormat, DecodeContext, DecodeLimits, Probe, read_exact_at,
@@ -126,6 +127,20 @@ impl Pack {
             *byte ^= volume.pad[position % PAD_LEN];
         }
         Ok(bytes)
+    }
+
+    /// Opens one entry by archive path as a random-access decrypted stream.
+    ///
+    /// Video entries can exceed the default 64 MiB archive entry limit, so this
+    /// stream opens with a 1 GiB cap matching the shared media worker budget.
+    /// Plaintext `ftyp` containers still fail through [`ensure_padded`].
+    pub fn open_reader(&self, name: &str) -> Result<Arc<dyn AssetReader>> {
+        let id = self
+            .resolve(name)
+            .with_context(|| format!("pf8 entry `{name}`"))?;
+        let mut context = DecodeContext::new(ClientId(0));
+        context.limits.max_entry_size = 1024 * 1024 * 1024;
+        Archive::open(self, id, &context)
     }
     fn empty() -> Self {
         Self {

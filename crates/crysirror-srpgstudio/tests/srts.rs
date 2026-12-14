@@ -49,9 +49,9 @@ fn push_name(out: &mut Vec<u8>, name: &str) {
     out.extend_from_slice(&0u16.to_le_bytes());
 }
 
-fn push_record(out: &mut Vec<u8>, name: &str, parts: &[Vec<u8>]) {
+fn push_record(out: &mut Vec<u8>, name: &str, id: u32, parts: &[Vec<u8>]) {
     push_name(out, name);
-    out.extend_from_slice(&0u32.to_le_bytes()); // ordinal word, meaning open
+    out.extend_from_slice(&id.to_le_bytes()); // the record's own id word
     out.extend_from_slice(&0u32.to_le_bytes()); // flag word, meaning open
     out.extend_from_slice(&(parts.len() as u16).to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -69,12 +69,12 @@ fn pool_fixture() -> Vec<u8> {
     let mut records = Vec::new();
     let first_len = {
         let mut one = Vec::new();
-        push_record(&mut one, "室外", &[two_by_two_png()]);
+        push_record(&mut one, "室外", 0, &[two_by_two_png()]);
         let len = one.len() as u32;
         records.extend_from_slice(&one);
         len
     };
-    push_record(&mut records, "命令光标", &[ogg_page()]);
+    push_record(&mut records, "命令光标", 30, &[ogg_page()]);
 
     let mut bytes = vec![0u8; HEADER];
     bytes[..4].copy_from_slice(b"SRTS");
@@ -142,6 +142,12 @@ fn srpg_rts_index_locates_synthetic_resource() {
 
     assert_eq!(pool.records()[0].name, "室外");
     assert_eq!(pool.records()[1].name, "命令光标");
+    // The id word right after the name is contract: it names the resource, not
+    // the pool position (the two records carry 0 and 30 while their ordinals
+    // are 0 and 1).
+    assert_eq!(pool.records()[0].id, 0);
+    assert_eq!(pool.records()[1].id, 30);
+    assert_eq!(pool.records()[1].index, 1);
     assert_eq!(pool.records()[1].parts[0].kind, MediaKind::Ogg);
     // Divisions address disjoint payloads inside the pool buffer, in file order.
     let png_part = pool.records()[0].parts[0];
@@ -234,10 +240,12 @@ fn srpg_rts_record_overrun_rejected() {
 }
 
 #[test]
-fn srpg_mp3_division_reports_shared_codec_gap() {
+fn srpg_mp3_division_routes_to_shared_decoder() {
     let mut bytes = pool_fixture();
-    // Turn the Ogg division into an MP3 one and re-parse: the pool must still
-    // address it, and only the shared audio service may refuse it.
+    // Turn the Ogg division into an ID3-tagged MP3 header and re-parse: the
+    // pool classifies it as Mp3 and hands it to the shared crysirror-audio
+    // Symphonia MP3 decoder (a malformed header fails in the decoder, not with
+    // a missing-codec refusal).
     let ogg = first_of(&srts::parse(&bytes).unwrap(), MediaKind::Ogg);
     let start = ogg.offset as usize;
     bytes[start..start + 4].copy_from_slice(b"ID3\x04");
@@ -246,11 +254,13 @@ fn srpg_mp3_division_reports_shared_codec_gap() {
     assert_eq!(mp3.len, ogg.len);
     let payload = pool.open_resource(&mp3).expect("mp3 bytes stay readable");
     let message = match media::open_audio(payload) {
-        Ok(_) => panic!("no shared decoder accepts mp3"),
-        Err(error) => error.to_string(),
+        Ok(_) => panic!("malformed synthetic ID3 payload must fail in shared decoder"),
+        Err(error) => format!("{error:#}"),
     };
-    assert!(message.contains("shared codec gap"), "{message}");
-    assert!(message.contains(media::MP3_SATD), "{message}");
+    assert!(
+        !message.contains("shared codec gap"),
+        "MP3 is routed to the shared decoder, not refused as a codec gap: {message}"
+    );
 }
 
 #[test]

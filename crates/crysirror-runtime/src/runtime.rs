@@ -128,6 +128,10 @@ pub struct SharedHost {
     pub scene: SceneState,
     pub engine: crysirror_scene::EngineSystems,
     pub fs: RuntimeStorage,
+    /// Clients whose asset provider mounts still need the renderer's storage
+    /// re-synchronized; drained by the owning `Runtime` before it steps any
+    /// VM (the host seam cannot reach the Runtime-owned asset stores).
+    pending_asset_mounts: BTreeSet<ClientId>,
     mounted_media: BTreeMap<ClientId, crysirror_core::service::MountedMediaCatalog>,
     clock_ms: u64,
     clients: BTreeSet<ClientId>,
@@ -143,6 +147,9 @@ pub struct SharedHost {
     pub media: crate::media::MediaManager,
     pub fonts: crate::font_resources::FontResources,
     pub text: crysirror_text::TextSystem,
+    /// Host-mounted translation override; absent until the host installs one.
+    /// Never serialized from VM/project/save data.
+    pub translation: Option<crate::translation::Override>,
     decoders: crysirror_image::DecoderRegistry,
     image_dimensions: BTreeMap<(ClientId, String), ([u32; 2], bool)>,
     image_tasks: crysirror_tasks::TaskPool,
@@ -332,6 +339,23 @@ impl FileSystem for SharedHost {
     }
 }
 impl HostServices for SharedHost {
+    fn mount_asset_provider(
+        &mut self,
+        client: ClientId,
+        point: &str,
+        provider: Arc<dyn crysirror_core::vfs::VfsProvider>,
+    ) -> crysirror_core::Result<()> {
+        if !self.clients.contains(&client) {
+            return Err(crysirror_core::Error::NotFound);
+        }
+        self.fs
+            .mount_provider(client, point, provider)
+            .map_err(|e| crysirror_core::Error::Io(format!("asset provider mount: {e:#}")))?;
+        // The renderer's asset source holds its own storage handle; the
+        // owning Runtime re-synchronizes it before stepping any VM.
+        self.pending_asset_mounts.insert(client);
+        Ok(())
+    }
     fn mounted_media(&mut self, client: ClientId) -> crysirror_core::Result<crysirror_core::service::MountedMediaCatalog> {
         if !self.clients.contains(&client) { return Err(Error::NotFound); }
         self.mounted_media.get(&client).cloned().map(Ok)
@@ -1823,6 +1847,13 @@ impl HostServices for SharedHost {
         if !self.clients.contains(&client) {
             return Err(Error::NotFound);
         }
+        // A mounted translation override replaces whole text runs before the
+        // batch reaches the scene; without one the batch is submitted as-is.
+        let translated = self
+            .translation
+            .as_mut()
+            .map(|translation| translation.apply(&self.text, client, commands));
+        let commands = translated.as_deref().unwrap_or(commands);
         self.scene
             .apply_batch(client, commands, Limits::default())?;
         if self.trace.len() == 256 {
@@ -2472,6 +2503,13 @@ pub fn asset_root(project_path: &Path, project: &Project) -> Result<PathBuf> {
     Ok(assets)
 }
 impl Runtime {
+    /// Raises or lowers the resident published-image bytes (platform budget;
+    /// the desktop default is 512 MiB and an embedded mobile host may raise
+    /// it when a retail scene holds more, per docs/MEMORY_MANAGEMENT.md).
+    pub fn set_published_image_budget(&mut self, bytes: usize) {
+        self.host.published_images.set_budget(bytes);
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load(path: &Path, writable: &Path) -> Result<Self> {
         Self::with_registry(
@@ -2610,6 +2648,7 @@ impl Runtime {
                 canvas_images: crate::canvas_images::Broker::new(assets.store_id()),
                 capture_canvas,
                 pending_canvas_size: None,
+                pending_asset_mounts: BTreeSet::new(),
                 vfx_image_dependencies: BTreeSet::new(),
                 display: None,
                 window_focused: None,
@@ -2641,6 +2680,7 @@ impl Runtime {
                 media: Default::default(),
                 fonts,
                 text,
+                translation: None,
                 decoders: assets.decoders.clone(),
                 image_dimensions: BTreeMap::new(),
             },
@@ -2735,6 +2775,27 @@ impl Runtime {
             .channel_audio
             .configure_preparation(self.assets.io_tasks(), enabled);
     }
+    /// Mount a validated translation override. Whole-string replacement of
+    /// submitted text runs then happens at the shared submit convergence
+    /// point (ADR 0105 `SATD-crysirror-runtime-translation-override`).
+    pub fn mount_translation(&mut self, table: crate::translation::Table) {
+        self.host.translation = Some(crate::translation::Override::new(table));
+    }
+    /// Load and mount `pc2android-l10n.tsv`. A malformed table fails by name
+    /// before any VM starts; the caller must not fall back to the raw text.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn install_translation_override(&mut self, path: &Path) -> Result<()> {
+        self.mount_translation(crate::translation::Table::load(path)?);
+        Ok(())
+    }
+    /// Override counters for the host `Status.translation`; `None` when no
+    /// table is mounted.
+    pub fn translation_status(&self) -> Option<crate::translation::Status> {
+        self.host
+            .translation
+            .as_ref()
+            .map(crate::translation::Override::status)
+    }
     /// True while a standalone native/media audio frame awaits worker completion.
     pub fn audio_frame_pending(&self) -> bool {
         self.audio_frame.is_some()
@@ -2823,6 +2884,7 @@ impl Runtime {
             .any(|session| session.vm.presentation_pending())
     }
     fn tick_inner(&mut self, delta_ms: u64, input: InputFrame, render_audio: bool) -> Result<()> {
+        self.drain_asset_mounts()?;
         ensure!(
             self.audio_frame.is_none() && !self.host.channel_audio.mixer.is_rendering(),
             "audio frame pending before runtime tick"
@@ -3019,6 +3081,19 @@ impl Runtime {
     /// Applies pending puppet commands, advances every puppet layer and
     /// publishes its meshes (ADR 0029). Texture paths become client asset
     /// paths relative to the rig file.
+    /// Re-synchronizes the renderer's asset storage for every client whose
+    /// provider mount landed since the last tick.
+    fn drain_asset_mounts(&mut self) -> Result<()> {
+        let pending: Vec<ClientId> = self.host.pending_asset_mounts.iter().copied().collect();
+        for client in pending {
+            let storage = core(self.host.fs.storage(client))?;
+            self.assets.refresh_storage(client, storage)?;
+            self.physics.invalidate_client(client.0);
+            self.host.pending_asset_mounts.remove(&client);
+        }
+        Ok(())
+    }
+
     fn tick_puppets(&mut self, delta_ms: u64) -> Result<()> {
         for (client, id, asset) in self.host.engine.layers.puppet_layers() {
             let rig = self.puppet_rig(ClientId(client), &asset)?;

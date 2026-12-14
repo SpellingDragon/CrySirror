@@ -200,15 +200,15 @@ fn artemis_pluto_roundtrip_covers_recovered_tags() {
     assert_eq!(zero, WireValue::Nil);
     assert_eq!(pluto::encode(&WireValue::Int(0)).unwrap(), vec![0u8; 8]);
 
-    // Unrecovered: a non-zero table marker is the duplicate/reference form.
+    // Unrecovered: a non-zero table marker is the `__persist` proxy form.
     let mut reference = Vec::new();
     pluto_table_head(&mut reference, 1);
     reference.truncate(reference.len() - 4);
-    word(&mut reference, 7); // marker 7: the reference form
-    let error = pluto::decode(&reference).expect_err("a reference marker fails");
+    word(&mut reference, 7); // marker 7: the `__persist` proxy form
+    let error = pluto::decode(&reference).expect_err("a proxy marker fails");
     assert!(
-        format!("{error:#}").contains("duplicate/reference"),
-        "the failure names the unrecovered form: {error:#}"
+        format!("{error:#}").contains("__persist"),
+        "the failure names the proxy form: {error:#}"
     );
 
     // Unrecovered: an out-of-order object index is a back reference.

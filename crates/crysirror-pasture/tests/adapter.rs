@@ -15,8 +15,10 @@ use crysirror_core::{
     Error,
 };
 use crysirror_pasture::{
-    adapter::{Config, Factory, PastureVm, CANVAS, ENGINE_ID},
-    data, text,
+    adapter::{Config, Factory, PastureVm, Screens, CANVAS, ENGINE_ID},
+    data,
+    story::{PageDispatch, PageScheduler},
+    text,
 };
 use crysirror_runtime::{
     model::{Action, ClientSpec},
@@ -351,4 +353,44 @@ fn test_factory_recreates_equivalent_vm() {
         json!(CANVAS),
         "the canvas in diagnostics is the native client extent"
     );
+}
+
+#[test]
+fn pasture_command_bar_respects_live_gates_and_story_sync() {
+    let mut screens = Screens::new();
+    assert_eq!(screens.bar_gate(), 0, "boot leaves 0xc4bdf78 = 0");
+    assert!(!screens.command_bar_gate(0));
+    assert!(!screens.command_bar_gate(1));
+
+    // Game entry activates 0xc4bdf78 = 1, leaving script_state (0xc4bdf58) as
+    // the sole runtime lock while scripted dialogue or non-zero states run.
+    screens.enter_game();
+    assert_eq!(screens.bar_gate(), 1, "enter_game sets 0xc4bdf78 = 1");
+    assert!(screens.command_bar_gate(0));
+    for blocked_state in [1, 2, 4, 5] {
+        assert!(
+            !screens.command_bar_gate(blocked_state),
+            "script_state {blocked_state} must suppress the command bar"
+        );
+    }
+
+    // Explicit clearing of 0xc4bdf78 suppresses the bar even at script_state == 0.
+    screens.set_bar_gate(0);
+    assert!(!screens.command_bar_gate(0));
+
+    // Boundary dispatch effect (`0x488d18`) writes 0xc4bdf78 = 1 and clears
+    // script_state to 0 so applying the effect reopens the bar gate.
+    let dispatch = PageScheduler::dispatch(0x488d18, 0x400000, 0x88d18).unwrap();
+    let PageDispatch::End { effect } = dispatch else {
+        panic!("0x488d18 is a loadless tail row");
+    };
+    assert_eq!(effect.bar_gate(), Some(1));
+    assert_eq!(effect.resolved_script_state(), 0);
+    screens.set_bar_gate(effect.bar_gate().unwrap());
+    assert!(screens.command_bar_gate(effect.resolved_script_state()));
+
+    // Returning to title clears 0xc4bdf78 = 0.
+    screens.enter_title();
+    assert_eq!(screens.bar_gate(), 0);
+    assert!(!screens.command_bar_gate(0));
 }

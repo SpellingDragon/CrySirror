@@ -11369,6 +11369,7 @@ mod input_tests {
     }
 
     #[test]
+    #[cfg(feature = "desktop-window")]
     fn keys_reach_the_scripts_as_windows_virtual_keys() {
         use winit::keyboard::KeyCode;
 

@@ -23,9 +23,13 @@ by global name or `(class, method)`, independently of WS2 opcodes.
 
 Desktop detection uses `AdvHD.exe` and Pulltop-layout ARCs, canvas 1280×720,
 start scene `START`. Other callers must supply archive order, entry and profile.
-`0x42` attributes and `0x46` groups 10/11 are retained without visible semantics;
-weather meanings at `0x56/0x5C` remain inferred. V1/V2 decode rows are not runtime
-support. Other unlisted opcodes/methods fail visibly.
+`0x42` attributes compose the layer (additive blend, screen-fixed against the
+0x67 quake, excluded from snapshot composition), `0x46` groups 10/11 carry the
+layer's clip and source-crop rects, and `0x56/0x5C` compose and stop the streak
+weather from the instruction's operand block. Those field meanings follow the
+operand form the reviewed scripts pass; the packed executable was not
+disassembled. V1/V2 decode rows are not runtime support. Other unlisted
+opcodes/methods fail visibly.
 
 Source/provenance: [crate](../../crates/crysirror-willplus/),
 [WS2 layouts](../../crates/crysirror-willplus/src/tables.rs),
@@ -40,103 +44,105 @@ Generation establishes documentation consistency, not a platform/game run.
 
 | Status | Entries |
 | --- | ---: |
-| Decode only | 340 |
+| Decode only | 331 |
 | Empty handler | 7 |
-| Handled | 164 |
-| Partial | 8 |
+| Handled | 182 |
 
-These tables cover the checked-in catalogues and explicit dispatch branches. An engine-wide upstream denominator is not inferred from these rows.
+No row is `Partial`: every former gap has an executable branch, and the row's
+condition column states the remaining restriction. These tables cover the
+checked-in catalogues and explicit dispatch branches. An engine-wide upstream
+denominator is not inferred from these rows.
 
 ## Lua class dispatch / Bridge<'_>
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `("CLegacyFontInfo", add)` | add | Handled | — | [vm.rs:1767](../../crates/crysirror-willplus/src/vm.rs#L1767) |
-| `("CLegacyFontInfo", changeColor)` | change Color | Handled | — | [vm.rs:1776](../../crates/crysirror-willplus/src/vm.rs#L1776) |
-| `("CLegacyFontInfo", create)` | create | Handled | — | [vm.rs:1766](../../crates/crysirror-willplus/src/vm.rs#L1766) |
-| `("CLegacyFontInfo", remove)` | remove | Handled | — | [vm.rs:1772](../../crates/crysirror-willplus/src/vm.rs#L1772) |
-| `("lua_AutoCursor", AutoCursor)` | Pointer warp toward a button (mouseAutoMove setting): the host does not move the OS pointer, so no auto-move is ever ru… | Handled | — | [vm.rs:1805](../../crates/crysirror-willplus/src/vm.rs#L1805) |
-| `("lua_AutoCursor", GetCursorPos)` | Get Cursor Pos | Handled | — | [vm.rs:1807](../../crates/crysirror-willplus/src/vm.rs#L1807) |
-| `("lua_AutoCursor", IsMove)` | Is Move | Handled | — | [vm.rs:1806](../../crates/crysirror-willplus/src/vm.rs#L1806) |
-| `("lua_AutoCursor", SetCursor)` | Set Cursor | Handled | — | [vm.rs:1802](../../crates/crysirror-willplus/src/vm.rs#L1802) |
-| `("lua_DataSort", DeleteData)` | Delete Data | Handled | — | [vm.rs:1829](../../crates/crysirror-willplus/src/vm.rs#L1829) |
-| `("lua_DataSort", GetProtect)` | Get Protect | Handled | — | [vm.rs:1824](../../crates/crysirror-willplus/src/vm.rs#L1824) |
-| `("lua_DataSort", Insert)` | Insert | Handled | — | [vm.rs:1816](../../crates/crysirror-willplus/src/vm.rs#L1816) |
-| `("lua_DataSort", ResetMark)` | Save-list edit object: Insert lists a normal slot, Toggle marks it for deletion, DeleteData removes the marked slots | Handled | — | [vm.rs:1812](../../crates/crysirror-willplus/src/vm.rs#L1812) |
-| `("lua_DataSort", Toggle)` | Toggle | Handled | — | [vm.rs:1817](../../crates/crysirror-willplus/src/vm.rs#L1817) |
-| `("lua_DataSort", size)` | size | Handled | — | [vm.rs:1825](../../crates/crysirror-willplus/src/vm.rs#L1825) |
-| `("lua_MeasureTime", diff)` | Scale for effect delays measured since construction (1 = as authored) | Handled | — | [vm.rs:1809](../../crates/crysirror-willplus/src/vm.rs#L1809) |
-| `("lua_Mixer", getMasterMute)` | get Master Mute | Handled | — | [vm.rs:1847](../../crates/crysirror-willplus/src/vm.rs#L1847) |
-| `("lua_Mixer", getMasterVolume)` | Master volume 0..1000 and mute (config SOUND page); applied to every voice's gain at start | Handled | — | [vm.rs:1840](../../crates/crysirror-willplus/src/vm.rs#L1840) |
-| `("lua_Mixer", setMasterMute)` | set Master Mute | Handled | — | [vm.rs:1848](../../crates/crysirror-willplus/src/vm.rs#L1848) |
-| `("lua_Mixer", setMasterVolume)` | set Master Volume | Handled | — | [vm.rs:1841](../../crates/crysirror-willplus/src/vm.rs#L1841) |
-| `("lua_Registry", GetDWORD)` | Get DWORD | Handled | — | [vm.rs:1853](../../crates/crysirror-willplus/src/vm.rs#L1853) |
-| `("lua_Registry", IsKeyDWORD)` | Is Key DWORD | Handled | — | [vm.rs:1854](../../crates/crysirror-willplus/src/vm.rs#L1854) |
-| `("lua_Registry", SetDWORD)` | Set DWORD | Handled | — | [vm.rs:1855](../../crates/crysirror-willplus/src/vm.rs#L1855) |
-| `("lua_Sounds", BgmPlay)` | Bgm Play | Handled | — | [vm.rs:1783](../../crates/crysirror-willplus/src/vm.rs#L1783) |
-| `("lua_Sounds", BgmStop)` | Bgm Stop | Handled | — | [vm.rs:1794](../../crates/crysirror-willplus/src/vm.rs#L1794) |
-| `("lua_Sounds", IsPlaying)` | Is Playing | Handled | — | [vm.rs:1801](../../crates/crysirror-willplus/src/vm.rs#L1801) |
-| `("lua_Sounds", SndPlay)` | Snd Play | Handled | — | [vm.rs:1783](../../crates/crysirror-willplus/src/vm.rs#L1783) |
-| `("lua_Sounds", SndStop)` | Snd Stop | Handled | — | [vm.rs:1794](../../crates/crysirror-willplus/src/vm.rs#L1794) |
-| `(_, delete)` | delete | Handled | — | [vm.rs:1759](../../crates/crysirror-willplus/src/vm.rs#L1759) |
-| `(_, new)` | Construct an object | Handled | — | [vm.rs:1752](../../crates/crysirror-willplus/src/vm.rs#L1752) |
+| `("CLegacyFontInfo", add)` | add | Handled | — | [vm.rs:2017](../../crates/crysirror-willplus/src/vm.rs#L2017) |
+| `("CLegacyFontInfo", changeColor)` | change Color | Handled | — | [vm.rs:2026](../../crates/crysirror-willplus/src/vm.rs#L2026) |
+| `("CLegacyFontInfo", create)` | create | Handled | — | [vm.rs:1995](../../crates/crysirror-willplus/src/vm.rs#L1995) |
+| `("CLegacyFontInfo", remove)` | remove | Handled | — | [vm.rs:2022](../../crates/crysirror-willplus/src/vm.rs#L2022) |
+| `("lua_AutoCursor", AutoCursor)` | Pointer warp toward a button (mouseAutoMove setting): the host does not move the OS pointer, so no auto-move is ever ru… | Handled | — | [vm.rs:2067](../../crates/crysirror-willplus/src/vm.rs#L2067) |
+| `("lua_AutoCursor", GetCursorPos)` | Get Cursor Pos | Handled | — | [vm.rs:2069](../../crates/crysirror-willplus/src/vm.rs#L2069) |
+| `("lua_AutoCursor", IsMove)` | Is Move | Handled | — | [vm.rs:2068](../../crates/crysirror-willplus/src/vm.rs#L2068) |
+| `("lua_AutoCursor", SetCursor)` | Set Cursor | Handled | — | [vm.rs:2064](../../crates/crysirror-willplus/src/vm.rs#L2064) |
+| `("lua_DataSort", DeleteData)` | Delete Data | Handled | — | [vm.rs:2091](../../crates/crysirror-willplus/src/vm.rs#L2091) |
+| `("lua_DataSort", GetProtect)` | Get Protect | Handled | — | [vm.rs:2086](../../crates/crysirror-willplus/src/vm.rs#L2086) |
+| `("lua_DataSort", Insert)` | Insert | Handled | — | [vm.rs:2078](../../crates/crysirror-willplus/src/vm.rs#L2078) |
+| `("lua_DataSort", ResetMark)` | Save-list edit object: Insert lists a normal slot, Toggle marks it for deletion, DeleteData removes the marked slots | Handled | — | [vm.rs:2074](../../crates/crysirror-willplus/src/vm.rs#L2074) |
+| `("lua_DataSort", Toggle)` | Toggle | Handled | — | [vm.rs:2079](../../crates/crysirror-willplus/src/vm.rs#L2079) |
+| `("lua_DataSort", size)` | size | Handled | — | [vm.rs:2087](../../crates/crysirror-willplus/src/vm.rs#L2087) |
+| `("lua_MeasureTime", diff)` | Scale for effect delays measured since construction (1 = as authored) | Handled | — | [vm.rs:2071](../../crates/crysirror-willplus/src/vm.rs#L2071) |
+| `("lua_Mixer", getMasterMute)` | get Master Mute | Handled | — | [vm.rs:2109](../../crates/crysirror-willplus/src/vm.rs#L2109) |
+| `("lua_Mixer", getMasterVolume)` | Master volume 0..1000 and mute (config SOUND page); applied to every voice's gain at start | Handled | — | [vm.rs:2102](../../crates/crysirror-willplus/src/vm.rs#L2102) |
+| `("lua_Mixer", setMasterMute)` | set Master Mute | Handled | — | [vm.rs:2110](../../crates/crysirror-willplus/src/vm.rs#L2110) |
+| `("lua_Mixer", setMasterVolume)` | set Master Volume | Handled | — | [vm.rs:2103](../../crates/crysirror-willplus/src/vm.rs#L2103) |
+| `("lua_Registry", GetDWORD)` | Get DWORD | Handled | — | [vm.rs:2115](../../crates/crysirror-willplus/src/vm.rs#L2115) |
+| `("lua_Registry", IsKeyDWORD)` | Is Key DWORD | Handled | — | [vm.rs:2116](../../crates/crysirror-willplus/src/vm.rs#L2116) |
+| `("lua_Registry", SetDWORD)` | Set DWORD | Handled | — | [vm.rs:2117](../../crates/crysirror-willplus/src/vm.rs#L2117) |
+| `("lua_Sounds", BgmPlay)` | Bgm Play | Handled | — | [vm.rs:2033](../../crates/crysirror-willplus/src/vm.rs#L2033) |
+| `("lua_Sounds", BgmStop)` | Bgm Stop | Handled | — | [vm.rs:2056](../../crates/crysirror-willplus/src/vm.rs#L2056) |
+| `("lua_Sounds", IsPlaying)` | Is Playing | Handled | — | [vm.rs:2063](../../crates/crysirror-willplus/src/vm.rs#L2063) |
+| `("lua_Sounds", SndPlay)` | Snd Play | Handled | — | [vm.rs:2033](../../crates/crysirror-willplus/src/vm.rs#L2033) |
+| `("lua_Sounds", SndStop)` | Snd Stop | Handled | — | [vm.rs:2056](../../crates/crysirror-willplus/src/vm.rs#L2056) |
+| `(_, delete)` | delete | Handled | — | [vm.rs:2009](../../crates/crysirror-willplus/src/vm.rs#L2009) |
+| `(_, new)` | Construct an object | Handled | — | [vm.rs:2002](../../crates/crysirror-willplus/src/vm.rs#L2002) |
 
 ## Lua host API / layers / call / Layers
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `add` | add | Partial | AdvHD lua_Layers:add with text-style arguments ({} values) is not connected | [layers.rs:376](../../crates/crysirror-willplus/src/layers.rs#L376) |
-| `cancelEffect` | cancel Effect | Handled | — | [layers.rs:677](../../crates/crysirror-willplus/src/layers.rs#L677) |
-| `cancelSubLayerEffect` | cancel Sub Layer Effect | Handled | — | [layers.rs:677](../../crates/crysirror-willplus/src/layers.rs#L677) |
-| `clearHitTestAll` | clear Hit Test All | Handled | — | [layers.rs:630](../../crates/crysirror-willplus/src/layers.rs#L630) |
-| `clearText` | clear Text | Handled | — | [layers.rs:518](../../crates/crysirror-willplus/src/layers.rs#L518) |
-| `copySnap` | copy Snap | Handled | — | [layers.rs:783](../../crates/crysirror-willplus/src/layers.rs#L783) |
+| `add` | Create a set, or a styled text layer from the text-style values | Handled | — | [layers.rs:376](../../crates/crysirror-willplus/src/layers.rs#L376) |
+| `cancelEffect` | cancel Effect | Handled | — | [layers.rs:715](../../crates/crysirror-willplus/src/layers.rs#L715) |
+| `cancelSubLayerEffect` | cancel Sub Layer Effect | Handled | — | [layers.rs:715](../../crates/crysirror-willplus/src/layers.rs#L715) |
+| `clearHitTestAll` | clear Hit Test All | Handled | — | [layers.rs:668](../../crates/crysirror-willplus/src/layers.rs#L668) |
+| `clearText` | clear Text | Handled | — | [layers.rs:556](../../crates/crysirror-willplus/src/layers.rs#L556) |
+| `copySnap` | copy Snap | Handled | — | [layers.rs:821](../../crates/crysirror-willplus/src/layers.rs#L821) |
 | `create` | create | Handled | — | [layers.rs:375](../../crates/crysirror-willplus/src/layers.rs#L375) |
 | `delete` | delete | Handled | — | [layers.rs:375](../../crates/crysirror-willplus/src/layers.rs#L375) |
-| `effectText` | effectText reveals the text at the message speed, then the host calls onMessageOutEnd(set) (config TEXT page sample) | Handled | — | [layers.rs:493](../../crates/crysirror-willplus/src/layers.rs#L493) |
-| `forwardLayerOrder` | forward Layer Order | Handled | — | [layers.rs:719](../../crates/crysirror-willplus/src/layers.rs#L719) |
-| `getAnimationState` | get Animation State | Handled | — | [layers.rs:762](../../crates/crysirror-willplus/src/layers.rs#L762) |
-| `getCursorPos` | get Cursor Pos | Handled | — | [layers.rs:639](../../crates/crysirror-willplus/src/layers.rs#L639) |
+| `effectText` | effectText reveals the text at the message speed, then the host calls onMessageOutEnd(set) (config TEXT page sample) | Handled | — | [layers.rs:531](../../crates/crysirror-willplus/src/layers.rs#L531) |
+| `forwardLayerOrder` | forward Layer Order | Handled | — | [layers.rs:757](../../crates/crysirror-willplus/src/layers.rs#L757) |
+| `getAnimationState` | get Animation State | Handled | — | [layers.rs:800](../../crates/crysirror-willplus/src/layers.rs#L800) |
+| `getCursorPos` | get Cursor Pos | Handled | — | [layers.rs:677](../../crates/crysirror-willplus/src/layers.rs#L677) |
 | `getParam` | get Param | Handled | — | [layers.rs:368](../../crates/crysirror-willplus/src/layers.rs#L368) |
-| `getScreenAspect` | get Screen Aspect | Handled | — | [layers.rs:776](../../crates/crysirror-willplus/src/layers.rs#L776) |
+| `getScreenAspect` | get Screen Aspect | Handled | — | [layers.rs:814](../../crates/crysirror-willplus/src/layers.rs#L814) |
 | `getSubLayerParam` | get Sub Layer Param | Handled | — | [layers.rs:369](../../crates/crysirror-willplus/src/layers.rs#L369) |
-| `initSubLayer` | init Sub Layer | Handled | — | [layers.rs:534](../../crates/crysirror-willplus/src/layers.rs#L534) |
-| `insertLayer` | insert Layer | Handled | — | [layers.rs:400](../../crates/crysirror-willplus/src/layers.rs#L400) |
-| `insertLogPreviewLayer` | insert Log Preview Layer | Handled | — | [layers.rs:452](../../crates/crysirror-willplus/src/layers.rs#L452) |
-| `insertPNARefLayer` | insert PNARef Layer | Handled | — | [layers.rs:428](../../crates/crysirror-willplus/src/layers.rs#L428) |
-| `insertPreviewLayer` | insert Preview Layer | Handled | — | [layers.rs:463](../../crates/crysirror-willplus/src/layers.rs#L463) |
-| `insertTextLayer` | insert Text Layer | Handled | — | [layers.rs:473](../../crates/crysirror-willplus/src/layers.rs#L473) |
-| `insertThumbnailLayer` | insert Thumbnail Layer | Handled | — | [layers.rs:443](../../crates/crysirror-willplus/src/layers.rs#L443) |
-| `isEffect` | is Effect | Handled | — | [layers.rs:693](../../crates/crysirror-willplus/src/layers.rs#L693) |
-| `isMosaic` | is Mosaic | Handled | — | [layers.rs:777](../../crates/crysirror-willplus/src/layers.rs#L777) |
-| `isTransition` | is Transition | Handled | — | [layers.rs:715](../../crates/crysirror-willplus/src/layers.rs#L715) |
-| `isVisible` | is Visible | Handled | — | [layers.rs:619](../../crates/crysirror-willplus/src/layers.rs#L619) |
-| `messageLength` | message Length | Handled | — | [layers.rs:510](../../crates/crysirror-willplus/src/layers.rs#L510) |
-| `remove` | remove | Handled | — | [layers.rs:388](../../crates/crysirror-willplus/src/layers.rs#L388) |
-| `removeLayer` | remove Layer | Handled | — | [layers.rs:527](../../crates/crysirror-willplus/src/layers.rs#L527) |
-| `removeSnap` | remove Snap | Handled | — | [layers.rs:784](../../crates/crysirror-willplus/src/layers.rs#L784) |
-| `rtSnap` | rt Snap | Handled | — | [layers.rs:783](../../crates/crysirror-willplus/src/layers.rs#L783) |
-| `setAnimation` | set Animation | Handled | — | [layers.rs:734](../../crates/crysirror-willplus/src/layers.rs#L734) |
-| `setBlurCount` | Snapshot blur radius for menu backgrounds (snapshots compose live) | Handled | — | [layers.rs:775](../../crates/crysirror-willplus/src/layers.rs#L775) |
-| `setEffect` | set Effect | Handled | — | [layers.rs:646](../../crates/crysirror-willplus/src/layers.rs#L646) |
-| `setForceBG` | set Force BG | Handled | — | [layers.rs:788](../../crates/crysirror-willplus/src/layers.rs#L788) |
-| `setOverlaySet` | set Overlay Set | Handled | — | [layers.rs:767](../../crates/crysirror-willplus/src/layers.rs#L767) |
-| `setParam` | set Param | Handled | — | [layers.rs:583](../../crates/crysirror-willplus/src/layers.rs#L583) |
-| `setSnap` | setSnap2 re-takes an existing snapshot (log redraw) | Handled | — | [layers.rs:779](../../crates/crysirror-willplus/src/layers.rs#L779) |
-| `setSnap2` | setSnap2 re-takes an existing snapshot (log redraw) | Handled | — | [layers.rs:779](../../crates/crysirror-willplus/src/layers.rs#L779) |
-| `setSubLayerEffect` | set Sub Layer Effect | Handled | — | [layers.rs:646](../../crates/crysirror-willplus/src/layers.rs#L646) |
-| `setSubLayerHitTest` | set Sub Layer Hit Test | Handled | — | [layers.rs:623](../../crates/crysirror-willplus/src/layers.rs#L623) |
-| `setSubLayerParam` | set Sub Layer Param | Handled | — | [layers.rs:547](../../crates/crysirror-willplus/src/layers.rs#L547) |
-| `setSubLayerVisible` | set Sub Layer Visible | Handled | — | [layers.rs:541](../../crates/crysirror-willplus/src/layers.rs#L541) |
-| `setText` | effectText reveals the text at the message speed, then the host calls onMessageOutEnd(set) (config TEXT page sample) | Handled | — | [layers.rs:493](../../crates/crysirror-willplus/src/layers.rs#L493) |
-| `setVisible` | set Visible | Handled | — | [layers.rs:613](../../crates/crysirror-willplus/src/layers.rs#L613) |
-| `startAnimation` | start Animation | Handled | — | [layers.rs:743](../../crates/crysirror-willplus/src/layers.rs#L743) |
-| `startEffect` | start Effect | Handled | — | [layers.rs:665](../../crates/crysirror-willplus/src/layers.rs#L665) |
-| `startSubLayerEffect` | start Sub Layer Effect | Handled | — | [layers.rs:665](../../crates/crysirror-willplus/src/layers.rs#L665) |
-| `startTransition` | start Transition | Handled | — | [layers.rs:700](../../crates/crysirror-willplus/src/layers.rs#L700) |
-| `stopAnimation` | stop Animation | Handled | — | [layers.rs:753](../../crates/crysirror-willplus/src/layers.rs#L753) |
-| `swapLayerOrder` | swap Layer Order | Handled | — | [layers.rs:719](../../crates/crysirror-willplus/src/layers.rs#L719) |
-| `updateTextColor` | Text layers read their CLegacyFontInfo colours at composition | Handled | — | [layers.rs:773](../../crates/crysirror-willplus/src/layers.rs#L773) |
+| `initSubLayer` | init Sub Layer | Handled | — | [layers.rs:572](../../crates/crysirror-willplus/src/layers.rs#L572) |
+| `insertLayer` | insert Layer | Handled | — | [layers.rs:438](../../crates/crysirror-willplus/src/layers.rs#L438) |
+| `insertLogPreviewLayer` | insert Log Preview Layer | Handled | — | [layers.rs:490](../../crates/crysirror-willplus/src/layers.rs#L490) |
+| `insertPNARefLayer` | insert PNARef Layer | Handled | — | [layers.rs:466](../../crates/crysirror-willplus/src/layers.rs#L466) |
+| `insertPreviewLayer` | insert Preview Layer | Handled | — | [layers.rs:501](../../crates/crysirror-willplus/src/layers.rs#L501) |
+| `insertTextLayer` | insert Text Layer | Handled | — | [layers.rs:511](../../crates/crysirror-willplus/src/layers.rs#L511) |
+| `insertThumbnailLayer` | insert Thumbnail Layer | Handled | — | [layers.rs:481](../../crates/crysirror-willplus/src/layers.rs#L481) |
+| `isEffect` | is Effect | Handled | — | [layers.rs:731](../../crates/crysirror-willplus/src/layers.rs#L731) |
+| `isMosaic` | is Mosaic | Handled | — | [layers.rs:815](../../crates/crysirror-willplus/src/layers.rs#L815) |
+| `isTransition` | is Transition | Handled | — | [layers.rs:753](../../crates/crysirror-willplus/src/layers.rs#L753) |
+| `isVisible` | is Visible | Handled | — | [layers.rs:657](../../crates/crysirror-willplus/src/layers.rs#L657) |
+| `messageLength` | message Length | Handled | — | [layers.rs:548](../../crates/crysirror-willplus/src/layers.rs#L548) |
+| `remove` | remove | Handled | — | [layers.rs:426](../../crates/crysirror-willplus/src/layers.rs#L426) |
+| `removeLayer` | remove Layer | Handled | — | [layers.rs:565](../../crates/crysirror-willplus/src/layers.rs#L565) |
+| `removeSnap` | remove Snap | Handled | — | [layers.rs:822](../../crates/crysirror-willplus/src/layers.rs#L822) |
+| `rtSnap` | rt Snap | Handled | — | [layers.rs:821](../../crates/crysirror-willplus/src/layers.rs#L821) |
+| `setAnimation` | set Animation | Handled | — | [layers.rs:772](../../crates/crysirror-willplus/src/layers.rs#L772) |
+| `setBlurCount` | Snapshot blur radius for menu backgrounds (snapshots compose live) | Handled | — | [layers.rs:813](../../crates/crysirror-willplus/src/layers.rs#L813) |
+| `setEffect` | set Effect | Handled | — | [layers.rs:684](../../crates/crysirror-willplus/src/layers.rs#L684) |
+| `setForceBG` | set Force BG | Handled | — | [layers.rs:826](../../crates/crysirror-willplus/src/layers.rs#L826) |
+| `setOverlaySet` | set Overlay Set | Handled | — | [layers.rs:805](../../crates/crysirror-willplus/src/layers.rs#L805) |
+| `setParam` | set Param | Handled | — | [layers.rs:621](../../crates/crysirror-willplus/src/layers.rs#L621) |
+| `setSnap` | setSnap2 re-takes an existing snapshot (log redraw) | Handled | — | [layers.rs:817](../../crates/crysirror-willplus/src/layers.rs#L817) |
+| `setSnap2` | setSnap2 re-takes an existing snapshot (log redraw) | Handled | — | [layers.rs:817](../../crates/crysirror-willplus/src/layers.rs#L817) |
+| `setSubLayerEffect` | set Sub Layer Effect | Handled | — | [layers.rs:684](../../crates/crysirror-willplus/src/layers.rs#L684) |
+| `setSubLayerHitTest` | set Sub Layer Hit Test | Handled | — | [layers.rs:661](../../crates/crysirror-willplus/src/layers.rs#L661) |
+| `setSubLayerParam` | set Sub Layer Param | Handled | — | [layers.rs:585](../../crates/crysirror-willplus/src/layers.rs#L585) |
+| `setSubLayerVisible` | set Sub Layer Visible | Handled | — | [layers.rs:579](../../crates/crysirror-willplus/src/layers.rs#L579) |
+| `setText` | effectText reveals the text at the message speed, then the host calls onMessageOutEnd(set) (config TEXT page sample) | Handled | — | [layers.rs:531](../../crates/crysirror-willplus/src/layers.rs#L531) |
+| `setVisible` | set Visible | Handled | — | [layers.rs:651](../../crates/crysirror-willplus/src/layers.rs#L651) |
+| `startAnimation` | start Animation | Handled | — | [layers.rs:781](../../crates/crysirror-willplus/src/layers.rs#L781) |
+| `startEffect` | start Effect | Handled | — | [layers.rs:703](../../crates/crysirror-willplus/src/layers.rs#L703) |
+| `startSubLayerEffect` | start Sub Layer Effect | Handled | — | [layers.rs:703](../../crates/crysirror-willplus/src/layers.rs#L703) |
+| `startTransition` | start Transition | Handled | — | [layers.rs:738](../../crates/crysirror-willplus/src/layers.rs#L738) |
+| `stopAnimation` | stop Animation | Handled | — | [layers.rs:791](../../crates/crysirror-willplus/src/layers.rs#L791) |
+| `swapLayerOrder` | swap Layer Order | Handled | — | [layers.rs:757](../../crates/crysirror-willplus/src/layers.rs#L757) |
+| `updateTextColor` | Text layers read their CLegacyFontInfo colours at composition | Handled | — | [layers.rs:811](../../crates/crysirror-willplus/src/layers.rs#L811) |
 
 ## Lua host API / log / call
 
@@ -157,32 +163,33 @@ These tables cover the checked-in catalogues and explicit dispatch branches. An 
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `CSaveDataManager__lua_FindNewData` | (mode, ..) -> (mode of the newest data, its slot); slot 0 when empty | Handled | — | [vm.rs:1701](../../crates/crysirror-willplus/src/vm.rs#L1701) |
-| `CSaveDataManager__lua_GetEnabled` | CSave Data Manager lua Get Enabled | Handled | — | [vm.rs:1693](../../crates/crysirror-willplus/src/vm.rs#L1693) |
-| `CSaveDataManager__lua_GetSaveDataDate` | CSave Data Manager lua Get Save Data Date | Handled | — | [vm.rs:1694](../../crates/crysirror-willplus/src/vm.rs#L1694) |
-| `CSaveDataManager__lua_GetSaveDataText` | CSave Data Manager lua Get Save Data Text | Handled | — | [vm.rs:1695](../../crates/crysirror-willplus/src/vm.rs#L1695) |
-| `CSaveDataManager__lua_GetSavePath` | CSave Data Manager lua Get Save Path | Handled | — | [vm.rs:1707](../../crates/crysirror-willplus/src/vm.rs#L1707) |
-| `CSaveDataManager__lua_GetThumbnailPath` | CSave Data Manager lua Get Thumbnail Path | Handled | — | [vm.rs:1696](../../crates/crysirror-willplus/src/vm.rs#L1696) |
-| `CSaveDataManager__lua_IsData` | CSave Data Manager lua Is Data | Handled | — | [vm.rs:1693](../../crates/crysirror-willplus/src/vm.rs#L1693) |
-| `CSaveDataManager__lua_IsResume` | CSave Data Manager lua Is Resume | Handled | — | [vm.rs:1692](../../crates/crysirror-willplus/src/vm.rs#L1692) |
-| `D3DApp__lua_PostMouseMove` | Re-deliver the pointer next frame (hover refresh after a menu) | Handled | — | [vm.rs:1668](../../crates/crysirror-willplus/src/vm.rs#L1668) |
-| `LegacyGame__lua_GetFlag` | Legacy Game lua Get Flag | Handled | — | [vm.rs:1618](../../crates/crysirror-willplus/src/vm.rs#L1618) |
-| `LegacyGame__lua_GetGameState` | Legacy Game lua Get Game State | Handled | — | [vm.rs:1599](../../crates/crysirror-willplus/src/vm.rs#L1599) |
-| `LegacyGame__lua_GetString` | Legacy Game lua Get String | Handled | — | [vm.rs:1643](../../crates/crysirror-willplus/src/vm.rs#L1643) |
-| `LegacyGame__lua_GetVariable` | Legacy Game lua Get Variable | Handled | — | [vm.rs:1633](../../crates/crysirror-willplus/src/vm.rs#L1633) |
-| `LegacyGame__lua_NeedPreview` | Config display-mode preview (window/fullscreen are host policy) | Handled | — | [vm.rs:1681](../../crates/crysirror-willplus/src/vm.rs#L1681) |
-| `LegacyGame__lua_NeedProcess` | Legacy Game lua Need Process | Handled | — | [vm.rs:1648](../../crates/crysirror-willplus/src/vm.rs#L1648) |
-| `LegacyGame__lua_NeedShell` | Opening a web page (survey / site links) is not done from game data; the request is reported | Handled | — | [vm.rs:1684](../../crates/crysirror-willplus/src/vm.rs#L1684) |
-| `LegacyGame__lua_NeedVolumeUpdate` | Volume settings changed for a category: playing voices take their new gains after this call | Handled | — | [vm.rs:1674](../../crates/crysirror-willplus/src/vm.rs#L1674) |
-| `LegacyGame__lua_SelectItem` | Legacy Game lua Select Item | Handled | — | [vm.rs:1611](../../crates/crysirror-willplus/src/vm.rs#L1611) |
-| `LegacyGame__lua_SetFlag` | Legacy Game lua Set Flag | Handled | — | [vm.rs:1619](../../crates/crysirror-willplus/src/vm.rs#L1619) |
-| `LegacyGame__lua_SetGameState` | One argument toggles: hide/unhide, skip on/off and the DISABLEDATA backup/restore pairs all call it that way | Handled | — | [vm.rs:1602](../../crates/crysirror-willplus/src/vm.rs#L1602) |
-| `LegacyGame__lua_SetLoadProc` | Load hook names (cast-off/tips features this title disables) | Handled | — | [vm.rs:1679](../../crates/crysirror-willplus/src/vm.rs#L1679) |
-| `LegacyGame__lua_SetSaveComment` | Legacy Game lua Set Save Comment | Handled | — | [vm.rs:1688](../../crates/crysirror-willplus/src/vm.rs#L1688) |
-| `LegacyGame__lua_SetString` | Legacy Game lua Set String | Handled | — | [vm.rs:1644](../../crates/crysirror-willplus/src/vm.rs#L1644) |
-| `LegacyGame__lua_SetVariable` | Legacy Game lua Set Variable | Handled | — | [vm.rs:1638](../../crates/crysirror-willplus/src/vm.rs#L1638) |
-| `MyConv__lua_sjistoutf8` | My Conv lua sjistoutf8 | Handled | — | [vm.rs:1715](../../crates/crysirror-willplus/src/vm.rs#L1715) |
-| `MyConv__lua_utf8tosjis` | My Conv lua utf8tosjis | Handled | — | [vm.rs:1708](../../crates/crysirror-willplus/src/vm.rs#L1708) |
+| `CSaveDataManager__lua_FindNewData` | (mode, ..) -> (mode of the newest data, its slot); slot 0 when empty | Handled | — | [vm.rs:1951](../../crates/crysirror-willplus/src/vm.rs#L1951) |
+| `CSaveDataManager__lua_GetEnabled` | CSave Data Manager lua Get Enabled | Handled | — | [vm.rs:1943](../../crates/crysirror-willplus/src/vm.rs#L1943) |
+| `CSaveDataManager__lua_GetSaveDataChapter` | CSave Data Manager lua Get Save Data Chapter | Handled | — | [vm.rs:2168](../../crates/crysirror-willplus/src/vm.rs#L2168) |
+| `CSaveDataManager__lua_GetSaveDataDate` | CSave Data Manager lua Get Save Data Date | Handled | — | [vm.rs:1944](../../crates/crysirror-willplus/src/vm.rs#L1944) |
+| `CSaveDataManager__lua_GetSaveDataText` | CSave Data Manager lua Get Save Data Text | Handled | — | [vm.rs:1945](../../crates/crysirror-willplus/src/vm.rs#L1945) |
+| `CSaveDataManager__lua_GetSavePath` | CSave Data Manager lua Get Save Path | Handled | — | [vm.rs:1957](../../crates/crysirror-willplus/src/vm.rs#L1957) |
+| `CSaveDataManager__lua_GetThumbnailPath` | CSave Data Manager lua Get Thumbnail Path | Handled | — | [vm.rs:1946](../../crates/crysirror-willplus/src/vm.rs#L1946) |
+| `CSaveDataManager__lua_IsData` | CSave Data Manager lua Is Data | Handled | — | [vm.rs:1943](../../crates/crysirror-willplus/src/vm.rs#L1943) |
+| `CSaveDataManager__lua_IsResume` | CSave Data Manager lua Is Resume | Handled | — | [vm.rs:1942](../../crates/crysirror-willplus/src/vm.rs#L1942) |
+| `D3DApp__lua_PostMouseMove` | Re-deliver the pointer next frame (hover refresh after a menu) | Handled | — | [vm.rs:1918](../../crates/crysirror-willplus/src/vm.rs#L1918) |
+| `LegacyGame__lua_GetFlag` | Legacy Game lua Get Flag | Handled | — | [vm.rs:1868](../../crates/crysirror-willplus/src/vm.rs#L1868) |
+| `LegacyGame__lua_GetGameState` | Legacy Game lua Get Game State | Handled | — | [vm.rs:1849](../../crates/crysirror-willplus/src/vm.rs#L1849) |
+| `LegacyGame__lua_GetString` | Legacy Game lua Get String | Handled | — | [vm.rs:1893](../../crates/crysirror-willplus/src/vm.rs#L1893) |
+| `LegacyGame__lua_GetVariable` | Legacy Game lua Get Variable | Handled | — | [vm.rs:1883](../../crates/crysirror-willplus/src/vm.rs#L1883) |
+| `LegacyGame__lua_NeedPreview` | Config display-mode preview (window/fullscreen are host policy) | Handled | — | [vm.rs:1931](../../crates/crysirror-willplus/src/vm.rs#L1931) |
+| `LegacyGame__lua_NeedProcess` | Legacy Game lua Need Process | Handled | — | [vm.rs:1898](../../crates/crysirror-willplus/src/vm.rs#L1898) |
+| `LegacyGame__lua_NeedShell` | Opening a web page (survey / site links) is not done from game data; the request is reported | Handled | — | [vm.rs:1934](../../crates/crysirror-willplus/src/vm.rs#L1934) |
+| `LegacyGame__lua_NeedVolumeUpdate` | Volume settings changed for a category: playing voices take their new gains after this call | Handled | — | [vm.rs:1924](../../crates/crysirror-willplus/src/vm.rs#L1924) |
+| `LegacyGame__lua_SelectItem` | Legacy Game lua Select Item | Handled | — | [vm.rs:1861](../../crates/crysirror-willplus/src/vm.rs#L1861) |
+| `LegacyGame__lua_SetFlag` | Legacy Game lua Set Flag | Handled | — | [vm.rs:1869](../../crates/crysirror-willplus/src/vm.rs#L1869) |
+| `LegacyGame__lua_SetGameState` | One argument toggles: hide/unhide, skip on/off and the DISABLEDATA backup/restore pairs all call it that way | Handled | — | [vm.rs:1852](../../crates/crysirror-willplus/src/vm.rs#L1852) |
+| `LegacyGame__lua_SetLoadProc` | Load hook names (cast-off/tips features this title disables) | Handled | — | [vm.rs:1929](../../crates/crysirror-willplus/src/vm.rs#L1929) |
+| `LegacyGame__lua_SetSaveComment` | Legacy Game lua Set Save Comment | Handled | — | [vm.rs:1938](../../crates/crysirror-willplus/src/vm.rs#L1938) |
+| `LegacyGame__lua_SetString` | Legacy Game lua Set String | Handled | — | [vm.rs:1894](../../crates/crysirror-willplus/src/vm.rs#L1894) |
+| `LegacyGame__lua_SetVariable` | Legacy Game lua Set Variable | Handled | — | [vm.rs:1888](../../crates/crysirror-willplus/src/vm.rs#L1888) |
+| `MyConv__lua_sjistoutf8` | My Conv lua sjistoutf8 | Handled | — | [vm.rs:1965](../../crates/crysirror-willplus/src/vm.rs#L1965) |
+| `MyConv__lua_utf8tosjis` | My Conv lua utf8tosjis | Handled | — | [vm.rs:1958](../../crates/crysirror-willplus/src/vm.rs#L1958) |
 
 ## WS2 V1 opcodes
 
@@ -435,70 +442,70 @@ These tables cover the checked-in catalogues and explicit dispatch branches. An 
 
 | ID / API | Purpose | Status | Gap / condition | Source |
 | --- | --- | --- | --- | --- |
-| `0x00` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1111](../../crates/crysirror-willplus/src/vm.rs#L1111) |
-| `0x01` | Conditional branch | Partial | AdvHD 0x01 comparison operator {other} is not connected | [vm.rs:1112](../../crates/crysirror-willplus/src/vm.rs#L1112) |
-| `0x02` | Jump | Handled | — | [vm.rs:1135](../../crates/crysirror-willplus/src/vm.rs#L1135) |
-| `0x04` | Call a script | Handled | — | [vm.rs:1136](../../crates/crysirror-willplus/src/vm.rs#L1136) |
-| `0x05` | Return | Handled | — | [vm.rs:1143](../../crates/crysirror-willplus/src/vm.rs#L1143) |
-| `0x06` | Jump | Handled | — | [vm.rs:1135](../../crates/crysirror-willplus/src/vm.rs#L1135) |
-| `0x07` | Transfer to another script | Handled | — | [vm.rs:1148](../../crates/crysirror-willplus/src/vm.rs#L1148) |
-| `0x08` | 0x08: title EXIT | Handled | — | [vm.rs:1282](../../crates/crysirror-willplus/src/vm.rs#L1282) |
-| `0x09` | Variable arithmetic/assignment | Partial | AdvHD 0x09 operator {other} is not connected | [vm.rs:1161](../../crates/crysirror-willplus/src/vm.rs#L1161) |
+| `0x00` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1306](../../crates/crysirror-willplus/src/vm.rs#L1306) |
+| `0x01` | Conditional branch | Handled | Unknown operator encodings still fail (`compare`) | [vm.rs:1307](../../crates/crysirror-willplus/src/vm.rs#L1307) |
+| `0x02` | Jump | Handled | — | [vm.rs:1324](../../crates/crysirror-willplus/src/vm.rs#L1324) |
+| `0x04` | Call a script | Handled | — | [vm.rs:1325](../../crates/crysirror-willplus/src/vm.rs#L1325) |
+| `0x05` | Return | Handled | — | [vm.rs:1332](../../crates/crysirror-willplus/src/vm.rs#L1332) |
+| `0x06` | Jump | Handled | — | [vm.rs:1324](../../crates/crysirror-willplus/src/vm.rs#L1324) |
+| `0x07` | Transfer to another script | Handled | — | [vm.rs:1337](../../crates/crysirror-willplus/src/vm.rs#L1337) |
+| `0x08` | 0x08: title EXIT | Handled | — | [vm.rs:1473](../../crates/crysirror-willplus/src/vm.rs#L1473) |
+| `0x09` | Variable arithmetic/assignment | Handled | Unknown operators, zero division and out-of-range shifts fail (`arithmetic`) | [vm.rs:1350](../../crates/crysirror-willplus/src/vm.rs#L1350) |
 | `0x0A` | Operand layout: hf | Decode only | No extracted executor route | [tables.rs:267](../../crates/crysirror-willplus/src/tables.rs#L267) |
-| `0x0B` | Set a flag | Handled | — | [vm.rs:1176](../../crates/crysirror-willplus/src/vm.rs#L1176) |
+| `0x0B` | Set a flag | Handled | — | [vm.rs:1359](../../crates/crysirror-willplus/src/vm.rs#L1359) |
 | `0x0C` | Operand layout: hbh* | Decode only | No extracted executor route | [tables.rs:269](../../crates/crysirror-willplus/src/tables.rs#L269) |
-| `0x0D` | Fill variable range | Handled | — | [vm.rs:1184](../../crates/crysirror-willplus/src/vm.rs#L1184) |
-| `0x0E` | Fill flag range | Handled | — | [vm.rs:1190](../../crates/crysirror-willplus/src/vm.rs#L1190) |
-| `0x0F` | Present choices | Handled | — | [vm.rs:1225](../../crates/crysirror-willplus/src/vm.rs#L1225) |
-| `0x11` | Start named timer | Handled | — | [vm.rs:1201](../../crates/crysirror-willplus/src/vm.rs#L1201) |
-| `0x12` | Wait for named timer | Handled | — | [vm.rs:1206](../../crates/crysirror-willplus/src/vm.rs#L1206) |
-| `0x13` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:275](../../crates/crysirror-willplus/src/tables.rs#L275) |
-| `0x14` | Display message | Handled | — | [vm.rs:1215](../../crates/crysirror-willplus/src/vm.rs#L1215) |
-| `0x15` | Set speaker | Handled | — | [vm.rs:1223](../../crates/crysirror-willplus/src/vm.rs#L1223) |
-| `0x16` | Close message window | Handled | — | [vm.rs:1224](../../crates/crysirror-willplus/src/vm.rs#L1224) |
-| `0x17` | 0x17 / 0x71 close the title/menu reset sequences (after 0x68 b1): clear running tweens and pending queues / screen effe… | Handled | — | [vm.rs:1289](../../crates/crysirror-willplus/src/vm.rs#L1289) |
+| `0x0D` | Fill variable range | Handled | — | [vm.rs:1367](../../crates/crysirror-willplus/src/vm.rs#L1367) |
+| `0x0E` | Fill flag range | Handled | — | [vm.rs:1373](../../crates/crysirror-willplus/src/vm.rs#L1373) |
+| `0x0F` | Present choices | Handled | — | [vm.rs:1416](../../crates/crysirror-willplus/src/vm.rs#L1416) |
+| `0x11` | Start named timer (`sf` layout) | Handled | — | [vm.rs:1489](../../crates/crysirror-willplus/src/vm.rs#L1489) |
+| `0x12` | Wait for named timer | Handled | — | [vm.rs:1494](../../crates/crysirror-willplus/src/vm.rs#L1494) |
+| `0x13` | Subscript end sync marker | Handled | — | [vm.rs:1503](../../crates/crysirror-willplus/src/vm.rs#L1503) |
+| `0x14` | Display message | Handled | — | [vm.rs:1406](../../crates/crysirror-willplus/src/vm.rs#L1406) |
+| `0x15` | Set speaker | Handled | — | [vm.rs:1414](../../crates/crysirror-willplus/src/vm.rs#L1414) |
+| `0x16` | Close message window | Handled | — | [vm.rs:1415](../../crates/crysirror-willplus/src/vm.rs#L1415) |
+| `0x17` | 0x17 / 0x71 close the title/menu reset sequences (after 0x68 b1): clear running tweens and pending queues / screen effe… | Handled | — | [vm.rs:1480](../../crates/crysirror-willplus/src/vm.rs#L1480) |
 | `0x18` | Operand layout: bs | Decode only | No extracted executor route | [tables.rs:280](../../crates/crysirror-willplus/src/tables.rs#L280) |
 | `0x19` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:281](../../crates/crysirror-willplus/src/tables.rs#L281) |
-| `0x1A` | Call Lua | Handled | — | [vm.rs:1321](../../crates/crysirror-willplus/src/vm.rs#L1321) |
-| `0x1B` | Open system screen | Partial | AdvHD 0x1B system screen {other} is not connected | [vm.rs:1333](../../crates/crysirror-willplus/src/vm.rs#L1333) |
-| `0x1C` | Call Lua | Handled | — | [vm.rs:1346](../../crates/crysirror-willplus/src/vm.rs#L1346) |
-| `0x1D` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1271](../../crates/crysirror-willplus/src/vm.rs#L1271) |
-| `0x1E` | Play BGM | Handled | — | [vm.rs:1229](../../crates/crysirror-willplus/src/vm.rs#L1229) |
-| `0x1F` | Stop BGM | Handled | — | [vm.rs:1235](../../crates/crysirror-willplus/src/vm.rs#L1235) |
-| `0x20` | Set volume | Handled | — | [vm.rs:1259](../../crates/crysirror-willplus/src/vm.rs#L1259) |
+| `0x1A` | Call Lua | Handled | — | [vm.rs:1518](../../crates/crysirror-willplus/src/vm.rs#L1518) |
+| `0x1B` | Open system screen | Handled | Ids 0..9 map through `system_screen`/`screen_action`; other ids fail | [vm.rs:1653](../../crates/crysirror-willplus/src/vm.rs#L1653) |
+| `0x1C` | Call Lua | Handled | — | [vm.rs:1569](../../crates/crysirror-willplus/src/vm.rs#L1569) |
+| `0x1D` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1462](../../crates/crysirror-willplus/src/vm.rs#L1462) |
+| `0x1E` | Play BGM | Handled | — | [vm.rs:1420](../../crates/crysirror-willplus/src/vm.rs#L1420) |
+| `0x1F` | Stop BGM | Handled | — | [vm.rs:1426](../../crates/crysirror-willplus/src/vm.rs#L1426) |
+| `0x20` | Set volume | Handled | — | [vm.rs:1450](../../crates/crysirror-willplus/src/vm.rs#L1450) |
 | `0x21` | Operand layout: shhh | Decode only | No extracted executor route | [tables.rs:289](../../crates/crysirror-willplus/src/tables.rs#L289) |
 | `0x22` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:290](../../crates/crysirror-willplus/src/tables.rs#L290) |
-| `0x28` | Play sound/voice | Handled | — | [vm.rs:1248](../../crates/crysirror-willplus/src/vm.rs#L1248) |
-| `0x29` | Stop sound | Handled | — | [vm.rs:1235](../../crates/crysirror-willplus/src/vm.rs#L1235) |
-| `0x2A` | Set volume | Handled | — | [vm.rs:1259](../../crates/crysirror-willplus/src/vm.rs#L1259) |
+| `0x28` | Play sound/voice | Handled | — | [vm.rs:1439](../../crates/crysirror-willplus/src/vm.rs#L1439) |
+| `0x29` | Stop sound | Handled | — | [vm.rs:1426](../../crates/crysirror-willplus/src/vm.rs#L1426) |
+| `0x2A` | Set volume | Handled | — | [vm.rs:1450](../../crates/crysirror-willplus/src/vm.rs#L1450) |
 | `0x2B` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:294](../../crates/crysirror-willplus/src/tables.rs#L294) |
 | `0x2C` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:295](../../crates/crysirror-willplus/src/tables.rs#L295) |
-| `0x2D` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:296](../../crates/crysirror-willplus/src/tables.rs#L296) |
-| `0x2E` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1257](../../crates/crysirror-willplus/src/vm.rs#L1257) |
+| `0x2D` | Pause or resume sound channel | Handled | — | [vm.rs:1549](../../crates/crysirror-willplus/src/vm.rs#L1549) |
+| `0x2E` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1448](../../crates/crysirror-willplus/src/vm.rs#L1448) |
 | `0x2F` | Operand layout: shf | Decode only | No extracted executor route | [tables.rs:298](../../crates/crysirror-willplus/src/tables.rs#L298) |
-| `0x32` | Set face graphic | Handled | — | [vm.rs:1510](../../crates/crysirror-willplus/src/vm.rs#L1510) |
-| `0x33` | Load layer image | Handled | — | [vm.rs:1359](../../crates/crysirror-willplus/src/vm.rs#L1359) |
-| `0x34` | Load PNA | Handled | — | [vm.rs:1365](../../crates/crysirror-willplus/src/vm.rs#L1365) |
-| `0x35` | Movie control | Handled | — | [vm.rs:1299](../../crates/crysirror-willplus/src/vm.rs#L1299) |
+| `0x32` | Set face graphic | Handled | — | [vm.rs:1760](../../crates/crysirror-willplus/src/vm.rs#L1760) |
+| `0x33` | Load layer image | Handled | — | [vm.rs:1582](../../crates/crysirror-willplus/src/vm.rs#L1582) |
+| `0x34` | Load PNA | Handled | — | [vm.rs:1588](../../crates/crysirror-willplus/src/vm.rs#L1588) |
+| `0x35` | Movie control (bind/play asset) | Handled | — | [vm.rs:1606](../../crates/crysirror-willplus/src/vm.rs#L1606) |
 | `0x36` | Operand layout: sfffffffbb | Decode only | No extracted executor route | [tables.rs:303](../../crates/crysirror-willplus/src/tables.rs#L303) |
-| `0x37` | Erase layers | Handled | — | [vm.rs:1371](../../crates/crysirror-willplus/src/vm.rs#L1371) |
-| `0x38` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:305](../../crates/crysirror-willplus/src/tables.rs#L305) |
-| `0x39` | Select PNA parts | Handled | — | [vm.rs:1382](../../crates/crysirror-willplus/src/vm.rs#L1382) |
-| `0x3A` | Movie control | Handled | — | [vm.rs:1312](../../crates/crysirror-willplus/src/vm.rs#L1312) |
+| `0x37` | Erase layers | Handled | — | [vm.rs:1594](../../crates/crysirror-willplus/src/vm.rs#L1594) |
+| `0x38` | Clear layer animation/movie state | Handled | — | [vm.rs:1728](../../crates/crysirror-willplus/src/vm.rs#L1728) |
+| `0x39` | Select PNA parts | Handled | — | [vm.rs:1605](../../crates/crysirror-willplus/src/vm.rs#L1605) |
+| `0x3A` | Movie loop/wait mode (`0` non-blocking, `1`/`2` blocking) | Handled | Modes `0..=2` handled; other modes fail | [vm.rs:1615](../../crates/crysirror-willplus/src/vm.rs#L1615) |
 | `0x3B` | Operand layout: sshhhffffffff | Decode only | No extracted executor route | [tables.rs:308](../../crates/crysirror-willplus/src/tables.rs#L308) |
 | `0x3C` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:309](../../crates/crysirror-willplus/src/tables.rs#L309) |
-| `0x3D` | Operand layout: h | Decode only | No extracted executor route | [tables.rs:310](../../crates/crysirror-willplus/src/tables.rs#L310) |
-| `0x3E` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:311](../../crates/crysirror-willplus/src/tables.rs#L311) |
-| `0x3F` | Set stacking order | Handled | — | [vm.rs:1393](../../crates/crysirror-willplus/src/vm.rs#L1393) |
-| `0x40` | Set layer mask | Handled | — | [vm.rs:1498](../../crates/crysirror-willplus/src/vm.rs#L1498) |
+| `0x3D` | Enable screen tone filter | Handled | — | [vm.rs:1751](../../crates/crysirror-willplus/src/vm.rs#L1751) |
+| `0x3E` | Clear screen tone filter | Handled | — | [vm.rs:1755](../../crates/crysirror-willplus/src/vm.rs#L1755) |
+| `0x3F` | Set stacking order | Handled | — | [vm.rs:1616](../../crates/crysirror-willplus/src/vm.rs#L1616) |
+| `0x40` | Set layer mask | Handled | — | [vm.rs:1745](../../crates/crysirror-willplus/src/vm.rs#L1745) |
 | `0x41` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:314](../../crates/crysirror-willplus/src/tables.rs#L314) |
-| `0x42` | Record layer attributes | Partial | Attributes retained; visible semantics not connected | [vm.rs:1505](../../crates/crysirror-willplus/src/vm.rs#L1505) |
-| `0x43` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1271](../../crates/crysirror-willplus/src/vm.rs#L1271) |
+| `0x42` | Record layer attributes | Handled | 1 additive, 2 screen-fixed, 3 snapshot-excluded; other ids are recorded | [vm.rs:1752](../../crates/crysirror-willplus/src/vm.rs#L1752) |
+| `0x43` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1462](../../crates/crysirror-willplus/src/vm.rs#L1462) |
 | `0x44` | Operand layout: ssb | Decode only | No extracted executor route | [tables.rs:317](../../crates/crysirror-willplus/src/tables.rs#L317) |
-| `0x45` | Read layer property group | Handled | — | [vm.rs:1398](../../crates/crysirror-willplus/src/vm.rs#L1398) |
-| `0x46` | Set layer property group | Partial | Groups 10/11 retained without visible semantics | [vm.rs:1412](../../crates/crysirror-willplus/src/vm.rs#L1412) |
-| `0x47` | Queue layer tween | Handled | — | [vm.rs:1427](../../crates/crysirror-willplus/src/vm.rs#L1427) |
-| `0x48` | Start tween queue | Handled | — | [vm.rs:1439](../../crates/crysirror-willplus/src/vm.rs#L1439) |
+| `0x45` | Read layer property group | Handled | — | [vm.rs:1621](../../crates/crysirror-willplus/src/vm.rs#L1621) |
+| `0x46` | Set layer property group | Handled | Group 10 clip, 11 source crop; empty extent clears | [vm.rs:1641](../../crates/crysirror-willplus/src/vm.rs#L1641) |
+| `0x47` | Queue layer tween | Handled | — | [vm.rs:1659](../../crates/crysirror-willplus/src/vm.rs#L1659) |
+| `0x48` | Start tween queue | Handled | — | [vm.rs:1671](../../crates/crysirror-willplus/src/vm.rs#L1671) |
 | `0x49` | Operand layout: sss | Decode only | No extracted executor route | [tables.rs:322](../../crates/crysirror-willplus/src/tables.rs#L322) |
 | `0x4A` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:323](../../crates/crysirror-willplus/src/tables.rs#L323) |
 | `0x4B` | Operand layout: shhffff | Decode only | No extracted executor route | [tables.rs:324](../../crates/crysirror-willplus/src/tables.rs#L324) |
@@ -509,16 +516,16 @@ These tables cover the checked-in catalogues and explicit dispatch branches. An 
 | `0x50` | Operand layout: ssh | Decode only | No extracted executor route | [tables.rs:329](../../crates/crysirror-willplus/src/tables.rs#L329) |
 | `0x51` | Operand layout: sshfb | Decode only | No extracted executor route | [tables.rs:330](../../crates/crysirror-willplus/src/tables.rs#L330) |
 | `0x52` | Operand layout: ssfhfbs | Decode only | No extracted executor route | [tables.rs:331](../../crates/crysirror-willplus/src/tables.rs#L331) |
-| `0x53` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:332](../../crates/crysirror-willplus/src/tables.rs#L332) |
+| `0x53` | Stop queued/running layer animation | Handled | — | [vm.rs:1843](../../crates/crysirror-willplus/src/vm.rs#L1843) |
 | `0x54` | Operand layout: sss | Decode only | No extracted executor route | [tables.rs:333](../../crates/crysirror-willplus/src/tables.rs#L333) |
 | `0x55` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:334](../../crates/crysirror-willplus/src/tables.rs#L334) |
-| `0x56` | Streak weather | Partial | Weather semantics inferred from script usage | [vm.rs:1472](../../crates/crysirror-willplus/src/vm.rs#L1472) |
-| `0x57` | Wait for layer tweens | Handled | — | [vm.rs:1454](../../crates/crysirror-willplus/src/vm.rs#L1454) |
-| `0x58` | Layer name | Handled | — | [vm.rs:1463](../../crates/crysirror-willplus/src/vm.rs#L1463) |
+| `0x56` | Streak weather | Handled | Region, colour, speed, angle, count, length, enable byte | [vm.rs:1704](../../crates/crysirror-willplus/src/vm.rs#L1704) |
+| `0x57` | Wait for layer tweens | Handled | — | [vm.rs:1686](../../crates/crysirror-willplus/src/vm.rs#L1686) |
+| `0x58` | Layer name | Handled | — | [vm.rs:1695](../../crates/crysirror-willplus/src/vm.rs#L1695) |
 | `0x59` | Operand layout: ssh | Decode only | No extracted executor route | [tables.rs:338](../../crates/crysirror-willplus/src/tables.rs#L338) |
 | `0x5A` | Operand layout: sh* | Decode only | No extracted executor route | [tables.rs:339](../../crates/crysirror-willplus/src/tables.rs#L339) |
-| `0x5B` | Operand layout: shb | Decode only | No extracted executor route | [tables.rs:340](../../crates/crysirror-willplus/src/tables.rs#L340) |
-| `0x5C` | Streak weather | Partial | Weather semantics inferred from script usage | [vm.rs:1481](../../crates/crysirror-willplus/src/vm.rs#L1481) |
+| `0x5B` | Toggle individual PNA layer part visibility | Handled | — | [vm.rs:1893](../../crates/crysirror-willplus/src/vm.rs#L1893) |
+| `0x5C` | Streak weather | Handled | Stops the named effect's overlay | [vm.rs:1728](../../crates/crysirror-willplus/src/vm.rs#L1728) |
 | `0x5D` | Operand layout: ssb | Decode only | No extracted executor route | [tables.rs:342](../../crates/crysirror-willplus/src/tables.rs#L342) |
 | `0x5E` | Operand layout: sff | Decode only | No extracted executor route | [tables.rs:343](../../crates/crysirror-willplus/src/tables.rs#L343) |
 | `0x5F` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:344](../../crates/crysirror-willplus/src/tables.rs#L344) |
@@ -526,23 +533,23 @@ These tables cover the checked-in catalogues and explicit dispatch branches. An 
 | `0x61` | Operand layout: bffff | Decode only | No extracted executor route | [tables.rs:346](../../crates/crysirror-willplus/src/tables.rs#L346) |
 | `0x62` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:347](../../crates/crysirror-willplus/src/tables.rs#L347) |
 | `0x63` | Operand layout: sb | Decode only | No extracted executor route | [tables.rs:348](../../crates/crysirror-willplus/src/tables.rs#L348) |
-| `0x64` | Prepare screen transition | Handled | — | [vm.rs:1527](../../crates/crysirror-willplus/src/vm.rs#L1527) |
-| `0x65` | Run screen transition | Handled | — | [vm.rs:1532](../../crates/crysirror-willplus/src/vm.rs#L1532) |
-| `0x66` | Set transition rule | Handled | — | [vm.rs:1531](../../crates/crysirror-willplus/src/vm.rs#L1531) |
-| `0x67` | Update state / quake | Handled | — | [vm.rs:1518](../../crates/crysirror-willplus/src/vm.rs#L1518) |
-| `0x68` | Update state / quake, dirty | Handled | — | [vm.rs:1523](../../crates/crysirror-willplus/src/vm.rs#L1523) |
+| `0x64` | Prepare screen transition | Handled | — | [vm.rs:1777](../../crates/crysirror-willplus/src/vm.rs#L1777) |
+| `0x65` | Run screen transition | Handled | — | [vm.rs:1782](../../crates/crysirror-willplus/src/vm.rs#L1782) |
+| `0x66` | Set transition rule | Handled | — | [vm.rs:1781](../../crates/crysirror-willplus/src/vm.rs#L1781) |
+| `0x67` | Start finite/infinite screen quake (`o[2]` cycle count) | Handled | — | [vm.rs:1952](../../crates/crysirror-willplus/src/vm.rs#L1952) |
+| `0x68` | Update state / quake, dirty | Handled | — | [vm.rs:1773](../../crates/crysirror-willplus/src/vm.rs#L1773) |
 | `0x69` | Operand layout: sbbfffffhf | Decode only | No extracted executor route | [tables.rs:354](../../crates/crysirror-willplus/src/tables.rs#L354) |
 | `0x6A` | Operand layout: shbbs | Decode only | No extracted executor route | [tables.rs:355](../../crates/crysirror-willplus/src/tables.rs#L355) |
 | `0x6B` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:356](../../crates/crysirror-willplus/src/tables.rs#L356) |
 | `0x6C` | Operand layout: sff | Decode only | No extracted executor route | [tables.rs:357](../../crates/crysirror-willplus/src/tables.rs#L357) |
-| `0x6E` | Execute execute branch | Handled | — | [vm.rs:1486](../../crates/crysirror-willplus/src/vm.rs#L1486) |
-| `0x6F` | Execute execute branch | Handled | — | [vm.rs:1495](../../crates/crysirror-willplus/src/vm.rs#L1495) |
+| `0x6E` | Execute execute branch | Handled | — | [vm.rs:1733](../../crates/crysirror-willplus/src/vm.rs#L1733) |
+| `0x6F` | Execute execute branch | Handled | — | [vm.rs:1742](../../crates/crysirror-willplus/src/vm.rs#L1742) |
 | `0x70` | Operand layout: sh | Decode only | No extracted executor route | [tables.rs:360](../../crates/crysirror-willplus/src/tables.rs#L360) |
-| `0x71` | Update state / quake, state / rule, dirty | Handled | — | [vm.rs:1294](../../crates/crysirror-willplus/src/vm.rs#L1294) |
+| `0x71` | Update state / quake, state / rule, dirty | Handled | — | [vm.rs:1485](../../crates/crysirror-willplus/src/vm.rs#L1485) |
 | `0x72` | Operand layout: shhs | Decode only | No extracted executor route | [tables.rs:362](../../crates/crysirror-willplus/src/tables.rs#L362) |
-| `0x73` | Operand layout: ssh | Decode only | No extracted executor route | [tables.rs:363](../../crates/crysirror-willplus/src/tables.rs#L363) |
+| `0x73` | Match bound layer asset name against prefix/empty into flag | Handled | — | [vm.rs:1963](../../crates/crysirror-willplus/src/vm.rs#L1963) |
 | `0x74` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:364](../../crates/crysirror-willplus/src/tables.rs#L364) |
-| `0x75` | Operand layout: ss | Decode only | No extracted executor route | [tables.rs:365](../../crates/crysirror-willplus/src/tables.rs#L365) |
+| `0x75` | Bind key to source layer's loaded asset filename | Handled | — | [vm.rs:1979](../../crates/crysirror-willplus/src/vm.rs#L1979) |
 | `0x78` | Operand layout: ssbbb | Decode only | No extracted executor route | [tables.rs:366](../../crates/crysirror-willplus/src/tables.rs#L366) |
 | `0x79` | Operand layout: ssf | Decode only | No extracted executor route | [tables.rs:367](../../crates/crysirror-willplus/src/tables.rs#L367) |
 | `0x7A` | Operand layout: ssfbbs | Decode only | No extracted executor route | [tables.rs:368](../../crates/crysirror-willplus/src/tables.rs#L368) |
@@ -588,18 +595,18 @@ These tables cover the checked-in catalogues and explicit dispatch branches. An 
 | `0xD2` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:408](../../crates/crysirror-willplus/src/tables.rs#L408) |
 | `0xD3` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:409](../../crates/crysirror-willplus/src/tables.rs#L409) |
 | `0xD4` | Operand layout: shh | Decode only | No extracted executor route | [tables.rs:410](../../crates/crysirror-willplus/src/tables.rs#L410) |
-| `0xE6` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1271](../../crates/crysirror-willplus/src/vm.rs#L1271) |
+| `0xE6` | Execute execute branch | Empty handler | Original no-op status not established | [vm.rs:1462](../../crates/crysirror-willplus/src/vm.rs#L1462) |
 | `0xE7` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:412](../../crates/crysirror-willplus/src/tables.rs#L412) |
 | `0xE8` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:413](../../crates/crysirror-willplus/src/tables.rs#L413) |
 | `0xF0` | Operand layout: b | Decode only | No extracted executor route | [tables.rs:414](../../crates/crysirror-willplus/src/tables.rs#L414) |
 | `0xF8` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:415](../../crates/crysirror-willplus/src/tables.rs#L415) |
 | `0xF9` | Operand layout: bs | Decode only | No extracted executor route | [tables.rs:416](../../crates/crysirror-willplus/src/tables.rs#L416) |
 | `0xFA` | Operand layout: none | Decode only | No extracted executor route | [tables.rs:417](../../crates/crysirror-willplus/src/tables.rs#L417) |
-| `0xFB` | 0xFB b1/b0 brackets the brand logos in start.ws2 and 0xFD precedes new-game/replay fades; neither has a visible effect … | Empty handler | Original no-op status not established | [vm.rs:1274](../../crates/crysirror-willplus/src/vm.rs#L1274) |
-| `0xFC` | 0xFC h: system voice by SYSVOICE_* id (h1 = SYSVOICE_STARTUP after the brand logo), played by the Lua layer | Handled | — | [vm.rs:1277](../../crates/crysirror-willplus/src/vm.rs#L1277) |
-| `0xFD` | 0xFB b1/b0 brackets the brand logos in start.ws2 and 0xFD precedes new-game/replay fades; neither has a visible effect … | Empty handler | Original no-op status not established | [vm.rs:1274](../../crates/crysirror-willplus/src/vm.rs#L1274) |
+| `0xFB` | 0xFB b1/b0 brackets the brand logos in start.ws2 and 0xFD precedes new-game/replay fades; neither has a visible effect … | Empty handler | Original no-op status not established | [vm.rs:1465](../../crates/crysirror-willplus/src/vm.rs#L1465) |
+| `0xFC` | 0xFC h: system voice by SYSVOICE_* id (h1 = SYSVOICE_STARTUP after the brand logo), played by the Lua layer | Handled | — | [vm.rs:1468](../../crates/crysirror-willplus/src/vm.rs#L1468) |
+| `0xFD` | 0xFB b1/b0 brackets the brand logos in start.ws2 and 0xFD precedes new-game/replay fades; neither has a visible effect … | Empty handler | Original no-op status not established | [vm.rs:1465](../../crates/crysirror-willplus/src/vm.rs#L1465) |
 | `0xFE` | Operand layout: s | Decode only | No extracted executor route | [tables.rs:421](../../crates/crysirror-willplus/src/tables.rs#L421) |
-| `0xFF` | End script | Handled | — | [vm.rs:1152](../../crates/crysirror-willplus/src/vm.rs#L1152) |
+| `0xFF` | End script | Handled | — | [vm.rs:1341](../../crates/crysirror-willplus/src/vm.rs#L1341) |
 
 ## Subselectors and conditional dispatch
 
@@ -627,8 +634,8 @@ fn call(&mut self, method: &str, args: &[Value], now: u64, cursor: [f64; 2], geo
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
 | `method` | `_` | Local state/value operations | Handled | [370](../../crates/crysirror-willplus/src/layers.rs#L370) |
-| `condition; under method="forwardLayerOrder" \| "swapLayerOrder"` | `method == "swapLayerOrder"` | Local state/value operations | Handled | [725](../../crates/crysirror-willplus/src/layers.rs#L725) |
-| `method` | `other` | Local state/value operations | Unsupported: AdvHD lua_Layers:{other} is not connected | [792](../../crates/crysirror-willplus/src/layers.rs#L792) |
+| `condition; under method="forwardLayerOrder" \| "swapLayerOrder"` | `method == "swapLayerOrder"` | Local state/value operations | Handled | [757](../../crates/crysirror-willplus/src/layers.rs#L757) |
+| `method` | `other` | Local state/value operations | Unsupported: AdvHD lua_Layers:{other} is not connected | [830](../../crates/crysirror-willplus/src/layers.rs#L830) |
 
 ### log.rs / call
 
@@ -702,6 +709,62 @@ fn ease(mode: u8, t: f32) -> f32
 | `mode` | `3` | Local state/value operations | Handled | [319](../../crates/crysirror-willplus/src/vm.rs#L319) |
 | `mode` | `_` | Local state/value operations | Handled | [320](../../crates/crysirror-willplus/src/vm.rs#L320) |
 
+### vm.rs / compare
+
+```rust
+pub fn compare(op: u8, current: f32, value: f32) -> Result<bool>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op & 0x7f` | `0` | Local state/value operations (`current >= value`) | Handled | [368](../../crates/crysirror-willplus/src/vm.rs#L368) |
+| `op & 0x7f` | `1` | Local state/value operations (`current <= value`) | Handled | [369](../../crates/crysirror-willplus/src/vm.rs#L369) |
+| `op & 0x7f` | `2` | Local state/value operations (`current == value`) | Handled | [370](../../crates/crysirror-willplus/src/vm.rs#L370) |
+| `op & 0x7f` | `3` | Local state/value operations (`current != value`) | Handled | [371](../../crates/crysirror-willplus/src/vm.rs#L371) |
+| `op & 0x7f` | `4` | Local state/value operations (`current > value`) | Handled | [372](../../crates/crysirror-willplus/src/vm.rs#L372) |
+| `op & 0x7f` | `5` | Local state/value operations (`current < value`) | Handled | [373](../../crates/crysirror-willplus/src/vm.rs#L373) |
+| `op & 0x7f` | `other` | Local state/value operations | Unsupported: AdvHD 0x01 comparison operator {other} is not connected | [374](../../crates/crysirror-willplus/src/vm.rs#L374) |
+
+### vm.rs / arithmetic
+
+```rust
+pub fn arithmetic(op: u8, current: f32, operand: f32) -> Result<f32>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op & 0x7f` | `0` | Local state/value operations (assign) | Handled | [386](../../crates/crysirror-willplus/src/vm.rs#L386) |
+| `op & 0x7f` | `1` | Local state/value operations (subtract) | Handled | [387](../../crates/crysirror-willplus/src/vm.rs#L387) |
+| `op & 0x7f` | `2` | Local state/value operations (add) | Handled | [388](../../crates/crysirror-willplus/src/vm.rs#L388) |
+| `op & 0x7f` | `3` | Local state/value operations (multiply) | Handled | [389](../../crates/crysirror-willplus/src/vm.rs#L389) |
+| `op & 0x7f` | `4` | Local state/value operations (divide) | Handled | [390](../../crates/crysirror-willplus/src/vm.rs#L390) |
+| `op & 0x7f` | `5` | Local state/value operations (modulo) | Handled | [394](../../crates/crysirror-willplus/src/vm.rs#L394) |
+| `op & 0x7f` | `6` | Local state/value operations (and) | Handled | [398](../../crates/crysirror-willplus/src/vm.rs#L398) |
+| `op & 0x7f` | `7` | Local state/value operations (or) | Handled | [399](../../crates/crysirror-willplus/src/vm.rs#L399) |
+| `op & 0x7f` | `8` | Local state/value operations (xor) | Handled | [400](../../crates/crysirror-willplus/src/vm.rs#L400) |
+| `op & 0x7f` | `9` | Local state/value operations (shift left) | Handled | [401](../../crates/crysirror-willplus/src/vm.rs#L401) |
+| `op & 0x7f` | `10` | Local state/value operations (shift right) | Handled | [405](../../crates/crysirror-willplus/src/vm.rs#L405) |
+| `op & 0x7f` | `11` | Local state/value operations (negate) | Handled | [409](../../crates/crysirror-willplus/src/vm.rs#L409) |
+| `op & 0x7f` | `other` | Local state/value operations | Unsupported: AdvHD 0x09 operator {other} is not connected | [410](../../crates/crysirror-willplus/src/vm.rs#L410) |
+
+### vm.rs / screen_action
+
+```rust
+pub fn screen_action(screen: SystemScreen) -> ScreenAction
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `screen` | `SystemScreen::Config` | The config window | OpenConfig(0) | [467](../../crates/crysirror-willplus/src/vm.rs#L467) |
+| `screen` | `SystemScreen::Sound` | The config window | OpenConfig(1) | [468](../../crates/crysirror-willplus/src/vm.rs#L468) |
+| `screen` | `SystemScreen::Text` | The config window | OpenConfig(2) | [469](../../crates/crysirror-willplus/src/vm.rs#L469) |
+| `screen` | `SystemScreen::Save` | The config window | OpenConfig(4) | [470](../../crates/crysirror-willplus/src/vm.rs#L470) |
+| `screen` | `SystemScreen::Load` | The config window | OpenConfig(5) | [471](../../crates/crysirror-willplus/src/vm.rs#L471) |
+| `screen` | `SystemScreen::Backlog` | `openMessageLog` | OpenBacklog | [472](../../crates/crysirror-willplus/src/vm.rs#L472) |
+| `screen` | `SystemScreen::Gallery` | `openGalleryTitle` | OpenGallery | [473](../../crates/crysirror-willplus/src/vm.rs#L473) |
+| `screen` | `SystemScreen::Title` | `to_title` | ReturnToTitle | [474](../../crates/crysirror-willplus/src/vm.rs#L474) |
+| `screen` | `SystemScreen::Quit` | `save_global` then halt | Quit | [475](../../crates/crysirror-willplus/src/vm.rs#L475) |
+
 ### vm.rs / Bridge<'_>::cfunc
 
 ```rust
@@ -755,28 +818,21 @@ fn method(&mut self, lua: &mut crysirror_lua::Lua, object: crate::system::Object
 ### vm.rs / Machine::execute
 
 ```rust
-fn execute(&mut self, host: &mut dyn HostServices, program: &Program, i: &Instruction, now: u64) -> Result<Option<VmYield>>
+pub fn execute(&mut self, host: &mut dyn HostServices, program: &Program, i: &Instruction, now: u64) -> Result<Option<VmYield>>
 ```
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `condition; under i.opcode=0x01` | `op & 0x80 != 0` | self.var | Handled | [1116](../../crates/crysirror-willplus/src/vm.rs#L1116) |
-| `op & 0x7f; under i.opcode=0x01` | `0` | Local state/value operations | Handled | [1122](../../crates/crysirror-willplus/src/vm.rs#L1122) |
-| `op & 0x7f; under i.opcode=0x01` | `1` | Local state/value operations | Handled | [1123](../../crates/crysirror-willplus/src/vm.rs#L1123) |
-| `op & 0x7f; under i.opcode=0x01` | `2` | Local state/value operations | Handled | [1124](../../crates/crysirror-willplus/src/vm.rs#L1124) |
-| `op & 0x7f; under i.opcode=0x01` | `3` | Local state/value operations | Handled | [1125](../../crates/crysirror-willplus/src/vm.rs#L1125) |
-| `op & 0x7f; under i.opcode=0x01` | `other` | Local state/value operations | Unsupported: AdvHD 0x01 comparison operator {other} is not connected | [1126](../../crates/crysirror-willplus/src/vm.rs#L1126) |
-| `condition; under i.opcode=0x09` | `op & 0x80 != 0` | self.var | Handled | [1165](../../crates/crysirror-willplus/src/vm.rs#L1165) |
-| `op & 0x7f; under i.opcode=0x09` | `0` | Local state/value operations | Handled | [1168](../../crates/crysirror-willplus/src/vm.rs#L1168) |
-| `op & 0x7f; under i.opcode=0x09` | `1` | Local state/value operations | Handled | [1169](../../crates/crysirror-willplus/src/vm.rs#L1169) |
-| `op & 0x7f; under i.opcode=0x09` | `2` | Local state/value operations | Handled | [1170](../../crates/crysirror-willplus/src/vm.rs#L1170) |
-| `op & 0x7f; under i.opcode=0x09` | `3` | Local state/value operations | Handled | [1171](../../crates/crysirror-willplus/src/vm.rs#L1171) |
-| `op & 0x7f; under i.opcode=0x09` | `other` | Local state/value operations | Unsupported: AdvHD 0x09 operator {other} is not connected | [1172](../../crates/crysirror-willplus/src/vm.rs#L1172) |
-| `condition; under i.opcode=0x1f \| 0x29` | `id == "*"` | self.state.channels.iter | Handled | [1238](../../crates/crysirror-willplus/src/vm.rs#L1238) |
-| `condition; under i.opcode=0x1f \| 0x29` | `id == "*"` | self.state.music.clear | Handled | [1239](../../crates/crysirror-willplus/src/vm.rs#L1239) |
-| `condition; under i.opcode=0x28` | `id.starts_with("char")` | Local state/value operations | Handled | [1253](../../crates/crysirror-willplus/src/vm.rs#L1253) |
-| `condition; under i.opcode=0x57` | `short(&o[1])? != 0 && self.tweens_pending(&name)` | Wait::Tweens, VmYield::WaitUntil | Handled | [1458](../../crates/crysirror-willplus/src/vm.rs#L1458) |
-| `i.opcode` | `other` | Local state/value operations | Unsupported: AdvHD WS2 opcode {other:#04x} is not connected | [1551](../../crates/crysirror-willplus/src/vm.rs#L1551) |
+| `condition; under i.opcode=0x01` | `op & 0x80 != 0` | self.var | Handled | [1307](../../crates/crysirror-willplus/src/vm.rs#L1307) |
+| `condition; under i.opcode=0x01` | `op & 0x80 == 0` | self.state.flags | Handled | [1307](../../crates/crysirror-willplus/src/vm.rs#L1307) |
+| `condition; under i.opcode=0x01` | `compare(op & 0x7f, current, value)?` | `compare` (below) | Handled | [1315](../../crates/crysirror-willplus/src/vm.rs#L1315) |
+| `condition; under i.opcode=0x09` | `op & 0x80 != 0` | self.var | Handled | [1350](../../crates/crysirror-willplus/src/vm.rs#L1350) |
+| `condition; under i.opcode=0x09` | `arithmetic(op & 0x7f, current, operand)?` | `arithmetic` (below) | Handled | [1358](../../crates/crysirror-willplus/src/vm.rs#L1358) |
+| `condition; under i.opcode=0x1f \| 0x29` | `id == "*"` | self.state.channels.iter | Handled | [1426](../../crates/crysirror-willplus/src/vm.rs#L1426) |
+| `condition; under i.opcode=0x1f \| 0x29` | `id == "*"` | self.state.music.clear | Handled | [1426](../../crates/crysirror-willplus/src/vm.rs#L1426) |
+| `condition; under i.opcode=0x28` | `id.starts_with("char")` | Local state/value operations | Handled | [1439](../../crates/crysirror-willplus/src/vm.rs#L1439) |
+| `condition; under i.opcode=0x57` | `short(&o[1])? != 0 && self.tweens_pending(&name)` | Wait::Tweens, VmYield::WaitUntil | Handled | [1686](../../crates/crysirror-willplus/src/vm.rs#L1686) |
+| `i.opcode` | `other` | Local state/value operations | Unsupported: AdvHD WS2 opcode {other:#04x} is not connected | [1801](../../crates/crysirror-willplus/src/vm.rs#L1801) |
 
 ### vm.rs / Machine::flush
 

@@ -86,8 +86,9 @@ tables (`localization.dat`, `language.dat`) are not read yet.
   (`SATD-srpgstudio-game-area`).
 - The declared host denominator is unknown; 98 exercised members are a lower
   bound (`SATD-srpgstudio-host-denominator`).
-- Ogg streams open through the shared audio service; MP3 divisions have no
-  shared decoder (`SATD-srpgstudio-mp3-pool`).
+- Ogg, MP3, and WAV streams from both `runtime.rts` (set B slots 0/1) and
+  `data.dts` (bulk groups 30/31, decrypted on demand) open through the shared
+  `crysirror-audio` service.
 - Original saves are neither read nor written; session snapshots are
   `Unsupported`.
 - Copies served over `smb://`/`nfs://` are refused at detection: the container

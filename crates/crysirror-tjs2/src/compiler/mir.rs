@@ -1766,7 +1766,7 @@ enum ExprTask<'a> {
     AfterDelete,
     AfterPrefixUpdate(syntax::UnaryOp),
     AfterPostfixUpdate(syntax::UnaryOp),
-    AfterPostfixEval,
+    AfterPostfixEval { result_needed: bool },
     AfterTypeOfValue,
     AfterTypeOfPlace,
     AfterPropAccess,
@@ -3244,15 +3244,18 @@ impl ObjectBuilder {
                 });
                 values.push(Value::Slot(dst));
             }
-            ExprTask::AfterPostfixEval => {
+            ExprTask::AfterPostfixEval { result_needed } => {
                 let source = pop_value(values)?;
-                let dst = self.temp();
-                self.emit(MirInst::Eval {
-                    dst: Some(dst),
-                    source,
-                    mode: EvalMode::Expression,
-                });
-                values.push(Value::Slot(dst));
+                let dst = result_needed.then(|| self.temp());
+                let mode = if result_needed {
+                    EvalMode::Expression
+                } else {
+                    EvalMode::Statement
+                };
+                self.emit(MirInst::Eval { dst, source, mode });
+                if let Some(dst) = dst {
+                    values.push(Value::Slot(dst));
+                }
             }
             ExprTask::AfterTypeOfValue => {
                 let value = pop_value(values)?;
@@ -3309,8 +3312,24 @@ impl ObjectBuilder {
                 tasks.push(ExprTask::PushValue(lowerer.const_void()));
                 tasks.push(ExprTask::StartBlock(done_block));
                 tasks.push(ExprTask::GotoIfOpen(done_block));
-                tasks.push(ExprTask::DiscardValue);
-                tasks.push(ExprTask::Expr(lhs));
+                match &lhs.kind {
+                    syntax::ExprKind::Postfix {
+                        op: syntax::UnaryOp::Eval,
+                        expr: source,
+                    } => {
+                        tasks.push(ExprTask::AfterPostfixEval { result_needed: false });
+                        tasks.push(ExprTask::Expr(source));
+                    }
+                    syntax::ExprKind::Call { callee, args } => {
+                        tasks.push(ExprTask::AfterCallArgs { result_needed: false });
+                        tasks.push(ExprTask::CallArgs(args));
+                        tasks.push(ExprTask::CallTarget(callee));
+                    }
+                    _ => {
+                        tasks.push(ExprTask::DiscardValue);
+                        tasks.push(ExprTask::Expr(lhs));
+                    }
+                }
                 tasks.push(ExprTask::StartBlock(then_block));
             }
             ExprTask::AfterConditionalCond {
@@ -3692,7 +3711,7 @@ impl ObjectBuilder {
             }
             syntax::ExprKind::Postfix { op, expr: inner } => {
                 if *op == syntax::UnaryOp::Eval {
-                    tasks.push(ExprTask::AfterPostfixEval);
+                    tasks.push(ExprTask::AfterPostfixEval { result_needed: true });
                     tasks.push(ExprTask::Expr(inner));
                 } else if conditional_lvalue(inner) {
                     tasks.push(ExprTask::LvalueAction {

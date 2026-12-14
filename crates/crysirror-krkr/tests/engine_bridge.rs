@@ -579,7 +579,8 @@ fn discarded_scripts_eval_runs_the_whole_voice_replay_command() {
         Scripts.eval("mark(1);voice.open('line.wav');voice.play() if true;mark(2);");
         Scripts.evalStorage("actions.tjs");
         Scripts.eval("mark(5) // no final semicolon");
-        if (steps.join(",") != "1,2,3,4,5") throw new Exception("truncated replay: " + steps.join(","));
+        Scripts.eval("if (true) mark(6);") if true;
+        if (steps.join(",") != "1,2,3,4,5,6") throw new Exception("truncated replay: " + steps.join(","));
         if (Scripts.eval("20+22") != 42) throw new Exception("expression result missing");
         Debug.message("replay-complete");
     "#, &[]);
@@ -1149,6 +1150,121 @@ fn native_archive_uris_resolve_only_previously_mounted_client_containers() {
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert!(log.contains("container-uris-done"));
     assert_eq!(log.matches("container-loaded").count(), 2);
+}
+
+#[test]
+fn layer_draw_text_filters_control_chars_and_keeps_multiline_rejection() {
+    let (_t, mut r) = fixture(
+        r#"
+        var w = new Window();
+        var root = new Layer(w, null);
+        var l = new Layer(w, root);
+        l.setImageSize(64, 32);
+        l.setSizeToImageSize();
+        l.font.bold = true;
+        l.drawText(0, 0, "\x08", 0xffffff, 255, true, 128, 0x000000, 1, 1, 1);
+        l.drawText(0, 0, "\x08", 0xffffff);
+        Debug.message("krkr-ctrl-draw-ok");
+    "#,
+        &[],
+    );
+    r.tick(0, InputFrame::default()).unwrap();
+    let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
+    assert!(log.contains("krkr-ctrl-draw-ok"), "{log}");
+    let surface = r.host.engine.canvases.surface(ClientId(1), 2).unwrap();
+    let nodes = serde_json::to_string(&surface.nodes).unwrap();
+    assert!(!nodes.contains("glyph_run") && !nodes.contains("\"text\""), "{nodes}");
+
+    let (_t, mut bad) = fixture(
+        r#"
+        var w = new Window();
+        var l = new Layer(w, null);
+        l.drawText(0, 0, "A\nB", 0xffffff);
+    "#,
+        &[],
+    );
+    assert!(failure(&mut bad).contains("multiline Layer.drawText"));
+}
+
+#[test]
+fn layer_draw_text_bold_and_shadow_strip_control_glyphs_before_scene_validation() {
+    use crysirror_core::service::{SimpleTextPlacement, TextExtent, TextMeasurement};
+    use crysirror_krkr::{host::KrkrHost, natives};
+    use crysirror_scene::{EngineSystems, ServiceBatch, canvas::CanvasNode};
+    use crysirror_tjs2::runtime::Runtime;
+    use std::sync::{Arc, Mutex};
+
+    struct RecordingMeasurement(Mutex<Vec<String>>);
+    impl TextMeasurement for RecordingMeasurement {
+        fn measure_simple(&self, _font: &str, size: f32, text: &str) -> crysirror_core::Result<TextExtent> {
+            Ok(TextExtent {
+                advance: text.chars().count() as f32 * size * 0.5,
+                line_height: size.max(1.),
+                ascent: size * 0.8,
+                descent: -size * 0.2,
+            })
+        }
+        fn position_simple(&self, _font: &str, size: u16, text: &str) -> crysirror_core::Result<Vec<SimpleTextPlacement>> {
+            self.0.lock().unwrap().push(text.to_owned());
+            let step = f32::from(size) * 0.5;
+            Ok(text
+                .chars()
+                .enumerate()
+                .map(|(i, character)| SimpleTextPlacement {
+                    character,
+                    baseline: [i as f32 * step, f32::from(size) * 0.8],
+                })
+                .collect())
+        }
+    }
+
+    let seen = Arc::new(RecordingMeasurement(Mutex::new(Vec::new())));
+    let mut host = KrkrHost::new([128, 64], "default".into());
+    let measurement: Arc<dyn TextMeasurement> = seen.clone();
+    host.text_measurement = Some(measurement);
+    let mut rt = Runtime::with_host(host);
+    natives::install(&mut rt);
+    natives::run_source(
+        &mut rt,
+        "control-glyph.tjs",
+        r#"
+            var w = new Window();
+            var root = new Layer(w, null);
+            var l = new Layer(w, root);
+            l.setImageSize(128, 64);
+            l.setSizeToImageSize();
+            l.font.bold = true;
+            l.drawText(0, 0, "\x08", 0xffffff, 255, true, 128, 0x000000, 1, 1, 1);
+            l.drawText(0, 0, "A" + "\x08" + "B", 0xffffff, 255, true, 128, 0x000000, 1, 1, 1);
+        "#,
+        None,
+    )
+    .unwrap();
+    rt.host_mut().sync().unwrap();
+
+    let mut engine = EngineSystems::default();
+    for batch in std::mem::take(&mut rt.host_mut().batches) {
+        let batch: ServiceBatch = serde_json::from_value(serde_json::to_value(&batch).unwrap()).unwrap();
+        engine.submit(ClientId(1), &batch).unwrap();
+    }
+
+    assert_eq!(*seen.0.lock().unwrap(), vec!["AB".to_owned()]);
+    let surface = engine.canvases.surface(ClientId(1), 2).unwrap();
+    let runs: Vec<Vec<char>> = surface
+        .nodes
+        .iter()
+        .filter_map(|node| match node {
+            CanvasNode::Draw { layer } => match &layer.paint {
+                Paint::GlyphRun { glyphs, .. } => {
+                    Some(glyphs.iter().map(|g| g.character).collect())
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), 2, "shadow + main GlyphRun expected for AB");
+    assert!(runs.iter().all(|chars| chars == &vec!['A', 'B']), "{runs:?}");
 }
 
 #[test]
