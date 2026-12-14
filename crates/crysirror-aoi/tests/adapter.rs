@@ -3603,11 +3603,12 @@ fn aoi_real_game_start_reaches_the_op_prompt() {
         VmYield::WaitForInput
     );
     drive_title_to_poll(&mut vm, &mut host);
+    let (tx, ty) = rect_center(&vm.machine().title().expect("title").panel().entries()[0].extent);
     let click = InputFrame {
         buttons_down: 0,
         buttons_pressed: buttons::ENTER,
-        pointer_x: 1,
-        pointer_y: 1,
+        pointer_x: tx,
+        pointer_y: ty,
     };
     let yielded = vm
         .step(&mut host, click, 100_000)
@@ -3710,11 +3711,12 @@ fn aoi_retail_boot_config_starts_at_the_title() {
     );
     let frames = drive_title_to_poll(&mut vm, &mut host);
 
+    let (tx, ty) = rect_center(&vm.machine().title().expect("title").panel().entries()[0].extent);
     let click = InputFrame {
         buttons_down: 0,
         buttons_pressed: buttons::ENTER,
-        pointer_x: 1,
-        pointer_y: 1,
+        pointer_x: tx,
+        pointer_y: ty,
     };
     assert_eq!(
         vm.step(&mut host, click, 100_000)
@@ -5631,8 +5633,8 @@ fn aoi_retail_load_then_log_key_opens_the_history_window() {
     let mut host = SaveHost::new();
     vm.step(&mut host, NO_INPUT, 8).expect("the boot frame");
     drive_title_to_poll(&mut vm, &mut host);
-    // `enter`: the `tit_a01` item, device (560, 170) -> canvas (36, 76).
-    vm.step(&mut host, press(36, 76), 64)
+    let (tx, ty) = rect_center(&vm.machine().title().expect("title").panel().entries()[0].extent);
+    vm.step(&mut host, press(tx, ty), 64)
         .expect("the title poll dispatches GameStart");
     let mut frames = 0;
     while vm.machine().message().is_none() && frames < 60 {
@@ -5756,8 +5758,8 @@ fn retail_open_log_window(
 ) -> Vec<String> {
     vm.step(host, NO_INPUT, 8).expect("the boot frame");
     drive_title_to_poll(vm, host);
-    // `enter`: the `tit_a01` item, device (560, 170) -> canvas (36, 76).
-    vm.step(host, press(36, 76), 64)
+    let (tx, ty) = rect_center(&vm.machine().title().expect("title").panel().entries()[0].extent);
+    vm.step(host, press(tx, ty), 64)
         .expect("the title poll dispatches GameStart");
     let mut frames = 0;
     while vm.machine().message().is_none() && frames < 60 {

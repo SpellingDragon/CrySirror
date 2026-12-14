@@ -1739,17 +1739,31 @@ impl Machine {
                         let id = self.next_visual;
                         self.next_visual += 1;
                         let x = sprite_x(slot)? - i32::try_from(call.width).unwrap_or(i32::MAX);
+                        let mut node = call.command_at(x, 0, 0);
+                        if let Ok(bytes) = mount.read(&asset)
+                            && crate::media::parse_iph_meta(&bytes)
+                                .and_then(|m| m.colorkey)
+                                .is_some()
+                            && let Ok(surface) = crate::media::load_image(&asset, &bytes)
+                        {
+                            let (keyed, _, _, _) = crate::media::publish_iph_asset(
+                                host,
+                                client,
+                                id,
+                                call.asset_path.clone(),
+                                &surface,
+                                &bytes,
+                                false,
+                            );
+                            if let crysirror_core::state::Visual::Sprite(sprite) = &mut node.visual {
+                                sprite.asset = keyed;
+                            }
+                        }
                         if let Some(previous) = self.sprite_visuals[slot as usize].replace(id) {
                             // `0x405fec` deletes the slot's old sprite first.
                             host.submit(client, &[Command::RemoveVisual { id: previous }])?;
                         }
-                        host.submit(
-                            client,
-                            &[Command::PutVisual {
-                                id,
-                                node: call.command_at(x, 0, 0),
-                            }],
-                        )?;
+                        host.submit(client, &[Command::PutVisual { id, node }])?;
                         self.draws.push(call);
                     }
                 }

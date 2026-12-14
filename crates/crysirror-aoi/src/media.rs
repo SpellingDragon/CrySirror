@@ -15,7 +15,8 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail, ensure};
 use crysirror_core::path::VfsPath;
-use crysirror_core::service::{AssetReader, MemoryAssetReader};
+use crysirror_core::service::{AssetReader, HostServices, MemoryAssetReader};
+use crysirror_core::state::ClientId;
 use crysirror_image::{DecoderRegistry, ImageDecodeContext, ImageSurface};
 use crysirror_resource::{DecodeContext, FileRegistry, io::read_all};
 
@@ -72,6 +73,109 @@ pub fn load_image(name: &str, bytes: &[u8]) -> Result<ImageSurface> {
         .with_context(|| format!("{name}: shared {format} decode"))?;
     surface.validate()?;
     Ok(surface)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IphMeta {
+    pub x: i32,
+    pub y: i32,
+    pub cell_width: u32,
+    pub cell_height: u32,
+    pub colorkey: Option<[u8; 3]>,
+}
+
+pub fn parse_iph_meta(bytes: &[u8]) -> Option<IphMeta> {
+    if bytes.len() < 0x58 {
+        return None;
+    }
+    if !matches!(bytes.get(8..12), Some(b"IPH\0") | Some(b"IPH "))
+        || bytes.get(0x38..0x3c) != Some(b"bmp ")
+    {
+        return None;
+    }
+    let u16_at = |off: usize| u16::from_le_bytes([bytes[off], bytes[off + 1]]);
+    let x = u16_at(0x48) as i32;
+    let y = u16_at(0x4a) as i32;
+    let cell_width = u16_at(0x4c) as u32;
+    let cell_height = u16_at(0x4e) as u32;
+    let raw_key = u16_at(0x54);
+    let colorkey = (raw_key != 0xffff && raw_key != 0x0000).then(|| {
+        [
+            ((raw_key >> 10) & 31) as u8 * 8,
+            ((raw_key >> 5) & 31) as u8 * 8,
+            (raw_key & 31) as u8 * 8,
+        ]
+    });
+    Some(IphMeta {
+        x,
+        y,
+        cell_width,
+        cell_height,
+        colorkey,
+    })
+}
+
+pub fn prepare_iph_frame(
+    surface: &ImageSurface,
+    meta: Option<IphMeta>,
+    slice_cell: bool,
+) -> (u32, u32, Option<Vec<u8>>) {
+    let (target_w, target_h) = match meta {
+        Some(m) if slice_cell && m.cell_width > 0 && m.cell_height > 0 => (
+            m.cell_width.min(surface.width),
+            m.cell_height.min(surface.height),
+        ),
+        _ => (surface.width, surface.height),
+    };
+    let needs_crop = target_w < surface.width || target_h < surface.height;
+    let key = meta.and_then(|m| m.colorkey);
+    if !needs_crop {
+        let Some(k) = key else {
+            return (target_w, target_h, None);
+        };
+        if !surface
+            .rgba
+            .chunks_exact(4)
+            .any(|p| p[0] == k[0] && p[1] == k[1] && p[2] == k[2])
+        {
+            return (target_w, target_h, None);
+        }
+    }
+    let src_stride = surface.width as usize * 4;
+    let dst_row_bytes = target_w as usize * 4;
+    let mut out = Vec::with_capacity(target_h as usize * dst_row_bytes);
+    for row in 0..target_h as usize {
+        let start = row * src_stride;
+        out.extend_from_slice(&surface.rgba[start..start + dst_row_bytes]);
+    }
+    if let Some(k) = key {
+        for px in out.chunks_exact_mut(4) {
+            if px[0] == k[0] && px[1] == k[1] && px[2] == k[2] {
+                px.copy_from_slice(&[0, 0, 0, 0]);
+            }
+        }
+    }
+    (target_w, target_h, Some(out))
+}
+
+pub fn publish_iph_asset(
+    host: &mut dyn HostServices,
+    client: ClientId,
+    visual_id: u32,
+    fallback: VfsPath,
+    surface: &ImageSurface,
+    bytes: &[u8],
+    slice_cell: bool,
+) -> (VfsPath, u32, u32, Option<IphMeta>) {
+    let meta = parse_iph_meta(bytes);
+    let (w, h, processed) = prepare_iph_frame(surface, meta, slice_cell);
+    let asset = match processed {
+        Some(rgba) => host
+            .upload_rgba(client, visual_id, w, h, &rgba)
+            .unwrap_or(fallback),
+        None => fallback,
+    };
+    (asset, w, h, meta)
 }
 
 /// Remove the engine wrapper from one audio entry.

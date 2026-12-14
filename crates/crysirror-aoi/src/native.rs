@@ -593,16 +593,16 @@ impl TitleTask {
                         continue;
                     }
                     let id = *next_id;
-                    let (width, height) =
-                        submit_entry(host, mount, client, entry, 0, cursor, 2, id)?;
+                    let (x, y, width, height) =
+                        submit_button_entry(host, mount, client, entry, (0, cursor), 2, id)?;
                     *next_id += 1;
                     self.visuals.push(id);
                     self.panel.bind(
                         entry.to_string(),
                         action,
                         Rect {
-                            x: 0,
-                            y: cursor,
+                            x,
+                            y,
                             width,
                             height,
                         },
@@ -959,6 +959,8 @@ impl OfficeTask {
                 .with_context(|| format!("Office panel entry {resolved}"))?;
             let id = *next_id;
             *next_id += 1;
+            let (asset, width, height, _meta) =
+                crate::media::publish_iph_asset(host, client, id, asset, &surface, &bytes, true);
             let node = VisualNode {
                 z: 1,
                 visual: Visual::Sprite(Sprite {
@@ -966,8 +968,8 @@ impl OfficeTask {
                     bounds: Rect {
                         x: 0,
                         y: OFFICE_PANEL_OFFSET_Y,
-                        width: surface.width,
-                        height: surface.height,
+                        width,
+                        height,
                     },
                     tint: Color([255, 255, 255, 255]),
                 }),
@@ -979,8 +981,8 @@ impl OfficeTask {
                 extent: Rect {
                     x: 0,
                     y: OFFICE_PANEL_OFFSET_Y,
-                    width: surface.width,
-                    height: surface.height,
+                    width,
+                    height,
                 },
             });
         }
@@ -1021,15 +1023,21 @@ impl OfficeTask {
                 .with_context(|| format!("Office bar entry {resolved}"))?;
             let id = *next_id;
             *next_id += 1;
+            let (asset, width, height, meta) =
+                crate::media::publish_iph_asset(host, client, id, asset, &surface, &bytes, true);
+            let (x, y) = match meta {
+                Some(m) if m.cell_width > 0 && m.cell_height > 0 => (m.x, m.y),
+                _ => (0, cursor),
+            };
             let node = VisualNode {
                 z: 2,
                 visual: Visual::Sprite(Sprite {
                     asset,
                     bounds: Rect {
-                        x: 0,
-                        y: cursor,
-                        width: surface.width,
-                        height: surface.height,
+                        x,
+                        y,
+                        width,
+                        height,
                     },
                     tint: Color([255, 255, 255, 255]),
                 }),
@@ -1039,13 +1047,13 @@ impl OfficeTask {
                 key,
                 sprite: resolved,
                 extent: Rect {
-                    x: 0,
-                    y: cursor,
-                    width: surface.width,
-                    height: surface.height,
+                    x,
+                    y,
+                    width,
+                    height,
                 },
             });
-            cursor = cursor.saturating_add(surface.height as i32);
+            cursor = cursor.saturating_add(height as i32);
         }
         if !bar_missing.is_empty() {
             log::warn!(
@@ -1447,28 +1455,47 @@ impl SaveTask {
                 "{} window entry {resolved} decoded to an empty surface",
                 mode.native()
             );
-            decoded.push((resolved, asset, surface.width, surface.height, spot));
+            decoded.push((resolved, bytes, asset, surface, spot));
         }
         let mut visuals = Vec::with_capacity(decoded.len());
         let mut slots = Vec::with_capacity(crate::save::SLOT_SLOTS);
         let mut tabs = Vec::with_capacity(crate::save::SLOT_PAGES);
         let mut tab_x = 0i32;
-        for (_, asset, width, height, spot) in decoded {
+        for (_, bytes, asset, surface, spot) in decoded {
+            let id = *next_visual;
+            *next_visual += 1;
+            let slice_cell = !matches!(spot, SaveSpot::Background);
+            let (asset, width, height, meta) = crate::media::publish_iph_asset(
+                host,
+                client,
+                id,
+                asset,
+                &surface,
+                &bytes,
+                slice_cell,
+            );
+            let has_native_cell = meta.is_some_and(|m| m.cell_width > 0 && m.cell_height > 0);
             let (x, y) = match spot {
-                // The tabs stack in creation order along the top edge.
+                SaveSpot::Row(row) => (
+                    SAVE_SLOT_X,
+                    SAVE_SLOT_Y.saturating_add((row as i32).saturating_mul(SAVE_SLOT_STEP)),
+                ),
+                SaveSpot::Background => (0, 0),
+                SaveSpot::Tab(_) if has_native_cell => {
+                    let m = meta.unwrap();
+                    (m.x, m.y)
+                }
                 SaveSpot::Tab(_) => {
                     let x = tab_x;
                     tab_x = tab_x.saturating_add(width as i32);
                     (x, 0)
                 }
-                SaveSpot::Row(row) => (
-                    SAVE_SLOT_X,
-                    SAVE_SLOT_Y.saturating_add((row as i32).saturating_mul(SAVE_SLOT_STEP)),
-                ),
+                _ if has_native_cell => {
+                    let m = meta.unwrap();
+                    (m.x, m.y)
+                }
                 _ => spot.model_position(),
             };
-            let id = *next_visual;
-            *next_visual += 1;
             let node = VisualNode {
                 z: spot.z(),
                 visual: Visual::Sprite(Sprite {
@@ -1937,19 +1964,21 @@ impl SystemWndTask {
                 .iter()
                 .find(|(stem, _)| **stem == *entry)
                 .map(|(_, exit)| *exit);
-            // The three c keys stack in creation order from the origin (the
-            // native rectangles are the undecoded `EntrySp` placement); the
-            // other entries keep the origin.
-            let (x, y) = match exit {
-                Some(_) => {
-                    let y = exit_y;
-                    exit_y = exit_y.saturating_add(surface.height as i32);
-                    (0, y)
-                }
-                None => (0, 0),
-            };
             let id = *next_visual;
             *next_visual += 1;
+            let (asset, width, height, meta) =
+                crate::media::publish_iph_asset(host, client, id, asset, &surface, &bytes, true);
+            let (x, y) = match meta {
+                Some(m) if m.cell_width > 0 && m.cell_height > 0 => (m.x, m.y),
+                _ => match exit {
+                    Some(_) => {
+                        let y = exit_y;
+                        exit_y = exit_y.saturating_add(height as i32);
+                        (0, y)
+                    }
+                    None => (0, 0),
+                },
+            };
             let node = VisualNode {
                 z: 31,
                 visual: Visual::Sprite(Sprite {
@@ -1957,8 +1986,8 @@ impl SystemWndTask {
                     bounds: Rect {
                         x,
                         y,
-                        width: surface.width,
-                        height: surface.height,
+                        width,
+                        height,
                     },
                     tint: Color([255, 255, 255, 255]),
                 }),
@@ -1971,8 +2000,8 @@ impl SystemWndTask {
                     Rect {
                         x,
                         y,
-                        width: surface.width,
-                        height: surface.height,
+                        width,
+                        height,
                     },
                 ));
             }
@@ -2977,6 +3006,53 @@ fn submit_entry(
     };
     host.submit(client, &[Command::PutVisual { id, node }])?;
     Ok((surface.width, surface.height))
+}
+
+fn submit_button_entry(
+    host: &mut dyn HostServices,
+    mount: &Mount,
+    client: ClientId,
+    entry: &str,
+    fallback_pos: (i32, i32),
+    z: i32,
+    id: u32,
+) -> Result<(i32, i32, u32, u32)> {
+    let bytes = mount
+        .read(entry)
+        .with_context(|| format!("title entry {entry}"))?;
+    let fallback_asset = mount
+        .asset_path(entry)
+        .with_context(|| format!("title asset path {entry}"))?;
+    let surface =
+        crate::media::load_image(entry, &bytes).with_context(|| format!("title entry {entry}"))?;
+    let (asset, width, height, meta) = crate::media::publish_iph_asset(
+        host,
+        client,
+        id,
+        fallback_asset,
+        &surface,
+        &bytes,
+        true,
+    );
+    let (x, y) = match meta {
+        Some(m) if m.cell_width > 0 && m.cell_height > 0 => (m.x, m.y),
+        _ => fallback_pos,
+    };
+    let node = VisualNode {
+        z,
+        visual: Visual::Sprite(Sprite {
+            asset,
+            bounds: Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            tint: Color([255, 255, 255, 255]),
+        }),
+    };
+    host.submit(client, &[Command::PutVisual { id, node }])?;
+    Ok((x, y, width, height))
 }
 
 /// Capability path from a snapshot's relative spelling (`AOIVMS2` restore).
