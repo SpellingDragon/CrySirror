@@ -695,7 +695,7 @@ fn run_processes(&mut self, host: &mut dyn HostServices) -> Result<()>
 | `name` | `"LUA_PROCESS_VOICEREPEAT"` | self.state.line_voice.clone, crate::vm::sound_channel, self.play | Handled | [283](../../crates/crysirror-willplus/src/save.rs#L283) |
 | `name` | `"LUA_PROCESS_LOG_VOICEPLAY"` | usize::try_from, self.state.log.get, crate::vm::sound_channel, self.play | Handled | [289](../../crates/crysirror-willplus/src/save.rs#L289) |
 | `name` | `"LUA_PROCESS_UPDATEDATA" \| "LUA_PROCESS_UPDATEMSGSPEED" \| "LUA_PROCESS_UPDATEBGMCUT" \| "LUA_PROCESS_UPDATEBGV" \| "LUA_PROCESS_ASPECTMODE" \| "LUA_PROCESS_SCREENMODE" \| "LUA_PROCESS_MINIMIZED" \| "LUA_PROCESS_MOUSEMOVE" \| "LUA_PROCESS_CHANGELANGUAGE" \| "LUA_PROCESS_RTSNAP"` | Local state/value operations | Empty handler: Original no-op status not established | [299](../../crates/crysirror-willplus/src/save.rs#L299) |
-| `name` | `other` | Local state/value operations | Partial: AdvHD NeedProcess({other}, {argument}) is not connected | [301](../../crates/crysirror-willplus/src/save.rs#L301) |
+| `name` | `other` | Local state/value operations | Unsupported: AdvHD NeedProcess({other}, {argument}) is not connected | [301](../../crates/crysirror-willplus/src/save.rs#L301) |
 
 ### vm.rs / ease
 
@@ -783,7 +783,7 @@ fn file_method(&mut self, this: u32, name: &str, a: &[crysirror_lua::Value]) -> 
 
 | Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
 | --- | --- | --- | --- | --- |
-| `name` | `"read"` | Local state/value operations | Partial: AdvHD file:read({format:?}) is not connected | [1897](../../crates/crysirror-willplus/src/vm.rs#L1897) |
+| `name` | `"read"` | Local state/value operations | Handled: `*n`/`*l`/`*a` formats handled (default `*l`); other formats fail | [1897](../../crates/crysirror-willplus/src/vm.rs#L1897) |
 | `name` | `"write"` | Local state/value operations | Handled | [1924](../../crates/crysirror-willplus/src/vm.rs#L1924) |
 | `name` | `"close"` | VfsPath::new, self.services.write_atomic, self.registry.objects.remove | Handled | [1931](../../crates/crysirror-willplus/src/vm.rs#L1931) |
 | `name` | `other` | Local state/value operations | Unsupported: AdvHD file:{other} is not connected | [1940](../../crates/crysirror-willplus/src/vm.rs#L1940) |
@@ -798,7 +798,7 @@ fn library(&mut self, (lib, name): (&str, &str), args: &[crysirror_lua::Value]) 
 | --- | --- | --- | --- | --- |
 | `(lib, name)` | `("os", "time")` | Local state/value operations | Handled | [1949](../../crates/crysirror-willplus/src/vm.rs#L1949) |
 | `(lib, name)` | `("os", "clock")` | Local state/value operations | Handled | [1950](../../crates/crysirror-willplus/src/vm.rs#L1950) |
-| `(lib, name)` | `("os", "date")` | i64::from | Partial: AdvHD os.date format {format:?} is not connected | [1951](../../crates/crysirror-willplus/src/vm.rs#L1951) |
+| `(lib, name)` | `("os", "date")` | i64::from | Handled: `%Y`/`%m`/`%d`/`%H`/`%M`/`%S` specifiers handled; other `%` formats fail | [1951](../../crates/crysirror-willplus/src/vm.rs#L1951) |
 | `(lib, name)` | `("os", "remove")` | self.services.storage | Handled | [1960](../../crates/crysirror-willplus/src/vm.rs#L1960) |
 | `(lib, name)` | `("io", "open")` | Vec::new, self.services.storage, self.registry.add | Handled | [1968](../../crates/crysirror-willplus/src/vm.rs#L1968) |
 | `(lib, name)` | `other` | Local state/value operations | Unsupported: AdvHD {}.{} is not connected | [1987](../../crates/crysirror-willplus/src/vm.rs#L1987) |
