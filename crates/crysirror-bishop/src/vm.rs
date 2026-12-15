@@ -200,6 +200,24 @@
 //! and no `Command` visual is fabricated (the shared `Visual` enum has no
 //! solid/alpha rectangle). All of it stays under `SATD-bishop-bsx-semantics`.
 //!
+//! ### Game-scene background (`0x1E` `bg*` objects, executed)
+//!
+//! `bsxx.cfg` carries the background rows `bg signature = bg0[0-3][0-9]{3}a[a-z]`
+//! and `sfx bg = (bg[0-9]{5})a([a-z]),$1b$2`; the retail sample measures 65
+//! `bg*` names staged by `0x1e` (`bg04001ab` in `L07_001`, `bg01001ab` and
+//! `bg01001bb` in `L02_000`, …), all of shape `bg<5 digits><a|b><letter>`,
+//! and the `Graphics.bsa` index carries 98 `bg/bg*.bsg` entries covering all
+//! 65. Under the Game-scene policy a `bg*` object's `bg/<name>.bsg` entry
+//! (or the `sfx bg` substitute) is decoded from the volume's capability
+//! stream with [`crate::image::decode_background`] (flat `BSS-Graphics` or
+//! `BSS-Composition` layers) and drawn through
+//! `HostServices::publish_image_resource` + the shared `Visual::Sprite`
+//! surface at z [`BACKGROUND_Z`], below every text layer. Before the script
+//! stages its first `bg*` object the Game scene draws the copy's own first
+//! `bg/*.bsg` entry (else `system/title/title_base.bsg`) so a play frame is
+//! never black text on an empty canvas; the swap rule is the config's own
+//! signature, a declared reading of `SATD-bishop-game-scene`.
+//!
 //! ### Audio family (`0x2C`–`0x31`, executed)
 //!
 //! The six audio opcodes are executed in both policies through the shared
@@ -343,24 +361,30 @@
 //! `SATD-bishop-unit-entries`/`-parameters`/`-input` the rewrite's provisional
 //! entry surface.
 
+use crate::archive::BsaArchive;
 use crate::audio::{
     AUDIO_CHANNELS, AudioAction, AudioCatalog, AudioRole, audio_command,
 };
 use crate::entry::{EntryHandoff, EntryKind};
-use crate::image::EyecatchTimeline;
+use crate::image::{
+    EyecatchTimeline, background_asset, background_fallback_asset, decode_background,
+    is_background_object,
+};
 use crate::save::{MachineSession, SavedMessage};
 use crate::script::{BsxInstruction, BsxLabel, BsxProgram, MARKER};
 use crate::units::{UNITS, Unit, Units};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use crysirror_core::{
+    image_processing::RgbaImage,
     path::{Mount, VfsPath},
     service::{
         AssetReader, HostServices, InputFrame, MemoryAssetReader, SIMPLE_TEXT_LAYOUT, buttons,
     },
-    state::{ClientId, Color, Command, Rect, TextRun, Visual, VisualNode},
+    state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode},
     vm::VmYield,
 };
 use crysirror_lua::{Dialect, Lua, TableRef, Value};
+use crysirror_image::ImageSurface;
 use crysirror_resource::{DecodeContext, FormatRegistry, read_all};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -759,6 +783,16 @@ pub const SPEAKER_VISUAL_ID: u32 = 0x7102;
 pub const BACKLOG_VISUAL_ID: u32 = 0x7103;
 /// The shared visual id of the auto/skip mode indicator.
 pub const AUTO_STATUS_VISUAL_ID: u32 = 0x7104;
+/// The shared visual id base of the Game-scene background layers. Layer 0
+/// sits at z [`BACKGROUND_Z`], below the message text (z 0x2000), the speaker
+/// (z 0x2100) and the select menu.
+pub const BACKGROUND_VISUAL_BASE: u32 = 0x7000;
+/// How many sprite layers one Game-scene background may publish.
+pub const BACKGROUND_LAYER_LIMIT: usize = 16;
+/// The image-resource id base the Game-scene background layers publish under.
+const BACKGROUND_IMAGE_ID: u32 = 0x71000;
+/// The background z: below every text layer of the Game scene.
+pub const BACKGROUND_Z: i32 = 0x0100;
 /// Lines one backlog page shows.
 pub const BACKLOG_PAGE_LINES: usize = 8;
 /// Message-history lines the machine keeps (oldest dropped first).
@@ -1011,6 +1045,16 @@ pub struct Machine {
     /// can submit `SetAudioGain` only on a live channel (the shared model
     /// refuses a gain on an absent voice).
     audio_live: [bool; AUDIO_CHANNELS],
+    /// The lazily opened `data/Graphics.bsa` capability stream the Game-scene
+    /// background objects (`0x1e` `bg*`) read through. `None` until the first
+    /// background lookup; `graphics_missing` records a host without the volume
+    /// so the lookup is not repeated.
+    graphics: Option<Arc<BsaArchive>>,
+    graphics_missing: bool,
+    /// The Game-scene background object the last `0x1e` staged (`bg04001ab`,
+    /// …) and the number of shared sprite layers it currently draws.
+    background_object: Option<String>,
+    background_layers: usize,
 }
 
 impl Machine {
@@ -1071,6 +1115,10 @@ impl Machine {
             save_requests: Vec::new(),
             audio: AudioCatalog::default(),
             audio_live: [false; AUDIO_CHANNELS],
+            graphics: None,
+            graphics_missing: false,
+            background_object: None,
+            background_layers: 0,
         })
     }
 
@@ -1586,6 +1634,284 @@ impl Machine {
         Ok(())
     }
 
+    /// The Game-scene background object the script staged, if any.
+    pub fn background(&self) -> Option<&str> {
+        self.background_object.as_deref()
+    }
+
+    /// How many shared sprite layers the Game-scene background draws.
+    pub fn background_layers(&self) -> usize {
+        self.background_layers
+    }
+
+    /// Opens `data/Graphics.bsa` once as a capability stream.
+    ///
+    /// The streaming `ClientStorage::open_read` path is preferred (the retail
+    /// volume is 231 MB, so entries are range-read through the host file and
+    /// the volume is never materialised); an in-memory host without it falls
+    /// back to `host.read`. A copy without the volume is `None` and is not
+    /// retried.
+    fn graphics_archive(
+        &mut self,
+        host: &mut dyn HostServices,
+    ) -> Result<Option<Arc<BsaArchive>>> {
+        if let Some(archive) = &self.graphics {
+            return Ok(Some(archive.clone()));
+        }
+        if self.graphics_missing {
+            return Ok(None);
+        }
+        let name = crate::title_scene::GRAPHICS_ARCHIVE;
+        let path = VfsPath::new(Mount::Asset, name)?;
+        let stream = host
+            .storage(self.client)
+            .and_then(|storage| storage.open_read(&path));
+        let reader: Arc<dyn AssetReader> = match stream {
+            Ok(reader) => reader,
+            Err(crysirror_core::Error::Unsupported(_)) => match host.read(self.client, &path) {
+                Ok(bytes) => Arc::new(MemoryAssetReader(Arc::from(bytes))),
+                Err(crysirror_core::Error::NotFound) => {
+                    self.graphics_missing = true;
+                    return Ok(None);
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Bishop asset `{name}`"));
+                }
+            },
+            Err(crysirror_core::Error::NotFound) => {
+                self.graphics_missing = true;
+                return Ok(None);
+            }
+            Err(error) => return Err(error).with_context(|| format!("Bishop asset `{name}`")),
+        };
+        let context = DecodeContext::new(self.client);
+        let archive = BsaArchive::open(reader, &context)
+            .with_context(|| format!("Bishop `{name}` index"))?;
+        let archive = Arc::new(archive);
+        self.graphics = Some(archive.clone());
+        Ok(Some(archive))
+    }
+
+    /// Records a decorative background diagnostic once per site.
+    fn note_background(&mut self, instruction: &BsxInstruction, note: String) {
+        self.note_once_keyed(instruction, "SATD-bishop-game-scene", note);
+    }
+
+    /// Publishes decoded background layers as shared `Visual::Sprite` nodes
+    /// (after `HostServices::publish_image_resource`), replacing the previous
+    /// background's layers.
+    fn publish_background(
+        &mut self,
+        host: &mut dyn HostServices,
+        object: &str,
+        asset: &str,
+        surfaces: Vec<ImageSurface>,
+    ) -> Result<()> {
+        ensure!(
+            !surfaces.is_empty(),
+            "Bishop background `{object}` (`{asset}`) decoded no layers (SATD-bishop-game-scene)"
+        );
+        ensure!(
+            surfaces.len() <= BACKGROUND_LAYER_LIMIT,
+            "Bishop background `{object}` (`{asset}`) carries {} layers, beyond the \
+             {BACKGROUND_LAYER_LIMIT}-layer publication limit (SATD-bishop-game-scene)",
+            surfaces.len()
+        );
+        let canvas = Rect {
+            x: 0,
+            y: 0,
+            width: CANVAS[0],
+            height: CANVAS[1],
+        };
+        let count = surfaces.len();
+        let mut commands = Vec::with_capacity(count + self.background_layers);
+        for (layer, surface) in surfaces.into_iter().enumerate() {
+            let image = RgbaImage::new(
+                self.client,
+                [surface.width, surface.height],
+                Arc::from(surface.rgba),
+            )?;
+            let published = host
+                .publish_image_resource(
+                    self.client,
+                    BACKGROUND_IMAGE_ID + layer as u32,
+                    Arc::new(image),
+                )
+                .with_context(|| {
+                    format!("Bishop background `{object}` (`{asset}`) layer {layer} publication")
+                })?;
+            commands.push(Command::PutVisual {
+                id: BACKGROUND_VISUAL_BASE + layer as u32,
+                node: VisualNode {
+                    z: BACKGROUND_Z + layer as i32,
+                    visual: Visual::Sprite(Sprite {
+                        asset: published.path,
+                        bounds: canvas,
+                        tint: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                    }),
+                },
+            });
+        }
+        for layer in count..self.background_layers {
+            commands.push(Command::RemoveVisual {
+                id: BACKGROUND_VISUAL_BASE + layer as u32,
+            });
+        }
+        host.submit(self.client, &commands)
+            .with_context(|| format!("Bishop background `{object}` (`{asset}`) draw"))?;
+        self.background_object = Some(object.to_owned());
+        self.background_layers = count;
+        Ok(())
+    }
+
+    /// `0x1e(name, mode)` with a Game-scene background object (the measured
+    /// `bg<5 digits><a|b><letter>` shape; `bsxx.cfg`'s `bg signature`/`sfx bg`
+    /// rows): reads the object's `Graphics.bsa` `bg/<name>.bsg` entry (or the
+    /// config's `sfx bg` substitute) and draws it as shared sprites. A volume
+    /// or entry the copy does not carry is a recorded decorative note: the
+    /// previous background stays on screen and the session continues.
+    fn show_background(
+        &mut self,
+        host: &mut dyn HostServices,
+        instruction: &BsxInstruction,
+        object: &str,
+    ) -> Result<()> {
+        if self.background_object.as_deref() == Some(object) {
+            return Ok(());
+        }
+        let archive = match self.graphics_archive(host) {
+            Ok(Some(archive)) => archive,
+            Ok(None) => {
+                self.note_background(
+                    instruction,
+                    format!(
+                        "background `{object}`: `{}` is not mounted, so the Game scene keeps its \
+                         current backdrop (SATD-bishop-game-scene)",
+                        crate::title_scene::GRAPHICS_ARCHIVE
+                    ),
+                );
+                return Ok(());
+            }
+            Err(error) => {
+                self.note_background(
+                    instruction,
+                    format!(
+                        "background `{object}`: `{}` cannot be opened ({error:#}); the Game scene \
+                         keeps its current backdrop (SATD-bishop-game-scene)",
+                        crate::title_scene::GRAPHICS_ARCHIVE
+                    ),
+                );
+                return Ok(());
+            }
+        };
+        let mut candidates = vec![background_asset(object)];
+        if let Some(fallback) = background_fallback_asset(object) {
+            candidates.push(fallback);
+        }
+        let asset = candidates
+            .into_iter()
+            .find(|path| archive.entry(path).is_some());
+        let Some(asset) = asset else {
+            self.note_background(
+                instruction,
+                format!(
+                    "background `{object}`: `{}` is not in the `{}` index (nor the bsxx.cfg \
+                     `sfx bg` substitute); the Game scene keeps its current backdrop \
+                     (SATD-bishop-game-scene)",
+                    background_asset(object),
+                    crate::title_scene::GRAPHICS_ARCHIVE
+                ),
+            );
+            return Ok(());
+        };
+        match archive
+            .read(&asset)
+            .and_then(|bytes| decode_background(&bytes))
+        {
+            Ok(surfaces) => self.publish_background(host, object, &asset, surfaces),
+            Err(error) => {
+                self.note_background(
+                    instruction,
+                    format!(
+                        "background `{object}` (`{asset}`) cannot be decoded ({error:#}); the \
+                         Game scene keeps its current backdrop (SATD-bishop-game-scene)"
+                    ),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Draws a real background when the Game scene shows a line before the
+    /// script stages its first `0x1e` `bg*` object (the first lines of
+    /// `L07_001`, or a session restored straight into Game text).
+    ///
+    /// The fallback is the first `bg/*.bsg` entry of the copy's `Graphics.bsa`
+    /// index (else the title backdrop `system/title/title_base.bsg`): both are
+    /// the copy's own images, never a black canvas, and the note records that
+    /// the script has not chosen this background yet.
+    fn ensure_background(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.background_layers > 0 {
+            return Ok(());
+        }
+        let archive = match self.graphics_archive(host) {
+            Ok(Some(archive)) => archive,
+            _ => return Ok(()),
+        };
+        let asset = archive
+            .index()
+            .entries
+            .iter()
+            .find(|entry| entry.path.starts_with("bg/") && entry.path.ends_with(".bsg"))
+            .map(|entry| entry.path.clone())
+            .or_else(|| {
+                archive
+                    .entry(crate::title_scene::BACKGROUND_ASSET)
+                    .map(|entry| entry.path.clone())
+            });
+        let Some(asset) = asset else {
+            return Ok(());
+        };
+        let object = asset
+            .strip_prefix("bg/")
+            .and_then(|path| path.strip_suffix(".bsg"))
+            .unwrap_or(asset.as_str())
+            .to_owned();
+        match archive
+            .read(&asset)
+            .and_then(|bytes| decode_background(&bytes))
+        {
+            Ok(surfaces) => {
+                self.publish_background(host, &object, &asset, surfaces)?;
+                if !self
+                    .execution_notes
+                    .iter()
+                    .any(|note| note.contains("fallback background"))
+                {
+                    self.execution_notes.push(format!(
+                        "fallback background `{object}` (`{asset}`): the script has not staged a \
+                         `0x1e` bg object yet, so the Game scene draws the copy's own backdrop \
+                         instead of a black canvas (SATD-bishop-game-scene)"
+                    ));
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if !self
+                    .execution_notes
+                    .iter()
+                    .any(|note| note.contains("fallback background"))
+                {
+                    self.execution_notes.push(format!(
+                        "fallback background `{object}` (`{asset}`) cannot be decoded ({error:#}); \
+                         the Game scene keeps its current backdrop (SATD-bishop-game-scene)"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
     /// Starts the declared game text at the program's first display-message
     /// instruction and returns its code-block offset.
     ///
@@ -2060,7 +2386,25 @@ impl Machine {
         self.choice_focus = 0;
         self.choice_wait = false;
         self.history.clear();
-        self.remove_text_layers(host)
+        self.remove_text_layers(host)?;
+        self.remove_background(host)
+    }
+
+    /// Removes the Game-scene background layers (the return-to-title route
+    /// and the scene reset); the next Game scene draws its own.
+    fn remove_background(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.background_layers > 0 {
+            let commands: Vec<Command> = (0..self.background_layers)
+                .map(|layer| Command::RemoveVisual {
+                    id: BACKGROUND_VISUAL_BASE + layer as u32,
+                })
+                .collect();
+            host.submit(self.client, &commands)
+                .context("Bishop game background reset")?;
+        }
+        self.background_object = None;
+        self.background_layers = 0;
+        Ok(())
     }
 
     /// Removes the text layers but keeps the script's displayed line and
@@ -2082,6 +2426,9 @@ impl Machine {
     /// Republishes the current displayed line and its speaker after a layer
     /// reset (a restored save carries the line, not the layer).
     pub fn redraw_message(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.game_execution {
+            self.ensure_background(host)?;
+        }
         let Some(line) = self.message.clone() else {
             return Ok(());
         };
@@ -2311,7 +2658,7 @@ impl Machine {
                     self.exec_jump(program, instruction)?;
                 }
                 0x1E => {
-                    self.exec_eyecatch_start(program, instruction, now)?;
+                    self.exec_eyecatch_start(program, host, instruction, now)?;
                 }
                 0x27 | 0x35 => {
                     return self.exec_frame_wait(program, instruction, now);
@@ -3201,6 +3548,13 @@ impl Machine {
             text,
             pc: instruction.offset,
         };
+        // The play scene draws the copy's own backdrop under the line even
+        // before the script stages its first `0x1e` `bg*` object
+        // (`Machine::ensure_background`), so a scene frame is never black
+        // text on an empty canvas.
+        if self.game_execution {
+            self.ensure_background(host)?;
+        }
         let node = VisualNode {
             z: 0x2000,
             visual: Visual::Text(TextRun {
@@ -3521,11 +3875,21 @@ impl Machine {
     /// `eyecatch_<name>.txt` track becomes the active playback, starting on
     /// its first frame at the current owner tick. An object without a mounted
     /// track plays no keyframes (`track()` stays `None`); that is a measured
-    /// state of the corpus (18,209 names, 15 timelines), not an error. The
-    /// effects beyond the sampling stay under `SATD-bishop-bsx-semantics`.
+    /// state of the corpus (18,209 names, 15 timelines), not an error.
+    ///
+    /// Under the Game-scene execution policy a `bg*` name that matches the
+    /// measured background shape (`bg<5 digits><a|b><letter>`, the config's
+    /// `bg signature`/`sfx bg` rows) is the scene's background switch: the
+    /// object's `Graphics.bsa` `bg/<name>.bsg` entry is decoded
+    /// ([`decode_background`]) and drawn as shared sprites
+    /// ([`Machine::show_background`]). A missing or undecodable asset stays a
+    /// recorded decorative note, never a silent black frame or a session
+    /// stop. The effects beyond the sampling stay under
+    /// `SATD-bishop-bsx-semantics`.
     fn exec_eyecatch_start(
         &mut self,
         program: &BsxProgram,
+        host: &mut dyn HostServices,
         instruction: &BsxInstruction,
         now: u64,
     ) -> Result<()> {
@@ -3562,6 +3926,9 @@ impl Machine {
             finished: false,
         });
         self.pc += instruction.length as usize;
+        if self.game_execution && is_background_object(object) {
+            self.show_background(host, instruction, object)?;
+        }
         Ok(())
     }
 

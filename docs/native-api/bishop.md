@@ -290,7 +290,11 @@ at RVAs 0x1782F8 and 0x178330.
 InputData 重写存档绑定；三个原生体未解码），47 `Open` under
 `SATD-bishop-lua-native`; 3 + 47 = 50. The `global:` rows of `API` are the same
 three names at the record program's call sites; the rows above are their
-native bodies.
+native bodies. M2 ledger: all 47 `Open` rows are adjudicated `unreachable` in
+[`crates/crysirror-bishop/open-ledger.tsv`](../../crates/crysirror-bishop/open-ledger.tsv)
+(zero production call sites: the six native unit bodies are absent from shipped
+data, `boot.lua` calls only the three implemented bindings, and
+`vm.rs#Machine::new` registers only those three shared-Lua host globals).
 
 **Address space.** Every number in this subsection is a module RVA
 (VA − 0x400000). Both dumps are flat images from base 0x400000, so the same
@@ -332,7 +336,13 @@ The 633 `Open` rows carry ten SATD keys: `SATD-bishop-001` win32 import layer
 `-004` managed string heap (5), `-005` virtual dispatch (11), `-006` mislabelled
 bodies (4), `-007` `ForceDirectories` (1), `-008` unmapped targets (182), `-009`
 variable targets (53) and `-010` named host entries (5). They are registered in
-[`SATD.md`](../../crates/crysirror-bishop/SATD.md).
+[`SATD.md`](../../crates/crysirror-bishop/SATD.md). M2 ledger: all 633 source-`Open`
+rows are adjudicated `unreachable` in
+[`crates/crysirror-bishop/open-ledger.tsv`](../../crates/crysirror-bishop/open-ledger.tsv)
+(zero production call sites: the 580+53 `op 0x60` targets belong to the Enigma
+record VM call surface, not `data/bsxx.dat`, which carries no host-call shape,
+and no production boot installs a record program; `Machine::with_record_program`
+is the test seam). `SATD-bishop-snapshot` is adjudicated `unsupported`.
 
 **Provenance.** The record-program table is static. It comes from the unpacked
 engine image (the private output of 02.1b and 02.1d, outside every repository),
@@ -401,8 +411,8 @@ reached (or arrival unproven), nothing implemented or promised.
 | 9 | VMT slot dispatch | ② census; ③ arrival unproven | Open | system.rs | adapter-only object model | SATD-bishop-005 |
 | 10 | Random LCG and the expression operators (random, is animeted) | ② census; bsxx.dat expressions | 待实现 | system.rs (expression evaluator) | adapter-only seed policy, crysirror_core session seeds | SATD-bishop-006 |
 | 11 | Script variables and object fields (#day, #result, #select_*, @museum_state) | ② variable table; ③ arrival unproven | 待实现 | vm.rs (02.10c) | adapter-only variable store | SATD-bishop-variable-store |
-| 12 | Text and UI (message window, name, choices, info window, scroll bar) | ③ minimal path title/enter | 待实现 | crysirror_text binding (02.10c) | crysirror_text and crysirror_scene layers | SATD-bishop-unit-bindings |
-| 13 | Input consumption (click, wheel, key to script wait) | ③ minimal path title/enter | 待实现 | vm.rs (02.10c) | crysirror_core InputFrame | SATD-bishop-unit-bindings |
+| 12 | Text and UI (message window, name, choices, info window, scroll bar) | ③ minimal path title/enter | 已实现 | crysirror_text binding (02.10c) | crysirror_text and crysirror_scene layers | SATD-bishop-unit-bindings |
+| 13 | Input consumption (click, wheel, key to script wait) | ③ minimal path title/enter | 已实现 | vm.rs (02.10c) | crysirror_core InputFrame | SATD-bishop-unit-bindings |
 | 14 | Image, composition and layers (backgrounds, panels, buttons) | ③ minimal path title/first scene | 已实现 | image.rs/layout.rs | crysirror_image and crysirror_scene | — |
 | 15 | Audio (BGM, SE, voice) | ③ audio opcodes 0x2C–0x31; `bgm.bsa`/`sesys.bsa`/`Voice*.bsa` | 已实现 | vm.rs#Machine::exec_audio, audio.rs#AudioCatalog | `crysirror_core Command::PlayAudio/StopAudio/SetAudioGain` | — |
 | 16 | Save OutputData and InputData | ① boot.lua 42-54; ③ in-game F5/F9 on bishop/rewrite/no000 | 已实现 | vm.rs + save.rs | crysirror_core Save mount | — |
@@ -410,7 +420,10 @@ reached (or arrival unproven), nothing implemented or promised.
 
 Rows 1–16 are the design §02.10.2 entries in order (row 6 is its item 6 split
 into the three complete leaves and the remaining `rtl-string-op` rows); row 17
-adds the dynamic half of criterion ②. Counts: 8 已实现, 5 待实现, 4 `Open`.
+adds the dynamic half of criterion ②. Counts: 10 已实现, 3 待实现, 4 `Open`
+(the closed `SATD-bishop-unit-bindings`/`SATD-bishop-audio` rows are the
+`已实现` text/input/audio entries; `Open` rows are adjudicated `unreachable` in
+`open-ledger.tsv`).
 
 **Attribution (02.10d, design §02.10.6).** Rows 3–4's "0x48-byte record" is
 the Enigma protection-shell VM's statically resident record program, **not**
@@ -1093,9 +1106,10 @@ the session booted, a non-slot argument or a missing helper fails by name; no
 request is dropped silently.
 
 **Not the VM snapshot.** `VmAdapter::snapshot`/`restore` still refuse: the
-shared Lua VM has no arena serialisation (`SATD-bishop-snapshot`). The rewritten
-save is a session snapshot of the BSXScript machine and the scene state, not a
-Lua VM image.
+shared Lua VM has no arena serialisation (`SATD-bishop-snapshot`), adjudicated
+`unsupported` in [`open-ledger.tsv`](../../crates/crysirror-bishop/open-ledger.tsv).
+The rewritten save is a session snapshot of the BSXScript machine and the scene
+state, not a Lua VM image.
 
 Anchors: `bishop_rewritten_save_round_trip_restores_variables_and_position`,
 `bishop_title_load_item_lists_and_loads_the_first_slot`,
@@ -1412,3 +1426,1180 @@ synthetic fixtures. `GsaFormat.Signature` is `0x4D428E8C` compared against a
 little-endian u32, i.e. the file begins `8C 8E 42 4D`; the earlier
 `8C 8E 50 4D` note in the domain design is inconsistent with the reference
 and is not implemented.
+
+<!-- BEGIN GENERATED DISPATCH TABLES -->
+
+## Opcode and API implementation tables
+
+`Handled` means an executable source branch exists. It is not a claim that every argument/subselector or a complete game has been audited. Explicit gaps are shown per row.
+
+| Status | Entries |
+| --- | ---: |
+| Handled | 5 |
+| Open | 633 |
+
+These tables cover the checked-in catalogues and explicit dispatch branches. An engine-wide upstream denominator is not inferred from these rows.
+
+## Native API targets
+
+| ID / API | Purpose | Status | Gap / condition | Source |
+| --- | --- | --- | --- | --- |
+| `dynamic:cb184f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xffffffd8 | Open | SATD-bishop-009 | [system.rs:718](../../crates/crysirror-bishop/src/system.rs#L718) |
+| `dynamic:cb7a2f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffff0 | Open | SATD-bishop-009 | [system.rs:719](../../crates/crysirror-bishop/src/system.rs#L719) |
+| `dynamic:cb7f3f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffff8 | Open | SATD-bishop-009 | [system.rs:720](../../crates/crysirror-bishop/src/system.rs#L720) |
+| `dynamic:cba1d7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x27 + addend 0x00000008 | Open | SATD-bishop-009 | [system.rs:721](../../crates/crysirror-bishop/src/system.rs#L721) |
+| `dynamic:cbf4cf` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x28 + addend 0x00000184 | Open | SATD-bishop-009 | [system.rs:722](../../crates/crysirror-bishop/src/system.rs#L722) |
+| `dynamic:cd3b0f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x25 + addend 0x0000f8ec | Open | SATD-bishop-009 | [system.rs:723](../../crates/crysirror-bishop/src/system.rs#L723) |
+| `dynamic:cefba7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffffc | Open | SATD-bishop-009 | [system.rs:724](../../crates/crysirror-bishop/src/system.rs#L724) |
+| `dynamic:cefd57` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffff0 | Open | SATD-bishop-009 | [system.rs:725](../../crates/crysirror-bishop/src/system.rs#L725) |
+| `dynamic:cf3a17` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x28 + addend 0x00000010 | Open | SATD-bishop-009 | [system.rs:726](../../crates/crysirror-bishop/src/system.rs#L726) |
+| `dynamic:cf3ce7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000018 | Open | SATD-bishop-009 | [system.rs:727](../../crates/crysirror-bishop/src/system.rs#L727) |
+| `dynamic:cf3d2f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x27 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:728](../../crates/crysirror-bishop/src/system.rs#L728) |
+| `dynamic:cf4827` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x27 + addend 0x000000ec | Open | SATD-bishop-009 | [system.rs:729](../../crates/crysirror-bishop/src/system.rs#L729) |
+| `dynamic:cf4ca7` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x25 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:730](../../crates/crysirror-bishop/src/system.rs#L730) |
+| `dynamic:cf555f` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x28 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:731](../../crates/crysirror-bishop/src/system.rs#L731) |
+| `dynamic:cf5907` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffff0 | Open | SATD-bishop-009 | [system.rs:732](../../crates/crysirror-bishop/src/system.rs#L732) |
+| `dynamic:cf906f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:733](../../crates/crysirror-bishop/src/system.rs#L733) |
+| `dynamic:cf94ef` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:734](../../crates/crysirror-bishop/src/system.rs#L734) |
+| `dynamic:cf99b7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:735](../../crates/crysirror-bishop/src/system.rs#L735) |
+| `dynamic:cf9e37` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:736](../../crates/crysirror-bishop/src/system.rs#L736) |
+| `dynamic:cfa3d7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:737](../../crates/crysirror-bishop/src/system.rs#L737) |
+| `dynamic:cfa7c7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:738](../../crates/crysirror-bishop/src/system.rs#L738) |
+| `dynamic:cfaa07` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:739](../../crates/crysirror-bishop/src/system.rs#L739) |
+| `dynamic:cfad67` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:740](../../crates/crysirror-bishop/src/system.rs#L740) |
+| `dynamic:cfb037` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:741](../../crates/crysirror-bishop/src/system.rs#L741) |
+| `dynamic:cfb61f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x27 + addend 0x000000ec | Open | SATD-bishop-009 | [system.rs:742](../../crates/crysirror-bishop/src/system.rs#L742) |
+| `dynamic:d0044f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x0000002c | Open | SATD-bishop-009 | [system.rs:743](../../crates/crysirror-bishop/src/system.rs#L743) |
+| `dynamic:d006d7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000024 | Open | SATD-bishop-009 | [system.rs:744](../../crates/crysirror-bishop/src/system.rs#L744) |
+| `dynamic:d00767` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:745](../../crates/crysirror-bishop/src/system.rs#L745) |
+| `dynamic:d1109f` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x28 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:746](../../crates/crysirror-bishop/src/system.rs#L746) |
+| `dynamic:d1112f` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x28 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:747](../../crates/crysirror-bishop/src/system.rs#L747) |
+| `dynamic:d400f7` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x25 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:748](../../crates/crysirror-bishop/src/system.rs#L748) |
+| `dynamic:d4d747` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:749](../../crates/crysirror-bishop/src/system.rs#L749) |
+| `dynamic:d4d81f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x0000005c | Open | SATD-bishop-009 | [system.rs:750](../../crates/crysirror-bishop/src/system.rs#L750) |
+| `dynamic:d4e0d7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:751](../../crates/crysirror-bishop/src/system.rs#L751) |
+| `dynamic:d4e1af` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x0000005c | Open | SATD-bishop-009 | [system.rs:752](../../crates/crysirror-bishop/src/system.rs#L752) |
+| `dynamic:d4e6bf` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:753](../../crates/crysirror-bishop/src/system.rs#L753) |
+| `dynamic:d4ed37` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000068 | Open | SATD-bishop-009 | [system.rs:754](../../crates/crysirror-bishop/src/system.rs#L754) |
+| `dynamic:d4fcaf` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x27 + addend 0x000000ec | Open | SATD-bishop-009 | [system.rs:755](../../crates/crysirror-bishop/src/system.rs#L755) |
+| `dynamic:d5804f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x25 + addend 0x00000440 | Open | SATD-bishop-009 | [system.rs:756](../../crates/crysirror-bishop/src/system.rs#L756) |
+| `dynamic:d58637` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x25 + addend 0x00000444 | Open | SATD-bishop-009 | [system.rs:757](../../crates/crysirror-bishop/src/system.rs#L757) |
+| `dynamic:d5ab0f` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x28 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:758](../../crates/crysirror-bishop/src/system.rs#L758) |
+| `dynamic:d5b607` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x0 + addend 0x0012c8bc | Open | SATD-bishop-009 | [system.rs:759](../../crates/crysirror-bishop/src/system.rs#L759) |
+| `dynamic:d5bcc7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffff8 | Open | SATD-bishop-009 | [system.rs:760](../../crates/crysirror-bishop/src/system.rs#L760) |
+| `dynamic:d5faef` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x2a + addend 0xfffffffc | Open | SATD-bishop-009 | [system.rs:761](../../crates/crysirror-bishop/src/system.rs#L761) |
+| `dynamic:d60e0f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x27 + addend 0x000000ec | Open | SATD-bishop-009 | [system.rs:762](../../crates/crysirror-bishop/src/system.rs#L762) |
+| `dynamic:d61a27` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x25 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:763](../../crates/crysirror-bishop/src/system.rs#L763) |
+| `dynamic:d61c67` | dynamic op 0x60: slot0 is a variable operand (type 0x8c), target = variable refA=0x25 + addend 0x00000000 | Open | SATD-bishop-009 | [system.rs:764](../../crates/crysirror-bishop/src/system.rs#L764) |
+| `dynamic:d67dff` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x25 + addend 0x00000020 | Open | SATD-bishop-009 | [system.rs:765](../../crates/crysirror-bishop/src/system.rs#L765) |
+| `dynamic:d6842f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x25 + addend 0x00000010 | Open | SATD-bishop-009 | [system.rs:766](../../crates/crysirror-bishop/src/system.rs#L766) |
+| `dynamic:d6854f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000024 | Open | SATD-bishop-009 | [system.rs:767](../../crates/crysirror-bishop/src/system.rs#L767) |
+| `dynamic:d68ce7` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x25 + addend 0x00000010 | Open | SATD-bishop-009 | [system.rs:768](../../crates/crysirror-bishop/src/system.rs#L768) |
+| `dynamic:d68dbf` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x0000002c | Open | SATD-bishop-009 | [system.rs:769](../../crates/crysirror-bishop/src/system.rs#L769) |
+| `dynamic:d68e4f` | dynamic op 0x60: slot0 is a variable operand (type 0x8d), target = variable refA=0x26 + addend 0x00000024 | Open | SATD-bishop-009 | [system.rs:770](../../crates/crysirror-bishop/src/system.rs#L770) |
+| `expr:is animeted` | expression operator in bsxx.dat (0x18E99E "is animeted #result , 1", spelling native); evaluator not recovered | Open | SATD-bishop-010 | [system.rs:775](../../crates/crysirror-bishop/src/system.rs#L775) |
+| `expr:random` | expression operator in bsxx.dat (0x18E9CE "random bg", 0x18EA14 "random #w,5"); evaluator not recovered | Open | SATD-bishop-010 | [system.rs:774](../../crates/crysirror-bishop/src/system.rs#L774) |
+| `global:InputData` | host name called by boot.lua (InputData(_in, CommonData/PrivateData)); records the rewrite load request, slot = the caller's stream handle | Handled | — | [system.rs:773](../../crates/crysirror-bishop/src/system.rs#L773) |
+| `global:LoadExScript` | host name called by boot.lua (ScrollBar, CHInfoWindow, territory, training, day_result, check_achievement); returns unobserved | Open | SATD-bishop-010 | [system.rs:771](../../crates/crysirror-bishop/src/system.rs#L771) |
+| `global:OutputData` | host name called by boot.lua (OutputData(_out, CommonData/PrivateData)); records the rewrite save request, slot = the caller's stream handle | Handled | — | [system.rs:772](../../crates/crysirror-bishop/src/system.rs#L772) |
+| `native:1ff724` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:138](../../crates/crysirror-bishop/src/system.rs#L138) |
+| `native:1ff744` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:139](../../crates/crysirror-bishop/src/system.rs#L139) |
+| `native:1ff93c` | rtl-strscan: rep movsd/rep movsb block copy (writes the destination) | Open | SATD-bishop-003 | [system.rs:140](../../crates/crysirror-bishop/src/system.rs#L140) |
+| `native:1ffbd0` | mislabelled as a hash: FillChar (rep stosd/rep stosb) | Open | SATD-bishop-006 | [system.rs:141](../../crates/crysirror-bishop/src/system.rs#L141) |
+| `native:1ffbf0` | mislabelled as a hash: LCG state update at [0x70f008], multiplier 0x8088405 (Delphi Random) | Open | SATD-bishop-006 | [system.rs:142](../../crates/crysirror-bishop/src/system.rs#L142) |
+| `native:1ffd10` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:143](../../crates/crysirror-bishop/src/system.rs#L143) |
+| `native:200240` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:144](../../crates/crysirror-bishop/src/system.rs#L144) |
+| `native:200260` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:145](../../crates/crysirror-bishop/src/system.rs#L145) |
+| `native:200270` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:146](../../crates/crysirror-bishop/src/system.rs#L146) |
+| `native:2005d4` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:147](../../crates/crysirror-bishop/src/system.rs#L147) |
+| `native:200624` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:148](../../crates/crysirror-bishop/src/system.rs#L148) |
+| `native:20062c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:149](../../crates/crysirror-bishop/src/system.rs#L149) |
+| `native:20063c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:150](../../crates/crysirror-bishop/src/system.rs#L150) |
+| `native:200ab8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:151](../../crates/crysirror-bishop/src/system.rs#L151) |
+| `native:201148` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:152](../../crates/crysirror-bishop/src/system.rs#L152) |
+| `native:20116c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:153](../../crates/crysirror-bishop/src/system.rs#L153) |
+| `native:20119c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:154](../../crates/crysirror-bishop/src/system.rs#L154) |
+| `native:2011e0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:155](../../crates/crysirror-bishop/src/system.rs#L155) |
+| `native:201238` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:156](../../crates/crysirror-bishop/src/system.rs#L156) |
+| `native:201330` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:157](../../crates/crysirror-bishop/src/system.rs#L157) |
+| `native:201350` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:158](../../crates/crysirror-bishop/src/system.rs#L158) |
+| `native:2013bc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:159](../../crates/crysirror-bishop/src/system.rs#L159) |
+| `native:2013c8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:160](../../crates/crysirror-bishop/src/system.rs#L160) |
+| `native:2013e0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:161](../../crates/crysirror-bishop/src/system.rs#L161) |
+| `native:201464` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:162](../../crates/crysirror-bishop/src/system.rs#L162) |
+| `native:2014d8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:163](../../crates/crysirror-bishop/src/system.rs#L163) |
+| `native:201564` | string length compare through the [reg-4] header | Open | SATD-bishop-004 | [system.rs:164](../../crates/crysirror-bishop/src/system.rs#L164) |
+| `native:201608` | string refcount increment (lock inc [eax-8]) | Open | SATD-bishop-004 | [system.rs:165](../../crates/crysirror-bishop/src/system.rs#L165) |
+| `native:201618` | test eax,eax; je into the middle of a following mov eax, imm32 (not a clean no-op) | Open | SATD-bishop-004 | [system.rs:166](../../crates/crysirror-bishop/src/system.rs#L166) |
+| `native:201670` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:167](../../crates/crysirror-bishop/src/system.rs#L167) |
+| `native:20167c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:168](../../crates/crysirror-bishop/src/system.rs#L168) |
+| `native:201760` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:169](../../crates/crysirror-bishop/src/system.rs#L169) |
+| `native:2017a8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:170](../../crates/crysirror-bishop/src/system.rs#L170) |
+| `native:201868` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:171](../../crates/crysirror-bishop/src/system.rs#L171) |
+| `native:201880` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:172](../../crates/crysirror-bishop/src/system.rs#L172) |
+| `native:2018a4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:173](../../crates/crysirror-bishop/src/system.rs#L173) |
+| `native:2018c8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:174](../../crates/crysirror-bishop/src/system.rs#L174) |
+| `native:20195c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:175](../../crates/crysirror-bishop/src/system.rs#L175) |
+| `native:2019c0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:176](../../crates/crysirror-bishop/src/system.rs#L176) |
+| `native:201a14` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:177](../../crates/crysirror-bishop/src/system.rs#L177) |
+| `native:201a30` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:178](../../crates/crysirror-bishop/src/system.rs#L178) |
+| `native:201aac` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:179](../../crates/crysirror-bishop/src/system.rs#L179) |
+| `native:201abc` | rtl.WideStringLength: test eax,eax; je -> 0; mov eax,[eax-4]; shr eax,1; ret (UTF-16 code units) | Handled | — | [system.rs:180](../../crates/crysirror-bishop/src/system.rs#L180) |
+| `native:201ac8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:181](../../crates/crysirror-bishop/src/system.rs#L181) |
+| `native:201b28` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:182](../../crates/crysirror-bishop/src/system.rs#L182) |
+| `native:201b8c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:183](../../crates/crysirror-bishop/src/system.rs#L183) |
+| `native:201bd4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:184](../../crates/crysirror-bishop/src/system.rs#L184) |
+| `native:201c58` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:185](../../crates/crysirror-bishop/src/system.rs#L185) |
+| `native:201e20` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:186](../../crates/crysirror-bishop/src/system.rs#L186) |
+| `native:201e64` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:187](../../crates/crysirror-bishop/src/system.rs#L187) |
+| `native:201e84` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:188](../../crates/crysirror-bishop/src/system.rs#L188) |
+| `native:201f54` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:189](../../crates/crysirror-bishop/src/system.rs#L189) |
+| `native:201fa0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:190](../../crates/crysirror-bishop/src/system.rs#L190) |
+| `native:2020b0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:191](../../crates/crysirror-bishop/src/system.rs#L191) |
+| `native:2022c0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:192](../../crates/crysirror-bishop/src/system.rs#L192) |
+| `native:2022d4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:193](../../crates/crysirror-bishop/src/system.rs#L193) |
+| `native:2026bc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:194](../../crates/crysirror-bishop/src/system.rs#L194) |
+| `native:2026c4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:195](../../crates/crysirror-bishop/src/system.rs#L195) |
+| `native:202878` | forwarder: adjusts its return address and tail-calls 0x6026ec | Open | SATD-bishop-004 | [system.rs:196](../../crates/crysirror-bishop/src/system.rs#L196) |
+| `native:202884` | container clear: drops [eax] then lock dec [ecx-8] | Open | SATD-bishop-004 | [system.rs:197](../../crates/crysirror-bishop/src/system.rs#L197) |
+| `native:2028e8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:198](../../crates/crysirror-bishop/src/system.rs#L198) |
+| `native:20304c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:199](../../crates/crysirror-bishop/src/system.rs#L199) |
+| `native:20305c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:200](../../crates/crysirror-bishop/src/system.rs#L200) |
+| `native:2033d8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:201](../../crates/crysirror-bishop/src/system.rs#L201) |
+| `native:203990` | win32-iat-thunk: jmp dword ptr [0x72c300] | Open | SATD-bishop-001 | [system.rs:202](../../crates/crysirror-bishop/src/system.rs#L202) |
+| `native:2039b8` | win32-iat-thunk: jmp dword ptr [0x72c2f0] | Open | SATD-bishop-001 | [system.rs:203](../../crates/crysirror-bishop/src/system.rs#L203) |
+| `native:2039c0` | win32-iat-thunk: jmp dword ptr [0x72c2ec] | Open | SATD-bishop-001 | [system.rs:204](../../crates/crysirror-bishop/src/system.rs#L204) |
+| `native:2039c8` | win32-iat-thunk: jmp dword ptr [0x72c2e8] | Open | SATD-bishop-001 | [system.rs:205](../../crates/crysirror-bishop/src/system.rs#L205) |
+| `native:2039d8` | win32-iat-thunk: jmp dword ptr [0x72c2e0] | Open | SATD-bishop-001 | [system.rs:206](../../crates/crysirror-bishop/src/system.rs#L206) |
+| `native:2039e8` | win32-iat-thunk: jmp dword ptr [0x72c2d8] | Open | SATD-bishop-001 | [system.rs:207](../../crates/crysirror-bishop/src/system.rs#L207) |
+| `native:2039f8` | win32-iat-thunk: jmp dword ptr [0x72c2d0] | Open | SATD-bishop-001 | [system.rs:208](../../crates/crysirror-bishop/src/system.rs#L208) |
+| `native:203a38` | win32-iat-thunk: jmp dword ptr [0x72c5a8] | Open | SATD-bishop-001 | [system.rs:209](../../crates/crysirror-bishop/src/system.rs#L209) |
+| `native:203a98` | win32-iat-thunk: jmp dword ptr [0x72c58c] | Open | SATD-bishop-001 | [system.rs:210](../../crates/crysirror-bishop/src/system.rs#L210) |
+| `native:203ad0` | win32-iat-thunk: jmp dword ptr [0x72c570] | Open | SATD-bishop-001 | [system.rs:211](../../crates/crysirror-bishop/src/system.rs#L211) |
+| `native:203b30` | win32-iat-thunk: jmp dword ptr [0x72c544] | Open | SATD-bishop-001 | [system.rs:212](../../crates/crysirror-bishop/src/system.rs#L212) |
+| `native:203b50` | win32-iat-thunk: jmp dword ptr [0x72c538] | Open | SATD-bishop-001 | [system.rs:213](../../crates/crysirror-bishop/src/system.rs#L213) |
+| `native:203b98` | win32-iat-thunk: jmp dword ptr [0x72c514] | Open | SATD-bishop-001 | [system.rs:214](../../crates/crysirror-bishop/src/system.rs#L214) |
+| `native:203ba0` | win32-iat-thunk: jmp dword ptr [0x72c514] | Open | SATD-bishop-001 | [system.rs:215](../../crates/crysirror-bishop/src/system.rs#L215) |
+| `native:203ba8` | win32-iat-thunk: jmp dword ptr [0x72c510] | Open | SATD-bishop-001 | [system.rs:216](../../crates/crysirror-bishop/src/system.rs#L216) |
+| `native:203bb0` | win32-iat-thunk: jmp dword ptr [0x72c50c] | Open | SATD-bishop-001 | [system.rs:217](../../crates/crysirror-bishop/src/system.rs#L217) |
+| `native:203bd8` | win32-iat-thunk: jmp dword ptr [0x72c4fc] | Open | SATD-bishop-001 | [system.rs:218](../../crates/crysirror-bishop/src/system.rs#L218) |
+| `native:203be0` | win32-iat-thunk: jmp dword ptr [0x72c4f8] | Open | SATD-bishop-001 | [system.rs:219](../../crates/crysirror-bishop/src/system.rs#L219) |
+| `native:203be8` | win32-iat-thunk: jmp dword ptr [0x72c4f4] | Open | SATD-bishop-001 | [system.rs:220](../../crates/crysirror-bishop/src/system.rs#L220) |
+| `native:203bf0` | win32-iat-thunk: jmp dword ptr [0x72c4f0] | Open | SATD-bishop-001 | [system.rs:221](../../crates/crysirror-bishop/src/system.rs#L221) |
+| `native:203c08` | win32-iat-thunk: jmp dword ptr [0x72c4e4] | Open | SATD-bishop-001 | [system.rs:222](../../crates/crysirror-bishop/src/system.rs#L222) |
+| `native:203c10` | win32-iat-thunk: jmp dword ptr [0x72c4e0] | Open | SATD-bishop-001 | [system.rs:223](../../crates/crysirror-bishop/src/system.rs#L223) |
+| `native:203c58` | win32-iat-thunk: jmp dword ptr [0x72c4c0] | Open | SATD-bishop-001 | [system.rs:224](../../crates/crysirror-bishop/src/system.rs#L224) |
+| `native:203c68` | win32-iat-thunk: jmp dword ptr [0x72c4b8] | Open | SATD-bishop-001 | [system.rs:225](../../crates/crysirror-bishop/src/system.rs#L225) |
+| `native:203c78` | win32-iat-thunk: jmp dword ptr [0x72c4b0] | Open | SATD-bishop-001 | [system.rs:226](../../crates/crysirror-bishop/src/system.rs#L226) |
+| `native:203c98` | win32-iat-thunk: jmp dword ptr [0x72c4a4] | Open | SATD-bishop-001 | [system.rs:227](../../crates/crysirror-bishop/src/system.rs#L227) |
+| `native:203ca0` | win32-iat-thunk: jmp dword ptr [0x72c4a4] | Open | SATD-bishop-001 | [system.rs:228](../../crates/crysirror-bishop/src/system.rs#L228) |
+| `native:203ca8` | win32-iat-thunk: jmp dword ptr [0x72c4a0] | Open | SATD-bishop-001 | [system.rs:229](../../crates/crysirror-bishop/src/system.rs#L229) |
+| `native:203cb0` | win32-iat-thunk: jmp dword ptr [0x72c49c] | Open | SATD-bishop-001 | [system.rs:230](../../crates/crysirror-bishop/src/system.rs#L230) |
+| `native:203cb8` | win32-iat-thunk: jmp dword ptr [0x72c498] | Open | SATD-bishop-001 | [system.rs:231](../../crates/crysirror-bishop/src/system.rs#L231) |
+| `native:203cc0` | win32-iat-thunk: jmp dword ptr [0x72c494] | Open | SATD-bishop-001 | [system.rs:232](../../crates/crysirror-bishop/src/system.rs#L232) |
+| `native:203cf8` | win32-iat-thunk: jmp dword ptr [0x72c47c] | Open | SATD-bishop-001 | [system.rs:233](../../crates/crysirror-bishop/src/system.rs#L233) |
+| `native:203d38` | win32-iat-thunk: jmp dword ptr [0x72c45c] | Open | SATD-bishop-001 | [system.rs:234](../../crates/crysirror-bishop/src/system.rs#L234) |
+| `native:203d48` | win32-iat-thunk: jmp dword ptr [0x72c454] | Open | SATD-bishop-001 | [system.rs:235](../../crates/crysirror-bishop/src/system.rs#L235) |
+| `native:203d50` | win32-iat-thunk: jmp dword ptr [0x72c450] | Open | SATD-bishop-001 | [system.rs:236](../../crates/crysirror-bishop/src/system.rs#L236) |
+| `native:203d58` | win32-iat-thunk: jmp dword ptr [0x72c44c] | Open | SATD-bishop-001 | [system.rs:237](../../crates/crysirror-bishop/src/system.rs#L237) |
+| `native:203d70` | win32-iat-thunk: jmp dword ptr [0x72c444] | Open | SATD-bishop-001 | [system.rs:238](../../crates/crysirror-bishop/src/system.rs#L238) |
+| `native:203df0` | win32-iat-thunk: jmp dword ptr [0x72c408] | Open | SATD-bishop-001 | [system.rs:239](../../crates/crysirror-bishop/src/system.rs#L239) |
+| `native:203e00` | win32-iat-thunk: jmp dword ptr [0x72c400] | Open | SATD-bishop-001 | [system.rs:240](../../crates/crysirror-bishop/src/system.rs#L240) |
+| `native:203e10` | win32-iat-thunk: jmp dword ptr [0x72c3f8] | Open | SATD-bishop-001 | [system.rs:241](../../crates/crysirror-bishop/src/system.rs#L241) |
+| `native:203e68` | win32-iat-thunk: jmp dword ptr [0x72c3d0] | Open | SATD-bishop-001 | [system.rs:242](../../crates/crysirror-bishop/src/system.rs#L242) |
+| `native:203e78` | win32-iat-thunk: jmp dword ptr [0x72c3c8] | Open | SATD-bishop-001 | [system.rs:243](../../crates/crysirror-bishop/src/system.rs#L243) |
+| `native:203eb8` | win32-iat-thunk: jmp dword ptr [0x72c3a8] | Open | SATD-bishop-001 | [system.rs:244](../../crates/crysirror-bishop/src/system.rs#L244) |
+| `native:203ee8` | win32-iat-thunk: jmp dword ptr [0x72c390] | Open | SATD-bishop-001 | [system.rs:245](../../crates/crysirror-bishop/src/system.rs#L245) |
+| `native:203ef0` | win32-iat-thunk: jmp dword ptr [0x72c38c] | Open | SATD-bishop-001 | [system.rs:246](../../crates/crysirror-bishop/src/system.rs#L246) |
+| `native:203f10` | win32-iat-thunk: jmp dword ptr [0x72c37c] | Open | SATD-bishop-001 | [system.rs:247](../../crates/crysirror-bishop/src/system.rs#L247) |
+| `native:203f28` | win32-iat-thunk: jmp dword ptr [0x72c370] | Open | SATD-bishop-001 | [system.rs:248](../../crates/crysirror-bishop/src/system.rs#L248) |
+| `native:203f50` | win32-iat-thunk: jmp dword ptr [0x72c35c] | Open | SATD-bishop-001 | [system.rs:249](../../crates/crysirror-bishop/src/system.rs#L249) |
+| `native:203f60` | win32-iat-thunk: jmp dword ptr [0x72c354] | Open | SATD-bishop-001 | [system.rs:250](../../crates/crysirror-bishop/src/system.rs#L250) |
+| `native:203f70` | win32-iat-thunk: jmp dword ptr [0x72c34c] | Open | SATD-bishop-001 | [system.rs:251](../../crates/crysirror-bishop/src/system.rs#L251) |
+| `native:203f88` | win32-iat-thunk: jmp dword ptr [0x72c344] | Open | SATD-bishop-001 | [system.rs:252](../../crates/crysirror-bishop/src/system.rs#L252) |
+| `native:203f98` | win32-iat-thunk: jmp dword ptr [0x72c33c] | Open | SATD-bishop-001 | [system.rs:253](../../crates/crysirror-bishop/src/system.rs#L253) |
+| `native:203fa8` | win32-iat-thunk: jmp dword ptr [0x72c334] | Open | SATD-bishop-001 | [system.rs:254](../../crates/crysirror-bishop/src/system.rs#L254) |
+| `native:203fb8` | win32-iat-thunk: jmp dword ptr [0x72c32c] | Open | SATD-bishop-001 | [system.rs:255](../../crates/crysirror-bishop/src/system.rs#L255) |
+| `native:203fc0` | win32-iat-thunk: jmp dword ptr [0x72c328] | Open | SATD-bishop-001 | [system.rs:256](../../crates/crysirror-bishop/src/system.rs#L256) |
+| `native:203fc8` | win32-iat-thunk: jmp dword ptr [0x72c324] | Open | SATD-bishop-001 | [system.rs:257](../../crates/crysirror-bishop/src/system.rs#L257) |
+| `native:204298` | win32-iat-thunk: jmp dword ptr [0x72c9f8] | Open | SATD-bishop-001 | [system.rs:258](../../crates/crysirror-bishop/src/system.rs#L258) |
+| `native:2043f8` | win32-iat-thunk: jmp dword ptr [0x72c94c] | Open | SATD-bishop-001 | [system.rs:259](../../crates/crysirror-bishop/src/system.rs#L259) |
+| `native:204410` | win32-iat-thunk: jmp dword ptr [0x72c940] | Open | SATD-bishop-001 | [system.rs:260](../../crates/crysirror-bishop/src/system.rs#L260) |
+| `native:204418` | win32-iat-thunk: jmp dword ptr [0x72c93c] | Open | SATD-bishop-001 | [system.rs:261](../../crates/crysirror-bishop/src/system.rs#L261) |
+| `native:204670` | win32-iat-thunk: jmp dword ptr [0x72c824] | Open | SATD-bishop-001 | [system.rs:262](../../crates/crysirror-bishop/src/system.rs#L262) |
+| `native:204688` | win32-iat-thunk: jmp dword ptr [0x72c818] | Open | SATD-bishop-001 | [system.rs:263](../../crates/crysirror-bishop/src/system.rs#L263) |
+| `native:2046b8` | win32-iat-thunk: jmp dword ptr [0x72c800] | Open | SATD-bishop-001 | [system.rs:264](../../crates/crysirror-bishop/src/system.rs#L264) |
+| `native:2046c0` | win32-iat-thunk: jmp dword ptr [0x72c800] | Open | SATD-bishop-001 | [system.rs:265](../../crates/crysirror-bishop/src/system.rs#L265) |
+| `native:2046c8` | win32-iat-thunk: jmp dword ptr [0x72c7fc] | Open | SATD-bishop-001 | [system.rs:266](../../crates/crysirror-bishop/src/system.rs#L266) |
+| `native:2047f8` | win32-iat-thunk: jmp dword ptr [0x72c768] | Open | SATD-bishop-001 | [system.rs:267](../../crates/crysirror-bishop/src/system.rs#L267) |
+| `native:204904` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:268](../../crates/crysirror-bishop/src/system.rs#L268) |
+| `native:20490c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:269](../../crates/crysirror-bishop/src/system.rs#L269) |
+| `native:204914` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:270](../../crates/crysirror-bishop/src/system.rs#L270) |
+| `native:204bf0` | win32-iat-thunk: jmp dword ptr [0x72ca1c] | Open | SATD-bishop-001 | [system.rs:271](../../crates/crysirror-bishop/src/system.rs#L271) |
+| `native:204bf8` | win32-iat-thunk: jmp dword ptr [0x72ca18] | Open | SATD-bishop-001 | [system.rs:272](../../crates/crysirror-bishop/src/system.rs#L272) |
+| `native:204d1c` | win32-iat-thunk: jmp dword ptr [0x72ca38] | Open | SATD-bishop-001 | [system.rs:273](../../crates/crysirror-bishop/src/system.rs#L273) |
+| `native:204d24` | win32-iat-thunk: jmp dword ptr [0x72ca34] | Open | SATD-bishop-001 | [system.rs:274](../../crates/crysirror-bishop/src/system.rs#L274) |
+| `native:206508` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:275](../../crates/crysirror-bishop/src/system.rs#L275) |
+| `native:206574` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:276](../../crates/crysirror-bishop/src/system.rs#L276) |
+| `native:2066e8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:277](../../crates/crysirror-bishop/src/system.rs#L277) |
+| `native:2068bc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:278](../../crates/crysirror-bishop/src/system.rs#L278) |
+| `native:206bd4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:279](../../crates/crysirror-bishop/src/system.rs#L279) |
+| `native:206dcc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:280](../../crates/crysirror-bishop/src/system.rs#L280) |
+| `native:206df4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:281](../../crates/crysirror-bishop/src/system.rs#L281) |
+| `native:207280` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:282](../../crates/crysirror-bishop/src/system.rs#L282) |
+| `native:207314` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:283](../../crates/crysirror-bishop/src/system.rs#L283) |
+| `native:207444` | rtl-strscan: NUL-scan length: mov ecx,-1; xor al,al; repne scasb; mov eax,-2; sub eax,ecx; ret | Handled | — | [system.rs:284](../../crates/crysirror-bishop/src/system.rs#L284) |
+| `native:207544` | rtl-strscan: NUL scan then case-folded cmpsb compare | Open | SATD-bishop-003 | [system.rs:285](../../crates/crysirror-bishop/src/system.rs#L285) |
+| `native:207584` | rtl-strscan: bounded NUL scan (explicit count, then a copy) | Open | SATD-bishop-003 | [system.rs:286](../../crates/crysirror-bishop/src/system.rs#L286) |
+| `native:2075ac` | rtl-strscan: bounded NUL scan (explicit count, then a copy) | Open | SATD-bishop-003 | [system.rs:287](../../crates/crysirror-bishop/src/system.rs#L287) |
+| `native:207ee4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:288](../../crates/crysirror-bishop/src/system.rs#L288) |
+| `native:209604` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:289](../../crates/crysirror-bishop/src/system.rs#L289) |
+| `native:209834` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:290](../../crates/crysirror-bishop/src/system.rs#L290) |
+| `native:20ca60` | win32-iat-thunk: jmp dword ptr [0x72cab0] | Open | SATD-bishop-001 | [system.rs:291](../../crates/crysirror-bishop/src/system.rs#L291) |
+| `native:20ce04` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:292](../../crates/crysirror-bishop/src/system.rs#L292) |
+| `native:20cea0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:293](../../crates/crysirror-bishop/src/system.rs#L293) |
+| `native:20cef0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:294](../../crates/crysirror-bishop/src/system.rs#L294) |
+| `native:20cf5c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:295](../../crates/crysirror-bishop/src/system.rs#L295) |
+| `native:20d640` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:296](../../crates/crysirror-bishop/src/system.rs#L296) |
+| `native:20d680` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:297](../../crates/crysirror-bishop/src/system.rs#L297) |
+| `native:20d6b4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:298](../../crates/crysirror-bishop/src/system.rs#L298) |
+| `native:20d6bc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:299](../../crates/crysirror-bishop/src/system.rs#L299) |
+| `native:20d6fc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:300](../../crates/crysirror-bishop/src/system.rs#L300) |
+| `native:20d730` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:301](../../crates/crysirror-bishop/src/system.rs#L301) |
+| `native:215930` | returns (f(eax) - eax) / 2 over a call to 0x615948 (pointer difference) | Open | SATD-bishop-006 | [system.rs:302](../../crates/crysirror-bishop/src/system.rs#L302) |
+| `native:2159e8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:303](../../crates/crysirror-bishop/src/system.rs#L303) |
+| `native:215ab0` | pushes 1 and tail-calls 0x615a40 | Open | SATD-bishop-006 | [system.rs:304](../../crates/crysirror-bishop/src/system.rs#L304) |
+| `native:21a618` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:305](../../crates/crysirror-bishop/src/system.rs#L305) |
+| `native:21a664` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:306](../../crates/crysirror-bishop/src/system.rs#L306) |
+| `native:21a774` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:307](../../crates/crysirror-bishop/src/system.rs#L307) |
+| `native:21a910` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:308](../../crates/crysirror-bishop/src/system.rs#L308) |
+| `native:21a930` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:309](../../crates/crysirror-bishop/src/system.rs#L309) |
+| `native:21ccd8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:310](../../crates/crysirror-bishop/src/system.rs#L310) |
+| `native:21d730` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:311](../../crates/crysirror-bishop/src/system.rs#L311) |
+| `native:21f764` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:312](../../crates/crysirror-bishop/src/system.rs#L312) |
+| `native:222cd4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:313](../../crates/crysirror-bishop/src/system.rs#L313) |
+| `native:224c64` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:314](../../crates/crysirror-bishop/src/system.rs#L314) |
+| `native:224ca8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:315](../../crates/crysirror-bishop/src/system.rs#L315) |
+| `native:224d10` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:316](../../crates/crysirror-bishop/src/system.rs#L316) |
+| `native:224d40` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:317](../../crates/crysirror-bishop/src/system.rs#L317) |
+| `native:224da4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:318](../../crates/crysirror-bishop/src/system.rs#L318) |
+| `native:2250d0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:319](../../crates/crysirror-bishop/src/system.rs#L319) |
+| `native:2250f8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:320](../../crates/crysirror-bishop/src/system.rs#L320) |
+| `native:2251ec` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:321](../../crates/crysirror-bishop/src/system.rs#L321) |
+| `native:225200` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:322](../../crates/crysirror-bishop/src/system.rs#L322) |
+| `native:225340` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:323](../../crates/crysirror-bishop/src/system.rs#L323) |
+| `native:2294d0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:324](../../crates/crysirror-bishop/src/system.rs#L324) |
+| `native:229518` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:325](../../crates/crysirror-bishop/src/system.rs#L325) |
+| `native:2298d0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:326](../../crates/crysirror-bishop/src/system.rs#L326) |
+| `native:229920` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:327](../../crates/crysirror-bishop/src/system.rs#L327) |
+| `native:229a58` | sysutils.ExtractFilePath: Copy(S,1,LastDelimiter("\:",S)) over the delimiter set at 0x629a84 | Handled | — | [system.rs:328](../../crates/crysirror-bishop/src/system.rs#L328) |
+| `native:229a8c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:329](../../crates/crysirror-bishop/src/system.rs#L329) |
+| `native:229b24` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:330](../../crates/crysirror-bishop/src/system.rs#L330) |
+| `native:229ba8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:331](../../crates/crysirror-bishop/src/system.rs#L331) |
+| `native:229ca8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:332](../../crates/crysirror-bishop/src/system.rs#L332) |
+| `native:229d08` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:333](../../crates/crysirror-bishop/src/system.rs#L333) |
+| `native:229d28` | sysutils.ForceDirectories: len==0 raises, len<3 or an existing directory succeeds, else ExtractFilePath recursion then CreateDirectory (0x62aa8c) | Open | SATD-bishop-007 | [system.rs:334](../../crates/crysirror-bishop/src/system.rs#L334) |
+| `native:229e2c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:335](../../crates/crysirror-bishop/src/system.rs#L335) |
+| `native:229ec0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:336](../../crates/crysirror-bishop/src/system.rs#L336) |
+| `native:229f0c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:337](../../crates/crysirror-bishop/src/system.rs#L337) |
+| `native:229f64` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:338](../../crates/crysirror-bishop/src/system.rs#L338) |
+| `native:229f98` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:339](../../crates/crysirror-bishop/src/system.rs#L339) |
+| `native:22a83c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:340](../../crates/crysirror-bishop/src/system.rs#L340) |
+| `native:22adec` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:341](../../crates/crysirror-bishop/src/system.rs#L341) |
+| `native:22af48` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:342](../../crates/crysirror-bishop/src/system.rs#L342) |
+| `native:22afe0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:343](../../crates/crysirror-bishop/src/system.rs#L343) |
+| `native:22b178` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:344](../../crates/crysirror-bishop/src/system.rs#L344) |
+| `native:22b254` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:345](../../crates/crysirror-bishop/src/system.rs#L345) |
+| `native:22b330` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:346](../../crates/crysirror-bishop/src/system.rs#L346) |
+| `native:22bad8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:347](../../crates/crysirror-bishop/src/system.rs#L347) |
+| `native:22bb54` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:348](../../crates/crysirror-bishop/src/system.rs#L348) |
+| `native:22bb68` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:349](../../crates/crysirror-bishop/src/system.rs#L349) |
+| `native:22bb8c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:350](../../crates/crysirror-bishop/src/system.rs#L350) |
+| `native:22bbb0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:351](../../crates/crysirror-bishop/src/system.rs#L351) |
+| `native:22bbd4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:352](../../crates/crysirror-bishop/src/system.rs#L352) |
+| `native:22bbfc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:353](../../crates/crysirror-bishop/src/system.rs#L353) |
+| `native:22bc24` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:354](../../crates/crysirror-bishop/src/system.rs#L354) |
+| `native:22bc4c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:355](../../crates/crysirror-bishop/src/system.rs#L355) |
+| `native:22bc74` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:356](../../crates/crysirror-bishop/src/system.rs#L356) |
+| `native:22bc94` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:357](../../crates/crysirror-bishop/src/system.rs#L357) |
+| `native:22bd74` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:358](../../crates/crysirror-bishop/src/system.rs#L358) |
+| `native:22c6a4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:359](../../crates/crysirror-bishop/src/system.rs#L359) |
+| `native:22e774` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:360](../../crates/crysirror-bishop/src/system.rs#L360) |
+| `native:244654` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:361](../../crates/crysirror-bishop/src/system.rs#L361) |
+| `native:24512c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:362](../../crates/crysirror-bishop/src/system.rs#L362) |
+| `native:245304` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:363](../../crates/crysirror-bishop/src/system.rs#L363) |
+| `native:245334` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:364](../../crates/crysirror-bishop/src/system.rs#L364) |
+| `native:245370` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:365](../../crates/crysirror-bishop/src/system.rs#L365) |
+| `native:245b0c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:366](../../crates/crysirror-bishop/src/system.rs#L366) |
+| `native:245b94` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:367](../../crates/crysirror-bishop/src/system.rs#L367) |
+| `native:246688` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:368](../../crates/crysirror-bishop/src/system.rs#L368) |
+| `native:2467e4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:369](../../crates/crysirror-bishop/src/system.rs#L369) |
+| `native:246afc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:370](../../crates/crysirror-bishop/src/system.rs#L370) |
+| `native:246b7c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:371](../../crates/crysirror-bishop/src/system.rs#L371) |
+| `native:246f94` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:372](../../crates/crysirror-bishop/src/system.rs#L372) |
+| `native:248128` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:373](../../crates/crysirror-bishop/src/system.rs#L373) |
+| `native:248184` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:374](../../crates/crysirror-bishop/src/system.rs#L374) |
+| `native:25c860` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:375](../../crates/crysirror-bishop/src/system.rs#L375) |
+| `native:25cb9c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:376](../../crates/crysirror-bishop/src/system.rs#L376) |
+| `native:25cc40` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:377](../../crates/crysirror-bishop/src/system.rs#L377) |
+| `native:25cc4c` | win32-iat-thunk: jmp dword ptr [0x72cae4] | Open | SATD-bishop-001 | [system.rs:378](../../crates/crysirror-bishop/src/system.rs#L378) |
+| `native:25cc54` | win32-iat-thunk: jmp dword ptr [0x72cae0] | Open | SATD-bishop-001 | [system.rs:379](../../crates/crysirror-bishop/src/system.rs#L379) |
+| `native:25cca4` | win32-iat-thunk: jmp dword ptr [0x72cb00] | Open | SATD-bishop-001 | [system.rs:380](../../crates/crysirror-bishop/src/system.rs#L380) |
+| `native:25ccac` | win32-iat-thunk: jmp dword ptr [0x72cafc] | Open | SATD-bishop-001 | [system.rs:381](../../crates/crysirror-bishop/src/system.rs#L381) |
+| `native:25ccb4` | win32-iat-thunk: jmp dword ptr [0x72caf8] | Open | SATD-bishop-001 | [system.rs:382](../../crates/crysirror-bishop/src/system.rs#L382) |
+| `native:25ccbc` | win32-iat-thunk: jmp dword ptr [0x72caf4] | Open | SATD-bishop-001 | [system.rs:383](../../crates/crysirror-bishop/src/system.rs#L383) |
+| `native:25ccc4` | win32-iat-thunk: jmp dword ptr [0x72caf0] | Open | SATD-bishop-001 | [system.rs:384](../../crates/crysirror-bishop/src/system.rs#L384) |
+| `native:25cccc` | win32-iat-thunk: jmp dword ptr [0x72caec] | Open | SATD-bishop-001 | [system.rs:385](../../crates/crysirror-bishop/src/system.rs#L385) |
+| `native:25cd7c` | win32-iat-thunk: jmp dword ptr [0x72cb10] | Open | SATD-bishop-001 | [system.rs:386](../../crates/crysirror-bishop/src/system.rs#L386) |
+| `native:25cd84` | win32-iat-thunk: jmp dword ptr [0x72cb0c] | Open | SATD-bishop-001 | [system.rs:387](../../crates/crysirror-bishop/src/system.rs#L387) |
+| `native:25d5e8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:388](../../crates/crysirror-bishop/src/system.rs#L388) |
+| `native:25d620` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:389](../../crates/crysirror-bishop/src/system.rs#L389) |
+| `native:25d750` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:390](../../crates/crysirror-bishop/src/system.rs#L390) |
+| `native:25d7f0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:391](../../crates/crysirror-bishop/src/system.rs#L391) |
+| `native:25d824` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:392](../../crates/crysirror-bishop/src/system.rs#L392) |
+| `native:25d874` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:393](../../crates/crysirror-bishop/src/system.rs#L393) |
+| `native:25d890` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:394](../../crates/crysirror-bishop/src/system.rs#L394) |
+| `native:25d8e0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:395](../../crates/crysirror-bishop/src/system.rs#L395) |
+| `native:25d938` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:396](../../crates/crysirror-bishop/src/system.rs#L396) |
+| `native:25d9a0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:397](../../crates/crysirror-bishop/src/system.rs#L397) |
+| `native:25d9cc` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:398](../../crates/crysirror-bishop/src/system.rs#L398) |
+| `native:25da00` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:399](../../crates/crysirror-bishop/src/system.rs#L399) |
+| `native:25da20` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:400](../../crates/crysirror-bishop/src/system.rs#L400) |
+| `native:25da54` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:401](../../crates/crysirror-bishop/src/system.rs#L401) |
+| `native:25db0c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:402](../../crates/crysirror-bishop/src/system.rs#L402) |
+| `native:25db6c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:403](../../crates/crysirror-bishop/src/system.rs#L403) |
+| `native:25db88` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:404](../../crates/crysirror-bishop/src/system.rs#L404) |
+| `native:25dba4` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:405](../../crates/crysirror-bishop/src/system.rs#L405) |
+| `native:25dbf4` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:406](../../crates/crysirror-bishop/src/system.rs#L406) |
+| `native:25dc14` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:407](../../crates/crysirror-bishop/src/system.rs#L407) |
+| `native:25dc54` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:408](../../crates/crysirror-bishop/src/system.rs#L408) |
+| `native:25dcc8` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:409](../../crates/crysirror-bishop/src/system.rs#L409) |
+| `native:25dd10` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:410](../../crates/crysirror-bishop/src/system.rs#L410) |
+| `native:25dd50` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:411](../../crates/crysirror-bishop/src/system.rs#L411) |
+| `native:25dd90` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:412](../../crates/crysirror-bishop/src/system.rs#L412) |
+| `native:25ddac` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:413](../../crates/crysirror-bishop/src/system.rs#L413) |
+| `native:25ddc8` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:414](../../crates/crysirror-bishop/src/system.rs#L414) |
+| `native:25dde4` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:415](../../crates/crysirror-bishop/src/system.rs#L415) |
+| `native:25de00` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:416](../../crates/crysirror-bishop/src/system.rs#L416) |
+| `native:25de20` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:417](../../crates/crysirror-bishop/src/system.rs#L417) |
+| `native:25de80` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:418](../../crates/crysirror-bishop/src/system.rs#L418) |
+| `native:25dec0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:419](../../crates/crysirror-bishop/src/system.rs#L419) |
+| `native:25dee0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:420](../../crates/crysirror-bishop/src/system.rs#L420) |
+| `native:25df00` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:421](../../crates/crysirror-bishop/src/system.rs#L421) |
+| `native:25df1c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:422](../../crates/crysirror-bishop/src/system.rs#L422) |
+| `native:25df48` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:423](../../crates/crysirror-bishop/src/system.rs#L423) |
+| `native:25df64` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:424](../../crates/crysirror-bishop/src/system.rs#L424) |
+| `native:25df80` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:425](../../crates/crysirror-bishop/src/system.rs#L425) |
+| `native:25e004` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:426](../../crates/crysirror-bishop/src/system.rs#L426) |
+| `native:25e038` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:427](../../crates/crysirror-bishop/src/system.rs#L427) |
+| `native:25e100` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:428](../../crates/crysirror-bishop/src/system.rs#L428) |
+| `native:25e120` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:429](../../crates/crysirror-bishop/src/system.rs#L429) |
+| `native:25e168` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:430](../../crates/crysirror-bishop/src/system.rs#L430) |
+| `native:25e19c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:431](../../crates/crysirror-bishop/src/system.rs#L431) |
+| `native:25e1b8` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:432](../../crates/crysirror-bishop/src/system.rs#L432) |
+| `native:25e218` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:433](../../crates/crysirror-bishop/src/system.rs#L433) |
+| `native:25e24c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:434](../../crates/crysirror-bishop/src/system.rs#L434) |
+| `native:25e268` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:435](../../crates/crysirror-bishop/src/system.rs#L435) |
+| `native:25e284` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:436](../../crates/crysirror-bishop/src/system.rs#L436) |
+| `native:25e2b8` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:437](../../crates/crysirror-bishop/src/system.rs#L437) |
+| `native:25e318` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:438](../../crates/crysirror-bishop/src/system.rs#L438) |
+| `native:25e360` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:439](../../crates/crysirror-bishop/src/system.rs#L439) |
+| `native:25e37c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:440](../../crates/crysirror-bishop/src/system.rs#L440) |
+| `native:25e3b0` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:441](../../crates/crysirror-bishop/src/system.rs#L441) |
+| `native:25e3e4` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:442](../../crates/crysirror-bishop/src/system.rs#L442) |
+| `native:25e43c` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:443](../../crates/crysirror-bishop/src/system.rs#L443) |
+| `native:25e4a4` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:444](../../crates/crysirror-bishop/src/system.rs#L444) |
+| `native:25e4e4` | win32-api-wrapper: body calls through the import gate (call dword ptr [iat]) | Open | SATD-bishop-001 | [system.rs:445](../../crates/crysirror-bishop/src/system.rs#L445) |
+| `native:25f0f4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:446](../../crates/crysirror-bishop/src/system.rs#L446) |
+| `native:25f3a8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:447](../../crates/crysirror-bishop/src/system.rs#L447) |
+| `native:25f99c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:448](../../crates/crysirror-bishop/src/system.rs#L448) |
+| `native:25fca8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:449](../../crates/crysirror-bishop/src/system.rs#L449) |
+| `native:261094` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:450](../../crates/crysirror-bishop/src/system.rs#L450) |
+| `native:2610a8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:451](../../crates/crysirror-bishop/src/system.rs#L451) |
+| `native:2610ac` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:452](../../crates/crysirror-bishop/src/system.rs#L452) |
+| `native:262d68` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:453](../../crates/crysirror-bishop/src/system.rs#L453) |
+| `native:262d9c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:454](../../crates/crysirror-bishop/src/system.rs#L454) |
+| `native:262ed8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:455](../../crates/crysirror-bishop/src/system.rs#L455) |
+| `native:262fe0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:456](../../crates/crysirror-bishop/src/system.rs#L456) |
+| `native:2630f4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:457](../../crates/crysirror-bishop/src/system.rs#L457) |
+| `native:263210` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:458](../../crates/crysirror-bishop/src/system.rs#L458) |
+| `native:26333c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:459](../../crates/crysirror-bishop/src/system.rs#L459) |
+| `native:26347c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:460](../../crates/crysirror-bishop/src/system.rs#L460) |
+| `native:263714` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:461](../../crates/crysirror-bishop/src/system.rs#L461) |
+| `native:2637e0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:462](../../crates/crysirror-bishop/src/system.rs#L462) |
+| `native:2638a4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:463](../../crates/crysirror-bishop/src/system.rs#L463) |
+| `native:263918` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:464](../../crates/crysirror-bishop/src/system.rs#L464) |
+| `native:263994` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:465](../../crates/crysirror-bishop/src/system.rs#L465) |
+| `native:2647f8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:466](../../crates/crysirror-bishop/src/system.rs#L466) |
+| `native:264830` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:467](../../crates/crysirror-bishop/src/system.rs#L467) |
+| `native:264868` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:468](../../crates/crysirror-bishop/src/system.rs#L468) |
+| `native:2648a0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:469](../../crates/crysirror-bishop/src/system.rs#L469) |
+| `native:2648d8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:470](../../crates/crysirror-bishop/src/system.rs#L470) |
+| `native:264910` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:471](../../crates/crysirror-bishop/src/system.rs#L471) |
+| `native:264948` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:472](../../crates/crysirror-bishop/src/system.rs#L472) |
+| `native:264980` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:473](../../crates/crysirror-bishop/src/system.rs#L473) |
+| `native:267244` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:474](../../crates/crysirror-bishop/src/system.rs#L474) |
+| `native:26746c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:475](../../crates/crysirror-bishop/src/system.rs#L475) |
+| `native:2674e4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:476](../../crates/crysirror-bishop/src/system.rs#L476) |
+| `native:267504` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:477](../../crates/crysirror-bishop/src/system.rs#L477) |
+| `native:267510` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:478](../../crates/crysirror-bishop/src/system.rs#L478) |
+| `native:267574` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:479](../../crates/crysirror-bishop/src/system.rs#L479) |
+| `native:26a178` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:480](../../crates/crysirror-bishop/src/system.rs#L480) |
+| `native:26dd6c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:481](../../crates/crysirror-bishop/src/system.rs#L481) |
+| `native:2732f8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:482](../../crates/crysirror-bishop/src/system.rs#L482) |
+| `native:284268` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:483](../../crates/crysirror-bishop/src/system.rs#L483) |
+| `native:2847b0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:484](../../crates/crysirror-bishop/src/system.rs#L484) |
+| `native:284bb4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:485](../../crates/crysirror-bishop/src/system.rs#L485) |
+| `native:284c88` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:486](../../crates/crysirror-bishop/src/system.rs#L486) |
+| `native:287058` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:487](../../crates/crysirror-bishop/src/system.rs#L487) |
+| `native:287138` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:488](../../crates/crysirror-bishop/src/system.rs#L488) |
+| `native:28caf4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:489](../../crates/crysirror-bishop/src/system.rs#L489) |
+| `native:28e868` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:490](../../crates/crysirror-bishop/src/system.rs#L490) |
+| `native:28eec8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:491](../../crates/crysirror-bishop/src/system.rs#L491) |
+| `native:291254` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:492](../../crates/crysirror-bishop/src/system.rs#L492) |
+| `native:2913fc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:493](../../crates/crysirror-bishop/src/system.rs#L493) |
+| `native:294878` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:494](../../crates/crysirror-bishop/src/system.rs#L494) |
+| `native:2a30b0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:495](../../crates/crysirror-bishop/src/system.rs#L495) |
+| `native:2a30d4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:496](../../crates/crysirror-bishop/src/system.rs#L496) |
+| `native:2a30fc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:497](../../crates/crysirror-bishop/src/system.rs#L497) |
+| `native:2a3120` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:498](../../crates/crysirror-bishop/src/system.rs#L498) |
+| `native:2a3860` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:499](../../crates/crysirror-bishop/src/system.rs#L499) |
+| `native:2a3a6c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:500](../../crates/crysirror-bishop/src/system.rs#L500) |
+| `native:2a3ae0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:501](../../crates/crysirror-bishop/src/system.rs#L501) |
+| `native:2a3b04` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:502](../../crates/crysirror-bishop/src/system.rs#L502) |
+| `native:2aa128` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:503](../../crates/crysirror-bishop/src/system.rs#L503) |
+| `native:2b3dac` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:504](../../crates/crysirror-bishop/src/system.rs#L504) |
+| `native:2b3dd0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:505](../../crates/crysirror-bishop/src/system.rs#L505) |
+| `native:2b486c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:506](../../crates/crysirror-bishop/src/system.rs#L506) |
+| `native:2b4a74` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:507](../../crates/crysirror-bishop/src/system.rs#L507) |
+| `native:2b4ba0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:508](../../crates/crysirror-bishop/src/system.rs#L508) |
+| `native:2b6088` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:509](../../crates/crysirror-bishop/src/system.rs#L509) |
+| `native:2b6110` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:510](../../crates/crysirror-bishop/src/system.rs#L510) |
+| `native:2b70f4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:511](../../crates/crysirror-bishop/src/system.rs#L511) |
+| `native:2bd028` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:512](../../crates/crysirror-bishop/src/system.rs#L512) |
+| `native:2bd3d4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:513](../../crates/crysirror-bishop/src/system.rs#L513) |
+| `native:2bd414` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:514](../../crates/crysirror-bishop/src/system.rs#L514) |
+| `native:2bd434` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:515](../../crates/crysirror-bishop/src/system.rs#L515) |
+| `native:2bd454` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:516](../../crates/crysirror-bishop/src/system.rs#L516) |
+| `native:2bd474` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:517](../../crates/crysirror-bishop/src/system.rs#L517) |
+| `native:2bd494` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:518](../../crates/crysirror-bishop/src/system.rs#L518) |
+| `native:2bd640` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:519](../../crates/crysirror-bishop/src/system.rs#L519) |
+| `native:2bd828` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:520](../../crates/crysirror-bishop/src/system.rs#L520) |
+| `native:2bd998` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:521](../../crates/crysirror-bishop/src/system.rs#L521) |
+| `native:2bd9b0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:522](../../crates/crysirror-bishop/src/system.rs#L522) |
+| `native:2bda50` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:523](../../crates/crysirror-bishop/src/system.rs#L523) |
+| `native:2bdad8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:524](../../crates/crysirror-bishop/src/system.rs#L524) |
+| `native:2bdc0c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:525](../../crates/crysirror-bishop/src/system.rs#L525) |
+| `native:2bdd64` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:526](../../crates/crysirror-bishop/src/system.rs#L526) |
+| `native:2be278` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:527](../../crates/crysirror-bishop/src/system.rs#L527) |
+| `native:2be2fc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:528](../../crates/crysirror-bishop/src/system.rs#L528) |
+| `native:2be350` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:529](../../crates/crysirror-bishop/src/system.rs#L529) |
+| `native:2be714` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:530](../../crates/crysirror-bishop/src/system.rs#L530) |
+| `native:2be844` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:531](../../crates/crysirror-bishop/src/system.rs#L531) |
+| `native:2be95c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:532](../../crates/crysirror-bishop/src/system.rs#L532) |
+| `native:2beb7c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:533](../../crates/crysirror-bishop/src/system.rs#L533) |
+| `native:2bf15c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:534](../../crates/crysirror-bishop/src/system.rs#L534) |
+| `native:2bf344` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:535](../../crates/crysirror-bishop/src/system.rs#L535) |
+| `native:2bf6e0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:536](../../crates/crysirror-bishop/src/system.rs#L536) |
+| `native:2bfa7c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:537](../../crates/crysirror-bishop/src/system.rs#L537) |
+| `native:2bfebc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:538](../../crates/crysirror-bishop/src/system.rs#L538) |
+| `native:2c00c0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:539](../../crates/crysirror-bishop/src/system.rs#L539) |
+| `native:2c0320` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:540](../../crates/crysirror-bishop/src/system.rs#L540) |
+| `native:2c0498` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:541](../../crates/crysirror-bishop/src/system.rs#L541) |
+| `native:2c0c98` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:542](../../crates/crysirror-bishop/src/system.rs#L542) |
+| `native:2c0f9c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:543](../../crates/crysirror-bishop/src/system.rs#L543) |
+| `native:2c1504` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:544](../../crates/crysirror-bishop/src/system.rs#L544) |
+| `native:2c1d9c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:545](../../crates/crysirror-bishop/src/system.rs#L545) |
+| `native:2c6170` | win32-iat-thunk: jmp dword ptr [0x72cb28] | Open | SATD-bishop-001 | [system.rs:546](../../crates/crysirror-bishop/src/system.rs#L546) |
+| `native:2c6178` | win32-iat-thunk: jmp dword ptr [0x72cb24] | Open | SATD-bishop-001 | [system.rs:547](../../crates/crysirror-bishop/src/system.rs#L547) |
+| `native:2c6180` | win32-iat-thunk: jmp dword ptr [0x72cb20] | Open | SATD-bishop-001 | [system.rs:548](../../crates/crysirror-bishop/src/system.rs#L548) |
+| `native:2cac48` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:549](../../crates/crysirror-bishop/src/system.rs#L549) |
+| `native:2cac98` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:550](../../crates/crysirror-bishop/src/system.rs#L550) |
+| `native:2cb018` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:551](../../crates/crysirror-bishop/src/system.rs#L551) |
+| `native:2cb6c4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:552](../../crates/crysirror-bishop/src/system.rs#L552) |
+| `native:2cb868` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:553](../../crates/crysirror-bishop/src/system.rs#L553) |
+| `native:2cb990` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:554](../../crates/crysirror-bishop/src/system.rs#L554) |
+| `native:2cc134` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:555](../../crates/crysirror-bishop/src/system.rs#L555) |
+| `native:2cc158` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:556](../../crates/crysirror-bishop/src/system.rs#L556) |
+| `native:2ccc40` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:557](../../crates/crysirror-bishop/src/system.rs#L557) |
+| `native:2ccca4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:558](../../crates/crysirror-bishop/src/system.rs#L558) |
+| `native:2ccfa0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:559](../../crates/crysirror-bishop/src/system.rs#L559) |
+| `native:2cd04c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:560](../../crates/crysirror-bishop/src/system.rs#L560) |
+| `native:2cd0c0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:561](../../crates/crysirror-bishop/src/system.rs#L561) |
+| `native:2cd12c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:562](../../crates/crysirror-bishop/src/system.rs#L562) |
+| `native:2cd40c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:563](../../crates/crysirror-bishop/src/system.rs#L563) |
+| `native:2cd438` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:564](../../crates/crysirror-bishop/src/system.rs#L564) |
+| `native:2cf444` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:565](../../crates/crysirror-bishop/src/system.rs#L565) |
+| `native:2d04f4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:566](../../crates/crysirror-bishop/src/system.rs#L566) |
+| `native:2d08f0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:567](../../crates/crysirror-bishop/src/system.rs#L567) |
+| `native:2d135c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:568](../../crates/crysirror-bishop/src/system.rs#L568) |
+| `native:2d1858` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:569](../../crates/crysirror-bishop/src/system.rs#L569) |
+| `native:2d1d4c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:570](../../crates/crysirror-bishop/src/system.rs#L570) |
+| `native:2d1e58` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:571](../../crates/crysirror-bishop/src/system.rs#L571) |
+| `native:2d1ec4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:572](../../crates/crysirror-bishop/src/system.rs#L572) |
+| `native:2d200c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:573](../../crates/crysirror-bishop/src/system.rs#L573) |
+| `native:2d213c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:574](../../crates/crysirror-bishop/src/system.rs#L574) |
+| `native:2d21dc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:575](../../crates/crysirror-bishop/src/system.rs#L575) |
+| `native:2d2304` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:576](../../crates/crysirror-bishop/src/system.rs#L576) |
+| `native:2d3578` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:577](../../crates/crysirror-bishop/src/system.rs#L577) |
+| `native:2d35a0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:578](../../crates/crysirror-bishop/src/system.rs#L578) |
+| `native:2d39b0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:579](../../crates/crysirror-bishop/src/system.rs#L579) |
+| `native:2d3e48` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:580](../../crates/crysirror-bishop/src/system.rs#L580) |
+| `native:2d3e98` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:581](../../crates/crysirror-bishop/src/system.rs#L581) |
+| `native:2d3ffc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:582](../../crates/crysirror-bishop/src/system.rs#L582) |
+| `native:2d4124` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:583](../../crates/crysirror-bishop/src/system.rs#L583) |
+| `native:2d4130` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:584](../../crates/crysirror-bishop/src/system.rs#L584) |
+| `native:2d4144` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:585](../../crates/crysirror-bishop/src/system.rs#L585) |
+| `native:2d4184` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:586](../../crates/crysirror-bishop/src/system.rs#L586) |
+| `native:2d41c8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:587](../../crates/crysirror-bishop/src/system.rs#L587) |
+| `native:2d421c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:588](../../crates/crysirror-bishop/src/system.rs#L588) |
+| `native:2d427c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:589](../../crates/crysirror-bishop/src/system.rs#L589) |
+| `native:2d42c4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:590](../../crates/crysirror-bishop/src/system.rs#L590) |
+| `native:2d430c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:591](../../crates/crysirror-bishop/src/system.rs#L591) |
+| `native:2d4350` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:592](../../crates/crysirror-bishop/src/system.rs#L592) |
+| `native:2d43a8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:593](../../crates/crysirror-bishop/src/system.rs#L593) |
+| `native:2d4444` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:594](../../crates/crysirror-bishop/src/system.rs#L594) |
+| `native:2d4494` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:595](../../crates/crysirror-bishop/src/system.rs#L595) |
+| `native:2d4578` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:596](../../crates/crysirror-bishop/src/system.rs#L596) |
+| `native:2d46d4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:597](../../crates/crysirror-bishop/src/system.rs#L597) |
+| `native:2d4720` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:598](../../crates/crysirror-bishop/src/system.rs#L598) |
+| `native:2d4914` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:599](../../crates/crysirror-bishop/src/system.rs#L599) |
+| `native:2d4d54` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:600](../../crates/crysirror-bishop/src/system.rs#L600) |
+| `native:2d4ff0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:601](../../crates/crysirror-bishop/src/system.rs#L601) |
+| `native:2d5090` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:602](../../crates/crysirror-bishop/src/system.rs#L602) |
+| `native:2d513c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:603](../../crates/crysirror-bishop/src/system.rs#L603) |
+| `native:2d51dc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:604](../../crates/crysirror-bishop/src/system.rs#L604) |
+| `native:2d53f4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:605](../../crates/crysirror-bishop/src/system.rs#L605) |
+| `native:2d56d0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:606](../../crates/crysirror-bishop/src/system.rs#L606) |
+| `native:2d7240` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:607](../../crates/crysirror-bishop/src/system.rs#L607) |
+| `native:2d772c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:608](../../crates/crysirror-bishop/src/system.rs#L608) |
+| `native:2d77e0` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:609](../../crates/crysirror-bishop/src/system.rs#L609) |
+| `native:2d7988` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:610](../../crates/crysirror-bishop/src/system.rs#L610) |
+| `native:2d7b2c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:611](../../crates/crysirror-bishop/src/system.rs#L611) |
+| `native:2d7b64` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:612](../../crates/crysirror-bishop/src/system.rs#L612) |
+| `native:2d7bb8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:613](../../crates/crysirror-bishop/src/system.rs#L613) |
+| `native:2d7c0c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:614](../../crates/crysirror-bishop/src/system.rs#L614) |
+| `native:2d7f24` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:615](../../crates/crysirror-bishop/src/system.rs#L615) |
+| `native:2d7ff4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:616](../../crates/crysirror-bishop/src/system.rs#L616) |
+| `native:2d80ec` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:617](../../crates/crysirror-bishop/src/system.rs#L617) |
+| `native:2d8144` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:618](../../crates/crysirror-bishop/src/system.rs#L618) |
+| `native:2d82d8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:619](../../crates/crysirror-bishop/src/system.rs#L619) |
+| `native:2d8368` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:620](../../crates/crysirror-bishop/src/system.rs#L620) |
+| `native:2d8674` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:621](../../crates/crysirror-bishop/src/system.rs#L621) |
+| `native:2d92d8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:622](../../crates/crysirror-bishop/src/system.rs#L622) |
+| `native:2d95c4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:623](../../crates/crysirror-bishop/src/system.rs#L623) |
+| `native:2d96d4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:624](../../crates/crysirror-bishop/src/system.rs#L624) |
+| `native:2d9700` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:625](../../crates/crysirror-bishop/src/system.rs#L625) |
+| `native:2d9c90` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:626](../../crates/crysirror-bishop/src/system.rs#L626) |
+| `native:2d9d38` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:627](../../crates/crysirror-bishop/src/system.rs#L627) |
+| `native:2d9e64` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:628](../../crates/crysirror-bishop/src/system.rs#L628) |
+| `native:2d9edc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:629](../../crates/crysirror-bishop/src/system.rs#L629) |
+| `native:2d9fa8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:630](../../crates/crysirror-bishop/src/system.rs#L630) |
+| `native:2da030` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:631](../../crates/crysirror-bishop/src/system.rs#L631) |
+| `native:2da338` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:632](../../crates/crysirror-bishop/src/system.rs#L632) |
+| `native:2da724` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:633](../../crates/crysirror-bishop/src/system.rs#L633) |
+| `native:2dbf20` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:634](../../crates/crysirror-bishop/src/system.rs#L634) |
+| `native:2dca8c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:635](../../crates/crysirror-bishop/src/system.rs#L635) |
+| `native:2dd35c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:636](../../crates/crysirror-bishop/src/system.rs#L636) |
+| `native:2dd46c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:637](../../crates/crysirror-bishop/src/system.rs#L637) |
+| `native:2ddf54` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:638](../../crates/crysirror-bishop/src/system.rs#L638) |
+| `native:2de000` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:639](../../crates/crysirror-bishop/src/system.rs#L639) |
+| `native:2df9bc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:640](../../crates/crysirror-bishop/src/system.rs#L640) |
+| `native:2df9f8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:641](../../crates/crysirror-bishop/src/system.rs#L641) |
+| `native:2dfa94` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:642](../../crates/crysirror-bishop/src/system.rs#L642) |
+| `native:2dfcd4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:643](../../crates/crysirror-bishop/src/system.rs#L643) |
+| `native:2dff48` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:644](../../crates/crysirror-bishop/src/system.rs#L644) |
+| `native:2dff68` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:645](../../crates/crysirror-bishop/src/system.rs#L645) |
+| `native:2dff70` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:646](../../crates/crysirror-bishop/src/system.rs#L646) |
+| `native:2dff78` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:647](../../crates/crysirror-bishop/src/system.rs#L647) |
+| `native:2e0008` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:648](../../crates/crysirror-bishop/src/system.rs#L648) |
+| `native:2e0344` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:649](../../crates/crysirror-bishop/src/system.rs#L649) |
+| `native:2e0780` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:650](../../crates/crysirror-bishop/src/system.rs#L650) |
+| `native:2e0974` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:651](../../crates/crysirror-bishop/src/system.rs#L651) |
+| `native:2e0a38` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:652](../../crates/crysirror-bishop/src/system.rs#L652) |
+| `native:2e0a44` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:653](../../crates/crysirror-bishop/src/system.rs#L653) |
+| `native:2e0a64` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:654](../../crates/crysirror-bishop/src/system.rs#L654) |
+| `native:2e0a70` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:655](../../crates/crysirror-bishop/src/system.rs#L655) |
+| `native:2e0a90` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:656](../../crates/crysirror-bishop/src/system.rs#L656) |
+| `native:2e0a9c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:657](../../crates/crysirror-bishop/src/system.rs#L657) |
+| `native:2e0abc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:658](../../crates/crysirror-bishop/src/system.rs#L658) |
+| `native:2e0ac8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:659](../../crates/crysirror-bishop/src/system.rs#L659) |
+| `native:2e0ae8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:660](../../crates/crysirror-bishop/src/system.rs#L660) |
+| `native:2e0aec` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:661](../../crates/crysirror-bishop/src/system.rs#L661) |
+| `native:2e0b50` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:662](../../crates/crysirror-bishop/src/system.rs#L662) |
+| `native:2e15dc` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:663](../../crates/crysirror-bishop/src/system.rs#L663) |
+| `native:2e3f0c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:664](../../crates/crysirror-bishop/src/system.rs#L664) |
+| `native:2e42f4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:665](../../crates/crysirror-bishop/src/system.rs#L665) |
+| `native:2e430c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:666](../../crates/crysirror-bishop/src/system.rs#L666) |
+| `native:2e6c88` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:667](../../crates/crysirror-bishop/src/system.rs#L667) |
+| `native:2e6ea8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:668](../../crates/crysirror-bishop/src/system.rs#L668) |
+| `native:2e82b0` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:669](../../crates/crysirror-bishop/src/system.rs#L669) |
+| `native:2e842c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:670](../../crates/crysirror-bishop/src/system.rs#L670) |
+| `native:2eab4c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:671](../../crates/crysirror-bishop/src/system.rs#L671) |
+| `native:2ead10` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:672](../../crates/crysirror-bishop/src/system.rs#L672) |
+| `native:2eb858` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:673](../../crates/crysirror-bishop/src/system.rs#L673) |
+| `native:2ef144` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:674](../../crates/crysirror-bishop/src/system.rs#L674) |
+| `native:2efb30` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:675](../../crates/crysirror-bishop/src/system.rs#L675) |
+| `native:2f0ac8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:676](../../crates/crysirror-bishop/src/system.rs#L676) |
+| `native:2f0d3c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:677](../../crates/crysirror-bishop/src/system.rs#L677) |
+| `native:2f1010` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:678](../../crates/crysirror-bishop/src/system.rs#L678) |
+| `native:2f1030` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:679](../../crates/crysirror-bishop/src/system.rs#L679) |
+| `native:2f1040` | rtl-vmt-call: call through a runtime object's vtable slot | Open | SATD-bishop-005 | [system.rs:680](../../crates/crysirror-bishop/src/system.rs#L680) |
+| `native:2f1930` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:681](../../crates/crysirror-bishop/src/system.rs#L681) |
+| `native:2f1a40` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:682](../../crates/crysirror-bishop/src/system.rs#L682) |
+| `native:2f1cec` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:683](../../crates/crysirror-bishop/src/system.rs#L683) |
+| `native:2f4fa8` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:684](../../crates/crysirror-bishop/src/system.rs#L684) |
+| `native:2f50f4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:685](../../crates/crysirror-bishop/src/system.rs#L685) |
+| `native:2f5140` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:686](../../crates/crysirror-bishop/src/system.rs#L686) |
+| `native:2f51b4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:687](../../crates/crysirror-bishop/src/system.rs#L687) |
+| `native:2f54cc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:688](../../crates/crysirror-bishop/src/system.rs#L688) |
+| `native:2f5858` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:689](../../crates/crysirror-bishop/src/system.rs#L689) |
+| `native:2f5f44` | win32-iat-thunk: jmp dword ptr [0x72cb38] | Open | SATD-bishop-001 | [system.rs:690](../../crates/crysirror-bishop/src/system.rs#L690) |
+| `native:2f5f98` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:691](../../crates/crysirror-bishop/src/system.rs#L691) |
+| `native:2f6234` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:692](../../crates/crysirror-bishop/src/system.rs#L692) |
+| `native:2f6b34` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:693](../../crates/crysirror-bishop/src/system.rs#L693) |
+| `native:2f6bdc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:694](../../crates/crysirror-bishop/src/system.rs#L694) |
+| `native:2f6c6c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:695](../../crates/crysirror-bishop/src/system.rs#L695) |
+| `native:2f6cec` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:696](../../crates/crysirror-bishop/src/system.rs#L696) |
+| `native:2f6d58` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:697](../../crates/crysirror-bishop/src/system.rs#L697) |
+| `native:2f7610` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:698](../../crates/crysirror-bishop/src/system.rs#L698) |
+| `native:2f76f8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:699](../../crates/crysirror-bishop/src/system.rs#L699) |
+| `native:2f7c4c` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:700](../../crates/crysirror-bishop/src/system.rs#L700) |
+| `native:2f7d00` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:701](../../crates/crysirror-bishop/src/system.rs#L701) |
+| `native:2f81c8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:702](../../crates/crysirror-bishop/src/system.rs#L702) |
+| `native:2f8ef8` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:703](../../crates/crysirror-bishop/src/system.rs#L703) |
+| `native:2f99fc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:704](../../crates/crysirror-bishop/src/system.rs#L704) |
+| `native:2f9b28` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:705](../../crates/crysirror-bishop/src/system.rs#L705) |
+| `native:2fa284` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:706](../../crates/crysirror-bishop/src/system.rs#L706) |
+| `native:2fc328` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:707](../../crates/crysirror-bishop/src/system.rs#L707) |
+| `native:2fc494` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:708](../../crates/crysirror-bishop/src/system.rs#L708) |
+| `native:2fda88` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:709](../../crates/crysirror-bishop/src/system.rs#L709) |
+| `native:3006ac` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:710](../../crates/crysirror-bishop/src/system.rs#L710) |
+| `native:303cbc` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:711](../../crates/crysirror-bishop/src/system.rs#L711) |
+| `native:303e30` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:712](../../crates/crysirror-bishop/src/system.rs#L712) |
+| `native:3042e4` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:713](../../crates/crysirror-bishop/src/system.rs#L713) |
+| `native:304fb4` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:714](../../crates/crysirror-bishop/src/system.rs#L714) |
+| `native:305c3c` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:715](../../crates/crysirror-bishop/src/system.rs#L715) |
+| `native:30bf14` | unmapped: no semantic class from the code signature | Open | SATD-bishop-008 | [system.rs:716](../../crates/crysirror-bishop/src/system.rs#L716) |
+| `native:30c560` | rtl-string-op: Delphi string header operation (length at [reg-4], refcount at [reg-8], or the shr 1 form) | Open | SATD-bishop-002 | [system.rs:717](../../crates/crysirror-bishop/src/system.rs#L717) |
+
+## Subselectors and conditional dispatch
+
+Patterns retain their source namespace and guards. `_` is the fallback of that table. Boolean/optional results follow the function's return contract. Call-site names identify the implementation to inspect, including indirect service calls.
+
+### audio.rs / audio_stem
+
+```rust
+fn audio_stem(name: &str) -> Option<&str>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `name.rsplit_once('.')` | `Some((stem, extension)) if extension.eq_ignore_ascii_case("ogg") \|\| extension.eq_ignore_ascii_case("wav")` | Local state/value operations | Handled | [386](../../crates/crysirror-bishop/src/audio.rs#L386) |
+| `name.rsplit_once('.')` | `Some(_)` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [391](../../crates/crysirror-bishop/src/audio.rs#L391) |
+| `name.rsplit_once('.')` | `None` | Local state/value operations | Handled | [392](../../crates/crysirror-bishop/src/audio.rs#L392) |
+
+### audio.rs / role_of_volume
+
+```rust
+fn role_of_volume(source: &str) -> Option<AudioRole>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `name.as_str()` | `"bgm.bsa"` | Local state/value operations | Handled | [357](../../crates/crysirror-bishop/src/audio.rs#L357) |
+| `name.as_str()` | `"sesys.bsa"` | Local state/value operations | Handled | [358](../../crates/crysirror-bishop/src/audio.rs#L358) |
+| `name.as_str()` | `_` | Local state/value operations | Handled | [359](../../crates/crysirror-bishop/src/audio.rs#L359) |
+
+### entry.rs / EntryKind::from_scene_name
+
+```rust
+fn from_scene_name(name: &str) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `name` | `"title"` | Local state/value operations | Handled | [97](../../crates/crysirror-bishop/src/entry.rs#L97) |
+| `name` | `"op"` | Local state/value operations | Handled | [98](../../crates/crysirror-bishop/src/entry.rs#L98) |
+| `name` | `"staffroll"` | Local state/value operations | Handled | [99](../../crates/crysirror-bishop/src/entry.rs#L99) |
+| `name` | `"custom map"` | Local state/value operations | Handled | [100](../../crates/crysirror-bishop/src/entry.rs#L100) |
+| `name` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [101](../../crates/crysirror-bishop/src/entry.rs#L101) |
+
+### image.rs / decode_gsa
+
+```rust
+fn decode_gsa(bytes: &[u8]) -> Result<ImageSurface>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `kind & 0x80 != 0` | Local state/value operations | Handled | [401](../../crates/crysirror-bishop/src/image.rs#L401) |
+
+### layout.rs / bsg_asset_name
+
+```rust
+fn bsg_asset_name(name: &str) -> String
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `name.to_ascii_lowercase().ends_with(".bsg")` | Local state/value operations | Handled | [582](../../crates/crysirror-bishop/src/layout.rs#L582) |
+
+### layout.rs / button_of
+
+```rust
+fn button_of(members: &[(String, Value)], path: &str) -> Option<Button>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `key.as_str()` | `"name"` | Local state/value operations | Handled | [290](../../crates/crysirror-bishop/src/layout.rs#L290) |
+| `key.as_str()` | `"max_state"` | Local state/value operations | Handled | [291](../../crates/crysirror-bishop/src/layout.rs#L291) |
+| `key.as_str()` | `"pos"` | Local state/value operations | Handled | [292](../../crates/crysirror-bishop/src/layout.rs#L292) |
+| `key.as_str()` | `"hit_region"` | Local state/value operations | Handled | [293](../../crates/crysirror-bishop/src/layout.rs#L293) |
+| `key.as_str()` | `_` | Local state/value operations | Empty handler: Original no-op status not established | [294](../../crates/crysirror-bishop/src/layout.rs#L294) |
+
+### layout.rs / Document::walk
+
+```rust
+fn walk(value: &Value) -> Option<&str>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `name == "base"` | Local state/value operations | Handled | [231](../../crates/crysirror-bishop/src/layout.rs#L231) |
+
+### layout.rs / Parser<'a>::animation
+
+```rust
+fn animation(&mut self) -> Result<Animation>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `frames .iter() .any(\|frame\| frame.iter().any(\|(name, _)\| name == "opacity" \|\| name == "pos"))` | Local state/value operations | Unsupported: Unconditional rejection | [805](../../crates/crysirror-bishop/src/layout.rs#L805) |
+
+### script.rs / fixed_length
+
+```rust
+fn fixed_length(op: u8) -> Option<usize>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op` | `0x00 \| 0x01 \| 0x02 \| 0x0A \| 0x0B` | Local state/value operations | Handled | [924](../../crates/crysirror-bishop/src/script.rs#L924) |
+| `op` | `0x03..=0x09` | Local state/value operations | Handled | [925](../../crates/crysirror-bishop/src/script.rs#L925) |
+| `op` | `0x0C..=0x19` | Local state/value operations | Handled | [926](../../crates/crysirror-bishop/src/script.rs#L926) |
+| `op` | `0x1A..=0x1C` | Local state/value operations | Handled | [927](../../crates/crysirror-bishop/src/script.rs#L927) |
+| `op` | `0x33` | Local state/value operations | Handled | [928](../../crates/crysirror-bishop/src/script.rs#L928) |
+| `op` | `0x34 \| 0x36 \| 0x38` | Local state/value operations | Handled | [929](../../crates/crysirror-bishop/src/script.rs#L929) |
+| `op` | `0x35 \| 0x37 \| 0x39` | Local state/value operations | Handled | [930](../../crates/crysirror-bishop/src/script.rs#L930) |
+| `op` | `0x3A..=0x3C` | Local state/value operations | Handled | [931](../../crates/crysirror-bishop/src/script.rs#L931) |
+| `op` | `0x3D` | Local state/value operations | Handled | [932](../../crates/crysirror-bishop/src/script.rs#L932) |
+| `op` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [933](../../crates/crysirror-bishop/src/script.rs#L933) |
+
+### script.rs / instruction_length
+
+```rust
+fn instruction_length(code: &[u8], at: usize) -> Result<usize>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op` | `MESSAGE` | usize::try_from, usize::from | Handled | [871](../../crates/crysirror-bishop/src/script.rs#L871) |
+| `op` | `LIST` | usize::try_from | Handled | [895](../../crates/crysirror-bishop/src/script.rs#L895) |
+| `op` | `0x1E..=0x32 \| 0x3F..=0x41` | Local state/value operations | Handled | [906](../../crates/crysirror-bishop/src/script.rs#L906) |
+| `op` | `_` | Local state/value operations | Handled | [907](../../crates/crysirror-bishop/src/script.rs#L907) |
+
+### script.rs / BsxProgram::unary_operand
+
+```rust
+fn unary_operand(&self, instruction: &BsxInstruction) -> UnaryOperand
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `instruction.length >= 12` | Local state/value operations | Handled | [736](../../crates/crysirror-bishop/src/script.rs#L736) |
+
+### system.rs / dispatch
+
+```rust
+fn dispatch(
+    machine: &mut Machine,
+    host: &mut dyn HostServices,
+    id: &str,
+    args: &[Value],
+) -> Result<Vec<Value>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `id` | `"native:201abc"` | Local state/value operations | Handled | [1049](../../crates/crysirror-bishop/src/system.rs#L1049) |
+| `id` | `"native:207444"` | Local state/value operations | Handled | [1050](../../crates/crysirror-bishop/src/system.rs#L1050) |
+| `id` | `"native:229a58"` | Local state/value operations | Handled | [1051](../../crates/crysirror-bishop/src/system.rs#L1051) |
+| `id` | `"global:OutputData"` | Vec::new | Handled | [1052](../../crates/crysirror-bishop/src/system.rs#L1052) |
+| `id` | `"global:InputData"` | Vec::new | Handled | [1056](../../crates/crysirror-bishop/src/system.rs#L1056) |
+| `id` | `other` | Local state/value operations | Unsupported: native call `{other}` is Handled but has no contract | [1060](../../crates/crysirror-bishop/src/system.rs#L1060) |
+
+### vm.rs / command_argument_count
+
+```rust
+fn command_argument_count(op: u8) -> Option<u8>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op` | `0x1E` | Local state/value operations | Handled | [4119](../../crates/crysirror-bishop/src/vm.rs#L4119) |
+| `op` | `0x1F` | Local state/value operations | Handled | [4120](../../crates/crysirror-bishop/src/vm.rs#L4120) |
+| `op` | `0x21 \| 0x22` | Local state/value operations | Handled | [4121](../../crates/crysirror-bishop/src/vm.rs#L4121) |
+| `op` | `0x23` | Local state/value operations | Handled | [4122](../../crates/crysirror-bishop/src/vm.rs#L4122) |
+| `op` | `0x26 \| 0x27` | Local state/value operations | Handled | [4123](../../crates/crysirror-bishop/src/vm.rs#L4123) |
+| `op` | `0x28` | Local state/value operations | Handled | [4124](../../crates/crysirror-bishop/src/vm.rs#L4124) |
+| `op` | `0x2A \| 0x2B` | Local state/value operations | Handled | [4125](../../crates/crysirror-bishop/src/vm.rs#L4125) |
+| `op` | `0x2C` | Local state/value operations | Handled | [4126](../../crates/crysirror-bishop/src/vm.rs#L4126) |
+| `op` | `0x2D..=0x31` | Local state/value operations | Handled | [4127](../../crates/crysirror-bishop/src/vm.rs#L4127) |
+| `op` | `0x32` | Local state/value operations | Handled | [4128](../../crates/crysirror-bishop/src/vm.rs#L4128) |
+| `op` | `0x35` | Local state/value operations | Handled | [4129](../../crates/crysirror-bishop/src/vm.rs#L4129) |
+| `op` | `0x37` | Local state/value operations | Handled | [4130](../../crates/crysirror-bishop/src/vm.rs#L4130) |
+| `op` | `0x3F` | Local state/value operations | Handled | [4131](../../crates/crysirror-bishop/src/vm.rs#L4131) |
+| `op` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [4132](../../crates/crysirror-bishop/src/vm.rs#L4132) |
+
+### vm.rs / comparison_relation
+
+```rust
+fn comparison_relation(op: u8) -> &'static str
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op` | `0x11` | Local state/value operations | Handled | [4145](../../crates/crysirror-bishop/src/vm.rs#L4145) |
+| `op` | `0x10` | Local state/value operations | Handled | [4146](../../crates/crysirror-bishop/src/vm.rs#L4146) |
+| `op` | `0x0C` | Local state/value operations | Handled | [4147](../../crates/crysirror-bishop/src/vm.rs#L4147) |
+| `op` | `0x0D` | Local state/value operations | Handled | [4148](../../crates/crysirror-bishop/src/vm.rs#L4148) |
+| `op` | `0x0E` | Local state/value operations | Handled | [4149](../../crates/crysirror-bishop/src/vm.rs#L4149) |
+| `op` | `0x0F` | Local state/value operations | Handled | [4150](../../crates/crysirror-bishop/src/vm.rs#L4150) |
+| `op` | `other` | Local state/value operations | Handled | [4151](../../crates/crysirror-bishop/src/vm.rs#L4151) |
+
+### vm.rs / condition
+
+```rust
+fn condition(code: u32, core: &Core) -> bool
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [5728](../../crates/crysirror-bishop/src/vm.rs#L5728) |
+| `code` | `1` | Local state/value operations | Handled | [5729](../../crates/crysirror-bishop/src/vm.rs#L5729) |
+| `code` | `2` | Local state/value operations | Handled | [5730](../../crates/crysirror-bishop/src/vm.rs#L5730) |
+| `code` | `3` | Local state/value operations | Handled | [5731](../../crates/crysirror-bishop/src/vm.rs#L5731) |
+| `code` | `4` | Local state/value operations | Handled | [5732](../../crates/crysirror-bishop/src/vm.rs#L5732) |
+| `code` | `5` | Local state/value operations | Handled | [5733](../../crates/crysirror-bishop/src/vm.rs#L5733) |
+| `code` | `6` | Local state/value operations | Handled | [5734](../../crates/crysirror-bishop/src/vm.rs#L5734) |
+| `code` | `7` | Local state/value operations | Handled | [5735](../../crates/crysirror-bishop/src/vm.rs#L5735) |
+| `code` | `8` | Local state/value operations | Handled | [5736](../../crates/crysirror-bishop/src/vm.rs#L5736) |
+| `code` | `9` | Local state/value operations | Handled | [5737](../../crates/crysirror-bishop/src/vm.rs#L5737) |
+| `code` | `10` | Local state/value operations | Handled | [5738](../../crates/crysirror-bishop/src/vm.rs#L5738) |
+| `code` | `11` | Local state/value operations | Handled | [5739](../../crates/crysirror-bishop/src/vm.rs#L5739) |
+| `code` | `12` | Local state/value operations | Handled | [5740](../../crates/crysirror-bishop/src/vm.rs#L5740) |
+| `code` | `13` | Local state/value operations | Handled | [5741](../../crates/crysirror-bishop/src/vm.rs#L5741) |
+| `code` | `14` | Local state/value operations | Handled | [5742](../../crates/crysirror-bishop/src/vm.rs#L5742) |
+| `code` | `15` | Local state/value operations | Handled | [5743](../../crates/crysirror-bishop/src/vm.rs#L5743) |
+| `code` | `_` | Local state/value operations | Handled | [5744](../../crates/crysirror-bishop/src/vm.rs#L5744) |
+
+### vm.rs / game_binary_operator
+
+```rust
+fn game_binary_operator(op: u8) -> bool
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!(op, 0x13..=0x19 \| 0x3A..=0x3C)` | Local state/value operations | Guard / allowlist: Predicate only; execution is defined by its caller | [4162](../../crates/crysirror-bishop/src/vm.rs#L4162) |
+
+### vm.rs / game_recorded_command
+
+```rust
+fn game_recorded_command(op: u8) -> bool
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!(op, 0x1F..=0x26 \| 0x28..=0x2B \| 0x32 \| 0x3F..=0x41)` | Local state/value operations | Guard / allowlist: Predicate only; execution is defined by its caller | [4173](../../crates/crysirror-bishop/src/vm.rs#L4173) |
+
+### vm.rs / unproven_instruction
+
+```rust
+fn unproven_instruction(
+    program: &BsxProgram,
+    instruction: &BsxInstruction,
+    script: &ScriptStore,
+) -> anyhow::Error
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op` | `0x05 \| 0x06` | Local state/value operations | Handled | [4232](../../crates/crysirror-bishop/src/vm.rs#L4232) |
+| `op` | `0x0C..=0x11 \| 0x13..=0x19 \| 0x3A..=0x3C` | Local state/value operations | Handled | [4238](../../crates/crysirror-bishop/src/vm.rs#L4238) |
+| `op` | `0x1A..=0x1C \| 0x3D` | Local state/value operations | Handled | [4241](../../crates/crysirror-bishop/src/vm.rs#L4241) |
+| `op` | `0x1F..=0x26 \| 0x28..=0x32 \| 0x37 \| 0x3F..=0x41` | Local state/value operations | Handled | [4252](../../crates/crysirror-bishop/src/vm.rs#L4252) |
+| `op` | `0x39` | Local state/value operations | Handled | [4267](../../crates/crysirror-bishop/src/vm.rs#L4267) |
+| `op` | `0x33` | Local state/value operations | Handled | [4270](../../crates/crysirror-bishop/src/vm.rs#L4270) |
+| `op` | `0x34` | Local state/value operations | Handled | [4273](../../crates/crysirror-bishop/src/vm.rs#L4273) |
+| `op` | `0x36` | Local state/value operations | Handled | [4276](../../crates/crysirror-bishop/src/vm.rs#L4276) |
+| `op` | `0x3E` | Local state/value operations | Handled | [4285](../../crates/crysirror-bishop/src/vm.rs#L4285) |
+| `op` | `0x01` | Local state/value operations | Handled | [4289](../../crates/crysirror-bishop/src/vm.rs#L4289) |
+| `op` | `0x02` | Local state/value operations | Handled | [4292](../../crates/crysirror-bishop/src/vm.rs#L4292) |
+| `op` | `0x0B` | Local state/value operations | Handled | [4295](../../crates/crysirror-bishop/src/vm.rs#L4295) |
+| `op` | `_` | Local state/value operations | Handled | [4298](../../crates/crysirror-bishop/src/vm.rs#L4298) |
+
+### vm.rs / Machine::divide
+
+```rust
+fn divide(&self, a: i32, b: i32, at: usize, op: u8) -> Result<i32>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `op == 0x18` | Local state/value operations | Handled | [2652](../../crates/crysirror-bishop/src/vm.rs#L2652) |
+
+### vm.rs / Machine::exec_game_binary
+
+```rust
+fn exec_game_binary(
+        &mut self,
+        program: &BsxProgram,
+        instruction: &BsxInstruction,
+    ) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `op` | `0x13` | Local state/value operations | Handled | [2523](../../crates/crysirror-bishop/src/vm.rs#L2523) |
+| `op` | `0x14` | Local state/value operations | Handled | [2524](../../crates/crysirror-bishop/src/vm.rs#L2524) |
+| `op` | `0x15` | Local state/value operations | Handled | [2525](../../crates/crysirror-bishop/src/vm.rs#L2525) |
+| `op` | `0x16` | Local state/value operations | Handled | [2526](../../crates/crysirror-bishop/src/vm.rs#L2526) |
+| `op` | `0x17` | Local state/value operations | Handled | [2527](../../crates/crysirror-bishop/src/vm.rs#L2527) |
+| `op` | `0x18` | self.divide | Handled | [2528](../../crates/crysirror-bishop/src/vm.rs#L2528) |
+| `op` | `0x19` | self.divide | Handled | [2529](../../crates/crysirror-bishop/src/vm.rs#L2529) |
+| `op` | `0x3A` | Local state/value operations | Handled | [2530](../../crates/crysirror-bishop/src/vm.rs#L2530) |
+| `op` | `0x3B` | Local state/value operations | Handled | [2531](../../crates/crysirror-bishop/src/vm.rs#L2531) |
+| `op` | `0x3C` | Local state/value operations | Handled | [2532](../../crates/crysirror-bishop/src/vm.rs#L2532) |
+| `op` | `other` | Local state/value operations | Handled | [2533](../../crates/crysirror-bishop/src/vm.rs#L2533) |
+
+### vm.rs / Machine::step_program
+
+```rust
+fn step_program(
+        &mut self,
+        program: &BsxProgram,
+        host: &mut dyn HostServices,
+        now: u64,
+        budget: u64,
+    ) -> Result<VmYield>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `instruction.op` | `SCRIPT_END` | self.exec_script_end | Handled | [2275](../../crates/crysirror-bishop/src/vm.rs#L2275) |
+| `instruction.op` | `MARKER` | Local state/value operations | Handled | [2284](../../crates/crysirror-bishop/src/vm.rs#L2284) |
+| `instruction.op` | `SCRIPT_MOV` | self.exec_mov | Handled | [2295](../../crates/crysirror-bishop/src/vm.rs#L2295) |
+| `instruction.op` | `SCRIPT_GUARD \| SCRIPT_GUARD_ALIAS` | self.exec_guard | Handled | [2298](../../crates/crysirror-bishop/src/vm.rs#L2298) |
+| `instruction.op` | `SCRIPT_GOTO` | self.exec_goto | Handled | [2301](../../crates/crysirror-bishop/src/vm.rs#L2301) |
+| `instruction.op` | `SCRIPT_CALL` | self.exec_call | Handled | [2304](../../crates/crysirror-bishop/src/vm.rs#L2304) |
+| `instruction.op` | `SCRIPT_RETURN` | self.exec_return | Handled | [2307](../../crates/crysirror-bishop/src/vm.rs#L2307) |
+| `instruction.op` | `SCRIPT_JUMP` | self.exec_jump | Handled | [2310](../../crates/crysirror-bishop/src/vm.rs#L2310) |
+| `instruction.op` | `0x1E` | self.exec_eyecatch_start | Handled | [2313](../../crates/crysirror-bishop/src/vm.rs#L2313) |
+| `instruction.op` | `0x27 \| 0x35` | self.exec_frame_wait | Handled | [2316](../../crates/crysirror-bishop/src/vm.rs#L2316) |
+| `instruction.op` | `SCRIPT_MESSAGE` | self.exec_message, VmYield::WaitUntil | Handled | [2319](../../crates/crysirror-bishop/src/vm.rs#L2319) |
+| `instruction.op` | `op if audio_command(op).is_some()` | self.exec_audio | Handled | [2323](../../crates/crysirror-bishop/src/vm.rs#L2323) |
+| `instruction.op` | `SCRIPT_SELECT_OPTION if self.game_execution` | self.exec_select_option | Handled | [2326](../../crates/crysirror-bishop/src/vm.rs#L2326) |
+| `instruction.op` | `SCRIPT_SELECT_END if self.game_execution` | self.exec_select_end | Handled | [2329](../../crates/crysirror-bishop/src/vm.rs#L2329) |
+| `instruction.op` | `SCRIPT_TRUE_JUMP \| SCRIPT_FALSE_JUMP if self.game_execution` | self.exec_game_jump | Handled | [2332](../../crates/crysirror-bishop/src/vm.rs#L2332) |
+| `instruction.op` | `SCRIPT_TIMER_ADVANCE \| SCRIPT_TIMER_RETREAT if self.game_execution` | self.exec_game_step | Handled | [2335](../../crates/crysirror-bishop/src/vm.rs#L2335) |
+| `instruction.op` | `SCRIPT_NEGATE \| SCRIPT_NOT if self.game_execution` | self.exec_game_unary | Handled | [2338](../../crates/crysirror-bishop/src/vm.rs#L2338) |
+| `instruction.op` | `op if self.game_execution && SCRIPT_COMPARISONS.contains(&op)` | self.exec_game_compare | Handled | [2341](../../crates/crysirror-bishop/src/vm.rs#L2341) |
+| `instruction.op` | `op if self.game_execution && game_binary_operator(op)` | self.exec_game_binary | Handled | [2344](../../crates/crysirror-bishop/src/vm.rs#L2344) |
+| `instruction.op` | `SCRIPT_ENTRY_COMMAND` | self.staged_scene, self.exec_entry_handoff, VmYield::WaitUntil, self.exec_game_record | Handled | [2347](../../crates/crysirror-bishop/src/vm.rs#L2347) |
+| `instruction.op` | `op if self.game_execution && game_recorded_command(op)` | self.exec_game_record | Handled | [2360](../../crates/crysirror-bishop/src/vm.rs#L2360) |
+| `instruction.op` | `SCRIPT_REPLAY if self.game_execution` | self.exec_game_replay | Handled | [2363](../../crates/crysirror-bishop/src/vm.rs#L2363) |
+| `instruction.op` | `_` | Local state/value operations | Unsupported: Unconditional rejection | [2366](../../crates/crysirror-bishop/src/vm.rs#L2366) |
+
+### vm.rs / Machine::step_records
+
+```rust
+fn step_records(
+        &mut self,
+        code: &[u8],
+        host: &mut dyn HostServices,
+        budget: u64,
+    ) -> Result<VmYield>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!(record.op, 0x60 \| NATIVE_CALL)` | self.step_native | Handled | [2186](../../crates/crysirror-bishop/src/vm.rs#L2186) |
+
+### vm.rs / Record::execute
+
+```rust
+fn execute(&self, core: &mut Core, pc: usize, rep_pending: &mut bool) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under self.op=0x2B` | `self.slots[0].kind == KIND_IMMEDIATE` | Flow::Jump | Handled | [4964](../../crates/crysirror-bishop/src/vm.rs#L4964) |
+| `self.op` | `0x00` | Local state/value operations | Unsupported: Bishop script pc 0x{pc:x}: opcode 0x00 redispatches in place with no observed effect model (design §02.10.5) (SATD-bishop-opcodes) | [4906](../../crates/crysirror-bishop/src/vm.rs#L4906) |
+| `self.op` | `0x01 \| 0x02` | self.step_inc_dec | Handled | [4909](../../crates/crysirror-bishop/src/vm.rs#L4909) |
+| `self.op` | `0x03` | Local state/value operations | Handled | [4910](../../crates/crysirror-bishop/src/vm.rs#L4910) |
+| `self.op` | `0x04` | self.step_shld | Handled | [4911](../../crates/crysirror-bishop/src/vm.rs#L4911) |
+| `self.op` | `0x05` | self.step_shrd | Handled | [4912](../../crates/crysirror-bishop/src/vm.rs#L4912) |
+| `self.op` | `0x06` | self.step_bswap | Handled | [4913](../../crates/crysirror-bishop/src/vm.rs#L4913) |
+| `self.op` | `0x07` | self.step_divide | Handled | [4914](../../crates/crysirror-bishop/src/vm.rs#L4914) |
+| `self.op` | `0x08` | self.step_divide | Handled | [4915](../../crates/crysirror-bishop/src/vm.rs#L4915) |
+| `self.op` | `0x09` | self.step_multiply | Handled | [4916](../../crates/crysirror-bishop/src/vm.rs#L4916) |
+| `self.op` | `0x0A` | self.step_multiply | Handled | [4917](../../crates/crysirror-bishop/src/vm.rs#L4917) |
+| `self.op` | `0x0B` | self.step_neg | Handled | [4918](../../crates/crysirror-bishop/src/vm.rs#L4918) |
+| `self.op` | `0x0C` | self.step_not | Handled | [4919](../../crates/crysirror-bishop/src/vm.rs#L4919) |
+| `self.op` | `0x0D..=0x1B` | self.step_string | Handled | [4920](../../crates/crysirror-bishop/src/vm.rs#L4920) |
+| `self.op` | `0x1C` | Local state/value operations | Handled | [4921](../../crates/crysirror-bishop/src/vm.rs#L4921) |
+| `self.op` | `0x1D` | Local state/value operations | Handled | [4925](../../crates/crysirror-bishop/src/vm.rs#L4925) |
+| `self.op` | `0x1E` | Local state/value operations | Handled | [4929](../../crates/crysirror-bishop/src/vm.rs#L4929) |
+| `self.op` | `0x1F` | Local state/value operations | Handled | [4933](../../crates/crysirror-bishop/src/vm.rs#L4933) |
+| `self.op` | `0x20` | Local state/value operations | Handled | [4937](../../crates/crysirror-bishop/src/vm.rs#L4937) |
+| `self.op` | `0x21` | Local state/value operations | Handled | [4945](../../crates/crysirror-bishop/src/vm.rs#L4945) |
+| `self.op` | `0x22..=0x29` | self.step_rotate_shift | Handled | [4949](../../crates/crysirror-bishop/src/vm.rs#L4949) |
+| `self.op` | `0x2A` | Flow::Jump | Handled | [4950](../../crates/crysirror-bishop/src/vm.rs#L4950) |
+| `self.op` | `0x2B` | Flow::Jump | Handled | [4960](../../crates/crysirror-bishop/src/vm.rs#L4960) |
+| `self.op` | `0x2C..=0x3B` | self.step_jcc | Handled | [4973](../../crates/crysirror-bishop/src/vm.rs#L4973) |
+| `self.op` | `0x3C..=0x4B` | self.step_setcc | Handled | [4974](../../crates/crysirror-bishop/src/vm.rs#L4974) |
+| `self.op` | `0x4C..=0x50` | self.step_arithmetic | Handled | [4975](../../crates/crysirror-bishop/src/vm.rs#L4975) |
+| `self.op` | `0x51` | self.step_lea | Handled | [4976](../../crates/crysirror-bishop/src/vm.rs#L4976) |
+| `self.op` | `0x52` | self.step_mov | Handled | [4977](../../crates/crysirror-bishop/src/vm.rs#L4977) |
+| `self.op` | `0x53 \| 0x54` | self.step_extend | Handled | [4978](../../crates/crysirror-bishop/src/vm.rs#L4978) |
+| `self.op` | `0x55` | self.step_xchg | Handled | [4979](../../crates/crysirror-bishop/src/vm.rs#L4979) |
+| `self.op` | `0x56..=0x59` | self.step_logic | Handled | [4980](../../crates/crysirror-bishop/src/vm.rs#L4980) |
+| `self.op` | `0x5A` | self.step_push | Handled | [4981](../../crates/crysirror-bishop/src/vm.rs#L4981) |
+| `self.op` | `0x5B` | self.step_pop | Handled | [4982](../../crates/crysirror-bishop/src/vm.rs#L4982) |
+| `self.op` | `0x5C` | Local state/value operations | Handled | [4983](../../crates/crysirror-bishop/src/vm.rs#L4983) |
+| `self.op` | `0x5D` | Local state/value operations | Handled | [4989](../../crates/crysirror-bishop/src/vm.rs#L4989) |
+| `self.op` | `0x5E` | Local state/value operations | Handled | [4994](../../crates/crysirror-bishop/src/vm.rs#L4994) |
+| `self.op` | `0x5F` | Local state/value operations | Handled | [5007](../../crates/crysirror-bishop/src/vm.rs#L5007) |
+| `self.op` | `0x60 \| NATIVE_CALL` | Local state/value operations | Unsupported: Bishop script pc 0x{pc:x}: the call forms are dispatched by Machine::step_native with the machine/host seam; a bare record evaluation has no host bin… | [5021](../../crates/crysirror-bishop/src/vm.rs#L5021) |
+| `self.op` | `0x61` | self.step_ret_yield | Handled | [5024](../../crates/crysirror-bishop/src/vm.rs#L5024) |
+| `self.op` | `0x65` | self.step_jecxz | Handled | [5025](../../crates/crysirror-bishop/src/vm.rs#L5025) |
+| `self.op` | `0x66` | self.step_jecxz | Handled | [5026](../../crates/crysirror-bishop/src/vm.rs#L5026) |
+| `self.op` | `0x232` | self.step_pusharg | Handled | [5027](../../crates/crysirror-bishop/src/vm.rs#L5027) |
+| `self.op` | `op if dispatched(op)` | Local state/value operations | Unsupported: Bishop script pc 0x{pc:x}: instruction 0x{op:02x} reaches an engine handler (census E21-6) but has no decoded semantics (SATD-bishop-opcodes) | [5028](../../crates/crysirror-bishop/src/vm.rs#L5028) |
+| `self.op` | `op` | Local state/value operations | Unsupported: Bishop script pc 0x{pc:x}: unknown BSXScript instruction 0x{op:x} | [5031](../../crates/crysirror-bishop/src/vm.rs#L5031) |
+
+### vm.rs / Record::step_arithmetic
+
+```rust
+fn step_arithmetic(&self, core: &mut Core, pc: usize) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `self.op` | `0x4C` | Local state/value operations | Handled | [5540](../../crates/crysirror-bishop/src/vm.rs#L5540) |
+| `self.op` | `0x4D` | Local state/value operations | Handled | [5541](../../crates/crysirror-bishop/src/vm.rs#L5541) |
+| `self.op` | `0x4E` | Local state/value operations | Handled | [5542](../../crates/crysirror-bishop/src/vm.rs#L5542) |
+| `self.op` | `_` | Local state/value operations | Handled | [5543](../../crates/crysirror-bishop/src/vm.rs#L5543) |
+| `condition` | `self.op != 0x50` | Local state/value operations | Handled | [5545](../../crates/crysirror-bishop/src/vm.rs#L5545) |
+
+### vm.rs / Record::step_extend
+
+```rust
+fn step_extend(&self, core: &mut Core, pc: usize) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `(self.op, dst, src)` | `(0x53, 16, 8) \| (0x53, 32, 8)` | Local state/value operations | Handled | [5602](../../crates/crysirror-bishop/src/vm.rs#L5602) |
+| `(self.op, dst, src)` | `(0x53, 32, 16)` | Local state/value operations | Handled | [5603](../../crates/crysirror-bishop/src/vm.rs#L5603) |
+| `(self.op, dst, src)` | `(0x54, 16, 8)` | u32::from | Handled | [5604](../../crates/crysirror-bishop/src/vm.rs#L5604) |
+| `(self.op, dst, src)` | `(0x54, 32, 8)` | Local state/value operations | Handled | [5605](../../crates/crysirror-bishop/src/vm.rs#L5605) |
+| `(self.op, dst, src)` | `(0x54, 32, 16)` | Local state/value operations | Handled | [5606](../../crates/crysirror-bishop/src/vm.rs#L5606) |
+| `(self.op, dst, src)` | `_` | Local state/value operations | Handled | [5607](../../crates/crysirror-bishop/src/vm.rs#L5607) |
+
+### vm.rs / Record::step_inc_dec
+
+```rust
+fn step_inc_dec(&self, core: &mut Core, pc: usize) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `self.op == 0x01` | Local state/value operations | Handled | [5049](../../crates/crysirror-bishop/src/vm.rs#L5049) |
+
+### vm.rs / Record::step_jcc
+
+```rust
+fn step_jcc(&self, core: &Core) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `condition(self.op - 0x2C, core)` | Flow::Jump | Handled | [5513](../../crates/crysirror-bishop/src/vm.rs#L5513) |
+
+### vm.rs / Record::step_lea
+
+```rust
+fn step_lea(&self, core: &mut Core, pc: usize) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `self.slots[1].kind == KIND_MEMORY` | Local state/value operations | Handled | [5558](../../crates/crysirror-bishop/src/vm.rs#L5558) |
+
+### vm.rs / Record::step_logic
+
+```rust
+fn step_logic(&self, core: &mut Core, pc: usize) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `self.op` | `0x56` | Local state/value operations | Handled | [5633](../../crates/crysirror-bishop/src/vm.rs#L5633) |
+| `self.op` | `0x57 \| 0x58` | Local state/value operations | Handled | [5634](../../crates/crysirror-bishop/src/vm.rs#L5634) |
+| `self.op` | `_` | Local state/value operations | Handled | [5635](../../crates/crysirror-bishop/src/vm.rs#L5635) |
+| `condition` | `self.op != 0x58` | Local state/value operations | Handled | [5637](../../crates/crysirror-bishop/src/vm.rs#L5637) |
+
+### vm.rs / Record::step_rotate_shift
+
+```rust
+fn step_rotate_shift(&self, core: &mut Core, pc: usize) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!(self.op, 0x24 \| 0x25 \| 0x28 \| 0x29) && count > u32::from(width)` | Local state/value operations | Unsupported: Bishop script pc 0x{pc:x}: shift count {count} exceeds the {width}-bit operand; the handler's pre-shift is undefined at that count (SATD-bishop-opcod… | [5375](../../crates/crysirror-bishop/src/vm.rs#L5375) |
+| `self.op` | `0x22` | Local state/value operations | Handled | [5381](../../crates/crysirror-bishop/src/vm.rs#L5381) |
+| `self.op` | `0x23` | u32::from | Handled | [5396](../../crates/crysirror-bishop/src/vm.rs#L5396) |
+| `self.op` | `0x24 \| 0x28` | u32::from | Handled | [5410](../../crates/crysirror-bishop/src/vm.rs#L5410) |
+| `self.op` | `0x25` | Local state/value operations | Handled | [5432](../../crates/crysirror-bishop/src/vm.rs#L5432) |
+| `self.op` | `0x26` | u32::from | Handled | [5454](../../crates/crysirror-bishop/src/vm.rs#L5454) |
+| `self.op` | `0x27` | u32::from | Handled | [5470](../../crates/crysirror-bishop/src/vm.rs#L5470) |
+| `self.op` | `_` | u32::from | Handled | [5484](../../crates/crysirror-bishop/src/vm.rs#L5484) |
+
+### vm.rs / Record::step_string
+
+```rust
+fn step_string(&self, core: &mut Core, pc: usize, rep_pending: &mut bool) -> Result<Flow>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `self.op` | `0x0D \| 0x10 \| 0x13 \| 0x16 \| 0x19` | Local state/value operations | Handled | [5278](../../crates/crysirror-bishop/src/vm.rs#L5278) |
+| `self.op` | `0x0E \| 0x11 \| 0x14 \| 0x17 \| 0x1A` | Local state/value operations | Handled | [5279](../../crates/crysirror-bishop/src/vm.rs#L5279) |
+| `self.op` | `_` | Local state/value operations | Handled | [5280](../../crates/crysirror-bishop/src/vm.rs#L5280) |
+| `self.op` | `0x0D..=0x0F` | Local state/value operations | Handled | [5290](../../crates/crysirror-bishop/src/vm.rs#L5290) |
+| `self.op` | `0x10..=0x12` | Local state/value operations | Handled | [5297](../../crates/crysirror-bishop/src/vm.rs#L5297) |
+| `self.op` | `0x13..=0x15` | Local state/value operations | Handled | [5302](../../crates/crysirror-bishop/src/vm.rs#L5302) |
+| `self.op` | `0x16..=0x18` | Local state/value operations | Handled | [5308](../../crates/crysirror-bishop/src/vm.rs#L5308) |
+| `self.op` | `0x19..=0x1B` | Local state/value operations | Handled | [5317](../../crates/crysirror-bishop/src/vm.rs#L5317) |
+| `self.op` | `_` | Local state/value operations | Handled | [5324](../../crates/crysirror-bishop/src/vm.rs#L5324) |
+| `self.op` | `0x0D..=0x0F \| 0x16..=0x18` | Local state/value operations | Handled | [5332](../../crates/crysirror-bishop/src/vm.rs#L5332) |
+| `self.op` | `0x10..=0x12 \| 0x19..=0x1B` | Local state/value operations | Handled | [5333](../../crates/crysirror-bishop/src/vm.rs#L5333) |
+| `self.op` | `_` | Local state/value operations | Handled | [5334](../../crates/crysirror-bishop/src/vm.rs#L5334) |
+| `self.op` | `0x16..=0x1B` | Local state/value operations | Handled | [5346](../../crates/crysirror-bishop/src/vm.rs#L5346) |
+| `self.op` | `_` | Local state/value operations | Handled | [5350](../../crates/crysirror-bishop/src/vm.rs#L5350) |

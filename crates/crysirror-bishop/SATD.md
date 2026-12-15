@@ -21,6 +21,56 @@ The class names are deterministic code signatures, not symbol names: two of the
 two rows the pass labelled `rtl-string-hash` are `FillChar` and the `Random`
 LCG, so a class is not a contract and no row is dispatched on its class alone.
 
+## M2 open-ledger adjudication
+
+[`open-ledger.tsv`](open-ledger.tsv) is the M2 single truth for the terminal
+verdict of every open row; the source labels above (`Open`/`Handled`) stay
+source labels and `Open` is never a terminal category. 633 API `Open` rows and
+47 Lua-bound native `Open` rows are adjudicated `unreachable` (zero reachable
+production call sites: the 580+53 `op 0x60` census is the Enigma record VM call
+surface, not `data/bsxx.dat`, which carries no host-call shape, and no
+production boot installs a record program; `Machine::with_record_program` is the
+test seam; the six native unit bodies are absent from shipped data), and
+`SATD-bishop-snapshot` is adjudicated `unsupported`. The remaining sections are
+archived here (open ones also carry a `bishop-satd/` ledger row):
+
+| SATD key | Source state | Terminal category | Ledger / evidence |
+| --- | --- | --- | --- |
+| `SATD-bishop-001` | Open | unreachable | 148 ledger rows; win32 import layer, record-VM call surface not fed by production boot |
+| `SATD-bishop-002` | Open | unreachable | 222 ledger rows; Delphi string-header ops, record-VM call surface not fed |
+| `SATD-bishop-003` | Open | unreachable | 4 ledger rows; `rtl-strscan` family beyond the length leaf |
+| `SATD-bishop-004` | Open | unreachable | 5 ledger rows; managed string heap operations |
+| `SATD-bishop-005` | Open | unreachable | 11 ledger rows; virtual dispatch |
+| `SATD-bishop-006` | Open | unreachable | 4 ledger rows; mislabelled bodies |
+| `SATD-bishop-007` | Open | unreachable | 1 ledger row; `sysutils.ForceDirectories` |
+| `SATD-bishop-008` | Open | unreachable | 182 ledger rows; unmapped targets |
+| `SATD-bishop-009` | Open | unreachable | 53 ledger rows; variable targets |
+| `SATD-bishop-010` | Open | unreachable | 3 ledger rows; `global:LoadExScript` shadowed by `vm.rs#Bridge`, 2 expression fragments |
+| `SATD-bishop-lua-native` | Open | unreachable | 47 ledger rows; native unit bodies absent from shipped data, `boot.lua` calls only the 3 implemented bindings |
+| `SATD-bishop-save-body` | Open | unsupported | `save.rs#field_layout` / `adapter.rs#BishopVm::export_original_save`/`import_original_save` named refusal; rewritten save is the delivered contract |
+| `SATD-bishop-dispatch-seam` | Open | unreachable | record-VM seam contracts; `call_native` only called from `Machine::step_native`, no production record boot |
+| `SATD-bishop-subset-arrival` | Open | unreachable | record census has zero arrival in `data/bsxx.dat`; adapter selects entries by exact label name |
+| `SATD-bishop-variable-store` | Open | unreachable | machine store landed 2026-12-12; remaining native engine-image table/object layout has no production reader |
+| `SATD-bishop-unit-bindings` | closed (2026-12-12) | implemented | closed by 07.4; subset rows 12/13 `Implemented`; not an open-ledger row |
+| `SATD-bishop-audio` | closed (2026-12-12) | implemented | closed by 07.1; subset row 15 `Implemented`; not an open-ledger row |
+| `SATD-bishop-pack-directory` | Open | unreachable | `script::BsxProgram` decodes used fields; unassigned header fields/descriptors have no consumer |
+| `SATD-bishop-opcodes` | Open | unreachable | remaining record-VM opcode forms; record streams installed only through `Machine::with_record_program` |
+| `SATD-bishop-bsx-semantics` | Open | unsupported | unreadable interpreter/command table (PlayDRM dark zone); `Machine::step` refuses unproven forms by name, pc unadvanced |
+| `SATD-bishop-entry-rewrite` | Open | implemented | declared `0x37` handoff and `SceneManager` executable (`bishop_entry_bodies_hand_off_by_label`); staffroll/map_main named Open |
+| `SATD-bishop-title-scene` | Open | implemented | rewritten title menu executable over shared text/input/scene; config/museum/opening/quit named unreachable |
+| `SATD-bishop-game-scene` | Open | implemented | declared game text start + Game-scene execution policy; anchors `bishop_game_execution_*`, `bishop_retail_game_flow_crosses_a_scene` |
+| `SATD-bishop-game-execution` | closed (2026-12-12) | implemented | closed by 07.3; anchors `bishop_game_execution_*`; not an open-ledger row |
+| `SATD-bishop-select-family` | Open | implemented | `0x33`/`0x34` family executable (`bishop_game_execution_select_menu_branches`); native presentation unread |
+| `SATD-bishop-variable-init` | Open | implemented | measured initial state applied (`bishop_game_execution_variable_file_starts_from_the_measured_state`) |
+| `SATD-bishop-native-calls` | Open | unreachable | record-VM call surface; record program not installed in production |
+| `SATD-bishop-script-registry` | Open | unreachable | six native unit bodies absent from shipped data; six rewritten units served through `vm.rs#Bridge` |
+| `SATD-bishop-unit-entries` | Open | unreachable | rewritten entry tables declared; four units' Open entries never reached by minimal path |
+| `SATD-bishop-unit-parameters` | Open | unreachable | no retail unit call sites survive; declared argument contract with named refusals |
+| `SATD-bishop-unit-input` | closed (2026-12-12) | implemented | closed by 07.4; shared `InputFrame` wheel/backlog anchors; not an open-ledger row |
+| `SATD-bishop-save` | closed (2026-12-12) | implemented | closed by 07.2; rewritten schema-1 save anchors; not an open-ledger row |
+| `SATD-bishop-snapshot` | Open → named refusal | unsupported | `BishopVm::snapshot`/`restore` return `Error::Unsupported` naming `SATD-bishop-snapshot`; ADR-3 shared Lua VM exposes no arena serialisation |
+| `SATD-bishop-layout` | closed (2026-12-12) | implemented | closed in 07.5; panels published via shared layers; not an open-ledger row |
+
 ## SATD-bishop-001 — win32 import layer (148 targets)
 
 **Scope.** 85 `win32-iat-thunk` and 63 `win32-api-wrapper` rows in

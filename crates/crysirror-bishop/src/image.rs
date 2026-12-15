@@ -604,6 +604,70 @@ pub fn register_decoders(registry: &mut DecoderRegistry) -> Result<()> {
 }
 
 // ---------------------------------------------------------------------------
+// Game-scene background objects (`0x1e` `bg*` names, `Graphics.bsa`)
+// ---------------------------------------------------------------------------
+
+/// `bsxx.cfg` `bg signature = bg0[0-3][0-9]{3}a[a-z]`: the object names of
+/// the Game-scene backgrounds. The retail sample measures 65 `bg*` names
+/// staged by `0x1e` (`bg01001ab`, `bg04001ab`, `bg01001bb`, …), every one of
+/// shape `bg<5 digits><a|b><letter>` and every one naming a `Graphics.bsa`
+/// `bg/<name>.bsg` entry; the config's own `sfx bg` rule
+/// `(bg[0-9]{5})a([a-z]),$1b$2` names the `a`/`b` pair. `bg04001ab` (the
+/// `L07_001` background) is outside the `bg0[0-3]` prefix but is the same
+/// measured shape and entry layout.
+pub fn is_background_object(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 9
+        && &bytes[..2] == b"bg"
+        && bytes[2..7].iter().all(u8::is_ascii_digit)
+        && matches!(bytes[7], b'a' | b'b')
+        && bytes[8].is_ascii_lowercase()
+}
+
+/// The `Graphics.bsa` entry path of one background object: `bg/<name>.bsg`.
+pub fn background_asset(name: &str) -> String {
+    format!("bg/{name}.bsg")
+}
+
+/// `bsxx.cfg` `sfx bg = (bg[0-9]{5})a([a-z]),$1b$2`: the substitute entry the
+/// config declares for a background whose exact name is absent. The rule
+/// rewrites the `a` after the five digits to `b` (`bg01004ac` →
+/// `bg01004bc`), which is why the retail index carries `bgXXXXXa?` and
+/// `bgXXXXXb?` pairs.
+pub fn background_fallback_asset(name: &str) -> Option<String> {
+    let bytes = name.as_bytes();
+    if bytes.len() == 9
+        && &bytes[..2] == b"bg"
+        && bytes[2..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'a'
+        && bytes[8].is_ascii_lowercase()
+    {
+        let mut fallback = name.to_owned();
+        fallback.replace_range(7..8, "b");
+        return Some(format!("bg/{fallback}.bsg"));
+    }
+    None
+}
+
+/// Decodes one Game-scene background payload: a flat `BSS-Graphics` frame or
+/// the layers of a `BSS-Composition` container, in layer order.
+pub fn decode_background(bytes: &[u8]) -> Result<Vec<ImageSurface>> {
+    let ranges = if bytes.starts_with(BSS_COMPOSITION_SIGNATURE) {
+        crate::archive::composition_parts(bytes).context("background composition layers")?
+    } else {
+        vec![0..bytes.len()]
+    };
+    let mut surfaces = Vec::with_capacity(ranges.len());
+    for (layer, range) in ranges.iter().enumerate() {
+        let surface = decode_bsg(&bytes[range.clone()])
+            .with_context(|| format!("background layer {layer}"))?;
+        surface.validate()?;
+        surfaces.push(surface);
+    }
+    Ok(surfaces)
+}
+
+// ---------------------------------------------------------------------------
 // `eyecatch_*.txt` sparse keyframe timelines
 // ---------------------------------------------------------------------------
 

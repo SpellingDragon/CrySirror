@@ -32,11 +32,13 @@
 //!   pointer is not consumed; the button bitmaps are evidence for the item
 //!   set only and are not drawn.
 //!
-//! Input is the shared `InputFrame` with `buttons::{UP, DOWN, ENTER, ESCAPE}`:
-//! directions move the cursor cyclically, confirm activates the item, cancel
-//! resets the cursor and clears the diagnostic. The native key table beyond
-//! `boot.lua`'s four key constants is unreadable, so this mapping is the
-//! adapter's own (`SATD-bishop-title-scene`).
+//! Input is the shared `InputFrame` with `buttons::{UP, DOWN, LEFT, RIGHT,
+//! ENTER, ESCAPE, CTRL}`: UP/LEFT move the cursor to the previous item,
+//! DOWN/RIGHT to the next (cyclically), confirm activates the item, and
+//! ESCAPE/CTRL cancel (reset the cursor, clear the diagnostic and drop a
+//! listed slot). The native key table beyond `boot.lua`'s four key constants
+//! is unreadable, so this mapping is the adapter's own
+//! (`SATD-bishop-title-scene`).
 //!
 //! ## All six items are served (07.4)
 //!
@@ -431,18 +433,20 @@ impl TitleMenu {
             return Ok(TitleEvent::Idle);
         }
 
-        if pressed & (buttons::UP | buttons::DOWN) != 0 {
+        let previous = pressed & (buttons::UP | buttons::LEFT) != 0;
+        let next = pressed & (buttons::DOWN | buttons::RIGHT) != 0;
+        if previous || next {
             // Moving the cursor abandons a listed slot: the next confirm lists
             // again from the save store.
             self.pending_load = None;
         }
-        if pressed & buttons::UP != 0 {
+        if previous {
             self.cursor = (self.cursor + MENU.len() - 1) % MENU.len();
         }
-        if pressed & buttons::DOWN != 0 {
+        if next {
             self.cursor = (self.cursor + 1) % MENU.len();
         }
-        if pressed & (buttons::UP | buttons::DOWN) != 0 {
+        if previous || next {
             self.play_title_se(client, host, TITLE_MOVE_SE)?;
         }
         let mut event = TitleEvent::Idle;
@@ -474,7 +478,7 @@ impl TitleMenu {
                 MenuAction::Quit => event = TitleEvent::Quit,
             }
         }
-        if pressed & buttons::ESCAPE != 0 {
+        if pressed & (buttons::ESCAPE | buttons::CTRL) != 0 {
             self.play_title_se(client, host, TITLE_CANCEL_SE)?;
             self.cursor = 0;
             self.diagnostic = None;
