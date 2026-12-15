@@ -110,14 +110,19 @@ matched case-insensitively after `\` → `/` normalisation.
 ## Limits and remaining gaps
 
 * all 47 opcodes the retail scripts use dispatch with a mapped effect. The three
-  defined-but-unused opcodes `0x63`/`0x64`/`0x65` stay `Open`: their operand
-  layout is fixed and a script that reached one lands in `Machine::unmapped()`,
-  advances and is warned about once per opcode, with nothing invented. `0xe1`
-  (`_CTaskMoviePlay`) degrades: the movie task ends instantly, its name lands in
-  `Machine::degraded()` and the VM diagnostics, and the script continues,
-  because the frames are Indeo 5 and no shared decoder exists (SATD #1).
-  `0x70`/`0x71`/`0x77` act on the title menu's record table and fail by name
-  before that table exists. See `docs/native-api/aoi.md` and `SATD.md`.
+  defined-but-unused opcodes `0x63`/`0x64`/`0x65` are adjudicated `unreachable`
+  in `open-ledger.tsv`: their operand layout is fixed and a script that reached
+  one lands in `Machine::unmapped()`, advances and is warned about once per
+  opcode, with nothing invented. `0xe1` (`_CTaskMoviePlay`) is handled:
+  `native::MovieTask` opens the `<stem>.ogv` companion staged by `pc2android`
+  `transcode_aoi_iv50_movies` (or the operand's own spelling) through
+  `HostServices::media_reader`/`media_info`/`media_frame`/`media_request`,
+  publishes the cutscene full screen until `Ended`/`Stopped` or skip input, and
+  fails by name on a missing file or a decoder `Failed`; a raw Indeo 5 AVI that
+  bypasses packaging is refused by name in the shared AVI reader (SATD retired
+  03.5). `0x70`/`0x71`/`0x77` act on the title menu's record table and fail by
+  name before that table exists. `open-ledger.tsv` is the crate's single
+  terminal-adjudication ledger; see `docs/native-api/aoi.md` and `SATD.md`.
 * `0x52 <file> <slot> <unread> <effect>` creates the sprite and publishes it at
   `x_table[slot] - width` (the nine dwords at `0x406009`); all 2,717 retail
   occurrences are that shape. `0x53 <slot> <effect>` is the same `0x405fec`
@@ -152,12 +157,14 @@ matched case-insensitively after `\` → `/` normalisation.
   documented bottom-strip model, and a confirmation continues at the `0x31`
   instruction's follower. The `0x81` OfficeTarget sprite rectangle is a model
   too.
-* `tools/native_api_inventory.py` has no `aoi` profile, so the dispatch tables in
-  `docs/native-api/aoi.md` are maintained by hand and cross-checked by
-  `tests/adapter.rs`. The generator itself fails on the upstream baseline
-  (`CMVS no-effect routes disagree with the recorded x64 dispatcher`), so its
-  `--check` is not a usable gate and the `docs/native-api/README.md` index row is
-  kept in sync by hand.
+* `tools/native_api_inventory.py` carries an `aoi` profile (`TITLES["aoi"]` and
+  `_aoi_catalogue`), so the dispatch projection at the end of
+  `docs/native-api/aoi.md` is generated from `src/syscalls.rs`/`src/vm.rs`
+  (`python3 tools/native_api_inventory.py --engine aoi --check` is clean) while
+  the hand-maintained tables above the marker stay cross-checked by
+  `tests/adapter.rs`. The repo-wide `--check` still hits the upstream CMVS
+  baseline, so the `docs/native-api/README.md` index row is kept in sync by
+  hand.
 
 ## Platform matrix
 
