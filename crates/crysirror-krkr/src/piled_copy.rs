@@ -75,18 +75,6 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
     }
     checked_layer(rt, destination)?;
     checked_layer(rt, source)?;
-    // An opaque (ltOpaque) source's stored alpha is not displayed by krkrz.
-    // The shared subtree copy composes straight alpha instead; where the
-    // source subtree leaves alpha below 255 the copy shows what lies beneath
-    // rather than the stored RGB. Logged so the deviation stays visible.
-    if !raw_image && rt.host().layer(source)?.kind == 1 {
-        let diag = profile_diagnostic(rt, source);
-        rt.host_mut().push_log(format!(
-            "Layer.piledCopy: opaque source composed with straight alpha (stored-RGB display of ltOpaque not mapped); {}",
-            diag
-        ));
-    }
-    let mut unproven_opaque_child = false;
     let profile = if raw_image {
         if rt.host().motion.has_frame(source.0) {
             Err(unsupported(
@@ -97,13 +85,7 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
             Ok(())
         }
     } else {
-        validate_visible_profile(
-            rt,
-            source,
-            true,
-            &mut BTreeSet::new(),
-            &mut unproven_opaque_child,
-        )
+        validate_visible_profile(rt, source, true, &mut BTreeSet::new())
     };
     profile.map_err(|error| {
         TjsError::runtime(format!(
@@ -112,13 +94,6 @@ pub(crate) fn copy(rt: &mut Rt, this: Option<ObjectHandle>, args: Vec<Variant>) 
             profile_diagnostic(rt, destination)
         ))
     })?;
-    if unproven_opaque_child && rt.host().layer(source)?.kind != 1 {
-        let diag = profile_diagnostic(rt, source);
-        rt.host_mut().push_log(format!(
-            "Layer.piledCopy: opaque child composed with straight alpha (stored-RGB display of ltOpaque not mapped); {}",
-            diag
-        ));
-    }
     if !rt.host().transitions.0.is_empty() {
         rt.host_mut().push_log(
             "Layer.piledCopy during an active transition: a transition inside the copied tree is captured at its nearest endpoint, not blended".into(),
@@ -246,25 +221,11 @@ fn before_completion(rt: &mut Rt, h: ObjectHandle, visited: &mut BTreeSet<usize>
     }
     Ok(())
 }
-fn is_proven_opaque(layer: &LayerState) -> bool {
-    layer.full_alpha == Some(255)
-        && layer.image_left <= 0
-        && layer.image_top <= 0
-        && layer
-            .image_left
-            .checked_add(layer.image_width)
-            .is_some_and(|r| r >= layer.width)
-        && layer
-            .image_top
-            .checked_add(layer.image_height)
-            .is_some_and(|b| b >= layer.height)
-}
 fn validate_visible_profile(
     rt: &Rt,
     h: ObjectHandle,
     root: bool,
     visited: &mut BTreeSet<usize>,
-    unproven_opaque_child: &mut bool,
 ) -> Result<()> {
     if !visited.insert(h.0) {
         return Err(TjsError::runtime("piledCopy layer cycle"));
@@ -286,29 +247,24 @@ fn validate_visible_profile(
         // loadImages/convertType/AlphaMovie; the shared source-over operation
         // therefore represents both native display types without a second
         // compositor or reinterpreting straight RGB as additive RGB.
-        2 | 12 => {}
-        1 if root => {}
-        1 => {
-            if !is_proven_opaque(layer) {
-                *unproven_opaque_child = true;
-            }
-        }
+        // ltOpaque composites through the stored-byte opaque kernel set on
+        // its presentation root, so its stored RGB reaches the copy like the
+        // rest of the frame.
+        2 | 12 | 1 => {}
         0 if !root && (layer.blank || !layer.has_image) => {}
         _ => {
             return Err(unsupported(
-                &format!("Layer.piledCopy source type={kind}"),
+                &format!(
+                    "Layer.piledCopy source type={kind} slot={} profile={}",
+                    h.0,
+                    profile_diagnostic(rt, h)
+                ),
                 "normal-alpha or proven opaque source content",
             ));
         }
     }
     for child in &layer.children {
-        validate_visible_profile(
-            rt,
-            ObjectHandle(*child),
-            false,
-            visited,
-            unproven_opaque_child,
-        )?;
+        validate_visible_profile(rt, ObjectHandle(*child), false, visited)?;
     }
     Ok(())
 }

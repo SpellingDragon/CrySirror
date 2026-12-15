@@ -298,7 +298,7 @@ pub(crate) fn glitch_transition(rt: &mut Rt, name: &str, options: ObjectHandle, 
         let color = if nofade {
             0x80_8080
         } else {
-            option(rt, options, "color")?.map_or(Ok(0), |v| v.to_integer())? as u32 & 0xFF_FFFF
+            crate::constants::actual_color(option(rt, options, "color")?.map_or(Ok(0), |v| v.to_integer())? as u32) & 0xFF_FFFF
         };
         let color = (color != 0x80_8080).then(|| [(color >> 16) as u8, (color >> 8) as u8, color as u8]);
         // FadeGlitch reads the transition source when fading in; the native

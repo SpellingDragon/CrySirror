@@ -21,12 +21,29 @@ and archive-backed audio/video. Image decoding and media preparation run on the
 shared engine workers. Native collision tracks become UI hit rectangles, and
 named button motions respond to engine-owned interaction state.
 
+ABMP playback keeps the native retained-scene rule: a kind-zero key requests no
+strip update, so the last drawn strips and their collision quads persist until
+a later key updates them. Sampling steps back to the instant before a zero-kind
+key instead of dropping the draw, which keeps one-shot intro animations (menu
+and choice buttons) visible after their timeline ends. The retained instant is
+derived from the timeline itself, so restored saves agree without extra save
+state.
+
 The interpreter retains native variables, arrays, expressions, include scope,
 branches, loops, calls and waits. Reader replacement and ET/NT commands execute
 inside the same VM. Formatted messages use shared cell layout, font resources,
 positioned glyphs and engine reveal clocks. Native `*MesSurface` bindings place
 those glyphs within the original ABMP animation hierarchy. Ruby, width conversion,
 line-breaking rules and formatted numbers use the shared text crate.
+
+Frame identity follows the native reader/code split: `reader_path` is the
+script reader (`SelfFileName`, `SelfFilepath`), `path` is the module whose code
+currently executes (resource search under 6CC2FC). Imported library code keeps
+the invoking reader; inline branch story files and generated ET/NT modules
+record their reader when entered. Both values are stored on the frame and read
+from the current frame, never reconstructed by walking the call stack — a
+stale outer reader makes `FilejumpName` select the wrong `<file>_end` label and
+re-enters the branch script indefinitely.
 
 `Layers.setParent` preserves an owned node's paint and clocks while changing its
 parent. `Layers.advanceTime` advances one client's automatic layer motion, text
@@ -107,7 +124,10 @@ asked for it: an image slot stays empty, a voice or sound is skipped, a video
 object ends without a picture, a text file loads as an empty list and a
 picture-glyph sheet falls back to plain text. Each distinct gap is logged once
 and listed under `unavailable_capabilities` in the VM diagnostics; it is not a
-VM-step error and does not end the story. `cfg` reads without a host
+VM-step error and does not end the story. A bundle-backed button that stays
+visible for over a second without collision geometry is reported the same way
+as `button/<asset>`; pending hit-mask jobs, asset-less buttons and buttons
+parked outside the canvas are not losses and are not reported. `cfg` reads without a host
 counterpart answer 0 with the same reporting, so a settings query this build
 has not seen cannot abort a run; unknown cfg *commands* and unknown script
 methods remain visible errors. The shared Media service follows the same rule:

@@ -309,7 +309,7 @@ fn install_appearance(rt: &mut Rt, h: ObjectHandle) {
                 if object_arg(&a[0]).is_some() {
                     return Err(unsupported("GDI brush object", "solid ARGB brush"));
                 }
-                let c = a[0].to_integer()? as u32;
+                let c = crate::constants::actual_color(a[0].to_integer()? as u32);
                 let offset = [arg(&a, 1)?, arg(&a, 2)?];
                 vector::translation(offset[0], offset[1]).map_err(err)?;
                 let b = rt
@@ -506,7 +506,7 @@ pub fn install(rt: &mut Rt) {
         if !l.has_image {
             return Err(err("not drawable layer type"));
         }
-        let c = a[0].to_integer()? as u32;
+        let c = crate::constants::actual_color(a[0].to_integer()? as u32);
         let color = [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8];
         rt.host_mut()
             .canvas_op(serde_json::json!({"op":"clear","id":l.slot,"color":color}));

@@ -109,6 +109,19 @@ and [NFS launch options](docs/DESKTOP_API.md#games-on-an-nfs-export).
 
 [Documentation](docs/README.md) · [Architecture](docs/ARCHITECTURE.md) · [Roadmap](docs/adr/0041-engine-capability-roadmap.md)
 
+## Main dependencies
+
+CrySirror builds on these open-source projects:
+
+- [wgpu](https://wgpu.rs) and [winit](https://github.com/rust-windowing/winit) — cross-platform GPU rendering and window/event integration.
+- [symphonia](https://github.com/pdeljanov/symphonia) — pure-Rust audio decoding (MPL-2.0).
+- [kira](https://github.com/tesselode/kira) and [cpal](https://github.com/RustAudio/cpal) — audio mixing and device output.
+- [encoding_rs](https://github.com/hsivonen/encoding_rs) — legacy CJK text decoding.
+- [serde](https://serde.rs), [anyhow](https://github.com/dtolnay/anyhow), [log](https://github.com/rust-lang/log), [chrono](https://github.com/chronotope/chrono), [flate2](https://github.com/rust-lang/flate2), [sha2](https://github.com/RustCrypto/hashes) — general infrastructure.
+- `smb` and `nfs` crates — SMB/NFS share access for network game sources.
+
+Licence texts ship with the crate metadata and the notices beside each component.
+
 ## License
 
 CrySirror-authored code uses MPL-2.0. Adopted and third-party components retain

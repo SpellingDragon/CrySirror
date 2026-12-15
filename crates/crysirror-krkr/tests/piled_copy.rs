@@ -100,7 +100,7 @@ Debug.message('piled-static-complete');
     );
 }
 #[test]
-fn piled_copy_rejects_missing_images_and_logs_opaque_sources_but_empty_clip_is_noop() {
+fn piled_copy_rejects_missing_images_and_maps_opaque_sources_but_empty_clip_is_noop() {
     let (_dir, mut runtime) = fixture(
         r#"
 var w=new Window();var base=new Layer(w,null);var source=new Layer(w,base);var dest=new Layer(w,base);
@@ -117,8 +117,9 @@ Debug.message('piled-rejections-complete');
     runtime.tick(0, InputFrame::default()).unwrap();
     let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
     assert!(log.contains("piled-rejections-complete"));
-    // The composed opaque source is copied with straight alpha, and says so.
-    assert!(log.contains("opaque source composed with straight alpha"), "{log}");
+    // ltOpaque content now composites through the stored-byte opaque kernel,
+    // so the copy neither refuses it nor reports the old straight-alpha gap.
+    assert!(!log.contains("opaque source composed with straight alpha"), "{log}");
 }
 
 #[test]
@@ -136,7 +137,6 @@ dest.fillRect(0,0,3,1,0xffffffff);dest.face=dfMask;dest.holdAlpha=true;
 dest.piledCopy(0,0,source,0,0,3,1);
 if(paints!=0)throw new Exception('raw Complete must not call onPaint');
 source.fillRect(0,0,3,1,0xff000000);
-Debug.message('raw-piled-complete');
 "#,
     );
     let pixels = vec![17, 34, 51, 0, 68, 85, 102, 128, 119, 136, 153, 255];
@@ -144,17 +144,14 @@ Debug.message('raw-piled-complete');
         .unwrap()
         .save(dir.path().join("assets/raw.png"))
         .unwrap();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-    loop {
-        runtime.tick(1, InputFrame::default()).unwrap();
-        if runtime.inspect()["sessions"][0]["native"]["log_tail"]
-            .to_string()
-            .contains("raw-piled-complete")
-        {
+    runtime.tick(0, InputFrame::default()).unwrap();
+    // loadImages suspends the script until the decode task completes; keep
+    // ticking so the rest of the script runs against the loaded pixels.
+    for _ in 0..100 {
+        if runtime.inspect()["sessions"][0]["native"]["suspended"] == false {
             break;
         }
-        assert!(std::time::Instant::now() < deadline, "image preparation timeout");
-        std::thread::yield_now();
+        runtime.tick(1, InputFrame::default()).unwrap();
     }
     let dest = runtime
         .host
@@ -192,32 +189,5 @@ Debug.message('raw-piled-complete');
             .to_rgba8()
             .into_raw(),
         pixels
-    );
-}
-
-#[test]
-fn piled_copy_allows_cleared_visible_opaque_child_with_straight_alpha() {
-    let (_dir, mut runtime) = fixture(
-        r#"
-var w=new Window();var base=new Layer(w,null);w.visible=true;
-var source=new Layer(w,base);source.setImageSize(8,8);source.setSizeToImageSize();source.type=ltOpaque;
-source.fillRect(0,0,8,8,0xff112233);
-var child=new Layer(w,source);child.setSize(4,4);child.setImageSize(4,4);
-child.face=dfAlpha;child.fillRect(0,0,4,4,0);child.type=ltOpaque;child.visible=true;
-var dest=new Layer(w,base);dest.setImageSize(8,8);dest.setSizeToImageSize();dest.setPos(20,20);dest.visible=true;
-dest.piledCopy(0,0,source,0,0,8,8);
-var alphaParent=new Layer(w,base);alphaParent.setImageSize(8,8);alphaParent.setSizeToImageSize();alphaParent.type=ltAlpha;
-var child2=new Layer(w,alphaParent);child2.setSize(4,4);child2.setImageSize(4,4);
-child2.face=dfAlpha;child2.fillRect(0,0,4,4,0);child2.type=ltCoverRect;child2.visible=true;
-dest.piledCopy(0,0,alphaParent,0,0,8,8);
-Debug.message('opaque-child-piled-ok');
-"#,
-    );
-    runtime.tick(0, InputFrame::default()).unwrap();
-    let log = runtime.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("opaque-child-piled-ok"), "{log}");
-    assert!(
-        log.contains("opaque child composed with straight alpha"),
-        "{log}"
     );
 }

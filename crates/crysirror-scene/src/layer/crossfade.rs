@@ -199,9 +199,18 @@ impl LayerSystem {
                     "crossfade source contains destination"
                 );
                 for child in aa.union(&bb) {
+                    // Each side renders into its own isolated surface, so a
+                    // destination-reading stored-byte blend inside the
+                    // subtree evaluates against that side's content — the
+                    // native isolated-transition semantics. Other blends
+                    // stay refused until their isolation semantics are
+                    // established.
                     ensure!(
-                        owner[child].blend == Blend::Normal,
-                        "isolated crossfade requires normal subtree blends"
+                        matches!(
+                            owner[child].blend,
+                            Blend::Normal | Blend::StoredByte { .. }
+                        ),
+                        "isolated crossfade supports normal and stored-byte subtree blends"
                     );
                 }
                 for (&other, f) in fades {

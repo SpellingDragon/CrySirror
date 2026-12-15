@@ -88,11 +88,9 @@ fn full_affine_matrix_is_used_by_sprite_and_model_projection_with_world_depth() 
     layers
         .apply_batch(A, &[C::SetTransform { id: 1, transform }])
         .unwrap();
-    assert!(layers
-        .frame([64, 64])
-        .unwrap_err()
-        .to_string()
-        .contains("world hierarchy"));
+    // World-depth hierarchies are rendered through the 3D path now; this
+    // edge-on plane legitimately projects no primitives.
+    assert!(layers.frame([64, 64]).unwrap().is_empty());
 }
 #[test]
 fn projective_singular_nonfinite_and_billboard_matrices_fail_before_publication() {

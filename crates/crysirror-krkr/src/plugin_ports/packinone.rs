@@ -1016,6 +1016,46 @@ pub(crate) fn image_end(bytes: &[u8]) -> Option<usize> {
     None
 }
 
+/// End of the BMP image inside a KAG save file. KAG writes `saveThumbnail`
+/// bookmarks as `<thumbnail>.bmp` followed by the bookmark struct at the
+/// stored offset, so decoding needs the pixel payload's true end. Handles
+/// uncompressed 1/4/8/24/32-bit data and `biSizeImage` payloads.
+pub(crate) fn bmp_end(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 54 || &bytes[..2] != b"BM" {
+        return None;
+    }
+    let word = |at: usize| -> Option<u32> {
+        bytes
+            .get(at..at + 4)?
+            .try_into()
+            .ok()
+            .map(u32::from_le_bytes)
+    };
+    let pixel_offset = word(10)? as usize;
+    let dib = word(14)? as usize;
+    if dib < 40 || 14 + dib > bytes.len() {
+        return None;
+    }
+    let width = word(18)? as i32;
+    let height = word(22)? as i32;
+    let bits = u16::from_le_bytes(bytes.get(28..30)?.try_into().ok()?) as u64;
+    let compression = word(30)?;
+    let size_image = word(34)? as usize;
+    if !(1..=32).contains(&bits) || width <= 0 || height == 0 {
+        return None;
+    }
+    let image_size = if compression != 0 && size_image > 0 {
+        size_image
+    } else if compression == 0 {
+        let row = ((width as u64 * bits).div_ceil(32)) * 4;
+        (row * (height as i64).unsigned_abs()) as usize
+    } else {
+        return None;
+    };
+    let end = pixel_offset.checked_add(image_size)?;
+    (end <= bytes.len()).then_some(end)
+}
+
 /// Walks JPEG markers to the EOI that ends the image. Entropy-coded data is
 /// skipped with its stuffing (`FF 00`) and restart markers respected.
 fn walk_jpeg(bytes: &[u8], mut segment: impl FnMut(usize, u8, &[u8]) -> Option<()>) -> Option<usize> {
@@ -1174,6 +1214,36 @@ fn data_pack_blocks_can_reference_the_previous_block() {
     framed.extend_from_slice(&(second.len() as u16).to_le_bytes());
     framed.extend_from_slice(&second);
     assert_eq!(datapack_lz4_deframe(&framed).unwrap(), [history.as_slice(), next].concat());
+}
+
+#[cfg(test)]
+mod bmp_save_tests {
+    use super::bmp_end;
+
+    fn bmp(width: u32, height: i32, bits: u16, pixel_offset: u32, pixels: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; pixel_offset as usize];
+        bytes[0..2].copy_from_slice(b"BM");
+        bytes[10..14].copy_from_slice(&pixel_offset.to_le_bytes());
+        bytes[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bytes[18..22].copy_from_slice(&(width as i32).to_le_bytes());
+        bytes[22..26].copy_from_slice(&height.to_le_bytes());
+        bytes[28..30].copy_from_slice(&bits.to_le_bytes());
+        bytes.extend(std::iter::repeat(0x5A).take(pixels));
+        bytes
+    }
+
+    #[test]
+    fn bmp_end_stops_before_the_appended_bookmark() {
+        let mut data = bmp(2, 2, 24, 54, 16);
+        let image = data.len();
+        data.extend_from_slice(b"TJS/4s0\0bookmark");
+        assert_eq!(bmp_end(&data), Some(image));
+
+        let palette = bmp(1, 1, 8, 54 + 1024, 4);
+        assert_eq!(bmp_end(&palette), Some(54 + 1024 + 4));
+
+        assert_eq!(bmp_end(b"\xFF\xD8\xFF\xD9"), None);
+    }
 }
 
 #[cfg(test)]

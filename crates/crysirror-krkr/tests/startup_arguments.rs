@@ -42,6 +42,8 @@ fn player_arguments_override_embedded_defaults_before_startup() {
     let info = rt.inspect();
     let log = info["sessions"][0]["native"]["log_tail"].to_string();
     assert!(log.contains("native startup arguments passed"), "{log}");
+    // The template-less open answers 0, but it is not silent: the answer is
+    // reported once so unmapped dialogs stay visible.
     assert!(
         log.contains("WIN32Dialog.open: no installed template"),
         "{log}"

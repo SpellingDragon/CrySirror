@@ -441,9 +441,16 @@ impl KrkrHost {
                     "rect":op["rect"],"position":op["position"],"clip":op.get("clip").cloned().unwrap_or(Value::Null)});
             }
         }
+        //Every pixel-writing op invalidates the layer's immutable CPU
+        //declaration; leaving a stale `image_source` (a setImageSize fill,
+        //for instance) would make layer reads and bookmark captures return
+        //the pre-op image.
         if matches!(
             op["op"].as_str(),
-            Some("clear" | "set" | "draw" | "copy" | "create")
+            Some(
+                "clear" | "set" | "draw" | "copy" | "create" | "fill" | "fade"
+                    | "transform_copy" | "copy_subtree"
+            )
         ) {
             if let Some(id) = op
                 .get("destination")
@@ -952,6 +959,14 @@ impl KrkrHost {
                 })
             };
             containers.push(json!({"op":"put","layer":spec}));
+            // ltOpaque shows stored RGB without its source alpha. The
+            // presentation root composites with the stored-byte opaque
+            // kernel; a root created by this sync's present is blended from
+            // the next sync on, and presentation rebuilds keep the blend.
+            if l.kind == 1 && present.is_none() && l.presented.is_some() {
+                containers.push(json!({"op":"set_blend","id":l.presentation(),
+                    "blend":{"stored_byte":{"mode":"opaque_scalar256","force_source_opaque":false,"force_output_opaque":true}}}));
+            }
             if let Some(p) = present {
                 presentations.push(p);
             }

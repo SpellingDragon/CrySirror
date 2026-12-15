@@ -31,8 +31,13 @@ fn appended_subtrees_keep_root_transform_group_alpha_and_painter_order() {
         )
         .unwrap();
     let surface = engine.canvases.surface(owner, 3).unwrap();
-    assert_eq!(surface.nodes.len(), 2);
-    let CanvasNode::Draw { layer: first } = &surface.nodes[0] else {
+    // Creation leaves the opaque base fill; the two appended subtrees follow.
+    assert_eq!(surface.nodes.len(), 3);
+    let CanvasNode::Draw { layer: base } = &surface.nodes[0] else {
+        panic!("expected the base fill")
+    };
+    assert_eq!(base.rect, [0., 0., 64., 64.]);
+    let CanvasNode::Draw { layer: first } = &surface.nodes[1] else {
         panic!("expected first retained draw")
     };
     assert_eq!(first.rect, roots[0].rect);
@@ -44,7 +49,7 @@ fn appended_subtrees_keep_root_transform_group_alpha_and_painter_order() {
     assert_eq!(layers[0].rect, [0., 0., 20., 10.]);
     assert_eq!(layers[0].opacity, 255);
     assert_eq!(serde_json::to_value(&layers[0].paint).unwrap(),serde_json::to_value(&roots[0].paint).unwrap());
-    let CanvasNode::Draw { layer: second } = &surface.nodes[1] else {
+    let CanvasNode::Draw { layer: second } = &surface.nodes[2] else {
         panic!("expected second retained draw")
     };
     assert_eq!(second.rect, roots[1].rect);

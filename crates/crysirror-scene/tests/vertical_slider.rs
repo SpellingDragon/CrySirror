@@ -56,8 +56,7 @@ fn vertical_capture_tracks_y_and_preserves_focus_and_other_clients() {
         [240, 160],
     )
     .unwrap();
-    ui.apply_batch(ClientId(1), &[UiCommand::Focus { id: 1 }])
-        .unwrap();
+    // Activation already gave this slider focus; arrows step the value.
     ui.tick(
         InputFrame {
             pointer_x: -1,
@@ -99,8 +98,20 @@ fn buttons_navigate_sequentially_in_both_directions() {
         })
         .collect::<Vec<_>>();
     ui.install(ClientId(1), &widgets).unwrap();
-    ui.apply_batch(ClientId(1), &[UiCommand::Focus { id: 1 }])
+    // A click focuses the first button; arrows navigate from there.
+    for pressed in [true, false] {
+        ui.tick(
+            InputFrame {
+                pointer_x: 35,
+                pointer_y: 10,
+                buttons_down: if pressed { buttons::MOUSE_LEFT } else { 0 },
+                buttons_pressed: if pressed { buttons::MOUSE_LEFT } else { 0 },
+                ..Default::default()
+            },
+            [200, 100],
+        )
         .unwrap();
+    }
     for (key, expected) in [
         (buttons::LEFT, 3),
         (buttons::UP, 2),

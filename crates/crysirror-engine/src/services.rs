@@ -67,6 +67,7 @@ pub const COMMAND_API: &[(&str, &str, &str)] = &[
     ("layer", "set_clock_paused", "Layers.setClockPaused"),
     ("layer", "complete_reveal", "Layers.completeReveal"),
     ("layer", "set_opacity", "Layers.setOpacity"),
+    ("layer", "set_blend", "Layers.setBlend"),
     ("layer", "set_order", "Layers.setOrder"),
     ("layer", "set_depth", "Layers.setDepth"),
     ("layer", "set_solid_color", "Layers.setSolidColor"),
@@ -231,6 +232,7 @@ fn layers_info() -> &'static ClassInfo {
             m("revealStatus", vec![("id", T::Int)], T::Optional(Box::new(T::Map)), "Engine-owned glyph reveal {visible,total,complete}, or null for an absent/non-glyph layer."),
             m("completeReveal", vec![("id", T::Int)], T::Void, "Show the complete positioned text run without a VM-private reveal clock."),
             m("setOpacity", vec![("id", T::Int), ("opacity", T::Int)], T::Void, "Inherited opacity 0..255."),
+            m("setBlend", vec![("id", T::Int), ("blend", T::Map)], T::Void, "Change this layer's own composite blend without replacing paint; presentation roots keep it across rebuilds."),
             m("setSolidColor",vec![("id",T::Int),("rgba",T::List(Box::new(T::Int)))],T::Void,"Change existing Solid paint RGBA bytes while preserving unrelated motion, transform, opacity, order and clip. Other paint kinds fail."),
             m("setDepth",vec![("id",T::Int),("depth",T::Optional(Box::new(T::Number)))],T::Void,"Opt this subtree into stable floating-depth painter order within its major bucket. Equal depths preserve the last committed frame order; ordinary layers draw before depth scopes. Null restores ordinary order. This does not change geometric position."),
             m("setOrder", vec![("id", T::Int), ("order", T::List(Box::new(T::Int)))], T::Void, "Explicit [major, minor] draw order."),
@@ -365,6 +367,10 @@ impl Class for LayersClass {
             "setOpacity" => LayerCommand::SetOpacity {
                 id: id(args)?,
                 opacity: u8::try_from(arg(args, 1, "opacity")?.as_i64()?)?,
+            },
+            "setBlend" => LayerCommand::SetBlend {
+                id: id(args)?,
+                blend: json(arg(args, 1, "blend")?, "blend")?,
             },
             "setOrder" => LayerCommand::SetOrder {
                 id: id(args)?,

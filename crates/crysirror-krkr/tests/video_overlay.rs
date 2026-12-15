@@ -61,21 +61,24 @@ v.stop();
 }
 
 #[test]
-fn prepare_without_open_video_is_noop_like_native_krkr() {
+fn prepare_without_open_reports_the_period_and_continues() {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("assets")).unwrap();
     std::fs::write(
         d.path().join("assets/startup.tjs"),
         r#"
+class V extends VideoOverlay {
+    function V(w) { super.VideoOverlay(w); }
+    function onPeriod(t) { Debug.message("period " + t); }
+}
 var w = new Window();
-var v = new VideoOverlay(w);
-try { v.open("missing_op.mpg"); } catch(e) {}
+var v = new V(w);
 v.prepare();
-Debug.message("prepare_noop_ok " + v.status);
+Debug.message("after prepare");
 "#,
     )
     .unwrap();
-    let p = serde_json::from_value(json!({"schema":2,"name":"video-noop","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-video-noop","config":{"canvas":[32,32]}}]})).unwrap();
+    let p = serde_json::from_value(json!({"schema":2,"name":"video","content_revision":"1","canvas":[32,32],"assets":"assets","clients":[{"name":"native","adapter":"krkr","game":"synthetic-video","config":{"canvas":[32,32]}}]})).unwrap();
     let path = d.path().join("project.json");
     std::fs::write(&path, serde_json::to_vec(&p).unwrap()).unwrap();
     let mut a = AdapterRegistry::default();
@@ -86,5 +89,6 @@ Debug.message("prepare_noop_ok " + v.status);
         assert!(result.is_ok(), "{result:?}");
     }
     let log = r.inspect()["sessions"][0]["native"]["log_tail"].to_string();
-    assert!(log.contains("prepare_noop_ok unload"), "unexpected log: {log}");
+    assert!(log.contains("period 2"), "missing perPrepare period: {log}");
+    assert!(log.contains("after prepare"), "scenario did not continue: {log}");
 }

@@ -24,6 +24,16 @@ impl HostContext {
     /// Reader waits only; capture/fade state names device canvases and is
     /// not part of a reader save.
     pub(super) fn to_saved(&self) -> super::save_state::SavedHost {
+        log::info!(
+            target: "crysirror_qlie::save",
+            "qlie-save-host wait={} stop_poll={} frame_event={}",
+            serde_json::to_string(&self.wait).unwrap_or_default(),
+            self.stop_poll
+                .as_ref()
+                .map(|(depth, stop)| format!("{depth}:{}", stop.label))
+                .unwrap_or_default(),
+            self.frame_event.is_some()
+        );
         super::save_state::SavedHost::new(
             self.wait.clone(),
             self.stop_poll.clone(),
@@ -262,6 +272,7 @@ impl QlieVm {
             // system action. The opening Escape cannot also cancel its new UI.
             self.input.buttons_pressed = 0;
             self.consume_key_edges();
+            self.clear_pending_clicks();
             self.last_frame_event = Some(h.now_ms());
             return Ok(());
         }
@@ -393,7 +404,10 @@ impl QlieVm {
                 Some(Wait::Stop(s)) => s.deadline = s.deadline.map(|t| t.saturating_add(delta)),
                 Some(Wait::Time { deadline, .. }) => *deadline = deadline.saturating_add(delta),
                 Some(Wait::Button { deadline }) => *deadline = deadline.map(|t| t.saturating_add(delta)),
-                Some(Wait::Sound { .. } | Wait::Message | Wait::Wave { .. }) | None => {}
+                Some(
+                    Wait::Sound { .. } | Wait::Message | Wait::MessageHeld | Wait::Wave { .. },
+                )
+                | None => {}
             }
         }
         shift_wait(&mut saved.wait, delta);

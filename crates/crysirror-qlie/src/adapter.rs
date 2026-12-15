@@ -170,6 +170,8 @@ enum Wait {
     Sound { channel: i32, until: i32, label: String },
     /// msg: any message of this thread still revealing.
     Message,
+    /// msg after the reveal finished: held until the advance click.
+    MessageHeld,
     /// btn[,ms].
     Button { deadline: Option<u64> },
     /// wav,channel.
@@ -473,6 +475,14 @@ impl QlieVm {
             self.system_input_active = false;
             self.game_pause_ms = None;
             self.paused_random = None;
+        }
+    }
+    /// A button click receipt belongs to the input episode that produced it.
+    /// Native input resets clear it (5C765C); a later stop wait must not
+    /// consume a click that already advanced a message or opened a menu.
+    pub(super) fn clear_pending_clicks(&mut self) {
+        for o in self.objects.values_mut() {
+            o.properties.remove("input/pending_click");
         }
     }
     fn pending_system_button(&self) -> bool {
@@ -943,6 +953,7 @@ impl QlieVm {
                 wait @ (Wait::Time { .. }
                 | Wait::Sound { .. }
                 | Wait::Message
+                | Wait::MessageHeld
                 | Wait::Button { .. }
                 | Wait::Wave { .. }) => {
                     if let Some(wait) = self.poll_native_wait(h, m, wait, pressed)? {
@@ -1084,12 +1095,17 @@ impl QlieVm {
                     .map(|v| m.eval(v)?.integer())
                     .transpose()?
                     .unwrap_or(0);
+                log::info!(
+                    target: "crysirror_qlie::select",
+                    "qlie-stop-enter label={label} duration={duration}"
+                );
                 m.thread_globals_mut()
                     .insert("resultstopint".into(), Value::Int(0));
                 self.wait = Some(Wait::Stop(StopWait {
                     label,
                     deadline: (duration > 0).then(|| h.now_ms().saturating_add(duration as u64)),
                 }));
+                self.clear_pending_clicks();
             }
             "play" => {
                 m.thread_globals_mut()

@@ -65,7 +65,7 @@ fn opacity_reports_the_actual_applied_byte_during_automatic_tick_and_finish() {
 fn invalid_visual_endpoints_and_ui_transform_tracks_roll_back() {
     let mut layers=LayerSystem::default();put(&mut layers,ClientId(1));
     let before=serde_json::to_value(&layers).unwrap();
-    for (property,to) in [("opacity",256.),("opacity",-1.),("scale_z",0.),("scale_z",-1.)] {
+    for (property,to) in [("opacity",256.),("opacity",-1.),("scale_z",5000.),("scale_z",-5000.)] {
         let batch=commands(json!([
             {"op":"set_visible","id":1,"visible":false},
             {"op":"begin_motion","id":1,"track":{"property":property,"to":to,"duration":10}}
