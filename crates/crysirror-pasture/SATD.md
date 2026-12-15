@@ -56,3 +56,14 @@ Closed in `04.3`:
 | 2026-12-10 | 08.22 batch: the row flips to `Implemented` with the 263-key scheduler census, the reveal/confirm/tick line loop and the choice capture; the residual is this entry. | The three groups above and the two gate words. |
 | 2026-12-11 | 08.23: the record census (4,041 records over the 263 page keys, native inventory §16) closes the picture surface: the played pages carry kinds `0`/`1`/`6..=9`/`0x0a`/`0x0c`/`0x10`/`0x16`, no arm binds a picture, and the story frame is the black clear plus quads and text. `story::KIND_ARMS` carries every arm RVA and the page rebuild names it; the gated `pasture_story_scene_draws_no_picture_on_the_played_pages` test pins the census. | The command/effect arms and the five scene bodies. |
 | 2026-12-12 | 04.3: decoded all 263 `schedule::ROWS` bodies, implemented `0x36bd0` record kinds `2/3/4/0x0a/0x0b/0x0c/0x0d/0x11/0x14` and `open_scene` scene routing in `src/story.rs`, wired live `0xC4BDF58`/`0xC4BDF78` gating in `src/adapter.rs`, and retired the scripted-page command-bar bypass. | None (`SATD-pasture-dialogue-residual` closed). |
+
+## M2 open-ledger adjudication (2026-12-15)
+
+The 13 `Status::Open` rows of [`rules::BEHAVIOURS`](src/rules.rs) are
+source-level labels only; their terminal adjudication lives in
+[`open-ledger.tsv`](open-ledger.tsv) and is checked against `BEHAVIOURS` by
+[`tests/open_ledger.rs`](tests/open_ledger.rs). Nine rows are `host-substitute`
+(the six §4.1 platform rows plus `riff-wav-playback`, `wsprintf-text-draw`,
+`fixed-width-wrapping`) and four are `implemented` (`tad-header-tokeniser`,
+`tad-segment-upload`, `tad-load-sites`, `utf16-string-pool`). Every SATD entry
+above is resolved; no item is left as an unadjudicated `Open`.

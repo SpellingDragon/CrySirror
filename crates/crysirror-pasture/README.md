@@ -30,8 +30,14 @@ this crate's rules and tables remain one archive's.
 
 The porting inventory is [`rules::BEHAVIOURS`](src/rules.rs): one row per
 behaviour group of the reference's §4 tables, each with its first RVA and either
-an implementation or a named `Open` failure. A row that is not implemented fails
-with its name and RVA; nothing is skipped silently.
+an implementation or a named `Open` source failure. A row that is not
+implemented fails with its name and RVA; nothing is skipped silently. The 13
+`Status::Open` source rows are adjudicated to terminal categories with evidence
+in [`open-ledger.tsv`](open-ledger.tsv) (`host-substitute` for the six §4.1
+platform rows plus `riff-wav-playback`, `wsprintf-text-draw` and
+`fixed-width-wrapping`; `implemented` for the three `.tad` rows and
+`utf16-string-pool`), checked against `BEHAVIOURS` by
+[`tests/open_ledger.rs`](tests/open_ledger.rs).
 
 ## Entry
 
@@ -87,8 +93,12 @@ exported byte-for-byte. An original `save.dat` is imported by
 blob in the client Save namespace, never the installation. The spans the
 archive fixes are named in `save::SLOT_SPANS`/`save::RECORD_SPANS` (day at
 `+8`, 13 records at `+0x2f4`, onset/cooldown/trust words); every other span is
-carried verbatim and stays the named `Open` of [`SATD.md`](SATD.md). Mapping
-those bytes into the port's `GameState` is the residual scope.
+carried verbatim. `save::OriginalSaveDat::{decode_slot, encode_slot,
+restore_game_state, load_into_game_state, export_game_state}` maps the image to
+and from the port's `GameState` losslessly while preserving the three
+zero-reference reserved holes (`+0x014..+0x018`, `+0x038..+0x03C`,
+`+0x078..+0x088`); `SATD-pasture-save-import` is resolved and
+[`tests/save.rs`](tests/save.rs) pins the round trip.
 
 ## Encoding policy
 
@@ -151,11 +161,12 @@ those bytes into the port's `GameState` is the residual scope.
   frame layers), 8 (the track), 9 (the thumb) and `0xa`/`0xb` (the arrows);
   `map.tad` `0xb` (the corner icon); `ward.tad` 1 and 3 (the row icons);
   `item.tad` `8 + hover` (the action buttons) and `0xe`/`0xf` (the close
-  button). Still `Open` or deferred: the six per-row icon slots
-  (`pic\unit\<n>.tad` segment 0 at `828 + 25i` from the unmodelled record
-  words `0xc4bee78 + 0x30i`), the delete strip's hover texture coordinates
-  (`0x477760` against `0x4777b0`), and the two unnamed record fields (`+0`
-  `%d` at x 225 and `+0x18` `%d%%` at x 370, not interpreted).
+  button). Deferred art and record residuals without a behaviour row of their
+  own: the six per-row icon slots (`pic\unit\<n>.tad` segment 0 at `828 + 25i`
+  from the unmodelled record words `0xc4bee78 + 0x30i`), the delete strip's
+  hover texture coordinates (`0x477760` against `0x4777b0`), and the two
+  unnamed record fields (`+0` `%d` at x 225 and `+0x18` `%d%%` at x 370, not
+  interpreted).
 - The settings screen (`0x42ec50` update, `0x42f7a0` draw; `crate::settings`)
   edits the five `system.dat` words the body owns: the two-state radio word at
   slot 1 (`0xc4ceaa4`) and the three volume words at slots 2–4
@@ -242,23 +253,31 @@ those bytes into the port's `GameState` is the residual scope.
   `story::KIND_ARMS` (native inventory §16).
 - Choice groups (record kinds 6–9) are captured on the advance and wait
   (`0x3902e` stores the label pointers); the answer path — the hit loop and
-  the per-page action table (`0x387de`/`0x38c31`) — is the `choice-menus`
-  row and refuses by name.
-- `Open` rows, each failing by name and RVA: `choice-menus`,
-  `examination-flow` (recorded in [`SATD.md`](SATD.md)), and the per-record
-  update at `0x29480`. Inside `dialogue-sequencing` the residual is precise
-  and named: the 193 guarded/computed scheduler rows, the story body's
-  command state machine (`0x36bd0`) for kind 2/3/4/`0x0a`/`0x0b`/`0x0c`/
-  `0x0d`/`0x11`/`0x14` records, and the per-scene bodies
-  (`0x42c9f`/`0x10000a`/`0x1baa0`/`0xf1bd`/`0x421d5`), all in
-  [`SATD.md`](SATD.md#satd-pasture-dialogue-residual).
-  The imported `save.dat` keeps its unnamed spans as the named `Open` of
-  `SATD-pasture-save-import`; they are not mapped into `GameState`.
+  the per-page action table (`0x387de`/`0x38c31`, `story::CHOICE_PAGE_ARMS` /
+  `CHOICE_OTHER_ARMS`) — answers the hovered option through its measured arm
+  and refuses a page outside the recovered table by name (`choice-menus` is
+  `Implemented`).
+- Every `BEHAVIOURS` row carries a terminal disposition: the 14 implemented
+  rows include `choice-menus`, `examination-flow`, `dialogue-sequencing` and
+  `patient-records` (the `0x29480` per-record update is `patient::update` over
+  `PatientUpdateHook`), and the 13 `Status::Open` source rows are adjudicated
+  in [`open-ledger.tsv`](open-ledger.tsv). Inside `dialogue-sequencing` the
+  residual closed in 04.3 (2026-12-12): all 263 `schedule::ROWS` are decoded
+  with `open: None`, the story body (`0x36bd0`) executes record kinds
+  2/3/4/`0x0a`/`0x0b`/`0x0c`/`0x0d`/`0x11`/`0x14`, and the five scene bodies
+  (`0x42c9f`/`0x10000a`/`0x1baa0`/`0xf1bd`/`0x421d5`) route through
+  `resolve_scene`/`open_scene`; record kinds and page bases outside the decoded
+  tables still fail by name with their RVA ([`SATD.md`](SATD.md)).
+  The imported `save.dat` maps losslessly through `save::OriginalSaveDat`
+  into `GameState` (`SATD-pasture-save-import`, resolved 2026-12-12) and its
+  unnamed spans stay byte-preserved.
 - The day path (`0x27b17`) and its guarded autosave are exposed as
   `PastureVm::begin_day`; its native caller sits inside the unrecovered screen
   flow, so the port does not invent a timer or an input binding for it.
 - The HUD box (origin, 24 px face, wrap width) is a declared port decision: the
-  native window layout is the `fixed-width-wrapping` row and is not measured.
+  native window layout is the `fixed-width-wrapping` row and is not measured;
+  wrapping uses the shared simple text layout and the row is adjudicated
+  `host-substitute` in [`open-ledger.tsv`](open-ledger.tsv).
 - Delivery bridge (port decision, 08.16; re-scoped 08.22): the native
   command bar only draws while its gate word is 1 and the script state is 0
   (`0xc4bdf78 == 1`, `0x42e230`; `0xc4bdf58 == 0`, `0x42e23d`/`0x42e244`).
