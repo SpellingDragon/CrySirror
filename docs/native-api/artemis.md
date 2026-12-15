@@ -4,13 +4,20 @@
 
 Mode: `adopt`.
 
-Hand-maintained reference. There is no generated dispatch section here: the
-tables record a static probe of one installed title plus the contract the
-adapter enforces per name. An `Open` row is a contract that fails visibly, not
-a behaviour claim; executed behaviour evidence lives in
-`docs/validation/artemis.md`. The crate directory name `crysirror-artemis`
-follows the pack format; the engine itself is Artemis (see below), and a crate
-rename is proposed separately.
+Hand-maintained reference: the body below records a static probe of one
+installed title plus the contract the adapter enforces per name. A generated
+projection of `crates/crysirror-artemis/src/host_map.rs` (from
+`tools/native_api_inventory.py --engine artemis`) is appended at the end of
+this file, starting at the dispatch-tables marker. An
+`Open` row is a source-level contract that fails visibly, not a behaviour
+claim; executed behaviour evidence lives in `docs/validation/artemis.md`.
+Every non-handled row and every `SATD-artemis-*` section is adjudicated to one
+of the five M2 terminal categories (`implemented`, `unsupported`,
+`host-substitute`, `unreachable`, `preprocess-substitute`; see
+`docs/native-api/open-adjudication.md`) in `crates/crysirror-artemis/open-ledger.tsv`.
+The crate directory name `crysirror-artemis` follows the pack format; the
+engine itself is Artemis (see below), and a crate rename is proposed
+separately.
 
 ## ABI and host contract
 
@@ -190,7 +197,7 @@ Static boot chain (no execution observed):
 | Canvas | `system.ini` 1280×720; `csv_android.tbl` `game_scale = {1280,720}` | ✅ |
 | Boot entry | `BOOT = system/first.iet`; `[calllua]` chain above | ✅ |
 | Mount order | `.002` overrides 292/292 existing names; ascending order inferred | ⚠️ |
-| Waits | `[wt]` in `first.iet`; the `wait` handler (0x15c480) reads `input`/`se`/`time`/`video`/`scenario` and engages one engine cell plus the script status (`1` for `input=1`, else `4`); the per-frame tick 0x1507d4 clears the status when the predicate holds; `e:getScriptWaitReason` (0x1c1830) reports the cells as `time`/`textTween`/`textClearTween`/`sound`/`video`; `@` is the sibling click wait (0x15c320) | ✅ handler / ❓ SE registry, tween and video sources |
+| Waits | `[wt]` in `first.iet`; the `wait` handler (0x15c480) reads `input`/`se`/`time`/`video`/`scenario` and engages one engine cell plus the script status (`1` for `input=1`, else `4`); the per-frame tick 0x1507d4 clears the status when the predicate holds; `e:getScriptWaitReason` (0x1c1830) reports the cells as `time`/`textTween`/`textClearTween`/`sound`/`video`; `@` is the sibling click wait (0x15c320) | ✅ handler / ✅ SE id per shared channel / ⚠️ wait-reason table empty / ❓ tween and video sources |
 | Message text | Inline UTF-8 strings inside `.ast` (`{"……お兄、さま……"}`), not a separate text archive | ✅ |
 | Message container | `chgmsg` handler RVA 0x162590 compares only `stack` (file 0x3de4ec), `id` (0x3de38c) and `layered` (0x3de820), then publishes `s.current_message_layer`; geometry, face and text area are written by the layer and text tags, not by this handler (`/chgmsg` RVA 0x162ba0 pops the container stack) | ✅ selection / ❓ layout |
 | Message transitions | `scetween` handler RVA 0x15e2c0 parses `mode` (`init`/`add`), `type` (`in`/`out`/`show`/`hide`/`backlog_*`), `param` (`left`/`top`/`alpha`/`xscale`/`yscale`/`rotate`, each with an `entire` prefix), `ease` (31 names), `diff`, `time` (falling back to `msec`), `delay` and `randomdelay`; tracks land in the per-container maps `[engine+0x3550]`..`+0x3568` (keyed by the container id `[engine+0x3450]`) and the renderer backlog vectors `[[engine+0x6c]+0x2bc]`..`+0x2e0` | ✅ parse / ❓ draw |
@@ -207,7 +214,7 @@ in the adapter; per-name state is in the implementation tables below.
 | `crysirror_resource` archive mount | `pf8` directories, four-volume mount and override order | Offsets are archive-local; `.000` holes forbid cumulative walking. |
 | `crysirror_image` decoders | `.png`, `.jpg`, `.psd` payloads (`CPng`, `CJpg`, `CPsdLoader`) | Payload obfuscation is unpacked before decoding; native PNG comments read through `e:loadPngComments`. |
 | `crysirror_audio` (Vorbis/WAV) | 10,232 `.ogg` entries (`CVorbis`, `CWave`) | Channel/volume tags (`splay`, `sfadein`, `sfadeout`, `seplay`, `span`) map to shared channel state. |
-| `crysirror_video` (Theora/MPEG) | 158 `.ogv` entries (`CTheora`), one plaintext `.mp4` | `setonvideofinish`/`video` completion stays native. |
+| `crysirror_video` (Theora/MPEG) | 158 `.ogv` entries (`CTheora`), one plaintext `.mp4` | `video` plays through `HostServices::media_*` (`Route::Media`); `setonvideofinish`/`delonvideofinish` are `Route::Control` callbacks (`SATD-artemis-video`, resolved 2026-12-12). |
 | `crysirror_text` / GlyphRun | Layer text (`CFont`, `CFontRenderer`, `CTextLayer`, `CFontProperty`, `CSystemFont`) | Property vocabulary below; native glyph cache (`restoreFontCache`, `font_cache`). |
 | Retained Layers / animation | `lyc`, `lydel`, `lyrename`, `lyprop`, `lytween`, `anime`, `trans`, `flip`; `CArtemisLayer`, `CGpuLayer`, `CLayerSet` | Layer ids, clip rectangles and `layermode` blend names stay in the adapter. |
 | `crysirror_lua` | the 43 loaded framework files (44 `.lua` exist; `system/adv/vita.lua` is commented out) and 277 `.ast` tables | `Dialect::Lua51`; every `CLua` method becomes a host call, not a second interpreter. |
@@ -260,16 +267,16 @@ row's route in `crates/crysirror-artemis/src/host_map.rs` (backfilled
 | Adapter state | Meaning | Call behaviour |
 | --- | --- | --- |
 | `Handled` | The adapter implements the native semantics and forwards the capability to a shared service. | Dispatched; an attribute outside the established vocabulary fails visibly. |
-| `Unsupported` | A deliberate refusal with a recorded reason (video frame, `lyshader`, network, external process, platform service, native save). | Fails visibly; opens no socket and no process. |
+| `Unsupported` | A deliberate refusal with a recorded reason (`lyshader`, network, external process, platform service, host contract; pinned in `UNSUPPORTED_WHITELIST`). | Fails visibly; opens no socket and no process. |
 | `Open` | The contract is not established. | Fails visibly with file, label, item index, tag name and reason. |
 
-Every `Open` row is registered in `crates/crysirror-artemis/SATD.md`. Two
-consequences are recorded there and worth repeating here: the shared
-`crysirror-lua` lexer rejects a Lua 5.1 dialect escape in
-`system/adv/system.lua`, so an include that reaches that file fails with the
-pack entry name in the message instead of rewriting the script; and the six
-names that exist in both the native catalogue and `tags.*` dispatch by the
-rule in **Duplicate names** below, not by an interim order.
+Every `Open` row is registered in `crates/crysirror-artemis/SATD.md`, and every
+non-handled row carries a terminal verdict in
+`crates/crysirror-artemis/open-ledger.tsv` (see
+`docs/native-api/open-adjudication.md`). One consequence is recorded in
+`SATD.md` and worth repeating here: the six names that exist in both the
+native catalogue and `tags.*` dispatch by the rule in **Duplicate names**
+below, not by an interim order.
 
 The capability mapping is per route:
 
@@ -279,7 +286,36 @@ The capability mapping is per route:
 | audio | `begin_encoded_audio_resource` + `audio_resource_preparation` + `AudioRequest::PlayResource`; `audio_playing` / `audio_info` for transport; immediate channel controls (`SetPan`/`FadeGain`/`Stop`) go through `submit_audio` — the prepared path admits Play-family requests only |
 | text | `font_library` (faces) and `text_measurement` (metrics); the adapter never shapes glyphs |
 | input | `InputFrame` only |
-| native save | `export_original_save` / `import_original_save`, both left at their default `Unsupported` |
+| native save | `ClientStorage` `Mount::Save`: `BOWS`/`BOWG`/`BOWX` containers under `SAVEPATH` (`src/save.rs`, `write_save`/`load_save`); `export_original_save`/`import_original_save` move the `BOWS` slot transactionally (`Error::Unsupported` only before boot) |
+
+### Policy refusal whitelist (01.3)
+
+Every `Route::Unsupported` row is pinned bidirectionally by
+`UNSUPPORTED_WHITELIST` + `validate_unsupported_whitelist` in
+`crates/crysirror-artemis/src/host_map.rs`; the policy label and rationale
+below are the pinned text:
+
+| Native API id | Policy | Rationale |
+| --- | --- | --- |
+| `goto` | `shadowed-unreachable` | shadowed by the framework's own `tags.goto` (system/extend/script.lua:109 returns 1 unconditionally); the native body 0x157230 is unreachable from the framework path and no corpus site queues `goto` |
+| `dialog` | `host-contract` | handler 0x1590d0 builds a modal text-field dialog (attributes `varname`, `textfield`, `textfieldsize`, `message`, `title`); HostServices publishes no modal dialog surface |
+| `openbrowser` | `external-process` | external browser process |
+| `scein` | `platform-api` | PS Vita SCE platform API |
+| `sceout` | `platform-api` | PS Vita SCE platform API |
+| `lyshader` | `host-contract` | D3DX9 custom shader profile has no shared shader path |
+| `lydrag` | `host-contract` | handler 0x16b940 resolves `id` and calls the node method at vtable +0x88 (the native editor's drag handle); the adapter has no pointer-drag editor surface, and both corpus sites are commented out |
+| `lyedit` | `host-contract` | handler 0x16ba90 reads `id` and hands the tag map to the node method at vtable +0x110, which consumes `mode` (add/multiply/negative) and `color`; the shared sprite carries one multiply tint, so no blend-mode or layer-colour destination exists |
+| `vibrate` | `host-contract` | device vibration outside the host contract |
+| `file` | `host-contract` | handler 0x17d550 dispatches on `command`: `copy` (`src`, `dst`), `delete` (`target`), cache clear; the corpus uses `delete` only (system/adv/fileio.lua:91,276), and deleting under the game install is outside the service contract -- ClientStorage is the only write authority |
+| `httpget` | `network` | network request |
+| `httppost` | `network` | network request |
+| `purchase` | `storefront` | storefront platform service |
+| `trophy` | `storefront` | trophy platform service |
+| `e:setHttpResponse` | `network` | network response injection |
+| `e:callShellExecute` | `external-process` | external process |
+| `e:initNis` | `middleware` | NIS middleware |
+| `e:writeClipboard` | `host-contract` | host clipboard write outside the service contract |
+| `e:callOeAPI` | `platform-api` | platform API |
 
 
 | Native API id | Purpose | Profile | Evidence | CrySirror API | Connected behaviour | Remaining gap |
@@ -306,14 +342,14 @@ The capability mapping is per route:
 | `rclick` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7104 | — | Dispatched | `allow`/`file` stored at `[engine+0xb93]`/`+0xb94`; the right-click menu consumer is not modelled |
 | `avoid` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d710c | adapter VM state: the input-suppression window (`Machine::input_avoid_until`) | Dispatched | `time` is the window in milliseconds (one frame when absent); the pump reads no event while it runs, and a positive window yields `WaitUntil`. The handler body is not isolated (`SATD-artemis-ui-widgets`) |
 | `autosave` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7114 | — | Dispatched | the `allow=0/1/2` mode cell `[engine+0xbb4]` is stored; it is a flag setter, not a save (native save stays `SATD-artemis-native-save`) |
-| `save` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7120 | `export_original_save` / `import_original_save` (default Unsupported) | Refused visibly | native container (`BOWG`/`BOWX` + Pluto) not implemented |
-| `load` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7128 | `export_original_save` / `import_original_save` (default Unsupported) | Refused visibly | native container (`BOWG`/`BOWX` + Pluto) not implemented |
+| `save` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7120 | `ClientStorage` `Mount::Save` (`src/save.rs` `BOWG`/`BOWX` + `BOWS` slot; `export_original_save`/`import_original_save`) | Dispatched | writes the named `BOWS` slot plus `saveg.dat`/`system.dat` under `SAVEPATH`, never the game install; the `saveg.dat` script-position frame words and container tails are unestablished (named in `load_save`, `SATD-artemis-native-save`) |
+| `load` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7128 | `ClientStorage` `Mount::Save` (`src/save.rs` + `src/vm.rs` `load_save`) | Dispatched | reads the named `BOWS` slot plus `saveg.dat`/`system.dat`, parsing every container before installing any record and firing `onLoad`; frame words and unrecognized tails are named in `load_save` (`SATD-artemis-native-save`) |
 | `unison` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7130 | adapter VM state: the frame barrier (`Machine::unison_deadline`) | Dispatched | reads no attribute; waits for the last running tween's end (one frame when only workers are pending) and re-checks the barrier each step. The handler body is not isolated (`SATD-artemis-ui-widgets`) |
 | `reset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7138; handler RVA 0x15afe0 (0x50 bytes, `ret 8`), reads no attribute | adapter VM state: the variable store's temporary class | Dispatched | three calls, all identified: (1) `[engine+0x74]` is the save manager and `0x1cd3c0(0, 1, "")` (0x15b013) takes the 0x1cd5df branch, which rebuilds the save-slot map at `[engine+0xaa0]` and never reaches the `onSave` slot at `[engine+0x88]+0x39c8` — a discard, not a write; (2) `0x14dcb0(1)` reloads the `ini.Boot` record (key built at 0x14dd01); (3) `[engine+0x64]` vtable +0x1c (0x15b026) is the **variable store** — the constructor 0x13eca0 installs vtable 0x7d6b74 onto a 0x50-byte object created at 0x148c72, and the native `var` handler reaches the same cell at 0x17845e/0x17846a. Slot 0x13f880 walks the store and erases every record whose key does not begin with `g.` (0x7d8304) or `s.` (0x7d8308): the temporary `t.` class and unprefixed names. Only that call has an adapter substrate — the save family is a deliberate refusal and `Boot` is read once — so the first two are named in the handler arm, not fabricated. Retail sites: `system/adv/func.lua:95` via `system/adv/system.lua:156` (quick return to title), `system/first.iet:66` (Android resume) |
 | `slider` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7140 | adapter VM state: the widget record (`Machine::sliders`), bound to its layer node | Dispatched | `id` names the layer and `value` is the 0..=1000 position; a press inside the layer's stage rectangle maps the pointer x across it. The shared scene has no widget style/value surface, so the record is VM state (`SATD-artemis-ui-widgets`) |
 | `uidel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7148 | `HostServices::submit` (`RemoveVisual`) through the `lydel` path | Dispatched | `id` names the widget layer; the subtree is erased and the slider/backlog records bound to it are dropped. The handler body is not isolated (`SATD-artemis-ui-widgets`) |
 | `@` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7150; handler 0x15c320; status writer 0x1558a0 | adapter VM state: click wait enters script status 1, fires `onClickWaitIn` and yields `WaitForInput`; the resume leaves 1 and fires `onClickWaitOut` | Dispatched | the handler reads no attribute for an immediate click (the script queue supplies `time` separately) |
-| `wait` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7154; handler 0x15c480 | adapter VM state: the clock wait (`time` → deadline `[engine+0xacc]`, resumed at the host clock) with status 1/4 by `input`; `video` and `scenario=1/2` engage their cells and complete at the first tick (their substrates are Unsupported/Open) | Dispatched | the `se` wait (id-keyed SE table `[engine+0x3968]`), the `input=2` engine-byte gate and the tick's pending-voice prolongation gate `[engine+0x1b]` (`SATD-artemis-wait-predicates`) |
+| `wait` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7154; handler 0x15c480 | adapter VM state: the clock wait (`time` → deadline `[engine+0xacc]`, resumed at the host clock) with status 1/4 by `input`; the `se` wait holds while the id recorded on its shared channel (by `seplay` id) is still preparing or playing (`Machine::se_ids`/`SeWait`); `video` and `scenario=1/2` engage their cells and complete at the first tick (their substrates are Unsupported/Open) | Dispatched | the `input=2` engine-byte gate and the tick's pending-voice prolongation gate `[engine+0x1b]` (`SATD-artemis-wait-predicates`) |
 | `rt` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d715c; handler RVA 0x15d3a0 (0x200 bytes); reads `omitblankline` (0x7de4c4) only | `crysirror-artemis` `Machine::break_text_line` | Dispatched | the message-text line break (`改行`; `system/adv/message.lua:166-168` `rt2()`, `system/adv/adv.lua:487-489`). `omitblankline` text is compared with `"0"` (0x4aa770 against 0x7d7f1c) and negated (0x15d457) into `[engine+0x10]+0x5c` vtable +0xd4; on the immediate path (second dispatcher argument zero, 0x15d4fb) the body also copies its own 0x40-byte tag (vtable 0x7d7148) into `[[engine+0x74]+4][[engine+0x3450]]`. The flag's consumer is the view's own fitting/draw path, still Open |
 | `scein` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7160 | — | Refused visibly | PS Vita SCE platform API |
 | `sceout` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7168 | — | Refused visibly | PS Vita SCE platform API |
@@ -350,10 +386,10 @@ The capability mapping is per route:
 | `lydrag` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7298; handler RVA 0x16b940 (0x150 bytes); reads `id` only | — | Fails visibly (Unsupported) | the body resolves the node and calls the node method at vtable +0x88 (the native editor's drag handle); the adapter has no pointer-drag editor surface. Both corpus sites are commented out (`system/adv/button.lua:496,590`) |
 | `lyedit` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72a0; handler RVA 0x16ba90 (0x310 bytes); reads `id` only, then hands the tag map to the node method at vtable +0x110 | — | Fails visibly (Unsupported) | the node method consumes `mode` (`add`/`multiply`/`negative`) and `color` (`system/adv/image.lua:284-286`); the shared sprite carries one multiply tint, so no blend-mode or layer-colour destination exists |
 | `lysave` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72a8 | `begin_canvas_image` / `begin_layer_prefix_image` family | Dispatched | — |
-| `lytween` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72b0; handler RVA 0x16c600; reads `id`/`param`/`from`/`to`/`time`/`msec`/`delay`/`ease` | adapter VM state (`Machine::tweens`) + `lyprop`'s sheet and sprite-tint path | Dispatched | `param` is one of `alpha`/`left`/`top`/`xscale`/`yscale`/`rotate` (0x7d8060/0x7d8008/0x7d8010/0x7d8110/0x7d8118/0x7d8068); `from`/`to` parse with `atof` (0x6c879f), `time`/`msec` and `delay` with `atoi` (0x6cbcef); the animation samples with the frame list at 0x14f644 and publishes each value as the `lyprop` its own completion synthesises (literal at 0x16e969); only the unshaped curve and `easeout_quad` are modelled against the thirty names at 0x3de59c..0x3de76c; the record also carries the caller's own property key — `tween_loop` (`system/adv/image.lua:494-513`) folds `param`/`from`/`to` into a copy and leaves `alpha="0,255"` in place, so the retail `systween alpha="0,255"` (`ui.asb` item 267) arrives with both — which `TWEEN_ATTRIBUTES` accepts as transport, `zoom` becoming two tags (`xscale`, `yscale`), and `loop`/`repeat`/`yoyo`/`loopdelay`/`sync`/`handler`/`file`/`label`/`delete` fail by name (`SATD-artemis-tween-easing`) |
+| `lytween` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72b0; handler RVA 0x16c600; reads `id`/`param`/`from`/`to`/`time`/`msec`/`delay`/`ease` | adapter VM state (`Machine::tweens`) + `lyprop`'s sheet and sprite-tint path | Dispatched | `param` is one of `alpha`/`left`/`top`/`xscale`/`yscale`/`rotate` (0x7d8060/0x7d8008/0x7d8010/0x7d8110/0x7d8118/0x7d8068); `from`/`to` parse with `atof` (0x6c879f), `time`/`msec` and `delay` with `atoi` (0x6cbcef); the animation samples with the frame list at 0x14f644 and publishes each value as the `lyprop` its own completion synthesises (literal at 0x16e969); only the unshaped curve and `easeout_quad` are modelled against the thirty names at 0x3de59c..0x3de76c; the record also carries the caller's own property key — `tween_loop` (`system/adv/image.lua:494-513`) folds `param`/`from`/`to` into a copy and leaves `alpha="0,255"` in place, so the retail `systween alpha="0,255"` (`ui.asb` item 267) arrives with both — which `TWEEN_ATTRIBUTES` accepts as transport, `zoom` becoming two tags (`xscale`, `yscale`); the completion callback (`handler`/`file`/`label`/`function`) is captured and dispatched with its caller keys including `no` (`sback_delay`, `system/ui/sceneback.lua:162,169-176`), while the loop family (`loop`/`repeat`/`yoyo`/`loopdelay`/`sync`/`delete`) fails by name (`SATD-artemis-tween-easing`) |
 | `lytweendel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72b8; handler RVA 0x16eb50 | adapter VM state (`Machine::tweens`) | Dispatched | removes every `lytween` record of the named layer id; the layer property keeps the last sampled value |
 | `tweenset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72c4; handler RVA 0x16f140 (0xc0 bytes), reads no attribute | `crysirror-artemis` `Machine::open_tween_set` | Dispatched | when `[engine+0x3608]` is null the body allocates a 0x18-byte record (vtable 0x7d734c, self-linked list sentinel at `+4`, 0x16f1de/0x16f1e0) and stores it; the call is idempotent. `lytween` branches on the cell twice (0x16de96, 0x16e629: it skips the node's own start at vtable `+0x50` and joins the set, recording the id in `[engine+0x360c]` at 0x16e6e5), and `/tweenset` (0x16f200) destroys the record (`0x1356c0`), clears the cell (0x16f243) and walks the id list. The pair batches several tweens onto one property (`system/extend/image_fg.lua:296-300`, `system/adv/image.lua:522-545`) |
-| `/tweenset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72d0 | — | Fails visibly (Open) | tween model has no shared mapping yet |
+| `/tweenset` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72d0; handler RVA 0x16f200 | `crysirror-artemis` `Machine::close_tween_set` | Dispatched | destroys the `[engine+0x3608]` record and starts the joined `lytween` records (tests `artemis_tweenset_defers_the_batch_until_it_closes`, `artemis_tweenset_without_an_open_set_is_a_no_op`) |
 | `anime` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72dc; handler RVA 0x16f560 (registered by `push 0x7d86dc` at 0x14b050, `mov edx, 0x56f560` at 0x14b071); reads `mode` (file 0x3dceb0, against `init`/`add`/`end`) and, per mode, `file` (0x3d7668), `mask` (0x3dd65c), `loop` (0x3d7660), `id` (0x3dcf8c), `time` (0x3dd034) | adapter VM state (`Machine::animations`, `Animation`) | Dispatched | one frame timeline per `id`: `init` opens `file`, counts `loop` and contributes the frame at 0 ms, `add` appends its own `file` at `time`, `end` stores the length; the three misses are native no-ops (no `file` → file 0x3dd624; unknown `id` → 0x3dd808; unknown `mode` → 0x3dd834). `clip` is the wrapper's rect (`system/extend/adv_mw.lua:188-190`) with no literal in the body. The handler builds a texture and draws nothing; the per-frame sampler is not located (`SATD-artemis-animation-timeline`) |
 | `animedel` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72e4; registered on `0x567e80` (`mov edx, 0x567e80` at 0x14b0d7), the body `lydel` uses | adapter VM state + `HostServices::submit` (`RemoveVisual`) | Dispatched | the shared layer-tree deleter erases the named node; the timeline under the same id is dropped with it (`SATD-artemis-animation-timeline`) |
 | `setonclick` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d72f0 | — | Dispatched | the record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the `push` key record and the six `lyevent` layer events are pumped (`Machine::pump_input`), the other event seams are not (SATD-artemis-event-callbacks) |
@@ -394,8 +430,8 @@ The capability mapping is per route:
 | `delonwindowbutton` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7524 | — | Dispatched | the record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the `push` key record and the six `lyevent` layer events are pumped (`Machine::pump_input`), the other event seams are not (SATD-artemis-event-callbacks) |
 | `setondirchg` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7538 | — | Dispatched | the record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the `push` key record and the six `lyevent` layer events are pumped (`Machine::pump_input`), the other event seams are not (SATD-artemis-event-callbacks) |
 | `delondirchg` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7544 | — | Dispatched | the record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the `push` key record and the six `lyevent` layer events are pumped (`Machine::pump_input`), the other event seams are not (SATD-artemis-event-callbacks) |
-| `setonvideofinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7550 | — | Refused visibly | video completion callback has no shared decoder frame path |
-| `delonvideofinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7564 | — | Refused visibly | video completion callback has no shared decoder frame path |
+| `setonvideofinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7550 | adapter VM state + shared media completion (`src/vm.rs` `fire_video_finish`) | Dispatched | one callback record per event; `onVideoFinish` runs once when `video` reaches `MediaPhase::Ended` (`SATD-artemis-video`, resolved 2026-12-12) |
+| `delonvideofinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7564 | adapter VM state | Dispatched | removes the video-finish callback record; a later `video` completion fires nothing |
 | `setonsoundfinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7578 | — | Dispatched | the record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the `push` key record and the six `lyevent` layer events are pumped (`Machine::pump_input`), the other event seams are not (SATD-artemis-event-callbacks) |
 | `delonsoundfinish` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d758c | — | Dispatched | the record is stored and `delon*` removes it; one handler serves the whole family (set 0x1708b0 / del 0x171b00); the `push` key record and the six `lyevent` layer events are pumped (`Machine::pump_input`), the other event seams are not (SATD-artemis-event-callbacks) |
 | `flip` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d75a0; handler 0x172810 | host presents one frame at the `VmAdapter::step` boundary | Dispatched | — |
@@ -417,7 +453,7 @@ The capability mapping is per route:
 | `sepan` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d762c; handler RVA 0x1768a0; reads `id`/`time`/`pan` | `AudioRequest::SetPan` | Handled | the pan targets the live channel and shares `SetPan` with `span`; the SE record stays id-keyed on the adapter side, and the shared mixer has no SE registry (`SATD-artemis-audio-record`) |
 | `voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7634; handler RVA 0x176de0, which delegates to `seplay` (0x576e17) with the same map | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | shares `seplay`'s `id`/`skippable` gap |
 | `/voice` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d763c; handler RVA 0x176ec0; reads no attribute | `begin_audio_resource` / `begin_encoded_audio_resource` + `audio_playing` / `audio_info` | Dispatched | the body copies the tag into the voice queue (0x176efd) and returns; a name outside its (empty) vocabulary fails by name |
-| `video` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7644 | — | Handled (degraded) | the shared port has no video decoder; the decorative clip ends instantly, the file lands in `Machine::degraded()` and the diagnostics, and the script continues (README 引擎行为基准 「影片结束」; SATD-artemis-video) |
+| `video` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7644 | `HostServices::media_reader` / `media_request` / `media_frame` / `media_image` / `media_info` / `media_audio_clock` (`src/video.rs` `VideoTask`) | Dispatched | parses `file`/`skip`/`input`/`loop`/`gain`/`audio`, opens a random-access stream from the mounted pack or client storage, publishes a fullscreen sprite and polls the shared media clock to `MediaPhase::Ended`/`Stopped`; `setonvideofinish` fires on completion (`SATD-artemis-video`, resolved 2026-12-12) |
 | `vibrate` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d764c | — | Refused visibly | device vibration outside the host contract |
 | `if` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7654; handler 0x17d3f0; appender 0x1ac260 | adapter control flow: the dispatcher `$` substitution (0x155520..0x1555ed) and the branch indices the appender writes | Dispatched | operators other than `!=` stay Open (`SATD-artemis-estimate-expression`) |
 | `elseif` | native tag | `artemis-iet-v1`, `artemis-asb-v1` | `exe` 0x3d7658; handler 0x17d3f0 | as `if`; the appender rewrites the open condition `index` (0x1ac557) | Dispatched | as `if` |
@@ -474,7 +510,7 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:now` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0334 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:getFrameNumber` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0338 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:isFileExists` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0348 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
-| `e:convertEncoding` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0358 | — | Fails visibly (Open) | body 0x1bf1e0 takes one `{from, to, source}` table and converts through the engine's internal charset tables; the shared crates expose no matching codec profile |
+| `e:convertEncoding` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0358 | adapter control flow: `src/bindings.rs` `Host::call` converts `{from, to, source}` through `encoding_rs` (SHIFT_JIS/GBK/UTF-16LE/UTF-16BE/UTF-8; other labels default to UTF-8) | Dispatched | — |
 | `e:enqueueTag` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0368 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:setMagicPath` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:setEventFilter` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3e0384; def 0x1bc0bb, body 0x1c1680 | adapter control flow over shared `crysirror-lua`: stores the function at `CLua+0x2c` | Dispatched | the native event dispatcher that consumes the slot is not modelled |
@@ -515,7 +551,7 @@ enforced route in `crates/crysirror-artemis/src/host_map.rs`.
 | `e:var` | CLua bound method | `artemis-lua51-luabind` | script usage only; the static table omits it | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:tag` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d7068 | adapter control flow over shared `crysirror-lua` | Dispatched | — |
 | `e:file` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d7668; def 0x1bc0fc, body 0x1bfc40 | pack entry bytes after `e:setMagicPath` resolution | Dispatched | a miss answers nil (the native body logs and answers nil); save-directory reads need a host filesystem surface |
-| `e:random` | CLua bound method | `artemis-lua51-luabind` | script usage only; the static table omits it | — | Fails visibly (Open) | native random stream and range not established |
+| `e:random` | CLua bound method | `artemis-lua51-luabind` | script usage only; the static table omits it | adapter VM state: `src/bindings.rs` `Mt19937` (`[engine+0xa64]`, body 0x17ed00) | Dispatched | one draw per call, no argument; the seed source and range cells are not isolated, so the stream starts from MT19937's default seed and a replay is deterministic (`SATD-artemis-native-denominator`; test `artemis_random_draws_from_the_engine_generator`) |
 | `e:debug` | CLua bound method | `artemis-lua51-luabind` | `exe` 0x3d70a8 | — | Fails visibly (Open) | debug channel semantics not established |
 
 ### Names registered beside the 146-name table
@@ -594,19 +630,19 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `flip` | 0x172810 | Handled (host frame boundary) |
 | `if` | 0x17d3f0 | Handled: `estimate` is substituted through the dispatcher `$` language (leading `$` runs the variable manager expression reader 0x1e47e0; `estimate="$t.load != 0"` becomes `1`/`0`) and read with C `atoi`; zero seeks the appender-written `index`. `elseif` shares the handler; `[else]`/`[/if]` are linked at load and not dispatched |
 | `jump` | 0x1577a0 | Handled: resolves the container and the label into the running frame (0x144a30) and pushes nothing; a queue-dispatched jump to another container runs in a reserved frame over the issuing stream (`0x1cf561`) so its `[return]` lands back there (`docs/validation/artemis-title-interaction.md` §20) |
-| `load` | 0x15aa80 | Unsupported: native `BOWG`/`BOWX` container |
+| `load` | 0x15aa80 | Handled: `ClientStorage` `Mount::Save` read of the named `BOWS` slot plus `saveg.dat`/`system.dat`; validates every container before installing any record and fires `onLoad` (`SATD-artemis-native-save`) |
 | `lyc` | 0x166f90 | Handled: six native literals; a pack miss keeps the native empty node and is named in `image_misses`; `width`/`height`/`color`/`mask` refused by name |
 | `lydel` | 0x167e80 | Handled: integer ids remove the scene layer; dotted tree paths (`500.100`) and absent nodes remove nothing |
 | `lyprop` | 0x168e50 | Handled: property sheet stored, `alpha` reaches the sprite tint |
 | `lytweendel` | 0x16eb50 | Handled: removes the `lytween` records of one layer id; the property keeps its last sampled value |
-| `reset` | 0x15afe0 | Open: no attribute; three engine resets (0x14dcb0 reloads `ini.Boot`, `[engine+0x74]` 0x1cd3c0(0, 1), `[engine+0x64]` vtable +0x1c) whose ownership is not isolated |
+| `reset` | 0x15afe0 | Handled: no attribute; the third call clears the temporary variable class (`Bindings::clear_transient_variables`), the save discard and `ini.Boot` reload are named in the handler arm (`SATD-artemis-reset-scope`) |
 | `return` | 0x157df0 | Handled: pops one frame; a pop off an empty stack (`0x155c40`, `[engine+0xb78] == 0`) takes the handler's status-14 exit arm. `jump` (`0x144a30`) pushes nothing, so the frame a widget's `fn.push` jump leaves under its `[return]` is the dispatcher's reserved frame (`0x1cf561`, the second of the two `0x17eb20` call sites), not the jump's; `eq` is accepted and not interpreted (`docs/validation/artemis-title-interaction.md` §20) |
 | `seplay` | 0x175280 | Handled: `id`/`skippable` recorded (no shared SE registry); `file`/`loop`/`gain` reach the shared mixer |
 | `sestop` | 0x175fb0 | Handled: `id` recorded, `time` becomes the stop fade |
 | `sstop` | 0x174320 | Handled: `time` becomes the stop fade |
 | `stop` | 0x157690 | Handled |
 | `tag` | 0x157300 | Handled: splits the command text (`data`/`0`) on `\` (0x3d5ff8) and `,` (0x3d7d60), resolves the first field in the registry (`+0xa70`) and queues each command through the `e:tag` seam |
-| `wait` | 0x15c480 | Handled: the five literals `input`/`se`/`time`/`video`/`scenario`; `time` engages the deadline cell and the status (1 for `input=1`, else 4); `se` fails by name (no id-keyed SE registry); `video`/`scenario=1/2` complete at the first tick |
+| `wait` | 0x15c480 | Handled: the five literals `input`/`se`/`time`/`video`/`scenario`; `time` engages the deadline cell and the status (1 for `input=1`, else 4); `se` holds while the id the channel carries is preparing or playing; `video`/`scenario=1/2` complete at the first tick (the `video` tag itself is `Route::Media`, `SATD-artemis-video` resolved 2026-12-12) |
 
 | Used `e:` method | Evidence (name-table offset) | State |
 | --- | --- | --- |
@@ -622,7 +658,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `var` | script usage only; the table omits it | Handled |
 | `tag` | `exe` 0x3d7068 + script usage | Handled |
 | `debugSkip` | 0x3e0328 | Handled: `index`/`label` target, fast-forward and one-shot `onDebugSkipOut`; a target past the frame end lands on the frame end |
-| `convertEncoding` | 0x3e0358 | Open: body 0x1bf1e0 converts through the engine charset tables; no shared codec profile |
+| `convertEncoding` | 0x3e0358 | Handled: `{from, to, source}` converted through `encoding_rs` (SHIFT_JIS/GBK/UTF-16LE/UTF-16BE/UTF-8) |
 | `setMagicPath` | 0x3e0374; def 0x1bc0ed, body 0x1bfef0 | Dispatched: `":name/rest"` resolves through the name→prefix table |
 | `getScriptStatus` | 0x3e03a4 | Handled: the `[engine+0xb60]` cell |
 | `getScriptWaitReason` | 0x3e03c4 | Handled: the five-field reason table; the adapter's wait state is not surfaced in it yet, so it answers an empty table |
@@ -630,7 +666,7 @@ engine entry and `tests/vm.rs` freezes the state per name.
 | `getScriptStack` | 0x3e03f8 | Handled: one `{index, file, reservedCommands}` table per frame, bottom-up; `reservedCommands` is empty |
 | `restoreFontCache` | 0x3e0408 | Open: native font-cache container |
 | `bindSurface` | 0x3e042c | Handled: the binding resolves at bind time; the decode is deferred to the first `lyc` |
-| `setEventHandler` | 0x3e0438; def 0x1bc061, body 0x1c2f20 | Dispatched: 8 key literals write 7 engine slots; `onEnterFrame` fires at the step seam, `onClickWaitIn`/`onClickWaitOut` on the click-wait status transitions, `onSave` (`{file=…}`) before the save write, `onDebugSkipOut` after a skip; `onLoad` stays stored (the `load` handler is a refusal) and `onInputEvent` has no trigger site in `.text` ❓ |
+| `setEventHandler` | 0x3e0438; def 0x1bc061, body 0x1c2f20 | Dispatched: 8 key literals write 7 engine slots; `onEnterFrame` fires at the step seam, `onClickWaitIn`/`onClickWaitOut` on the click-wait status transitions, `onSave` (`{file=…}`) before the save write, `onLoad` (`{file=…}`) after the `load` containers are read, `onDebugSkipOut` after a skip; `onInputEvent` has no trigger site in `.text` ❓ |
 | `isDown` | 0x3e04bc | Handled: `InputFrame` down plus the `overrideKey` words; a code without a shared bit answers false |
 | `isDownEdge` | 0x3e04b0 | Handled: `InputFrame` pressed mask and the `overrideKey` words |
 | `isUpEdge` | 0x3e04d0 | Handled: previous down minus current down and the `overrideKey` words |
@@ -1192,11 +1228,11 @@ behaviour beyond the synthetic boot is still unobserved.
 
 ### Behaviour
 
-Not observed (未观察). No CrySirror run covers this engine and the original
-program was not executed; dynamic analysis is not authorised by the current
-task. Every `Open` row above is a contract to be implemented, not a claim about
-runtime behaviour. Future behaviour evidence belongs in
-`docs/validation/artemis.md` with the command and date; this file stays a
+Behaviour evidence lives in `docs/validation/artemis.md`, in its dated
+sections; the original program was not executed and dynamic analysis is not
+authorised. Every non-handled `Route` row in this reference is a source-level
+contract that fails visibly, and its terminal verdict is recorded in
+`crates/crysirror-artemis/open-ledger.tsv` (M2 categories); this file stays a
 reference.
 
 ## Corrections (2026-12-05, domain planning re-check; Ω verified)
@@ -1205,3 +1241,809 @@ reference.
 - **Entry-name separator errata**: an earlier probe summary in this file said entry names use `/`; the byte evidence says the opposite. Entry names use `\` (backslash): 13,002 of 13,003 unique names carry it and none carries `/`; only `system.ini` has no directory (Ω 2026-12-05 byte-level recount of all four volumes). The archive reader normalizes `\` to `/` when it publishes entry ids, so scripts address `system/first.iet` while the pack stores `system\first.iet`.
 - **`.ipt` is Lua 5.1 source** (424/424 parse), not a separate "Artemis script text" format.
 - **`.asb`** has a published grammar (VNTranslationTools `Scripts/Artemis`, MIT); all three samples parse to their last byte with it.
+
+<!-- BEGIN GENERATED DISPATCH TABLES -->
+
+## Opcode and API implementation tables
+
+`Handled` means an executable source branch exists. It is not a claim that every argument/subselector or a complete game has been audited. Explicit gaps are shown per row.
+
+| Status | Entries |
+| --- | ---: |
+| Handled | 194 |
+| Open | 10 |
+| Unsupported | 19 |
+
+These tables cover the checked-in catalogues and explicit dispatch branches. An engine-wide upstream denominator is not inferred from these rows.
+
+## AST Lua-side commands
+
+| ID / API | Purpose | Status | Gap / condition | Source |
+| --- | --- | --- | --- | --- |
+| `bg` | Route::LuaSide | Handled | — | [host_map.rs:1602](../../crates/crysirror-artemis/src/host_map.rs#L1602) |
+| `bgm` | Route::LuaSide | Handled | — | [host_map.rs:1606](../../crates/crysirror-artemis/src/host_map.rs#L1606) |
+| `cgdel` | Route::LuaSide | Handled | — | [host_map.rs:1607](../../crates/crysirror-artemis/src/host_map.rs#L1607) |
+| `eval` | Route::LuaSide | Handled | — | [host_map.rs:1613](../../crates/crysirror-artemis/src/host_map.rs#L1613) |
+| `ex` | Route::LuaSide | Handled | — | [host_map.rs:1604](../../crates/crysirror-artemis/src/host_map.rs#L1604) |
+| `excall` | Route::LuaSide | Handled | — | [host_map.rs:1609](../../crates/crysirror-artemis/src/host_map.rs#L1609) |
+| `extrans` | Route::LuaSide | Handled | — | [host_map.rs:1608](../../crates/crysirror-artemis/src/host_map.rs#L1608) |
+| `fg` | Route::LuaSide | Handled | — | [host_map.rs:1599](../../crates/crysirror-artemis/src/host_map.rs#L1599) |
+| `gotitle` | Route::LuaSide | Handled | — | [host_map.rs:1614](../../crates/crysirror-artemis/src/host_map.rs#L1614) |
+| `layer_reset` | Route::LuaSide | Handled | — | [host_map.rs:1610](../../crates/crysirror-artemis/src/host_map.rs#L1610) |
+| `lvo` | Route::LuaSide | Handled | — | [host_map.rs:1605](../../crates/crysirror-artemis/src/host_map.rs#L1605) |
+| `movie` | Route::LuaSide | Handled | — | [host_map.rs:1616](../../crates/crysirror-artemis/src/host_map.rs#L1616) |
+| `msgoff` | Route::LuaSide | Handled | — | [host_map.rs:1601](../../crates/crysirror-artemis/src/host_map.rs#L1601) |
+| `msgon` | Route::LuaSide | Handled | — | [host_map.rs:1618](../../crates/crysirror-artemis/src/host_map.rs#L1618) |
+| `name` | Route::LuaSide | Handled | — | [host_map.rs:1597](../../crates/crysirror-artemis/src/host_map.rs#L1597) |
+| `quake2` | Route::LuaSide | Handled | — | [host_map.rs:1617](../../crates/crysirror-artemis/src/host_map.rs#L1617) |
+| `rt2` | Route::LuaSide | Handled | — | [host_map.rs:1600](../../crates/crysirror-artemis/src/host_map.rs#L1600) |
+| `sceneend` | Route::LuaSide | Handled | — | [host_map.rs:1611](../../crates/crysirror-artemis/src/host_map.rs#L1611) |
+| `scenestart` | Route::LuaSide | Handled | — | [host_map.rs:1612](../../crates/crysirror-artemis/src/host_map.rs#L1612) |
+| `se` | Route::LuaSide | Handled | — | [host_map.rs:1603](../../crates/crysirror-artemis/src/host_map.rs#L1603) |
+| `select` | Route::LuaSide | Handled | — | [host_map.rs:1615](../../crates/crysirror-artemis/src/host_map.rs#L1615) |
+| `text` | Route::LuaSide | Handled | — | [host_map.rs:1596](../../crates/crysirror-artemis/src/host_map.rs#L1596) |
+| `vo` | Route::LuaSide | Handled | — | [host_map.rs:1598](../../crates/crysirror-artemis/src/host_map.rs#L1598) |
+
+## CLua bound methods
+
+| ID / API | Purpose | Status | Gap / condition | Source |
+| --- | --- | --- | --- | --- |
+| `bindSurface` | Route::Control | Handled | — | [host_map.rs:1556](../../crates/crysirror-artemis/src/host_map.rs#L1556) |
+| `bindSurfaceAsync` | Route::Control | Handled | — | [host_map.rs:1559](../../crates/crysirror-artemis/src/host_map.rs#L1559) |
+| `callOeAPI` | Policy/platform refusal | Unsupported | platform API | [host_map.rs:1580](../../crates/crysirror-artemis/src/host_map.rs#L1580) |
+| `callShellExecute` | Policy/platform refusal | Unsupported | external process | [host_map.rs:1576](../../crates/crysirror-artemis/src/host_map.rs#L1576) |
+| `clearSurfaceLoadQueue` | Route::Control | Handled | — | [host_map.rs:1561](../../crates/crysirror-artemis/src/host_map.rs#L1561) |
+| `convertEncoding` | Route::Control | Handled | — | [host_map.rs:1543](../../crates/crysirror-artemis/src/host_map.rs#L1543) |
+| `debug` | Unestablished contract | Open | the debug channel sink is not established: tag handler 0x158430 and the `e:debug` body 0x1be3d0 write to the native debug console | [host_map.rs:1589](../../crates/crysirror-artemis/src/host_map.rs#L1589) |
+| `debugSkip` | Route::Control | Handled | — | [host_map.rs:1539](../../crates/crysirror-artemis/src/host_map.rs#L1539) |
+| `dumpMemoryStatus` | Unestablished contract | Open | native memory report not established | [host_map.rs:1578](../../crates/crysirror-artemis/src/host_map.rs#L1578) |
+| `enqueueTag` | Route::Control | Handled | — | [host_map.rs:1544](../../crates/crysirror-artemis/src/host_map.rs#L1544) |
+| `file` | Route::Control | Handled | — | [host_map.rs:1587](../../crates/crysirror-artemis/src/host_map.rs#L1587) |
+| `getFrameNumber` | Route::Control | Handled | — | [host_map.rs:1541](../../crates/crysirror-artemis/src/host_map.rs#L1541) |
+| `getMousePoint` | Route::Input | Handled | — | [host_map.rs:1569](../../crates/crysirror-artemis/src/host_map.rs#L1569) |
+| `getScriptBlock` | Unestablished contract | Open | body 0x5c2830 returns the block command table (command/line/parameter) for file+index from the engine block map at +0xa74; the adapter's item stream keeps no native command ordinal map | [host_map.rs:1555](../../crates/crysirror-artemis/src/host_map.rs#L1555) |
+| `getScriptStack` | Route::Control | Handled | — | [host_map.rs:1553](../../crates/crysirror-artemis/src/host_map.rs#L1553) |
+| `getScriptStatus` | Route::Control | Handled | — | [host_map.rs:1548](../../crates/crysirror-artemis/src/host_map.rs#L1548) |
+| `getScriptWaitReason` | Route::Control | Handled | — | [host_map.rs:1550](../../crates/crysirror-artemis/src/host_map.rs#L1550) |
+| `getTouchCount` | Route::Input | Handled | — | [host_map.rs:1568](../../crates/crysirror-artemis/src/host_map.rs#L1568) |
+| `getTouchPoint` | Route::Input | Handled | — | [host_map.rs:1571](../../crates/crysirror-artemis/src/host_map.rs#L1571) |
+| `include` | Route::Control | Handled | — | [host_map.rs:1537](../../crates/crysirror-artemis/src/host_map.rs#L1537) |
+| `initNis` | Policy/platform refusal | Unsupported | NIS middleware | [host_map.rs:1577](../../crates/crysirror-artemis/src/host_map.rs#L1577) |
+| `isDecide` | Route::Input | Handled | — | [host_map.rs:1566](../../crates/crysirror-artemis/src/host_map.rs#L1566) |
+| `isDown` | Route::Input | Handled | — | [host_map.rs:1565](../../crates/crysirror-artemis/src/host_map.rs#L1565) |
+| `isDownEdge` | Route::Input | Handled | — | [host_map.rs:1564](../../crates/crysirror-artemis/src/host_map.rs#L1564) |
+| `isFileExists` | Route::Control | Handled | — | [host_map.rs:1542](../../crates/crysirror-artemis/src/host_map.rs#L1542) |
+| `isLoadingSurface` | Route::Control | Handled | — | [host_map.rs:1560](../../crates/crysirror-artemis/src/host_map.rs#L1560) |
+| `isPush` | Route::Input | Handled | — | [host_map.rs:1562](../../crates/crysirror-artemis/src/host_map.rs#L1562) |
+| `isUpEdge` | Route::Input | Handled | — | [host_map.rs:1567](../../crates/crysirror-artemis/src/host_map.rs#L1567) |
+| `loadPngComments` | Unestablished contract | Open | native PNG comment container not established | [host_map.rs:1563](../../crates/crysirror-artemis/src/host_map.rs#L1563) |
+| `now` | Route::Control | Handled | — | [host_map.rs:1540](../../crates/crysirror-artemis/src/host_map.rs#L1540) |
+| `overrideKey` | Route::Input | Handled | — | [host_map.rs:1575](../../crates/crysirror-artemis/src/host_map.rs#L1575) |
+| `random` | Route::Control | Handled | — | [host_map.rs:1588](../../crates/crysirror-artemis/src/host_map.rs#L1588) |
+| `restoreFontCache` | Unestablished contract | Open | body 0x1c2d70 takes one path string and hands it to the native font-cache loader; the cache container layout is native | [host_map.rs:1554](../../crates/crysirror-artemis/src/host_map.rs#L1554) |
+| `setEventFilter` | Route::Control | Handled | — | [host_map.rs:1546](../../crates/crysirror-artemis/src/host_map.rs#L1546) |
+| `setEventHandler` | Route::Control | Handled | — | [host_map.rs:1557](../../crates/crysirror-artemis/src/host_map.rs#L1557) |
+| `setFlickSensitivity` | Route::Input | Handled | — | [host_map.rs:1572](../../crates/crysirror-artemis/src/host_map.rs#L1572) |
+| `setHttpResponse` | Policy/platform refusal | Unsupported | network response injection | [host_map.rs:1538](../../crates/crysirror-artemis/src/host_map.rs#L1538) |
+| `setLogFilter` | Route::Control | Handled | — | [host_map.rs:1549](../../crates/crysirror-artemis/src/host_map.rs#L1549) |
+| `setMagicPath` | Route::Control | Handled | — | [host_map.rs:1545](../../crates/crysirror-artemis/src/host_map.rs#L1545) |
+| `setScriptStack` | Route::Control | Handled | — | [host_map.rs:1552](../../crates/crysirror-artemis/src/host_map.rs#L1552) |
+| `setScriptStatus` | Route::Control | Handled | — | [host_map.rs:1551](../../crates/crysirror-artemis/src/host_map.rs#L1551) |
+| `setTagFilter` | Route::Control | Handled | — | [host_map.rs:1547](../../crates/crysirror-artemis/src/host_map.rs#L1547) |
+| `setUseGlobalCapture` | Route::Input | Handled | — | [host_map.rs:1574](../../crates/crysirror-artemis/src/host_map.rs#L1574) |
+| `setUseMultiTouch` | Route::Input | Handled | — | [host_map.rs:1570](../../crates/crysirror-artemis/src/host_map.rs#L1570) |
+| `setUseTouchHold` | Route::Input | Handled | — | [host_map.rs:1573](../../crates/crysirror-artemis/src/host_map.rs#L1573) |
+| `tag` | Route::Control | Handled | — | [host_map.rs:1586](../../crates/crysirror-artemis/src/host_map.rs#L1586) |
+| `unbindSurface` | Route::Control | Handled | — | [host_map.rs:1558](../../crates/crysirror-artemis/src/host_map.rs#L1558) |
+| `var` | Route::Control | Handled | — | [host_map.rs:1585](../../crates/crysirror-artemis/src/host_map.rs#L1585) |
+| `writeClipboard` | Policy/platform refusal | Unsupported | host clipboard write outside the service contract | [host_map.rs:1579](../../crates/crysirror-artemis/src/host_map.rs#L1579) |
+
+## Native script tags
+
+| ID / API | Purpose | Status | Gap / condition | Source |
+| --- | --- | --- | --- | --- |
+| `/chgmsg` | Route::Control | Handled | — | [host_map.rs:329](../../crates/crysirror-artemis/src/host_map.rs#L329) |
+| `/font` | Route::Control | Handled | — | [host_map.rs:313](../../crates/crysirror-artemis/src/host_map.rs#L313) |
+| `/link` | Route::Control | Handled | — | [host_map.rs:324](../../crates/crysirror-artemis/src/host_map.rs#L324) |
+| `/ruby` | Route::MessageText | Handled | — | [host_map.rs:319](../../crates/crysirror-artemis/src/host_map.rs#L319) |
+| `/tweenset` | Route::Control | Handled | — | [host_map.rs:395](../../crates/crysirror-artemis/src/host_map.rs#L395) |
+| `/voice` | Route::Audio | Handled | — | [host_map.rs:463](../../crates/crysirror-artemis/src/host_map.rs#L463) |
+| `@` | Route::Input | Handled | — | [host_map.rs:293](../../crates/crysirror-artemis/src/host_map.rs#L293) |
+| `EXIT` | Route::Control | Handled | — | [host_map.rs:485](../../crates/crysirror-artemis/src/host_map.rs#L485) |
+| `alreadyread` | Route::Control | Handled | — | [host_map.rs:341](../../crates/crysirror-artemis/src/host_map.rs#L341) |
+| `anime` | Route::Control | Handled | — | [host_map.rs:401](../../crates/crysirror-artemis/src/host_map.rs#L401) |
+| `animedel` | Route::Layer | Handled | — | [host_map.rs:402](../../crates/crysirror-artemis/src/host_map.rs#L402) |
+| `automode` | Route::Control | Handled | — | [host_map.rs:340](../../crates/crysirror-artemis/src/host_map.rs#L340) |
+| `autosave` | Route::Control | Handled | — | [host_map.rs:259](../../crates/crysirror-artemis/src/host_map.rs#L259) |
+| `avoid` | Route::Input | Handled | — | [host_map.rs:258](../../crates/crysirror-artemis/src/host_map.rs#L258) |
+| `backlog` | Route::Control | Handled | — | [host_map.rs:217](../../crates/crysirror-artemis/src/host_map.rs#L217) |
+| `backloglayer` | Route::Control | Handled | — | [host_map.rs:332](../../crates/crysirror-artemis/src/host_map.rs#L332) |
+| `call` | Route::Control | Handled | — | [host_map.rs:233](../../crates/crysirror-artemis/src/host_map.rs#L233) |
+| `calllua` | Route::Control | Handled | — | [host_map.rs:236](../../crates/crysirror-artemis/src/host_map.rs#L236) |
+| `callnative` | Unestablished contract | Open | native function registry lives in .data and cannot be separated statically | [host_map.rs:237](../../crates/crysirror-artemis/src/host_map.rs#L237) |
+| `caption` | Route::Control | Handled | — | [host_map.rs:248](../../crates/crysirror-artemis/src/host_map.rs#L248) |
+| `chgmsg` | Route::Control | Handled | — | [host_map.rs:328](../../crates/crysirror-artemis/src/host_map.rs#L328) |
+| `debug` | Unestablished contract | Open | the debug channel sink is not established: handler 0x158430 writes to the native debug console | [host_map.rs:238](../../crates/crysirror-artemis/src/host_map.rs#L238) |
+| `debugprint` | Unestablished contract | Open | debug channel semantics not established | [host_map.rs:239](../../crates/crysirror-artemis/src/host_map.rs#L239) |
+| `debugreload` | Unestablished contract | Open | debug channel semantics not established | [host_map.rs:240](../../crates/crysirror-artemis/src/host_map.rs#L240) |
+| `delonautomodein` | Route::Control | Handled | — | [host_map.rs:418](../../crates/crysirror-artemis/src/host_map.rs#L418) |
+| `delonautomodeout` | Route::Control | Handled | — | [host_map.rs:420](../../crates/crysirror-artemis/src/host_map.rs#L420) |
+| `delonbacklogin` | Route::Control | Handled | — | [host_map.rs:434](../../crates/crysirror-artemis/src/host_map.rs#L434) |
+| `delonbacklogout` | Route::Control | Handled | — | [host_map.rs:436](../../crates/crysirror-artemis/src/host_map.rs#L436) |
+| `delonclick` | Route::Control | Handled | — | [host_map.rs:404](../../crates/crysirror-artemis/src/host_map.rs#L404) |
+| `deloncommandskipin` | Route::Control | Handled | — | [host_map.rs:422](../../crates/crysirror-artemis/src/host_map.rs#L422) |
+| `deloncommandskipout` | Route::Control | Handled | — | [host_map.rs:424](../../crates/crysirror-artemis/src/host_map.rs#L424) |
+| `deloncontrolskipin` | Route::Control | Handled | — | [host_map.rs:426](../../crates/crysirror-artemis/src/host_map.rs#L426) |
+| `deloncontrolskipout` | Route::Control | Handled | — | [host_map.rs:428](../../crates/crysirror-artemis/src/host_map.rs#L428) |
+| `delondirchg` | Route::Control | Handled | — | [host_map.rs:440](../../crates/crysirror-artemis/src/host_map.rs#L440) |
+| `delondrag` | Route::Control | Handled | — | [host_map.rs:412](../../crates/crysirror-artemis/src/host_map.rs#L412) |
+| `delondragin` | Route::Control | Handled | — | [host_map.rs:410](../../crates/crysirror-artemis/src/host_map.rs#L410) |
+| `delondragout` | Route::Control | Handled | — | [host_map.rs:414](../../crates/crysirror-artemis/src/host_map.rs#L414) |
+| `delonhidein` | Route::Control | Handled | — | [host_map.rs:430](../../crates/crysirror-artemis/src/host_map.rs#L430) |
+| `delonhideout` | Route::Control | Handled | — | [host_map.rs:432](../../crates/crysirror-artemis/src/host_map.rs#L432) |
+| `delonpush` | Route::Control | Handled | — | [host_map.rs:416](../../crates/crysirror-artemis/src/host_map.rs#L416) |
+| `delonrollout` | Route::Control | Handled | — | [host_map.rs:408](../../crates/crysirror-artemis/src/host_map.rs#L408) |
+| `delonrollover` | Route::Control | Handled | — | [host_map.rs:406](../../crates/crysirror-artemis/src/host_map.rs#L406) |
+| `delonsoundfinish` | Route::Control | Handled | — | [host_map.rs:444](../../crates/crysirror-artemis/src/host_map.rs#L444) |
+| `delonvideofinish` | Route::Control | Handled | — | [host_map.rs:442](../../crates/crysirror-artemis/src/host_map.rs#L442) |
+| `delonwindowbutton` | Route::Control | Handled | — | [host_map.rs:438](../../crates/crysirror-artemis/src/host_map.rs#L438) |
+| `dialog` | Policy/platform refusal | Unsupported | handler 0x1590d0 builds a modal text-field dialog (attributes `varname`, `textfield`, `textfieldsize`, `message`, `title`); HostServices publishes no modal dialog surface | [host_map.rs:247](../../crates/crysirror-artemis/src/host_map.rs#L247) |
+| `elseif` | Route::Control | Handled | — | [host_map.rs:467](../../crates/crysirror-artemis/src/host_map.rs#L467) |
+| `exec` | Route::Control | Handled | — | [host_map.rs:343](../../crates/crysirror-artemis/src/host_map.rs#L343) |
+| `exit` | Route::Control | Handled | — | [host_map.rs:235](../../crates/crysirror-artemis/src/host_map.rs#L235) |
+| `file` | Policy/platform refusal | Unsupported | handler 0x17d550 dispatches on `command`: `copy` (`src`, `dst`), `delete` (`target`), cache clear; the corpus uses `delete` only (system/adv/fileio.lua:91,276), and deleting under the game install is outside the service contract -- ClientStorage is the only write authority | [host_map.rs:476](../../crates/crysirror-artemis/src/host_map.rs#L476) |
+| `flip` | Route::Present | Handled | — | [host_map.rs:445](../../crates/crysirror-artemis/src/host_map.rs#L445) |
+| `font` | Route::Control | Handled | — | [host_map.rs:504](../../crates/crysirror-artemis/src/host_map.rs#L504) |
+| `fontdefault` | Route::Control | Handled | — | [host_map.rs:311](../../crates/crysirror-artemis/src/host_map.rs#L311) |
+| `fontinit` | Route::Text | Handled | — | [host_map.rs:312](../../crates/crysirror-artemis/src/host_map.rs#L312) |
+| `glyph` | Route::Control | Handled | — | [host_map.rs:338](../../crates/crysirror-artemis/src/host_map.rs#L338) |
+| `goto` | Policy/platform refusal | Unsupported | shadowed by the framework's own `tags.goto` (system/extend/script.lua:109 returns 1 unconditionally); the native body 0x157230 is unreachable from the framework path and no corpus site queues `goto` | [host_map.rs:224](../../crates/crysirror-artemis/src/host_map.rs#L224) |
+| `hide` | Route::Control | Handled | — | [host_map.rs:342](../../crates/crysirror-artemis/src/host_map.rs#L342) |
+| `httpget` | Policy/platform refusal | Unsupported | network request | [host_map.rs:477](../../crates/crysirror-artemis/src/host_map.rs#L477) |
+| `httppost` | Policy/platform refusal | Unsupported | network request | [host_map.rs:478](../../crates/crysirror-artemis/src/host_map.rs#L478) |
+| `if` | Route::Control | Handled | — | [host_map.rs:466](../../crates/crysirror-artemis/src/host_map.rs#L466) |
+| `ime` | Unestablished contract | Open | IME session binding not established | [host_map.rs:339](../../crates/crysirror-artemis/src/host_map.rs#L339) |
+| `indent` | Route::Control | Handled | — | [host_map.rs:316](../../crates/crysirror-artemis/src/host_map.rs#L316) |
+| `jump` | Route::Control | Handled | — | [host_map.rs:232](../../crates/crysirror-artemis/src/host_map.rs#L232) |
+| `keyconfig` | Route::Control | Handled | — | [host_map.rs:251](../../crates/crysirror-artemis/src/host_map.rs#L251) |
+| `link` | Route::Control | Handled | — | [host_map.rs:323](../../crates/crysirror-artemis/src/host_map.rs#L323) |
+| `linkdisable` | Route::Control | Handled | — | [host_map.rs:327](../../crates/crysirror-artemis/src/host_map.rs#L327) |
+| `linkenable` | Route::Control | Handled | — | [host_map.rs:326](../../crates/crysirror-artemis/src/host_map.rs#L326) |
+| `linkreset` | Route::Control | Handled | — | [host_map.rs:325](../../crates/crysirror-artemis/src/host_map.rs#L325) |
+| `load` | Route::ClientSave | Handled | — | [host_map.rs:266](../../crates/crysirror-artemis/src/host_map.rs#L266) |
+| `loop` | Route::Control | Handled | — | [host_map.rs:470](../../crates/crysirror-artemis/src/host_map.rs#L470) |
+| `lyc` | Route::Layer | Handled | — | [host_map.rs:344](../../crates/crysirror-artemis/src/host_map.rs#L344) |
+| `lydel` | Route::Layer | Handled | — | [host_map.rs:345](../../crates/crysirror-artemis/src/host_map.rs#L345) |
+| `lydrag` | Policy/platform refusal | Unsupported | handler 0x16b940 resolves `id` and calls the node method at vtable +0x88 (the native editor's drag handle); the adapter has no pointer-drag editor surface, and both corpus sites are commented out | [host_map.rs:367](../../crates/crysirror-artemis/src/host_map.rs#L367) |
+| `lyedit` | Policy/platform refusal | Unsupported | handler 0x16ba90 reads `id` and hands the tag map to the node method at vtable +0x110, which consumes `mode` (add/multiply/negative) and `color`; the shared sprite carries one multiply tint, so no blend-mode or layer-colour destination exists | [host_map.rs:373](../../crates/crysirror-artemis/src/host_map.rs#L373) |
+| `lyevent` | Route::Control | Handled | — | [host_map.rs:363](../../crates/crysirror-artemis/src/host_map.rs#L363) |
+| `lyprop` | Route::Layer | Handled | — | [host_map.rs:357](../../crates/crysirror-artemis/src/host_map.rs#L357) |
+| `lyrename` | Route::Layer | Handled | — | [host_map.rs:356](../../crates/crysirror-artemis/src/host_map.rs#L356) |
+| `lysave` | Route::Capture | Handled | — | [host_map.rs:374](../../crates/crysirror-artemis/src/host_map.rs#L374) |
+| `lyshader` | Policy/platform refusal | Unsupported | D3DX9 custom shader profile has no shared shader path | [host_map.rs:358](../../crates/crysirror-artemis/src/host_map.rs#L358) |
+| `lytween` | Route::Layer | Handled | — | [host_map.rs:381](../../crates/crysirror-artemis/src/host_map.rs#L381) |
+| `lytweendel` | Route::Layer | Handled | — | [host_map.rs:382](../../crates/crysirror-artemis/src/host_map.rs#L382) |
+| `macroadd` | Route::Control | Handled | — | [host_map.rs:483](../../crates/crysirror-artemis/src/host_map.rs#L483) |
+| `macrodel` | Route::Control | Handled | — | [host_map.rs:484](../../crates/crysirror-artemis/src/host_map.rs#L484) |
+| `mouse` | Route::Control | Handled | — | [host_map.rs:252](../../crates/crysirror-artemis/src/host_map.rs#L252) |
+| `openbrowser` | Policy/platform refusal | Unsupported | external browser process | [host_map.rs:250](../../crates/crysirror-artemis/src/host_map.rs#L250) |
+| `print` | Route::MessageText | Handled | — | [host_map.rs:503](../../crates/crysirror-artemis/src/host_map.rs#L503) |
+| `prohibit` | Route::Control | Handled | — | [host_map.rs:315](../../crates/crysirror-artemis/src/host_map.rs#L315) |
+| `purchase` | Policy/platform refusal | Unsupported | storefront platform service | [host_map.rs:479](../../crates/crysirror-artemis/src/host_map.rs#L479) |
+| `rclick` | Route::Control | Handled | — | [host_map.rs:253](../../crates/crysirror-artemis/src/host_map.rs#L253) |
+| `reset` | Route::Control | Handled | — | [host_map.rs:287](../../crates/crysirror-artemis/src/host_map.rs#L287) |
+| `return` | Route::Control | Handled | — | [host_map.rs:234](../../crates/crysirror-artemis/src/host_map.rs#L234) |
+| `rp` | Route::Control | Handled | — | [host_map.rs:502](../../crates/crysirror-artemis/src/host_map.rs#L502) |
+| `rt` | Route::MessageText | Handled | — | [host_map.rs:305](../../crates/crysirror-artemis/src/host_map.rs#L305) |
+| `ruby` | Route::MessageText | Handled | — | [host_map.rs:318](../../crates/crysirror-artemis/src/host_map.rs#L318) |
+| `save` | Route::ClientSave | Handled | — | [host_map.rs:260](../../crates/crysirror-artemis/src/host_map.rs#L260) |
+| `savess` | Route::Capture | Handled | — | [host_map.rs:448](../../crates/crysirror-artemis/src/host_map.rs#L448) |
+| `scein` | Policy/platform refusal | Unsupported | PS Vita SCE platform API | [host_map.rs:306](../../crates/crysirror-artemis/src/host_map.rs#L306) |
+| `sceout` | Policy/platform refusal | Unsupported | PS Vita SCE platform API | [host_map.rs:307](../../crates/crysirror-artemis/src/host_map.rs#L307) |
+| `scetween` | Route::Control | Handled | — | [host_map.rs:314](../../crates/crysirror-artemis/src/host_map.rs#L314) |
+| `sefade` | Route::Audio | Handled | — | [host_map.rs:460](../../crates/crysirror-artemis/src/host_map.rs#L460) |
+| `sefadein` | Route::Audio | Handled | — | [host_map.rs:457](../../crates/crysirror-artemis/src/host_map.rs#L457) |
+| `sefadeout` | Route::Audio | Handled | — | [host_map.rs:458](../../crates/crysirror-artemis/src/host_map.rs#L458) |
+| `sepan` | Route::Audio | Handled | — | [host_map.rs:461](../../crates/crysirror-artemis/src/host_map.rs#L461) |
+| `seplay` | Route::Audio | Handled | — | [host_map.rs:456](../../crates/crysirror-artemis/src/host_map.rs#L456) |
+| `sestop` | Route::Audio | Handled | — | [host_map.rs:459](../../crates/crysirror-artemis/src/host_map.rs#L459) |
+| `setonautomodein` | Route::Control | Handled | — | [host_map.rs:417](../../crates/crysirror-artemis/src/host_map.rs#L417) |
+| `setonautomodeout` | Route::Control | Handled | — | [host_map.rs:419](../../crates/crysirror-artemis/src/host_map.rs#L419) |
+| `setonbacklogin` | Route::Control | Handled | — | [host_map.rs:433](../../crates/crysirror-artemis/src/host_map.rs#L433) |
+| `setonbacklogout` | Route::Control | Handled | — | [host_map.rs:435](../../crates/crysirror-artemis/src/host_map.rs#L435) |
+| `setonclick` | Route::Control | Handled | — | [host_map.rs:403](../../crates/crysirror-artemis/src/host_map.rs#L403) |
+| `setoncommandskipin` | Route::Control | Handled | — | [host_map.rs:421](../../crates/crysirror-artemis/src/host_map.rs#L421) |
+| `setoncommandskipout` | Route::Control | Handled | — | [host_map.rs:423](../../crates/crysirror-artemis/src/host_map.rs#L423) |
+| `setoncontrolskipin` | Route::Control | Handled | — | [host_map.rs:425](../../crates/crysirror-artemis/src/host_map.rs#L425) |
+| `setoncontrolskipout` | Route::Control | Handled | — | [host_map.rs:427](../../crates/crysirror-artemis/src/host_map.rs#L427) |
+| `setondirchg` | Route::Control | Handled | — | [host_map.rs:439](../../crates/crysirror-artemis/src/host_map.rs#L439) |
+| `setondrag` | Route::Control | Handled | — | [host_map.rs:411](../../crates/crysirror-artemis/src/host_map.rs#L411) |
+| `setondragin` | Route::Control | Handled | — | [host_map.rs:409](../../crates/crysirror-artemis/src/host_map.rs#L409) |
+| `setondragout` | Route::Control | Handled | — | [host_map.rs:413](../../crates/crysirror-artemis/src/host_map.rs#L413) |
+| `setonhidein` | Route::Control | Handled | — | [host_map.rs:429](../../crates/crysirror-artemis/src/host_map.rs#L429) |
+| `setonhideout` | Route::Control | Handled | — | [host_map.rs:431](../../crates/crysirror-artemis/src/host_map.rs#L431) |
+| `setonpush` | Route::Control | Handled | — | [host_map.rs:415](../../crates/crysirror-artemis/src/host_map.rs#L415) |
+| `setonrollout` | Route::Control | Handled | — | [host_map.rs:407](../../crates/crysirror-artemis/src/host_map.rs#L407) |
+| `setonrollover` | Route::Control | Handled | — | [host_map.rs:405](../../crates/crysirror-artemis/src/host_map.rs#L405) |
+| `setonsoundfinish` | Route::Control | Handled | — | [host_map.rs:443](../../crates/crysirror-artemis/src/host_map.rs#L443) |
+| `setonvideofinish` | Route::Control | Handled | — | [host_map.rs:441](../../crates/crysirror-artemis/src/host_map.rs#L441) |
+| `setonwindowbutton` | Route::Control | Handled | — | [host_map.rs:437](../../crates/crysirror-artemis/src/host_map.rs#L437) |
+| `sfade` | Route::Audio | Handled | — | [host_map.rs:454](../../crates/crysirror-artemis/src/host_map.rs#L454) |
+| `sfadein` | Route::Audio | Handled | — | [host_map.rs:450](../../crates/crysirror-artemis/src/host_map.rs#L450) |
+| `sfadeout` | Route::Audio | Handled | — | [host_map.rs:451](../../crates/crysirror-artemis/src/host_map.rs#L451) |
+| `skip` | Route::Control | Handled | — | [host_map.rs:501](../../crates/crysirror-artemis/src/host_map.rs#L501) |
+| `slider` | Route::Control | Handled | — | [host_map.rs:291](../../crates/crysirror-artemis/src/host_map.rs#L291) |
+| `span` | Route::Audio | Handled | — | [host_map.rs:455](../../crates/crysirror-artemis/src/host_map.rs#L455) |
+| `splay` | Route::Audio | Handled | — | [host_map.rs:449](../../crates/crysirror-artemis/src/host_map.rs#L449) |
+| `sstop` | Route::Audio | Handled | — | [host_map.rs:452](../../crates/crysirror-artemis/src/host_map.rs#L452) |
+| `statusbar` | Route::Control | Handled | — | [host_map.rs:249](../../crates/crysirror-artemis/src/host_map.rs#L249) |
+| `stop` | Route::Control | Handled | — | [host_map.rs:231](../../crates/crysirror-artemis/src/host_map.rs#L231) |
+| `sxfade` | Route::Audio | Handled | — | [host_map.rs:453](../../crates/crysirror-artemis/src/host_map.rs#L453) |
+| `tag` | Route::Control | Handled | — | [host_map.rs:230](../../crates/crysirror-artemis/src/host_map.rs#L230) |
+| `takess` | Route::Capture | Handled | — | [host_map.rs:447](../../crates/crysirror-artemis/src/host_map.rs#L447) |
+| `trans` | Route::Control | Handled | — | [host_map.rs:446](../../crates/crysirror-artemis/src/host_map.rs#L446) |
+| `trophy` | Policy/platform refusal | Unsupported | trophy platform service | [host_map.rs:480](../../crates/crysirror-artemis/src/host_map.rs#L480) |
+| `tweenset` | Route::Control | Handled | — | [host_map.rs:391](../../crates/crysirror-artemis/src/host_map.rs#L391) |
+| `uidel` | Route::Layer | Handled | — | [host_map.rs:292](../../crates/crysirror-artemis/src/host_map.rs#L292) |
+| `unison` | Route::Input | Handled | — | [host_map.rs:267](../../crates/crysirror-artemis/src/host_map.rs#L267) |
+| `var` | Route::Control | Handled | — | [host_map.rs:500](../../crates/crysirror-artemis/src/host_map.rs#L500) |
+| `vibrate` | Policy/platform refusal | Unsupported | device vibration outside the host contract | [host_map.rs:465](../../crates/crysirror-artemis/src/host_map.rs#L465) |
+| `video` | Route::Media | Handled | — | [host_map.rs:464](../../crates/crysirror-artemis/src/host_map.rs#L464) |
+| `voice` | Route::Audio | Handled | — | [host_map.rs:462](../../crates/crysirror-artemis/src/host_map.rs#L462) |
+| `wait` | Route::Input | Handled | — | [host_map.rs:294](../../crates/crysirror-artemis/src/host_map.rs#L294) |
+| `wordparts` | Route::Control | Handled | — | [host_map.rs:317](../../crates/crysirror-artemis/src/host_map.rs#L317) |
+| `writebacklog` | Route::Control | Handled | — | [host_map.rs:333](../../crates/crysirror-artemis/src/host_map.rs#L333) |
+
+## Subselectors and conditional dispatch
+
+Patterns retain their source namespace and guards. `_` is the fallback of that table. Boolean/optional results follow the function's return contract. Call-site names identify the implementation to inspect, including indirect service calls.
+
+### bindings.rs / Bindings::call
+
+```rust
+fn call(&mut self, lua: &mut Lua, id: u32, args: Vec<Value>) -> Result<Vec<Value>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `name; under name.as_str()="var"` | `_ if self.variables.contains_key(name)` | self.variables.get | Handled | [1328](../../crates/crysirror-artemis/src/bindings.rs#L1328) |
+| `name; under name.as_str()="var"` | `"game.os"` | Local state/value operations | Handled | [1331](../../crates/crysirror-artemis/src/bindings.rs#L1331) |
+| `name; under name.as_str()="var"` | `"game.width"` | Local state/value operations | Handled | [1332](../../crates/crysirror-artemis/src/bindings.rs#L1332) |
+| `name; under name.as_str()="var"` | `"game.height"` | Local state/value operations | Handled | [1333](../../crates/crysirror-artemis/src/bindings.rs#L1333) |
+| `name; under name.as_str()="var"` | `_` | Local state/value operations | Handled | [1334](../../crates/crysirror-artemis/src/bindings.rs#L1334) |
+| `name.as_str(); under name.as_str()="isDown" \| "isDownEdge" \| "isUpEdge"` | `"isDown"` | Local state/value operations | Handled | [1376](../../crates/crysirror-artemis/src/bindings.rs#L1376) |
+| `name.as_str(); under name.as_str()="isDown" \| "isDownEdge" \| "isUpEdge"` | `"isDownEdge"` | Local state/value operations | Handled | [1380](../../crates/crysirror-artemis/src/bindings.rs#L1380) |
+| `name.as_str(); under name.as_str()="isDown" \| "isDownEdge" \| "isUpEdge"` | `_` | Local state/value operations | Handled | [1384](../../crates/crysirror-artemis/src/bindings.rs#L1384) |
+| `name; under name.as_str()="overrideKey"` | `b"key"` | Local state/value operations | Handled | [1426](../../crates/crysirror-artemis/src/bindings.rs#L1426) |
+| `name; under name.as_str()="overrideKey"` | `b"status"` | Local state/value operations | Handled | [1431](../../crates/crysirror-artemis/src/bindings.rs#L1431) |
+| `name; under name.as_str()="overrideKey"` | `_` | Local state/value operations | Empty handler: Original no-op status not established | [1436](../../crates/crysirror-artemis/src/bindings.rs#L1436) |
+| `key; under name.as_str()="overrideKey" / status=Some(status)` | `Some(key) if (0..=0x13f).contains(&key)` | self.key_overrides.insert | Handled | [1443](../../crates/crysirror-artemis/src/bindings.rs#L1443) |
+| `key; under name.as_str()="overrideKey" / status=Some(status)` | `Some(_)` | Local state/value operations | Empty handler: Original no-op status not established | [1446](../../crates/crysirror-artemis/src/bindings.rs#L1446) |
+| `key; under name.as_str()="overrideKey" / status=Some(status)` | `None` | self.key_overrides.insert | Handled | [1447](../../crates/crysirror-artemis/src/bindings.rs#L1447) |
+| `key; under name.as_str()="overrideKey" / status=None` | `Some(key) if (0..=0x13f).contains(&key)` | self.key_overrides.remove | Handled | [1455](../../crates/crysirror-artemis/src/bindings.rs#L1455) |
+| `key; under name.as_str()="overrideKey" / status=None` | `Some(_)` | Local state/value operations | Empty handler: Original no-op status not established | [1458](../../crates/crysirror-artemis/src/bindings.rs#L1458) |
+| `key; under name.as_str()="overrideKey" / status=None` | `None` | self.key_overrides.clear | Handled | [1459](../../crates/crysirror-artemis/src/bindings.rs#L1459) |
+| `name; under name.as_str()="debugSkip"` | `b"index"` | Local state/value operations | Handled | [1576](../../crates/crysirror-artemis/src/bindings.rs#L1576) |
+| `name; under name.as_str()="debugSkip"` | `b"label"` | String::from_utf8 | Handled | [1581](../../crates/crysirror-artemis/src/bindings.rs#L1581) |
+| `name; under name.as_str()="debugSkip"` | `_` | Local state/value operations | Empty handler: Original no-op status not established | [1589](../../crates/crysirror-artemis/src/bindings.rs#L1589) |
+| `condition; under name.as_str()="setEventFilter" \| "setLogFilter"` | `name == "setEventFilter"` | Local state/value operations | Handled | [1606](../../crates/crysirror-artemis/src/bindings.rs#L1606) |
+| `condition; under name.as_str()="setEventFilter" \| "setLogFilter"` | `name == "setEventFilter"` | Local state/value operations | Handled | [1616](../../crates/crysirror-artemis/src/bindings.rs#L1616) |
+| `name.as_str()` | `"include"` | self.include, Vec::new | Handled | [1158](../../crates/crysirror-artemis/src/bindings.rs#L1158) |
+| `name.as_str()` | `"now"` | Local state/value operations | Handled | [1162](../../crates/crysirror-artemis/src/bindings.rs#L1162) |
+| `name.as_str()` | `"getFrameNumber"` | Local state/value operations | Handled | [1163](../../crates/crysirror-artemis/src/bindings.rs#L1163) |
+| `name.as_str()` | `"isFileExists"` | self.resolve_magic_path, self.resolve, self.save_file_exists, self.source.has_script | Handled | [1166](../../crates/crysirror-artemis/src/bindings.rs#L1166) |
+| `name.as_str()` | `"convertEncoding"` | Vec::new, String::from_utf8_lossy | Handled | [1183](../../crates/crysirror-artemis/src/bindings.rs#L1183) |
+| `name.as_str()` | `"setMagicPath"` | Value::Int, String::from_utf8, self.set_magic_path, Vec::new | Handled | [1227](../../crates/crysirror-artemis/src/bindings.rs#L1227) |
+| `name.as_str()` | `"setEventHandler"` | Vec::new, String::from_utf8, self.set_event_handler | Handled | [1268](../../crates/crysirror-artemis/src/bindings.rs#L1268) |
+| `name.as_str()` | `"var"` | std::str::from_utf8, self.variables.contains_key, self.variables.get | Handled | [1315](../../crates/crysirror-artemis/src/bindings.rs#L1315) |
+| `name.as_str()` | `"tag" \| "enqueueTag"` | self.enqueue, Vec::new | Handled | [1338](../../crates/crysirror-artemis/src/bindings.rs#L1338) |
+| `name.as_str()` | `"setTagFilter"` | self.install_tag_filter, Vec::new | Handled | [1342](../../crates/crysirror-artemis/src/bindings.rs#L1342) |
+| `name.as_str()` | `"isDown" \| "isDownEdge" \| "isUpEdge"` | Self::number_arg, host_map::key_press_mask | Handled | [1357](../../crates/crysirror-artemis/src/bindings.rs#L1357) |
+| `name.as_str()` | `"overrideKey"` | self.key_overrides.insert, self.key_overrides.remove, self.key_overrides.clear, Vec::new | Handled | [1400](../../crates/crysirror-artemis/src/bindings.rs#L1400) |
+| `name.as_str()` | `"getScriptStatus"` | Local state/value operations | Handled | [1464](../../crates/crysirror-artemis/src/bindings.rs#L1464) |
+| `name.as_str()` | `"setScriptStatus"` | Self::number_arg, self.set_script_status, Vec::new | Handled | [1465](../../crates/crysirror-artemis/src/bindings.rs#L1465) |
+| `name.as_str()` | `"getScriptWaitReason"` | Local state/value operations | Handled | [1472](../../crates/crysirror-artemis/src/bindings.rs#L1472) |
+| `name.as_str()` | `"getScriptStack"` | self.script_stack.iter, Value::Int, Value::bytes, Value::Table | Handled | [1482](../../crates/crysirror-artemis/src/bindings.rs#L1482) |
+| `name.as_str()` | `"setScriptStack"` | String::from_utf8, Vec::new | Handled | [1500](../../crates/crysirror-artemis/src/bindings.rs#L1500) |
+| `name.as_str()` | `"random"` | Local state/value operations | Handled | [1539](../../crates/crysirror-artemis/src/bindings.rs#L1539) |
+| `name.as_str()` | `"debugSkip"` | String::from_utf8, Vec::new | Handled | [1551](../../crates/crysirror-artemis/src/bindings.rs#L1551) |
+| `name.as_str()` | `"setEventFilter" \| "setLogFilter"` | Vec::new | Handled | [1600](../../crates/crysirror-artemis/src/bindings.rs#L1600) |
+| `name.as_str()` | `"file"` | self.resolve_magic_path, self.source.read_script | Handled | [1623](../../crates/crysirror-artemis/src/bindings.rs#L1623) |
+| `name.as_str()` | `"bindSurface" \| "bindSurfaceAsync"` | self.bind_surface, Vec::new | Handled | [1655](../../crates/crysirror-artemis/src/bindings.rs#L1655) |
+| `name.as_str()` | `"unbindSurface"` | self.unbind_surface, Vec::new | Handled | [1663](../../crates/crysirror-artemis/src/bindings.rs#L1663) |
+| `name.as_str()` | `"isLoadingSurface"` | Local state/value operations | Handled | [1667](../../crates/crysirror-artemis/src/bindings.rs#L1667) |
+| `name.as_str()` | `"clearSurfaceLoadQueue"` | Vec::new | Handled | [1674](../../crates/crysirror-artemis/src/bindings.rs#L1674) |
+| `name.as_str()` | `"isPush"` | Local state/value operations | Handled | [1680](../../crates/crysirror-artemis/src/bindings.rs#L1680) |
+| `name.as_str()` | `"isDecide"` | Local state/value operations | Handled | [1681](../../crates/crysirror-artemis/src/bindings.rs#L1681) |
+| `name.as_str()` | `"getMousePoint"` | Local state/value operations | Handled | [1685](../../crates/crysirror-artemis/src/bindings.rs#L1685) |
+| `name.as_str()` | `"getTouchPoint"` | Local state/value operations | Handled | [1689](../../crates/crysirror-artemis/src/bindings.rs#L1689) |
+| `name.as_str()` | `"getTouchCount"` | Local state/value operations | Handled | [1693](../../crates/crysirror-artemis/src/bindings.rs#L1693) |
+| `name.as_str()` | `"setUseMultiTouch"` | Self::flag, Vec::new | Handled | [1697](../../crates/crysirror-artemis/src/bindings.rs#L1697) |
+| `name.as_str()` | `"setUseTouchHold"` | Self::flag, Vec::new | Handled | [1701](../../crates/crysirror-artemis/src/bindings.rs#L1701) |
+| `name.as_str()` | `"setUseGlobalCapture"` | Self::flag, Vec::new | Handled | [1705](../../crates/crysirror-artemis/src/bindings.rs#L1705) |
+| `name.as_str()` | `"setFlickSensitivity"` | Self::number_arg, Vec::new | Handled | [1709](../../crates/crysirror-artemis/src/bindings.rs#L1709) |
+| `name.as_str()` | `other` | Local state/value operations | Handled | [1718](../../crates/crysirror-artemis/src/bindings.rs#L1718) |
+
+### bindings.rs / Bindings::enqueue
+
+```rust
+fn enqueue(&mut self, lua: &Lua, method: &str, args: &[Value]) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `&key` | `Value::Int(1)` | Local state/value operations | Handled | [961](../../crates/crysirror-artemis/src/bindings.rs#L961) |
+| `&key` | `Value::Int(index) if *index >= 2` | Local state/value operations | Handled | [962](../../crates/crysirror-artemis/src/bindings.rs#L962) |
+| `&key` | `other` | String::from_utf8_lossy | Handled | [963](../../crates/crysirror-artemis/src/bindings.rs#L963) |
+
+### bindings.rs / Bindings::resolve
+
+```rust
+fn resolve(&self, name: &str) -> Option<(String, Vec<u8>)>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `!name.contains('/') && !name.ends_with(".lua")` | Local state/value operations | Handled | [822](../../crates/crysirror-artemis/src/bindings.rs#L822) |
+| `condition` | `!name.starts_with("system/")` | Local state/value operations | Handled | [825](../../crates/crysirror-artemis/src/bindings.rs#L825) |
+
+### expr.rs / compare
+
+```rust
+fn compare(operator: &str, left: &str, right: &str) -> bool
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `operator` | `"=="` | Local state/value operations | Handled | [160](../../crates/crysirror-artemis/src/expr.rs#L160) |
+| `operator` | `"!="` | Local state/value operations | Handled | [164](../../crates/crysirror-artemis/src/expr.rs#L164) |
+| `operator` | `">="` | Local state/value operations | Handled | [168](../../crates/crysirror-artemis/src/expr.rs#L168) |
+| `operator` | `_` | Local state/value operations | Handled | [172](../../crates/crysirror-artemis/src/expr.rs#L172) |
+
+### expr.rs / eval
+
+```rust
+fn eval(text: &str, variables: &BTreeMap<String, Vec<u8>>) -> Result<String>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `!matches!(operator.as_str(), "!=" \| "==" \| ">=")` | Local state/value operations | Unsupported: Unconditional rejection | [73](../../crates/crysirror-artemis/src/expr.rs#L73) |
+
+### host_map.rs / callback_tag
+
+```rust
+fn callback_tag(name: &str) -> Option<(NativeEvent, CallbackSide)>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `let Some(rest) = name.strip_prefix("seton")` | Local state/value operations | Handled | [1318](../../crates/crysirror-artemis/src/host_map.rs#L1318) |
+| `condition` | `let Some(rest) = name.strip_prefix("delon")` | Local state/value operations | Handled | [1320](../../crates/crysirror-artemis/src/host_map.rs#L1320) |
+
+### save.rs / classify
+
+```rust
+fn classify(name: &str) -> Store
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `name.starts_with("g.")` | Local state/value operations | Handled | [105](../../crates/crysirror-artemis/src/save.rs#L105) |
+| `condition` | `name.starts_with("s.")` | Local state/value operations | Handled | [107](../../crates/crysirror-artemis/src/save.rs#L107) |
+| `condition` | `name.starts_with("t.")` | Local state/value operations | Handled | [109](../../crates/crysirror-artemis/src/save.rs#L109) |
+
+### script.rs / parse_asb
+
+```rust
+fn parse_asb(name: &str, bytes: &[u8]) -> Result<Vec<Item>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `kind` | `0` | Vec::new | Handled | [324](../../crates/crysirror-artemis/src/script.rs#L324) |
+| `kind` | `1` | ItemKind::Label | Handled | [346](../../crates/crysirror-artemis/src/script.rs#L346) |
+| `kind` | `other` | Local state/value operations | Unsupported: {name}: item {index}: unknown ASB item type {other} (want 0 command or 1 label) | [354](../../crates/crysirror-artemis/src/script.rs#L354) |
+
+### video.rs / VideoTask::tick
+
+```rust
+fn tick(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        skip_pressed: bool,
+    ) -> Result<VideoTick>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `let Some(frame) = host .media_frame(client, self.media) .with_context(\|\| format!("video `{}` (`{}`)", self.name, self.entry))?` | self.frames.saturating_add, host.media_image, anyhow::Error::from | Handled | [170](../../crates/crysirror-artemis/src/video.rs#L170) |
+
+### vm.rs / mount_from_code
+
+```rust
+fn mount_from_code(code: u8) -> Result<Mount>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [9419](../../crates/crysirror-artemis/src/vm.rs#L9419) |
+| `code` | `1` | Local state/value operations | Handled | [9420](../../crates/crysirror-artemis/src/vm.rs#L9420) |
+| `code` | `2` | Local state/value operations | Handled | [9421](../../crates/crysirror-artemis/src/vm.rs#L9421) |
+| `code` | `other` | Local state/value operations | Unsupported: artemis snapshot carries mount code {other}, not 0..=2 | [9422](../../crates/crysirror-artemis/src/vm.rs#L9422) |
+
+### vm.rs / scene_tween_param
+
+```rust
+fn scene_tween_param(raw: &str) -> (SceneTweenParam, bool)
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `name` | `"left"` | Local state/value operations | Handled | [1224](../../crates/crysirror-artemis/src/vm.rs#L1224) |
+| `name` | `"top"` | Local state/value operations | Handled | [1225](../../crates/crysirror-artemis/src/vm.rs#L1225) |
+| `name` | `"alpha"` | Local state/value operations | Handled | [1226](../../crates/crysirror-artemis/src/vm.rs#L1226) |
+| `name` | `"xscale"` | Local state/value operations | Handled | [1227](../../crates/crysirror-artemis/src/vm.rs#L1227) |
+| `name` | `"yscale"` | Local state/value operations | Handled | [1228](../../crates/crysirror-artemis/src/vm.rs#L1228) |
+| `name` | `"rotate"` | Local state/value operations | Handled | [1229](../../crates/crysirror-artemis/src/vm.rs#L1229) |
+| `name` | `_` | Local state/value operations | Handled | [1230](../../crates/crysirror-artemis/src/vm.rs#L1230) |
+
+### vm.rs / Boot::read
+
+```rust
+fn read(pack: &Pack) -> Result<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `key.trim().to_ascii_uppercase().as_str()` | `"WIDTH"` | Local state/value operations | Handled | [149](../../crates/crysirror-artemis/src/vm.rs#L149) |
+| `key.trim().to_ascii_uppercase().as_str()` | `"HEIGHT"` | Local state/value operations | Handled | [150](../../crates/crysirror-artemis/src/vm.rs#L150) |
+| `key.trim().to_ascii_uppercase().as_str()` | `"FPS"` | Local state/value operations | Handled | [151](../../crates/crysirror-artemis/src/vm.rs#L151) |
+| `key.trim().to_ascii_uppercase().as_str()` | `"BOOT"` | Local state/value operations | Handled | [152](../../crates/crysirror-artemis/src/vm.rs#L152) |
+| `key.trim().to_ascii_uppercase().as_str()` | `"SAVEPATH"` | Local state/value operations | Handled | [153](../../crates/crysirror-artemis/src/vm.rs#L153) |
+| `key.trim().to_ascii_uppercase().as_str()` | `_` | Local state/value operations | Empty handler: Original no-op status not established | [154](../../crates/crysirror-artemis/src/vm.rs#L154) |
+
+### vm.rs / Machine::apply_flag_tag
+
+```rust
+fn apply_flag_tag(&mut self, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under tag.name.as_str()="writebacklog"` | `let Some(mode) = tag.attr("mode")` | Local state/value operations | Handled | [7330](../../crates/crysirror-artemis/src/vm.rs#L7330) |
+| `tag.name.as_str()` | `"alreadyread"` | Local state/value operations | Handled | [7328](../../crates/crysirror-artemis/src/vm.rs#L7328) |
+| `tag.name.as_str()` | `"writebacklog"` | Local state/value operations | Handled | [7329](../../crates/crysirror-artemis/src/vm.rs#L7329) |
+| `tag.name.as_str()` | `"backlog"` | Local state/value operations | Handled | [7334](../../crates/crysirror-artemis/src/vm.rs#L7334) |
+| `tag.name.as_str()` | `"hide"` | Local state/value operations | Handled | [7353](../../crates/crysirror-artemis/src/vm.rs#L7353) |
+| `tag.name.as_str()` | `"skip"` | Local state/value operations | Handled | [7359](../../crates/crysirror-artemis/src/vm.rs#L7359) |
+| `tag.name.as_str()` | `"automode"` | Local state/value operations | Handled | [7365](../../crates/crysirror-artemis/src/vm.rs#L7365) |
+| `tag.name.as_str()` | `"rclick"` | Local state/value operations | Handled | [7380](../../crates/crysirror-artemis/src/vm.rs#L7380) |
+| `tag.name.as_str()` | `other` | Local state/value operations | Unsupported: {}: tag `{other}` has a flag contract but no field mapping | [7386](../../crates/crysirror-artemis/src/vm.rs#L7386) |
+
+### vm.rs / Machine::begin_transition
+
+```rust
+fn begin_transition(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<Option<VmYield>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!(kind, TransitionKind::Instant)` | Local state/value operations | Guard / allowlist: Predicate only; execution is defined by its caller | [8058](../../crates/crysirror-artemis/src/vm.rs#L8058) |
+
+### vm.rs / Machine::delete_animation
+
+```rust
+fn delete_animation(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `let Some(id) = tag.attr("id").map(\|id\| id.into_owned()) && let Some(removed) = self.animations.remove(&id)` | self.node_key, self.layers.contains_key, host.submit | Handled | [7140](../../crates/crysirror-artemis/src/vm.rs#L7140) |
+
+### vm.rs / Machine::fade_audio
+
+```rust
+fn fade_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.name.as_str()` | `"sfade"` | Local state/value operations | Handled | [6290](../../crates/crysirror-artemis/src/vm.rs#L6290) |
+| `tag.name.as_str()` | `_` | Local state/value operations | Handled | [6291](../../crates/crysirror-artemis/src/vm.rs#L6291) |
+| `condition` | `channel == SFX_CHANNEL && let Some(id) = tag.attr("id")` | Local state/value operations | Handled | [6317](../../crates/crysirror-artemis/src/vm.rs#L6317) |
+
+### vm.rs / Machine::fade_in_audio
+
+```rust
+fn fade_in_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `!bgm && let Some(id) = tag.attr("id")` | Local state/value operations | Handled | [6420](../../crates/crysirror-artemis/src/vm.rs#L6420) |
+
+### vm.rs / Machine::fade_out_audio
+
+```rust
+fn fade_out_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.name.as_str()` | `"sfadeout"` | Local state/value operations | Handled | [6445](../../crates/crysirror-artemis/src/vm.rs#L6445) |
+| `tag.name.as_str()` | `_` | Local state/value operations | Handled | [6446](../../crates/crysirror-artemis/src/vm.rs#L6446) |
+
+### vm.rs / Machine::fire_video_finish
+
+```rust
+fn fire_video_finish(&mut self, host: &mut dyn HostServices) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `let Some(function) = record .attrs .iter() .find(\|(name, _)\| name.as_str() == "function") .and_then(\|(_, value)\| value.as_deref()) .map(\|value\| String::from_utf8_lossy(value).into_owned())` | self.label.clone, self.invoke_lua_handler | Handled | [8489](../../crates/crysirror-artemis/src/vm.rs#L8489) |
+
+### vm.rs / Machine::layer_z
+
+```rust
+fn layer_z(&mut self, id: &str) -> i32
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `id.contains(".btn.")` | Local state/value operations | Handled | [4776](../../crates/crysirror-artemis/src/vm.rs#L4776) |
+| `condition` | `id.ends_with(".adv") \|\| id.ends_with(".name") \|\| id.contains(".adv.")` | Local state/value operations | Handled | [4779](../../crates/crysirror-artemis/src/vm.rs#L4779) |
+
+### vm.rs / Machine::pan_audio
+
+```rust
+fn pan_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.name.as_str()` | `"span"` | Local state/value operations | Handled | [6199](../../crates/crysirror-artemis/src/vm.rs#L6199) |
+| `tag.name.as_str()` | `_` | Local state/value operations | Handled | [6200](../../crates/crysirror-artemis/src/vm.rs#L6200) |
+| `condition` | `channel == SFX_CHANNEL && let Some(id) = tag.attr("id")` | Local state/value operations | Handled | [6226](../../crates/crysirror-artemis/src/vm.rs#L6226) |
+
+### vm.rs / Machine::play_audio
+
+```rust
+fn play_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.name.as_str()` | `"splay"` | Local state/value operations | Handled | [6062](../../crates/crysirror-artemis/src/vm.rs#L6062) |
+| `tag.name.as_str()` | `"sfadein"` | Local state/value operations | Handled | [6063](../../crates/crysirror-artemis/src/vm.rs#L6063) |
+| `tag.name.as_str()` | `"sxfade"` | Local state/value operations | Handled | [6064](../../crates/crysirror-artemis/src/vm.rs#L6064) |
+| `tag.name.as_str()` | `"seplay"` | Local state/value operations | Handled | [6065](../../crates/crysirror-artemis/src/vm.rs#L6065) |
+| `tag.name.as_str()` | `"sefadein"` | Local state/value operations | Handled | [6066](../../crates/crysirror-artemis/src/vm.rs#L6066) |
+| `tag.name.as_str()` | `_` | Local state/value operations | Handled | [6067](../../crates/crysirror-artemis/src/vm.rs#L6067) |
+
+### vm.rs / Machine::pump_input
+
+```rust
+fn pump_input(&mut self) -> Result<bool>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `host_map::key_press_mask(code).is_some_and(\|bit\| pressed & bit != 0) && self.fire_key_push(code)? && !self.click_wait` | Local state/value operations | Handled | [5594](../../crates/crysirror-artemis/src/vm.rs#L5594) |
+
+### vm.rs / Machine::record_animation
+
+```rust
+fn record_animation(&mut self, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under mode.as_str()="init" \| "add"` | `mode == "init"` | self.layer_z, self.animations.insert | Handled | [6763](../../crates/crysirror-artemis/src/vm.rs#L6763) |
+| `mode.as_str()` | `"init" \| "add"` | self.resolve_pack_path, Self::parse_animation_clip, self.layer_z, self.animations.insert, self.animation_time | Handled | [6745](../../crates/crysirror-artemis/src/vm.rs#L6745) |
+| `mode.as_str()` | `"end"` | self.animation_time, self.animations.get_mut | Handled | [6812](../../crates/crysirror-artemis/src/vm.rs#L6812) |
+| `mode.as_str()` | `_` | Local state/value operations | Handled | [6823](../../crates/crysirror-artemis/src/vm.rs#L6823) |
+
+### vm.rs / Machine::resume_click_wait
+
+```rust
+fn resume_click_wait(&mut self) -> Result<bool>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `matches!( top.items.get(top.at), Some(Item { kind: ItemKind::Tag { name, .. }, .. }) if name == "@" )` | Local state/value operations | Handled | [2710](../../crates/crysirror-artemis/src/vm.rs#L2710) |
+
+### vm.rs / Machine::run_command
+
+```rust
+fn run_command(&mut self, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `command.as_str()` | `"automode"` | Local state/value operations | Handled | [7486](../../crates/crysirror-artemis/src/vm.rs#L7486) |
+| `command.as_str()` | `"skip"` | Local state/value operations | Handled | [7487](../../crates/crysirror-artemis/src/vm.rs#L7487) |
+| `command.as_str()` | `other` | Local state/value operations | Unsupported: Unconditional rejection | [7488](../../crates/crysirror-artemis/src/vm.rs#L7488) |
+
+### vm.rs / Machine::run_native
+
+```rust
+fn run_native(
+        &mut self,
+        host: &mut dyn HostServices,
+        tag: Tag,
+        route: Route,
+        origin: Origin,
+    ) -> Result<Option<VmYield>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under tag.name.as_str()="scetween"` | `let Some(kind) = tag.attr("type")` | Local state/value operations | Handled | [3972](../../crates/crysirror-artemis/src/vm.rs#L3972) |
+| `condition; under tag.name.as_str()="scetween"` | `matches!(kind.as_ref(), "hide" \| "show")` | Local state/value operations | Handled | [3973](../../crates/crysirror-artemis/src/vm.rs#L3973) |
+| `tag.name.as_str()` | `"video"` | self.begin_video | Handled | [3318](../../crates/crysirror-artemis/src/vm.rs#L3318) |
+| `tag.name.as_str()` | `"jump"` | self.pack.open, Self::frame, self.frames.push, self.frames.last_mut, self.seek | Handled | [3319](../../crates/crysirror-artemis/src/vm.rs#L3319) |
+| `tag.name.as_str()` | `"call"` | self.resolve_pack_path, self.pack.open, Machine::frame, self.frames.last, Arc::clone | Handled | [3398](../../crates/crysirror-artemis/src/vm.rs#L3398) |
+| `tag.name.as_str()` | `"return"` | self.frames.pop, self.frames.last, self.frames.is_empty | Handled | [3446](../../crates/crysirror-artemis/src/vm.rs#L3446) |
+| `tag.name.as_str()` | `"if" \| "elseif"` | crate::expr::atoi, self.seek_item | Handled | [3471](../../crates/crysirror-artemis/src/vm.rs#L3471) |
+| `tag.name.as_str()` | `"stop" \| "exit" \| "EXIT"` | self.frames.last_mut, self.set_script_status, self.park_yield | Handled | [3495](../../crates/crysirror-artemis/src/vm.rs#L3495) |
+| `tag.name.as_str()` | `"calllua"` | self.lua_function, self.command_table, self.sync_host_state, self.drain_host_requests | Handled | [3515](../../crates/crysirror-artemis/src/vm.rs#L3515) |
+| `tag.name.as_str()` | `"@"` | self.set_script_status, self.consume_click_push, self.frames.last_mut | Handled | [3568](../../crates/crysirror-artemis/src/vm.rs#L3568) |
+| `tag.name.as_str()` | `"wait"` | self.begin_wait | Handled | [3588](../../crates/crysirror-artemis/src/vm.rs#L3588) |
+| `tag.name.as_str()` | `"trans"` | self.begin_transition | Handled | [3589](../../crates/crysirror-artemis/src/vm.rs#L3589) |
+| `tag.name.as_str()` | `"lyc"` | self.create_layer | Handled | [3590](../../crates/crysirror-artemis/src/vm.rs#L3590) |
+| `tag.name.as_str()` | `"lydel"` | self.remove_layer | Handled | [3594](../../crates/crysirror-artemis/src/vm.rs#L3594) |
+| `tag.name.as_str()` | `"lyprop"` | VmYield::WaitUntil | Handled | [3598](../../crates/crysirror-artemis/src/vm.rs#L3598) |
+| `tag.name.as_str()` | `"lyrename"` | self.rename_layer | Handled | [3602](../../crates/crysirror-artemis/src/vm.rs#L3602) |
+| `tag.name.as_str()` | `"reset"` | self.pack.open, Self::frame, self.label.clear, self.set_script_status, self.bindings.clear_queue | Handled | [3621](../../crates/crysirror-artemis/src/vm.rs#L3621) |
+| `tag.name.as_str()` | `"lytween"` | self.begin_tween | Handled | [3719](../../crates/crysirror-artemis/src/vm.rs#L3719) |
+| `tag.name.as_str()` | `"lytweendel"` | self.end_tweens | Handled | [3723](../../crates/crysirror-artemis/src/vm.rs#L3723) |
+| `tag.name.as_str()` | `"tweenset"` | self.open_tween_set | Handled | [3730](../../crates/crysirror-artemis/src/vm.rs#L3730) |
+| `tag.name.as_str()` | `"/tweenset"` | self.close_tween_set | Handled | [3734](../../crates/crysirror-artemis/src/vm.rs#L3734) |
+| `tag.name.as_str()` | `"rt"` | VmYield::WaitUntil | Handled | [3738](../../crates/crysirror-artemis/src/vm.rs#L3738) |
+| `tag.name.as_str()` | `"lyevent"` | self.register_layer_event | Handled | [3741](../../crates/crysirror-artemis/src/vm.rs#L3741) |
+| `tag.name.as_str()` | `"lysave"` | self.layers.get, self.node_key, self.pending_captures.push, VmYield::WaitUntil | Handled | [3745](../../crates/crysirror-artemis/src/vm.rs#L3745) |
+| `tag.name.as_str()` | `"takess"` | self.pending_captures.push, VmYield::WaitUntil | Handled | [3763](../../crates/crysirror-artemis/src/vm.rs#L3763) |
+| `tag.name.as_str()` | `"savess"` | host.begin_frame_capture | Handled | [3779](../../crates/crysirror-artemis/src/vm.rs#L3779) |
+| `tag.name.as_str()` | `"splay" \| "seplay" \| "voice" \| "sxfade"` | self.play_audio | Handled | [3785](../../crates/crysirror-artemis/src/vm.rs#L3785) |
+| `tag.name.as_str()` | `"sfadein" \| "sefadein"` | self.fade_in_audio | Handled | [3789](../../crates/crysirror-artemis/src/vm.rs#L3789) |
+| `tag.name.as_str()` | `"sfadeout" \| "sefadeout"` | self.fade_out_audio | Handled | [3793](../../crates/crysirror-artemis/src/vm.rs#L3793) |
+| `tag.name.as_str()` | `"sfade" \| "sefade"` | self.fade_audio | Handled | [3797](../../crates/crysirror-artemis/src/vm.rs#L3797) |
+| `tag.name.as_str()` | `"span" \| "sepan"` | self.pan_audio | Handled | [3801](../../crates/crysirror-artemis/src/vm.rs#L3801) |
+| `tag.name.as_str()` | `"sstop"` | self.stop_audio | Handled | [3805](../../crates/crysirror-artemis/src/vm.rs#L3805) |
+| `tag.name.as_str()` | `"sestop"` | self.stop_audio | Handled | [3810](../../crates/crysirror-artemis/src/vm.rs#L3810) |
+| `tag.name.as_str()` | `"/voice"` | self.stop_audio | Handled | [3815](../../crates/crysirror-artemis/src/vm.rs#L3815) |
+| `tag.name.as_str()` | `"fontinit"` | self.load_font | Handled | [3820](../../crates/crysirror-artemis/src/vm.rs#L3820) |
+| `tag.name.as_str()` | `"var"` | self.set_variable, VmYield::WaitUntil | Handled | [3824](../../crates/crysirror-artemis/src/vm.rs#L3824) |
+| `tag.name.as_str()` | `"chgmsg" \| "/chgmsg"` | self.select_message_layer | Handled | [3835](../../crates/crysirror-artemis/src/vm.rs#L3835) |
+| `tag.name.as_str()` | `"glyph"` | self.record_glyph | Handled | [3841](../../crates/crysirror-artemis/src/vm.rs#L3841) |
+| `tag.name.as_str()` | `"anime"` | self.record_animation, self.advance_animations | Handled | [3846](../../crates/crysirror-artemis/src/vm.rs#L3846) |
+| `tag.name.as_str()` | `"animedel"` | self.delete_animation | Handled | [3851](../../crates/crysirror-artemis/src/vm.rs#L3851) |
+| `tag.name.as_str()` | `"caption"` | self.set_caption | Handled | [3855](../../crates/crysirror-artemis/src/vm.rs#L3855) |
+| `tag.name.as_str()` | `"statusbar"` | Local state/value operations | Handled | [3862](../../crates/crysirror-artemis/src/vm.rs#L3862) |
+| `tag.name.as_str()` | `"alreadyread" \| "writebacklog" \| "backlog" \| "hide" \| "skip" \| "automode" \| "rclick"` | self.apply_flag_tag | Handled | [3866](../../crates/crysirror-artemis/src/vm.rs#L3866) |
+| `tag.name.as_str()` | `"keyconfig"` | self.set_key_config | Handled | [3871](../../crates/crysirror-artemis/src/vm.rs#L3871) |
+| `tag.name.as_str()` | `"mouse"` | self.move_mouse | Handled | [3875](../../crates/crysirror-artemis/src/vm.rs#L3875) |
+| `tag.name.as_str()` | `"autosave"` | self.set_autosave | Handled | [3879](../../crates/crysirror-artemis/src/vm.rs#L3879) |
+| `tag.name.as_str()` | `"exec"` | self.run_command | Handled | [3883](../../crates/crysirror-artemis/src/vm.rs#L3883) |
+| `tag.name.as_str()` | `"prohibit" \| "indent" \| "wordparts"` | self.set_message_layout | Handled | [3887](../../crates/crysirror-artemis/src/vm.rs#L3887) |
+| `tag.name.as_str()` | `"font"` | self.set_message_font | Handled | [3891](../../crates/crysirror-artemis/src/vm.rs#L3891) |
+| `tag.name.as_str()` | `"print"` | VmYield::WaitUntil | Handled | [3898](../../crates/crysirror-artemis/src/vm.rs#L3898) |
+| `tag.name.as_str()` | `"ruby"` | self.open_ruby | Handled | [3901](../../crates/crysirror-artemis/src/vm.rs#L3901) |
+| `tag.name.as_str()` | `"/ruby"` | VmYield::WaitUntil | Handled | [3905](../../crates/crysirror-artemis/src/vm.rs#L3905) |
+| `tag.name.as_str()` | `"rp"` | self.run_backlog_annotation | Handled | [3908](../../crates/crysirror-artemis/src/vm.rs#L3908) |
+| `tag.name.as_str()` | `"tag"` | self.enqueue_native_tag | Handled | [3914](../../crates/crysirror-artemis/src/vm.rs#L3914) |
+| `tag.name.as_str()` | `"loop"` | self.run_loop | Handled | [3918](../../crates/crysirror-artemis/src/vm.rs#L3918) |
+| `tag.name.as_str()` | `"macroadd"` | self.add_macro | Handled | [3919](../../crates/crysirror-artemis/src/vm.rs#L3919) |
+| `tag.name.as_str()` | `"macrodel"` | self.delete_macro | Handled | [3923](../../crates/crysirror-artemis/src/vm.rs#L3923) |
+| `tag.name.as_str()` | `"avoid"` | self.begin_avoid | Handled | [3927](../../crates/crysirror-artemis/src/vm.rs#L3927) |
+| `tag.name.as_str()` | `"unison"` | self.begin_unison | Handled | [3928](../../crates/crysirror-artemis/src/vm.rs#L3928) |
+| `tag.name.as_str()` | `"slider"` | self.record_slider | Handled | [3929](../../crates/crysirror-artemis/src/vm.rs#L3929) |
+| `tag.name.as_str()` | `"uidel"` | self.delete_ui | Handled | [3933](../../crates/crysirror-artemis/src/vm.rs#L3933) |
+| `tag.name.as_str()` | `"backloglayer"` | self.bind_backlog_layer | Handled | [3937](../../crates/crysirror-artemis/src/vm.rs#L3937) |
+| `tag.name.as_str()` | `"fontdefault"` | self.set_default_font | Handled | [3941](../../crates/crysirror-artemis/src/vm.rs#L3941) |
+| `tag.name.as_str()` | `"/font"` | self.pop_font | Handled | [3945](../../crates/crysirror-artemis/src/vm.rs#L3945) |
+| `tag.name.as_str()` | `"link"` | self.open_link | Handled | [3949](../../crates/crysirror-artemis/src/vm.rs#L3949) |
+| `tag.name.as_str()` | `"/link"` | self.close_link | Handled | [3953](../../crates/crysirror-artemis/src/vm.rs#L3953) |
+| `tag.name.as_str()` | `"linkreset"` | self.links.clear | Handled | [3957](../../crates/crysirror-artemis/src/vm.rs#L3957) |
+| `tag.name.as_str()` | `"linkenable" \| "linkdisable"` | self.toggle_links | Handled | [3963](../../crates/crysirror-artemis/src/vm.rs#L3963) |
+| `tag.name.as_str()` | `other if host_map::callback_tag(other).is_some()` | self.update_callback | Handled | [3967](../../crates/crysirror-artemis/src/vm.rs#L3967) |
+| `tag.name.as_str()` | `"scetween"` | self.update_scene_tween | Handled | [3971](../../crates/crysirror-artemis/src/vm.rs#L3971) |
+| `tag.name.as_str()` | `"save"` | self.write_save | Handled | [3987](../../crates/crysirror-artemis/src/vm.rs#L3987) |
+| `tag.name.as_str()` | `"load"` | self.load_save | Handled | [3994](../../crates/crysirror-artemis/src/vm.rs#L3994) |
+| `tag.name.as_str()` | `"flip"` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [4003](../../crates/crysirror-artemis/src/vm.rs#L4003) |
+| `tag.name.as_str()` | `other` | Local state/value operations | Unsupported: Unconditional rejection | [4004](../../crates/crysirror-artemis/src/vm.rs#L4004) |
+
+### vm.rs / Machine::select_message_layer
+
+```rust
+fn select_message_layer(&mut self, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `tag.name == "/chgmsg"` | self.message_layers.pop | Handled | [6631](../../crates/crysirror-artemis/src/vm.rs#L6631) |
+
+### vm.rs / Machine::set_message_layout
+
+```rust
+fn set_message_layout(&mut self, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.name.as_str()` | `"prohibit"` | Local state/value operations | Handled | [7522](../../crates/crysirror-artemis/src/vm.rs#L7522) |
+| `tag.name.as_str()` | `"indent"` | Local state/value operations | Handled | [7530](../../crates/crysirror-artemis/src/vm.rs#L7530) |
+| `tag.name.as_str()` | `"wordparts"` | Local state/value operations | Handled | [7544](../../crates/crysirror-artemis/src/vm.rs#L7544) |
+| `tag.name.as_str()` | `other` | Local state/value operations | Unsupported: {}: tag `{other}` has a layout contract but no field mapping | [7549](../../crates/crysirror-artemis/src/vm.rs#L7549) |
+
+### vm.rs / Machine::step
+
+```rust
+fn step(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        budget: u32,
+    ) -> Result<VmYield>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under item.kind=ItemKind::Tag { name, attrs }` | `tag.name == "wt"` | self.bindings.queue_empty, VmYield::WaitUntil | Handled | [2978](../../crates/crysirror-artemis/src/vm.rs#L2978) |
+
+### vm.rs / Machine::stop_audio
+
+```rust
+fn stop_audio(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.name.as_str()` | `"sstop" \| "sfadeout"` | Local state/value operations | Handled | [6473](../../crates/crysirror-artemis/src/vm.rs#L6473) |
+| `tag.name.as_str()` | `"sestop" \| "sefadeout"` | Local state/value operations | Handled | [6474](../../crates/crysirror-artemis/src/vm.rs#L6474) |
+| `tag.name.as_str()` | `_` | Local state/value operations | Handled | [6475](../../crates/crysirror-artemis/src/vm.rs#L6475) |
+| `condition` | `let Some(id) = tag.attr("id")` | Local state/value operations | Handled | [6487](../../crates/crysirror-artemis/src/vm.rs#L6487) |
+
+### vm.rs / Machine::update_scene_tween
+
+```rust
+fn update_scene_tween(&mut self, tag: &Tag) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `tag.attr("mode").as_deref().unwrap_or_default()` | `"init"` | self.init_scene_tween | Handled | [7166](../../crates/crysirror-artemis/src/vm.rs#L7166) |
+| `tag.attr("mode").as_deref().unwrap_or_default()` | `"add"` | self.add_scene_tween | Handled | [7167](../../crates/crysirror-artemis/src/vm.rs#L7167) |
+| `tag.attr("mode").as_deref().unwrap_or_default()` | `_` | Local state/value operations | Handled | [7168](../../crates/crysirror-artemis/src/vm.rs#L7168) |
+
+### vm.rs / Tag::only
+
+```rust
+fn only(&self, allowed: &[&str]) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `allowed.contains(&name.as_str()) \|\| name == "eq" \|\| positional` | Local state/value operations | Handled | [432](../../crates/crysirror-artemis/src/vm.rs#L432) |
+
+### vm.rs / TransitionList::from_type
+
+```rust
+fn from_type(name: &str) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `name` | `"in"` | Local state/value operations | Handled | [1201](../../crates/crysirror-artemis/src/vm.rs#L1201) |
+| `name` | `"out"` | Local state/value operations | Handled | [1202](../../crates/crysirror-artemis/src/vm.rs#L1202) |
+| `name` | `"show"` | Local state/value operations | Handled | [1203](../../crates/crysirror-artemis/src/vm.rs#L1203) |
+| `name` | `"hide"` | Local state/value operations | Handled | [1204](../../crates/crysirror-artemis/src/vm.rs#L1204) |
+| `name` | `"backlog_down_in"` | Local state/value operations | Handled | [1205](../../crates/crysirror-artemis/src/vm.rs#L1205) |
+| `name` | `"backlog_down_out"` | Local state/value operations | Handled | [1206](../../crates/crysirror-artemis/src/vm.rs#L1206) |
+| `name` | `"backlog_up_in"` | Local state/value operations | Handled | [1207](../../crates/crysirror-artemis/src/vm.rs#L1207) |
+| `name` | `"backlog_up_out"` | Local state/value operations | Handled | [1208](../../crates/crysirror-artemis/src/vm.rs#L1208) |
+| `name` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [1209](../../crates/crysirror-artemis/src/vm.rs#L1209) |
