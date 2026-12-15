@@ -60,6 +60,20 @@
 //! not a restoration`**: the compact command effects and the retail scene
 //! selection are still unrecovered, and operators outside the table still stop
 //! the session with their names, which the `Blocked` state draws.
+//!
+//! ## The playable Game scene (M2 05.1/05.2)
+//!
+//! The Game scene draws the copy's own background art: a `0x1e` `bg*` object
+//! reads its `Graphics.bsa` `bg/<name>.bsg` entry (or the `bsxx.cfg` `sfx bg`
+//! substitute) and publishes shared `Visual::Sprite` layers under the text
+//! (`vm::BACKGROUND_VISUAL_BASE`), and a line shown before the first `0x1e`
+//! `bg*` object draws the copy's first `bg/*.bsg` backdrop instead of a black
+//! canvas (`vm::Machine::ensure_background`). The delivered path's named gaps
+//! are classified in [`PLAYABLE_GAPS`]: eleven are closed by the rewritten
+//! title/game layer (LEFT/RIGHT/CTRL title keys, in-game F5/F9 save/load and
+//! title 读取, backlog/auto/skip, settings overlay, Game→Title return,
+//! `0x33`/`0x34` select menu, backlog/scroll-bar paging) and two are named
+//! `Absent` with their evidence (`transition`, `modal-overlay`).
 
 use crate::entry::{Scene, SceneManager};
 use crate::save::{self, SavedScene, SessionSnapshot};
@@ -82,6 +96,126 @@ use std::sync::Arc;
 
 /// Factory name and engine id, frozen by the domain proposal.
 pub const ENGINE_ID: &str = "bishop";
+
+/// The terminal state of one named Bishop playable-loop gap (M2 closure).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapState {
+    /// Closed by an engine surface; `evidence` names where it lives.
+    Closed,
+    /// The delivered path carries no such surface; `evidence` names why.
+    Absent,
+    /// Unclassified: the delivery gate refuses a table carrying this state.
+    Open,
+}
+
+impl GapState {
+    /// The diagnostics spelling of this state.
+    pub fn label(self) -> &'static str {
+        match self {
+            GapState::Closed => "closed",
+            GapState::Absent => "absent",
+            GapState::Open => "open",
+        }
+    }
+}
+
+/// One named delivery gap of the Bishop playable loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayableGap {
+    pub id: &'static str,
+    pub state: GapState,
+    pub evidence: &'static str,
+}
+
+/// The 13 named Bishop playable-loop gaps of the M2 closure: every entry is
+/// `Closed` (carried by an engine surface through the rewritten title/game
+/// layer) or `Absent` (the delivered path has no such surface, with the
+/// evidence named); no entry stays `Open`.
+///
+/// `Closed` covers the title cursor/cancel keys (LEFT/RIGHT/CTRL), the
+/// rewritten in-game save/load keys and title 读取, the backlog, auto and skip
+/// modes, the settings overlay, the Game→Title return, the `0x33`/`0x34`
+/// select menu and the backlog/scroll-bar paging. `Absent` names the two
+/// surfaces the delivered data carries no decoded carrier for: transitions
+/// (the `0x28`/`0x26` mask commands stay recorded no-ops) and the save
+/// confirmation modal overlay (the rewritten save is the immediate schema-1
+/// store).
+pub const PLAYABLE_GAPS: &[PlayableGap] = &[
+    PlayableGap {
+        id: "control-left",
+        state: GapState::Closed,
+        evidence: "title_scene.rs TitleMenu::tick: LEFT (like UP) moves the cursor to the previous item, cyclic",
+    },
+    PlayableGap {
+        id: "control-right",
+        state: GapState::Closed,
+        evidence: "title_scene.rs TitleMenu::tick: RIGHT (like DOWN) moves the cursor to the next item, cyclic",
+    },
+    PlayableGap {
+        id: "control-cancel",
+        state: GapState::Closed,
+        evidence: "title_scene.rs TitleMenu::tick: CTRL cancels like ESCAPE (cursor reset, diagnostic and listed slot cleared)",
+    },
+    PlayableGap {
+        id: "save",
+        state: GapState::Closed,
+        evidence: "adapter.rs BishopVm::save_session/load_session with IN_GAME_SAVE_KEY F5 / IN_GAME_LOAD_KEY F9 slot 0; the title 读取 item lists and loads the rewritten slot",
+    },
+    PlayableGap {
+        id: "backlog",
+        state: GapState::Closed,
+        evidence: "vm.rs Machine::tick_ui: TAB/wheel opens the message backlog (BACKLOG_VISUAL_ID); ESC/ENTER/TAB close",
+    },
+    PlayableGap {
+        id: "auto",
+        state: GapState::Closed,
+        evidence: "vm.rs Machine::tick_ui: KEY_A toggles auto advance (AUTO_ADVANCE_MS)",
+    },
+    PlayableGap {
+        id: "skip",
+        state: GapState::Closed,
+        evidence: "vm.rs Machine::tick_ui: CTRL toggles skip; a waiting line advances on the next tick",
+    },
+    PlayableGap {
+        id: "config",
+        state: GapState::Closed,
+        evidence: "title_scene.rs ConfigOverlay: 设置 opens the adapter settings overlay and persists bishop/config/settings.json",
+    },
+    PlayableGap {
+        id: "return_title",
+        state: GapState::Closed,
+        evidence: "adapter.rs BishopVm::tick_game: MOUSE_RIGHT returns to Title through SceneManager::return_to_title",
+    },
+    PlayableGap {
+        id: "choice",
+        state: GapState::Closed,
+        evidence: "vm.rs Machine::exec_select_option/exec_select_end: 0x33/0x34 rows draw through SELECT_VISUAL_ID and the pick writes #select_type",
+    },
+    PlayableGap {
+        id: "page",
+        state: GapState::Closed,
+        evidence: "vm.rs Machine::tick_ui backlog paging PAGE_UP/PAGE_DOWN/WHEEL with BACKLOG_PAGE_LINES; units/scroll_bar.rs wheel/page stepping",
+    },
+    PlayableGap {
+        id: "transition",
+        state: GapState::Absent,
+        evidence: "the reachable Game flow stages no decoded transition: the 0x28 mask commands (mask_move/mask_morning) and 0x26 stay recorded no-ops (command table recovered only at opcode→vtable level) and the flow reaches the 0x37 custom map handoff without a transition surface",
+    },
+    PlayableGap {
+        id: "modal-overlay",
+        state: GapState::Absent,
+        evidence: "the rewritten save is the immediate schema-1 store (F5/F9, no native save dialog, SATD-bishop-save-body): no save confirmation overlay face exists; the title ConfigOverlay/MuseumView own modal input on the menu plane",
+    },
+];
+
+/// The gaps a table still leaves `Open`: empty for [`PLAYABLE_GAPS`]. The
+/// delivery gate reads this list; a non-empty result rejects the table.
+pub fn unresolved_gaps(gaps: &[PlayableGap]) -> Vec<&'static str> {
+    gaps.iter()
+        .filter(|gap| gap.state == GapState::Open)
+        .map(|gap| gap.id)
+        .collect()
+}
 
 /// Schema of the rewritten session save (design §02.10.10) and of the
 /// `VmAdapter` snapshot identifier.
@@ -667,6 +801,26 @@ impl VmAdapter for BishopVm {
             "title_menu_cursor": scenes.menu().cursor(),
             "title_menu_diagnostic": scenes.menu().diagnostic(),
             "title_menu_assets": scenes.menu().asset_diagnostics(),
+            "playable_gaps": {
+                "total": PLAYABLE_GAPS.len(),
+                "closed": PLAYABLE_GAPS
+                    .iter()
+                    .filter(|gap| gap.state == GapState::Closed)
+                    .count(),
+                "absent": PLAYABLE_GAPS
+                    .iter()
+                    .filter(|gap| gap.state == GapState::Absent)
+                    .count(),
+                "open": unresolved_gaps(PLAYABLE_GAPS),
+                "entries": PLAYABLE_GAPS
+                    .iter()
+                    .map(|gap| serde_json::json!({
+                        "id": gap.id,
+                        "state": gap.state.label(),
+                        "evidence": gap.evidence,
+                    }))
+                    .collect::<Vec<_>>(),
+            },
             "error": self.error,
         });
         serde_json::to_vec(&value).unwrap_or_default()
@@ -691,4 +845,878 @@ impl VmFactory for Factory {
 pub fn register(registry: &mut AdapterRegistry) -> Result<()> {
     registry.register(ENGINE_ID, Arc::new(Factory))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod playable_loop_tests {
+    use super::*;
+    use crate::title_scene::{BACKGROUND_ASSET, GRAPHICS_ARCHIVE, MENU, TitleMenu};
+    use crate::vm::{
+        AUTO_ADVANCE_MS, AUTO_STATUS_VISUAL_ID, BACKGROUND_VISUAL_BASE, BACKGROUND_Z,
+        BACKLOG_PAGE_LINES, BACKLOG_VISUAL_ID, BOOT_ARCHIVE, BOOT_SCRIPT, CANVAS, MESSAGE_VISUAL_ID,
+        TEXT_FACE, Machine, SCRIPT_PACK,
+    };
+    use crysirror_core::image_processing::ImageResource;
+    use crysirror_core::path::{Mount, VfsPath};
+    use crysirror_core::service::{
+        ClientStorage, FileSystem, HostServices, InputFrame, UploadedImage, buttons,
+    };
+    use crysirror_core::state::{Command, Limits, SceneState, Visual};
+    use crysirror_core::vm::VmAdapter;
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    const CLIENT: ClientId = ClientId(71);
+    const NOW: u64 = 9_000;
+
+    const BOOT: &str = r#"
+math.randomseed( 0 );
+KEY_A = 0x41;
+CommonData = CommonData or {};
+PrivateData = PrivateData or {};
+function StoreCommonData( _out )
+	OutputData( _out, CommonData );
+end
+function RestoreCommonData( _in )
+	InputData( _in, CommonData );
+end
+"#;
+
+    // ---- synthetic assets --------------------------------------------------
+
+    fn put(value: u32, out: &mut [u8], at: usize) {
+        out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn build_bsa(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let count = entries.len();
+        let index_size = count * 12;
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(count);
+        for (_, body) in entries {
+            offsets.push(16 + data.len() as u32);
+            data.extend_from_slice(body);
+        }
+        let index_offset = (16 + data.len()) as u32;
+        let names_base = index_offset as usize + index_size;
+        let mut names = Vec::new();
+        let mut records = Vec::with_capacity(index_size);
+        for ((name, body), offset) in entries.iter().zip(&offsets) {
+            records.extend_from_slice(&(names.len() as i32).to_le_bytes());
+            records.extend_from_slice(&offset.to_le_bytes());
+            records.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            names.extend_from_slice(name.as_bytes());
+            names.push(0);
+        }
+        let mut volume = Vec::with_capacity(names_base + names.len());
+        volume.extend_from_slice(b"BSAr");
+        volume.extend_from_slice(b"c\0");
+        volume.extend_from_slice(&[0, 0]);
+        volume.extend_from_slice(&3i16.to_le_bytes());
+        volume.extend_from_slice(&(count as i16).to_le_bytes());
+        volume.extend_from_slice(&index_offset.to_le_bytes());
+        volume.extend_from_slice(&data);
+        volume.extend_from_slice(&records);
+        volume.extend_from_slice(&names);
+        volume
+    }
+
+    /// An uncompressed 32-bit `BSS-Graphics` frame filled with one pixel.
+    fn bsg_flat(width: u16, height: u16, rgba: [u8; 4]) -> Vec<u8> {
+        let unpacked = width as usize * height as usize * 4;
+        let mut file = vec![0u8; 0x40];
+        file[..13].copy_from_slice(b"BSS-Graphics\0");
+        file[0x12..0x16].copy_from_slice(&(unpacked as i32).to_le_bytes());
+        file[0x16..0x18].copy_from_slice(&width.to_le_bytes());
+        file[0x18..0x1A].copy_from_slice(&height.to_le_bytes());
+        file[0x30] = 0;
+        file[0x31] = 0;
+        file[0x32..0x36].copy_from_slice(&(0x40i32).to_le_bytes());
+        file[0x36..0x3A].copy_from_slice(&(unpacked as i32).to_le_bytes());
+        let mut data = vec![0u8; unpacked];
+        for pixel in data.chunks_exact_mut(4) {
+            pixel.copy_from_slice(&[rgba[2], rgba[1], rgba[0], rgba[3]]);
+        }
+        file.extend_from_slice(&data);
+        file
+    }
+
+    fn append_name_table(
+        out: &mut Vec<u8>,
+        index_descriptor: usize,
+        blob_descriptor: usize,
+        entries: &[&str],
+    ) {
+        let index_at = out.len() as u32;
+        let mut blob = Vec::new();
+        let mut offsets = Vec::with_capacity(entries.len());
+        for entry in entries {
+            offsets.push((blob.len() / 2) as u32);
+            for unit in entry.encode_utf16() {
+                blob.extend_from_slice(&unit.to_le_bytes());
+            }
+            blob.extend_from_slice(&[0, 0]);
+        }
+        for offset in &offsets {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+        put(index_at, out, 0x38 + index_descriptor * 8);
+        put((offsets.len() * 4) as u32, out, 0x38 + index_descriptor * 8 + 4);
+        put(out.len() as u32, out, 0x38 + blob_descriptor * 8);
+        put(blob.len() as u32, out, 0x38 + blob_descriptor * 8 + 4);
+        out.extend_from_slice(&blob);
+    }
+
+    /// One synthetic `BSXScript 3.3` container with the label, object-name,
+    /// variable, speaker and message tables the machine indexes.
+    fn build_program(
+        code: &[u8],
+        labels: &[(&str, u32)],
+        names: &[&str],
+        variables: &[&str],
+        speakers: &[&str],
+        messages: &[&str],
+    ) -> Vec<u8> {
+        let code_offset = 0x100usize;
+        let index_offset = code_offset + code.len();
+        let names_offset = index_offset + labels.len() * 8;
+        let mut out = vec![0u8; names_offset];
+        out[..10].copy_from_slice(b"BSXScript ");
+        out[10..13].copy_from_slice(b"3.3");
+        put(0x400, &mut out, 0x10);
+        put(3, &mut out, 0x14);
+        put(0x56, &mut out, 0x18);
+        put(1, &mut out, 0x1C);
+        put(0xA8, &mut out, 0x20);
+        put(0, &mut out, 0x24);
+        put(0, &mut out, 0x28);
+        put(code_offset as u32, &mut out, 0x2C);
+        put(code.len() as u32, &mut out, 0x30);
+        put(0, &mut out, 0x34);
+        put(index_offset as u32, &mut out, 0x38);
+        put((labels.len() * 8) as u32, &mut out, 0x3C);
+        put(names_offset as u32, &mut out, 0x40);
+        let mut names_blob = Vec::new();
+        let mut name_offsets = Vec::with_capacity(labels.len());
+        for (name, _) in labels {
+            name_offsets.push((names_blob.len() / 2) as u32);
+            for unit in name.encode_utf16() {
+                names_blob.extend_from_slice(&unit.to_le_bytes());
+            }
+            names_blob.extend_from_slice(&[0, 0]);
+        }
+        put(names_blob.len() as u32, &mut out, 0x44);
+        out[code_offset..code_offset + code.len()].copy_from_slice(code);
+        for (id, (_, code_off)) in labels.iter().enumerate() {
+            put(*code_off, &mut out, index_offset + 8 * id);
+            put(name_offsets[id], &mut out, index_offset + 8 * id + 4);
+        }
+        out.extend_from_slice(&names_blob);
+        append_name_table(&mut out, 2, 3, names);
+        append_name_table(&mut out, 6, 7, variables);
+        append_name_table(&mut out, 10, 11, speakers);
+        append_name_table(&mut out, 12, 13, messages);
+        out
+    }
+
+    fn marker(id: u32) -> Vec<u8> {
+        let mut bytes = vec![0x38];
+        bytes.extend_from_slice(&id.to_le_bytes());
+        bytes
+    }
+
+    fn operand(op: u8, value: u32) -> Vec<u8> {
+        let mut bytes = vec![op];
+        bytes.extend_from_slice(&value.to_le_bytes());
+        bytes
+    }
+
+    fn mov18(dest_kind: u8, dest_id: u32, source_kind: u8, source_value: u32) -> Vec<u8> {
+        let mut bytes = vec![0u8; 18];
+        bytes[0] = 0x12;
+        bytes[6] = dest_kind;
+        bytes[7] = 1;
+        bytes[8..12].copy_from_slice(&dest_id.to_le_bytes());
+        bytes[12] = source_kind;
+        bytes[13] = 1;
+        bytes[14..18].copy_from_slice(&source_value.to_le_bytes());
+        bytes
+    }
+
+    fn message_line(message: u32) -> Vec<u8> {
+        let mut bytes = vec![0x1D, 0];
+        bytes.extend_from_slice(&message.to_le_bytes());
+        bytes
+    }
+
+    // ---- recording host ----------------------------------------------------
+
+    struct TestHost {
+        assets: Vec<(String, Vec<u8>)>,
+        now: u64,
+        commands: Vec<Command>,
+        scene: SceneState,
+        published: Vec<[u32; 2]>,
+        saves: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl TestHost {
+        fn new(assets: &[(&str, Vec<u8>)]) -> Self {
+            Self {
+                assets: assets
+                    .iter()
+                    .map(|(name, bytes)| ((*name).to_owned(), bytes.clone()))
+                    .collect(),
+                now: NOW,
+                commands: Vec::new(),
+                scene: SceneState::default(),
+                published: Vec::new(),
+                saves: Arc::new(Mutex::new(BTreeMap::new())),
+            }
+        }
+    }
+
+    struct SaveStore(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+    impl ClientStorage for SaveStore {
+        fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            assert_eq!(path.mount(), Mount::Save);
+            self.0
+                .lock()
+                .unwrap()
+                .get(path.relative())
+                .cloned()
+                .ok_or(crysirror_core::Error::NotFound)
+        }
+
+        fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+            assert_eq!(path.mount(), Mount::Save);
+            self.0
+                .lock()
+                .unwrap()
+                .insert(path.relative().to_owned(), data.to_vec());
+            Ok(())
+        }
+
+        fn remove(&self, path: &VfsPath) -> crysirror_core::Result<()> {
+            assert_eq!(path.mount(), Mount::Save);
+            self.0
+                .lock()
+                .unwrap()
+                .remove(path.relative())
+                .map(|_| ())
+                .ok_or(crysirror_core::Error::NotFound)
+        }
+
+        fn list(&self, mount: Mount, dir: &str) -> crysirror_core::Result<Vec<String>> {
+            assert_eq!(mount, Mount::Save);
+            let prefix = if dir.is_empty() {
+                String::new()
+            } else {
+                format!("{dir}/")
+            };
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .keys()
+                .filter_map(|path| path.strip_prefix(&prefix))
+                .filter(|rest| !rest.contains('/'))
+                .map(str::to_owned)
+                .collect())
+        }
+    }
+
+    impl FileSystem for TestHost {
+        fn read(&mut self, client: ClientId, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            assert_eq!(client, CLIENT);
+            assert_eq!(path.mount(), Mount::Asset);
+            self.assets
+                .iter()
+                .find(|(name, _)| name == path.relative())
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or(crysirror_core::Error::NotFound)
+        }
+
+        fn write_atomic(
+            &mut self,
+            _: ClientId,
+            _: &VfsPath,
+            _: &[u8],
+        ) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+    }
+
+    impl HostServices for TestHost {
+        fn submit(&mut self, client: ClientId, commands: &[Command]) -> crysirror_core::Result<()> {
+            assert_eq!(client, CLIENT);
+            self.scene.apply_batch(client, commands, Limits::default())?;
+            self.commands.extend_from_slice(commands);
+            Ok(())
+        }
+
+        fn now_ms(&self) -> u64 {
+            self.now
+        }
+
+        fn publish_image_resource(
+            &mut self,
+            client: ClientId,
+            id: u32,
+            image: Arc<dyn ImageResource>,
+        ) -> crysirror_core::Result<UploadedImage> {
+            assert_eq!(client, CLIENT);
+            let size = image.size();
+            let path = VfsPath::new(
+                Mount::Asset,
+                &format!("__image_resource/{}-{id}", self.published.len()),
+            )?;
+            self.published.push(size);
+            Ok(UploadedImage {
+                path,
+                size,
+                opaque: image.opaque(),
+            })
+        }
+
+        fn storage(&mut self, client: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+            assert_eq!(client, CLIENT);
+            Ok(Arc::new(SaveStore(self.saves.clone())))
+        }
+    }
+
+    fn config() -> Config {
+        Config {
+            archives: vec![BOOT_ARCHIVE.to_owned()],
+            canvas: CANVAS,
+        }
+    }
+
+    fn graphics_bsa(extra: &[(&str, &[u8])]) -> Vec<u8> {
+        let background = bsg_flat(4, 3, [0x20, 0x30, 0x40, 0xFF]);
+        let menu: &[u8] = b"menu";
+        let mut entries: Vec<(String, Vec<u8>)> = vec![(BACKGROUND_ASSET.to_owned(), background)];
+        for item in MENU {
+            entries.push((item.asset.to_owned(), menu.to_vec()));
+        }
+        for (name, bytes) in extra {
+            entries.push(((*name).to_owned(), bytes.to_vec()));
+        }
+        let refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(name, bytes)| (name.as_str(), bytes.as_slice()))
+            .collect();
+        build_bsa(&refs)
+    }
+
+    /// A title handoff followed by a Game scene whose `prologue` stages
+    /// `0x1e(object, 1)` and displays message 0.
+    fn play_scene_pack(object: &str, message: &str) -> Vec<u8> {
+        let mut code = Vec::new();
+        code.extend(marker(0));
+        code.extend(operand(0x03, 1));
+        let title = code.len();
+        code.extend(marker(1));
+        code.extend(mov18(4, 1, 1, 0));
+        code.push(0x37);
+        let prologue = code.len();
+        code.extend(marker(2));
+        code.extend(mov18(4, 1, 1, 1));
+        code.extend(mov18(4, 2, 0, 1));
+        code.push(0x1E);
+        code.extend(message_line(0));
+        let done = code.len();
+        code.extend(marker(3));
+        let labels = [
+            ("boot", 0u32),
+            ("title", title as u32),
+            ("prologue", prologue as u32),
+            ("done", done as u32),
+        ];
+        build_program(
+            &code,
+            &labels,
+            &["title", object],
+            &["#day", "#time"],
+            &["？？？"],
+            &[message],
+        )
+    }
+
+    fn text_ui_pack(lines: usize) -> Vec<u8> {
+        let mut code = marker(0);
+        for index in 0..lines as u32 {
+            code.extend(message_line(index));
+        }
+        let done = code.len();
+        code.extend(marker(1));
+        let messages: Vec<String> = (0..lines).map(|index| format!("行{index}")).collect();
+        let message_refs: Vec<&str> = messages.iter().map(String::as_str).collect();
+        build_program(
+            &code,
+            &[("boot", 0), ("done", done as u32)],
+            &[],
+            &[],
+            &[],
+            &message_refs,
+        )
+    }
+
+    fn press(mask: u64) -> InputFrame {
+        InputFrame {
+            buttons_pressed: mask,
+            ..Default::default()
+        }
+    }
+
+    fn boot_to_title(vm: &mut BishopVm, host: &mut TestHost) {
+        vm.step(host, InputFrame::default(), 100_000)
+            .expect("the boot script runs");
+        vm.step(host, InputFrame::default(), 100_000)
+            .expect("the boot body reaches the title handoff");
+        assert_eq!(vm.scenes().scene(), &Scene::Title);
+        vm.step(host, InputFrame::default(), 100)
+            .expect("the title menu prepares");
+    }
+
+    fn enter_play(vm: &mut BishopVm, host: &mut TestHost) {
+        boot_to_title(vm, host);
+        vm.step(host, press(buttons::ENTER), 100)
+            .expect("开始 enters the game");
+        assert_eq!(vm.scenes().scene(), &Scene::Game);
+    }
+
+    /// The acceptance predicate of one play frame: a background sprite layer
+    /// anchored at the canvas size below the message text z.
+    fn play_frame_has_background(commands: &[Command]) -> bool {
+        commands.iter().any(|command| match command {
+            Command::PutVisual { id, node } if *id == BACKGROUND_VISUAL_BASE => {
+                matches!(&node.visual, Visual::Sprite(sprite)
+                    if sprite.bounds.width == CANVAS[0] && sprite.bounds.height == CANVAS[1])
+                    && node.z < 0x2000
+            }
+            _ => false,
+        })
+    }
+
+    // ---- 05.1: the play scene draws a declared background ------------------
+
+    #[test]
+    fn m2_bishop_play_scene_renders_background() {
+        let background = bsg_flat(8, 6, [0x20, 0x30, 0x40, 0xFF]);
+        let assets = vec![
+            (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+            (SCRIPT_PACK, play_scene_pack("bg04001ab", "最初の行です。")),
+            (
+                GRAPHICS_ARCHIVE,
+                graphics_bsa(&[("bg/bg04001ab.bsg", background.as_slice())]),
+            ),
+        ];
+        let mut host = TestHost::new(&assets);
+        let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+        enter_play(&mut vm, &mut host);
+
+        let before = host.commands.len();
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect("the play scene displays its first frame");
+        assert!(vm.machine().message_wait(), "the line waits for the player");
+        assert_eq!(vm.machine().background(), Some("bg04001ab"));
+        assert_eq!(vm.machine().background_layers(), 1);
+
+        let sprites: Vec<(u32, i32, Rect, String)> = host.commands[before..]
+            .iter()
+            .filter_map(|command| match command {
+                Command::PutVisual { id, node } => match &node.visual {
+                    Visual::Sprite(sprite) => Some((
+                        *id,
+                        node.z,
+                        sprite.bounds,
+                        sprite.asset.relative().to_owned(),
+                    )),
+                    Visual::Text(_) => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sprites.len(), 1, "one background sprite layer: {sprites:?}");
+        assert_eq!(sprites[0].0, BACKGROUND_VISUAL_BASE);
+        assert_eq!(sprites[0].1, BACKGROUND_Z);
+        assert_eq!(sprites[0].2.width, CANVAS[0]);
+        assert_eq!(sprites[0].2.height, CANVAS[1]);
+        assert!(
+            sprites[0].3.starts_with("__image_resource/"),
+            "the sprite names the published image resource: {}",
+            sprites[0].3
+        );
+        assert_eq!(
+            host.published.last(),
+            Some(&[8, 6]),
+            "the decoded BSG size is published"
+        );
+
+        let order: Vec<i32> = host
+            .scene
+            .draw_order()
+            .into_iter()
+            .map(|(_, node)| node.z)
+            .collect();
+        assert!(order.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert!(
+            host.scene
+                .visuals()
+                .values()
+                .any(|node| matches!(&node.visual, Visual::Sprite(_)) && node.z == BACKGROUND_Z),
+            "the shared scene model carries the background sprite"
+        );
+        assert!(
+            host.scene
+                .visuals()
+                .values()
+                .any(|node| matches!(&node.visual, Visual::Text(_)) && node.z == 0x2000),
+            "the message text stays above the background"
+        );
+        assert!(play_frame_has_background(&host.commands[before..]));
+    }
+
+    #[test]
+    fn m2_bishop_play_scene_rejects_black_frame() {
+        // A text-only frame is the black-screen defect: the play frame
+        // predicate rejects it (no background sprite layer).
+        let black = vec![Command::PutVisual {
+            id: MESSAGE_VISUAL_ID,
+            node: VisualNode {
+                z: 0x2000,
+                visual: Visual::Text(TextRun {
+                    text: "最初の行です。".to_owned(),
+                    font: TEXT_FACE.to_owned(),
+                    size_px: 28,
+                    bounds: Rect {
+                        x: 64,
+                        y: 560,
+                        width: 896,
+                        height: 140,
+                    },
+                    color: Color([0xFF, 0xFF, 0xFF, 0xFF]),
+                    layout_profile: SIMPLE_TEXT_LAYOUT.to_owned(),
+                }),
+            },
+        }];
+        assert!(
+            !play_frame_has_background(&black),
+            "a text-only frame is a black frame and is rejected"
+        );
+
+        // Staging a background whose entry the copy lacks still draws a real
+        // image (the copy's first bg/*.bsg entry) and records the miss by name.
+        let fallback = bsg_flat(4, 3, [0x40, 0x50, 0x60, 0xFF]);
+        let assets = vec![
+            (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+            (SCRIPT_PACK, play_scene_pack("bg04001ac", "最初の行です。")),
+            (
+                GRAPHICS_ARCHIVE,
+                graphics_bsa(&[("bg/bg01001ab.bsg", fallback.as_slice())]),
+            ),
+        ];
+        let mut host = TestHost::new(&assets);
+        let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+        enter_play(&mut vm, &mut host);
+        let before = host.commands.len();
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect("the play scene displays its first frame");
+        assert!(
+            play_frame_has_background(&host.commands[before..]),
+            "the play frame draws the copy's own fallback image"
+        );
+        assert_eq!(vm.machine().background(), Some("bg01001ab"));
+        assert!(
+            vm.machine()
+                .execution_notes()
+                .iter()
+                .any(|note| note.contains("bg04001ac") && note.contains("SATD-bishop-game-scene")),
+            "the missing background entry is a named note: {:?}",
+            vm.machine().execution_notes()
+        );
+
+        // The bsxx.cfg `sfx bg` substitute resolves the `a`/`b` pair when the
+        // exact entry is absent (`bg04001ac` → `bg04001bc`).
+        let paired = bsg_flat(6, 4, [0x10, 0x80, 0xA0, 0xFF]);
+        let assets = vec![
+            (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+            (SCRIPT_PACK, play_scene_pack("bg04001ac", "最初の行です。")),
+            (
+                GRAPHICS_ARCHIVE,
+                graphics_bsa(&[("bg/bg04001bc.bsg", paired.as_slice())]),
+            ),
+        ];
+        let mut host = TestHost::new(&assets);
+        let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+        enter_play(&mut vm, &mut host);
+        let before = host.commands.len();
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect("the play scene displays its first frame");
+        assert!(play_frame_has_background(&host.commands[before..]));
+        assert_eq!(vm.machine().background(), Some("bg04001ac"));
+        assert_eq!(
+            host.published.iter().rev().find(|size| **size == [6, 4]),
+            Some(&[6, 4]),
+            "the sfx bg substitute entry is published"
+        );
+        assert!(
+            !vm.machine()
+                .execution_notes()
+                .iter()
+                .any(|note| note.contains("is not in the")),
+            "the substitute resolves without a miss: {:?}",
+            vm.machine().execution_notes()
+        );
+    }
+
+    // ---- 05.2: the 13 named gaps, closed or named absent -------------------
+
+    #[test]
+    fn m2_bishop_gaps_closed_or_named_absent() {
+        let expected = [
+            "control-left",
+            "control-right",
+            "control-cancel",
+            "save",
+            "backlog",
+            "auto",
+            "skip",
+            "config",
+            "return_title",
+            "choice",
+            "page",
+            "transition",
+            "modal-overlay",
+        ];
+        assert_eq!(PLAYABLE_GAPS.len(), expected.len());
+        let mut ids: Vec<&str> = PLAYABLE_GAPS.iter().map(|gap| gap.id).collect();
+        ids.sort_unstable();
+        let mut expected_sorted = expected.to_vec();
+        expected_sorted.sort_unstable();
+        assert_eq!(ids, expected_sorted);
+        assert!(unresolved_gaps(PLAYABLE_GAPS).is_empty(), "no gap is left open");
+        for gap in PLAYABLE_GAPS {
+            assert!(
+                matches!(gap.state, GapState::Closed | GapState::Absent),
+                "{} is terminally classified",
+                gap.id
+            );
+            assert!(!gap.evidence.is_empty(), "{} carries evidence", gap.id);
+        }
+        let absent: Vec<&str> = PLAYABLE_GAPS
+            .iter()
+            .filter(|gap| gap.state == GapState::Absent)
+            .map(|gap| gap.id)
+            .collect();
+        assert_eq!(absent, vec!["transition", "modal-overlay"]);
+
+        // Title cursor/cancel keys: LEFT/RIGHT move like UP/DOWN; CTRL cancels.
+        let mut host = TestHost::new(&[(GRAPHICS_ARCHIVE, graphics_bsa(&[]))]);
+        let mut menu = TitleMenu::new();
+        menu.tick(CLIENT, InputFrame::default(), &mut host)
+            .expect("the menu prepares");
+        assert_eq!(menu.cursor(), 0);
+        menu.tick(CLIENT, press(buttons::LEFT), &mut host)
+            .expect("LEFT moves the cursor");
+        assert_eq!(menu.cursor(), MENU.len() - 1, "LEFT wraps to the previous item");
+        menu.tick(CLIENT, press(buttons::RIGHT), &mut host)
+            .expect("RIGHT moves the cursor");
+        assert_eq!(menu.cursor(), 0, "RIGHT wraps to the next item");
+        menu.tick(CLIENT, press(buttons::DOWN), &mut host)
+            .expect("DOWN moves the cursor");
+        menu.tick(CLIENT, press(buttons::RIGHT), &mut host)
+            .expect("RIGHT moves the cursor");
+        assert_eq!(menu.cursor(), 2);
+        menu.tick(CLIENT, press(buttons::CTRL), &mut host)
+            .expect("CTRL cancels");
+        assert_eq!(menu.cursor(), 0, "CTRL cancels like ESCAPE");
+
+        // 设置 opens a modal overlay: while open the menu frame is eaten and
+        // ESC closes it.
+        for _ in 0..2 {
+            menu.tick(CLIENT, press(buttons::DOWN), &mut host)
+                .expect("DOWN moves to 设置");
+        }
+        assert_eq!(menu.cursor(), 2);
+        menu.tick(CLIENT, press(buttons::ENTER), &mut host)
+            .expect("设置 opens its overlay");
+        assert_eq!(menu.overlay_name(), "config");
+        menu.tick(CLIENT, press(buttons::DOWN), &mut host)
+            .expect("the overlay eats DOWN");
+        assert_eq!(menu.overlay_name(), "config", "the overlay keeps the frame");
+        assert_eq!(menu.cursor(), 2, "the menu cursor does not move under the overlay");
+        menu.tick(CLIENT, press(buttons::ESCAPE), &mut host)
+            .expect("ESC closes 设置");
+        assert_eq!(menu.overlay_name(), "none");
+
+        // Backlog, paging, auto and skip through the machine UI surface.
+        let lines = BACKLOG_PAGE_LINES + 2;
+        let mut host = TestHost::new(&[
+            (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+            (SCRIPT_PACK, text_ui_pack(lines)),
+        ]);
+        let mut machine = Machine::new(CLIENT, config()).expect("the config validates");
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the boot script runs");
+        machine
+            .begin_game_execution()
+            .expect("the Game-scene policy starts");
+        machine
+            .step(&mut host, InputFrame::default(), 100_000)
+            .expect("the first line displays");
+        assert!(machine.message_wait());
+
+        machine
+            .step(&mut host, press(buttons::KEY_A), 100)
+            .expect("KEY_A toggles auto");
+        assert!(machine.auto_advance());
+        assert!(host.commands.iter().rev().any(|command| matches!(
+            command,
+            Command::PutVisual { id, .. } if *id == AUTO_STATUS_VISUAL_ID
+        )));
+        host.now += AUTO_ADVANCE_MS + 1;
+        machine
+            .step(&mut host, InputFrame::default(), 100)
+            .expect("auto advances the waiting line");
+        assert_eq!(machine.history().len(), 2);
+
+        machine
+            .step(&mut host, press(buttons::ENTER), 100_000)
+            .expect("confirm advances one line");
+        assert!(!machine.auto_advance(), "a manual confirm leaves auto");
+        assert_eq!(machine.history().len(), 3);
+        assert!(machine.message_wait());
+
+        machine
+            .step(&mut host, press(buttons::TAB), 100)
+            .expect("TAB opens the backlog");
+        assert!(machine.backlog_open());
+        machine
+            .step(&mut host, press(buttons::WHEEL_DOWN), 100)
+            .expect("the wheel pages the backlog");
+        assert!(machine.backlog_open(), "paging keeps the page open");
+        machine
+            .step(&mut host, press(buttons::ESCAPE), 100)
+            .expect("ESC closes the backlog");
+        assert!(!machine.backlog_open());
+
+        machine
+            .step(&mut host, press(buttons::CTRL), 100_000)
+            .expect("CTRL toggles skip");
+        assert!(machine.skip_mode());
+        assert_eq!(machine.history().len(), 4, "skip advances on the same tick");
+
+        while machine.history().len() < lines {
+            machine
+                .step(&mut host, press(buttons::ENTER), 100_000)
+                .expect("confirm advances");
+        }
+        machine
+            .step(&mut host, press(buttons::TAB), 100)
+            .expect("TAB opens the full backlog");
+        let page: String = host
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::PutVisual { id, node } if *id == BACKLOG_VISUAL_ID => match &node.visual {
+                    Visual::Text(run) => Some(run.text.clone()),
+                    Visual::Sprite(_) => None,
+                },
+                _ => None,
+            })
+            .expect("the backlog page is drawn");
+        assert!(
+            page.contains(&format!("第 3-{lines} 行")),
+            "the newest page shows BACKLOG_PAGE_LINES lines: {page}"
+        );
+        machine
+            .step(&mut host, press(buttons::PAGE_UP), 100)
+            .expect("PAGE_UP scrolls one page back");
+        let page: String = host
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                Command::PutVisual { id, node } if *id == BACKLOG_VISUAL_ID => match &node.visual {
+                    Visual::Text(run) => Some(run.text.clone()),
+                    Visual::Sprite(_) => None,
+                },
+                _ => None,
+            })
+            .expect("the paged backlog is drawn");
+        assert!(page.contains("第 1-2 行"), "the previous page shows: {page}");
+        machine
+            .step(&mut host, press(buttons::ESCAPE), 100)
+            .expect("ESC closes the backlog");
+        assert!(!machine.backlog_open());
+
+        // In-game save/load keys and the Game→Title return through BishopVm.
+        let background = bsg_flat(8, 6, [0x20, 0x30, 0x40, 0xFF]);
+        let assets = vec![
+            (BOOT_ARCHIVE, build_bsa(&[(BOOT_SCRIPT, BOOT.as_bytes())])),
+            (SCRIPT_PACK, play_scene_pack("bg04001ab", "最初の行です。")),
+            (
+                GRAPHICS_ARCHIVE,
+                graphics_bsa(&[("bg/bg04001ab.bsg", background.as_slice())]),
+            ),
+        ];
+        let mut host = TestHost::new(&assets);
+        let mut vm = BishopVm::new(CLIENT, config()).expect("the synthetic config validates");
+        enter_play(&mut vm, &mut host);
+        vm.step(&mut host, InputFrame::default(), 100_000)
+            .expect("the play scene displays its first frame");
+        assert!(vm.machine().message_wait());
+        let pc = vm.machine().pc();
+        vm.step(&mut host, press(IN_GAME_SAVE_KEY), 100)
+            .expect("F5 saves slot 0");
+        assert_eq!(vm.machine().pc(), pc, "the save frame does not advance the script");
+        assert!(
+            host.saves.lock().unwrap().contains_key("bishop/rewrite/no000"),
+            "F5 wrote the rewritten slot"
+        );
+        vm.step(&mut host, press(IN_GAME_LOAD_KEY), 100)
+            .expect("F9 loads slot 0");
+        assert_eq!(vm.scenes().scene(), &Scene::Game);
+        vm.step(&mut host, press(IN_GAME_MENU_KEY), 100)
+            .expect("MOUSE_RIGHT returns to the title");
+        assert_eq!(vm.scenes().scene(), &Scene::Title);
+
+        let diagnostics: serde_json::Value =
+            serde_json::from_slice(&vm.diagnostics()).expect("diagnostics are JSON");
+        let gaps = &diagnostics["playable_gaps"];
+        assert_eq!(gaps["total"].as_u64(), Some(expected.len() as u64));
+        assert_eq!(gaps["closed"].as_u64(), Some(11));
+        assert_eq!(gaps["absent"].as_u64(), Some(2));
+        assert!(
+            gaps["open"].as_array().is_some_and(|open| open.is_empty()),
+            "diagnostics report no open gap: {gaps}"
+        );
+    }
+
+    #[test]
+    fn m2_bishop_rejects_open_menu_gap() {
+        assert!(unresolved_gaps(PLAYABLE_GAPS).is_empty());
+        // A table that leaves a menu-plane gap open is rejected by the same
+        // gate: the save gap reverted to Open and an injected `menu` entry.
+        let mut table = PLAYABLE_GAPS.to_vec();
+        for gap in &mut table {
+            if gap.id == "save" {
+                gap.state = GapState::Open;
+            }
+        }
+        assert_eq!(unresolved_gaps(&table), vec!["save"]);
+        table.push(PlayableGap {
+            id: "menu",
+            state: GapState::Open,
+            evidence: "",
+        });
+        let open = unresolved_gaps(&table);
+        assert!(open.contains(&"menu"), "{open:?}");
+        assert!(open.contains(&"save"), "{open:?}");
+    }
 }

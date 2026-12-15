@@ -132,7 +132,8 @@ The script surface is `boot.lua`'s own
 one request and the adapter applies it at the tick boundary (slot = the helper's
 `_out`/`_in`, integer or decimal string; the data table is not interpreted).
 `VmAdapter::snapshot`/`restore` still refuse — a rewritten save is not a Lua VM
-image (`SATD-bishop-snapshot`). `export_original_save`/`import_original_save`
+image (`SATD-bishop-snapshot`, adjudicated `unsupported` in
+[`open-ledger.tsv`](open-ledger.tsv)). `export_original_save`/`import_original_save`
 still refuse the **native** container.
 
 ## Mounts
@@ -181,6 +182,21 @@ and animation text is parsed as UTF-8 and refused otherwise, and no Shift-JIS
 fallback exists. Message text stays bytes until the shared text service shapes
 it.
 
+## Open ledger (M2)
+
+[`open-ledger.tsv`](open-ledger.tsv) is the M2 single truth for the terminal
+adjudication of the long-tail open items; source `Open` labels remain source
+labels (never a terminal category). Every one of the 633 API `Open` rows and
+the 47 Lua-bound native `Open` rows is adjudicated `unreachable` (zero
+reachable production call sites: the 580+53 `op 0x60` census is the Enigma
+record VM call surface, not `data/bsxx.dat`, which carries no host-call shape,
+and no production boot installs a record program — `Machine::with_record_program`
+is the test seam; the six native unit bodies are absent from shipped data and
+`boot.lua` calls only the three implemented bindings). `SATD-bishop-snapshot`
+is adjudicated `unsupported`. The non-API SATD sections are classified in
+[`SATD.md`](SATD.md) §M2 open-ledger adjudication and carry `bishop-satd/`
+ledger rows when open.
+
 ## Limits and remaining gaps
 
 - **The retail boot runs on rewritten units.** The six `LoadExScript` unit
@@ -192,15 +208,20 @@ it.
 - **The native denominator is static.** 638 native targets: 580 distinct `op
   0x60` immediate targets, 53 variable-operand records and 5 named host
   entries. 5 are `Handled` (the three byte-verified string contracts and the two
-  save bindings), 633 are `Open` under ten SATD keys, none is `Partial`. The
+  save bindings), 633 are source-`Open` under ten SATD keys, none is `Partial`.
+  The 633 source-`Open` rows are adjudicated `unreachable` in
+  [`open-ledger.tsv`](open-ledger.tsv) (zero reachable production call sites:
+  the record-VM call surface is not fed by any production boot and
+  `data/bsxx.dat` carries no host-call shape). The
   table comes from the unpacked
   image; the copy's licence self-check stops the emulated runtime before it
   reaches the `.bsa`/Lua stage, so no row is claimed from a run.
 - **Native targets are unbound.** A BSXScript record decodes its form and runs
   its frozen effect (the 102-value catalogue) or fails with its program
   counter; the two native-call forms materialise their target and route it
-  through `call_native`, whose every census row is still `Open`, so the call
-  fails with the row id and its SATD key (`SATD-bishop-native-calls`).
+  through `call_native`, whose every census row stays source-`Open`
+  (adjudicated `unreachable` in [`open-ledger.tsv`](open-ledger.tsv)), so the
+  call fails with the row id and its SATD key (`SATD-bishop-native-calls`).
 - **Layout panels are parsed, not published.** `.layout` documents and
   `*_anim_sc.txt` playlists are read into typed geometry and a shared
   `FrameSequenceClock`; turning a button into a layer needs the decoded `.bsg`
