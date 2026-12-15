@@ -17,7 +17,7 @@ runtime behaviour claim: no game has been booted from this crate yet.
 | --- | --- | --- |
 | VFS archives (`*.vfs`, version `0x0101`) | `archive::mount_archives` over the shared `aoi/vfs` reader; 19 archives / 10,599 rows mounted on the retail copy | `open` returns the whole entry body, bounded by `ENTRY_LIMIT` |
 | BOX8 containers (`AOIBOX8\0`, 16-byte header, 24-byte index entries) | `archive::BoxArchive`; the XOR `0x5F` also has a native witness at `0x4026b1`/`0x4026ed` | `open` returns the decrypted body; out-of-range rows fail |
-| Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` executes the 21 opcodes whose handler was read | named error carries opcode, unit and pc |
+| Event scripts (`AOIEV8`) | `archive::Script` splits code and string heap; `vm::Machine` dispatches the 52 listed defined opcodes (49 handled, 3 defined-but-unused open; [§Opcode status (03.4)](#opcode-status-034)) | named error carries opcode, unit and pc |
 | Syscall surface | `syscalls::draw_image` for `0x52` (shared `aoi/iph`), BGM `0x40`/stop `0x41`/SE `0x42`; territory `0x50`/`0x51`, the `0x53` slot/effect and the `0x60`..`0x66`/`0x72`..`0x80` tables are adapter state (no scene node is invented) | draw returns a decoded `ImageSurface`; BGM plays channel 0 with the `bgm%02d.ogg` entry and the session level; `0x52` places the sprite at `x_table[slot] - width` |
 | Title task and title menu | `native::TitleTask` (scroll/background/assembly/poll), `ui::UiPanel`/`ui::Ground`, `vm::Machine` input block | poll segment dispatches `GameStart` (three-frame chain: ground reset, `pro.box/pro00.txt`, `Office`) or `_AgsexSystemEnd`; `GameSave`/`SystemWnd` open their windows (03.15), `OmkMain` fails by name |
 | Office task (in-game screen) | `native::OfficeTask`; `0x41f1ac` territory `ofc_a00.iph` + `ofc_b00..b09` panel + the `ofc_c00/c02/c03` keys, `0x41f74d` numeric slot script, `0x41fbf9`/`0x41fc80` poll | the init frame draws 640×480 through the shared `aoi/iph`; the second frame opens `ev0000.box/ev0000.txt` from slot 0 and runs the `0x41f8ba` tail; the poll dispatches `+0x2c` SystemWnd, `+0x34` save window, `+0x38` load window; HUD and hotspot segments open |
@@ -35,7 +35,7 @@ could not be obtained statically is written as 未知.
 | Instruction units in this game's scripts | 81,548 | `census` segmentation, exact consumption of all 352 code sections |
 | Distinct opcodes used by this game | 47 | same run |
 | Named `AGS.dll` exports | 198 | PE export table (static read; arity is the `@N` decoration) |
-| Syscall → `HostServices` mappings | 未知 | not yet written (03.5) |
+| Syscall → `HostServices` mappings | 63 | [§Syscall inventory (03.5)](#syscall-inventory-035): 16 Handled, 42 Recorded (captured Open), 5 OriginalNoop; terminal categories in `crates/crysirror-aoi/open-ledger.tsv` |
 | Script operand semantics per opcode | 未知 | operand *layout* is validated; meaning is not mapped |
 
 ### Native dispatch facts
@@ -371,7 +371,9 @@ Status tally over the 52 listed defined opcodes: 49 handled, 3 open
 (`0x63`/`0x64`/`0x65`, defined but unused by this game; captured in
 `Machine::unmapped()` only if a script reaches them). The remaining defined
 opcodes are unused as well, so they decode only if they pass the same layout
-table and otherwise fail by name.
+table and otherwise fail by name. Terminal adjudication of these rows (the
+three unused opcodes are `unreachable`) is recorded in
+`crates/crysirror-aoi/open-ledger.tsv`.
 
 ### `0x0a` resolved (static)
 
@@ -682,7 +684,10 @@ observable (debug-only output).
 | `_MTaskAgsexButtonWaitOff` | `_MTaskAgsexButtonWaitOff@8` | `0x407af0` | Close the button wait | Open | `entry+0x30` wait flag stays open | 0x31 |
 | `_MTaskAgsexButtonWaitOn` | `_MTaskAgsexButtonWaitOn@8` | `0x407af0` | Open the button wait | Open | `entry+0x30` wait flag stays open | 0x31 |
 
-Status tally: 15 handled, 43 open (all captured), 5 original-noop = 63.
+Status tally: 16 handled, 42 open (all captured), 5 original-noop = 63.
+Terminal adjudication of the 42 captured rows, the 3 defined-but-unused
+opcodes, the 135 unreached exports and the SATD items is recorded in
+`crates/crysirror-aoi/open-ledger.tsv`.
 
 ## Title menu and input consumption (03.11)
 
@@ -1352,3 +1357,484 @@ The adapter adds no auto state (⊘ 冒充自动模式); the delivery step maps
 onto repeated confirmations or stays a named skip.
 
 <!-- BEGIN GENERATED DISPATCH TABLES -->
+
+## Opcode and API implementation tables
+
+`Handled` means an executable source branch exists. It is not a claim that every argument/subselector or a complete game has been audited. Explicit gaps are shown per row.
+
+| Status | Entries |
+| --- | ---: |
+| Empty handler | 3 |
+| Handled | 62 |
+| Open | 49 |
+| Original no-op | 5 |
+
+These tables cover the checked-in catalogues and explicit dispatch branches. An engine-wide upstream denominator is not inferred from these rows.
+
+## AGS.dll script-reachable syscalls
+
+| ID / API | Purpose | Status | Gap / condition | Source |
+| --- | --- | --- | --- | --- |
+| `AgsDebugWindowPrintf` | Debug-window message | Original no-op | Guard: RVA 0x4040dc; opcodes 0x03 0x0a 0x38 | [syscalls.rs:111](../../crates/crysirror-aoi/src/syscalls.rs#L111) |
+| `_AgsDebugIs` | Debug build query | Original no-op | Guard: RVA 0x40562d; native _AgsDebugIs@0; opcodes value dispatcher | [syscalls.rs:120](../../crates/crysirror-aoi/src/syscalls.rs#L120) |
+| `_AgsDebugWindowCreate` | Open the debug window | Original no-op | Guard: RVA 0x401f90; native _AgsDebugWindowCreate@16 | [syscalls.rs:129](../../crates/crysirror-aoi/src/syscalls.rs#L129) |
+| `_AgsDebugWindowWorkGet` | Read the debug window work block | Original no-op | Guard: RVA 0x402c9f; native _AgsDebugWindowWorkGet@4; opcodes 0x50 0x51 | [syscalls.rs:138](../../crates/crysirror-aoi/src/syscalls.rs#L138) |
+| `_AgsDebugWindowWorkSet` | Store the debug window work block | Original no-op | Guard: RVA 0x4028a0; native _AgsDebugWindowWorkSet@8 | [syscalls.rs:147](../../crates/crysirror-aoi/src/syscalls.rs#L147) |
+| `_AgsFileSystemCreateFile` | Open a game file | Handled | Guard: RVA 0x4024b7; native _AgsFileSystemCreateFile@8; opcodes 0x38 | [syscalls.rs:156](../../crates/crysirror-aoi/src/syscalls.rs#L156) |
+| `_AgsFileSystemFullPathGet` | Resolve a game-relative path | Open | path is recorded with the 0x31 asset task; Guard: RVA 0x407af0; native _AgsFileSystemFullPathGet@12; opcodes 0x31 | [syscalls.rs:165](../../crates/crysirror-aoi/src/syscalls.rs#L165) |
+| `_AgsFreamCountGet` | Frame counter | Open | no host clock tie-in for 0xe3 yet; Guard: RVA 0x4051f5; native _AgsFreamCountGet@0; opcodes 0xe3 | [syscalls.rs:174](../../crates/crysirror-aoi/src/syscalls.rs#L174) |
+| `_AgsHinstGet` | Instance handle | Open | window handle has no VM meaning; Guard: RVA 0x405fec; native _AgsHinstGet@0; opcodes 0x52 0x53 | [syscalls.rs:183](../../crates/crysirror-aoi/src/syscalls.rs#L183) |
+| `_AgsHwndGet` | Window handle | Open | window handle has no VM meaning; Guard: RVA 0x405fec; native _AgsHwndGet@0; opcodes 0x52 0x53 | [syscalls.rs:192](../../crates/crysirror-aoi/src/syscalls.rs#L192) |
+| `_AgsKeyCnt` | Key hold count | Handled | Guard: RVA 0x407af0; native _AgsKeyCnt@0; opcodes 0x31 | [syscalls.rs:201](../../crates/crysirror-aoi/src/syscalls.rs#L201) |
+| `_AgsKeyTrg` | Key trigger state | Handled | Guard: RVA 0x41ed84; native _AgsKeyTrg@0; opcodes 0x31 0x75 | [syscalls.rs:211](../../crates/crysirror-aoi/src/syscalls.rs#L211) |
+| `_AgsKeyWheel` | Wheel delta | Open | `InputFrame` carries no wheel channel; recorded; Guard: RVA 0x407af0; native _AgsKeyWheel@0; opcodes 0x31 | [syscalls.rs:221](../../crates/crysirror-aoi/src/syscalls.rs#L221) |
+| `_AgsSoundBgmPlay` | Play a BGM track by number | Handled | Guard: RVA 0x40428f; native _AgsSoundBgmPlay@4; opcodes 0x40 | [syscalls.rs:230](../../crates/crysirror-aoi/src/syscalls.rs#L230) |
+| `_AgsSoundBgmSet` | Set the BGM track | Open | track number has no derivable asset path; Guard: RVA 0x423a1c; native _AgsSoundBgmSet@4; opcodes 0x81 | [syscalls.rs:241](../../crates/crysirror-aoi/src/syscalls.rs#L241) |
+| `_AgsSoundBgmStop` | Stop BGM | Handled | Guard: RVA 0x4042be; native _AgsSoundBgmStop@0; opcodes 0x41 | [syscalls.rs:250](../../crates/crysirror-aoi/src/syscalls.rs#L250) |
+| `_AgsSoundBgmVolumeGet` | Read BGM volume | Open | volume state not modelled; Guard: RVA 0x423a1c; native _AgsSoundBgmVolumeGet@4; opcodes 0x81 | [syscalls.rs:259](../../crates/crysirror-aoi/src/syscalls.rs#L259) |
+| `_AgsSoundBgmVolumeSet` | Set BGM volume | Open | `Command::SetAudioGain` exists but the operand meaning is open; Guard: RVA 0x423a1c; native _AgsSoundBgmVolumeSet@8; opcodes 0x81 | [syscalls.rs:268](../../crates/crysirror-aoi/src/syscalls.rs#L268) |
+| `_AgsSoundWavePlayFile` | Play a wave file | Handled | Guard: RVA 0x4042c9; native _AgsSoundWavePlayFile@8; opcodes 0x31 0x42 | [syscalls.rs:277](../../crates/crysirror-aoi/src/syscalls.rs#L277) |
+| `_AgsSoundWavePlayPermitOff` | Close the wave play gate | Open | gate state not modelled; Guard: RVA 0x423a1c; native _AgsSoundWavePlayPermitOff@4; opcodes 0x81 | [syscalls.rs:287](../../crates/crysirror-aoi/src/syscalls.rs#L287) |
+| `_AgsSoundWavePlayPermitOn` | Open the wave play gate | Open | gate state not modelled; Guard: RVA 0x423a1c; native _AgsSoundWavePlayPermitOn@4; opcodes 0x81 | [syscalls.rs:296](../../crates/crysirror-aoi/src/syscalls.rs#L296) |
+| `_AgsSoundWaveStop` | Stop a wave channel | Open | channel ids of the native mixer are not mapped; Guard: RVA 0x407af0; native _AgsSoundWaveStop@4; opcodes 0x31 | [syscalls.rs:305](../../crates/crysirror-aoi/src/syscalls.rs#L305) |
+| `_AgsSoundWaveVolumeSet` | Set wave volume | Open | volume state not modelled; Guard: RVA 0x423a1c; native _AgsSoundWaveVolumeSet@8; opcodes 0x81 | [syscalls.rs:314](../../crates/crysirror-aoi/src/syscalls.rs#L314) |
+| `_AgsSpriteCreatFile` | Create a sprite from a file | Handled | Guard: RVA 0x405fec; native _AgsSpriteCreatFile@16; opcodes 0x30 0x31 0x32 0x33 0x52 0x53 0x62 0x66 0x70 0x72 0x73 0x74 0x75 0x76 0x77 0x80 0x81 0xe2 | [syscalls.rs:323](../../crates/crysirror-aoi/src/syscalls.rs#L323) |
+| `_AgsSpriteCreatText` | Create a sprite from text | Open | the `0x31` message window publishes shared `Visual::Text` nodes; the native GDI sprite call itself and its dialogue-window caller stay open; Guard: RVA 0x405fec; native _AgsSpriteCreatText@24; opcodes 0x52 0x53 | [syscalls.rs:332](../../crates/crysirror-aoi/src/syscalls.rs#L332) |
+| `_AgsSpriteDelete` | Delete a sprite | Open | no retained scene node to remove yet; Guard: RVA 0x405fec; native _AgsSpriteDelete@4; opcodes 0x52 0x53 | [syscalls.rs:342](../../crates/crysirror-aoi/src/syscalls.rs#L342) |
+| `_AgsSpriteDeleteLump` | Delete a sprite range | Open | no retained scene node to remove yet; Guard: RVA 0x405fec; native _AgsSpriteDeleteLump@8; opcodes 0x52 0x53 | [syscalls.rs:351](../../crates/crysirror-aoi/src/syscalls.rs#L351) |
+| `_AgsSpriteFullScreen` | Full-screen sprite flag | Open | flag state not modelled; Guard: RVA 0x423a1c; native _AgsSpriteFullScreen@4; opcodes 0x81 | [syscalls.rs:360](../../crates/crysirror-aoi/src/syscalls.rs#L360) |
+| `_AgsSpriteGetInfo` | Read sprite bounds | Handled | Guard: RVA 0x405fec; native _AgsSpriteGetInfo@8; opcodes 0x52 0x53 0x62 0x74 0x75 0x76 0x77 0xe2 | [syscalls.rs:369](../../crates/crysirror-aoi/src/syscalls.rs#L369) |
+| `_AgsSpritePause` | Pause sprite updates | Open | no sprite scheduler in this profile; Guard: RVA 0x404608; native _AgsSpritePause@0; opcodes 0x55 | [syscalls.rs:378](../../crates/crysirror-aoi/src/syscalls.rs#L378) |
+| `_AgsSpritePossSet` | Set sprite position | Open | the three 0x52 operands are not interpreted; the node carries the decoded extent; Guard: RVA 0x405fec; native _AgsSpritePossSet@12; opcodes 0x52 0x53 | [syscalls.rs:387](../../crates/crysirror-aoi/src/syscalls.rs#L387) |
+| `_AgsSpriteRectangulChange` | Change a sprite rectangle | Open | rectangle operands open; Guard: RVA 0x407af0; native _AgsSpriteRectangulChange@16; opcodes 0x31 | [syscalls.rs:396](../../crates/crysirror-aoi/src/syscalls.rs#L396) |
+| `_AgsSpriteRectangulSet` | Set a sprite rectangle | Open | rectangle operands open; Guard: RVA 0x408859; native _AgsSpriteRectangulSet@8; opcodes 0x31 | [syscalls.rs:405](../../crates/crysirror-aoi/src/syscalls.rs#L405) |
+| `_AgsSpriteViewOff` | Hide a sprite | Open | no retained scene node to hide yet; Guard: RVA 0x408859; native _AgsSpriteViewOff@4; opcodes 0x31 | [syscalls.rs:414](../../crates/crysirror-aoi/src/syscalls.rs#L414) |
+| `_AgsSpriteViewOn` | Show a sprite | Open | no retained scene node to show yet; Guard: RVA 0x422def; native _AgsSpriteViewOn@4; opcodes 0x07 0x31 | [syscalls.rs:423](../../crates/crysirror-aoi/src/syscalls.rs#L423) |
+| `_AgsTaskAllocChild` | Allocate a child task | Handled | Guard: RVA 0x402334; native _AgsTaskAllocChild@20; opcodes 0x38 0x39 | [syscalls.rs:432](../../crates/crysirror-aoi/src/syscalls.rs#L432) |
+| `_AgsTaskCchildMsg` | Child task message | Open | task messages not modelled; Guard: RVA 0x402c9f; native _AgsTaskCchildMsg@0; opcodes 0x50 0x51 | [syscalls.rs:441](../../crates/crysirror-aoi/src/syscalls.rs#L441) |
+| `_AgsTaskChangeNext` | Chain the next task | Open | task chaining not modelled; Guard: RVA 0x402c9f; native _AgsTaskChangeNext@4; opcodes 0x50 0x51 | [syscalls.rs:450](../../crates/crysirror-aoi/src/syscalls.rs#L450) |
+| `_AgsTaskChangeRetrace` | Retrace the task chain | Open | task chaining not modelled; Guard: RVA 0x402c9f; native _AgsTaskChangeRetrace@4; opcodes 0x50 0x51 | [syscalls.rs:459](../../crates/crysirror-aoi/src/syscalls.rs#L459) |
+| `_AgsTaskDiscipleFree` | Free subordinate tasks | Open | task tree not modelled; Guard: RVA 0x41ed84; native _AgsTaskDiscipleFree@4; opcodes 0x75 | [syscalls.rs:468](../../crates/crysirror-aoi/src/syscalls.rs#L468) |
+| `_AgsTaskFree` | Free the current task | Open | task tree not modelled; Guard: RVA 0x405fec; native _AgsTaskFree@0; opcodes 0x52 0x53 | [syscalls.rs:477](../../crates/crysirror-aoi/src/syscalls.rs#L477) |
+| `_AgsTaskFreeChildAll` | Free every child task | Handled | Guard: RVA 0x40513b; native _AgsTaskFreeChildAll@4; opcodes 0xe0 | [syscalls.rs:486](../../crates/crysirror-aoi/src/syscalls.rs#L486) |
+| `_AgsTaskGroundWorkGet` | Read the ground work block | Handled | Guard: RVA 0x406c34; native _AgsTaskGroundWorkGet@0; opcodes 0x02 0x03 0x0a 0x0b 0x38 0x39 | [syscalls.rs:495](../../crates/crysirror-aoi/src/syscalls.rs#L495) |
+| `_AgsTaskPearentMsg` | Parent task message | Open | task messages not modelled; Guard: RVA 0x420630; native _AgsTaskPearentMsg@4 | [syscalls.rs:504](../../crates/crysirror-aoi/src/syscalls.rs#L504) |
+| `_AgsTerritoryActiveGet` | Read the territory flag | Open | territory state not modelled; Guard: RVA 0x405fec; native _AgsTerritoryActiveGet@0; opcodes 0x50 0x51 0x52 0x53 | [syscalls.rs:513](../../crates/crysirror-aoi/src/syscalls.rs#L513) |
+| `_AgsTerritoryActiveSet` | Set the territory flag | Open | territory state not modelled; Guard: RVA 0x402c9f; native _AgsTerritoryActiveSet@4; opcodes 0x50 0x51 | [syscalls.rs:522](../../crates/crysirror-aoi/src/syscalls.rs#L522) |
+| `_AgsTerritoryChangeBasic` | Change a basic territory | Open | operand meaning open (0x50/0x51); Guard: RVA 0x402c9f; native _AgsTerritoryChangeBasic@16; opcodes 0x50 0x51 | [syscalls.rs:531](../../crates/crysirror-aoi/src/syscalls.rs#L531) |
+| `_AgsTerritoryChangeEffect` | Change with a transition effect | Open | transition catalogue not modelled; Guard: RVA 0x402c9f; native _AgsTerritoryChangeEffect@8; opcodes 0x50 0x51 0x52 0x53 | [syscalls.rs:540](../../crates/crysirror-aoi/src/syscalls.rs#L540) |
+| `_AgsTerritoryCreat` | Create a territory | Open | operand meaning open (0x50/0x51); Guard: RVA 0x413440; native _AgsTerritoryCreat@8; opcodes 0x50 0x51 0xe2 | [syscalls.rs:549](../../crates/crysirror-aoi/src/syscalls.rs#L549) |
+| `_AgsTerritoryCreatBasic` | Create the basic territory | Open | operand meaning open; Guard: RVA 0x402c9f; native _AgsTerritoryCreatBasic@0; opcodes 0x50 0x51 | [syscalls.rs:558](../../crates/crysirror-aoi/src/syscalls.rs#L558) |
+| `_AgsTerritoryDelete` | Delete a territory | Open | territory state not modelled; Guard: RVA 0x402c9f; native _AgsTerritoryDelete@4; opcodes 0x50 0x51 | [syscalls.rs:567](../../crates/crysirror-aoi/src/syscalls.rs#L567) |
+| `_AgsTerritoryPaint` | Paint into a territory | Open | territory state not modelled; Guard: RVA 0x405fec; native _AgsTerritoryPaint@16; opcodes 0x50 0x51 | [syscalls.rs:576](../../crates/crysirror-aoi/src/syscalls.rs#L576) |
+| `_CTaskMoviePlay` | Play a movie | Handled | Guard: RVA 0x40514f; native _CTaskMoviePlay@16; opcodes 0xe1 | [syscalls.rs:585](../../crates/crysirror-aoi/src/syscalls.rs#L585) |
+| `_CTaskWait` | Wait on the task clock | Handled | Guard: RVA 0x422def; native _CTaskWait@16; opcodes 0x07 | [syscalls.rs:597](../../crates/crysirror-aoi/src/syscalls.rs#L597) |
+| `_DTaskSpriteDirectionA` | Directional sprite step A | Open | animation state not modelled; Guard: RVA 0x41ed84; native _DTaskSpriteDirectionA@20; opcodes 0x75 | [syscalls.rs:606](../../crates/crysirror-aoi/src/syscalls.rs#L606) |
+| `_DTaskSpriteDirectionB` | Directional sprite step B | Open | animation state not modelled; Guard: RVA 0x41ed84; native _DTaskSpriteDirectionB@20; opcodes 0x75 | [syscalls.rs:615](../../crates/crysirror-aoi/src/syscalls.rs#L615) |
+| `_MTaskAgsexButtonEntrySp` | Button entry spacing | Handled | Guard: RVA 0x407af0; native _MTaskAgsexButtonEntrySp@8; opcodes 0x31 | [syscalls.rs:624](../../crates/crysirror-aoi/src/syscalls.rs#L624) |
+| `_MTaskAgsexButtonGet` | Read a button | Open | UI menu state not modelled; Guard: RVA 0x407af0; native _MTaskAgsexButtonGet@12; opcodes 0x31 | [syscalls.rs:633](../../crates/crysirror-aoi/src/syscalls.rs#L633) |
+| `_MTaskAgsexButtonInit` | Create a button | Handled | Guard: RVA 0x407af0; native _MTaskAgsexButtonInit@12; opcodes 0x31 0x60 0x70 | [syscalls.rs:642](../../crates/crysirror-aoi/src/syscalls.rs#L642) |
+| `_MTaskAgsexButtonRun` | Run a button | Handled | Guard: RVA 0x41ed84; native _MTaskAgsexButtonRun@8; opcodes 0x75 | [syscalls.rs:651](../../crates/crysirror-aoi/src/syscalls.rs#L651) |
+| `_MTaskAgsexButtonRunHit` | Run a button hit test | Open | cursor movement and the native hit rectangle stay open; Guard: RVA 0x41ed84; native _MTaskAgsexButtonRunHit@8; opcodes 0x75 | [syscalls.rs:660](../../crates/crysirror-aoi/src/syscalls.rs#L660) |
+| `_MTaskAgsexButtonWaitOff` | Close the button wait | Open | `entry+0x30` wait flag stays open; Guard: RVA 0x407af0; native _MTaskAgsexButtonWaitOff@8; opcodes 0x31 | [syscalls.rs:669](../../crates/crysirror-aoi/src/syscalls.rs#L669) |
+| `_MTaskAgsexButtonWaitOn` | Open the button wait | Open | `entry+0x30` wait flag stays open; Guard: RVA 0x407af0; native _MTaskAgsexButtonWaitOn@8; opcodes 0x31 | [syscalls.rs:678](../../crates/crysirror-aoi/src/syscalls.rs#L678) |
+
+## AOIEV8 VM opcodes
+
+| ID / API | Purpose | Status | Gap / condition | Source |
+| --- | --- | --- | --- | --- |
+| `0x01` | Execute step branch | Empty handler | Original no-op status not established | [vm.rs:1442](../../crates/crysirror-aoi/src/vm.rs#L1442) |
+| `0x02` | Jump | Handled | — | [vm.rs:1450](../../crates/crysirror-aoi/src/vm.rs#L1450) |
+| `0x03` | Frame | Handled | — | [vm.rs:1454](../../crates/crysirror-aoi/src/vm.rs#L1454) |
+| `0x04` | Jump | Handled | — | [vm.rs:1443](../../crates/crysirror-aoi/src/vm.rs#L1443) |
+| `0x05` | Execute step branch | Empty handler | Original no-op status not established | [vm.rs:1442](../../crates/crysirror-aoi/src/vm.rs#L1442) |
+| `0x06` | Execute step branch | Empty handler | Original no-op status not established | [vm.rs:1442](../../crates/crysirror-aoi/src/vm.rs#L1442) |
+| `0x07` | Operand | Handled | — | [vm.rs:1460](../../crates/crysirror-aoi/src/vm.rs#L1460) |
+| `0x0A` | Branch | Handled | — | [vm.rs:1475](../../crates/crysirror-aoi/src/vm.rs#L1475) |
+| `0x0B` | Jump | Handled | — | [vm.rs:1450](../../crates/crysirror-aoi/src/vm.rs#L1450) |
+| `0x20` | Operand | Handled | — | [vm.rs:1481](../../crates/crysirror-aoi/src/vm.rs#L1481) |
+| `0x21` | Operand | Handled | — | [vm.rs:1487](../../crates/crysirror-aoi/src/vm.rs#L1487) |
+| `0x22` | Operand | Handled | — | [vm.rs:1487](../../crates/crysirror-aoi/src/vm.rs#L1487) |
+| `0x23` | Operand | Handled | — | [vm.rs:1487](../../crates/crysirror-aoi/src/vm.rs#L1487) |
+| `0x24` | Operand | Handled | — | [vm.rs:1487](../../crates/crysirror-aoi/src/vm.rs#L1487) |
+| `0x25` | Operand | Handled | — | [vm.rs:1487](../../crates/crysirror-aoi/src/vm.rs#L1487) |
+| `0x26` | Operand | Handled | — | [vm.rs:1512](../../crates/crysirror-aoi/src/vm.rs#L1512) |
+| `0x27` | Operand | Handled | — | [vm.rs:1512](../../crates/crysirror-aoi/src/vm.rs#L1512) |
+| `0x28` | Operand | Handled | — | [vm.rs:1517](../../crates/crysirror-aoi/src/vm.rs#L1517) |
+| `0x30` | Operand | Handled | — | [vm.rs:1527](../../crates/crysirror-aoi/src/vm.rs#L1527) |
+| `0x31` | Frame mut | Handled | — | [vm.rs:1550](../../crates/crysirror-aoi/src/vm.rs#L1550) |
+| `0x32` | Operand | Handled | — | [vm.rs:1534](../../crates/crysirror-aoi/src/vm.rs#L1534) |
+| `0x33` | Operand | Handled | — | [vm.rs:1595](../../crates/crysirror-aoi/src/vm.rs#L1595) |
+| `0x35` | AOIEV8 VM instruction (layout decoded) | Open | Layout recorded only; native handler 0x403e7e effect unimplemented | [vm.rs:481](../../crates/crysirror-aoi/src/vm.rs#L481) |
+| `0x38` | Operand | Handled | — | [vm.rs:1622](../../crates/crysirror-aoi/src/vm.rs#L1622) |
+| `0x39` | Frame | Handled | — | [vm.rs:1627](../../crates/crysirror-aoi/src/vm.rs#L1627) |
+| `0x40` | Play Audio | Handled | — | [vm.rs:1809](../../crates/crysirror-aoi/src/vm.rs#L1809) |
+| `0x41` | Stop Audio | Handled | — | [vm.rs:1646](../../crates/crysirror-aoi/src/vm.rs#L1646) |
+| `0x42` | Play Audio | Handled | — | [vm.rs:1652](../../crates/crysirror-aoi/src/vm.rs#L1652) |
+| `0x4A` | Operand | Handled | — | [vm.rs:1693](../../crates/crysirror-aoi/src/vm.rs#L1693) |
+| `0x50` | Operand | Handled | — | [vm.rs:1798](../../crates/crysirror-aoi/src/vm.rs#L1798) |
+| `0x51` | AOIEV8 VM instruction (layout decoded) | Open | Layout recorded only; native handler 0x4043c5 effect unimplemented | [vm.rs:489](../../crates/crysirror-aoi/src/vm.rs#L489) |
+| `0x52` | Remove Visual | Handled | — | [vm.rs:1709](../../crates/crysirror-aoi/src/vm.rs#L1709) |
+| `0x53` | Remove Visual | Handled | — | [vm.rs:1770](../../crates/crysirror-aoi/src/vm.rs#L1770) |
+| `0x55` | AOIEV8 VM instruction (layout decoded) | Open | Layout recorded only; native handler 0x404608 effect unimplemented | [vm.rs:492](../../crates/crysirror-aoi/src/vm.rs#L492) |
+| `0x60` | Operand | Handled | — | [vm.rs:1841](../../crates/crysirror-aoi/src/vm.rs#L1841) |
+| `0x61` | Operand | Handled | — | [vm.rs:1856](../../crates/crysirror-aoi/src/vm.rs#L1856) |
+| `0x62` | Operand | Handled | — | [vm.rs:1866](../../crates/crysirror-aoi/src/vm.rs#L1866) |
+| `0x63` | Defined AOIEV8 instruction (unused by profile scripts) | Open | Defined in layout; unused in retail scripts | [vm.rs:443](../../crates/crysirror-aoi/src/vm.rs#L443) |
+| `0x64` | Defined AOIEV8 instruction (unused by profile scripts) | Open | Defined in layout; unused in retail scripts | [vm.rs:446](../../crates/crysirror-aoi/src/vm.rs#L446) |
+| `0x65` | Defined AOIEV8 instruction (unused by profile scripts) | Open | Defined in layout; unused in retail scripts | [vm.rs:437](../../crates/crysirror-aoi/src/vm.rs#L437) |
+| `0x66` | Operand | Handled | — | [vm.rs:1880](../../crates/crysirror-aoi/src/vm.rs#L1880) |
+| `0x70` | Operand | Handled | — | [vm.rs:1891](../../crates/crysirror-aoi/src/vm.rs#L1891) |
+| `0x71` | Operand | Handled | — | [vm.rs:1907](../../crates/crysirror-aoi/src/vm.rs#L1907) |
+| `0x72` | Refresh party | Handled | — | [vm.rs:1916](../../crates/crysirror-aoi/src/vm.rs#L1916) |
+| `0x73` | Operand | Handled | — | [vm.rs:1924](../../crates/crysirror-aoi/src/vm.rs#L1924) |
+| `0x74` | Operand | Handled | — | [vm.rs:1941](../../crates/crysirror-aoi/src/vm.rs#L1941) |
+| `0x75` | Operand | Handled | — | [vm.rs:1955](../../crates/crysirror-aoi/src/vm.rs#L1955) |
+| `0x76` | Operand | Handled | — | [vm.rs:1973](../../crates/crysirror-aoi/src/vm.rs#L1973) |
+| `0x77` | Operand | Handled | — | [vm.rs:2000](../../crates/crysirror-aoi/src/vm.rs#L2000) |
+| `0x78` | Operand | Handled | — | [vm.rs:1983](../../crates/crysirror-aoi/src/vm.rs#L1983) |
+| `0x80` | Remove Visual | Handled | — | [vm.rs:2023](../../crates/crysirror-aoi/src/vm.rs#L2023) |
+| `0x81` | Operand | Handled | — | [vm.rs:2033](../../crates/crysirror-aoi/src/vm.rs#L2033) |
+| `0xE0` | AOIEV8 VM instruction (layout decoded) | Open | Layout recorded only; native handler 0x40513b effect unimplemented | [vm.rs:507](../../crates/crysirror-aoi/src/vm.rs#L507) |
+| `0xE1` | Operand | Handled | — | [vm.rs:1673](../../crates/crysirror-aoi/src/vm.rs#L1673) |
+| `0xE2` | Operand | Handled | — | [vm.rs:2054](../../crates/crysirror-aoi/src/vm.rs#L2054) |
+| `0xE3` | Operand | Handled | — | [vm.rs:2066](../../crates/crysirror-aoi/src/vm.rs#L2066) |
+
+## Subselectors and conditional dispatch
+
+Patterns retain their source namespace and guards. `_` is the fallback of that table. Boolean/optional results follow the function's return contract. Call-site names identify the implementation to inspect, including indirect service calls.
+
+### adapter.rs / AoiVm::set_system_sound_option
+
+```rust
+fn set_system_sound_option(
+        &mut self,
+        host: &mut dyn HostServices,
+        code: u32,
+        value: u32,
+    ) -> crysirror_core::Result<u16>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition; under result=Ok(gain)` | `code == crate::native::SYSTEM_VOLUME_ITEMS[0].0` | self.machine.set_bgm_level | Handled | [179](../../crates/crysirror-aoi/src/adapter.rs#L179) |
+
+### census.rs / ends
+
+```rust
+fn ends(code: &[u8], at: usize) -> Option<usize>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `opcode == 0x0a` | Local state/value operations | Handled | [493](../../crates/crysirror-aoi/src/census.rs#L493) |
+
+### census.rs / layout
+
+```rust
+fn layout(opcode: u8) -> Option<&'static [Operand]>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `opcode` | `0x01 \| 0x04 \| 0x05 \| 0x06 \| 0x0c \| 0x31 \| 0x39 \| 0x41 \| 0x51 \| 0x55 \| 0x59 \| 0x72 \| 0x80 \| 0xe0` | Local state/value operations | Handled | [444](../../crates/crysirror-aoi/src/census.rs#L444) |
+| `opcode` | `0x02 \| 0x03 \| 0x0b` | Local state/value operations | Handled | [446](../../crates/crysirror-aoi/src/census.rs#L446) |
+| `opcode` | `0x07 \| 0x26 \| 0x27 \| 0x2b \| 0x30 \| 0x35 \| 0x40 \| 0x42 \| 0x61 \| 0x65 \| 0x73 \| 0x75 \| 0x76 \| 0x81 \| 0xe1 \| 0xe3` | Local state/value operations | Handled | [447](../../crates/crysirror-aoi/src/census.rs#L447) |
+| `opcode` | `0x20 \| 0x2a \| 0x32 \| 0x34 \| 0x38 \| 0x4a \| 0x50 \| 0x53 \| 0x66 \| 0x71 \| 0x74 \| 0xe2` | Local state/value operations | Handled | [449](../../crates/crysirror-aoi/src/census.rs#L449) |
+| `opcode` | `0x33` | Local state/value operations | Handled | [452](../../crates/crysirror-aoi/src/census.rs#L452) |
+| `opcode` | `0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 \| 0x28 \| 0x29 \| 0x5a \| 0x62 \| 0x63 \| 0x78` | Local state/value operations | Handled | [453](../../crates/crysirror-aoi/src/census.rs#L453) |
+| `opcode` | `0x52 \| 0x70 \| 0x77` | Local state/value operations | Handled | [454](../../crates/crysirror-aoi/src/census.rs#L454) |
+| `opcode` | `0x58 \| 0x60` | Local state/value operations | Handled | [455](../../crates/crysirror-aoi/src/census.rs#L455) |
+| `opcode` | `0x64` | Local state/value operations | Handled | [456](../../crates/crysirror-aoi/src/census.rs#L456) |
+| `opcode` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [457](../../crates/crysirror-aoi/src/census.rs#L457) |
+
+### media.rs / load_image
+
+```rust
+fn load_image(name: &str, bytes: &[u8]) -> Result<ImageSurface>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `crysirror_formats_arc::images_c::probe("aoi/iph", name, bytes)` | Local state/value operations | Handled | [56](../../crates/crysirror-aoi/src/media.rs#L56) |
+| `condition` | `crysirror_formats_arc::images_c::probe("aoi/agf", name, bytes)` | Local state/value operations | Handled | [58](../../crates/crysirror-aoi/src/media.rs#L58) |
+
+### native.rs / MovieTask::tick
+
+```rust
+fn tick(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        input: &InputState,
+    ) -> Result<MovieTick>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `let Some(frame) = host .media_frame(client, self.media) .with_context(\|\| format!("movie '{}' ({})", self.name, self.entry))?` | Local state/value operations | Handled | [3231](../../crates/crysirror-aoi/src/native.rs#L3231) |
+
+### native.rs / OfficeKey::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `1` | Local state/value operations | Handled | [764](../../crates/crysirror-aoi/src/native.rs#L764) |
+| `code` | `2` | Local state/value operations | Handled | [765](../../crates/crysirror-aoi/src/native.rs#L765) |
+| `code` | `3` | Local state/value operations | Handled | [766](../../crates/crysirror-aoi/src/native.rs#L766) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [767](../../crates/crysirror-aoi/src/native.rs#L767) |
+
+### native.rs / OfficePhase::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [860](../../crates/crysirror-aoi/src/native.rs#L860) |
+| `code` | `1` | Local state/value operations | Handled | [861](../../crates/crysirror-aoi/src/native.rs#L861) |
+| `code` | `2` | Local state/value operations | Handled | [862](../../crates/crysirror-aoi/src/native.rs#L862) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [863](../../crates/crysirror-aoi/src/native.rs#L863) |
+
+### native.rs / SaveMode::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `1` | Local state/value operations | Handled | [1276](../../crates/crysirror-aoi/src/native.rs#L1276) |
+| `code` | `2` | Local state/value operations | Handled | [1277](../../crates/crysirror-aoi/src/native.rs#L1277) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [1278](../../crates/crysirror-aoi/src/native.rs#L1278) |
+
+### native.rs / SystemExit::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `1` | Local state/value operations | Handled | [1830](../../crates/crysirror-aoi/src/native.rs#L1830) |
+| `code` | `2` | Local state/value operations | Handled | [1831](../../crates/crysirror-aoi/src/native.rs#L1831) |
+| `code` | `3` | Local state/value operations | Handled | [1832](../../crates/crysirror-aoi/src/native.rs#L1832) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [1833](../../crates/crysirror-aoi/src/native.rs#L1833) |
+
+### native.rs / SystemMode::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [1797](../../crates/crysirror-aoi/src/native.rs#L1797) |
+| `code` | `1` | Local state/value operations | Handled | [1798](../../crates/crysirror-aoi/src/native.rs#L1798) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [1799](../../crates/crysirror-aoi/src/native.rs#L1799) |
+
+### native.rs / SystemWndTask::set_sound_option
+
+```rust
+fn set_sound_option(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        code: u32,
+        value: u32,
+    ) -> Result<u16>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [2074](../../crates/crysirror-aoi/src/native.rs#L2074) |
+| `code` | `_` | Local state/value operations | Handled | [2075](../../crates/crysirror-aoi/src/native.rs#L2075) |
+
+### native.rs / TitlePhase::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [178](../../crates/crysirror-aoi/src/native.rs#L178) |
+| `code` | `1` | Local state/value operations | Handled | [179](../../crates/crysirror-aoi/src/native.rs#L179) |
+| `code` | `2` | Local state/value operations | Handled | [180](../../crates/crysirror-aoi/src/native.rs#L180) |
+| `code` | `3` | Local state/value operations | Handled | [181](../../crates/crysirror-aoi/src/native.rs#L181) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [182](../../crates/crysirror-aoi/src/native.rs#L182) |
+
+### ui.rs / MenuAction::from_code
+
+```rust
+fn from_code(code: u8) -> Option<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `1` | Local state/value operations | Handled | [959](../../crates/crysirror-aoi/src/ui.rs#L959) |
+| `code` | `2` | Local state/value operations | Handled | [960](../../crates/crysirror-aoi/src/ui.rs#L960) |
+| `code` | `3` | Local state/value operations | Handled | [961](../../crates/crysirror-aoi/src/ui.rs#L961) |
+| `code` | `4` | Local state/value operations | Handled | [962](../../crates/crysirror-aoi/src/ui.rs#L962) |
+| `code` | `5` | Local state/value operations | Handled | [963](../../crates/crysirror-aoi/src/ui.rs#L963) |
+| `code` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [964](../../crates/crysirror-aoi/src/ui.rs#L964) |
+
+### vm.rs / arithmetic
+
+```rust
+fn arithmetic(opcode: u8, destination: i32, value: i32, unit: u32, pc: usize) -> Result<i32>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `opcode` | `0x21` | Local state/value operations | Handled | [3251](../../crates/crysirror-aoi/src/vm.rs#L3251) |
+| `opcode` | `0x22` | Local state/value operations | Handled | [3252](../../crates/crysirror-aoi/src/vm.rs#L3252) |
+| `opcode` | `0x23` | Local state/value operations | Handled | [3253](../../crates/crysirror-aoi/src/vm.rs#L3253) |
+| `opcode` | `0x24` | Local state/value operations | Handled | [3254](../../crates/crysirror-aoi/src/vm.rs#L3254) |
+| `opcode` | `_` | Local state/value operations | Handled | [3255](../../crates/crysirror-aoi/src/vm.rs#L3255) |
+
+### vm.rs / handler
+
+```rust
+fn handler(opcode: u8) -> u32
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `opcode` | `0x01` | Local state/value operations | Handled | [459](../../crates/crysirror-aoi/src/vm.rs#L459) |
+| `opcode` | `0x02` | Local state/value operations | Handled | [460](../../crates/crysirror-aoi/src/vm.rs#L460) |
+| `opcode` | `0x03` | Local state/value operations | Handled | [461](../../crates/crysirror-aoi/src/vm.rs#L461) |
+| `opcode` | `0x04` | Local state/value operations | Handled | [462](../../crates/crysirror-aoi/src/vm.rs#L462) |
+| `opcode` | `0x05` | Local state/value operations | Handled | [463](../../crates/crysirror-aoi/src/vm.rs#L463) |
+| `opcode` | `0x06` | Local state/value operations | Handled | [464](../../crates/crysirror-aoi/src/vm.rs#L464) |
+| `opcode` | `0x07` | Local state/value operations | Handled | [465](../../crates/crysirror-aoi/src/vm.rs#L465) |
+| `opcode` | `0x0a` | Local state/value operations | Handled | [466](../../crates/crysirror-aoi/src/vm.rs#L466) |
+| `opcode` | `0x0b` | Local state/value operations | Handled | [467](../../crates/crysirror-aoi/src/vm.rs#L467) |
+| `opcode` | `0x20` | Local state/value operations | Handled | [468](../../crates/crysirror-aoi/src/vm.rs#L468) |
+| `opcode` | `0x21` | Local state/value operations | Handled | [469](../../crates/crysirror-aoi/src/vm.rs#L469) |
+| `opcode` | `0x22` | Local state/value operations | Handled | [470](../../crates/crysirror-aoi/src/vm.rs#L470) |
+| `opcode` | `0x23` | Local state/value operations | Handled | [471](../../crates/crysirror-aoi/src/vm.rs#L471) |
+| `opcode` | `0x24` | Local state/value operations | Handled | [472](../../crates/crysirror-aoi/src/vm.rs#L472) |
+| `opcode` | `0x25` | Local state/value operations | Handled | [473](../../crates/crysirror-aoi/src/vm.rs#L473) |
+| `opcode` | `0x26` | Local state/value operations | Handled | [474](../../crates/crysirror-aoi/src/vm.rs#L474) |
+| `opcode` | `0x27` | Local state/value operations | Handled | [475](../../crates/crysirror-aoi/src/vm.rs#L475) |
+| `opcode` | `0x28` | Local state/value operations | Handled | [476](../../crates/crysirror-aoi/src/vm.rs#L476) |
+| `opcode` | `0x30` | Local state/value operations | Handled | [477](../../crates/crysirror-aoi/src/vm.rs#L477) |
+| `opcode` | `0x31` | Local state/value operations | Handled | [478](../../crates/crysirror-aoi/src/vm.rs#L478) |
+| `opcode` | `0x32` | Local state/value operations | Handled | [479](../../crates/crysirror-aoi/src/vm.rs#L479) |
+| `opcode` | `0x33` | Local state/value operations | Handled | [480](../../crates/crysirror-aoi/src/vm.rs#L480) |
+| `opcode` | `0x35` | Local state/value operations | Handled | [481](../../crates/crysirror-aoi/src/vm.rs#L481) |
+| `opcode` | `0x38` | Local state/value operations | Handled | [482](../../crates/crysirror-aoi/src/vm.rs#L482) |
+| `opcode` | `0x39` | Local state/value operations | Handled | [483](../../crates/crysirror-aoi/src/vm.rs#L483) |
+| `opcode` | `0x40` | Local state/value operations | Handled | [484](../../crates/crysirror-aoi/src/vm.rs#L484) |
+| `opcode` | `0x41` | Local state/value operations | Handled | [485](../../crates/crysirror-aoi/src/vm.rs#L485) |
+| `opcode` | `0x42` | Local state/value operations | Handled | [486](../../crates/crysirror-aoi/src/vm.rs#L486) |
+| `opcode` | `0x4a` | Local state/value operations | Handled | [487](../../crates/crysirror-aoi/src/vm.rs#L487) |
+| `opcode` | `0x50` | Local state/value operations | Handled | [488](../../crates/crysirror-aoi/src/vm.rs#L488) |
+| `opcode` | `0x51` | Local state/value operations | Handled | [489](../../crates/crysirror-aoi/src/vm.rs#L489) |
+| `opcode` | `0x52` | Local state/value operations | Handled | [490](../../crates/crysirror-aoi/src/vm.rs#L490) |
+| `opcode` | `0x53` | Local state/value operations | Handled | [491](../../crates/crysirror-aoi/src/vm.rs#L491) |
+| `opcode` | `0x55` | Local state/value operations | Handled | [492](../../crates/crysirror-aoi/src/vm.rs#L492) |
+| `opcode` | `0x60` | Local state/value operations | Handled | [493](../../crates/crysirror-aoi/src/vm.rs#L493) |
+| `opcode` | `0x61` | Local state/value operations | Handled | [494](../../crates/crysirror-aoi/src/vm.rs#L494) |
+| `opcode` | `0x62` | Local state/value operations | Handled | [495](../../crates/crysirror-aoi/src/vm.rs#L495) |
+| `opcode` | `0x66` | Local state/value operations | Handled | [496](../../crates/crysirror-aoi/src/vm.rs#L496) |
+| `opcode` | `0x70` | Local state/value operations | Handled | [497](../../crates/crysirror-aoi/src/vm.rs#L497) |
+| `opcode` | `0x72` | Local state/value operations | Handled | [498](../../crates/crysirror-aoi/src/vm.rs#L498) |
+| `opcode` | `0x73` | Local state/value operations | Handled | [499](../../crates/crysirror-aoi/src/vm.rs#L499) |
+| `opcode` | `0x74` | Local state/value operations | Handled | [500](../../crates/crysirror-aoi/src/vm.rs#L500) |
+| `opcode` | `0x75` | Local state/value operations | Handled | [501](../../crates/crysirror-aoi/src/vm.rs#L501) |
+| `opcode` | `0x76` | Local state/value operations | Handled | [502](../../crates/crysirror-aoi/src/vm.rs#L502) |
+| `opcode` | `0x77` | Local state/value operations | Handled | [503](../../crates/crysirror-aoi/src/vm.rs#L503) |
+| `opcode` | `0x78` | Local state/value operations | Handled | [504](../../crates/crysirror-aoi/src/vm.rs#L504) |
+| `opcode` | `0x80` | Local state/value operations | Handled | [505](../../crates/crysirror-aoi/src/vm.rs#L505) |
+| `opcode` | `0x81` | Local state/value operations | Handled | [506](../../crates/crysirror-aoi/src/vm.rs#L506) |
+| `opcode` | `0xe0` | Local state/value operations | Handled | [507](../../crates/crysirror-aoi/src/vm.rs#L507) |
+| `opcode` | `0xe1` | Local state/value operations | Handled | [508](../../crates/crysirror-aoi/src/vm.rs#L508) |
+| `opcode` | `0xe2` | Local state/value operations | Handled | [509](../../crates/crysirror-aoi/src/vm.rs#L509) |
+| `opcode` | `0xe3` | Local state/value operations | Handled | [510](../../crates/crysirror-aoi/src/vm.rs#L510) |
+| `opcode` | `_` | Local state/value operations | Handled | [511](../../crates/crysirror-aoi/src/vm.rs#L511) |
+
+### vm.rs / layout
+
+```rust
+fn layout(opcode: u8) -> Option<&'static [bool]>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `opcode` | `0x01 \| 0x04 \| 0x05 \| 0x06 \| 0x0c \| 0x31 \| 0x39 \| 0x41 \| 0x51 \| 0x55 \| 0x59 \| 0x72 \| 0x80 \| 0xe0` | Local state/value operations | Handled | [434](../../crates/crysirror-aoi/src/vm.rs#L434) |
+| `opcode` | `0x02 \| 0x03 \| 0x0b` | Local state/value operations | Handled | [436](../../crates/crysirror-aoi/src/vm.rs#L436) |
+| `opcode` | `0x07 \| 0x26 \| 0x27 \| 0x2b \| 0x30 \| 0x35 \| 0x40 \| 0x42 \| 0x61 \| 0x65 \| 0x73 \| 0x75 \| 0x76 \| 0x81 \| 0xe1 \| 0xe3` | Local state/value operations | Handled | [437](../../crates/crysirror-aoi/src/vm.rs#L437) |
+| `opcode` | `0x20 \| 0x2a \| 0x32 \| 0x34 \| 0x38 \| 0x4a \| 0x50 \| 0x53 \| 0x66 \| 0x71 \| 0x74 \| 0xe2` | Local state/value operations | Handled | [439](../../crates/crysirror-aoi/src/vm.rs#L439) |
+| `opcode` | `0x33` | Local state/value operations | Handled | [442](../../crates/crysirror-aoi/src/vm.rs#L442) |
+| `opcode` | `0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 \| 0x28 \| 0x29 \| 0x5a \| 0x62 \| 0x63 \| 0x78` | Local state/value operations | Handled | [443](../../crates/crysirror-aoi/src/vm.rs#L443) |
+| `opcode` | `0x52 \| 0x70 \| 0x77` | Local state/value operations | Handled | [444](../../crates/crysirror-aoi/src/vm.rs#L444) |
+| `opcode` | `0x58 \| 0x60` | Local state/value operations | Handled | [445](../../crates/crysirror-aoi/src/vm.rs#L445) |
+| `opcode` | `0x64` | Local state/value operations | Handled | [446](../../crates/crysirror-aoi/src/vm.rs#L446) |
+| `opcode` | `_` | Local state/value operations | Return only: Boolean/optional result interpreted by the caller | [447](../../crates/crysirror-aoi/src/vm.rs#L447) |
+
+### vm.rs / Area::from_code
+
+```rust
+fn from_code(code: u8) -> Result<Self>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `code` | `0` | Local state/value operations | Handled | [215](../../crates/crysirror-aoi/src/vm.rs#L215) |
+| `code` | `4` | Local state/value operations | Handled | [216](../../crates/crysirror-aoi/src/vm.rs#L216) |
+| `code` | `8` | Local state/value operations | Handled | [217](../../crates/crysirror-aoi/src/vm.rs#L217) |
+| `code` | `other` | Local state/value operations | Unsupported: snapshot holds bank code {other} | [218](../../crates/crysirror-aoi/src/vm.rs#L218) |
+
+### vm.rs / Machine::branch
+
+```rust
+fn branch(&mut self, opcode: u8, unit: u32, pc: usize) -> Result<Option<usize>>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `operator; under first=Operand::Number(_)` | `0` | Local state/value operations | Handled | [2280](../../crates/crysirror-aoi/src/vm.rs#L2280) |
+| `operator; under first=Operand::Number(_)` | `1` | Local state/value operations | Handled | [2281](../../crates/crysirror-aoi/src/vm.rs#L2281) |
+| `operator; under first=Operand::Number(_)` | `2` | Local state/value operations | Handled | [2282](../../crates/crysirror-aoi/src/vm.rs#L2282) |
+| `operator; under first=Operand::Number(_)` | `3` | Local state/value operations | Handled | [2283](../../crates/crysirror-aoi/src/vm.rs#L2283) |
+| `operator; under first=Operand::Number(_)` | `4` | Local state/value operations | Handled | [2284](../../crates/crysirror-aoi/src/vm.rs#L2284) |
+| `operator; under first=Operand::Number(_)` | `_` | Local state/value operations | Handled | [2285](../../crates/crysirror-aoi/src/vm.rs#L2285) |
+
+### vm.rs / Machine::record_layout
+
+```rust
+fn record_layout(&mut self, opcode: u8, unit: u32, pc: usize) -> Result<()>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `condition` | `opcode == 0x30 \|\| opcode == 0x32 \|\| opcode == 0x33` | self.frame, self.loaded.push | Handled | [2105](../../crates/crysirror-aoi/src/vm.rs#L2105) |
+
+### vm.rs / Machine::step
+
+```rust
+fn step(
+        &mut self,
+        host: &mut dyn HostServices,
+        input: InputFrame,
+        budget: u32,
+        mount: &Mount,
+        client: ClientId,
+    ) -> Result<VmYield>
+```
+
+| Selector / caller branch | Pattern / condition | Implementation calls | State / restriction | Source |
+| --- | --- | --- | --- | --- |
+| `opcode; under opcode=0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 / right=other` | `0x21` | Local state/value operations | Handled | [1502](../../crates/crysirror-aoi/src/vm.rs#L1502) |
+| `opcode; under opcode=0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 / right=other` | `0x22` | Local state/value operations | Handled | [1503](../../crates/crysirror-aoi/src/vm.rs#L1503) |
+| `opcode; under opcode=0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 / right=other` | `0x23` | Local state/value operations | Handled | [1504](../../crates/crysirror-aoi/src/vm.rs#L1504) |
+| `opcode; under opcode=0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 / right=other` | `0x24` | Local state/value operations | Handled | [1505](../../crates/crysirror-aoi/src/vm.rs#L1505) |
+| `opcode; under opcode=0x21 \| 0x22 \| 0x23 \| 0x24 \| 0x25 / right=other` | `_` | Local state/value operations | Handled | [1506](../../crates/crysirror-aoi/src/vm.rs#L1506) |
+| `condition; under opcode=0x26 \| 0x27` | `opcode == 0x26` | Local state/value operations | Handled | [1515](../../crates/crysirror-aoi/src/vm.rs#L1515) |
+| `opcode` | `other` | self.record_layout | Handled | [2076](../../crates/crysirror-aoi/src/vm.rs#L2076) |
