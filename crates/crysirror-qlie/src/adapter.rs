@@ -1042,7 +1042,7 @@ impl QlieVm {
                     );
                     selection.push(id);
                 }
-                m.scope = selection[0].clone();
+                m.scope = selection.first().cloned().unwrap_or_default();
                 m.frame.selection = selection.clone();
                 self.selection = selection;
                 self.scope_next = 0;
@@ -1480,14 +1480,18 @@ impl QlieVm {
                 // Query handlers reset their own result-bank cursor (6EA550),
                 // so the final selected object owns the observable results;
                 // this is not an aggregate result-packing operation.
-                while self.scope_next < self.selection.len() {
-                    m.scope = self.selection[self.scope_next].clone();
+                // A dispatched method can replace or clear the host selection
+                // (thread/state installs). Re-read it every step instead of
+                // indexing a cached vector: an emptied selection leaves the
+                // scope empty and ends the dispatch instead of panicking.
+                while let Some(scope) = self.selection.get(self.scope_next).cloned() {
+                    m.scope = scope;
                     if !self.object_method(h, m, ins)? {
                         return Ok(false);
                     }
                     self.scope_next += 1;
                 }
-                m.scope = self.selection[0].clone();
+                m.scope = self.selection.first().cloned().unwrap_or_default();
                 self.scope_next = 0;
                 return Ok(true);
             }

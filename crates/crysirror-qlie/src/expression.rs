@@ -150,7 +150,11 @@ impl<F: FnMut(&str) -> Result<Value>> Parser<'_, F> {
     fn expression(&mut self, min: u8, evaluate: bool) -> Result<Value> {
         self.depth += 1;
         ensure!(self.depth < 128, "QLIE expression nesting limit");
-        let token = self.tokens[self.at].clone();
+        let token = self
+            .tokens
+            .get(self.at)
+            .cloned()
+            .context("QLIE expression end")?;
         self.at += 1;
         let mut left = match token {
             Token::Number(n) => Value::Int(n),
@@ -206,7 +210,7 @@ impl<F: FnMut(&str) -> Result<Value>> Parser<'_, F> {
             _ => bail!("QLIE expected expression value"),
         };
         loop {
-            let Token::Op(op) = &self.tokens[self.at] else {
+            let Some(Token::Op(op)) = self.tokens.get(self.at) else {
                 break;
             };
             let op = op.clone();
@@ -286,7 +290,7 @@ impl<F: FnMut(&str) -> Result<Value>> Parser<'_, F> {
         Ok(left)
     }
     fn op(&self, op: &str) -> bool {
-        matches!(&self.tokens[self.at],Token::Op(s) if s==op)
+        matches!(self.tokens.get(self.at), Some(Token::Op(s)) if s == op)
     }
 }
 pub fn evaluate(s: &str, lookup: impl FnMut(&str) -> Result<Value>) -> Result<Value> {
@@ -332,7 +336,7 @@ pub fn evaluate_checked(
         };
         let value = p.expression(0, true)?;
         ensure!(
-            matches!(p.tokens[p.at], Token::End),
+            matches!(p.tokens.get(p.at), Some(Token::End)),
             "QLIE extra expression tokens: {s}"
         );
         Ok(value)
@@ -370,5 +374,39 @@ mod tests {
         // Undefined variables still propagate.
         assert!(evaluate("missing+1", |_| anyhow::bail!("undefined")).is_err());
         assert!(matches!(evaluate_checked("n==!", |_| Ok(Value::Int(1))), Err(Fault::Syntax(_))));
+    }
+}
+
+#[cfg(test)]
+mod playable_loop_qlie_tests {
+    use super::*;
+
+    #[test]
+    fn malformed_expressions_never_panic() {
+        let lookup = |name: &str| match name {
+            "a" => Ok(Value::Int(1)),
+            _ => Ok(Value::Int(0)),
+        };
+        let mut inputs: Vec<String> = [
+            "", " ", "(", ")", "()", "1+", "+", "a[", "a[]", "a[1", "a[,,,,",
+            "a[1,2,3,4,5]", "\"unterminated", "$", "$zz", "1/0", "1%0", "a[1]]",
+            "((((1))))", "a[1][2]", "1 2", "a[",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        inputs.push("(".repeat(300));
+        inputs.push("1+".repeat(300));
+        for input in &inputs {
+            let _ = evaluate_checked(input, lookup);
+        }
+        assert!(evaluate_checked("(", lookup).is_err());
+        assert!(evaluate_checked("1+", lookup).is_err());
+        assert!(evaluate_checked("a[", lookup).is_err());
+        assert!(evaluate_checked("a[1,2,3,4,5]", lookup).is_err());
+        assert!(matches!(
+            evaluate_checked("1/0", lookup),
+            Ok(Value::Int(0))
+        ));
     }
 }

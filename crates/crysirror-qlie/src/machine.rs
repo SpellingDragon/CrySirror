@@ -354,7 +354,11 @@ impl Machine {
         locals.extend(bindings);
         self.programs.insert(name.clone(), Arc::new(program));
         self.transient.insert(name.clone());
-        self.jump("@@top", Some(&name), Some(vec![]), false)?;
+        if let Err(error) = self.jump("@@top", Some(&name), Some(vec![]), false) {
+            self.transient.remove(&name);
+            self.programs.remove(&name);
+            return Err(error);
+        }
         self.frame.locals = locals;
         self.frame.reader_path = reader_path;
         self.frame.selection = selection;
@@ -756,12 +760,18 @@ impl Machine {
         // the includer after that `@@@` line when the module ends, and never
         // executes the module's preceding text (BIMAN1 header.s @@Top sits
         // after `@@@AvgSystem.s`, whose body begins with routine labels).
-        let chain = if self.programs[&path].labels.contains_key(&label.to_ascii_lowercase()) {
+        let chain = if self
+            .programs
+            .get(&path)
+            .context("QLIE jump module absent")?
+            .labels
+            .contains_key(&label.to_ascii_lowercase())
+        {
             None
         } else {
             self.inline_label_chain(&path, label, 0)?
         };
-        let p = &self.programs[&path];
+        let p = self.programs.get(&path).context("QLIE jump module absent")?;
         let mut found = if let Some(chain) = &chain {
             Some(chain[0].clone())
         } else if p.inline_includes
@@ -829,6 +839,12 @@ impl Machine {
                 // transfer to another script's instruction array.
                 self.frame.loops.clear();
                 self.frame.cases.clear();
+            }
+            if self.frame.path != path && self.transient.remove(&self.frame.path) {
+                // A non-call transfer leaves the generated module; its code is
+                // no longer reachable from any frame. Retiring it here keeps
+                // repeated `^selectjmp`/`^branchjmp` expansions bounded.
+                self.programs.remove(&self.frame.path);
             }
             self.frame.path = path;
             self.frame.reader_path = reader_path;
@@ -1119,7 +1135,11 @@ impl Machine {
             }
             "end" => {
                 let start = ins.end.context("QLIE block start")?;
-                let begin = &self.programs[&self.frame.path].code[start];
+                let begin = self
+                    .programs
+                    .get(&self.frame.path)
+                    .and_then(|program| program.code.get(start))
+                    .context("QLIE block start out of range")?;
                 if begin.op == "for" {
                     if let Some(increment) = begin.args.get(2).cloned() {
                         self.cal(&increment)?;
@@ -1139,18 +1159,26 @@ impl Machine {
                     .find(|&&start| start < self.frame.pc)
                     .copied()
                     .context("QLIE loop control outside for")?;
-                let begin = &self.programs[&self.frame.path].code[start];
+                let begin = self
+                    .programs
+                    .get(&self.frame.path)
+                    .and_then(|program| program.code.get(start))
+                    .context("QLIE loop start out of range")?;
                 let end = begin.end.context("QLIE loop end")?;
                 if ins.op == "brk" {
                     self.frame.loops.remove(&start);
                     self.frame.pc = end;
                 } else {
-                    self.frame.pc = end - 1;
+                    self.frame.pc = end.checked_sub(1).context("QLIE loop end")?;
                 }
                 // cnt/brk can cross nested case blocks without executing
                 //their end instruction. Retire only those lexical cases.
                 let target = self.frame.pc;
-                let code = &self.programs[&self.frame.path].code;
+                let code = &self
+                    .programs
+                    .get(&self.frame.path)
+                    .context("QLIE control program")?
+                    .code;
                 self.frame.cases.retain(|(_, _, end)| {
                     code.get(end.saturating_sub(1))
                         .and_then(|ins| ins.end)
@@ -1184,11 +1212,16 @@ impl Machine {
                 if matches {
                     self.frame.cases.last_mut().unwrap().1 = true;
                 } else {
-                    let p = &self.programs[&self.frame.path];
+                    let p = self
+                        .programs
+                        .get(&self.frame.path)
+                        .context("QLIE case program absent")?;
                     let mut depth = 0;
-                    let mut target = end - 1;
-                    for pc in self.frame.pc + 1..end - 1 {
-                        let op = p.code[pc].op.as_str();
+                    let mut target = end.saturating_sub(1);
+                    for pc in self.frame.pc.saturating_add(1)..end.saturating_sub(1) {
+                        let Some(op) = p.code.get(pc).map(|ins| ins.op.as_str()) else {
+                            break;
+                        };
                         if matches!(op, "if" | "for" | "case") {
                             depth += 1;
                         } else if op == "end" {
@@ -1501,5 +1534,252 @@ mod selffilename_tests {
             machine.value("SelfFilepath").unwrap().text(),
             "scenario/本編/"
         );
+    }
+}
+
+#[cfg(test)]
+mod playable_loop_qlie_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    fn startup(source: &str) -> Machine {
+        let program = Program::parse_text("startup.s", source).unwrap();
+        Machine::new(
+            BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+            "startup.s",
+        )
+        .unwrap()
+    }
+
+    fn drive_control(machine: &mut Machine) -> Result<()> {
+        while let Some(ins) = machine.current()? {
+            ensure!(machine.control(&ins)?, "test drives control instructions only");
+        }
+        Ok(())
+    }
+
+    fn branch_program() -> Machine {
+        let mut machine = startup(
+            "@@Top\n\t\\gvar,int,tick,landed\n\t\\jmp,@@!entry,startup.s\n@@!entry\n\t\\cal,tick=tick+1\n@@!branch\n\t\\cal,landed=1\n",
+        );
+        machine
+            .jump("@@top", Some("startup.s"), None, true)
+            .unwrap();
+        let declare = machine.current().unwrap().unwrap();
+        assert!(machine.control(&declare).unwrap());
+        machine
+            .jump("@@!entry", Some("startup.s"), None, true)
+            .unwrap();
+        machine
+    }
+
+    /// Expands a text line shaped like `avg/include_route.s` `^selectjmp`:
+    /// the generated module jumps into the caller's script. The synthetic
+    /// module is retired as soon as the non-call transfer leaves it, so its
+    /// table entry does not accumulate across a long play session.
+    fn inject_branch_jump(machine: &mut Machine) -> Result<()> {
+        machine.inject("\\jmp,@@!branch,startup.s", BTreeMap::new())?;
+        let injected = machine.frame.path.clone();
+        ensure!(machine.frame.inline, "injected frame not inline");
+        ensure!(machine.transient.contains(&injected), "injected module not tracked");
+        drive_control(machine)?;
+        ensure!(
+            machine.transient.is_empty(),
+            "transient table retained {:?}",
+            machine.transient
+        );
+        ensure!(
+            machine.programs.len() == 1,
+            "program table grew to {}",
+            machine.programs.len()
+        );
+        ensure!(machine.return_call()?, "caller frame missing");
+        Ok(())
+    }
+
+    #[test]
+    fn long_play_injected_branch_jumps_stay_bounded() {
+        let mut machine = branch_program();
+        for cycle in 0..1000 {
+            machine
+                .jump("@@!entry", Some("startup.s"), None, true)
+                .unwrap();
+            inject_branch_jump(&mut machine).unwrap();
+            assert_eq!(
+                machine.value("landed").unwrap().integer().unwrap(),
+                1,
+                "cycle {cycle}"
+            );
+            assert!(machine.transient.is_empty(), "cycle {cycle}");
+            assert_eq!(machine.programs.len(), 1, "cycle {cycle}");
+            assert!(machine.stack.is_empty(), "cycle {cycle}");
+        }
+    }
+
+    fn save_screen_churn(machine: &mut Machine, cycle: usize) -> Option<Vec<u8>> {
+        machine
+            .declare("gvar", &["int".into(), "_m".into(), "_bh".into()])
+            .unwrap();
+        machine.cal("_m=50").unwrap();
+        machine.cal("_bh=120").unwrap();
+        machine
+            .declare(
+                "gvar",
+                &["btn".into(), "Button[_m]".into(), "DelButton[_m]".into()],
+            )
+            .unwrap();
+        // common.s Common_SetupButton: `\garr,DelButton` (dmode) and
+        // Common_MovePos / Common_Setup: `\garr,Button`.
+        for name in ["DelButton", "Button"] {
+            machine.frame.pc = 0;
+            let ins = Instruction {
+                op: "garr".into(),
+                args: vec![name.into()],
+                line: cycle + 1,
+                end: None,
+                alternate: None,
+                preprocess: false,
+            };
+            assert!(machine.control(&ins).unwrap());
+            assert_eq!(
+                machine.value("resultint[0]").unwrap().integer().unwrap(),
+                50,
+                "garr {name} cycle {cycle}"
+            );
+            assert_eq!(
+                machine.value("resultint[1]").unwrap().integer().unwrap(),
+                1,
+                "garr {name} axis cycle {cycle}"
+            );
+        }
+        let checkpoint = (cycle == 0)
+            .then(|| machine.game_checkpoint(false).unwrap());
+        // adapter delete: `\del,Button,DelButton`, `\del,_m,_bh`.
+        for base in ["button", "delbutton"] {
+            for index in 0..50 {
+                machine.remove_global_value(&format!("{base}[{index}]"));
+            }
+            machine.remove_global_array(base);
+        }
+        for name in ["_m", "_bh"] {
+            machine.remove_global_value(name);
+            machine.remove_global_array(name);
+        }
+        // adapter collect_objects reachability prune of declared objects.
+        let dead = machine
+            .object_types
+            .keys()
+            .filter(|id| id.starts_with("object/"))
+            .cloned()
+            .collect::<Vec<_>>();
+        for id in &dead {
+            machine.object_types.remove(id);
+        }
+        checkpoint
+    }
+
+    #[test]
+    fn save_screen_array_churn_and_checkpoint_round_trip() {
+        let source = "@@Top\n\t\\jmp,@@!cycle,startup.s\n@@!cycle\n\t\\ret\n";
+        let mut machine = startup(source);
+        machine
+            .jump("@@!cycle", Some("startup.s"), None, true)
+            .unwrap();
+        let base_globals = machine.globals.len();
+        let base_arrays = machine.arrays.len();
+        let base_types = machine.array_types.len();
+        let base_shapes = machine.array_shapes.len();
+        let base_objects = machine.object_types.len();
+        let mut checkpoint_len = 0usize;
+        for cycle in 0..400 {
+            if let Some(bytes) = save_screen_churn(&mut machine, cycle) {
+                checkpoint_len = bytes.len();
+                let program = Program::parse_text("startup.s", source).unwrap();
+                let mut restored = Machine::new(
+                    BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+                    "startup.s",
+                )
+                .unwrap();
+                restored.restore_game_checkpoint(&bytes).unwrap();
+                assert!(restored
+                    .value("button[7]")
+                    .unwrap()
+                    .text()
+                    .starts_with("object/"));
+                assert_eq!(restored.value("_m").unwrap().integer().unwrap(), 50);
+            }
+            assert_eq!(machine.globals.len(), base_globals, "cycle {cycle}");
+            assert_eq!(machine.arrays.len(), base_arrays, "cycle {cycle}");
+            assert_eq!(machine.array_types.len(), base_types, "cycle {cycle}");
+            assert_eq!(machine.array_shapes.len(), base_shapes, "cycle {cycle}");
+            assert_eq!(machine.object_types.len(), base_objects, "cycle {cycle}");
+            assert_eq!(machine.frame.locals.len(), 0, "cycle {cycle}");
+        }
+        assert!(checkpoint_len > 0 && checkpoint_len < 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn rejects_unbounded_transient_and_missing_module_without_panic() {
+        // 300 expansions exceed the 256 active-module budget the old leak
+        // exhausted; with retirement they remain bounded.
+        let mut machine = branch_program();
+        for _ in 0..300 {
+            machine
+                .jump("@@!entry", Some("startup.s"), None, true)
+                .unwrap();
+            inject_branch_jump(&mut machine).unwrap();
+        }
+        assert!(machine.transient.is_empty());
+        assert_eq!(machine.programs.len(), 1);
+
+        // Missing modules and damaged block metadata are returned errors.
+        let mut missing = startup("@@Top\n\t\\ret\n");
+        missing.frame.path = "ghost.s".into();
+        let end = Instruction {
+            op: "end".into(),
+            args: vec![],
+            line: 1,
+            end: Some(0),
+            alternate: None,
+            preprocess: false,
+        };
+        assert!(missing.control(&end).is_err());
+
+        // A control record whose start index is beyond the module code is a
+        // named error, not a raw index panic.
+        let mut damaged = Program::parse_text("ghost.s", "@@Top\n\\if,1\n\\end\n").unwrap();
+        damaged.code[1].end = Some(77);
+        let mut machine_damaged = Machine::new(
+            BTreeMap::from([(damaged.path.clone(), Arc::new(damaged))]),
+            "ghost.s",
+        )
+        .unwrap();
+        machine_damaged
+            .jump("@@top", Some("ghost.s"), None, true)
+            .unwrap();
+        let condition = machine_damaged.current().unwrap().unwrap();
+        assert!(machine_damaged.control(&condition).unwrap());
+        let end = machine_damaged.current().unwrap().unwrap();
+        assert!(machine_damaged.control(&end).is_err());
+
+        // A case branch whose end lies beyond the code stops scanning
+        // instead of indexing past the instruction vector.
+        let mut program =
+            Program::parse_text("ghost.s", "@@Top\n\\case,1\n\\of,2\n\\end\n").unwrap();
+        program.code[0].end = Some(program.code.len());
+        let mut damaged = Machine::new(
+            BTreeMap::from([(program.path.clone(), Arc::new(program))]),
+            "ghost.s",
+        )
+        .unwrap();
+        damaged
+            .jump("@@top", Some("ghost.s"), None, true)
+            .unwrap();
+        let case = damaged.current().unwrap().unwrap();
+        assert!(damaged.control(&case).unwrap());
+        let branch = damaged.current().unwrap().unwrap();
+        assert!(damaged.control(&branch).unwrap());
+        assert!(damaged.frame.pc < damaged.programs[&damaged.frame.path].code.len() + 100);
     }
 }
