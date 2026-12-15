@@ -6574,6 +6574,7 @@ pub fn reset_game_session_scalars() {
 pub fn reset_session_scalars() {
     reset_game_session_scalars();
     install_terrain(None);
+    crate::draw::picture::reset_pictures();
 }
 
 thread_local! {
@@ -6643,14 +6644,23 @@ fn map_state(index: usize) -> bool {
 /// `[session + 4*index + 0x268]`; an index above `8` is ignored
 /// (`0x43E006`/`0x43E009`). The compare is on the 16-bit word
 /// (`0x43E012: cmp word ptr [ebp+0x10], -1`), so any argument whose low word is
-/// `0xFFFF` sets the flag.
+/// `0xFFFF` sets the flag. Scripts call this with a JavaScript boolean
+/// (`setMapState(MapStateType.DRAWMAP, true)`): IDispatch passes a boolean as
+/// `VARIANT_BOOL` (`true` = `-1`, `false` = `0`), while Boa's number coercion
+/// turns `true` into `1`, so the boolean argument is read before the number
+/// path.
 fn session_set_map_state(
     _this: &JsValue,
     args: &[JsValue],
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let index = js_int_arg(args, 0, "game session.setMapState", ctx)?;
-    let value = js_int_arg(args, 1, "game session.setMapState", ctx)?;
+    let raw = args.get(1).cloned().unwrap_or_default();
+    let value = if let Some(flag) = raw.as_boolean() {
+        if flag { -1 } else { 0 }
+    } else {
+        js_int_arg(args, 1, "game session.setMapState", ctx)?
+    };
     if (0..MAP_STATE_WORDS as i32).contains(&index) {
         let flag = (value as i16) == -1;
         SESSION_MAP_STATE.with(|slot| {
@@ -7464,10 +7474,12 @@ pub struct NewGameStart {
 /// by name at the first step it cannot follow — this copy's project `+0x37C`
 /// is 0, so the handler prepares the start map before it pushes scene 3
 /// (BATTLESETUP), and that map table is not decoded
-/// (`SATD-srpgstudio-scene-table`). The other session entry points fail by name
-/// and `getSceneBackgroundImage` answers null (the project scene table is not
-/// decoded). `base_scene` is the base scene record's type, the gate the native
-/// handler reads.
+/// (`SATD-srpgstudio-scene-table`). The other session entry points fail by
+/// name; `getSceneBackgroundImage` reads the scene table mapping
+/// (`titleback`/`gameoverback`/`endingback` → `runtime.rts` PoolSet A slot 11
+/// records 0/1/2) through the installed picture provider and answers the
+/// stock null branch when no provider or record is present. `base_scene` is
+/// the base scene record's type, the gate the native handler reads.
 pub fn scene_controller(
     base_scene: i32,
     start: NewGameStart,
@@ -7607,10 +7619,23 @@ pub fn scene_controller(
     Ok(object.into())
 }
 
-/// The background image of one scene type; the scene table is not decoded, so
-/// the stock null branch applies (nothing to scroll).
-fn scene_background_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::null())
+/// The background image of one scene type.
+///
+/// The scene table maps `titleback`/`gameoverback`/`endingback` (scene types
+/// 0/1/2) to `runtime.rts` PoolSet A slot 11 records 0/1/2; the resolved
+/// picture is answered as a real `Picture` when the picture provider is
+/// installed, and the stock null branch answers `null` otherwise.
+fn scene_background_image(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let scene_type = args
+        .first()
+        .map_or(0, |value| value.to_number(ctx).unwrap_or(0.0) as i32);
+    let picture = crate::draw::picture::resolve_scene_background(scene_type)
+        .map_err(|error| js_err(format!("srpgstudio: SceneController.getSceneBackgroundImage: {error:#}")))?;
+    match picture {
+        Some(picture) => crate::draw::resolved_picture_object(ctx, picture)
+            .map_err(|error| js_err(format!("srpgstudio: SceneController.getSceneBackgroundImage: {error:#}"))),
+        None => Ok(JsValue::null()),
+    }
 }
 
 /// `SceneController.initializeMetaSession(difficulty)` (member 0).
