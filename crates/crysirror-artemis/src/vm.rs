@@ -47,7 +47,7 @@ use crate::pfs::Pack;
 use crate::save;
 use crate::script::{self, Item, ItemKind, Script};
 use crate::snapshot;
-use crate::video::{VideoTask, VideoTick};
+use crate::video::{VIDEO_MEDIA_ID, VideoTask, VideoTick};
 use anyhow::{bail, ensure, Context, Result};
 use crysirror_core::image_processing::{ImageJob, ImageProcessState, ImageResource, RgbaImage};
 use crysirror_core::path::{Mount, VfsPath};
@@ -658,9 +658,17 @@ const TWEEN_PARAMS: [&str; 6] = ["alpha", "left", "top", "xscale", "yscale", "ro
 /// (`system/adv/system.lua:205,217`), and its `call_lua` helper is the same
 /// tag shape (`system/adv/system.lua:221-226`), so the `handler` value is the
 /// tag name the completion dispatches and the rest are that tag's own keys.
+/// The native completion carries the tag's whole attribute map: the copy
+/// constructor at 0x5510c0 copies `[tag+0x1c]` into the deferred command, and
+/// the dispatcher resolves `handler` (0x7de208) as the tag name and hands the
+/// map to the call. `no` is one such caller key, read only by the callback:
+/// `sback_view` (`system/ui/sceneback.lua:162`) dispatches
+/// `tween{ id=…, alpha="0,1", time=…, handler="calllua",
+/// ["function"]="sback_delay", no=(no)}` and `sback_delay(e, p)` (`...:169-176`)
+/// compares `tn(p.no)` with `flg.sback.line`.
 const TWEEN_ATTRIBUTES: &[&str] = &[
     "id", "param", "from", "to", "time", "msec", "delay", "ease", "sys", "event", "x", "y",
-    "alpha", "rotate", "xscale", "yscale", "zoom", "handler", "file", "label", "function",
+    "alpha", "rotate", "xscale", "yscale", "zoom", "handler", "file", "label", "function", "no",
 ];
 
 /// The easing curves a tween can select.
@@ -736,7 +744,8 @@ pub(crate) struct TweenCompletion {
     /// The tag name (`handler`).
     handler: String,
     /// The keys that belong to the dispatched tag: `file`, `label`,
-    /// `function` and `sys`.
+    /// `function`, `sys` and the callback's own `no` (see
+    /// [`TWEEN_ATTRIBUTES`]).
     attrs: Vec<(String, Option<Vec<u8>>)>,
 }
 
@@ -1388,6 +1397,17 @@ pub(crate) struct ClockWait {
     deadline: u64,
 }
 
+/// One engaged `wait` `se` predicate (handler 0x15c480): the native SE cell
+/// pair `[engine+0xad3]`/`[engine+0xad4]` keyed by the `seplay` id in the SE
+/// table `[engine+0x3968]`, whose play state the tick tests until it reaches
+/// 0. The shared mixer exposes one channel per kind, so the adapter records
+/// which id each channel currently carries (`se_ids`) and holds the wait
+/// while that id is the channel's live or still-preparing play.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeWait {
+    id: String,
+}
+
 /// What kind of screen transition a `trans` request names.
 ///
 /// The native handler (RVA 0x172830) reads `type` first and branches on three
@@ -1644,6 +1664,11 @@ pub struct Machine {
     next_upload_id: u32,
     /// Running fullscreen `video` playback over `HostServices::media_*`.
     active_video: Option<VideoTask>,
+    /// Layer-bound `video id=…` clips (`movie_play` `id=2`, `ogv_play`'s
+    /// `.m.a` node): non-blocking playback keyed by the layer id. A `lydel`
+    /// of the layer or its parent subtree finishes the clip; `advance_video`
+    /// polls its frames each step.
+    layer_videos: BTreeMap<String, VideoTask>,
     /// Running screen transition (`trans` type 1 fade or type 2 rule+vague).
     active_transition: Option<ActiveTransition>,
     /// Non-serializable host resources for the running screen transition.
@@ -1674,10 +1699,28 @@ pub struct Machine {
     /// consumed one `@` click wait (or was consumed by `pump_input()` opening/
     /// activating a handler), so a single tap cannot skip two `@` waits.
     click_consumed: bool,
+    /// The previous step's physical press edge consumed one `@`; the framework
+    /// (`system/adv/adv.lua:188` `adv_click` + `system/adv/vsync.lua:110-113`)
+    /// turns that same press into `e:overrideKey{key=124, status=32}` on the
+    /// next frame. This carries that echo across the step boundary.
+    push_echo_pending: bool,
+    /// The current step ignores a framework override push because it is the
+    /// echo of the previous step's physical press (already consumed by `@`).
+    push_echo_suppress: bool,
+    /// The `keyconfig` role 14 control-skip key (`17,140`, CTRL) is held: the
+    /// framework's `setoncontrolskipin/out` records fired and the click wait
+    /// advances like skip mode.
+    control_skip: bool,
     /// A `wait` predicate is engaged (`wait{time=…}` and its siblings); the
     /// next step resumes when the deadline has been reached and leaves the
     /// wait status 0 (the native tick 0x1507d4 clears it there).
     clock_wait: Option<ClockWait>,
+    /// The `wait{se=…}` predicate: held until the named SE id is no longer
+    /// the live play of its shared channel (`[engine+0xad3]`/`+0xad4`).
+    se_wait: Option<SeWait>,
+    /// The `seplay` id each shared audio channel (BGM, SFX, VOICE) currently
+    /// carries; a `wait{se=…}` whose id is absent here has play state 0.
+    se_ids: [Option<String>; 3],
     /// The last native `trans` request (`[engine+0x3604]` keeps its id).
     transition: Option<Transition>,
     /// The stream is not advancing: a `[stop]` parked it, the container ran
@@ -1765,6 +1808,7 @@ impl Machine {
             pending_captures: Vec::new(),
             next_upload_id: ADAPTER_UPLOAD_BASE,
             active_video: None,
+            layer_videos: BTreeMap::new(),
             active_transition: None,
             transition_runtime: None,
             animation_cache: BTreeMap::new(),
@@ -1790,7 +1834,12 @@ impl Machine {
             input: InputFrame::default(),
             click_wait: false,
             click_consumed: false,
+            push_echo_pending: false,
+            push_echo_suppress: false,
+            control_skip: false,
             clock_wait: None,
+            se_wait: None,
+            se_ids: [None, None, None],
             transition: None,
             halted: false,
             exited: false,
@@ -1988,6 +2037,7 @@ impl Machine {
         self.caption = session.caption;
         self.fonts = session.fonts;
         self.active_video = None;
+        self.layer_videos.clear();
         self.active_transition = session.active_transition;
         self.transition_runtime = None;
         self.animation_cache.clear();
@@ -2003,7 +2053,12 @@ impl Machine {
         self.frame = session.frame;
         self.click_wait = session.click_wait;
         self.click_consumed = false;
+        self.push_echo_pending = false;
+        self.push_echo_suppress = false;
+        self.control_skip = false;
         self.clock_wait = session.clock_wait;
+        self.se_wait = session.se_wait;
+        self.se_ids = session.se_ids;
         self.transition = session.transition;
         self.halted = session.halted;
         self.exited = session.exited;
@@ -2045,7 +2100,7 @@ impl Machine {
             "artemis snapshot: an e:setScriptStack/e:debugSkip request has not been applied yet"
         );
         ensure!(
-            self.active_video.is_none(),
+            self.active_video.is_none() && self.layer_videos.is_empty(),
             "artemis snapshot: a `video` clip is still playing on the shared media slot"
         );
         let mut frames = Vec::with_capacity(self.frames.len());
@@ -2113,6 +2168,8 @@ impl Machine {
             frame: self.frame,
             click_wait: self.click_wait,
             clock_wait: self.clock_wait,
+            se_wait: self.se_wait.clone(),
+            se_ids: self.se_ids.clone(),
             transition: self.transition.clone(),
             active_transition: self.active_transition.clone(),
             halted: self.halted,
@@ -2689,8 +2746,14 @@ impl Machine {
     /// `adv_click` (`system/adv/adv.lua:188`) is what sets it from a wait.
     /// The override words live for the frame that wrote them
     /// ([`Bindings::override_push`]).
+    ///
+    /// The framework's `overrideKey{key=124, status=32}` is how a physical
+    /// press reaches the wait one frame later, so a press that already
+    /// consumed a `@` in this frame produces an echo on the next frame; the
+    /// echo is suppressed there and cannot consume a second `@`.
     fn frame_push(&self) -> bool {
-        self.input.buttons_pressed != 0 || self.bindings.override_push()
+        self.input.buttons_pressed != 0
+            || (!self.push_echo_suppress && self.bindings.override_push())
     }
 
     fn consume_click_push(&mut self) -> bool {
@@ -2698,13 +2761,13 @@ impl Machine {
             return false;
         }
         self.click_consumed = true;
+        if self.input.buttons_pressed != 0 {
+            self.push_echo_pending = true;
+        }
         true
     }
 
-    fn resume_click_wait(&mut self) -> Result<bool> {
-        if !self.click_wait || !self.consume_click_push() {
-            return Ok(false);
-        }
+    fn release_click_wait(&mut self) -> Result<()> {
         self.click_wait = false;
         if let Some(top) = self.frames.last_mut() {
             if matches!(
@@ -2714,12 +2777,55 @@ impl Machine {
                 top.at += 1;
             }
         }
-        self.set_script_status(0)?;
+        self.set_script_status(0)
+    }
+
+    fn resume_click_wait(&mut self) -> Result<bool> {
+        if !self.click_wait || !self.consume_click_push() {
+            return Ok(false);
+        }
+        self.release_click_wait()?;
         // The delivery harness judges an in-scene advance press by the
         // click wait being consumed — the deterministic effect of the
         // press regardless of what the time-driven Motion content draws
         // next (2026-12-09 flow drift).
         log::info!(target: "crysirror_artemis", "P2AClick resumed");
+        Ok(true)
+    }
+
+    /// Releases the click wait the framework's auto/skip mode drives.
+    ///
+    /// `exec command="automode" mode="1"` / `command="skip" mode="1"`
+    /// (handler 0x166870 → 0x145d20) switch the engine's mode cells on; the
+    /// native tick keeps releasing the `@` wait while a mode is on (the
+    /// framework's `stopbyclick="1"` press stops auto first). The keyconfig
+    /// role 14 control-skip key (`system/adv/autoskip.lua:20-21,38`) holds
+    /// the same release while it is down. One wait per step via
+    /// [`Machine::click_consumed`]; message/voice pacing is not modelled.
+    fn advance_auto_modes(&mut self, host: &mut dyn HostServices) -> Result<bool> {
+        if !self.click_wait || self.click_consumed {
+            return Ok(false);
+        }
+        if self.flags.automode.engaged
+            && self.flags.automode.stop_by_click
+            && self.input.buttons_pressed != 0
+        {
+            self.flags.automode.engaged = false;
+            self.fire_registered_event(host, host_map::NativeEvent::AutomodeOut, 0)?;
+            return Ok(false);
+        }
+        let skip = self.flags.skip.engaged || self.control_skip;
+        let auto = self.flags.automode.engaged;
+        if !skip && !auto {
+            return Ok(false);
+        }
+        self.click_consumed = true;
+        self.release_click_wait()?;
+        log::info!(
+            target: "crysirror_artemis",
+            "P2AClick resumed mode={}",
+            if skip { "skip" } else { "auto" }
+        );
         Ok(true)
     }
 
@@ -2732,6 +2838,7 @@ impl Machine {
     ) -> Result<VmYield> {
         self.input = input;
         self.click_consumed = false;
+        self.push_echo_suppress = std::mem::take(&mut self.push_echo_pending);
         self.now = host.now_ms();
         self.frame = self.frame.wrapping_add(1);
         self.bindings.advance(input, self.now, self.frame);
@@ -2809,7 +2916,7 @@ impl Machine {
         };
         let had_click_wait = self.click_wait;
         let pump_outcome = (|| -> Result<Option<VmYield>> {
-            if self.pump_input()? {
+            if self.pump_input(host)? {
                 self.click_consumed = true;
             }
             let outcome = self.run_pump_tags(host, pending, budget)?;
@@ -2822,6 +2929,15 @@ impl Machine {
             self.frames.pop();
         }
         let pumped = pump_outcome?;
+        // `automode stopbyclick="1"` (`system/adv/autoskip.lua:235`) ends the
+        // auto mode on a physical press before the press advances the wait.
+        if self.flags.automode.engaged
+            && self.flags.automode.stop_by_click
+            && self.input.buttons_pressed != 0
+        {
+            self.flags.automode.engaged = false;
+            self.fire_registered_event(host, host_map::NativeEvent::AutomodeOut, 0)?;
+        }
         // A push that arrives in this frame releases the click wait in this
         // frame even when the pump's own dispatches yielded — the button the
         // press rang opens a screen whose first tag can be an `@` or a
@@ -2869,7 +2985,7 @@ impl Machine {
         // that resumed without a press would run the whole ADV at one line per
         // frame and no progress would ever depend on the player
         // (docs/validation/artemis-title-interaction.md §4, §18).
-        if !self.resume_click_wait()? && self.click_wait {
+        if !self.resume_click_wait()? && self.click_wait && !self.advance_auto_modes(host)? {
             return Ok(VmYield::WaitForInput);
         }
         // An engaged `wait` predicate resumes once its deadline cell has been
@@ -2882,6 +2998,19 @@ impl Machine {
                 self.set_script_status(0)?;
             } else {
                 return Ok(VmYield::WaitUntil(wait.deadline));
+            }
+        }
+        // The `wait{se=…}` predicate: the native tick clears the status when
+        // the id-keyed SE play state reaches 0. The adapter tracks the id each
+        // shared channel carries; a pending preparation on that channel has
+        // not started yet, and once published the host's channel transport
+        // answers whether it still plays.
+        if let Some(wait) = self.se_wait.clone() {
+            if self.se_wait_satisfied(&wait, host)? {
+                self.se_wait = None;
+                self.set_script_status(0)?;
+            } else {
+                return Ok(VmYield::WaitUntil(self.now + 16));
             }
         }
         // A host clock sample a `var system="unixtime"` tag started is still
@@ -3639,6 +3768,8 @@ impl Machine {
                 self.halted = false;
                 self.click_wait = false;
                 self.clock_wait = None;
+                self.se_wait = None;
+                self.se_ids = [None, None, None];
                 self.transition = None;
                 self.set_script_status(0)?;
                 self.bindings.clear_queue();
@@ -3700,7 +3831,13 @@ impl Machine {
                 self.unison_deadline = None;
                 self.input_avoid_until = 0;
                 self.clear_transition(host)?;
+                self.control_skip = false;
+                self.push_echo_pending = false;
+                self.push_echo_suppress = false;
                 if let Some(video) = self.active_video.take() {
+                    video.finish(host, self.client)?;
+                }
+                for (_, video) in std::mem::take(&mut self.layer_videos) {
                     video.finish(host, self.client)?;
                 }
                 self.clear_animation_cache(host);
@@ -3881,7 +4018,7 @@ impl Machine {
                 Ok(None)
             }
             "exec" => {
-                self.run_command(&tag)?;
+                self.run_command(host, &tag)?;
                 Ok(None)
             }
             "prohibit" | "indent" | "wordparts" => {
@@ -5252,8 +5389,9 @@ impl Machine {
     /// `get_tweentime`, `image.lua:502-506`) ride the tag because `tween`
     /// hands `tcopy(param)` on unchanged, and the native body has no literal
     /// for either. A field outside that set fails by name: the adapter does
-    /// not drop an animation instruction it has not established, and the
-    /// title path needs none of the loop/repeat/callback fields.
+    /// not drop an animation instruction it has not established; the loop
+    /// family (`loop`/`repeat`/`yoyo`/`loopdelay`/`sync`/`delete`) stays
+    /// refused until its timeline is modelled (`SATD-artemis-tween-easing`).
     fn begin_tween(&mut self, tag: &Tag) -> Result<()> {
         tag.only(TWEEN_ATTRIBUTES)?;
         let id = tag.required_attr("id")?.into_owned();
@@ -5302,7 +5440,10 @@ impl Machine {
         // (0x3de208) at 0x16e828..0x16e8a6 and, when one is set, builds the
         // deferred tag at 0x16e8eb..0x16e920. The tag name is the wrapper's
         // `handler='calllua'` (`system/adv/system.lua:205,217`), so the
-        // callback cannot dispatch without it.
+        // callback cannot dispatch without it. The native command carries the
+        // tag's whole map (0x5510c0 copies `[tag+0x1c]`); the adapter keeps
+        // the callback keys this build established, `no` being the
+        // `sback_delay` caller key (`system/ui/sceneback.lua:162,169-176`).
         let completion = match tag.attr("handler") {
             Some(handler) => {
                 ensure!(
@@ -5312,7 +5453,7 @@ impl Machine {
                     tag.origin()
                 );
                 let mut attrs = Vec::new();
-                for key in ["file", "label", "function", "sys"] {
+                for key in ["file", "label", "function", "sys", "no"] {
                     if let Some(value) = tag.attr_bytes(key) {
                         attrs.push((key.to_string(), Some(value.to_vec())));
                     }
@@ -5529,7 +5670,7 @@ impl Machine {
     /// (`SATD-artemis-event-callbacks`): the native walk is not located, so a
     /// candidate layer contributes the rectangle its sheet states — `clip`'s
     /// width and height at the origin of its nearest ancestor with `left`/`top`.
-    fn pump_input(&mut self) -> Result<bool> {
+    fn pump_input(&mut self, host: &mut dyn HostServices) -> Result<bool> {
         // `avoid`'s window reads no event: the native suppression form is the
         // tag's whole effect, so the pump is skipped rather than filtered.
         if self.now < self.input_avoid_until {
@@ -5598,7 +5739,87 @@ impl Machine {
                 consumed_press = true;
             }
         }
+        // `keyconfig role="14"` is the framework's control-skip key list
+        // (`system/adv/autoskip.lua:12,38`: CTRL and the three-finger code);
+        // the native input pump consumes the role table `[engine+0x40]` and
+        // fires the framework's `setoncontrolskipin/out` records
+        // (`skipctrl_start`/`skipctrl_stop`, `...:20-21,213-221`).
+        if let Some(keys) = self.flags.key_config.get(&14).cloned() {
+            let mut down = false;
+            let mut up = false;
+            let released = self.bindings.released_mask();
+            for code in keys {
+                if let Some(mask) = host_map::key_press_mask(code) {
+                    if pressed & mask != 0 {
+                        down = true;
+                    }
+                    if released & mask != 0 {
+                        up = true;
+                    }
+                }
+            }
+            if up {
+                self.control_skip = false;
+                self.fire_registered_event(host, host_map::NativeEvent::ControlSkipOut, 0)?;
+            }
+            if down {
+                self.control_skip = true;
+                self.fire_registered_event(host, host_map::NativeEvent::ControlSkipIn, 0)?;
+            }
+        }
         Ok(consumed_press)
+    }
+
+    /// Fires one registered `seton*`/`delon*` callback record by event and
+    /// selector; the record's `function` runs through the shared Lua VM, or
+    /// its `file`/`label` dispatches a `call` tag (`0x14698f`).
+    fn fire_registered_event(
+        &mut self,
+        host: &mut dyn HostServices,
+        event: host_map::NativeEvent,
+        selector: i64,
+    ) -> Result<bool> {
+        let Some(record) = self.callbacks.get(&(event, selector)).cloned() else {
+            return Ok(false);
+        };
+        if let Some(function) = record
+            .attrs
+            .iter()
+            .find(|(name, _)| name.as_str() == "function")
+            .and_then(|(_, value)| value.as_deref())
+            .map(|value| String::from_utf8_lossy(value).into_owned())
+        {
+            let tag = Tag {
+                name: "calllua".to_string(),
+                attrs: record.attrs,
+                source: format!("seton{} selector {selector}", event.stem()),
+                line: None,
+                index: self.queued_index,
+                label: self.label.clone(),
+            };
+            self.invoke_lua_handler(&function, &tag)?;
+            return Ok(true);
+        }
+        if record.file.is_some() || record.label.is_some() {
+            let mut attrs = Vec::new();
+            if let Some(file) = record.file {
+                attrs.push(("file".to_string(), Some(file.into_bytes())));
+            }
+            if let Some(label) = record.label {
+                attrs.push(("label".to_string(), Some(label.into_bytes())));
+            }
+            let tag = Tag {
+                name: "call".to_string(),
+                attrs,
+                source: format!("seton{} selector {selector}", event.stem()),
+                line: None,
+                index: self.queued_index,
+                label: self.label.clone(),
+            };
+            let _ = self.run_tag(host, tag, Origin::Queue)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Dispatches one registered `lyevent` handler with the tag it stored.
@@ -5920,6 +6141,7 @@ impl Machine {
                 .layers
                 .remove(&doomed_key)
                 .expect("the key was collected from the layer map");
+            let layer_video = self.layer_videos.remove(&doomed_key);
             // The message-container record is not part of the layer tree. Its
             // face marks a text container (`font` writes it,
             // `system/init.lua:443`); park the sheet so a later `font`/`print`
@@ -5935,8 +6157,14 @@ impl Machine {
             // of leaving a dangling alias.
             self.layer_aliases.retain(|_, target| *target != doomed_key);
             self.pending_clip_layers.remove(&doomed_key);
-            host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
-                .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
+            if let Some(video) = layer_video {
+                // The clip's visual id is the layer handle; finish releases
+                // the shared media slot and submits the matching removal.
+                video.finish(host, self.client)?;
+            } else {
+                host.submit(self.client, &[Command::RemoveVisual { id: layer.handle }])
+                    .with_context(|| format!("{}: tag `lydel` scene submission", tag.origin()))?;
+            }
         }
         // The nodes carry their events and their parent property sheets; the
         // subtree erase takes those too (the sheets feed the hit test's
@@ -6067,6 +6295,12 @@ impl Machine {
             _ => (VOICE_CHANNEL, host_map::SEPLAY_ATTRIBUTES),
         };
         tag.only(vocabulary)?;
+        if channel != BGM_CHANNEL {
+            // The shared mixer has no id-keyed SE registry; record the id the
+            // channel carries so `wait{se=…}` can tell whether that play is
+            // still the channel's pending or live voice.
+            self.se_ids[channel as usize] = tag.attr("id").map(|id| id.into_owned());
+        }
         let file = tag.required_attr("file")?.into_owned();
         let file = self.resolve_pack_path(tag, &file)?;
         let bytes = self.pack.open(&file).with_context(|| {
@@ -6492,6 +6726,17 @@ impl Machine {
                 tag.origin(),
                 tag.name
             );
+        }
+        if channel != BGM_CHANNEL {
+            let slot = channel as usize;
+            match tag.attr("id") {
+                Some(id) => {
+                    if self.se_ids[slot].as_deref() == Some(id.as_ref()) {
+                        self.se_ids[slot] = None;
+                    }
+                }
+                None => self.se_ids[slot] = None,
+            }
         }
         let playing = host
             .audio_playing(self.client, channel)
@@ -7478,13 +7723,35 @@ impl Machine {
     /// `rclick`, `hide`, `backlog`, `fullscreen`, `minimize` — need a window
     /// request surface the host does not publish, so they fail by name with
     /// the command and handler RVA. `exec` starts no process.
-    fn run_command(&mut self, tag: &Tag) -> Result<()> {
+    fn run_command(&mut self, host: &mut dyn HostServices, tag: &Tag) -> Result<()> {
         tag.only(host_map::EXEC_ATTRIBUTES)?;
         let command = tag.required_attr("command")?.into_owned();
         let enable = tag.attr("mode").is_none_or(|mode| mode != "0");
         match command.as_str() {
-            "automode" => self.flags.automode.engaged = enable,
-            "skip" => self.flags.skip.engaged = enable,
+            "automode" => {
+                let was = self.flags.automode.engaged;
+                self.flags.automode.engaged = enable;
+                if was != enable {
+                    let event = if enable {
+                        host_map::NativeEvent::AutomodeIn
+                    } else {
+                        host_map::NativeEvent::AutomodeOut
+                    };
+                    self.fire_registered_event(host, event, 0)?;
+                }
+            }
+            "skip" => {
+                let was = self.flags.skip.engaged;
+                self.flags.skip.engaged = enable;
+                if was != enable {
+                    let event = if enable {
+                        host_map::NativeEvent::CommandSkipIn
+                    } else {
+                        host_map::NativeEvent::CommandSkipOut
+                    };
+                    self.fire_registered_event(host, event, 0)?;
+                }
+            }
             other => bail!(
                 "{}: tag `exec`: command `{other}` needs a window request surface \
                  (fullscreen/minimize), the message window (hide/backlog) or the \
@@ -8233,7 +8500,8 @@ impl Machine {
             return Ok(());
         };
         let elapsed = self.now.saturating_sub(active.started_at_ms);
-        let skipped = active.allow_skip && self.frame_push();
+        let mode_skip = self.flags.skip.engaged || self.control_skip;
+        let skipped = active.allow_skip && (self.frame_push() || mode_skip);
         if skipped || active.duration_ms == 0 || elapsed >= active.duration_ms {
             self.clear_transition(host)?;
             return Ok(());
@@ -8397,6 +8665,7 @@ impl Machine {
         tag.only(host_map::VIDEO_ATTRIBUTES)?;
         let raw_file = tag.required_attr("file")?.into_owned();
         let file = self.resolve_pack_path(tag, &raw_file)?;
+        let layer_id = tag.attr("id").map(|id| id.into_owned());
 
         let parse_flag = |key: &str| -> Result<Option<bool>> {
             let Some(raw) = tag.attr(key) else {
@@ -8437,6 +8706,45 @@ impl Machine {
         if let Some(old) = self.active_video.take() {
             old.finish(host, self.client)?;
         }
+        if let Some(id) = layer_id {
+            // `id` binds the clip to a layer node (`movie_play` id=2, `ogv_play`
+            // the background `.m.a`): the script continues while the clip plays
+            // and the layer's `lyprop`/`lydel` drive its placement and removal.
+            let key = self.node_key(&id);
+            if let Some(old) = self.layer_videos.remove(&key) {
+                old.finish(host, self.client)?;
+            }
+            self.ensure_layer(tag, &id)?;
+            let handle = self
+                .layers
+                .get(&key)
+                .map(|layer| layer.handle)
+                .with_context(|| format!("{}: tag `video`: layer `{id}` has no handle", tag.origin()))?;
+            let task = VideoTask::start(
+                host,
+                &self.pack,
+                self.client,
+                self.boot.canvas,
+                &file,
+                handle,
+                allow_skip,
+                options,
+            )
+            .with_context(|| format!("{}: tag `video`", tag.origin()))?;
+            let size = host
+                .media_info(self.client, VIDEO_MEDIA_ID)
+                .ok()
+                .and_then(|info| info.size)
+                .unwrap_or(self.boot.canvas);
+            if let Some(layer) = self.layers.get_mut(&key) {
+                layer.source_file = Some(task.asset().to_string());
+                layer.natural_size = Some(size);
+                layer.shown = false;
+            }
+            self.sync_layer_visual(host, tag, &key)?;
+            self.layer_videos.insert(key, task);
+            return Ok(None);
+        }
         let task = VideoTask::start(
             host,
             &self.pack,
@@ -8452,11 +8760,75 @@ impl Machine {
         Ok(Some(VmYield::WaitUntil(self.now)))
     }
 
+    /// Advances the layer-bound `video id=…` clips without holding the stream:
+    /// each step polls the shared media slot, follows the decoder's size and
+    /// removes the node when the clip ends.
+    fn advance_layer_videos(&mut self, host: &mut dyn HostServices) -> Result<()> {
+        if self.layer_videos.is_empty() {
+            return Ok(());
+        }
+        let keys: Vec<String> = self.layer_videos.keys().cloned().collect();
+        let poll_tag = Tag {
+            name: "video".to_string(),
+            attrs: Vec::new(),
+            source: "video layer poll".to_string(),
+            line: None,
+            index: self.queued_index,
+            label: self.label.clone(),
+        };
+        for key in keys {
+            let Some(mut task) = self.layer_videos.remove(&key) else {
+                continue;
+            };
+            match task.tick(host, self.client, false) {
+                Ok(VideoTick::Playing) => {
+                    if let Some(size) = task.last_size() {
+                        let changed = self
+                            .layers
+                            .get(&key)
+                            .and_then(|layer| layer.natural_size)
+                            != Some(size);
+                        if changed {
+                            if let Some(layer) = self.layers.get_mut(&key) {
+                                layer.natural_size = Some(size);
+                            }
+                            self.sync_layer_visual(host, &poll_tag, &key)?;
+                        }
+                    }
+                    self.layer_videos.insert(key, task);
+                }
+                Ok(VideoTick::Finished) => {
+                    task.finish(host, self.client)?;
+                    self.remove_video_layer(&key);
+                    self.fire_video_finish(host)?;
+                }
+                Err(error) => {
+                    let _ = task.finish(host, self.client);
+                    self.remove_video_layer(&key);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the layer bookkeeping of a finished layer-bound video; the
+    /// visual itself is removed by `VideoTask::finish`.
+    fn remove_video_layer(&mut self, key: &str) {
+        if self.layers.remove(key).is_some() {
+            self.layer_aliases.retain(|_, target| *target != key);
+            self.pending_clip_layers.remove(key);
+        }
+    }
+
     fn advance_video(&mut self, host: &mut dyn HostServices) -> Result<Option<VmYield>> {
+        self.advance_layer_videos(host)?;
         let Some(mut task) = self.active_video.take() else {
             return Ok(None);
         };
-        let skip_pressed = self.frame_push();
+        let skip_pressed = self.frame_push()
+            || self.flags.skip.engaged
+            || self.control_skip;
         let consumed_skip = task.allow_skip() && skip_pressed;
         match task.tick(host, self.client, skip_pressed) {
             Ok(VideoTick::Playing) => {
@@ -8565,9 +8937,11 @@ impl Machine {
     ///   engine bytes `[engine+0x24..0x26]` and the debug-skip cell
     ///   `[engine+0x33d0]`, which the adapter does not keep, so it fails by
     ///   name.
-    /// - `se` needs the engine SE table `[engine+0x3968]` keyed by the
-    ///   `seplay` `id`; the adapter's play path does not record that key, so
-    ///   the `se` wait fails by name (`SATD-artemis-wait-predicates`).
+    /// - `se` keys the engine SE table `[engine+0x3968]` by the `seplay`
+    ///   `id` and waits for its play state to reach 0 (`[engine+0xad3]`/
+    ///   `[engine+0xad4]`). The adapter records the id each shared channel
+    ///   currently carries (`se_ids`); the wait is held while that id is the
+    ///   channel's pending preparation or live play (`SeWait`).
     /// - `video` engages the video wait; the `video` tag itself is
     ///   Unsupported here, so the native completion ("not playing") holds at
     ///   the first tick.
@@ -8597,16 +8971,13 @@ impl Machine {
             tag.origin(),
             host_map::WAIT_HANDLER
         );
-        if tag.attr("se").is_some() {
-            bail!(
-                "{}: tag `wait`: the `se` wait keys the engine SE table [engine+0x3968] \
-                 by the `seplay` id and waits for its play state to reach 0 \
-                 ([engine+0xad3]/[engine+0xad4]); this adapter's play path does not \
-                 record the id, so the registered-SE branch is not established \
-                 (handler {:#x}, SATD-artemis-wait-predicates)",
-                tag.origin(),
-                host_map::WAIT_HANDLER
-            );
+        if let Some(se) = tag.attr("se") {
+            let status = if input == 1 { 1 } else { 4 };
+            self.set_script_status(status)?;
+            self.se_wait = Some(SeWait {
+                id: se.into_owned(),
+            });
+            return Ok(Some(VmYield::WaitUntil(self.now)));
         }
         let scenario = tag.int("scenario")?.unwrap_or(0);
         let time = tag.int("time")?.unwrap_or(0);
@@ -8628,6 +8999,36 @@ impl Machine {
         self.set_script_status(status)?;
         self.clock_wait = Some(ClockWait { deadline });
         Ok(Some(VmYield::WaitUntil(deadline)))
+    }
+
+    /// Whether the `wait{se=…}` predicate holds: the named id is no longer
+    /// the channel's pending preparation or live play.
+    ///
+    /// A channel with a pending play is still preparing; once published the
+    /// host's channel transport answers whether its source still plays
+    /// (`HostServices::audio_playing`, the shared `source_playing` query). An
+    /// id no channel carries has play state 0, which is the native SE
+    /// table's "no record" answer.
+    fn se_wait_satisfied(&self, wait: &SeWait, host: &mut dyn HostServices) -> Result<bool> {
+        let Some(channel) = self
+            .se_ids
+            .iter()
+            .position(|slot| slot.as_deref() == Some(wait.id.as_str()))
+        else {
+            return Ok(true);
+        };
+        let channel = channel as u32;
+        if self
+            .pending_audio
+            .iter()
+            .any(|pending| pending.channel == channel)
+        {
+            return Ok(false);
+        }
+        let playing = host
+            .audio_playing(self.client, channel)
+            .with_context(|| format!("tag `wait`: SE id `{}` channel {channel}", wait.id))?;
+        Ok(!playing)
     }
 
     /// The native `rp` handler (RVA 0x15d5a0) on its queue path.
@@ -9394,6 +9795,7 @@ impl Machine {
             "layers": self.layers.keys().cloned().collect::<Vec<_>>(),
             "image_misses": self.image_misses.iter().cloned().collect::<Vec<_>>(),
             "active_video": self.active_video.as_ref().map(|video| video.entry()),
+            "layer_videos": self.layer_videos.keys().cloned().collect::<Vec<_>>(),
             "active_transition": self.active_transition.is_some(),
             "pending_audio": self.pending_audio.len(),
             "fonts": self.fonts.keys().cloned().collect::<Vec<_>>(),
@@ -9953,4 +10355,869 @@ fn composite_rule_frame(
         }
     }
     Ok(([out_w, out_h], out))
+}
+
+#[cfg(test)]
+mod playable_loop_tests {
+    use super::*;
+    use crysirror_core::path::Mount;
+    use crysirror_core::service::{
+        buttons, ClientStorage, FileSystem, HostServices, InputFrame, MediaAudioClock, MediaFrame,
+        MediaInfo, MediaPhase, MediaRequest, MediaSourceOptions, StorageMetadata,
+    };
+    use crysirror_core::state::ClientId;
+    use crysirror_core::vm::VmYield;
+    use std::sync::{Arc, Mutex};
+
+    const CLIENT: ClientId = ClientId(9);
+
+    const SYSTEM_INI: &str = "[WINDOWS]\nWIDTH = 1280\nHEIGHT = 720\nFPS = 60\n\
+                              BOOT = system/first.iet\nSAVEPATH = savedata\n";
+
+    fn build_volume(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let count = entries.len();
+        let records: usize = entries.iter().map(|(name, _)| 16 + name.len()).sum();
+        let auxiliary = (count + 1) * 8 + 8;
+        let index_size = 4 + records + auxiliary;
+        let data_start = 7 + index_size;
+        let mut offsets = Vec::with_capacity(count);
+        let mut position = data_start;
+        for (_, body) in entries {
+            offsets.push(position);
+            position += body.len();
+        }
+        let mut index = Vec::with_capacity(index_size);
+        index.extend_from_slice(&(count as u32).to_le_bytes());
+        for ((name, body), offset) in entries.iter().zip(&offsets) {
+            index.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            index.extend_from_slice(name.as_bytes());
+            index.extend_from_slice(&0u32.to_le_bytes());
+            index.extend_from_slice(&(*offset as u32).to_le_bytes());
+            index.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        }
+        index.resize(index_size, 0);
+        let pad = crate::pfs::derive_pad(&index);
+        let mut volume = Vec::new();
+        volume.extend_from_slice(b"pf8");
+        volume.extend_from_slice(&(index_size as u32).to_le_bytes());
+        volume.extend_from_slice(&index);
+        for (_, body) in entries {
+            for (position, byte) in body.iter().enumerate() {
+                volume.push(byte ^ pad[position % 20]);
+            }
+        }
+        volume
+    }
+
+    fn boot_script(script: &str, extra: &[(&str, &[u8])]) -> (tempfile::TempDir, Machine) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut owned: Vec<(&str, Vec<u8>)> = vec![
+            ("system.ini", SYSTEM_INI.as_bytes().to_vec()),
+            ("system/first.iet", script.as_bytes().to_vec()),
+        ];
+        for (name, body) in extra {
+            owned.push((name, body.to_vec()));
+        }
+        let borrowed: Vec<(&str, &[u8])> = owned
+            .iter()
+            .map(|(name, body)| (*name, body.as_slice()))
+            .collect();
+        let volume = build_volume(&borrowed);
+        std::fs::write(dir.path().join("root.pfs"), volume).expect("pf8 write");
+        let pack = crate::pfs::mount(dir.path()).expect("synthetic pack mounts");
+        let machine = Machine::boot(CLIENT, pack).expect("synthetic boot");
+        (dir, machine)
+    }
+
+    #[derive(Default)]
+    struct MemoryStorage {
+        files: Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl ClientStorage for MemoryStorage {
+        fn metadata(
+            &self,
+            _: Mount,
+            relative: &str,
+        ) -> crysirror_core::Result<Option<StorageMetadata>> {
+            let files = self.files.lock().unwrap();
+            Ok(files
+                .iter()
+                .find(|(path, _)| path == relative)
+                .map(|(_, bytes)| StorageMetadata {
+                    is_directory: false,
+                    size: Some(bytes.len() as u64),
+                    created_ms: None,
+                    modified_ms: None,
+                    accessed_ms: None,
+                }))
+        }
+        fn read(&self, path: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            let files = self.files.lock().unwrap();
+            files
+                .iter()
+                .find(|(name, _)| name == path.relative())
+                .map(|(_, bytes)| bytes.clone())
+                .ok_or(crysirror_core::Error::NotFound)
+        }
+        fn write_atomic(&self, path: &VfsPath, data: &[u8]) -> crysirror_core::Result<()> {
+            self.files
+                .lock()
+                .unwrap()
+                .push((path.relative().to_string(), data.to_vec()));
+            Ok(())
+        }
+        fn remove(&self, _: &VfsPath) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+        fn list(&self, _: Mount, _: &str) -> crysirror_core::Result<Vec<String>> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[derive(Default)]
+    struct TestHost {
+        clock: std::cell::Cell<u64>,
+        step_ms: std::cell::Cell<u64>,
+        visuals: Mutex<BTreeMap<u32, (i32, String, [i32; 4])>>,
+        removed: Mutex<Vec<u32>>,
+        media_options: Mutex<Option<MediaSourceOptions>>,
+        media_removed: Mutex<bool>,
+        media_playing: Mutex<bool>,
+        media_size: Mutex<Option<[u32; 2]>>,
+        storage: Arc<MemoryStorage>,
+    }
+
+    impl TestHost {
+        fn new() -> Self {
+            Self {
+                media_playing: Mutex::new(true),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl FileSystem for TestHost {
+        fn read(&mut self, _: ClientId, _: &VfsPath) -> crysirror_core::Result<Vec<u8>> {
+            Err(crysirror_core::Error::Unsupported("test file read"))
+        }
+        fn write_atomic(
+            &mut self,
+            _: ClientId,
+            _: &VfsPath,
+            _: &[u8],
+        ) -> crysirror_core::Result<()> {
+            Err(crysirror_core::Error::ReadOnly)
+        }
+    }
+
+    impl HostServices for TestHost {
+        fn submit(
+            &mut self,
+            _: ClientId,
+            commands: &[Command],
+        ) -> crysirror_core::Result<()> {
+            for command in commands {
+                match command {
+                    Command::PutVisual { id, node } => {
+                        if let Visual::Sprite(sprite) = &node.visual {
+                            self.visuals.lock().unwrap().insert(
+                                *id,
+                                (
+                                    node.z,
+                                    sprite.asset.relative().to_string(),
+                                    [
+                                        sprite.bounds.x,
+                                        sprite.bounds.y,
+                                        sprite.bounds.width as i32,
+                                        sprite.bounds.height as i32,
+                                    ],
+                                ),
+                            );
+                        }
+                    }
+                    Command::RemoveVisual { id } => {
+                        self.visuals.lock().unwrap().remove(id);
+                        self.removed.lock().unwrap().push(*id);
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        }
+        fn now_ms(&self) -> u64 {
+            let now = self.clock.get();
+            self.clock.set(now + self.step_ms.get());
+            now
+        }
+        fn storage(&mut self, _: ClientId) -> crysirror_core::Result<Arc<dyn ClientStorage>> {
+            Ok(self.storage.clone())
+        }
+        fn media_reader(
+            &mut self,
+            _: ClientId,
+            id: u32,
+            source: Arc<dyn crysirror_core::service::AssetReader>,
+            options: MediaSourceOptions,
+        ) -> crysirror_core::Result<VfsPath> {
+            let _ = source.len()?;
+            *self.media_options.lock().unwrap() = Some(options);
+            VfsPath::new(Mount::Asset, &format!("__media/{id}"))
+        }
+        fn media_request(
+            &mut self,
+            _: ClientId,
+            request: MediaRequest,
+        ) -> crysirror_core::Result<VfsPath> {
+            if let MediaRequest::Remove { .. } = request {
+                *self.media_removed.lock().unwrap() = true;
+            }
+            VfsPath::new(Mount::Asset, "__media/0")
+        }
+        fn media_info(&self, _: ClientId, _: u32) -> crysirror_core::Result<MediaInfo> {
+            let playing = *self.media_playing.lock().unwrap();
+            Ok(MediaInfo {
+                phase: if playing {
+                    MediaPhase::Playing
+                } else {
+                    MediaPhase::Ended
+                },
+                position_ms: 0,
+                published_frames: 0,
+                paused: false,
+                frame_ms: 0,
+                size: *self.media_size.lock().unwrap(),
+                duration_ms: None,
+            })
+        }
+        fn media_frame(
+            &self,
+            _: ClientId,
+            _: u32,
+        ) -> crysirror_core::Result<Option<MediaFrame>> {
+            Ok(None)
+        }
+        fn media_audio_clock(
+            &self,
+            _: ClientId,
+            _: u32,
+        ) -> crysirror_core::Result<MediaAudioClock> {
+            Ok(MediaAudioClock::Inactive)
+        }
+    }
+
+    fn flag(machine: &Machine, name: &str) -> bool {
+        match machine.global(name) {
+            crysirror_lua::Value::Bool(value) => value,
+            crysirror_lua::Value::Int(value) => value != 0,
+            crysirror_lua::Value::Num(value) => value != 0.,
+            _ => false,
+        }
+    }
+
+    fn counter(machine: &Machine, name: &str) -> i64 {
+        match machine.global(name) {
+            crysirror_lua::Value::Num(value) => value as i64,
+            other => panic!("{name} is not a number: {other:?}"),
+        }
+    }
+
+    const FRAMEWORK_CLICK: &str = "*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\tflg = {}\n\
+\te:setEventHandler{ onEnterFrame = \"vsync\" }\n\
+\te:tag{\"setonpush\", key=\"13\", handler=\"calllua\", [\"function\"]=\"on_click\"}\n\
+end\n\
+function on_click(e, p)\n\
+\tflg.exclick = 124\n\
+end\n\
+function vsync()\n\
+\tif flg.exclick then\n\
+\t\te:overrideKey{ status=0 }\n\
+\t\te:overrideKey{ key=124, status=32 }\n\
+\t\tflg.exclick = nil\n\
+\tend\n\
+end\n\
+first = 0\n\
+second = 0\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[@]\n\
+[lua]\nfirst = 1\n[/lua]\n\
+[@]\n\
+[lua]\nsecond = 1\n[/lua]\n\
+[stop]\n";
+
+    fn press(bit: u64) -> InputFrame {
+        InputFrame {
+            buttons_down: bit,
+            buttons_pressed: bit,
+            ..Default::default()
+        }
+    }
+
+    /// One physical press (down edge + release on the following frame)
+    /// advances exactly one `@` line, across the framework's next-frame
+    /// `e:overrideKey{key=124, status=32}` echo.
+    #[test]
+    fn artemis_press_advances_exactly_one_line() {
+        let (_dir, mut machine) = boot_script(FRAMEWORK_CLICK, &[]);
+        let mut host = TestHost::new();
+
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert!(machine.click_wait, "boot did not park at the first @");
+        assert_eq!(counter(&machine, "first"), 0);
+        assert_eq!(counter(&machine, "second"), 0);
+
+        let pressed = machine.step(&mut host, press(buttons::ENTER), 256).unwrap();
+        assert_eq!(pressed, VmYield::WaitForInput);
+        assert_eq!(counter(&machine, "first"), 1, "press did not advance the first line");
+        assert_eq!(counter(&machine, "second"), 0, "one press advanced two lines");
+        assert!(machine.click_wait, "the second @ is parked");
+
+        // Release frame: `vsync` writes overrideKey{key=124, status=32} for the
+        // press that already consumed line 1; it is an echo and must not
+        // consume the next `@`.
+        let release = machine.step(&mut host, InputFrame::default(), 256).unwrap();
+        assert_eq!(release, VmYield::WaitForInput);
+        assert_eq!(counter(&machine, "second"), 0, "the release frame advanced a second line");
+        assert!(machine.click_wait, "the echo released the second @");
+
+        // A second physical press advances the second line exactly once.
+        let second_press = machine.step(&mut host, press(buttons::ENTER), 256).unwrap();
+        assert_eq!(second_press, VmYield::WaitForInput);
+        assert_eq!(counter(&machine, "second"), 1);
+        assert!(machine.halted());
+    }
+
+    /// Negative anchor: the release frame after a consumed press advances
+    /// nothing, and an override push with no physical press still releases
+    /// exactly one wait (the suppression is the press echo, not all pushes).
+    #[test]
+    fn artemis_press_release_does_not_advance_a_second_line() {
+        let (_dir, mut machine) = boot_script(FRAMEWORK_CLICK, &[]);
+        let mut host = TestHost::new();
+        machine.step(&mut host, InputFrame::default(), 256).unwrap();
+        machine.step(&mut host, InputFrame::default(), 256).unwrap();
+        assert!(machine.click_wait);
+        machine.step(&mut host, press(buttons::ENTER), 256).unwrap();
+        assert_eq!(counter(&machine, "first"), 1);
+        assert_eq!(counter(&machine, "second"), 0);
+
+        for _ in 0..4 {
+            let idle = machine.step(&mut host, InputFrame::default(), 256).unwrap();
+            assert_eq!(idle, VmYield::WaitForInput);
+            assert_eq!(
+                counter(&machine, "second"),
+                0,
+                "an idle/release frame advanced the line behind the echo"
+            );
+            assert!(machine.click_wait);
+        }
+
+        // Without a preceding physical press, a framework-synthesised push
+        // releases one wait (the pure override path).
+        const OVERRIDE_ONLY: &str = "*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\te:setEventHandler{ onEnterFrame = \"tick\" }\n\
+end\n\
+function tick()\n\
+\te:overrideKey{ key=124, status=32 }\n\
+end\n\
+first = 0\n\
+second = 0\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[@]\n\
+[lua]\nfirst = 1\n[/lua]\n\
+[@]\n\
+[lua]\nsecond = 1\n[/lua]\n\
+[stop]\n";
+        let (_dir2, mut override_machine) = boot_script(OVERRIDE_ONLY, &[]);
+        let mut override_host = TestHost::new();
+        assert_eq!(
+            override_machine
+                .step(&mut override_host, InputFrame::default(), 256)
+                .unwrap(),
+            VmYield::WaitForInput
+        );
+        assert_eq!(counter(&override_machine, "first"), 0);
+        assert!(override_machine.click_wait);
+        // Step 2: onEnterFrame writes overrideKey{status=32}; one @ releases.
+        assert_eq!(
+            override_machine
+                .step(&mut override_host, InputFrame::default(), 256)
+                .unwrap(),
+            VmYield::WaitForInput
+        );
+        assert_eq!(counter(&override_machine, "first"), 1, "override push did not release the first @");
+        assert_eq!(counter(&override_machine, "second"), 0);
+        // Step 3: the next frame's push releases the second @ to [stop].
+        assert_eq!(
+            override_machine
+                .step(&mut override_host, InputFrame::default(), 256)
+                .unwrap(),
+            VmYield::WaitForInput
+        );
+        assert!(override_machine.halted());
+        assert_eq!(counter(&override_machine, "second"), 1);
+    }
+
+    const NIGHT_VIDEO: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+removed = 0\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[video id=\"1.0.1.bg.1.m.a\" file=\"movie/mev46a.ogv\" loop=\"1\"]\n\
+[lyprop id=\"1.0.1.bg.1.m\" left=\"-397\" top=\"-196\"]\n\
+[@]\n\
+[lydel id=\"1.0.1.bg.1\"]\n\
+[lua]\nremoved = 1\n[/lua]\n\
+[stop]\n";
+
+    /// The night scene's `bg … movie="1"` path (`system/extend/image_bg.lua`
+    /// `ogv_play` → `tag{"video", id=…}`) plays layer-bound without stalling
+    /// the script and stops with its layer subtree.
+    #[test]
+    fn artemis_night_video_layer_plays_without_stalling() {
+        let (_dir, mut machine) =
+            boot_script(NIGHT_VIDEO, &[("movie/mev46a.ogv", b"OggS\x00\x02night")]);
+        let mut host = TestHost::new();
+        *host.media_size.lock().unwrap() = Some([2074, 1112]);
+
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput,
+            "the layer video held the stream instead of continuing to the @ wait"
+        );
+        assert_eq!(
+            machine.layer_videos.keys().cloned().collect::<Vec<_>>(),
+            vec!["1.0.1.bg.1.m.a".to_string()],
+            "the video did not attach to the layer id"
+        );
+        assert!(flag(&machine, "removed") == false);
+        assert!(machine.click_wait);
+        assert!(machine.active_video().is_none(), "layer video became the blocking cutscene");
+        let handle = machine.layers.get("1.0.1.bg.1.m.a").expect("video layer").handle;
+        let visual = host
+            .visuals
+            .lock()
+            .unwrap()
+            .get(&handle)
+            .cloned()
+            .expect("layer video visual published");
+        assert_eq!(visual.1, "__media/0");
+        assert_eq!(visual.2, [-397, -196, 2074, 1112], "layer origin/size not applied");
+        assert!(visual.0 < i32::MAX, "layer video drew above the whole scene");
+        assert!(host
+            .media_options
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .looping);
+
+        // Poll frame while parked: the clip keeps playing in the background.
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert!(machine.layer_videos.contains_key("1.0.1.bg.1.m.a"));
+
+        // Advancing continues the script; `lydel` of the parent subtree
+        // finishes the clip and releases the media slot.
+        assert_eq!(
+            machine.step(&mut host, press(buttons::ENTER), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert!(machine.halted());
+        assert!(flag(&machine, "removed"));
+        assert!(machine.layer_videos.is_empty(), "video kept playing after lydel");
+        assert!(*host.media_removed.lock().unwrap(), "media slot not released");
+        assert!(!host.visuals.lock().unwrap().contains_key(&handle));
+        assert!(host.removed.lock().unwrap().contains(&handle));
+    }
+
+    /// The `id` attribute is accepted while an unknown attribute is still a
+    /// visible refusal and a missing clip still fails by name.
+    #[test]
+    fn artemis_night_video_rejects_unknown_attribute() {
+        for (tag, needle) in [
+            (
+                "[video id=\"1.0.1.bg.1.m.a\" file=\"movie/mev46a.ogv\" bogus=\"1\"]",
+                "outside the accepted vocabulary",
+            ),
+            (
+                "[video id=\"1.0.1.bg.1.m.a\" file=\"movie/missing.ogv\"]",
+                "not found",
+            ),
+        ] {
+            let script = format!("*top\n{tag}\n[stop]\n");
+            let (_dir, mut machine) =
+                boot_script(&script, &[("movie/mev46a.ogv", b"OggS\x00\x02night")]);
+            let mut host = TestHost::new();
+            let outcome = machine.step(&mut host, InputFrame::default(), 256);
+            assert!(outcome.is_err(), "{tag}: expected error, got {outcome:?}");
+            let text = format!("{:#}", outcome.unwrap_err());
+            assert!(text.contains(needle), "{tag}: {text}");
+            assert!(machine.layer_videos.is_empty());
+        }
+    }
+
+    const MODES: &str = "*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\tauto_in = 0 auto_out = 0 skip_in = 0 skip_out = 0 lines = 0\n\
+\te:tag{\"setonautomodein\", handler=\"calllua\", [\"function\"]=\"on_auto_in\"}\n\
+\te:tag{\"setonautomodeout\", handler=\"calllua\", [\"function\"]=\"on_auto_out\"}\n\
+\te:tag{\"setoncommandskipin\", handler=\"calllua\", [\"function\"]=\"on_skip_in\"}\n\
+\te:tag{\"setoncommandskipout\", handler=\"calllua\", [\"function\"]=\"on_skip_out\"}\n\
+end\n\
+function on_auto_in() auto_in = auto_in + 1 end\n\
+function on_auto_out() auto_out = auto_out + 1 end\n\
+function on_skip_in() skip_in = skip_in + 1 end\n\
+function on_skip_out() skip_out = skip_out + 1 end\n\
+function auto_on()\n\
+\te:tag{\"automode\", allow=\"1\", stopbyclick=\"1\"}\n\
+\te:tag{\"exec\", command=\"automode\", mode=\"1\"}\n\
+end\n\
+function skip_on()\n\
+\te:tag{\"skip\", allow=\"1\", unread=\"1\"}\n\
+\te:tag{\"exec\", command=\"skip\", mode=\"1\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"auto_on\"]\n\
+[@]\n\
+[lua]\nlines = lines + 1\n[/lua]\n\
+[stop]\n";
+
+    /// `exec command="automode"/"skip" mode="1"` engage the engine pumps: the
+    /// callbacks fire on the toggle, the `@` click wait releases while the
+    /// mode is on, and a stop-by-click press ends auto mode.
+    #[test]
+    fn artemis_automode_and_skip_release_the_click_wait() {
+        let (_dir, mut machine) = boot_script(MODES, &[]);
+        let mut host = TestHost::new();
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert_eq!(counter(&machine, "auto_in"), 1, "automodein callback did not fire");
+        assert!(machine.click_wait);
+        assert_eq!(counter(&machine, "lines"), 0);
+
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert_eq!(counter(&machine, "lines"), 1, "auto mode did not release the @ wait");
+        assert!(machine.halted());
+
+        // stopbyclick: a physical press while auto is engaged ends the mode
+        // and fires AutomodeOut before the press consumes the wait.
+        let (_dir2, mut stop_machine) = boot_script(MODES, &[]);
+        let mut stop_host = TestHost::new();
+        stop_machine
+            .step(&mut stop_host, InputFrame::default(), 256)
+            .unwrap();
+        stop_machine
+            .step(&mut stop_host, press(buttons::ENTER), 256)
+            .unwrap();
+        assert_eq!(counter(&stop_machine, "auto_out"), 1, "stopbyclick did not fire AutomodeOut");
+        assert!(!stop_machine.flags.automode.engaged);
+        assert_eq!(counter(&stop_machine, "lines"), 1);
+
+        let skip_script = MODES.replace(
+            "[calllua function=\"auto_on\"]",
+            "[calllua function=\"skip_on\"]",
+        );
+        let (_dir3, mut skip_machine) = boot_script(&skip_script, &[]);
+        let mut skip_host = TestHost::new();
+        skip_machine
+            .step(&mut skip_host, InputFrame::default(), 256)
+            .unwrap();
+        assert_eq!(counter(&skip_machine, "skip_in"), 1, "commandskipin callback did not fire");
+        skip_machine
+            .step(&mut skip_host, InputFrame::default(), 256)
+            .unwrap();
+        assert_eq!(counter(&skip_machine, "lines"), 1, "skip mode did not release the @ wait");
+        assert!(skip_machine.halted());
+    }
+
+    /// The `keyconfig` role 14 control-skip key (CTRL) fires
+    /// `setoncontrolskipin/out` and holds the engine skip release while down.
+    #[test]
+    fn artemis_control_skip_key_advances_and_releases() {
+        const SCRIPT: &str = "*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\tskip_in = 0 skip_out = 0 lines = 0\n\
+\te:tag{\"setoncontrolskipin\", handler=\"calllua\", [\"function\"]=\"on_in\"}\n\
+\te:tag{\"setoncontrolskipout\", handler=\"calllua\", [\"function\"]=\"on_out\"}\n\
+\te:tag{\"keyconfig\", role=\"14\", keys=\"17,140\"}\n\
+end\n\
+function on_in() skip_in = skip_in + 1 end\n\
+function on_out() skip_out = skip_out + 1 end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[@]\n\
+[lua]\nlines = lines + 1\n[/lua]\n\
+[@]\n\
+[lua]\nlines = lines + 1\n[/lua]\n\
+[stop]\n";
+        let (_dir, mut machine) = boot_script(SCRIPT, &[]);
+        let mut host = TestHost::new();
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert_eq!(counter(&machine, "skip_in"), 0);
+
+        let held = InputFrame {
+            buttons_down: buttons::CTRL,
+            buttons_pressed: buttons::CTRL,
+            ..Default::default()
+        };
+        machine.step(&mut host, held, 256).unwrap();
+        assert_eq!(counter(&machine, "skip_in"), 1, "CTRL did not fire controlskipin");
+        assert!(machine.control_skip);
+        assert_eq!(counter(&machine, "lines"), 1);
+
+        // Hold CTRL: the next @ releases without another press edge.
+        machine.step(&mut host, held, 256).unwrap();
+        assert_eq!(counter(&machine, "lines"), 2, "held CTRL did not advance the next @");
+        assert!(machine.halted());
+
+        // Release fires controlskipout and clears the held state.
+        machine.step(&mut host, InputFrame::default(), 256).unwrap();
+        assert_eq!(counter(&machine, "skip_out"), 1, "CTRL release did not fire controlskipout");
+        assert!(!machine.control_skip);
+    }
+
+    /// The save tag writes the slot + global + system BOW? containers through
+    /// the client Save capability (the quicksave/save menu path's sink).
+    #[test]
+    fn artemis_save_writes_client_mount_roundtrip_unit() {
+        const SCRIPT: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+function go()\n\
+\te:tag{\"var\", name=\"g.mark\", data=\"saved\"}\n\
+\te:tag{\"save\", file=\"slot.dat\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+        let (_dir, mut machine) = boot_script(SCRIPT, &[]);
+        let mut host = TestHost::new();
+        assert_eq!(
+            machine.step(&mut host, InputFrame::default(), 256).unwrap(),
+            VmYield::WaitForInput
+        );
+        assert!(machine.halted());
+        let files = host.storage.files.lock().unwrap().clone();
+        for name in ["savedata/slot.dat", "savedata/saveg.dat", "savedata/system.dat"] {
+            let (_, bytes) = files
+                .iter()
+                .find(|(path, _)| path == name)
+                .unwrap_or_else(|| panic!("save did not write {name}"));
+            save::parse(bytes).unwrap_or_else(|error| panic!("{name}: {error:#}"));
+        }
+        let (_, global) = files
+            .iter()
+            .find(|(path, _)| path == "savedata/saveg.dat")
+            .unwrap();
+        let parsed = save::parse(global).unwrap();
+        assert!(parsed
+            .records
+            .iter()
+            .any(|(name, value)| name == "g.mark" && value.as_slice() == b"saved"));
+    }
+
+    /// M2 05.6: the 16 named Artemis delivery gaps are all terminal rows.
+    #[test]
+    fn artemis_playable_gaps_ledger_is_terminal() {
+        let gaps = host_map::PLAYABLE_GAPS;
+        host_map::validate_playable_gaps(gaps).expect("playable gap ledger has an open row");
+        let expected = [
+            "up",
+            "down",
+            "left",
+            "right",
+            "modal-overlay",
+            "save",
+            "load",
+            "quicksave",
+            "quickload",
+            "backlog",
+            "auto",
+            "skip",
+            "return_title",
+            "choice",
+            "page",
+            "transition",
+        ];
+        assert_eq!(gaps.len(), expected.len(), "the 16 delivery gaps must all be listed");
+        for sid in expected {
+            let gap = gaps
+                .iter()
+                .find(|gap| gap.sid == sid)
+                .unwrap_or_else(|| panic!("missing playable gap `{sid}`"));
+            match gap.disposition {
+                host_map::GapDisposition::Implemented(evidence) => {
+                    assert!(!evidence.trim().is_empty(), "{sid}: empty evidence");
+                }
+                host_map::GapDisposition::Absent(reason) => {
+                    assert!(!reason.trim().is_empty(), "{sid}: empty absent reason");
+                }
+                host_map::GapDisposition::Open(reason) => {
+                    panic!("{sid} is still open: {reason}");
+                }
+            }
+        }
+        let absent: Vec<&str> = gaps
+            .iter()
+            .filter(|gap| matches!(gap.disposition, host_map::GapDisposition::Absent(_)))
+            .map(|gap| gap.sid)
+            .collect();
+        assert_eq!(absent, vec!["page"], "only page has no original-game surface");
+        assert!(host_map::VIDEO_ATTRIBUTES.contains(&"id"));
+        let video = host_map::NATIVE_TAGS
+            .iter()
+            .find(|entry| entry.name == "video")
+            .expect("video row in NATIVE_TAGS");
+        assert_eq!(video.route, Route::Media);
+    }
+
+    /// Negative anchor: an open row (or duplicate/empty row) is rejected.
+    #[test]
+    fn artemis_playable_gaps_reject_open_row() {
+        let mut rows = host_map::PLAYABLE_GAPS.to_vec();
+        let idx = rows.iter().position(|gap| gap.sid == "backlog").unwrap();
+        rows[idx].disposition = host_map::GapDisposition::Open("still unimplemented");
+        let error = host_map::validate_playable_gaps(&rows).expect_err("open row accepted");
+        assert!(error.contains("open playable gap `backlog`"), "{error}");
+
+        let mut duplicate = host_map::PLAYABLE_GAPS.to_vec();
+        duplicate.push(host_map::PlayableGap {
+            sid: "up",
+            disposition: host_map::GapDisposition::Implemented("duplicate"),
+        });
+        let error = host_map::validate_playable_gaps(&duplicate).expect_err("duplicate accepted");
+        assert!(error.contains("duplicate playable gap `up`"), "{error}");
+
+        let mut empty = host_map::PLAYABLE_GAPS.to_vec();
+        let idx = empty.iter().position(|gap| gap.sid == "save").unwrap();
+        empty[idx].disposition = host_map::GapDisposition::Implemented("   ");
+        let error = host_map::validate_playable_gaps(&empty).expect_err("empty evidence accepted");
+        assert!(error.contains("has no evidence"), "{error}");
+    }
+
+    /// The four in-game direction key codes are bound to the shared DPAD bits
+    /// and reach their `setonpush` handlers (UP=SBACK, DOWN=CLICK,
+    /// LEFT=QSAVE, RIGHT=QLOAD in csv_windows.tbl advkey.def).
+    #[test]
+    fn artemis_playable_direction_keys_deliver_pushes() {
+        const SCRIPT: &str = "*top\n\
+[lua]\n\
+function boot(engine)\n\
+\te = engine\n\
+\tseen = \"\"\n\
+\te:tag{\"setonpush\", key=\"37\", handler=\"calllua\", [\"function\"]=\"on_key\"}\n\
+\te:tag{\"setonpush\", key=\"38\", handler=\"calllua\", [\"function\"]=\"on_key\"}\n\
+\te:tag{\"setonpush\", key=\"39\", handler=\"calllua\", [\"function\"]=\"on_key\"}\n\
+\te:tag{\"setonpush\", key=\"40\", handler=\"calllua\", [\"function\"]=\"on_key\"}\n\
+end\n\
+function on_key(e, p)\n\
+\tseen = seen..tostring(tonumber(p.key))..\",\"\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[stop]\n";
+        let bindings = [
+            (37, buttons::LEFT),
+            (38, buttons::UP),
+            (39, buttons::RIGHT),
+            (40, buttons::DOWN),
+        ];
+        for (code, bit) in bindings {
+            let binding = host_map::KEY_BINDINGS
+                .iter()
+                .find(|binding| binding.code == code)
+                .unwrap_or_else(|| panic!("missing KEY_BINDINGS row {code}"));
+            assert_eq!(binding.button, bit, "key {code} button mismatch");
+        }
+        let (_dir, mut machine) = boot_script(SCRIPT, &[]);
+        let mut host = TestHost::new();
+        machine
+            .step(&mut host, InputFrame::default(), 256)
+            .expect("boot to stop");
+        for (_, bit) in bindings {
+            machine
+                .step(&mut host, press(bit), 256)
+                .unwrap_or_else(|error| panic!("direction press failed: {error:#}"));
+        }
+        let seen = machine
+            .global("seen")
+            .as_bytes()
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default();
+        assert_eq!(String::from_utf8_lossy(&seen), "37,38,39,40,");
+    }
+
+    /// The `lytween` completion callback carries the caller's `no`
+    /// (`system/ui/sceneback.lua:162,169-176`).
+    ///
+    /// `sback_view` tags `tween{ id=…, alpha="0,1", time=…,
+    /// handler="calllua", ["function"]="sback_delay", no=(no)}`; the wrapper
+    /// hands the table on unchanged, the native completion copies the whole
+    /// attribute map (0x5510c0) and the dispatcher resolves `handler`
+    /// (0x7de208) as the tag name, so `sback_delay(e, p)` reads `tn(p.no)`.
+    #[test]
+    fn artemis_lytween_completion_passes_the_caller_no_key() {
+        const SCRIPT: &str = "*top\n\
+[lua]\n\
+function boot(engine) e = engine end\n\
+seen = \"\"\n\
+function done(e, p)\n\
+\tseen = tostring(p[\"function\"])..\":\"..tostring(tonumber(p.no))\n\
+end\n\
+function go()\n\
+\te:tag{\"lytween\", id=\"1\", alpha=\"0,1\", param=\"alpha\", from=\"0\", to=\"1\", \
+time=\"10\", handler=\"calllua\", [\"function\"]=\"done\", no=\"7\"}\n\
+end\n\
+[/lua]\n\
+[calllua function=\"boot\"]\n\
+[calllua function=\"go\"]\n\
+[stop]\n";
+        let (_dir, mut machine) = boot_script(SCRIPT, &[]);
+        let mut host = TestHost::new();
+        host.step_ms.set(100);
+        machine
+            .step(&mut host, InputFrame::default(), 256)
+            .expect("boot to stop");
+        for _ in 0..3 {
+            machine
+                .step(&mut host, InputFrame::default(), 256)
+                .expect("the tween completion step");
+        }
+        let seen = machine
+            .global("seen")
+            .as_bytes()
+            .map(|bytes| bytes.to_vec())
+            .unwrap_or_default();
+        assert_eq!(String::from_utf8_lossy(&seen), "done:7");
+    }
 }

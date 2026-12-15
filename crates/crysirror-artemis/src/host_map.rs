@@ -592,8 +592,12 @@ pub const TRANS_ATTRIBUTES: &[&str] = &["type", "time", "rule", "vague", "input"
 /// (`"0"` disables skipping, `"2"` debug-skip gate is rejected), `loop` selects
 /// looping (`"1"` loops, absent or `"0"` plays once), `gain` is 0..=1000
 /// per-mille audio gain (default 1000) and `audio` toggles the embedded audio
-/// track (`"0"` disables it).
-pub const VIDEO_ATTRIBUTES: &[&str] = &["file", "skip", "loop", "gain", "audio", "input"];
+/// track (`"0"` disables it). `id` is the layer-node id the clip plays on:
+/// `system/media/movie.lua` `movie_play` passes `id=2` for the ogv path and
+/// `ogv_play` (`system/extend/image_bg.lua:121`, the `bg … movie="1"` path)
+/// passes the background's `.m.a` node id, so a clip with `id` is layer-bound
+/// and non-blocking while a clip without `id` is the full-screen cutscene.
+pub const VIDEO_ATTRIBUTES: &[&str] = &["id", "file", "skip", "loop", "gain", "audio", "input"];
 
 /// The native `splay` handler (RVA 0x173bd0).
 ///
@@ -805,12 +809,19 @@ pub const CALLLUA_HANDLER: u32 = 0x158080;
 /// (`label 'info_loop', item 835`) likewise dispatches `calllua` with
 /// `label="info_exit"` when exiting the info screen.
 ///
+/// The tween completion is a third writer: `sback_view`
+/// (`system/ui/sceneback.lua:162`) tags `no=(no)` beside
+/// `handler="calllua"`/`["function"]="sback_delay"`, the native completion
+/// dispatches the captured map under the `handler` name (`lytween` handler
+/// 0x7de208 lookup at 0x555f7b), and `sback_delay(e, p)` reads `tn(p.no)`
+/// (`...:169-176`).
+///
 /// The queue selector `eq` rides along for every tag (`Tag::only`). No other
 /// name has a literal in the body and no other retail writer is established, so
 /// an unlisted key still fails by name.
 pub const CALLLUA_ATTRIBUTES: &[&str] = &[
     "function", "handler", "sys", "wait", "skip", "key", "name", "group", "btn", "adv", "ui",
-    "label",
+    "label", "no",
 ];
 
 /// The prefix the scenario executor gives the function it re-dispatches.
@@ -2037,4 +2048,400 @@ pub fn missing_used_names() -> Vec<(Namespace, &'static str)> {
         }
     }
     missing
+}
+
+/// Policy category for an entry pinned on `Route::Unsupported`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnsupportedPolicy {
+    /// Network request or HTTP response injection.
+    Network,
+    /// Spawning an external browser or shell process.
+    ExternalProcess,
+    /// Platform storefront or trophy service.
+    Storefront,
+    /// Platform-specific native API (PS Vita SCE or OE).
+    PlatformApi,
+    /// Third-party middleware (NIS).
+    Middleware,
+    /// Capability outside the shared HostServices / ClientStorage contract.
+    HostContract,
+    /// Native tag body shadowed unconditionally by the Lua framework path.
+    ShadowedUnreachable,
+}
+
+impl UnsupportedPolicy {
+    /// Canonical lowercase label matching `docs/native-api/artemis.md`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            UnsupportedPolicy::Network => "network",
+            UnsupportedPolicy::ExternalProcess => "external-process",
+            UnsupportedPolicy::Storefront => "storefront",
+            UnsupportedPolicy::PlatformApi => "platform-api",
+            UnsupportedPolicy::Middleware => "middleware",
+            UnsupportedPolicy::HostContract => "host-contract",
+            UnsupportedPolicy::ShadowedUnreachable => "shadowed-unreachable",
+        }
+    }
+}
+
+/// Machine-checkable policy refusal entry paired with `Route::Unsupported`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnsupportedEntry {
+    pub namespace: Namespace,
+    pub name: &'static str,
+    pub policy: UnsupportedPolicy,
+    pub rationale: &'static str,
+}
+
+/// Pinned policy refusal whitelist matching every `Route::Unsupported` row.
+///
+/// Covers all 19 current `Route::Unsupported` entries across `NATIVE_TAGS` (14)
+/// and `CLUA_METHODS` (5); `save`/`load` (`ClientSave`) and
+/// `setonvideofinish`/`delonvideofinish` (`Control`) moved out of
+/// `Route::Unsupported` earlier and remain excluded here.
+pub const UNSUPPORTED_WHITELIST: &[UnsupportedEntry] = &[
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "goto",
+        policy: UnsupportedPolicy::ShadowedUnreachable,
+        rationale: "shadowed by the framework's own `tags.goto` (system/extend/script.lua:109 returns 1 unconditionally); the native body 0x157230 is unreachable from the framework path and no corpus site queues `goto`",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "dialog",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "handler 0x1590d0 builds a modal text-field dialog (attributes `varname`, `textfield`, `textfieldsize`, `message`, `title`); HostServices publishes no modal dialog surface",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "openbrowser",
+        policy: UnsupportedPolicy::ExternalProcess,
+        rationale: "external browser process",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "scein",
+        policy: UnsupportedPolicy::PlatformApi,
+        rationale: "PS Vita SCE platform API",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "sceout",
+        policy: UnsupportedPolicy::PlatformApi,
+        rationale: "PS Vita SCE platform API",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "lyshader",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "D3DX9 custom shader profile has no shared shader path",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "lydrag",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "handler 0x16b940 resolves `id` and calls the node method at vtable +0x88 (the native editor's drag handle); the adapter has no pointer-drag editor surface, and both corpus sites are commented out",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "lyedit",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "handler 0x16ba90 reads `id` and hands the tag map to the node method at vtable +0x110, which consumes `mode` (add/multiply/negative) and `color`; the shared sprite carries one multiply tint, so no blend-mode or layer-colour destination exists",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "vibrate",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "device vibration outside the host contract",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "file",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "handler 0x17d550 dispatches on `command`: `copy` (`src`, `dst`), `delete` (`target`), cache clear; the corpus uses `delete` only (system/adv/fileio.lua:91,276), and deleting under the game install is outside the service contract -- ClientStorage is the only write authority",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "httpget",
+        policy: UnsupportedPolicy::Network,
+        rationale: "network request",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "httppost",
+        policy: UnsupportedPolicy::Network,
+        rationale: "network request",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "purchase",
+        policy: UnsupportedPolicy::Storefront,
+        rationale: "storefront platform service",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Tag,
+        name: "trophy",
+        policy: UnsupportedPolicy::Storefront,
+        rationale: "trophy platform service",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Method,
+        name: "setHttpResponse",
+        policy: UnsupportedPolicy::Network,
+        rationale: "network response injection",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Method,
+        name: "callShellExecute",
+        policy: UnsupportedPolicy::ExternalProcess,
+        rationale: "external process",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Method,
+        name: "initNis",
+        policy: UnsupportedPolicy::Middleware,
+        rationale: "NIS middleware",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Method,
+        name: "writeClipboard",
+        policy: UnsupportedPolicy::HostContract,
+        rationale: "host clipboard write outside the service contract",
+    },
+    UnsupportedEntry {
+        namespace: Namespace::Method,
+        name: "callOeAPI",
+        policy: UnsupportedPolicy::PlatformApi,
+        rationale: "platform API",
+    },
+];
+
+/// Looks up a pinned policy refusal record by namespace and name.
+pub fn unsupported_policy(namespace: Namespace, name: &str) -> Option<&'static UnsupportedEntry> {
+    UNSUPPORTED_WHITELIST
+        .iter()
+        .find(|entry| entry.namespace == namespace && entry.name == name)
+}
+
+/// Validates bidirectional parity between `Route::Unsupported` rows and the whitelist.
+pub fn validate_unsupported_whitelist(
+    rows: &[Row],
+    whitelist: &[UnsupportedEntry],
+) -> Result<(), String> {
+    for (idx, item) in whitelist.iter().enumerate() {
+        if item.rationale.trim().is_empty() {
+            return Err(format!(
+                "whitelist entry `{:?}::{}` has empty rationale",
+                item.namespace, item.name
+            ));
+        }
+        if whitelist[..idx]
+            .iter()
+            .any(|prev| prev.namespace == item.namespace && prev.name == item.name)
+        {
+            return Err(format!(
+                "duplicate whitelist entry `{:?}::{}`",
+                item.namespace, item.name
+            ));
+        }
+    }
+
+    for row in rows {
+        if row.entry.route.state() != State::Unsupported {
+            continue;
+        }
+        let reason = row.entry.route.reason().unwrap_or("").trim();
+        if reason.is_empty() {
+            return Err(format!(
+                "unreasoned Route::Unsupported `{:?}::{}`",
+                row.namespace, row.entry.name
+            ));
+        }
+        let Some(pinned) = whitelist
+            .iter()
+            .find(|entry| entry.namespace == row.namespace && entry.name == row.entry.name)
+        else {
+            return Err(format!(
+                "unlisted Route::Unsupported `{:?}::{}`",
+                row.namespace, row.entry.name
+            ));
+        };
+        if pinned.rationale != reason {
+            return Err(format!(
+                "rationale mismatch for `{:?}::{}`",
+                row.namespace, row.entry.name
+            ));
+        }
+    }
+
+    for pinned in whitelist {
+        let Some(row) = rows
+            .iter()
+            .find(|row| row.namespace == pinned.namespace && row.entry.name == pinned.name)
+        else {
+            return Err(format!(
+                "whitelist entry `{:?}::{}` missing from inventory",
+                pinned.namespace, pinned.name
+            ));
+        };
+        if row.entry.route.state() != State::Unsupported {
+            return Err(format!(
+                "whitelist entry `{:?}::{}` is {:?}, not Unsupported",
+                pinned.namespace,
+                pinned.name,
+                row.entry.route.state()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Terminal disposition of one named delivery gap in the Artemis playable loop
+/// (`tests/test_delivery_path.py::artemis_steps`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GapDisposition {
+    /// Implemented by the adapter or its Lua framework chain; the string is
+    /// the engine-side evidence (handler, tag route, capability).
+    Implemented(&'static str),
+    /// The original game/path has no such surface; the string is the script or
+    /// table evidence.
+    Absent(&'static str),
+    /// Still an unadjudicated gap: rejected by [`validate_playable_gaps`].
+    Open(&'static str),
+}
+
+/// One named playable-loop gap and its terminal disposition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayableGap {
+    pub sid: &'static str,
+    pub disposition: GapDisposition,
+}
+
+/// The 16 Artemis delivery gaps reviewed for M2 leaf 05.6.
+///
+/// The list mirrors `artemis_steps()` in `tests/test_delivery_path.py`; every
+/// row is implemented on the engine/Lua side or evidenced as absent in the
+/// original game, and no row stays `Open`.
+pub const PLAYABLE_GAPS: &[PlayableGap] = &[
+    PlayableGap {
+        sid: "up",
+        disposition: GapDisposition::Implemented(
+            "advkey key 38 (VK_UP) adv=SBACK -> adv_s_back -> call_ui('sceneback', true) -> system/ui.asb label sceneback -> sbck_init; KEY_BINDINGS 38=UP and pump_input setonpush delivery (test artemis_playable_direction_keys_deliver_pushes)",
+        ),
+    },
+    PlayableGap {
+        sid: "down",
+        disposition: GapDisposition::Implemented(
+            "advkey key 40 (VK_DOWN) adv=CLICK -> adv_click (flg.exclick=124) -> vsync overrideKey -> @ release; KEY_BINDINGS 40=DOWN; test artemis_playable_direction_keys_deliver_pushes",
+        ),
+    },
+    PlayableGap {
+        sid: "left",
+        disposition: GapDisposition::Implemented(
+            "advkey key 37 (VK_LEFT) adv=QSAVE -> adv_qsave -> dialog('qsave') -> dialog_exit -> sv.quicksave -> system/save.asb -> save tag writes BOWS slot + saveg.dat + system.dat through ClientStorage Mount::Save",
+        ),
+    },
+    PlayableGap {
+        sid: "right",
+        disposition: GapDisposition::Implemented(
+            "advkey key 39 (VK_RIGHT) adv=QLOAD -> adv_qload -> quickloadCheck -> dialog('qload') -> sv.quickload -> ui.asb load -> load tag reads the containers through ClientStorage Mount::Save",
+        ),
+    },
+    PlayableGap {
+        sid: "modal-overlay",
+        disposition: GapDisposition::Implemented(
+            "framework confirm modal: system/adv/dialog.lua dialog_main builds csvbtn3 yes/no buttons and system/ui.asb label dialog; engine primitives lyc/lyprop/lyevent click pump/chgmsg/print/lydel",
+        ),
+    },
+    PlayableGap {
+        sid: "save",
+        disposition: GapDisposition::Implemented(
+            "surrogate TAB presses VK_F7 SAVE (host_map::SURROGATE_KEYS 118) -> adv_save -> open_ui('save') -> save_init -> slot dialog('save') -> save.asb -> save tag (Route::ClientSave, Machine::write_save/store_save)",
+        ),
+    },
+    PlayableGap {
+        sid: "load",
+        disposition: GapDisposition::Implemented(
+            "surrogate SHIFT presses VK_F8 LOAD (119) and title 读取 -> adv_load -> open_ui('load') -> load_init -> slot dialog('load') -> ui.asb load -> load tag (Machine::load_save/load_container_files, onLoad restore)",
+        ),
+    },
+    PlayableGap {
+        sid: "quicksave",
+        disposition: GapDisposition::Implemented(
+            "LEFT=adv_qsave -> dialog('qsave') confirm -> sv.quicksave -> system/save.asb save label -> sv.save writes savess/takess captures and the save tag (Route::ClientSave)",
+        ),
+    },
+    PlayableGap {
+        sid: "quickload",
+        disposition: GapDisposition::Implemented(
+            "RIGHT=adv_qload -> quickloadCheck -> dialog('qload') -> sv.quickload -> sv.load -> ui.asb load -> load tag, then ui.asb load_next -> system/script.asb click2",
+        ),
+    },
+    PlayableGap {
+        sid: "backlog",
+        disposition: GapDisposition::Implemented(
+            "adv_backlog -> open_ui('blog') -> blog_init/view_backlog draws log.stack through chgmsg/print/lyc/lyprop/lyevent; Route::Control backlog/backloglayer + message containers; F1(112) in KEY_BINDINGS and advkey.def",
+        ),
+    },
+    PlayableGap {
+        sid: "auto",
+        disposition: GapDisposition::Implemented(
+            "automode tag + exec command=automode toggle Machine::flags.automode; Machine::advance_auto_modes releases the @ click wait while engaged (one per step); stopbyclick press fires AutomodeOut; exec fires AutomodeIn/Out callbacks",
+        ),
+    },
+    PlayableGap {
+        sid: "skip",
+        disposition: GapDisposition::Implemented(
+            "skip tag + exec command=skip toggle Machine::flags.skip; advance_auto_modes releases @ while engaged; keyconfig role 14 CTRL fires ControlSkipIn/Out and holds Machine::control_skip; transitions/videos skip while engaged",
+        ),
+    },
+    PlayableGap {
+        sid: "return_title",
+        disposition: GapDisposition::Implemented(
+            "save screen/menu bt_title -> adv_title -> dialog('title') -> sv.go_title -> jump ui.asb go_title -> alldelete/saving/syssave/reset; Machine reset reloads the boot script and clears transient state",
+        ),
+    },
+    PlayableGap {
+        sid: "choice",
+        disposition: GapDisposition::Implemented(
+            "system/adv/select.lua select_init/select_text/select_start builds the choice buttons through lyc2/lyevent/chgmsg/print; AST_COMMANDS select (Route::LuaSide, 17 corpus uses) and select_click/select_clicknext",
+        ),
+    },
+    PlayableGap {
+        sid: "page",
+        disposition: GapDisposition::Absent(
+            "the original game has no independent page key: the message window wraps through rt2 (system/adv/message.lua:166-168; Machine::break_text_line implements the rt handler), and PAGE_UP(33)/PAGE_DOWN(34) adv rows are BACKLOG/CLICK (csv_android.tbl:274-275), not a paginator",
+        ),
+    },
+    PlayableGap {
+        sid: "transition",
+        disposition: GapDisposition::Implemented(
+            "trans/uitrans script tags with input skip: Machine::advance_transition clears on frame_push or skip mode when allow_skip holds; trans type 1 fade and type 2 rule/vague are Route::Control handler 0x172830",
+        ),
+    },
+];
+
+/// Rejects any `Open` row, empty evidence/reason, or duplicate sid in a
+/// playable-gap ledger. The M2 single-layer gate accepts only terminal rows.
+pub fn validate_playable_gaps(gaps: &[PlayableGap]) -> Result<(), String> {
+    let mut seen = std::collections::BTreeSet::new();
+    for gap in gaps {
+        if !seen.insert(gap.sid) {
+            return Err(format!("duplicate playable gap `{}`", gap.sid));
+        }
+        match gap.disposition {
+            GapDisposition::Open(reason) => {
+                return Err(format!("open playable gap `{}`: {reason}", gap.sid));
+            }
+            GapDisposition::Implemented(evidence) if evidence.trim().is_empty() => {
+                return Err(format!("implemented playable gap `{}` has no evidence", gap.sid));
+            }
+            GapDisposition::Absent(reason) if reason.trim().is_empty() => {
+                return Err(format!("absent playable gap `{}` has no reason", gap.sid));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }

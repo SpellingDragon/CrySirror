@@ -5906,19 +5906,69 @@ fn artemis_wait_input_and_tween_predicates_follow_the_handler() {
     assert_eq!(machine.script_status(), 4, "the native default input is 0");
 }
 
+/// The `se` wait holds while the id the channel carries is still preparing or
+/// playing, and clears at the first tick once that channel no longer plays
+/// it; an id no channel carries has play state 0.
+#[test]
+fn artemis_wait_se_holds_until_a_channel_is_free_of_the_id() {
+    let script = "*top\n\
+[seplay id=\"106\" file=\"se/bgm01.ogg\" loop=\"0\"]\n\
+[wait se=\"106\" input=\"1\"]\n\
+[stop]\n";
+    let (_dir, mut machine) = boot_sound_machine(script);
+    let mut host = self::host();
+    let first = machine
+        .step(&mut host, Default::default(), 256)
+        .expect("dispatch");
+    assert_eq!(first, VmYield::WaitUntil(NOW), "the se wait yields at dispatch");
+    assert_eq!(machine.script_status(), 1, "input=1 selects the click status");
+    let preparing = machine
+        .step(&mut host, Default::default(), 256)
+        .expect("preparing");
+    assert_eq!(
+        preparing,
+        VmYield::WaitUntil(NOW + 16),
+        "a pending channel preparation holds the wait"
+    );
+    let playing = machine
+        .step(&mut host, Default::default(), 256)
+        .expect("playing");
+    assert_eq!(
+        playing,
+        VmYield::WaitUntil(NOW + 16),
+        "the live channel play holds the wait"
+    );
+    assert_eq!(machine.script_status(), 1, "the status stays engaged while holding");
+    host.playing = false;
+    assert_eq!(
+        drain_to_stop(&mut machine, &mut host),
+        "halted",
+        "the wait clears once the channel no longer plays the id"
+    );
+    assert!(
+        host.log.contains("audio_playing"),
+        "{:?}",
+        host.log.calls()
+    );
+
+    let (_dir, mut machine) = boot_machine("*top\n[wait se=\"999\"]\n[stop]\n");
+    let mut host = self::host();
+    let first = machine
+        .step(&mut host, Default::default(), 256)
+        .expect("dispatch");
+    assert_eq!(first, VmYield::WaitUntil(NOW));
+    assert_eq!(machine.script_status(), 4, "input defaults to 0");
+    assert_eq!(drain_to_stop(&mut machine, &mut host), "halted");
+}
+
 /// The unestablished `wait` branches fail by name: `input=2` needs the engine
-/// mode bytes and the debug-skip cell, and `se` needs the id-keyed SE table
-/// `[engine+0x3968]` the play path does not record.
+/// mode bytes and the debug-skip cell.
 #[test]
 fn artemis_wait_unestablished_branches_fail_by_name() {
     for (queue, needles) in [
         (
             "e:tag{\"wait\", input=\"2\"}",
             vec!["input=2", "[engine+0x24..0x26]", "0x15c480"],
-        ),
-        (
-            "e:tag{\"wait\", se=\"v01\"}",
-            vec!["`se` wait", "[engine+0x3968]", "0x15c480"],
         ),
         (
             "e:tag{\"wait\", time=\"0\", bogus=\"1\"}",

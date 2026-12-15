@@ -46,24 +46,36 @@ name bytes are never reinterpreted or case-folded.
 
 ## Limitations
 
-- Native save containers (`BOWG`/`BOWX` + Pluto payload) are not implemented:
-  `export_original_save`/`import_original_save` stay at their default refusal,
-  and `save`/`load`/`autosave` fail visibly. Owner saves are never touched.
-- `snapshot`/`restore` refuse visibly until a native snapshot strategy exists.
+- `save`/`load` write and read the native `BOWS`/`BOWG`/`BOWX` containers under
+  `SAVEPATH` on the client Save mount (`Route::ClientSave`), and
+  `export_original_save`/`import_original_save` import/export the `BOWS` slot
+  transactionally. The byte layout of the `saveg.dat` script-position frame
+  words and an unrecognized container tail is not established, so the writer
+  leaves the frames empty and the reader reports tails verbatim
+  (`SATD-artemis-native-save`). Owner saves are never touched.
+- `snapshot`/`restore` serialise the adapter-owned non-Lua session state
+  (script cursors, variables, layers, tag records) under `ARTMSNAP` schema 1,
+  refuse by name before boot or outside a safepoint, and never carry the Lua
+  heap or host handles (`SATD-artemis-adapter-snapshot`).
 - The accepted native surface has an unknown denominator: `macroadd`/`macrodel`
-  and luabind register at run time. The static lower bound is 152 native tags
-  (the contiguous 146-name table plus six names the constructor registers
-  beside it) and 49 `CLua` methods; every unfinished row is `Open` in `host_map` and
-  fails visibly with file, label, item index and reason.
-- Video frames, `lyshader`, `httpget`/`httppost`, `purchase`, `trophy`,
-  `openbrowser` and `callShellExecute` are explicit refusals: no socket and no
-  external process is opened.
+  and luabind register at run time. The static lower bound is 151 rowed native
+  tags (the contiguous 146-name table plus five of the six names the
+  constructor registers beside it; `lua` is parser-level and has no row), 44
+  static `CLua` bound methods and 5 off-table `e:` calls (223 rows = 151 tags +
+  49 methods + 23 `.ast` commands). Every non-handled row fails visibly with
+  file, label, item index and reason and is adjudicated to a terminal category
+  in `open-ledger.tsv` (M2 vocabulary).
+- `lyshader`, `httpget`/`httppost`, `purchase`, `trophy`, `openbrowser` and
+  `callShellExecute` are explicit policy refusals pinned in
+  `UNSUPPORTED_WHITELIST` (19 entries with policy class and rationale): no
+  socket and no external process is opened.
 - One sample entry (`pa/movie/ed.mp4`) is stored plaintext. The native
   exception rule is not established, so that read fails visibly instead of
   returning decrypted garbage.
 - Six names exist in both the native catalogue and `tags.*` (`goto`, `stop`,
-  `jump`, `call`, `wait`, `trans`); the interim order is the native entry and
-  is recorded in `SATD.md`.
+  `jump`, `call`, `wait`, `trans`); the framework filter runs first for stream
+  commands and a queued tag dispatches natively (`DUAL_PRECEDENCE` in
+  `host_map.rs`, recorded in `SATD.md`).
 
 ## Platform matrix
 

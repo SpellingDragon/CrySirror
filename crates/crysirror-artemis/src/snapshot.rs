@@ -32,7 +32,7 @@ use crate::host_map::NativeEvent;
 use crate::vm::{
     ActiveTransition, Animation, Boot, CallbackRecord, ClockWait, GlyphRecord, LayerEvent,
     MacroTag, MessageLayoutSpec, MessageText, OpenLink, OpenRuby, PropertySheet, SceneTweenParam,
-    Slider, TextLink, Tween,
+    SeWait, Slider, TextLink, Tween,
 };
 
 /// Envelope magic.
@@ -187,6 +187,10 @@ pub struct Session {
     pub frame: u64,
     pub click_wait: bool,
     pub clock_wait: Option<ClockWait>,
+    #[serde(default)]
+    pub se_wait: Option<SeWait>,
+    #[serde(default)]
+    pub se_ids: [Option<String>; 3],
     pub transition: Option<crate::vm::Transition>,
     #[serde(default)]
     pub active_transition: Option<ActiveTransition>,

@@ -8,6 +8,13 @@ the reason below), so an unimplemented contract can never look like success.
 
 Entered 2026-12-05 with leaf 07.5.
 
+**M2 terminal adjudication (2026-12-15).** `open-ledger.tsv` in this crate is
+the single terminal adjudication ledger for every non-handled contract row and
+for all 39 sections below, using the five canonical categories of
+`docs/native-api/open-adjudication.md`. `Open` in this file and in
+`src/host_map.rs` stays the source-level route label; the terminal verdict
+lives in the ledger.
+
 ## SATD-artemis-native-denominator
 
 **Scope and current location.** `src/host_map.rs` `NATIVE_TAGS` (146 static
@@ -52,9 +59,12 @@ a counted seek (`Machine::run_loop`), the native `tag` splits its text on `\`
 and `,` and queues each command through the `e:tag` seam
 (`Machine::enqueue_native_tag`), and `macroadd`/`macrodel` maintain the dynamic
 name table `Machine::macros` (`SATD-artemis-macro-table` records the form's
-residual uncertainty). What remains Open is the `goto` vs `jump` distinction,
-the native function registry `callnative` resolves against, `file` (script
-switching by a native tag) and the debug channel.
+residual uncertainty). `goto` and `file` are pinned `Route::Unsupported` in
+`UNSUPPORTED_WHITELIST` (`goto` is shadowed by `tags.goto`; `file` would delete
+under the game install). The remaining `Route::Open` rows `callnative`,
+`debug`, `debugprint` and `debugreload` have zero corpus call sites (census
+`native_tags_used=20`, `docs/validation/artemis.md` 07.7) and are adjudicated
+`unreachable` in `open-ledger.tsv`; each fails visibly by name.
 
 **Remaining work.** Read the native dispatcher for each remaining name. Until
 then, a script that reaches one fails visibly; the boot chain of the sample
@@ -674,8 +684,10 @@ exercised, and an override observed over consecutive native frames.
 **Scope and current location.** `Host::call` in `src/bindings.rs` and the
 machine seam in `src/vm.rs`; rows `e:getScriptStatus`, `e:setScriptStatus`,
 `e:getScriptWaitReason`, `e:setScriptStack`, `e:getScriptStack`, `e:debugSkip`
-(handled), `e:convertEncoding` and `e:getScriptBlock` (Open), and
-`e:setEventFilter`/`e:setLogFilter` (registration only).
+(handled), `e:convertEncoding` (handled, `Route::Control`: `encoding_rs`
+conversion in `Host::call`) and `e:getScriptBlock` (Open; adjudicated
+`unreachable` in `open-ledger.tsv`), and `e:setEventFilter`/`e:setLogFilter`
+(registration only).
 
 **Detail.** The status pair is the two cells `[engine+0xb60]`/`[engine+0xb64]`
 (bodies 0x1c1700/0x1c17e0); a transition into or out of 1 fires the click-wait
@@ -700,13 +712,13 @@ consume the slots are not modelled.
 **Remaining work.** `e:getScriptBlock` (body 0x5c2830) returns
 `{command, line, parameter}` from the engine block map at `+0xa74` by
 file+index; the adapter item stream keeps no native command ordinal map, so
-the row stays Open. `e:convertEncoding` needs the shipped charset conversion
-matrix. The filter consumers need the native event/log dispatch sites, and the
+the row stays Open (census `clua_used=28` excludes it; ledger `unreachable`).
+The filter consumers need the native event/log dispatch sites, and the
 wait-reason fields need the tween/sound/video waits before they can be driven.
 
 **Closure evidence.** A block read back byte-comparable for a file+index pair,
-a conversion round trip from the shipped tables, a cited filter dispatch site
-(or an observed invocation), and each wait reason observed from its wait path.
+a cited filter dispatch site (or an observed invocation), and each wait reason
+observed from its wait path.
 
 ## SATD-artemis-wait-predicates
 
@@ -736,16 +748,26 @@ host clock (`VmYield::WaitUntil`); the `@` click wait is unchanged.
 **Update 2026-12-10 (batch 4).** Moved the `wait` tag family to Dispatched:
 the clock wait (deadline + status 1/4), `video` and `scenario=1/2` engage
 their cells with a dispatch-moment deadline and complete at the first tick
-because their substrates are Open here (the `video` tag is Unsupported, the
-message text draws statically with no tween path). The real boot passes the
+because their substrates were not connected at batch 4 (the `video` tag is now
+`Route::Media` with `SATD-artemis-video` resolved 2026-12-12; the message text
+draws statically with no tween path). The real boot passes the
 framework's `eqwait()` queue (`game_start:20`) and advances to the `if` tag
 (`game_start:25`, `estimate=`).
 
-**Remaining work.** (1) The `se` wait needs the engine SE table
-`[engine+0x3968]` keyed by the `seplay` id; the adapter's play path records
-neither `id` nor a playing set, so `wait se=` fails by name and the
-registered-SE branch (flag + name + baseline count, completion when the play
-state reaches 0) is not implemented. (2) The `input=2` branch gates on engine
+**Update 2026-12-15 (delivery path).** The `se` wait is now modelled: `seplay`
+(and the `voice` tag through the same vocabulary) records its `id` on the
+shared channel in `Machine::se_ids`, `wait{se=…}` engages `SeWait`, and the
+step holds while that id is the channel's pending preparation or a live play
+(`HostServices::audio_playing`; a `sestop`/`/voice`/new play on the channel
+clears or replaces the id, so the wait completes at the next tick). Unit test
+`artemis_wait_se_holds_until_a_channel_is_free_of_the_id`. The
+`getScriptWaitReason` sound cell stays unpublished and the remaining items
+below stay Open.
+
+**Remaining work.** (1) The native SE table `[engine+0x3968]` keeps a record
+per id plus the baseline count `[engine+0xaec]`; the adapter has one shared
+channel per kind, so two concurrently live SE ids cannot both be tracked (the
+shared mixer replaces the channel). (2) The `input=2` branch gates on engine
 bytes `[engine+0x24..0x26]` and the debug-skip cell `[engine+0x33d0]`; the
 adapter keeps neither cell. The same gate is reached from the `trans` handler's
 `input="2"` tail (0x1434f0 at 0x173278), so that value is refused there too.
@@ -905,16 +927,19 @@ looping fields `handler` 0x3de208, `file` 0x3d8a68, `label` 0x7de200,
 `lyprop` with the end value (literal at 0x16e969), which is why an animation
 publishes through `apply_layer_properties` instead of a private write.
 Batch 9 models `id`/`param`/`from`/`to`/`time`/`msec`/`delay`/`ease` plus the
-framework's `sys`/`event` transport and publishes through the `lyprop` sheet;
-the ten loop/callback fields fail by name.
+framework's `sys`/`event` transport and publishes through the `lyprop` sheet.
+The completion command (`handler`/`file`/`label`/`function`) is captured and
+dispatched under the `handler` name with its caller key `no`
+(`sback_delay`, `system/ui/sceneback.lua:162,169-176`; the native command
+copies the tag's whole map at 0x5510c0); the loop family
+`loop`/`repeat`/`yoyo`/`loopdelay`/`sync` and `delete` fail by name.
 
 **Remaining work.** The thirty curve names sit at 0x3de59c..0x3de76c
 (`easein_quad` … `easeinout_bounce`) behind an index the body compares one by
 one; only the unshaped curve and `easeout_quad` are modelled, and
 `easeout_quad` is written as the standard `1-(1-t)^2` because its formula was
 not byte-compared — no reference frame exists to settle it. Also open: the
-loop family (`loop`/`repeat`/`yoyo`/`loopdelay`), `sync`, and the completion
-callback (`handler` with `file`/`label`) and `delete`.
+loop family (`loop`/`repeat`/`yoyo`/`loopdelay`), `sync` and `delete`.
 
 **Closure evidence.** A tick-by-tick value table for each of the thirty curves
 read out of the handler's own arithmetic, plus a loop/repeat example whose
@@ -971,40 +996,56 @@ this row's open part.
 
 ## SATD-artemis-explicit-unsupported
 
-**Scope and current location.** Rows marked `Unsupported` in `src/host_map.rs`.
+**Scope and current location.** Rows marked `Unsupported` in `src/host_map.rs`
+(pinned by `UNSUPPORTED_WHITELIST` and `validate_unsupported_whitelist`).
 
-**Detail.** `video`, `setonvideofinish`, `delonvideofinish` need a shared
-decoder frame path; `lyshader` needs a shared D3DX9 shader profile; `httpget`,
-`httppost`, `e:setHttpResponse` are network requests; `openbrowser`,
-`e:callShellExecute` would start an external process; `purchase`, `trophy` are
-storefront platform services; `scein`/`sceout` are PS Vita SCE APIs; `vibrate`
-is a device effect outside the host contract; `e:initNis` is middleware;
-`e:writeClipboard` writes host state the service contract does not own;
-`e:callOeAPI` is a platform API. Every one fails visibly and opens no socket
-and no process. `exec` left this record in batch 2: its handler (0x166870)
-never starts a process — it toggles `automode`/`skip` and refuses the window
-commands by name, which is a dispatcher contract, not a platform refusal.
+**Detail.** The whitelist carries 19 policy refusals: `lyshader` needs a
+shared D3DX9 shader profile; `httpget`, `httppost`, `e:setHttpResponse` are
+network requests; `openbrowser`, `e:callShellExecute` would start an external
+process; `purchase`, `trophy` are storefront platform services;
+`scein`/`sceout` are PS Vita SCE APIs; `vibrate` is a device effect outside
+the host contract; `dialog`/`lydrag`/`lyedit`/`file`/`e:writeClipboard` are
+host-contract boundaries; `e:initNis` is middleware; `e:callOeAPI` is a
+platform API; `goto` is shadowed and unreachable from the framework path.
+Every one fails visibly and opens no socket and no process. `video`,
+`setonvideofinish` and `delonvideofinish` left this record: `video` is
+`Route::Media` and the two device callbacks are `Route::Control`
+(`SATD-artemis-video`, resolved 2026-12-12). `exec` left this record in batch
+2: its handler (0x166870) never starts a process — it toggles
+`automode`/`skip` and refuses the window commands by name, which is a
+dispatcher contract, not a platform refusal.
 
 **Remaining work.** Each needs a shared capability and an ADR before the route
-can change; the network/process refusals are policy, not a gap.
+can change; the network/process/platform/host-contract refusals are policy,
+not a gap.
 
 **Closure evidence.** A shared capability with a scoped contract, exercised
 through the adapter, for every row except the policy refusals.
 
 ## SATD-artemis-native-save
 
-**Scope and current location.** Rows `save`, `load`; adapter
-`export_original_save`/`import_original_save` (default `Unsupported`).
+**Scope and current location.** Rows `save`, `load` (`Route::ClientSave`); the
+container layer in `src/save.rs` and `src/vm.rs` (`write_save`/`store_save`,
+`load_save`/`load_container_files`); adapter `export_original_save`/
+`import_original_save` (transactional, `Unsupported` only before boot).
 `autosave` left this record in batch 2: its handler (0x15a5d0) is the
 mode-flag setter for `[engine+0xbb4]` (`allow=0/1/2`), not a save operation.
 
-**Detail.** The containers are `BOWG`/`BOWX` + zlib + a Pluto-persisted
-length-prefixed variable stream (`s.engineversion = "3083"`,
-`s.savedataversion = "1003"`); the field order is not established. The routes
-are deliberately `Unsupported` so a save request cannot silently write.
+**Detail (current).** `save` writes the named `BOWS` slot plus `saveg.dat`
+(`BOWG`) and `system.dat` (`BOWX`) under `SAVEPATH` on the client Save mount
+(`ClientStorage`); variables split by the `g.`/`s.`/`t.` prefixes and temp
+variables are never persisted. `load` reads the same containers through the
+client Save capability, parses every container before installing any record
+(one corrupt payload leaves live state untouched), and fires `onLoad`;
+`export_original_save`/`import_original_save` import/export the `BOWS` slot
+transactionally. The established payload is the record section (`u32 count`
+records `name`/`value`); two parts of the retail layout stay unestablished:
+the `saveg.dat` script-position section (per frame a name and eight `u32`
+words the adapter keeps verbatim while its own writer emits zero frames) and
+unrecognized container tails (read and reported verbatim, never guessed).
 
-**Remaining work.** Establish the field order and the Pluto payload schema,
-then implement a versioned native import/export that validates before commit.
+**Remaining work.** Establish the eight frame words and the container tails so
+the writer can emit a retail-compatible slot with the script cursor series.
 
 **Closure evidence.** A retail save imported and exported byte-comparably, and
 a corrupt payload rejected without touching live state.
@@ -1410,20 +1451,26 @@ boot passes `game_start:27` (item 511, the `calllua` `eq` refusal) and
 
 ## SATD-artemis-adapter-snapshot
 
-**Scope and current location.** `src/adapter.rs` `ArtemisVm::snapshot` and
-`ArtemisVm::restore`; both return `Error::Unsupported`.
+**Scope and current location.** `src/adapter.rs` `ArtemisVm::snapshot`/
+`restore`/`restore_resources`, `src/snapshot.rs` (`encode`/`decode`,
+`ARTMSNAP` schema 1) and `Machine::snapshot_bytes`/`restore_bytes`.
 
-**Detail.** No native snapshot strategy is established. The original save path
-is `BOWG`/`BOWX` plus a zlib-inflated Pluto payload, which is neither a raw VM
-serialization nor a documented intermediate state; `snapshot_schema` is 1 so a
-future format is versioned. `restore_resources` is not implemented because a
-restore cannot succeed yet, and the host's native save import/export stays at
-its default refusal (see `SATD-artemis-native-save`).
+**Detail (current).** The snapshot serialises the adapter-owned non-Lua
+session state — script stack (source and cursor per frame), native variable
+store, declarative layer tree and tag/flag records — through a validated
+`ARTMSNAP` envelope and never carries the Lua heap, raw device handles or host
+facts (`restore_resources` is a no-op because the pack is re-published at
+mount). `snapshot`/`restore` fail visibly with `Error::Unsupported` only
+before boot (the volumes mount on the first step) or outside a safepoint (a
+live audio/font/image worker ticket or an unapplied host request); `restore`
+validates the whole payload before one commit, so a corrupt or foreign
+snapshot leaves the running session untouched. `tests/adapter.rs`
+`test_factory_create_is_repeatable` pins the schema and the pre-boot refusal;
+`tests/vm.rs` round-trips snapshots during a transition and on a queued `@`.
 
-**Remaining work.** Establish the Pluto payload's field order (variables,
-layers, queue position) and a resource-rebuild path after restore. Until then
-snapshot/restore fail visibly instead of writing a partial state that would
-look like a save.
+**Remaining work.** None for the current non-Lua session model; carrying
+Lua-side state would need an ADR (shared `crysirror-lua` exposes no arena
+serialisation).
 
 **Closure evidence.** A snapshot/restore round trip that reaches the same first
 wait as a fresh boot, with generated images rebuilt and no raw device handle in

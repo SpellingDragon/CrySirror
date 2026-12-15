@@ -438,6 +438,12 @@ impl Bindings {
         self.key_overrides.clear();
     }
 
+    /// The shared button bits whose release edge this step observes
+    /// (`released = previous.buttons_down & !current.buttons_down`).
+    pub fn released_mask(&self) -> u64 {
+        self.released
+    }
+
     /// Whether this frame's override words carry a synthesised **push**.
     ///
     /// `e:overrideKey{status=…}` writes `(status & 0x3e) | 1` and the three
