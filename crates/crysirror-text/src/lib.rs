@@ -33,6 +33,25 @@ fn replacement_glyph(font: &FontArc) -> GlyphId {
         font.glyph_id(' ')
     }
 }
+fn is_non_layout_control(ch: char) -> bool {
+    ch.is_control() && !matches!(ch, '\r' | '\n' | '\t')
+}
+fn strip_non_layout_controls(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.chars().any(is_non_layout_control) {
+        std::borrow::Cow::Owned(text.chars().filter(|&c| !is_non_layout_control(c)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+fn filtered_run<'a>(text: &'a TextRun) -> std::borrow::Cow<'a, TextRun> {
+    if text.text.chars().any(is_non_layout_control) {
+        let mut filtered = text.clone();
+        filtered.text = strip_non_layout_controls(&text.text).into_owned();
+        std::borrow::Cow::Owned(filtered)
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
 
 pub mod dynamic;
 pub mod legacy_width;
@@ -120,7 +139,10 @@ impl TextSystem {
             text.len() <= 1024 * 1024 && !text.contains(['\n', '\r']),
             "single-line text metric limit"
         );
-        if let Some(font)=self.precomputed_face(alias)? { return font.measure_simple(size,text); }
+        if let Some(font)=self.precomputed_face(alias)? {
+            let clean = strip_non_layout_controls(text);
+            return font.measure_simple(size, &clean);
+        }
         let font = self.font(alias)?;
         let scaled = font.as_scaled(PxScale::from(size));
         let mut advance = 0.;
@@ -131,8 +153,11 @@ impl TextSystem {
                 previous = None;
                 continue;
             }
+            if ch.is_control() {
+                continue;
+            }
             let id = font.glyph_id(ch);
-            let id = if id.0 == 0 && !ch.is_control() && !ch.is_whitespace() {
+            let id = if id.0 == 0 && !ch.is_whitespace() {
                 report_missing_glyph(alias, ch);
                 replacement_glyph(&font)
             } else {
@@ -156,7 +181,10 @@ impl TextSystem {
         text: &str,
     ) -> Result<Vec<crysirror_core::service::SimpleTextPlacement>> {
         self.measure_simple(font, size as f32, text)?;
-        if let Some(face)=self.precomputed_face(font)? { return face.position_simple(text); }
+        if let Some(face)=self.precomputed_face(font)? {
+            let clean = strip_non_layout_controls(text);
+            return face.position_simple(&clean);
+        }
         let run = TextRun {
             text: text.into(),
             font: font.into(),
@@ -173,7 +201,7 @@ impl TextSystem {
         let glyphs = self.positioned(&run)?;
         Ok(text
             .chars()
-            .filter(|c| *c != '\t')
+            .filter(|c| !c.is_control())
             .zip(glyphs)
             .map(
                 |(character, g)| crysirror_core::service::SimpleTextPlacement {
@@ -447,8 +475,11 @@ impl TextSystem {
                 previous = None;
                 continue;
             }
+            if ch.is_control() {
+                continue;
+            }
             let id = font.glyph_id(ch);
-            let id = if id.0 == 0 && !ch.is_control() && !ch.is_whitespace() {
+            let id = if id.0 == 0 && !ch.is_whitespace() {
                 report_missing_glyph(&text.font, ch);
                 replacement_glyph(&font)
             } else {
@@ -483,7 +514,7 @@ impl TextSystem {
     pub fn layout_glyphs(&self, text: &TextRun) -> Result<Vec<PositionedGlyph>> {
         if let Some(face)=self.precomputed_face(&text.font)? {
             self.key(text)?;Self::validate_surface(text.size_px,[text.bounds.width,text.bounds.height])?;
-            return face.layout(text);
+            return face.layout(&filtered_run(text));
         }
         let glyphs = self.positioned(text)?;
         let font = self.font(&text.font)?;
@@ -502,7 +533,8 @@ impl TextSystem {
     pub fn rasterize(&self, text: &TextRun) -> Result<Vec<u8>> {
         if let Some(face)=self.precomputed_face(&text.font)? {
             self.key(text)?;Self::validate_surface(text.size_px,[text.bounds.width,text.bounds.height])?;
-            return face.paint([text.bounds.width,text.bounds.height],&face.layout(text)?);
+            let clean = filtered_run(text);
+            return face.paint([text.bounds.width,text.bounds.height],&face.layout(&clean)?);
         }
         let glyphs = self.positioned(text)?;
         Self::paint(

@@ -3851,3 +3851,57 @@ mod snapshot_nesting_tests {
         assert!(format!("{error:#}").contains("snapshot nesting budget"));
     }
 }
+
+#[cfg(test)]
+mod glyph_control_tests {
+    use super::*;
+
+    #[test]
+    fn glyph_run_validate_still_rejects_control_characters() {
+        let glyph = |character: char| PositionedGlyph {
+            style: None,
+            font: None,
+            crop: None,
+            character,
+            baseline: [0., 24.],
+            size: None,
+            color: None,
+            bold: None,
+            horizontal_scale: None,
+            font_width: None,
+            cell_width: None,
+            image: None,
+        };
+        let valid = Paint::GlyphRun {
+            font: "project-font".into(),
+            size: 24.,
+            color: [255; 4],
+            bold: false,
+            glyphs: vec![glyph('A')],
+            reveal: None,
+            blur: None,
+            outline: None,
+        };
+        valid.validate().expect("printable glyph passes scene validation");
+
+        for control in ['\u{0000}', '\u{0008}', '\n', '\r', '\t', '\u{007f}', '\u{0085}'] {
+            let rejected = Paint::GlyphRun {
+                font: "project-font".into(),
+                size: 24.,
+                color: [255; 4],
+                bold: false,
+                glyphs: vec![glyph(control)],
+                reveal: None,
+                blur: None,
+                outline: None,
+            };
+            let err = rejected
+                .validate()
+                .expect_err("scene layer keeps control-character rejection");
+            assert!(
+                err.to_string().contains("invalid positioned glyph"),
+                "unexpected error for {control:?}: {err}"
+            );
+        }
+    }
+}

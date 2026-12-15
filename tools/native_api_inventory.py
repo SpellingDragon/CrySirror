@@ -21,12 +21,32 @@ except ImportError:
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "docs/native-api"
 PARSER = Parser(Language(tree_sitter_rust.language()))
-MAJIRO = json.loads((ROOT / "tools/native-api/majiro-opcodes.json").read_text())
-NSYSTEM = {n: int(v) for n, v in re.findall(
-    r"pub const ([A-Z0-9_]+): u16 = (\d+);", (ROOT / "crates/crysirror-nsystem/src/adapter.rs").read_text())}
-REALLIVE_NAMES = {(int(t), int(m), int(o)): n for t, m, o, n in re.findall(
-    r'\((\d+),\s*(\d+),\s*(\d+),\s*"([^"]+)"\)',
-    (ROOT / "crates/crysirror-reallive/src/vm/opcodes.rs").read_text())}
+
+
+def _load_majiro(root=ROOT):
+    path = root / "tools/native-api/majiro-opcodes.json"
+    return json.loads(path.read_text()) if path.is_file() else {"opcodes": {}, "source": ""}
+
+
+def _load_nsystem(root=ROOT):
+    path = root / "crates/crysirror-nsystem/src/adapter.rs"
+    if not path.is_file():
+        return {}
+    return {n: int(v) for n, v in re.findall(
+        r"pub const ([A-Z0-9_]+): u16 = (\d+);", path.read_text())}
+
+
+def _load_reallive_names(root=ROOT):
+    path = root / "crates/crysirror-reallive/src/vm/opcodes.rs"
+    if not path.is_file():
+        return {}
+    return {(int(t), int(m), int(o)): n for t, m, o, n in re.findall(
+        r'\((\d+),\s*(\d+),\s*(\d+),\s*"([^"]+)"\)', path.read_text())}
+
+
+MAJIRO = _load_majiro(ROOT)
+NSYSTEM = _load_nsystem(ROOT)
+REALLIVE_NAMES = _load_reallive_names(ROOT)
 REALLIVE_MODULES = {
     ("jmp.rs", "dispatch"): (0, 1), ("str.rs", "dispatch"): (1, 10),
     ("mem.rs", "dispatch"): (1, 11), ("sel.rs", "dispatch"): (0, 2),
@@ -43,6 +63,11 @@ TITLES = {
     "sugarpot": "SugarPot", "willplus": "WillPlus / AdvHD", "krkr": "KiriKiri / TJS2 / KAG",
     "nsystem": "N-System",
     "cmvs": "CMVS",
+    "aoi": "Aoi / AGS",
+    "pasture": "Pasture (Prison / cabi)",
+    "srpgstudio": "SRPG Studio",
+    "artemis": "Artemis / pf8",
+    "bishop": "Bishop / BSXX",
 }
 PURPOSE = {
     "PUSH": "Push an immediate value", "POP": "Pop a stack value",
@@ -410,8 +435,12 @@ def short_id(value):
 
 
 class Inventory:
-    def __init__(self, engine):
+    def __init__(self, engine, root=ROOT, majiro=None, nsystem=None, reallive_names=None):
         self.engine = engine
+        self.root = root
+        self.majiro = MAJIRO if majiro is None else majiro
+        self.nsystem = NSYSTEM if nsystem is None else nsystem
+        self.reallive_names = REALLIVE_NAMES if reallive_names is None else reallive_names
         self.rows = {}
         self.sites = []
         self.rules = []
@@ -443,7 +472,7 @@ class Inventory:
         key = str(key)
         identity = section, key
         row = {"id": key, "name": name, "purpose": meaning, "status": state, "gap": gap,
-               "path": str(path.relative_to(ROOT)), "line": line, "condition": clean(condition, 100000)}
+               "path": str(path.relative_to(self.root)), "line": line, "condition": clean(condition, 100000)}
         previous = self.rows.get(identity)
         if previous is None:
             self.rows[identity] = row
@@ -491,21 +520,21 @@ class Inventory:
                     bounds = re.search(r"\*op>=(0x[\da-f]+)\s*&&\s*\*op<=(0x[\da-f]+)", guard)
                 if bounds:
                     lo, hi = (int(v, 16) for v in bounds.groups())
-                    keys = [int(v, 16) for v in MAJIRO["opcodes"] if lo <= int(v, 16) <= hi]
+                    keys = [int(v, 16) for v in self.majiro["opcodes"] if lo <= int(v, 16) <= hi]
             named = {}
             if self.engine == "nsystem" and not keys:
                 # MSD command arms name the opcodes module constants.
                 for ident in re.findall(r"\b[A-Z][A-Z0-9_]+\b", text(arm["pattern"]).split(" if ", 1)[0]):
-                    if ident in NSYSTEM:
-                        keys.append(NSYSTEM[ident])
-                        named[NSYSTEM[ident]] = ident
+                    if ident in self.nsystem:
+                        keys.append(self.nsystem[ident])
+                        named[self.nsystem[ident]] = ident
             for key in keys:
                 name = short_id(key) if numeric else key
                 native_name = named.get(key)
                 if self.engine == "reallive" and numeric:
                     module = REALLIVE_MODULES.get((record["file"].name, record["fn"]))
                     if module:
-                        native_name = REALLIVE_NAMES.get((*module, key))
+                        native_name = self.reallive_names.get((*module, key))
                 state, gap = status(arm)
                 guard = text(arm["pattern"])
                 guard = guard.split(" if ", 1)[1] if " if " in guard else ""
@@ -522,12 +551,12 @@ class Inventory:
                          record["file"], arm["line"], guard)
 
 
-def choose(engine, r):
+def choose(engine, r, root=ROOT):
     """Return (section, numeric IDs, tuple component) for real dispatch sites."""
     file, fn, value = r["file"].name, r["fn"], r["value"]
     if r.get("conditional"):
         return None
-    rel = r["file"].relative_to(ROOT / "crates" / ("crysirror-" + engine) / "src").as_posix()
+    rel = r["file"].relative_to(root / "crates" / ("crysirror-" + engine) / "src").as_posix()
     if engine == "circus":
         if rel.startswith("machine") and value == "i.opcode" and fn.startswith("execute"):
             return "DC4PH 0xABB6 opcodes", True, None
@@ -635,13 +664,16 @@ def choose(engine, r):
     elif engine == "kag":
         if fn in ("handle_special_tag", "handle_condition_tag") and value == "tag.tagname.as_str()":
             return "KAG parser control tags", False, None
+    elif engine == "aoi":
+        if file == "vm.rs" and fn == "step" and value == "opcode" and not r["contexts"]:
+            return "AOIEV8 VM opcodes", True, None
     return None
 
 
-def cmvs_catalogue(inv):
+def cmvs_catalogue(inv, root_dir=ROOT):
     section = "PC 20160201 x64 syscalls"
-    root = ROOT / "crates/crysirror-cmvs/src"
-    metadata_path = ROOT / "tools/native-api/cmvs-20160201.json"
+    root = root_dir / "crates/crysirror-cmvs/src"
+    metadata_path = root_dir / "tools/native-api/cmvs-20160201.json"
     metadata = json.loads(metadata_path.read_text())
     first = int(metadata["first_opcode"], 16)
     corpus = {int(opcode, 16) for opcode in metadata["sample_syscalls"]}
@@ -778,7 +810,7 @@ def cmvs_catalogue(inv):
                     open_syscalls.get(opcode, "No connected CrySirror dispatch route"), metadata_path,
                     location(metadata_path, '"cases_rva"') + 1 + i // 16, condition)
 
-    cvns_path = ROOT / "tools/native-api/cvns-20040515.json"
+    cvns_path = root_dir / "tools/native-api/cvns-20040515.json"
     cvns = json.loads(cvns_path.read_text())
     cvns_section = "CVNS 20040515 x86 syscalls"
     cvns_routes = {
@@ -910,232 +942,531 @@ def cmvs_catalogue(inv):
                 path, location(path, "pub fn step("))
 
 
-def catalogues(inventories):
-    cmvs_catalogue(inventories["cmvs"])
-    inv = inventories["krkr"]
-    path = ROOT / "crates/crysirror-krkr/src/surfaces.rs"
-    root = syntax(path)
-    declaration = next(n for n in walk(root) if n.type == "const_item" and text(n.child_by_field_name("name")) == "SURFACES")
-    array = next(n for n in walk(declaration.child_by_field_name("value")) if n.type == "array_expression")
-    for entry in array.named_children:
-        if entry.type != "tuple_expression":
+def _const_strings(tree_root):
+    """Collect string literal const declarations for resolving table identifiers."""
+    consts = {}
+    for decl in walk(tree_root):
+        if decl.type == "const_item":
+            name = text(decl.child_by_field_name("name"))
+            values = atoms(decl.child_by_field_name("value"), False)
+            if len(values) == 1:
+                consts[name] = values[0]
+    return consts
+
+
+def _str_expr(node, consts):
+    """Resolve a Rust string literal or const identifier to its text value."""
+    if node is None:
+        return ""
+    values = atoms(node, False)
+    if values:
+        return values[0]
+    if node.type == "identifier":
+        return consts.get(text(node), text(node))
+    return text(node)
+
+
+def _find_const_array(tree_root, const_name):
+    """Locate the array literal assigned to a Rust const item."""
+    for decl in walk(tree_root):
+        if decl.type == "const_item" and text(decl.child_by_field_name("name")) == const_name:
+            return next((n for n in walk(decl.child_by_field_name("value")) if n.type == "array_expression"), None)
+    return None
+
+
+def _struct_fields(node):
+    """Map struct expression field names to their AST value nodes."""
+    fields = {}
+    body = node.child_by_field_name("body")
+    if not body:
+        return fields
+    for field in body.named_children:
+        if field.type == "field_initializer":
+            key = field.child_by_field_name("field") or (field.named_children[0] if field.named_children else None)
+            value = field.child_by_field_name("value") or (field.named_children[1] if len(field.named_children) > 1 else None)
+            fields[text(key)] = value
+        elif field.type == "shorthand_field_initializer":
+            fields[text(field)] = field
+    return fields
+
+
+def _enum_variant(raw):
+    """Return the unqualified enum variant name from a Rust path expression."""
+    return raw.rsplit("::", 1)[-1].strip()
+
+
+def _aoi_catalogue(inv, root_dir, allow_empty):
+    """Extract Aoi/AGS syscall inventory and layout-only opcodes."""
+    syscalls_path = root_dir / "crates/crysirror-aoi/src/syscalls.rs"
+    if syscalls_path.is_file():
+        tree_root = syntax(syscalls_path)
+        consts = _const_strings(tree_root)
+        array = _find_const_array(tree_root, "INVENTORY")
+        if array is not None:
+            items = [n for n in array.named_children if n.type in ("call_expression", "struct_expression")]
+            if not items:
+                allow_empty.add("aoi")
+            status_map = {"Handled": "Handled", "Recorded": "Open", "Open": "Open", "OriginalNoop": "Original no-op"}
+            for item in items:
+                if item.type == "call_expression":
+                    args = list(item.child_by_field_name("arguments").named_children)
+                    id_str = _str_expr(args[0], consts)
+                    native_str = _str_expr(args[1], consts)
+                    at_str = text(args[2])
+                    purpose_str = _str_expr(args[3], consts)
+                    status_name = _enum_variant(text(args[4]))
+                    host_str = _str_expr(args[5], consts)
+                    reached_str = _str_expr(args[6], consts) if len(args) > 6 else ""
+                else:
+                    fields = _struct_fields(item)
+                    id_str = _str_expr(fields.get("id"), consts)
+                    native_str = _str_expr(fields.get("native"), consts)
+                    at_str = text(fields.get("at"))
+                    purpose_str = _str_expr(fields.get("purpose"), consts)
+                    status_name = _enum_variant(text(fields.get("status")))
+                    host_str = _str_expr(fields.get("host"), consts)
+                    reached_str = _str_expr(fields.get("reached"), consts)
+                state = status_map.get(status_name, status_name)
+                gap = "—" if status_name in ("Handled", "OriginalNoop") else host_str
+                cond_parts = [f"RVA {at_str}"]
+                if native_str and native_str != id_str:
+                    cond_parts.append(f"native {native_str}")
+                if reached_str:
+                    cond_parts.append(f"opcodes {reached_str}")
+                inv.add("AGS.dll script-reachable syscalls", id_str, id_str, purpose_str,
+                        state, gap, syscalls_path, item.start_point[0] + 1, "; ".join(cond_parts))
+    vm_path = root_dir / "crates/crysirror-aoi/src/vm.rs"
+    if vm_path.is_file():
+        matches, _ = collect(vm_path)
+        for record in matches:
+            if record["fn"] == "handler" and record["value"] == "opcode" and not record["contexts"]:
+                for arm in record["arms"]:
+                    for op in atoms(arm["pattern"], True):
+                        key = short_id(op)
+                        if ("AOIEV8 VM opcodes", key) not in inv.rows:
+                            inv.add("AOIEV8 VM opcodes", key, key, "AOIEV8 VM instruction (layout decoded)", "Open",
+                                    f"Layout recorded only; native handler {text(arm['body'])} effect unimplemented",
+                                    vm_path, arm["line"])
+        for record in matches:
+            if record["fn"] == "layout" and record["value"] == "opcode" and not record["contexts"]:
+                for arm in record["arms"]:
+                    for op in atoms(arm["pattern"], True):
+                        if op in (0x63, 0x64, 0x65):
+                            key = short_id(op)
+                            if ("AOIEV8 VM opcodes", key) not in inv.rows:
+                                inv.add("AOIEV8 VM opcodes", key, key, "Defined AOIEV8 instruction (unused by profile scripts)", "Open",
+                                        "Defined in layout; unused in retail scripts", vm_path, arm["line"])
+
+
+def _pasture_catalogue(inv, root_dir, allow_empty):
+    """Extract Pasture porting behaviour inventory from rules::BEHAVIOURS."""
+    rules_path = root_dir / "crates/crysirror-pasture/src/rules.rs"
+    if not rules_path.is_file():
+        return
+    tree_root = syntax(rules_path)
+    consts = _const_strings(tree_root)
+    array = _find_const_array(tree_root, "BEHAVIOURS")
+    if array is None:
+        return
+    items = [n for n in array.named_children if n.type == "struct_expression"]
+    if not items:
+        allow_empty.add("pasture")
+    for item in items:
+        fields = _struct_fields(item)
+        name_str = _str_expr(fields.get("name"), consts)
+        rva_str = text(fields.get("rva"))
+        size_str = _enum_variant(text(fields.get("size")))
+        status_name = _enum_variant(text(fields.get("status")))
+        if status_name == "Implemented":
+            state, gap = "Handled", "—"
+        elif status_name == "Open":
+            state = "Open"
+            gap = "No code anchor; census row" if rva_str == "0" else f"Native RVA {rva_str}"
+        elif status_name == "Unsupported":
+            state, gap = "Unsupported", f"Native RVA {rva_str}"
+        elif status_name == "OriginalNoop":
+            state, gap = "Original no-op", "—"
+        else:
+            state, gap = status_name, f"Native RVA {rva_str}"
+        purpose_str = f"Ported behaviour (size {size_str})" + (f" at {rva_str}" if rva_str and rva_str != "0" else "")
+        inv.add("Porting behaviours", name_str, name_str, purpose_str, state, gap, rules_path, item.start_point[0] + 1)
+
+
+def _srpgstudio_catalogue(inv, root_dir, allow_empty):
+    """Extract SRPG Studio ROOT_MEMBERS and HOOKS from host_api.rs."""
+    host_api_path = root_dir / "crates/crysirror-srpgstudio/src/host_api.rs"
+    if not host_api_path.is_file():
+        return
+    tree_root = syntax(host_api_path)
+    consts = _const_strings(tree_root)
+    status_map = {"Handled": "Handled", "Open": "Open", "OriginalNoop": "Original no-op"}
+    for tbl, section, prefix in (
+        ("ROOT_MEMBERS", "IRootItem host members (root.*)", ""),
+        ("HOOKS", "ScriptCall_* event hooks", "ScriptCall_"),
+    ):
+        array = _find_const_array(tree_root, tbl)
+        if array is None:
             continue
-        parts = entry.named_children
-        plugin, receiver = atoms(parts[0], False)[0], atoms(parts[1], False)[0]
-        kind = text(parts[2])
-        for member in (v for n in walk(parts[3]) for v in atoms(n, False)):
-            identity = plugin + " / " + receiver.removeprefix("new:") + "." + member
-            inv.add("Declared plug-in surfaces", identity, identity, "Known " + kind.lower() + " facade",
-                    "Unsupported", "Explicit unmapped member; call/read/write fails", path, entry.start_point[0] + 1)
-    path = ROOT / "crates/crysirror-text/src/markup.rs"
-    declaration = next(n for n in walk(syntax(path)) if n.type == "const_item" and text(n.child_by_field_name("name")) == "FIELDS")
-    array = next(n for n in walk(declaration.child_by_field_name("value")) if n.type == "array_expression")
-    target = ROOT / "crates/crysirror-krkr/src/text_render_plugin.rs"
-    src = target.read_text()
-    anchor = src.index('format!("default{suffix}")')
-    for entry in array.named_children:
-        if entry.type == "tuple_expression" and entry.named_children:
-            suffix = atoms(entry.named_children[0], False)
-            if suffix:
-                name = "TextRenderBase.default" + suffix[0]
-                inv.add("TextRenderBase default properties", name, name, "Default " + suffix[0] + " markup property",
-                        "Handled", "Field types/defaults are defined in crysirror_text::markup::FIELDS", target, src[:anchor].count("\n") + 1)
-    inv = inventories["sugarpot"]
-    path = ROOT / "crates/crysirror-sugarpot/src/adapter/update.rs"
-    src = path.read_text()
-    effects = {1: "Crossfade", 2: "Stored-mask transition", 19: "Zoom old stage in",
-               20: "Zoom target stage toward native size", 21: "Shrink old stage", 22: "Expand target stage",
-               23: "Rotate/zoom old stage", 24: "Rotate/zoom target stage",
-               25: "Circle iris", 26: "Inverse circle iris", 27: "Angular transition",
-               28: "Angular transition", 29: "Band transition", 30: "Band transition",
-               31: "Mosaic transition", 32: "Truncated row blur", 33: "4x4 cell reveal",
-               34: "Wave transition", 35: "Squeeze transition", 36: "Squeeze transition",
-               37: "Random runs / middle colour", 38: "Random runs / mean colour", 39: "Moving-disc copies"}
-    # Numeric families are admitted in the command's range guard; do not
-    # mistake absent individual match arms for absent UD implementations.
-    for code in range(1, 40):
-        if code in (*range(3, 10), 14):
-            route = ROOT / "crates/crysirror-sugarpot/src/adapter.rs"
-            source = route.read_text()
-            anchor = source.index('//449870\'s reviewed default')
-            meaning = "Instant target copy; hide native windows"
+        items = [n for n in array.named_children if n.type in ("call_expression", "struct_expression")]
+        if not items:
+            allow_empty.add("srpgstudio")
+        has_dep = tbl == "ROOT_MEMBERS"
+        offset = 1 if has_dep else 0
+        for item in items:
+            if item.type == "call_expression":
+                args = list(item.child_by_field_name("arguments").named_children)
+                name_str = prefix + _str_expr(args[0], consts)
+                cond = f"args={text(args[1])}; result={_enum_variant(text(args[2]))}"
+                if has_dep:
+                    cond += f"; dep={_enum_variant(text(args[3]))}"
+                statically_str = _str_expr(args[3 + offset], consts)
+                inferred_str = _str_expr(args[4 + offset], consts)
+                status_name = _enum_variant(text(args[5 + offset]))
+                satd_str = _str_expr(args[6 + offset], consts)
+            else:
+                fields = _struct_fields(item)
+                name_str = prefix + _str_expr(fields.get("name"), consts)
+                cond = f"args={text(fields.get('args'))}; result={_enum_variant(text(fields.get('result')))}"
+                statically_str = _str_expr(fields.get("statically"), consts)
+                inferred_str = _str_expr(fields.get("inferred"), consts)
+                status_name = _enum_variant(text(fields.get("status")))
+                satd_str = _str_expr(fields.get("satd"), consts)
+            state = status_map.get(status_name, status_name)
+            gap = "—" if state in ("Handled", "Original no-op") else (satd_str or "Open")
+            inv.add(section, name_str, name_str, inferred_str or statically_str, state, gap,
+                    host_api_path, item.start_point[0] + 1, cond)
+
+
+def _artemis_catalogue(inv, root_dir, allow_empty):
+    """Extract Artemis native tags, CLua methods, and AST commands from host_map.rs."""
+    host_map_path = root_dir / "crates/crysirror-artemis/src/host_map.rs"
+    if not host_map_path.is_file():
+        return
+    tree_root = syntax(host_map_path)
+    consts = _const_strings(tree_root)
+    for tbl, section in (
+        ("NATIVE_TAGS", "Native script tags"),
+        ("EXTRA_TAGS", "Native script tags"),
+        ("CLUA_METHODS", "CLua bound methods"),
+        ("OFF_TABLE_METHODS", "CLua bound methods"),
+        ("AST_COMMANDS", "AST Lua-side commands"),
+    ):
+        array = _find_const_array(tree_root, tbl)
+        if array is None:
+            continue
+        items = [n for n in array.named_children if n.type == "struct_expression"]
+        if not items:
+            allow_empty.add("artemis")
+        for item in items:
+            fields = _struct_fields(item)
+            name_str = _str_expr(fields.get("name"), consts)
+            route_node = fields.get("route")
+            if route_node is not None and route_node.type == "call_expression":
+                variant = _enum_variant(text(route_node.child_by_field_name("function")))
+                rargs = list(route_node.child_by_field_name("arguments").named_children)
+                reason = _str_expr(rargs[0], consts) if rargs else ""
+                if variant == "Unsupported":
+                    state, purpose_str, gap = "Unsupported", "Policy/platform refusal", reason or "Unsupported"
+                elif variant == "Open":
+                    state, purpose_str, gap = "Open", "Unestablished contract", reason or "Open"
+                else:
+                    state, purpose_str, gap = "Handled", f"Route::{variant}", reason or "—"
+            else:
+                variant = _enum_variant(text(route_node))
+                state, purpose_str, gap = "Handled", f"Route::{variant}", "—"
+            inv.add(section, name_str, name_str, purpose_str, state, gap, host_map_path, item.start_point[0] + 1)
+
+
+def _bishop_catalogue(inv, root_dir, allow_empty):
+    """Extract Bishop native API denominator entries from system::API."""
+    system_path = root_dir / "crates/crysirror-bishop/src/system.rs"
+    if not system_path.is_file():
+        return
+    tree_root = syntax(system_path)
+    consts = _const_strings(tree_root)
+    array = _find_const_array(tree_root, "API")
+    if array is None:
+        return
+    items = [n for n in array.named_children if n.type in ("call_expression", "struct_expression")]
+    if not items:
+        allow_empty.add("bishop")
+    for item in items:
+        if item.type == "call_expression":
+            fn = text(item.child_by_field_name("function"))
+            args = list(item.child_by_field_name("arguments").named_children)
+            id_str = _str_expr(args[0], consts)
+            purpose_str = _str_expr(args[1], consts) if len(args) > 1 else ""
+            if fn == "open":
+                state = "Open"
+                gap = _str_expr(args[2], consts) if len(args) > 2 else "Open"
+            elif fn == "handled":
+                state, gap = "Handled", "—"
+            else:
+                state = "Original no-op" if "noop" in fn.lower() else fn
+                gap = _str_expr(args[2], consts) if len(args) > 2 else "—"
         else:
-            route, source = path, src
-            anchor = source.index("fn mask_update_step")
-            meaning = effects.get(code, "Native line/column scan transition")
-        inv.add("UD effect kinds", str(code), str(code), meaning,
-                "Partial" if code == 2 else "Handled",
-                "Scalar stored-mask policy; no MMX bit-parity claim" if code == 2 else "—",
-                route, source[:anchor].count("\n") + 1)
-    path = ROOT / "crates/crysirror-sugarpot/src/values.rs"
-    src = path.read_text()
-    dummy = re.search(r'if \[(.*?)\]\.contains\(&name\)', src)
-    for name in re.findall(r'"([^"]+)"', dummy[1]):
-        inv.add("Tsukumo no Tsuki script commands", name, name, "Native named dummy command",
-                "Original no-op", "Explicit named slot; not an unknown-command fallback", path,
-                src[:dummy.start()].count("\n") + 1)
-    path = ROOT / "crates/crysirror-sugarpot/src/machine.rs"
-    src = path.read_text()
-    anchor = src.index("if line.starts_with('!')")
-    inv.add("Source control prefixes", "!", "!", "Native case 0x21; advance source line",
-            "Original no-op", "—", path, src[:anchor].count("\n") + 1)
-    inv = inventories["circus"]
-    path = ROOT / "crates/crysirror-circus/src/opcodes.rs"
-    src = path.read_text()
-    for label, state in (("NATIVE_NO_OPS", "Original no-op"), ("NATIVE_OPERATIONS", "Unreviewed")):
-        block = re.search(label + r"\s*:\s*\[[^;]+;\s*\d+\]\s*=\s*\[([^]]+)\]", src)
-        if not block:
-            raise ValueError("Circus native opcode catalogue changed")
-        ids = [int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]+", block[1])]
-        for value in ids:
-            if state == "Original no-op":
-                inv.rows.pop(("DC4PH 0xABB6 opcodes", short_id(value)), None)
-            inv.add("DC4PH 0xABB6 opcodes", short_id(value), short_id(value),
-                    "Original empty dispatcher entry" if state == "Original no-op" else "Native operation",
-                    state, "—" if state == "Original no-op" else "No extracted execution branch",
-                    path, src[:block.start()].count("\n") + 1)
-    inv.add("DC4PH 0xABB6 opcodes", "0x77", "Continuation", "Continuation operand record", "Continuation", "Not an independent operation", path, 14)
-    # These handlers use if-guards before the main match rather than match
-    # arms. Keep their routing anchors explicit and fail on source drift.
-    guarded = {
-        0x0C: ("text_ops.rs", r"if i\.opcode == 0x0c", "Commit UI builder to the message panel"),
-        0x0F: ("effect_ops.rs", r"if i\.opcode == 0x0f", "Framebuffer operation dispatcher"),
-        0x38: ("sprite_ops.rs", r"if i\.opcode == 0x38", "Decoration/sprite operation dispatcher"),
-        0x3E: ("text_ops.rs", r"if i\.opcode == 0x3e", "Enter a native menu"),
-        0x52: ("movie_ops.rs", r"if i\.opcode != 0x52", "Movie playback and control"),
-        0xB0: ("macro_ops.rs", r"let handled = if i\.opcode == 0xb0", "Record native command macros and select a bank"),
-    }
-    for code, (file, anchor, meaning) in guarded.items():
-        path = ROOT / "crates/crysirror-circus/src/machine" / file
+            fields = _struct_fields(item)
+            id_str = _str_expr(fields.get("id"), consts)
+            purpose_str = _str_expr(fields.get("purpose"), consts)
+            status_name = _enum_variant(text(fields.get("status")))
+            state = {"Handled": "Handled", "Open": "Open", "OriginalNoop": "Original no-op"}.get(status_name, status_name)
+            gap_val = _str_expr(fields.get("gap"), consts)
+            gap = "—" if state in ("Handled", "Original no-op") and not gap_val else (gap_val or "—")
+        inv.add("Native API targets", id_str, id_str, purpose_str, state, gap, system_path, item.start_point[0] + 1)
+
+
+def catalogues(inventories, root_dir=ROOT, majiro=None, allow_empty=None):
+    majiro_data = MAJIRO if majiro is None else majiro
+    allow_empty = set() if allow_empty is None else allow_empty
+    if "cmvs" in inventories:
+        cmvs_catalogue(inventories["cmvs"], root_dir=root_dir)
+    if "krkr" in inventories:
+        inv = inventories["krkr"]
+        path = root_dir / "crates/crysirror-krkr/src/surfaces.rs"
+        if path.is_file():
+            root = syntax(path)
+            declaration = next(n for n in walk(root) if n.type == "const_item" and text(n.child_by_field_name("name")) == "SURFACES")
+            array = next(n for n in walk(declaration.child_by_field_name("value")) if n.type == "array_expression")
+            for entry in array.named_children:
+                if entry.type != "tuple_expression":
+                    continue
+                parts = entry.named_children
+                plugin, receiver = atoms(parts[0], False)[0], atoms(parts[1], False)[0]
+                kind = text(parts[2])
+                for member in (v for n in walk(parts[3]) for v in atoms(n, False)):
+                    identity = plugin + " / " + receiver.removeprefix("new:") + "." + member
+                    inv.add("Declared plug-in surfaces", identity, identity, "Known " + kind.lower() + " facade",
+                            "Unsupported", "Explicit unmapped member; call/read/write fails", path, entry.start_point[0] + 1)
+        path = root_dir / "crates/crysirror-text/src/markup.rs"
+        target = root_dir / "crates/crysirror-krkr/src/text_render_plugin.rs"
+        if path.is_file() and target.is_file():
+            declaration = next(n for n in walk(syntax(path)) if n.type == "const_item" and text(n.child_by_field_name("name")) == "FIELDS")
+            array = next(n for n in walk(declaration.child_by_field_name("value")) if n.type == "array_expression")
+            src = target.read_text()
+            anchor = src.index('format!("default{suffix}")')
+            for entry in array.named_children:
+                if entry.type == "tuple_expression" and entry.named_children:
+                    suffix = atoms(entry.named_children[0], False)
+                    if suffix:
+                        name = "TextRenderBase.default" + suffix[0]
+                        inv.add("TextRenderBase default properties", name, name, "Default " + suffix[0] + " markup property",
+                                "Handled", "Field types/defaults are defined in crysirror_text::markup::FIELDS", target, src[:anchor].count("\n") + 1)
+    if "sugarpot" in inventories:
+        inv = inventories["sugarpot"]
+        path = root_dir / "crates/crysirror-sugarpot/src/adapter/update.rs"
         src = path.read_text()
-        found = re.search(anchor, src)
-        if not found:
-            raise ValueError("Circus guarded route changed: " + short_id(code))
-        inv.add("DC4PH 0xABB6 opcodes", short_id(code), short_id(code), meaning,
-                "Handled", "—", path, src[:found.start()].count("\n") + 1)
-    path = ROOT / "crates/crysirror-system4/src/opcodes.rs"
-    src = path.read_text()
-    inv = inventories["system4"]
-    for match in re.finditer(r'(0x[\da-fA-F]+)\s*=>\s*\("([^"]+)",\s*(\d+)\)', src):
-        code, name, words = match.groups()
-        key = ("AIN VM opcodes", name)
-        row = inv.rows.pop(key, None)
-        if row:
-            inv.add(key[0], code, name, PURPOSE.get(name, row["purpose"]), row["status"], row["gap"], ROOT / row["path"], row["line"], row["condition"])
-        else:
-            inv.add(key[0], code, name, PURPOSE.get(name, name.replace("_", " ")), "Decode only", "No extracted executor route", path, src[:match.start()].count("\n") + 1)
-    path = ROOT / "crates/crysirror-willplus/src/tables.rs"
-    src = path.read_text()
-    for profile, contents in re.findall(r'const (V[123]):[^=]+=\s*&?\s*\[(.*?)\];', src, re.S):
-        for match in re.finditer(r'\((0x[\da-fA-F]+),\s*"([^"]*)"\)', contents):
-            code, schema = match.groups()
-            inventories["willplus"].add("WS2 " + profile + " opcodes", short_id(int(code, 16)), code,
-                "Operand layout: " + (schema or "none"), "Decode only", "No executor for this profile" if profile != "V3" else "No extracted executor route", path,
-                src[:src.index(contents) + match.start()].count("\n") + 1)
-    meanings = {
-        0x01: "Conditional branch", 0x02: "Jump", 0x06: "Jump", 0x04: "Call a script", 0x05: "Return",
-        0x07: "Transfer to another script", 0xFF: "End script", 0x09: "Variable arithmetic/assignment",
-        0x0B: "Set a flag", 0x0D: "Fill variable range", 0x0E: "Fill flag range", 0x0F: "Present choices",
-        0x11: "Start named timer", 0x12: "Wait for named timer", 0x14: "Display message", 0x15: "Set speaker",
-        0x16: "Close message window", 0x1A: "Call Lua", 0x1C: "Call Lua", 0x1B: "Open system screen",
-        0x1E: "Play BGM", 0x1F: "Stop BGM", 0x20: "Set volume", 0x2A: "Set volume",
-        0x28: "Play sound/voice", 0x29: "Stop sound", 0x32: "Set face graphic", 0x33: "Load layer image",
-        0x34: "Load PNA", 0x35: "Movie control", 0x3A: "Movie control", 0x37: "Erase layers",
-        0x39: "Select PNA parts", 0x3F: "Set stacking order", 0x40: "Set layer mask", 0x42: "Record layer attributes",
-        0x45: "Read layer property group", 0x46: "Set layer property group", 0x47: "Queue layer tween",
-        0x48: "Start tween queue", 0x56: "Streak weather", 0x57: "Wait for layer tweens", 0x5C: "Streak weather",
-        0x64: "Prepare screen transition", 0x65: "Run screen transition", 0x66: "Set transition rule",
-    }
-    inv = inventories["willplus"]
-    for code, meaning in meanings.items():
-        row = inv.rows.get(("WS2 V3 opcodes", short_id(code)))
-        if row and row["status"] != "Decode only":
-            row["purpose"] = meaning
-            if code in (0x42, 0x46, 0x56, 0x5C):
-                row["status"] = "Partial"
-                row["gap"] = {0x42: "Attributes retained; visible semantics not connected",
-                              0x46: "Groups 10/11 retained without visible semantics",
-                              0x56: "Weather semantics inferred from script usage",
-                              0x5C: "Weather semantics inferred from script usage"}[code]
-    inv = inventories["majiro"]
-    descriptions = {
-        "mul": "Multiply", "div": "Divide", "rem": "Remainder", "add": "Add", "sub": "Subtract",
-        "shr": "Shift right", "shl": "Shift left", "cle": "Compare less than or equal", "clt": "Compare less than",
-        "cge": "Compare greater than or equal", "cgt": "Compare greater than", "ceq": "Compare equal",
-        "cne": "Compare unequal", "xor": "Bitwise XOR", "andl": "Logical AND", "orl": "Logical OR",
-        "and": "Bitwise AND", "or": "Bitwise OR", "notl": "Logical NOT", "not": "Bitwise NOT", "neg": "Negate",
-        "st": "Store variable and retain result", "stp": "Store variable and pop result",
-        "stelem": "Store array element and retain result", "stelemp": "Store array element and pop result",
-        "ldc": "Load constant", "ld": "Load variable", "alloca": "Allocate local variables", "argcheck": "Check argument types",
-        "br": "Branch", "brtrue": "Branch if true", "brfalse": "Branch if false", "bne": "Branch if unequal",
-        "bge": "Branch if greater than or equal", "ble": "Branch if less than or equal",
-        "blt": "Branch if less than", "bgt": "Branch if greater than", "syscall": "Call native syscall and retain result",
-        "syscallp": "Call native syscall and discard result", "ldelem": "Load array element", "line": "Record source/read-history line",
-        "text": "Emit text", "proc": "Process message", "ctrl": "Process text control", "conv": "Convert scalar type",
-        "bsel": "Button-selection control", "switch": "Select branch from jump table", "callp": "Call function and discard result",
-        "nop": "No operation (reference mnemonic)",
-    }
-    for code, metadata in MAJIRO["opcodes"].items():
-        identity = ("MJO VM opcodes", code)
-        row = inv.rows.get(identity)
-        name = metadata["name"]
-        meaning = PURPOSE.get(name, descriptions.get(name.split(".")[0], name))
-        if metadata["operator"]:
-            meaning += " (" + metadata["operator"] + ")"
-        if row:
-            row["name"], row["purpose"] = name, meaning
-        else:
-            path = ROOT / "crates/crysirror-majiro/src/program.rs"
-            inv.add(identity[0], code, name, meaning, "Unreviewed", "Reference opcode; no indexed executor route", path, 1)
-    inv = inventories["avg32"]
-    meanings = {
-        0x02: "Insert message line break", 0x05: "Set message font size", 0x08: "Consume control operands",
-        0x15: "Branch when condition is false", 0x16: "Call or transfer to another Seen scenario",
-        0x17: "Start/wait for screen shake", 0x18: "Set font colour", 0x1B: "Call local subroutine",
-        0x1C: "Jump", 0x1D: "Call selected jump-table entry", 0x1E: "Jump to selected jump-table entry",
-        0x20: "Return or change call stack", 0x58: "Present choices", 0x59: "String operations",
-        0x5B: "Write variable/flag sequence", 0x5C: "Fill variable/flag range", 0x5D: "Copy variable/flag range",
-        0x5E: "Query date/time or current Seen", 0x5F: "Add to variable ranges", 0x60: "System command dispatcher",
-        0x61: "Name-entry control", 0x63: "Copy graphics regions", 0x66: "Write graphics pixel",
-    }
-    for code, meaning in meanings.items():
-        row = inv.rows.get(("Scenario opcodes", short_id(code)))
-        if row:
-            row["purpose"] = meaning
-            if code == 0x08:
-                row["status"], row["gap"] = "Partial", "Operands consumed without a connected runtime effect"
-    for code in [0x06, 0x1A, *range(0x22, 0x2A), 0x65]:
-        row = inv.rows.get(("Scenario opcodes", short_id(code)))
-        if row:
-            row["purpose"] = "End command and yield"
-    # TJS2 has a complete 0..127 catalogue, including four property forms of
-    # each arithmetic/logical family. Read its names directly from the source.
-    path = ROOT / "crates/crysirror-tjs2/src/bytecode/instruction.rs"
-    src = path.read_text()
-    mnemonic = src[src.index("pub(super) fn opcode_mnemonic"):]
-    names = {int(code): name for code, name in re.findall(r'(\d+)\s*=>\s*"([^"]+)"', mnemonic)}
-    bases_block = re.search(r'let bases\s*=\s*\[(.*?)\];', mnemonic, re.S)
-    bases = re.findall(r'"([^"]*)"', bases_block[1])
-    for code in range(26, 82):
-        names[code] = bases[(code - 26) // 4] + ["", "pd", "pi", "p"][(code - 26) % 4]
-    inv = inventories["krkr"]
-    for code, name in sorted(names.items()):
-        identity = ("TJS2 VM opcodes", short_id(code))
-        existing = inv.rows.get(identity)
-        if existing:
-            existing["name"] = name
-            existing["purpose"] = PURPOSE.get(name, name)
-        else:
-            inv.add(identity[0], identity[1], name, PURPOSE.get(name, name), "Unreviewed",
-                    "Catalogue entry; no indexed execution branch", path, 223)
+        effects = {1: "Crossfade", 2: "Stored-mask transition", 19: "Zoom old stage in",
+                   20: "Zoom target stage toward native size", 21: "Shrink old stage", 22: "Expand target stage",
+                   23: "Rotate/zoom old stage", 24: "Rotate/zoom target stage",
+                   25: "Circle iris", 26: "Inverse circle iris", 27: "Angular transition",
+                   28: "Angular transition", 29: "Band transition", 30: "Band transition",
+                   31: "Mosaic transition", 32: "Truncated row blur", 33: "4x4 cell reveal",
+                   34: "Wave transition", 35: "Squeeze transition", 36: "Squeeze transition",
+                   37: "Random runs / middle colour", 38: "Random runs / mean colour", 39: "Moving-disc copies"}
+        # Numeric families are admitted in the command's range guard; do not
+        # mistake absent individual match arms for absent UD implementations.
+        for code in range(1, 40):
+            if code in (*range(3, 10), 14):
+                route = root_dir / "crates/crysirror-sugarpot/src/adapter.rs"
+                source = route.read_text()
+                anchor = source.index('//449870\'s reviewed default')
+                meaning = "Instant target copy; hide native windows"
+            else:
+                route, source = path, src
+                anchor = source.index("fn mask_update_step")
+                meaning = effects.get(code, "Native line/column scan transition")
+            inv.add("UD effect kinds", str(code), str(code), meaning,
+                    "Partial" if code == 2 else "Handled",
+                    "Scalar stored-mask policy; no MMX bit-parity claim" if code == 2 else "—",
+                    route, source[:anchor].count("\n") + 1)
+        path = root_dir / "crates/crysirror-sugarpot/src/values.rs"
+        src = path.read_text()
+        dummy = re.search(r'if \[(.*?)\]\.contains\(&name\)', src)
+        for name in re.findall(r'"([^"]+)"', dummy[1]):
+            inv.add("Tsukumo no Tsuki script commands", name, name, "Native named dummy command",
+                    "Original no-op", "Explicit named slot; not an unknown-command fallback", path,
+                    src[:dummy.start()].count("\n") + 1)
+        path = root_dir / "crates/crysirror-sugarpot/src/machine.rs"
+        src = path.read_text()
+        anchor = src.index("if line.starts_with('!')")
+        inv.add("Source control prefixes", "!", "!", "Native case 0x21; advance source line",
+                "Original no-op", "—", path, src[:anchor].count("\n") + 1)
+    if "circus" in inventories:
+        inv = inventories["circus"]
+        path = root_dir / "crates/crysirror-circus/src/opcodes.rs"
+        src = path.read_text()
+        for label, state in (("NATIVE_NO_OPS", "Original no-op"), ("NATIVE_OPERATIONS", "Unreviewed")):
+            block = re.search(label + r"\s*:\s*\[[^;]+;\s*\d+\]\s*=\s*\[([^]]+)\]", src)
+            if not block:
+                raise ValueError("Circus native opcode catalogue changed")
+            ids = [int(v, 16) for v in re.findall(r"0x[0-9a-fA-F]+", block[1])]
+            for value in ids:
+                if state == "Original no-op":
+                    inv.rows.pop(("DC4PH 0xABB6 opcodes", short_id(value)), None)
+                inv.add("DC4PH 0xABB6 opcodes", short_id(value), short_id(value),
+                        "Original empty dispatcher entry" if state == "Original no-op" else "Native operation",
+                        state, "—" if state == "Original no-op" else "No extracted execution branch",
+                        path, src[:block.start()].count("\n") + 1)
+        inv.add("DC4PH 0xABB6 opcodes", "0x77", "Continuation", "Continuation operand record", "Continuation", "Not an independent operation", path, 14)
+        # These handlers use if-guards before the main match rather than match
+        # arms. Keep their routing anchors explicit and fail on source drift.
+        guarded = {
+            0x0C: ("text_ops.rs", r"if i\.opcode == 0x0c", "Commit UI builder to the message panel"),
+            0x0F: ("effect_ops.rs", r"if i\.opcode == 0x0f", "Framebuffer operation dispatcher"),
+            0x38: ("sprite_ops.rs", r"if i\.opcode == 0x38", "Decoration/sprite operation dispatcher"),
+            0x3E: ("text_ops.rs", r"if i\.opcode == 0x3e", "Enter a native menu"),
+            0x52: ("movie_ops.rs", r"if i\.opcode != 0x52", "Movie playback and control"),
+            0xB0: ("macro_ops.rs", r"let handled = if i\.opcode == 0xb0", "Record native command macros and select a bank"),
+        }
+        for code, (file, anchor, meaning) in guarded.items():
+            path = root_dir / "crates/crysirror-circus/src/machine" / file
+            src = path.read_text()
+            found = re.search(anchor, src)
+            if not found:
+                raise ValueError("Circus guarded route changed: " + short_id(code))
+            inv.add("DC4PH 0xABB6 opcodes", short_id(code), short_id(code), meaning,
+                    "Handled", "—", path, src[:found.start()].count("\n") + 1)
+    if "system4" in inventories:
+        path = root_dir / "crates/crysirror-system4/src/opcodes.rs"
+        src = path.read_text()
+        inv = inventories["system4"]
+        for match in re.finditer(r'(0x[\da-fA-F]+)\s*=>\s*\("([^"]+)",\s*(\d+)\)', src):
+            code, name, words = match.groups()
+            key = ("AIN VM opcodes", name)
+            row = inv.rows.pop(key, None)
+            if row:
+                inv.add(key[0], code, name, PURPOSE.get(name, row["purpose"]), row["status"], row["gap"], root_dir / row["path"], row["line"], row["condition"])
+            else:
+                inv.add(key[0], code, name, PURPOSE.get(name, name.replace("_", " ")), "Decode only", "No extracted executor route", path, src[:match.start()].count("\n") + 1)
+    if "willplus" in inventories:
+        path = root_dir / "crates/crysirror-willplus/src/tables.rs"
+        src = path.read_text()
+        for profile, contents in re.findall(r'const (V[123]):[^=]+=\s*&?\s*\[(.*?)\];', src, re.S):
+            for match in re.finditer(r'\((0x[\da-fA-F]+),\s*"([^"]*)"\)', contents):
+                code, schema = match.groups()
+                inventories["willplus"].add("WS2 " + profile + " opcodes", short_id(int(code, 16)), code,
+                    "Operand layout: " + (schema or "none"), "Decode only", "No executor for this profile" if profile != "V3" else "No extracted executor route", path,
+                    src[:src.index(contents) + match.start()].count("\n") + 1)
+        meanings = {
+            0x01: "Conditional branch", 0x02: "Jump", 0x06: "Jump", 0x04: "Call a script", 0x05: "Return",
+            0x07: "Transfer to another script", 0xFF: "End script", 0x09: "Variable arithmetic/assignment",
+            0x0B: "Set a flag", 0x0D: "Fill variable range", 0x0E: "Fill flag range", 0x0F: "Present choices",
+            0x11: "Start named timer", 0x12: "Wait for named timer", 0x14: "Display message", 0x15: "Set speaker",
+            0x16: "Close message window", 0x1A: "Call Lua", 0x1C: "Call Lua", 0x1B: "Open system screen",
+            0x1E: "Play BGM", 0x1F: "Stop BGM", 0x20: "Set volume", 0x2A: "Set volume",
+            0x28: "Play sound/voice", 0x29: "Stop sound", 0x32: "Set face graphic", 0x33: "Load layer image",
+            0x34: "Load PNA", 0x35: "Movie control", 0x3A: "Movie control", 0x37: "Erase layers",
+            0x39: "Select PNA parts", 0x3F: "Set stacking order", 0x40: "Set layer mask", 0x42: "Record layer attributes",
+            0x45: "Read layer property group", 0x46: "Set layer property group", 0x47: "Queue layer tween",
+            0x48: "Start tween queue", 0x56: "Streak weather", 0x57: "Wait for layer tweens", 0x5C: "Streak weather",
+            0x64: "Prepare screen transition", 0x65: "Run screen transition", 0x66: "Set transition rule",
+        }
+        inv = inventories["willplus"]
+        for code, meaning in meanings.items():
+            row = inv.rows.get(("WS2 V3 opcodes", short_id(code)))
+            if row and row["status"] != "Decode only":
+                row["purpose"] = meaning
+                if code in (0x42, 0x46, 0x56, 0x5C):
+                    row["status"] = "Partial"
+                    row["gap"] = {0x42: "Attributes retained; visible semantics not connected",
+                                  0x46: "Groups 10/11 retained without visible semantics",
+                                  0x56: "Weather semantics inferred from script usage",
+                                  0x5C: "Weather semantics inferred from script usage"}[code]
+    if "majiro" in inventories:
+        inv = inventories["majiro"]
+        descriptions = {
+            "mul": "Multiply", "div": "Divide", "rem": "Remainder", "add": "Add", "sub": "Subtract",
+            "shr": "Shift right", "shl": "Shift left", "cle": "Compare less than or equal", "clt": "Compare less than",
+            "cge": "Compare greater than or equal", "cgt": "Compare greater than", "ceq": "Compare equal",
+            "cne": "Compare unequal", "xor": "Bitwise XOR", "andl": "Logical AND", "orl": "Logical OR",
+            "and": "Bitwise AND", "or": "Bitwise OR", "notl": "Logical NOT", "not": "Bitwise NOT", "neg": "Negate",
+            "st": "Store variable and retain result", "stp": "Store variable and pop result",
+            "stelem": "Store array element and retain result", "stelemp": "Store array element and pop result",
+            "ldc": "Load constant", "ld": "Load variable", "alloca": "Allocate local variables", "argcheck": "Check argument types",
+            "br": "Branch", "brtrue": "Branch if true", "brfalse": "Branch if false", "bne": "Branch if unequal",
+            "bge": "Branch if greater than or equal", "ble": "Branch if less than or equal",
+            "blt": "Branch if less than", "bgt": "Branch if greater than", "syscall": "Call native syscall and retain result",
+            "syscallp": "Call native syscall and discard result", "ldelem": "Load array element", "line": "Record source/read-history line",
+            "text": "Emit text", "proc": "Process message", "ctrl": "Process text control", "conv": "Convert scalar type",
+            "bsel": "Button-selection control", "switch": "Select branch from jump table", "callp": "Call function and discard result",
+            "nop": "No operation (reference mnemonic)",
+        }
+        for code, metadata in majiro_data["opcodes"].items():
+            identity = ("MJO VM opcodes", code)
+            row = inv.rows.get(identity)
+            name = metadata["name"]
+            meaning = PURPOSE.get(name, descriptions.get(name.split(".")[0], name))
+            if metadata["operator"]:
+                meaning += " (" + metadata["operator"] + ")"
+            if row:
+                row["name"], row["purpose"] = name, meaning
+            else:
+                path = root_dir / "crates/crysirror-majiro/src/program.rs"
+                inv.add(identity[0], code, name, meaning, "Unreviewed", "Reference opcode; no indexed executor route", path, 1)
+    if "avg32" in inventories:
+        inv = inventories["avg32"]
+        meanings = {
+            0x02: "Insert message line break", 0x05: "Set message font size", 0x08: "Consume control operands",
+            0x15: "Branch when condition is false", 0x16: "Call or transfer to another Seen scenario",
+            0x17: "Start/wait for screen shake", 0x18: "Set font colour", 0x1B: "Call local subroutine",
+            0x1C: "Jump", 0x1D: "Call selected jump-table entry", 0x1E: "Jump to selected jump-table entry",
+            0x20: "Return or change call stack", 0x58: "Present choices", 0x59: "String operations",
+            0x5B: "Write variable/flag sequence", 0x5C: "Fill variable/flag range", 0x5D: "Copy variable/flag range",
+            0x5E: "Query date/time or current Seen", 0x5F: "Add to variable ranges", 0x60: "System command dispatcher",
+            0x61: "Name-entry control", 0x63: "Copy graphics regions", 0x66: "Write graphics pixel",
+        }
+        for code, meaning in meanings.items():
+            row = inv.rows.get(("Scenario opcodes", short_id(code)))
+            if row:
+                row["purpose"] = meaning
+                if code == 0x08:
+                    row["status"], row["gap"] = "Partial", "Operands consumed without a connected runtime effect"
+        for code in [0x06, 0x1A, *range(0x22, 0x2A), 0x65]:
+            row = inv.rows.get(("Scenario opcodes", short_id(code)))
+            if row:
+                row["purpose"] = "End command and yield"
+    if "krkr" in inventories:
+        # TJS2 has a complete 0..127 catalogue, including four property forms of
+        # each arithmetic/logical family. Read its names directly from the source.
+        path = root_dir / "crates/crysirror-tjs2/src/bytecode/instruction.rs"
+        if path.is_file():
+            src = path.read_text()
+            mnemonic = src[src.index("pub(super) fn opcode_mnemonic"):]
+            names = {int(code): name for code, name in re.findall(r'(\d+)\s*=>\s*"([^"]+)"', mnemonic)}
+            bases_block = re.search(r'let bases\s*=\s*\[(.*?)\];', mnemonic, re.S)
+            bases = re.findall(r'"([^"]*)"', bases_block[1])
+            for code in range(26, 82):
+                names[code] = bases[(code - 26) // 4] + ["", "pd", "pi", "p"][(code - 26) % 4]
+            inv = inventories["krkr"]
+            for code, name in sorted(names.items()):
+                identity = ("TJS2 VM opcodes", short_id(code))
+                existing = inv.rows.get(identity)
+                if existing:
+                    existing["name"] = name
+                    existing["purpose"] = PURPOSE.get(name, name)
+                else:
+                    inv.add(identity[0], identity[1], name, PURPOSE.get(name, name), "Unreviewed",
+                            "Catalogue entry; no indexed execution branch", path, 223)
+    if "aoi" in inventories:
+        _aoi_catalogue(inventories["aoi"], root_dir, allow_empty)
+    if "pasture" in inventories:
+        _pasture_catalogue(inventories["pasture"], root_dir, allow_empty)
+    if "srpgstudio" in inventories:
+        _srpgstudio_catalogue(inventories["srpgstudio"], root_dir, allow_empty)
+    if "artemis" in inventories:
+        _artemis_catalogue(inventories["artemis"], root_dir, allow_empty)
+    if "bishop" in inventories:
+        _bishop_catalogue(inventories["bishop"], root_dir, allow_empty)
 
 
-def render(inv):
+def render(inv, root_dir=ROOT, out_dir=None, majiro=None):
+    out_dir = (root_dir / "docs/native-api") if out_dir is None else out_dir
+    majiro_data = MAJIRO if majiro is None else majiro
     groups = defaultdict(list)
     for (section, key), row in inv.rows.items():
         groups[section].append(row)
     counts = Counter(row["status"] for row in inv.rows.values())
-    path = OUT / (inv.engine + ".md")
+    path = out_dir / (inv.engine + ".md")
     existing = path.read_text() if path.exists() else ""
     introduction = existing.split(GENERATED, 1)[0].rstrip() if GENERATED in existing else f"# {TITLES[inv.engine]} developer reference\n\n[All engines](README.md)"
     lines = [introduction, "", GENERATED, "", "## Opcode and API implementation tables", "",
@@ -1150,7 +1481,7 @@ def render(inv):
     if inv.engine == "reallive":
         lines += ["", "Module routing uses `(modtype, module)` IDs. Command tables keep opcode/overload pairs and parent module conditions separate; a bare opcode is scoped by its linked dispatcher."]
     if inv.engine == "majiro":
-        lines += ["", "Reference mnemonics: [MajiroTools Opcode.cs](" + MAJIRO["source"] + ") at the revision recorded in [SOURCE.json](../../crates/crysirror-majiro/SOURCE.json). Execution status comes from CrySirror's handlers, not that reference catalogue."]
+        lines += ["", "Reference mnemonics: [MajiroTools Opcode.cs](" + majiro_data["source"] + ") at the revision recorded in [SOURCE.json](../../crates/crysirror-majiro/SOURCE.json). Execution status comes from CrySirror's handlers, not that reference catalogue."]
     if inv.engine == "cmvs":
         corpus_rows = [row for row in groups["PC 20160201 x64 syscalls"]
                        if "present in the supplied script corpus" in row["condition"]]
@@ -1182,7 +1513,7 @@ def render(inv):
             groups[(str(r["file"]), owner(rule["arm"]["body"]), r["fn"])].append(rule)
         for (file, receiver, fn), rules in sorted(groups.items()):
             r = rules[0]["record"]
-            rel = Path(file).relative_to(ROOT).as_posix()
+            rel = Path(file).relative_to(root_dir).as_posix()
             qualified = (receiver + "::" if receiver else "") + fn
             lines += ["", "### " + clean(rel.split("/src/", 1)[-1] + " / " + qualified, 180), "",
                       "```rust", "fn " + fn + signature(r["arms"][0]["body"]), "```", "",
@@ -1208,19 +1539,44 @@ def render(inv):
     return "\n".join(lines) + "\n", counts
 
 
-def generate():
-    inventories = {engine: Inventory(engine) for engine in TITLES}
-    for engine in list(TITLES) + ["tjs2", "kag"]:
+def generate(root=ROOT, engines=None):
+    root_dir = Path(root).resolve()
+    out_dir = root_dir / "docs/native-api"
+    if engines is not None:
+        selected = list(dict.fromkeys(engines))
+        unknown = [e for e in selected if e not in TITLES]
+        if unknown:
+            raise ValueError("Unknown engine profile(s): " + ", ".join(unknown))
+    else:
+        selected = [e for e in TITLES if (root_dir / "crates" / ("crysirror-" + e) / "src").is_dir()]
+        if not selected:
+            raise ValueError("No supported engine crates found under " + str(root_dir))
+    majiro_data = _load_majiro(root_dir) if "majiro" in selected else MAJIRO
+    nsystem_data = _load_nsystem(root_dir) if "nsystem" in selected else NSYSTEM
+    reallive_data = _load_reallive_names(root_dir) if "reallive" in selected else REALLIVE_NAMES
+    inventories = {
+        engine: Inventory(engine, root=root_dir, majiro=majiro_data, nsystem=nsystem_data, reallive_names=reallive_data)
+        for engine in selected
+    }
+    scan_engines = list(selected)
+    if "krkr" in inventories:
+        for extra in ("tjs2", "kag"):
+            if (root_dir / "crates" / ("crysirror-" + extra) / "src").is_dir():
+                scan_engines.append(extra)
+    for engine in scan_engines:
         inv = inventories["krkr" if engine in ("tjs2", "kag") else engine]
-        for path in sorted((ROOT / "crates" / ("crysirror-" + engine) / "src").rglob("*.rs")):
+        src_dir = root_dir / "crates" / ("crysirror-" + engine) / "src"
+        if not src_dir.is_dir():
+            continue
+        for path in sorted(src_dir.rglob("*.rs")):
             if "test" in path.name:
                 continue
             matches, regs = collect(path)
             for record in matches:
-                selection = choose(engine, record)
+                selection = choose(engine, record, root=root_dir)
                 # Catalogue rows are emitted separately. Serialized value
                 # kinds and decompiler formatting are data, not native APIs.
-                rel = path.relative_to(ROOT / "crates" / ("crysirror-" + engine) / "src").as_posix()
+                rel = path.relative_to(src_dir).as_posix()
                 metadata = (rel == "opcodes.rs" or rel.startswith(("decompile/", "native_save/"))
                             or rel in ("bytecode/disasm.rs", "bytecode/instruction.rs", "bytecode/verify.rs", "settings_policy.rs")
                             or (rel in ("vm/global_save.rs", "native_storage.rs") and "kind" in record["value"]))
@@ -1240,50 +1596,55 @@ def generate():
                         state, gap = "Parameterized", "Registration name supplied by the caller; inspect the linked registration function"
                     inv.add("Registered TJS native APIs / " + path.stem + " / " + fn, name, name,
                             PURPOSE.get(name.split(".")[-1], name.split(".")[-1]), state, gap, path, line)
-    catalogues(inventories)
+    allow_empty = set()
+    catalogues(inventories, root_dir=root_dir, majiro=majiro_data, allow_empty=allow_empty)
     outputs = {}
     index = ["# Native engine developer references", "",
              "Each reference contains the native ABI, dispatch/return and wait contracts, shared-service mappings, implementation tables, subselectors and dynamic routing rules.", "",
              "| Engine | Reference | Opcode / API entries | Selector / conditional rules |", "| --- | --- | ---: | ---: |"]
     for engine, inv in inventories.items():
-        if not inv.rows:
+        if not inv.rows and engine not in allow_empty:
             raise ValueError("No native API entries extracted for " + engine)
-        output, counts = render(inv)
-        outputs[OUT / (engine + ".md")] = output
+        output, counts = render(inv, root_dir=root_dir, out_dir=out_dir, majiro=majiro_data)
+        outputs[out_dir / (engine + ".md")] = output
         index.append(f"| {TITLES[engine]} | [{engine}]({engine}.md) | {len(inv.rows)} | {len(inv.rules)} |")
-    index += ["", "## Status", "", "| Label | Meaning |", "| --- | --- |",
-              "| Handled | Executable source branch present. Parameter restrictions remain in the row and linked handler. |",
-              "| Partial | The branch includes an explicit unsupported/unimplemented path. |",
-              "| Unsupported | The branch explicitly rejects execution. |",
-              "| Original no-op | Confirmed empty entry in the recorded native dispatch catalogue. |",
-              "| Empty handler | Empty source body without original no-op evidence. |",
-              "| Decode only | An operand/name catalogue entry with no extracted execution route. |",
-              "| Unreviewed | Known native catalogue entry whose execution route needs review. |",
-              "| Open | Unfinished native syscall contract. |",
-              "| Continuation | Bytecode continuation record, not a separate VM operation. |",
-              "| Parameterized | Native registration accepts a caller-supplied name; this is an open name pattern, not one fixed builtin. |",
-              "| Guard / allowlist | A native dispatch predicate; execution belongs to the caller. |",
-              "| Return only | The branch returns a boolean/optional result; its caller defines pending/forward semantics. |", "",
-              "Counts are table entries, not an upstream completeness percentage. Modules, class receivers, profiles and subcommands have separate namespaces. Unknown native totals remain unknown.", "",
-              "Siglus, BGI, SoftPAL and RFVP use the [upstream-version and local-change table](../INTEGRATED_ENGINES.md).", "",
-              "Regenerate after dispatch changes:", "", "```sh", "python3 -m pip install -r tools/requirements-native-api.txt",
-              "python3 tools/native_api_inventory.py", "python3 tools/native_api_inventory.py --check", "```", "",
-              "## Maintenance and coverage", "",
-              "The text above the generated marker in each reference is maintained by developers. The generator rebuilds explicit dispatch tables and selector/conditional rules from production Rust source, including default branches. Update the ABI and service contract when changing a dispatcher.", "",
-              "Coverage includes matched opcode/module/export tables, native selector expressions and conditional name/opcode routes. Serialized save-value kinds, opcode layout catalogues already listed in the opcode tables, decompilers and test modules are excluded from selector counts. Rust pattern counts and aliases are not native operation totals. Parameterized registrations retain their receiver expression; game-defined macros/functions have no fixed built-in denominator.", "",
-              "`Handled` reports a source implementation, not a semantic-parity certificate. `—` means no explicit rejection was found in that branch. Validation is recorded separately in each reference; neither table generation nor source inspection is a game or platform execution result."]
-    outputs[OUT / "README.md"] = "\n".join(index) + "\n"
+    if set(selected) == set(TITLES):
+        index += ["", "## Status", "", "| Label | Meaning |", "| --- | --- |",
+                  "| Handled | Executable source branch present. Parameter restrictions remain in the row and linked handler. |",
+                  "| Partial | The branch includes an explicit unsupported/unimplemented path. |",
+                  "| Unsupported | The branch explicitly rejects execution. |",
+                  "| Original no-op | Confirmed empty entry in the recorded native dispatch catalogue. |",
+                  "| Empty handler | Empty source body without original no-op evidence. |",
+                  "| Decode only | An operand/name catalogue entry with no extracted execution route. |",
+                  "| Unreviewed | Known native catalogue entry whose execution route needs review. |",
+                  "| Open | Unfinished native syscall contract. |",
+                  "| Continuation | Bytecode continuation record, not a separate VM operation. |",
+                  "| Parameterized | Native registration accepts a caller-supplied name; this is an open name pattern, not one fixed builtin. |",
+                  "| Guard / allowlist | A native dispatch predicate; execution belongs to the caller. |",
+                  "| Return only | The branch returns a boolean/optional result; its caller defines pending/forward semantics. |", "",
+                  "Counts are table entries, not an upstream completeness percentage. Modules, class receivers, profiles and subcommands have separate namespaces. Unknown native totals remain unknown.", "",
+                  "Siglus, BGI, SoftPAL and RFVP use the [upstream-version and local-change table](../INTEGRATED_ENGINES.md).", "",
+                  "Regenerate after dispatch changes:", "", "```sh", "python3 -m pip install -r tools/requirements-native-api.txt",
+                  "python3 tools/native_api_inventory.py", "python3 tools/native_api_inventory.py --check", "```", "",
+                  "## Maintenance and coverage", "",
+                  "The text above the generated marker in each reference is maintained by developers. The generator rebuilds explicit dispatch tables and selector/conditional rules from production Rust source, including default branches. Update the ABI and service contract when changing a dispatcher.", "",
+                  "Coverage includes matched opcode/module/export tables, native selector expressions and conditional name/opcode routes. Serialized save-value kinds, opcode layout catalogues already listed in the opcode tables, decompilers and test modules are excluded from selector counts. Rust pattern counts and aliases are not native operation totals. Parameterized registrations retain their receiver expression; game-defined macros/functions have no fixed built-in denominator.", "",
+                  "`Handled` reports a source implementation, not a semantic-parity certificate. `—` means no explicit rejection was found in that branch. Validation is recorded separately in each reference; neither table generation nor source inspection is a game or platform execution result."]
+        outputs[out_dir / "README.md"] = "\n".join(index) + "\n"
     return outputs
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="check generated documents without changing them")
+    parser.add_argument("--root", type=Path, default=ROOT, help="repository root containing crates/ and docs/native-api/")
+    parser.add_argument("--engine", nargs="+", choices=sorted(TITLES), help="limit generation/check to the named engine profile(s)")
     args = parser.parse_args()
+    root_dir = args.root.resolve()
     changed = []
-    for path, content in generate().items():
+    for path, content in generate(root=root_dir, engines=args.engine).items():
         if not path.exists() or path.read_text() != content:
-            changed.append(str(path.relative_to(ROOT)))
+            changed.append(str(path.relative_to(root_dir)))
             if not args.check:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(content)
