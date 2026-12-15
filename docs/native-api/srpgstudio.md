@@ -870,12 +870,12 @@ gives the order the title reaches them:
 | Enter | `root.getScreenEffect().setAlpha/setRange` | `Open`; state-only object, no `Visual` variant for the full-screen fade (ADR 0105) |
 | Enter | `root.getMediaManager().setSoundVolume(0)` (via `DemoFlowEntry`) | Handled (`src/audio.rs`, 2026-12-12) |
 | Enter | `root.openMap(0)` (via `DemoMapEvent`) | `Open`; the port opens no map |
-| Enter | `root.getSceneController().getSceneBackgroundImage(0)` | `Open`; the project scene table is not decoded |
+| Enter | `root.getSceneController().getSceneBackgroundImage(0)` | `Handled` (2026-12-15): the scene background table's `titleback` resolves to `runtime.rts` pool set A slot 11 record 0 (`风景`, 640x480) and the real picture draws through `ScrollBackground`'s cache |
 | Enter | `root.getLoadSaveManager().getSaveFileCount()` | `Handled` |
 | Enter | `root.getBaseData().getCommandLayoutList(0)` (via `CommandMixer`) | `Open`; the command layout table is not decoded |
 | Move | `root.querySoundHandle('titlemusic')` | Handled (`src/sound.rs` + `src/audio.rs`, 2026-12-12: class `0x2BE` table decoded, `titlemusic` is `0x20000` unassigned in this copy) |
 | Draw layer 0 | `MapLayer.drawMapLayer` → `root.getCurrentSession()` else `getGraphicsManager().fill(0x0)` | `Open`; with no map the stock layer 0 is a black fill, which has no `Visual` variant |
-| Draw layer 1 | `SceneManager.drawSceneManagerCycle` → `_drawBackground`/`_drawLogo`/`_drawScrollbar` → `root.queryUI('gamelogo_frame')`, `root.queryTextUI(...)`, cache `drawParts` | `Open`/named failure; the UI and text UI tables are not decoded and `drawParts` pixel semantics are unread |
+| Draw layer 1 | `SceneManager.drawSceneManagerCycle` → `_drawBackground`/`_drawLogo`/`_drawScrollbar` → `root.queryUI('gamelogo_frame')`, `root.queryTextUI(...)`, cache `drawParts` | `Handled` (2026-12-15): `queryUI`/`queryTextUI` resolve real pictures through the picture provider (selector 2 null), `getUIImage` returns real images, `Picture.drawParts` crops the decoded source, and the `ScrollBackground` cache stretch fills the game area |
 | Draw layer 1 | `root.drawAsyncEventData()` (`0x426810`) | `Open`; its handler draws the screen effect and the async event list, neither of which the port models |
 
 ### The data-section layout tables
@@ -1191,12 +1191,19 @@ title's null branch draws no logo.
 - UI/text-UI record decode: ✅ [`src/project.rs`](../../crates/crysirror-srpgstudio/src/project.rs)
   `decode_project_ui` (synthetic fixture in `tests/project.rs`; the retail
   tables decode at the offsets above).
-- `queryUI`: ✅ `Handled`; unknown keys and graphics selector 2 answer null,
-  selector 0/1 fails by name until the graphics lists are decoded.
+- `queryUI`: ✅ `Handled`; unknown keys and graphics selector 2 answer null;
+  selector 0 resolves `data.dts` bulk group `15 + group` record
+  `graphics & 0xFFFF`, selector 1 resolves `runtime.rts` pool set C slot
+  `group` at that record index, and the resolved record builds a real
+  `Picture` (`getName`/`getWidth`/`getHeight` from the decoded record,
+  `draw`/`drawStretch`/`drawParts`/`drawStretchParts`/`setAlpha` over the
+  shared sprite path; see the 2026-12-15 section below).
 - `queryTextUI`: ✅ `Handled`; `getColor` answers the loader-swapped record
-  colour; ❓ `getFont` answers a fixed default face/size (`srpg-default`,
-  16 px) and `getUIImage` answers null because the font list, the image
-  reference and the graphics lists are unread (`SATD-srpgstudio-project-ui`).
+  colour; `getFont` answers a fixed default face/size (`srpg-default`, 16 px)
+  and `getUIImage` resolves `(image >> 16, option, image & 0xFFFF,
+  image_group)` through the picture provider (selector 0 data.dts bulk group
+  `15 + option`, selector 1 runtime pool set C slot `option`, selector 2
+  null), answering the real `Picture` or null (`SATD-srpgstudio-project-ui`).
   The draw commit resolves that fabricated name, like every drawn face,
   against the host font library; hosts that publish only their own aliases
   (the Android host has just the system CJK face `default`) draw the text with
@@ -1251,16 +1258,17 @@ picture selector `arg1 >> 16`. A miss answers null.
   and 15×`0x12E` lists into `+0x490`, `+0x510` and `+0x520`; the older chain
   at `0x45CF90` reads the same 15×`0x12E` run. **Only `+0x520` is filled from
   the section.**
-- No writer fills `+0x55C`: the only static references to the displacement are
-  the resolver read (`0x48E765`) and the constructor's zero loop (`0x492048`).
-  The selector-1 array stays empty for the whole run, so every selector-1
-  record answers null natively.
+- No writer fills `+0x55C` in the constructor; the port's 2026-12-07 note
+  that every selector-1 record therefore answers null was **refuted by the
+  retail data** (2026-12-15): the effective retail picture source is not the
+  empty class-`0x12E` array but `runtime.rts` pool set C slot `group`
+  (selector 1) and `data.dts` bulk group `15 + group` (selector 0), with
+  selector 2 the resolver's null branch. See the 2026-12-15 section below.
 - The retail section (21,919,990-byte plaintext) stores no complete
-  fifteen-list class-`0x12E` run: a full two-byte-offset scan accepting
-  `{id == index, kind <= 3, non-empty display text, category <= 15}` finds no
-  run of fifteen consecutive lists, so the selector-0 arrays are empty too.
-  This copy's UI graphics resolve to null everywhere; only a Mod-provided
-  graphics store could populate either array.
+  fifteen-list class-`0x12E` run (the port's scan still finds none), so
+  `decode_project_graphics` keeps answering the constructor-shape empty
+  arrays; `root.queryUI` no longer reads them and resolves through
+  [`src/picture.rs`](../../crates/crysirror-srpgstudio/src/picture.rs).
 
 ### The picture-to-`runtime.rts` mapping
 
@@ -1287,28 +1295,31 @@ match those record names. So a record maps to `runtime.rts` set-A
 The retail UI table (`0x1486ADC`) record is
 `{id 3, image 0, graphics 0x00010000, group 10, display メニューカーソル,
 key menu_selectCursor}`: selector 1, index 0, group 10, picture selector 0.
-`0x48E740` reads `project+0x55C + 10*4`, finds the constructor-empty list,
-scans no node, and answers null; `0x423CB0` is not reached. The stop the port
-reported was its own refusal, not a native picture.
+The retail picture is `runtime.rts` pool set C slot 10 record 0
+(`手型光标`, 64x64); the earlier "constructor-empty list answers null" note
+was the port's gap, not the native answer. The resolved `Picture` now draws
+through `root.queryUI('menu_selectCursor')` in the title menu.
 
 ### Port state and evidence classes
 
 - List decode: ✅ [`src/project.rs`](../../crates/crysirror-srpgstudio/src/project.rs)
   `decode_project_graphics` (synthetic fifteen-list run in `tests/project.rs`;
   absence answers the constructor's fifteen empty lists per selector).
-- `queryUI`: ✅ `Handled`; an unknown key and graphics selector 2 answer null
-  (unchanged); selector 0/1 answers null when the searched list has no record
-  — `menu_selectCursor`'s native answer — and a resolved record builds a
-  picture object whose `getName` answers the record name, while
-  `getWidth`/`getHeight`/`draw`/`drawStretch` fail by name until the pool
-  division is measured (`SATD-srpgstudio-project-graphics`).
-- Retail behaviour: ✅ `tests/title.rs` `srpg_title_real_copy_commits_title_frame`
-  commits the title frame (`title_scene=0`, `title_draws=4`) with the
-  `queryUI` calls answered; the previous `menu_selectCursor` stop is gone.
-- Unresolved: ❓ the `runtime.rts` set-A division's measure/decode and the
-  host asset path for a resolved record; ❓ whether any Mod path fills the
-  selector-1 array (no writer exists in `game.exe`; the `0x45D05A` mod check
-  loads no graphics here).
+- `queryUI`: ✅ `Handled`; unknown keys and graphics selector 2 answer null;
+  selector 0/1 resolve the real `data.dts`/`runtime.rts` records described in
+  the 2026-12-15 section and build a `Picture` whose `getName`/`getWidth`/
+  `getHeight`/`draw`/`drawStretch`/`drawParts`/`drawStretchParts`/`setAlpha`
+  all work over the decoded picture (`SATD-srpgstudio-project-graphics`
+  closed).
+- Retail behaviour: ✅ `tests/title.rs`
+  `srpg_title_real_copy_commits_title_frame` commits the real title frame and
+  `srpg_ui_menu_cursor_and_windows_resolve_real_pictures` checks
+  `menu_selectCursor` → `手型光标` 64x64, `default_window` → data group 15
+  record 0 `青ウインドウ改` 128x64 and `gamelogo_frame` selector 2 → null.
+- Unresolved: ❓ selector 2 (the native resolver's null branch, e.g.
+  `gamelogo_frame`); ❓ multi-picture cache `drawStretchParts` (scrolling `!`/
+  `#` backgrounds) still fails by name; the static title background path is
+  covered.
 
 ## The input action family (2026-12-08)
 
@@ -2027,7 +2038,8 @@ same set and names the lookup when the id is not in it.
 
 - The class-`0` record's own sub-grammars (`0x9C6` item/skill lists, `0x1F4`,
   `0x194`, `0x2710`, `0xD3`, `0x9CC`) beyond the cells the map walk keeps.
-- The rest-scene branch (`+0x56FA8` = 2) and `getSceneBackgroundImage`'s scene
+- The rest-scene branch (`+0x56FA8` = 2) and the `getSceneBackgroundImage`
+  reader's remaining scene types
   table; the map/list/map-info cells are decoded (2026-12-12).
 
 ## The map record's tail: `0x47FEDC` and the record classes it calls (2026-12-08)
@@ -4565,21 +4577,20 @@ scene 25 frames after the one press and installs map `OP` (+8 index 1,
 `srpg_menu_enter_on_the_disabled_continue_item_keeps_the_title` (scene stays 0,
 no map installed, index stays 1).
 
-### The selection has no sprite; the published index is the surface
+### The selection cursor sprite (resolved 2026-12-15)
 
 `BaseScrollbar.drawScrollbar` draws the cursor with `this.drawCursor`
-(`base-scrollbar.js:117-121`), `CommandCursor.drawCursor` returns immediately
-when its picture is null (`utility-cursor.js:59-66`), and this copy's
-`root.queryUI('menu_selectCursor')` answers null (no class-`0x12E` graphics
-run; the project UI table section above). `TitleScene._drawSelect` is empty
-(`scene-title.js:197-198`). So UP/DOWN changes no pixel. The port publishes
-the script's own scrollbar state instead: `title_menu` in
-`VmAdapter::diagnostics` (`adapter.rs::observe_title_menu`, `script_js::title_menu`),
-with `mode`, `index`, `count`, `active`, `screens` and `names`, read only while
-the title is the top scene and cleared once it changes. A host judges the
-selection from that object; a drawn placeholder is not landed because the
-copy does not auto-start (the condition for one), and the honest engine state
-is the index.
+(`base-scrollbar.js:117-121`), `CommandCursor.drawCursor` draws the
+`UIFormat.SELECTCURSOR_WIDTH/2` by `SELECTCURSOR_HEIGHT/2` part of
+`root.queryUI('menu_selectCursor')` (`utility-cursor.js:59-77`). The earlier
+2026-12-10 note that this copy has no cursor picture was the empty
+class-`0x12E` list; the retail record resolves selector 1 group 10 index 0 to
+`runtime.rts` pool set C slot 10 record 0 `手型光标` (64x64) and draws a real
+`Visual::Sprite` when a row is selected. The published scrollbar state stays
+in `title_menu` of `VmAdapter::diagnostics`
+(`adapter.rs::observe_title_menu`, `script_js::title_menu`) with `mode`,
+`index`, `count`, `active`, `screens` and `names` as the machine-readable
+index alongside the drawn cursor.
 
 ### The story line advances on the select edge
 
@@ -4598,9 +4609,114 @@ the machine (`Machine::step_with_confirm`, answered `MOVE_END` on a
 `srpg_story_held_enter_does_not_advance_the_next_line` keeps record 1 while
 ENTER stays down, because the action table has no second up→down transition.
 
-What stays open here: the cursor picture (class-`0x12E` graphics store);
-the menu's visible highlight; the title's demo map (`root.openMap`, the map
-scene) — the port's false answer removes the native pre-menu demo, which is
-why one press selects rather than one press ending a demo and a second one
-selecting; and the config row's `ConfigScreen` input routing (row 2 opens a
-screen the port does not step).
+What stays open here: the menu's visible highlight beyond the resolved cursor
+picture; the title's demo map (`root.openMap`, the map scene) — the port's
+false answer removes the native pre-menu demo, which is why one press selects
+rather than one press ending a demo and a second one selecting; and the config
+row's `ConfigScreen` input routing (row 2 opens a screen the port does not
+step).
+
+## Real UI and scene-background picture resolution (2026-12-15)
+
+Appended by the picture-resolution leaf. Same copy (`game.exe` 1.316), same
+read-only rule: the retail copy was only read, never written or copied.
+
+### What the retail data carries
+
+The decrypted `data.dts` section and `runtime.rts` bytes show where the UI
+records' pictures live; the empty class-`0x12E` project arrays are not the
+picture source.
+
+| UI grammar field | Meaning (retail-verified) | Picture source |
+| --- | --- | --- |
+| `graphics >> 16` / TextUI `image >> 16` | selector | `0` = `data.dts` bulk group `15 + group`; `1` = `runtime.rts` pool set `C` slot `group`; `2` (or other) = native null branch |
+| `group` / TextUI `option` | list group | `0..=14`; selector 0 spans `data.dts` group-table entries `15..=29`; selector 1 spans pool set `C` slots `0..=14` |
+| `graphics & 0xFFFF` / TextUI `image & 0xFFFF` | record index | the record's stored `index`/pool index (the UI records decode with `id == index`) |
+| UI `image >> 16` / TextUI `image_group` | picture division | the part index inside a multi-part record; a division past the record's parts fails by name |
+
+Retail examples measured through the port's decoders and the real
+`data.dts`/`runtime.rts` files:
+
+| Record | Source fields | Resolved record |
+| --- | --- | --- |
+| UI `menu_selectCursor` | selector 1, group 10, index 0, division 0 | `runtime.rts` pool set C slot 10 record 0 `手型光标` (64x64) |
+| UI `gamelogo_frame` | selector 2 | null (the native resolver's null branch) |
+| UI `battle_gauge` | selector 0, group 5, index 0 | `data.dts` bulk group 20 record 0 `ゲージ丸a` |
+| TextUI `default_window` | selector 0, option 0, index 0, image_group 0 | `data.dts` bulk group 15 record 0 `青ウインドウ改` (128x64) |
+| TextUI `player_window` | selector 0, option 0, index 3 | `data.dts` bulk group 15 record 3 `自軍ウインドウa` |
+| TextUI `eventmessage_title` | selector 1, option 2, index 3 | `runtime.rts` pool set C slot 2 record 3 `纹章` |
+| TextUI `single_window` | selector 1, option 0, index 2 | `runtime.rts` pool set C slot 0 record 2 `蓝窗口3` |
+
+### The scene background table
+
+The section stores a header-first `{id, image, graphics, group, display text,
+key text}` table at `0x148675c` (count 14, ids 0..=13):
+
+| Key | id | group | `runtime.rts` pool set A slot 11 record |
+| --- | ---: | ---: | --- |
+| `titleback` | 0 | 11 | index 0 `风景` (640x480) |
+| `gameoverback` | 1 | 11 | index 1 `游戏终结` (640x480) |
+| `endingback` | 2 | 11 | index 2 `片尾` (640x480) |
+
+The ids equal `SceneType.TITLE = 0`, `GAMEOVER = 1`, `ENDING = 2` (from
+`constants\constants-enumeratedtype.js`), so
+`SceneController.getSceneBackgroundImage(sceneType)` resolves scenes 0/1/2 to
+pool set A slot 11 records 0/1/2 (`src/project.rs::decode_scene_backgrounds`,
+`src/picture.rs::PictureSource::PoolA`). Other scene types keep the native
+null branch.
+
+### Port implementation and evidence classes
+
+- Provider: [`src/picture.rs`](../../crates/crysirror-srpgstudio/src/picture.rs)
+  `PictureLibrary` installs the `data.dts` path/header/schedule and the
+  `runtime.rts` bytes, reads `data.dts` bulk groups lazily with
+  `sdts::read_group` + `read_group_parts` (per-part RC4 keystream), resolves
+  pool records from the indexed `runtime.rts` bytes, decodes each picture
+  once with `crysirror_image::decode_standard`, and caches `(source, index,
+  division) -> Arc<Picture>` with a stable id. Out-of-range divisions,
+  undecodable payloads and missing sources fail by name; missing records
+  answer `Ok(None)`.
+- Draw: [`src/draw.rs`](../../crates/crysirror-srpgstudio/src/draw.rs)
+  `resolved_picture_object` implements `getName`, `getWidth`, `getHeight`,
+  `draw`, `drawStretch`, `drawParts`, `drawStretchParts` and `setAlpha` over
+  `Op::Picture`; `DrawState::commit` uploads the whole encoded image once
+  (`upload_encoded_image`) or a decoded source crop once (`upload_cell`) and
+  emits `Visual::Sprite` with `tint = [255, 255, 255, alpha]`. A cache holding
+  one picture op stretches through `drawStretchParts` (the `ScrollBackground`
+  title path fills 640x480); a multi-picture cache `drawStretchParts` is a
+  named error. An empty frame after a committed frame now submits
+  `RemoveVisual` and clears the visual set instead of leaving the previous
+  frame behind.
+- Wiring: `read_data` decodes the scene background table and installs the
+  picture provider and scene table thread-locally (same pattern as
+  `install_terrain`); `root.queryUI`, `root.queryTextUI(...).getUIImage()`,
+  `root.getDefaultMessageLayout`'s `getWindowUI`/`getWaitIcon`/
+  `getPageCursorUI` and `SceneController.getSceneBackgroundImage` all resolve
+  through the provider. `ProjectGraphics`/`decode_project_graphics` stay as
+  compatibility decode of the empty class-`0x12E` arrays.
+- Synthetic evidence: `tests/picture.rs` builds a `data.dts` bulk group 15
+  (two divisions), a minimal `runtime.rts` (pool set C slot 10 and pool set A
+  slot 11), a scene table section, and exercises selector 0/1/2 resolution,
+  division errors, `draw`/`drawParts`/`drawStretch`/`drawStretchParts`,
+  `setAlpha`, the single-picture cache stretch, cache replay translation and
+  empty-frame `RemoveVisual`.
+- Retail gated evidence (`SRPG_CENSUS_GAME`):
+  `tests/title.rs` `srpg_title_background_picture_resolves_from_scene_table`
+  (`getSceneBackgroundImage(0)` → `风景` 640x480, draw commits a real sprite
+  whose uploaded bytes decode to 640x480) and
+  `srpg_ui_menu_cursor_and_windows_resolve_real_pictures`
+  (`menu_selectCursor` → `手型光标` 64x64, `default_window.getUIImage` →
+  `青ウインドウ改` 128x64, `gamelogo_frame` selector 2 → null,
+  `default_message_layout` window/wait/page-cursor pictures real,
+  `eventmessage_title` → `纹章`). Without the env both print a named skip and
+  return `Ok`.
+
+### Remaining limits
+
+- Selector 2 (e.g. `gamelogo_frame`) keeps the native null answer.
+- Multi-picture cache `drawStretchParts` (`!`/`#` scrolling backgrounds) is
+  not modelled and fails by name; the static title/gameover/ending
+  backgrounds are single-picture caches and work.
+- The UI `queryUI` path and text-UI `getUIImage` path resolve the record's
+  division from `image >> 16`/`image_group`; a record carrying a division past
+  its parts fails by name.

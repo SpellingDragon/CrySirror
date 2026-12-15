@@ -7,24 +7,36 @@
 //! under it. Every fixture byte here is built from the grammar the port
 //! documents, not from game data.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crysirror_core::path::VfsPath;
 use crysirror_core::service::{
     FileSystem, FontHandle, FontInfo, FontJob, FontLibrary, FontLoadSpec, FontLoadState,
     HostServices, InputFrame, SIMPLE_TEXT_LAYOUT, UploadedImage, buttons,
 };
-use crysirror_core::state::{ClientId, Command, Limits, SceneState, VisualNode};
+use crysirror_core::state::{ClientId, Color, Command, Limits, SceneState, Visual, VisualNode};
 use crysirror_core::vm::{VmAdapter, VmYield};
 use crysirror_runtime::model::ClientSpec;
 use crysirror_runtime::runtime::VmFactory;
 use crysirror_srpgstudio::adapter::{ENGINE_ID, Factory};
 use crysirror_srpgstudio::archive::sdts::{
-    DATA_BASE, GROUP_TABLE_LEN, GROUP_TABLE_OFFSET, HEADER_LEN, MAGIC, NAME_LENGTH_OFFSET,
-    VERSION,
+    DATA_BASE, GROUP_TABLE_LEN, GROUP_TABLE_OFFSET, HEADER_LEN, MAGIC, NAME_LENGTH_OFFSET, Sdts,
+    VERSION, read_data_section, read_group, read_group_parts, read_header,
 };
-use crysirror_srpgstudio::crypto::{decrypt_record, derive_data_schedule};
+use crysirror_srpgstudio::archive::srts::{self, PoolSet};
+use crysirror_srpgstudio::crypto::{
+    KeySchedule, decrypt_record, derive_data_schedule, derive_record_schedule, record_material,
+};
+use crysirror_srpgstudio::event::DataSection;
+use crysirror_srpgstudio::picture::{self, PictureLibrary};
+use crysirror_srpgstudio::project::{decode_project_ui, decode_scene_backgrounds};
+use crysirror_srpgstudio::draw;
+use crysirror_srpgstudio::script_js;
 
 /// The 16-byte key copy a fixture section starts with. The real section carries
 /// `system.dat[8..24]`; a fixture only has to be self-consistent.
@@ -796,9 +808,9 @@ fn enter_title_new_game(
 /// carries a fourth `CONFIG` row that the mixer supplies from
 /// `BaseTitleCommand` + its screen launcher. The direction keys move the
 /// scrollbar's own index (`utility-cursor.js:33-57` over
-/// `InputControl.getDirectionState`), and this copy has no
-/// `menu_selectCursor` picture (the cursor draw returns on null,
-/// `utility-cursor.js:59-66`), so `title_menu` is the honest read of the move.
+/// `InputControl.getDirectionState`); `root.queryUI('menu_selectCursor')` now
+/// resolves the real `手型光标` picture and draws it, while `title_menu`
+/// remains the machine-readable index/name read of the move.
 #[test]
 fn srpg_menu_direction_moves_the_title_selection_index() -> anyhow::Result<()> {
     let Some(dir) = retail_dir_or_skip("srpg_menu_direction_moves_the_title_selection_index")
@@ -1026,7 +1038,7 @@ fn srpg_title_real_copy_commits_title_frame() -> anyhow::Result<()> {
     let dir = PathBuf::from(dir);
     let mut vm = Factory.create(ClientId(1), &spec(&dir))
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
-    let mut host = TitleHost::default();
+    let mut host = TitleHost::default().with_image_upload();
     let mut last = Ok(VmYield::WaitForInput);
     for _ in 0..512 {
         last = vm
@@ -2344,5 +2356,325 @@ fn srpg_retail_title_config_and_battle_map_continue() -> anyhow::Result<()> {
         tap_title(vm2.as_mut(), &mut host2, buttons::ENTER)?;
         run_frames(vm2.as_mut(), &mut host2, 30)?;
     }
+    Ok(())
+}
+
+/// Decrypt the retail section and install its picture provider, read only.
+fn install_retail_picture_library(
+    dir: &Path,
+) -> anyhow::Result<(DataSection, Sdts, KeySchedule)> {
+    let system = std::fs::read(dir.join("system.dat"))?;
+    let material = record_material(&system)?;
+    let schedule = derive_record_schedule(&material);
+    let data_path = dir.join("data.dts");
+    let mut file = File::open(&data_path)?;
+    let header = read_header(&mut file)?;
+    let plaintext = read_data_section(&mut file, &header, Some(&derive_data_schedule()))?;
+    let section = DataSection::open(plaintext, &material)?;
+    let mut library = PictureLibrary::new();
+    library.install_data(data_path, header.clone(), schedule.clone());
+    let runtime = std::fs::read(dir.join("runtime.rts"))?;
+    library.install_runtime(Arc::from(runtime.into_boxed_slice()))?;
+    picture::install(Some(library));
+    Ok((section, header, schedule))
+}
+
+fn eval_js(
+    ctx: &mut boa_engine::Context,
+    source: &str,
+) -> anyhow::Result<boa_engine::JsValue> {
+    ctx.eval(boa_engine::Source::from_bytes(source.as_bytes()))
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn set_js(ctx: &mut boa_engine::Context, name: &str, value: boa_engine::JsValue) -> anyhow::Result<()> {
+    ctx.global_object()
+        .set(boa_engine::JsString::from(name), value, false, ctx)
+        .map(|_| ())
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+#[test]
+fn srpg_title_background_picture_resolves_from_scene_table() -> anyhow::Result<()> {
+    let Some(dir) =
+        retail_dir_or_skip("srpg_title_background_picture_resolves_from_scene_table")
+    else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let (section, _header, _schedule) = install_retail_picture_library(&dir)?;
+    let table = decode_scene_backgrounds(&section)?;
+    let record = table
+        .record_for_scene(0)
+        .ok_or_else(|| anyhow::anyhow!("the retail scene table carries no titleback record"))?;
+    anyhow::ensure!(record.key == "titleback", "the title record is titleback: {record:?}");
+    anyhow::ensure!(record.group == 11, "titleback addresses slot 11: {record:?}");
+    script_js::install_scene_backgrounds(Some(table));
+
+    let runtime = std::fs::read(dir.join("runtime.rts"))?;
+    let pool = srts::parse(&runtime)?;
+    let slot = pool
+        .pools()
+        .iter()
+        .find(|entry| entry.set == PoolSet::A && entry.slot == 11)
+        .ok_or_else(|| anyhow::anyhow!("the runtime pool carries no set A slot 11"))?;
+    let records = &pool.records()[slot.records.start as usize..slot.records.end as usize];
+    let expected = &records[0];
+    let expected_bytes = pool.open_resource(&expected.parts[0])?;
+    let expected_surface = crysirror_image::decode_standard(expected_bytes)?;
+
+    let mut ctx = boa_engine::Context::default();
+    let controller = script_js::scene_controller(0, script_js::NewGameStart::default(), &mut ctx)?;
+    set_js(&mut ctx, "__controller", controller)?;
+    let name = eval_js(
+        &mut ctx,
+        "__controller.getSceneBackgroundImage(0).getName()",
+    )?;
+    anyhow::ensure!(
+        name.as_string().map(|s| s.to_std_string_escaped()) == Some(expected.name.clone()),
+        "getSceneBackgroundImage(0) names the pool A slot 11 record 0 {:?}, got {:?}",
+        expected.name,
+        name
+    );
+    let width = eval_js(
+        &mut ctx,
+        "__controller.getSceneBackgroundImage(0).getWidth()",
+    )?;
+    let height = eval_js(
+        &mut ctx,
+        "__controller.getSceneBackgroundImage(0).getHeight()",
+    )?;
+    anyhow::ensure!(
+        width.as_number() == Some(f64::from(expected_surface.width))
+            && height.as_number() == Some(f64::from(expected_surface.height)),
+        "the scene picture reports the decoded {}x{}, got {width:?}x{height:?}",
+        expected_surface.width,
+        expected_surface.height
+    );
+    anyhow::ensure!(
+        !(width.as_number() == Some(160.0) && height.as_number() == Some(160.0)),
+        "the scene picture is not the old 160x160 placeholder"
+    );
+
+    // The drawn picture commits one real sprite over the decoded dimensions.
+    let draw = Rc::new(RefCell::new(draw::DrawState::new([640, 480])));
+    let _scope = draw::lend(Rc::clone(&draw));
+    let mut host = TitleHost::default().with_image_upload();
+    draw.borrow_mut().begin_frame();
+    eval_js(
+        &mut ctx,
+        "var bg = __controller.getSceneBackgroundImage(0); bg.draw(0, 0);",
+    )?;
+    anyhow::ensure!(draw.borrow_mut().commit(&mut host, ClientId(1))?);
+    let sprite = host
+        .scene
+        .visuals()
+        .values()
+        .find_map(|node| match &node.visual {
+            Visual::Sprite(sprite) => Some(sprite),
+            _ => None,
+        })
+        .ok_or_else(|| anyhow::anyhow!("the background draw committed no sprite"))?;
+    anyhow::ensure!(
+        sprite.bounds.width == expected_surface.width
+            && sprite.bounds.height == expected_surface.height,
+        "the committed sprite covers {}x{}, expected {}x{}",
+        sprite.bounds.width,
+        sprite.bounds.height,
+        expected_surface.width,
+        expected_surface.height
+    );
+    anyhow::ensure!(
+        sprite.tint == Color([255, 255, 255, 255]),
+        "the opaque background tint is white, got {:?}",
+        sprite.tint
+    );
+    let upload = host
+        .uploads
+        .iter()
+        .find(|(_, _, _, path)| path == &sprite.asset)
+        .ok_or_else(|| anyhow::anyhow!("the sprite asset was not uploaded through the host"))?;
+    let uploaded_surface = crysirror_srpgstudio::media::decode_image(
+        &crysirror_image::DecoderRegistry::default(),
+        &upload.2,
+    )?;
+    anyhow::ensure!(
+        uploaded_surface.width == expected_surface.width
+            && uploaded_surface.height == expected_surface.height,
+        "the uploaded picture is {}x{}, expected {}x{}",
+        uploaded_surface.width,
+        uploaded_surface.height,
+        expected_surface.width,
+        expected_surface.height
+    );
+    println!(
+        "title_background={} {}x{}",
+        expected.name, expected_surface.width, expected_surface.height
+    );
+    picture::install(None);
+    script_js::install_scene_backgrounds(None);
+    Ok(())
+}
+
+#[test]
+fn srpg_ui_menu_cursor_and_windows_resolve_real_pictures() -> anyhow::Result<()> {
+    let Some(dir) =
+        retail_dir_or_skip("srpg_ui_menu_cursor_and_windows_resolve_real_pictures")
+    else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    let (section, header, schedule) = install_retail_picture_library(&dir)?;
+    let ui = decode_project_ui(&section)?;
+    let runtime = std::fs::read(dir.join("runtime.rts"))?;
+    let pool = srts::parse(&runtime)?;
+
+    // `menu_selectCursor`: selector 1 group 10 index 0 -> pool set C slot 10
+    // record 0 (`手型光标`), with the decoded dimensions.
+    let cursor_record = ui
+        .ui_record("menu_selectCursor")
+        .ok_or_else(|| anyhow::anyhow!("the retail UI table carries no menu_selectCursor"))?;
+    anyhow::ensure!(
+        cursor_record.graphics_selector() == 1 && cursor_record.group == 10,
+        "menu_selectCursor addresses selector 1 group 10: {cursor_record:?}"
+    );
+    let cursor = picture::resolve_ui_record(cursor_record)?
+        .ok_or_else(|| anyhow::anyhow!("menu_selectCursor resolved to null"))?;
+    let slot = pool
+        .pools()
+        .iter()
+        .find(|entry| entry.set == PoolSet::C && entry.slot == 10)
+        .ok_or_else(|| anyhow::anyhow!("the runtime pool carries no set C slot 10"))?;
+    let cursor_records =
+        &pool.records()[slot.records.start as usize..slot.records.end as usize];
+    let expected_cursor = &cursor_records[0];
+    let cursor_surface = crysirror_image::decode_standard(
+        pool.open_resource(&expected_cursor.parts[0])?,
+    )?;
+    anyhow::ensure!(
+        cursor.name == expected_cursor.name && cursor.name == "手型光标",
+        "menu_selectCursor names the pool C slot 10 record 0: {:?}",
+        cursor.name
+    );
+    anyhow::ensure!(
+        (cursor.width, cursor.height) == (cursor_surface.width, cursor_surface.height),
+        "menu_selectCursor reports {}x{}, the decoded resource is {}x{}",
+        cursor.width,
+        cursor.height,
+        cursor_surface.width,
+        cursor_surface.height
+    );
+    anyhow::ensure!(
+        !(cursor.width == 160 && cursor.height == 160),
+        "menu_selectCursor is not the old 160x160 placeholder"
+    );
+
+    // `gamelogo_frame`: selector 2 is the native resolver's null branch.
+    let logo = ui
+        .ui_record("gamelogo_frame")
+        .ok_or_else(|| anyhow::anyhow!("the retail UI table carries no gamelogo_frame"))?;
+    anyhow::ensure!(logo.graphics_selector() == 2, "gamelogo_frame is selector 2");
+    anyhow::ensure!(
+        picture::resolve_ui_record(logo)?.is_none(),
+        "gamelogo_frame answers null"
+    );
+
+    // `default_window.getUIImage()`: selector 0 group 0 index 0 -> data.dts
+    // bulk group 15 record 0.
+    let text_record = ui
+        .text_ui_record("default_window")
+        .ok_or_else(|| anyhow::anyhow!("the retail text-UI table carries no default_window"))?;
+    let window_picture = picture::resolve_text_ui_record(text_record)?
+        .ok_or_else(|| anyhow::anyhow!("default_window.getUIImage resolved to null"))?;
+    let mut file = File::open(dir.join("data.dts"))?;
+    let group = read_group(&mut file, header.groups[15], header.groups[16])?;
+    let record = group
+        .records
+        .iter()
+        .find(|record| record.index == 0)
+        .ok_or_else(|| anyhow::anyhow!("data.dts bulk group 15 carries no record 0"))?;
+    let parts = read_group_parts(&mut file, record, Some(&schedule))?;
+    let window_surface = crysirror_image::decode_standard(&parts[0])?;
+    anyhow::ensure!(
+        window_picture.name == record.name && window_picture.name == "青ウインドウ改",
+        "default_window names the data group 15 record 0: {:?}",
+        window_picture.name
+    );
+    anyhow::ensure!(
+        (window_picture.width, window_picture.height)
+            == (window_surface.width, window_surface.height),
+        "default_window reports {}x{}, the decoded resource is {}x{}",
+        window_picture.width,
+        window_picture.height,
+        window_surface.width,
+        window_surface.height
+    );
+    anyhow::ensure!(
+        !(window_picture.width == 160 && window_picture.height == 160),
+        "default_window is not the old 160x160 placeholder"
+    );
+
+    let mut ctx = boa_engine::Context::default();
+    let text_object = draw::text_ui_object(text_record, Some(window_picture.as_ref()), &mut ctx)?;
+    set_js(&mut ctx, "__textui", text_object)?;
+    let name = eval_js(&mut ctx, "__textui.getUIImage().getName()")?;
+    anyhow::ensure!(
+        name.as_string().map(|s| s.to_std_string_escaped()) == Some(record.name.clone()),
+        "getUIImage().getName() names {:?}, got {name:?}",
+        record.name
+    );
+    let width = eval_js(&mut ctx, "__textui.getUIImage().getWidth()")?;
+    anyhow::ensure!(
+        width.as_number() == Some(f64::from(window_surface.width)),
+        "getUIImage().getWidth() is {}, expected {}",
+        width.as_number().unwrap_or_default(),
+        window_surface.width
+    );
+
+    // The default message layout's window/wait/page-cursor members carry the
+    // same real default-window picture, not a fabricated 160x160 placeholder.
+    let layout = script_js::default_message_layout(2, Some(&ui), &mut ctx)?;
+    set_js(&mut ctx, "__layout", layout)?;
+    for member in ["getWindowUI", "getWaitIcon", "getPageCursorUI"] {
+        let answer = eval_js(
+            &mut ctx,
+            &format!("__layout.{member}().getName()"),
+        )?;
+        anyhow::ensure!(
+            answer.as_string().map(|s| s.to_std_string_escaped()) == Some(record.name.clone()),
+            "{member} names {:?}, got {answer:?}",
+            record.name
+        );
+    }
+
+    // `eventmessage_title`: selector 1 group 2 index 3 -> pool C slot 2 record 3.
+    let event_title = ui
+        .text_ui_record("eventmessage_title")
+        .ok_or_else(|| anyhow::anyhow!("the retail text-UI table carries no eventmessage_title"))?;
+    let event_picture = picture::resolve_text_ui_record(event_title)?
+        .ok_or_else(|| anyhow::anyhow!("eventmessage_title.getUIImage resolved to null"))?;
+    let slot = pool
+        .pools()
+        .iter()
+        .find(|entry| entry.set == PoolSet::C && entry.slot == 2)
+        .ok_or_else(|| anyhow::anyhow!("the runtime pool carries no set C slot 2"))?;
+    let event_records = &pool.records()[slot.records.start as usize..slot.records.end as usize];
+    anyhow::ensure!(
+        event_picture.name == event_records[3].name,
+        "eventmessage_title names pool C slot 2 record 3 {:?}, got {:?}",
+        event_records[3].name,
+        event_picture.name
+    );
+    println!(
+        "menu_cursor={} {}x{}; default_window={} {}x{}; event_title={}",
+        cursor.name,
+        cursor.width,
+        cursor.height,
+        window_picture.name,
+        window_picture.width,
+        window_picture.height,
+        event_picture.name
+    );
+    picture::install(None);
     Ok(())
 }

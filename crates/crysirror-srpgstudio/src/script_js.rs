@@ -2963,8 +2963,9 @@ pub fn meta_session(ctx: &mut Context) -> Result<JsValue> {
 /// array is the visible `#cmd:0` set and its `CommandCursor` index is what the
 /// direction keys move and `InputControl.isSelectAction` selects. The native
 /// player sees the index only through `BaseScrollbar.drawScrollbar`'s cursor,
-/// whose picture is `root.queryUI('menu_selectCursor')`; a copy without the
-/// class-`0x12E` graphics store answers null there and the cursor draws nothing
+/// whose picture is `root.queryUI('menu_selectCursor')`; the retail copy
+/// resolves it to `runtime.rts` pool set C slot 10 record 0 (`手型光标`) and
+/// the cursor draws through the picture provider
 /// (`utility\utility-cursor.js` `CommandCursor.drawCursor` returns on null).
 /// Publishing the script's own state therefore gives a host the one honest
 /// channel the copy carries for judging which item a key moved to.
@@ -6570,10 +6571,13 @@ pub fn reset_game_session_scalars() {
     crate::save::reset();
 }
 
-/// Re-seed [`SESSION_SCALARS`] and host-level terrain tables for a new host.
+/// Re-seed [`SESSION_SCALARS`], host-level terrain tables and the picture
+/// provider for a new host.
 pub fn reset_session_scalars() {
     reset_game_session_scalars();
     install_terrain(None);
+    install_scene_backgrounds(None);
+    crate::picture::install(None);
 }
 
 thread_local! {
@@ -6599,6 +6603,29 @@ fn installed_terrain() -> Option<crate::terrain::Terrain> {
 /// The installed terrain structures for the adapter's diagnostics.
 pub fn installed_terrain_snapshot() -> Option<crate::terrain::Terrain> {
     installed_terrain()
+}
+
+thread_local! {
+    /// The project scene background table (`titleback`/`gameoverback`/
+    /// `endingback`) decoded once per host. Absent until the adapter installs
+    /// it; `getSceneBackgroundImage` then answers the native null branch.
+    static INSTALLED_SCENE_BACKGROUNDS: RefCell<Option<crate::project::SceneBackgrounds>> =
+        const { RefCell::new(None) };
+}
+
+/// Install the decoded project scene background table for
+/// [`scene_controller`]'s `getSceneBackgroundImage`.
+pub fn install_scene_backgrounds(table: Option<crate::project::SceneBackgrounds>) {
+    INSTALLED_SCENE_BACKGROUNDS.with(|slot| *slot.borrow_mut() = table);
+}
+
+fn installed_scene_backgrounds() -> Option<crate::project::SceneBackgrounds> {
+    INSTALLED_SCENE_BACKGROUNDS.with(|slot| slot.borrow().clone())
+}
+
+/// The installed scene background table for the adapter's diagnostics.
+pub fn installed_scene_backgrounds_snapshot() -> Option<crate::project::SceneBackgrounds> {
+    installed_scene_backgrounds()
 }
 
 thread_local! {
@@ -6639,6 +6666,24 @@ fn map_state(index: usize) -> bool {
     SESSION_MAP_STATE.with(|slot| slot.get()[index])
 }
 
+/// Enable or clear one native map-state word from the engine side.
+///
+/// The JavaScript `setMapState` calls in the stock battle scripts pass a
+/// JavaScript boolean (`isEnabled`), while the native bridge receives the
+/// script engine's VARIANT_BOOL (`true == -1`). The fresh session block is
+/// zeroed by the constructor (`0x491E0F`), and the map-install path in this
+/// port (which has no C++ map-open routine) turns the map/unit draw words on
+/// when a map record is installed, matching the native state before battles.
+pub fn set_session_map_state(index: usize, enabled: bool) {
+    if index < MAP_STATE_WORDS {
+        SESSION_MAP_STATE.with(|slot| {
+            let mut words = slot.get();
+            words[index] = enabled;
+            slot.set(words);
+        });
+    }
+}
+
 /// `session.setMapState(index, value)`: `0x43E000` stores `value == -1` into
 /// `[session + 4*index + 0x268]`; an index above `8` is ignored
 /// (`0x43E006`/`0x43E009`). The compare is on the 16-bit word
@@ -6650,14 +6695,14 @@ fn session_set_map_state(
     ctx: &mut Context,
 ) -> JsResult<JsValue> {
     let index = js_int_arg(args, 0, "game session.setMapState", ctx)?;
-    let value = js_int_arg(args, 1, "game session.setMapState", ctx)?;
+    let raw = args.get(1).cloned().unwrap_or_default();
+    let flag = if let Some(boolean) = raw.as_boolean() {
+        boolean
+    } else {
+        (js_int_arg(args, 1, "game session.setMapState", ctx)? as i16) == -1
+    };
     if (0..MAP_STATE_WORDS as i32).contains(&index) {
-        let flag = (value as i16) == -1;
-        SESSION_MAP_STATE.with(|slot| {
-            let mut words = slot.get();
-            words[index as usize] = flag;
-            slot.set(words);
-        });
+        set_session_map_state(index as usize, flag);
     }
     Ok(JsValue::undefined())
 }
@@ -7465,9 +7510,9 @@ pub struct NewGameStart {
 /// is 0, so the handler prepares the start map before it pushes scene 3
 /// (BATTLESETUP), and that map table is not decoded
 /// (`SATD-srpgstudio-scene-table`). The other session entry points fail by name
-/// and `getSceneBackgroundImage` answers null (the project scene table is not
-/// decoded). `base_scene` is the base scene record's type, the gate the native
-/// handler reads.
+/// and `getSceneBackgroundImage` answers the resolved scene-table picture for
+/// scenes 0/1/2 (pool set A slot 11 records 0/1/2). `base_scene` is the base
+/// scene record's type, the gate the native handler reads.
 pub fn scene_controller(
     base_scene: i32,
     start: NewGameStart,
@@ -7607,10 +7652,38 @@ pub fn scene_controller(
     Ok(object.into())
 }
 
-/// The background image of one scene type; the scene table is not decoded, so
-/// the stock null branch applies (nothing to scroll).
-fn scene_background_image(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::null())
+/// The background image of one scene type.
+///
+/// The project scene table's `titleback`/`gameoverback`/`endingback` records
+/// carry ids 0/1/2 (`SceneType.TITLE/GAMEOVER/ENDING`) and group 11, the
+/// `runtime.rts` pool set A slot whose records 0/1/2 are `风景`/`游戏终结`/`片尾`.
+/// The answer is the real resolved `Picture`; an unknown scene type or an
+/// uninstalled table keeps the native null branch (nothing to scroll).
+fn scene_background_image(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let scene_type = js_int_arg(args, 0, "SceneController.getSceneBackgroundImage", ctx)?;
+    if scene_type < 0 {
+        return Ok(JsValue::null());
+    }
+    let Some(table) = installed_scene_backgrounds() else {
+        return Ok(JsValue::null());
+    };
+    let Some(record) = table.record_for_scene(scene_type as u32) else {
+        return Ok(JsValue::null());
+    };
+    let picture = crate::picture::resolve_scene_background(scene_type as u32, record)
+        .map_err(|error| {
+            js_err(format!(
+                "srpgstudio: SceneController.getSceneBackgroundImage: {error:#}"
+            ))
+        })?;
+    match picture {
+        Some(picture) => crate::draw::resolved_picture_object(ctx, &picture).map_err(|error| {
+            js_err(format!(
+                "srpgstudio: SceneController.getSceneBackgroundImage: {error:#}"
+            ))
+        }),
+        None => Ok(JsValue::null()),
+    }
 }
 
 /// `SceneController.initializeMetaSession(difficulty)` (member 0).
@@ -8115,10 +8188,16 @@ pub fn take_generator_background_request() -> Option<i32> {
 
 /// `root.getDefaultMessageLayout(type)`: build the `IMessageLayout` object
 /// (`0 = Top`, `1 = Center`, `2 = Bottom`, `3 = Terop`, `4 = Still`).
+///
+/// The layout's `getTextUI` is the decoded text-UI record
+/// (`default_window` / `window_text` / the first keyed record) and its
+/// `getWindowUI`/`getWaitIcon`/`getPageCursorUI` answer the real picture that
+/// record's `(image >> 16, option, image & 0xFFFF, image_group)` resolves to
+/// through the installed picture provider; an unresolved record answers null
+/// instead of the old fabricated 160x160 placeholder.
 pub fn default_message_layout(
     layout_type: i32,
     ui: Option<&crate::project::ProjectUi>,
-    graphics: Option<&crate::project::ProjectGraphics>,
     ctx: &mut Context,
 ) -> Result<JsValue> {
     anyhow::ensure!(
@@ -8178,11 +8257,12 @@ pub fn default_message_layout(
             .or_else(|| u.text_ui_record("window_text"))
             .or_else(|| u.text_ui.iter().find(|r| !r.key.is_empty()))
     });
+    let text_picture = match text_record {
+        Some(record) => crate::picture::resolve_text_ui_record(record)?,
+        None => None,
+    };
     let text_ui_val = if let Some(record) = text_record {
-        let picture = graphics.and_then(|g| {
-            g.record(record.image >> 16, record.option, record.image & 0xFFFF)
-        });
-        crate::draw::text_ui_object(record, picture, ctx)?
+        crate::draw::text_ui_object(record, text_picture.as_deref(), ctx)?
     } else {
         let fallback = crate::project::TextUiRecord {
             id: 0,
@@ -8197,19 +8277,10 @@ pub fn default_message_layout(
         crate::draw::text_ui_object(&fallback, None, ctx)?
     };
     constant_method(&object, interface, "getTextUI", text_ui_val, ctx)?;
-    let window_record = crate::project::GraphicsRecord {
-        id: 0,
-        kind: 0,
-        name: ui
-            .and_then(|u| {
-                u.ui_record("message_window")
-                    .or_else(|| u.ui_record("text_window"))
-                    .map(|r| r.key.clone())
-            })
-            .unwrap_or_else(|| "message_window".to_string()),
-        category: 0,
+    let window_pic = match &text_picture {
+        Some(picture) => crate::draw::resolved_picture_object(ctx, picture)?,
+        None => JsValue::null(),
     };
-    let window_pic = crate::draw::graphics_picture(ctx, &window_record)?;
     constant_method(&object, interface, "getWindowUI", window_pic.clone(), ctx)?;
     constant_method(&object, interface, "getFacePos", JsValue::from(0.0), ctx)?;
     constant_method(
@@ -8469,7 +8540,7 @@ pub fn backlog_command_object(
         JsValue::from(f64::from(entry.color)),
         ctx,
     )?;
-    let layout = default_message_layout(2, ui, None, ctx)?;
+    let layout = default_message_layout(2, ui, ctx)?;
     constant_method(&object, interface, "getMessageLayout", layout, ctx)?;
     let empty = create_empty_handle(ctx)?;
     constant_method(&object, interface, "getFaceResourceHandle", empty.clone(), ctx)?;

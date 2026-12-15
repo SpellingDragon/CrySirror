@@ -288,9 +288,11 @@ struct Session {
     /// resolve from, or the reason the tables could not be decoded; `None`
     /// until the data section is read.
     project_ui: Option<std::result::Result<ProjectUi, String>>,
-    /// The project graphics lists (`project+0x520`/`+0x55C`, class `0x12E`)
-    /// `root.queryUI` searches, or the reason they could not be decoded;
-    /// `None` until the data section is read.
+    /// The legacy project graphics lists (`project+0x520`/`+0x55C`, class
+    /// `0x12E`) decode kept for compatibility; `root.queryUI` resolves real
+    /// pictures through the picture provider (selector 0 = `data.dts` bulk
+    /// group 15 + group, selector 1 = `runtime.rts` pool set C slot group,
+    /// selector 2 = null), not through this empty retail array.
     project_graphics: Option<std::result::Result<ProjectGraphics, String>>,
     /// The project map list `BaseData.getMapList` answers from (project `+0xA0`,
     /// class `0x190`), or the reason its walk stopped; `None` until the data
@@ -518,20 +520,6 @@ impl Session {
             Some(Ok(ui)) => Ok(ui),
             Some(Err(reason)) => {
                 bail!("srpgstudio: the project UI tables are not decoded: {reason}")
-            }
-        }
-    }
-
-    /// The project graphics lists `root.queryUI` searches.
-    fn project_graphics(&self) -> Result<&ProjectGraphics> {
-        match &self.project_graphics {
-            None => bail!(
-                "srpgstudio: the project graphics lists are not decoded yet (the data section \
-                 is not read)"
-            ),
-            Some(Ok(graphics)) => Ok(graphics),
-            Some(Err(reason)) => {
-                bail!("srpgstudio: the project graphics lists are not decoded: {reason}")
             }
         }
     }
@@ -774,20 +762,23 @@ impl SrpgVm {
         }
         // The project graphics lists `root.queryUI` addresses (class 0x12E).
         // The native constructor builds fifteen empty lists per selector and
-        // the section carries the selector-0 records only; a copy without the
-        // run therefore answers null from `0x48E740`, not an error.
+        // the retail section carries no complete fifteen-list run; the UI
+        // pictures resolve through the real picture provider instead: selector
+        // 0 addresses `data.dts` bulk group 15 + group, selector 1 addresses
+        // `runtime.rts` pool set C slot group, selector 2 answers null.
         let project_graphics = match crate::project::decode_project_graphics(&section) {
             Ok(graphics) => {
                 match graphics.structure_offset {
                     Some(offset) => log::info!(
-                        "srpgstudio: project graphics lists at {offset:#x} ({} record(s)); \
-                         the selector-1 array is constructor-empty",
+                        "srpgstudio: project graphics lists at {offset:#x} ({} record(s)); UI \
+                         pictures resolve through the picture provider (data.dts bulk group \
+                         15+group / runtime.rts pool set C slot group)",
                         graphics.records()
                     ),
                     None => log::info!(
-                        "srpgstudio: the data section stores no project graphics-list run; \
-                         both selector arrays are empty as the native constructor (0x45E140) \
-                         builds them"
+                        "srpgstudio: the data section stores no project graphics-list run; UI \
+                         pictures resolve through the picture provider (data.dts bulk group \
+                         15+group / runtime.rts pool set C slot group, selector 2 null)"
                     ),
                 }
                 Ok(graphics)
@@ -798,6 +789,25 @@ impl SrpgVm {
             }
         };
         self.session.borrow_mut().project_graphics = Some(project_graphics);
+        // The project scene background table (`titleback`/`gameoverback`/
+        // `endingback`) `SceneController.getSceneBackgroundImage` reads. A copy
+        // without the table keeps the native null branch.
+        let scene_backgrounds = match crate::project::decode_scene_backgrounds(&section) {
+            Ok(table) => {
+                log::info!(
+                    "srpgstudio: scene background table at {:#x}: {} record(s), background keys \
+                     titleback/gameoverback/endingback present",
+                    table.structure_offset,
+                    table.records.len()
+                );
+                Some(table)
+            }
+            Err(error) => {
+                log::warn!("srpgstudio: the scene background table is not decoded: {error:#}");
+                None
+            }
+        };
+        crate::script_js::install_scene_backgrounds(scene_backgrounds);
         // The project map list (`project+0xA0`, class 0x190) the start-map
         // install reads through `0x45A730`. The list starts at the section's own
         // hand-off cursor; the record walk stops at the class-0 placement
@@ -961,9 +971,21 @@ impl SrpgVm {
         self.draw
             .borrow_mut()
             .set_map_chip_size(crate::map_chip::DEFAULT_CHIP_SIZE);
+        // The real picture provider: selector 0 resolves data.dts bulk groups
+        // 15..=29 (lazy, per record read + per-part decrypt), selector 1 and
+        // scene backgrounds resolve the runtime.rts pool sets C/A.
+        let mut pictures = crate::picture::PictureLibrary::new();
+        pictures.install_data(
+            path.clone(),
+            header.clone(),
+            crate::crypto::derive_record_schedule(&material),
+        );
         match std::fs::read(self.config.game_dir.join("runtime.rts")) {
             Ok(bytes) => {
                 let bytes: Arc<[u8]> = Arc::from(bytes);
+                if let Err(error) = pictures.install_runtime(Arc::clone(&bytes)) {
+                    log::warn!("srpgstudio: the runtime picture pools are not indexed: {error:#}");
+                }
                 match crate::map_chip::decode(&bytes) {
                     Ok(sheets) => {
                         log::info!(
@@ -984,12 +1006,13 @@ impl SrpgVm {
             }
             Err(error) => {
                 log::warn!(
-                    "srpgstudio: runtime.rts is not readable, so the map chip sheets and the \
-                     sound pool are not decoded: {error}"
+                    "srpgstudio: runtime.rts is not readable, so the map chip sheets, the \
+                     runtime picture pools and the sound pool are not decoded: {error}"
                 );
                 self.draw.borrow_mut().install_chip_sheets(None);
             }
         }
+        crate::picture::install(Some(pictures));
         // The unit char-chip sheets `drawUnitSet` draws (`0x404190` →
         // `0x405FA0`): the project's original char-chip block, bulk group 0 of
         // this container's group table (`crate::unit_chip`). The map cell size
@@ -1211,6 +1234,8 @@ impl SrpgVm {
                 record.name
             );
             self.session.borrow_mut().installed_map = Some(record);
+            crate::script_js::set_session_map_state(0, true);
+            crate::script_js::set_session_map_state(1, true);
         }
         // The restored record replaces the running event machine and the
         // opening-event registry; the native reader rebuilds its lists.
@@ -1615,6 +1640,8 @@ impl SrpgVm {
             session.installed_map = Some(record);
             scene::change_scene(&mut session.scenes, scene::BATTLE_SETUP_SCENE);
         }
+        crate::script_js::set_session_map_state(0, true);
+        crate::script_js::set_session_map_state(1, true);
         // `0x418A50` copies the six tail event lists into the map object
         // `0x418D80`, which seeds each element's executed mark with `FREE`
         // (`+0xC = 0`); the port's copy of that registry restarts with the
@@ -1860,12 +1887,13 @@ impl VmAdapter for SrpgVm {
 
     /// Publish the running title's scrollbar state ([`TitleMenu`]).
     ///
-    /// The stock `TitleScene` owns the selection index; the draw path marks it
-    /// only through `root.queryUI('menu_selectCursor')`, which this copy's
-    /// section leaves null (no class-`0x12E` graphics run), so the index is not
-    /// on screen. The snapshot is read only while the scene stack's top is the
-    /// title and cleared once the scene changes, so no consumer reads a stale
-    /// menu as current.
+    /// The stock `TitleScene` owns the selection index; `root.queryUI(
+    /// 'menu_selectCursor')` now resolves the real pool C slot 10 record 0
+    /// `手型光标` and draws it through the picture provider, while the
+    /// snapshot remains the published index/name state for diagnostics. The
+    /// snapshot is read only while the scene stack's top is the title and
+    /// cleared once the scene changes, so no consumer reads a stale menu as
+    /// current.
 
     fn snapshot(&self) -> crysirror_core::Result<Vec<u8>> {
         Err(Error::Unsupported("SRPG Studio session snapshot"))
@@ -1983,9 +2011,9 @@ impl VmAdapter for SrpgVm {
             // answered `VmYield::Halted` since it was set.
             "end_game": self.session.borrow().end_game,
             // The running title's scrollbar state (only while scene 0 is on
-            // top): the visible command names and the selected index. The
-            // copy carries no `menu_selectCursor` graphics record, so this is
-            // the channel that shows which item a key moved to.
+            // top): the visible command names and the selected index. The real
+            // `menu_selectCursor` picture also draws through the provider;
+            // this snapshot keeps the honest index/name state readable.
             "title_menu": self
                 .session
                 .borrow()
@@ -2238,10 +2266,10 @@ impl RootSurface {
     /// the map list is project `+0xA0`, a class-`0x190` `loadDataList` whose
     /// record grammar is decoded (`0x47FA80`), but the project block is the
     /// `0x45CE5A` framing walk's record and that walk is not decoded, so the
-    /// list is not addressed and the record table is not decoded. The project scene table is not
-    /// decoded either, so the background answer is null — the stock
-    /// `ScrollBackground` null branch draws nothing, and the title's own panel
-    /// visuals still commit. The remaining session entry points fail by name
+    /// list is not addressed and the record table is not decoded. The project
+    /// scene table decoded in `read_data` gives `getSceneBackgroundImage` the
+    /// real pool set A slot 11 records 0/1/2 (`风景`/`游戏终结`/`片尾`) for
+    /// scenes 0/1/2. The remaining session entry points fail by name
     /// (SATD-srpgstudio-scene-table).
     fn scene_controller(&self, ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("getSceneController")
@@ -2454,7 +2482,7 @@ impl RootSurface {
         crate::script_js::create_resource_handle(is_runtime, id, color_index, x_src, y_src, ctx)
     }
 
-    /// `root.queryUI(key)`: the project UI record's picture, or null.
+    /// `root.queryUI(key)`: the project UI record's real picture, or null.
     ///
     /// The handler `0x4272D0` resolves the key through `0x427140` over the
     /// project UI table (`project+0x450`, class `0x2BF`) and hands the record's
@@ -2463,15 +2491,11 @@ impl RootSurface {
     /// other than 0 and 1, which is the branch `gamelogo_frame`'s record takes
     /// (`0x00020000`: selector 2); the port follows the same branch.
     ///
-    /// A selector of 0 or 1 searches the class-`0x12E` lists at
-    /// `project+0x520`/`+0x55C` by the record's group and index. The native
-    /// project constructor (`0x45E140`) builds fifteen lists per selector; the
-    /// section loader fills the selector-0 lists only, and the selector-1 array
-    /// has no writer at all, so a selector-1 record such as
-    /// `menu_selectCursor` resolves to no record and answers null, exactly as
-    /// `0x48E740`'s search does. A resolved record builds the picture object
-    /// the port can name; its measure and draw members fail by name until the
-    /// runtime pool division is measured (`SATD-srpgstudio-project-graphics`).
+    /// Selector 0 resolves `data.dts` bulk group `15 + group` record
+    /// `graphics & 0xFFFF`; selector 1 resolves `runtime.rts` pool set C slot
+    /// `group` at that record index; the picture division is `image >> 16`.
+    /// A missing record answers null; a malformed division or payload fails by
+    /// name through the installed picture provider.
     fn query_ui(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("queryUI")
             .context("srpgstudio: queryUI is not in ROOT_MEMBERS")?;
@@ -2494,17 +2518,12 @@ impl RootSurface {
         let Some(record) = ui.ui_record(&key) else {
             return Ok(JsValue::null());
         };
-        match record.graphics_selector() {
-            selector @ 0..=1 => {
-                let graphics = session.project_graphics()?;
-                let Some(picture) =
-                    graphics.record(selector, record.group, record.graphics_index())
-                else {
-                    return Ok(JsValue::null());
-                };
-                draw::graphics_picture(ctx, picture)
-            }
-            _ => Ok(JsValue::null()),
+        if record.graphics_selector() > 1 {
+            return Ok(JsValue::null());
+        }
+        match crate::picture::resolve_ui_record(record)? {
+            Some(picture) => draw::resolved_picture_object(ctx, &picture),
+            None => Ok(JsValue::null()),
         }
     }
 
@@ -2514,8 +2533,10 @@ impl RootSurface {
     /// project text-UI table (`project+0x454`, class `0x2C0`) and answers the
     /// interface at record `+0x2C` (type library `IScriptInteropTextUI`). The
     /// port decodes the record and builds a fresh object: `getColor` answers
-    /// the loader-swapped record colour; `getFont` and `getUIImage` fail by
-    /// name until their record fields and the graphics lists are established.
+    /// the loader-swapped record colour; `getFont` answers the documented
+    /// default face; `getUIImage` resolves `(image >> 16, option,
+    /// image & 0xFFFF, image_group)` through the installed picture provider
+    /// and answers the real `Picture`, or null for selector 2/missing records.
     fn query_text_ui(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
         let row = host_api::root_member("queryTextUI")
             .context("srpgstudio: queryTextUI is not in ROOT_MEMBERS")?;
@@ -2538,14 +2559,8 @@ impl RootSurface {
         let Some(record) = ui.text_ui_record(&key) else {
             return Ok(JsValue::null());
         };
-        let picture = session
-            .project_graphics
-            .as_ref()
-            .and_then(|res| res.as_ref().ok())
-            .and_then(|graphics| {
-                graphics.record(record.image >> 16, record.option, record.image & 0xFFFF)
-            });
-        draw::text_ui_object(record, picture, ctx)
+        let picture = crate::picture::resolve_text_ui_record(record)?;
+        draw::text_ui_object(record, picture.as_deref(), ctx)
     }
 
     /// `root.getBaseData()`: the base-data object.
@@ -2802,11 +2817,7 @@ impl RootSurface {
         let layout_type = Self::js_i32_arg(args, 0, ctx);
         let session = self.session.borrow();
         let ui = session.project_ui.as_ref().and_then(|res| res.as_ref().ok());
-        let graphics = session
-            .project_graphics
-            .as_ref()
-            .and_then(|res| res.as_ref().ok());
-        crate::script_js::default_message_layout(layout_type, ui, graphics, ctx)
+        crate::script_js::default_message_layout(layout_type, ui, ctx)
     }
 
     fn event_generator(&self, args: &[JsValue], ctx: &mut ScriptContext) -> Result<JsValue> {
@@ -3532,6 +3543,7 @@ mod tests {
                 .is_err()
         );
 
+        let _picture_fixture = install_title_skin_picture()?;
         session.borrow_mut().project_ui = Some(Ok(ProjectUi {
             ui_offset: 0,
             ui: vec![crate::project::UiRecord {
@@ -3562,20 +3574,8 @@ mod tests {
             scope.eval_code("root.queryGraphicsHandle('cursor').getHandleType()")?.as_number(),
             Some(1.0)
         );
-        assert!(scope.eval_code("root.queryTextUI('title_cmd').getUIImage()")?.is_null());
-
-        let mut type0 = vec![Vec::new(); crate::project::GRAPHICS_LISTS];
-        type0[2].push(crate::project::GraphicsRecord {
-            id: 5,
-            kind: 0,
-            name: "title_skin".to_string(),
-            category: 2,
-        });
-        session.borrow_mut().project_graphics = Some(Ok(ProjectGraphics {
-            structure_offset: Some(0),
-            type0,
-            type1: vec![Vec::new(); crate::project::GRAPHICS_LISTS],
-        }));
+        // The text-UI image resolves through the installed picture provider:
+        // selector 0 group 2 is data.dts bulk group 17, record 5 here.
         assert_eq!(
             scope
                 .eval_code("root.queryTextUI('title_cmd').getUIImage().getName()")?
@@ -3583,8 +3583,81 @@ mod tests {
                 .map(|s| s.to_std_string_escaped()),
             Some("title_skin".to_string())
         );
+        assert_eq!(
+            scope.eval_code("root.queryTextUI('title_cmd').getUIImage().getWidth()")?.as_number(),
+            Some(32.0)
+        );
+        assert_eq!(
+            scope.eval_code("root.queryTextUI('title_cmd').getUIImage().getHeight()")?.as_number(),
+            Some(32.0)
+        );
         scope.eval_code("root.queryTextUI('title_cmd').getUIImage().drawParts(0, 0, 0, 0, 32, 32)")?;
+        crate::picture::install(None);
         Ok(())
+    }
+
+    /// A minimal `data.dts` with one bulk group 17 record (index 5,
+    /// `title_skin`, a 32x32 PNG) so the unit test's text-UI record resolves a
+    /// real picture through the installed provider.
+    fn install_title_skin_picture() -> anyhow::Result<std::path::PathBuf> {
+        use crate::archive::sdts::{
+            DATA_BASE, GROUP_TABLE_LEN, GROUP_TABLE_OFFSET, HEADER_LEN, MAGIC, NAME_LENGTH_OFFSET,
+            VERSION,
+        };
+        let surface = crysirror_image::ImageSurface {
+            width: 32,
+            height: 32,
+            rgba: vec![0x40; 32 * 32 * 4],
+        };
+        let png = crysirror_image::encode_png(&surface)?;
+        let material = [0x5Au8; 16];
+        let schedule = crate::crypto::derive_record_schedule(&material);
+        let stored = crate::crypto::decrypt_record(&schedule, &png)?;
+        let mut name: Vec<u8> = "title_skin"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        name.extend_from_slice(&[0, 0]);
+        let mut record = (name.len() as u32).to_le_bytes().to_vec();
+        record.extend_from_slice(&name);
+        record.extend_from_slice(&5u32.to_le_bytes());
+        record.extend_from_slice(&0u32.to_le_bytes());
+        record.extend_from_slice(&1u32.to_le_bytes());
+        record.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        record.extend_from_slice(&stored);
+        let mut group = 1u32.to_le_bytes().to_vec();
+        group.extend_from_slice(&8u32.to_le_bytes());
+        group.extend_from_slice(&record);
+        let group_at = HEADER_LEN;
+        let end = group_at + group.len() as u64;
+        let mut bytes = vec![0u8; HEADER_LEN as usize];
+        bytes[0..4].copy_from_slice(&MAGIC);
+        bytes[4..8].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[0x08..0x0C].copy_from_slice(&0x524u32.to_le_bytes());
+        bytes[0x14..0x18].copy_from_slice(&((end - DATA_BASE) as u32).to_le_bytes());
+        for index in 0..GROUP_TABLE_LEN {
+            let start = if index <= 17 { group_at } else { end };
+            let at = GROUP_TABLE_OFFSET as usize + index * 4;
+            bytes[at..at + 4].copy_from_slice(&((start - DATA_BASE) as u32).to_le_bytes());
+        }
+        let header_name: Vec<u8> = "genndai32W\0"
+            .encode_utf16()
+            .flat_map(|unit| unit.to_le_bytes())
+            .collect();
+        bytes[NAME_LENGTH_OFFSET as usize..NAME_LENGTH_OFFSET as usize + 4]
+            .copy_from_slice(&(header_name.len() as u32).to_le_bytes());
+        bytes[0xF4..0xF4 + header_name.len()].copy_from_slice(&header_name);
+        bytes.extend_from_slice(&group);
+        let dir = std::env::temp_dir().join(format!("srpg-adapter-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("data.dts");
+        std::fs::write(&path, &bytes)?;
+        let mut file = std::fs::File::open(&path)?;
+        let header = crate::archive::sdts::read_header(&mut file)?;
+        let mut library = crate::picture::PictureLibrary::new();
+        library.install_data(path.clone(), header, schedule);
+        crate::picture::install(Some(library));
+        Ok(path)
     }
 
     /// The 06.11b fixture: distinct words so an answer proves its field, plus a

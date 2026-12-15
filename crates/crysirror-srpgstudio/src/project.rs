@@ -56,7 +56,7 @@
 //! Two structurally complete segments are refused instead of silently picking
 //! one. The residual is registered as [`SATD_PROJECT_CONFIG`].
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 
 use crate::event::DataSection;
 
@@ -1087,15 +1087,16 @@ impl GraphicsRecord {
     }
 }
 
-/// The project graphics lists `root.queryUI` addresses.
+/// The legacy class-`0x12E` project graphics-list arrays.
 ///
-/// The native project constructor (`0x45E140`) creates fifteen class-`0x12E`
-/// lists for each selector: `+0x520` (selector 0) and `+0x55C` (selector 1).
-/// The section loader (`0x495250`, also the older chain at `0x45CF90`) fills
-/// the selector-0 lists when the header gate allows it; the selector-1 lists
-/// have no writer (no section loader, no store beyond the constructor's zero
-/// loop at `0x492048`), so `0x48E740` searches an empty list for every
-/// selector-1 record — including `menu_selectCursor` — and answers null.
+/// The native project constructor (`0x45E140`) creates fifteen lists per
+/// selector; the retail section stores no complete fifteen-list run, so the
+/// arrays decode empty here. The real retail picture source is the installed
+/// [`crate::picture::PictureLibrary`]: selector 0 resolves `data.dts` bulk
+/// group `15 + group`, selector 1 resolves `runtime.rts` pool set C slot
+/// `group` (including `menu_selectCursor` → `手型光标`), and selector 2
+/// answers null. This struct is kept for compatibility with the project
+/// decode and its synthetic tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectGraphics {
     /// Offset of the first list's count word, when the section stores a
@@ -1156,9 +1157,9 @@ const MAX_GRAPHICS_RECORDS: u32 = 4096;
 /// The section carries the selector-0 array as fifteen consecutive
 /// class-`0x12E` lists (`count`, then `{id, kind, name, category}` per
 /// record). A copy whose section stores no such run answers the shape the
-/// native constructor builds: fifteen empty lists per selector. The
-/// constructor creates the selector-1 lists empty and no engine writer fills
-/// them, so [`ProjectGraphics::type1`] is always empty here.
+/// native constructor builds: fifteen empty lists per selector. The retail
+/// section has no such run; `root.queryUI` resolves real pictures through
+/// [`crate::picture`] instead.
 pub fn decode_project_graphics(section: &DataSection) -> Result<ProjectGraphics> {
     let bytes = section.bytes();
     let mut at = 0;
@@ -1235,4 +1236,199 @@ fn decode_graphics_run(bytes: &[u8], start: usize) -> Option<Vec<Vec<GraphicsRec
         lists.push(records);
     }
     Some(lists)
+}
+
+/// Debt id of the project scene background table. The `getSceneBackgroundImage`
+/// handler reads this table; the rest of the scene-table entry stays open for
+/// the rest scene and map-preparation caches (`SATD-srpgstudio-scene-table`).
+pub const SATD_SCENE_BACKGROUNDS: &str = "SATD-srpgstudio-scene-table";
+
+/// One record of the project scene background table.
+///
+/// The retail table (section `0x148675c`, count 14) stores header-first
+/// records of the same four-word shape as the UI table:
+/// `{id, image, graphics, group, display text, key text}`. The first three
+/// records are `titleback` (id 0, graphics 2, group 11), `gameoverback`
+/// (id 1, graphics `0x00010001`, group 11) and `endingback`
+/// (id 2, graphics `0x00010002`, group 11); the ids match
+/// `SceneType.TITLE = 0`, `GAMEOVER = 1`, `ENDING = 2` and the group is the
+/// `runtime.rts` pool set A slot whose records 0/1/2 are `风景`/`游戏终结`/`片尾`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneBackgroundRecord {
+    pub id: u32,
+    pub image: u32,
+    pub graphics: u32,
+    pub group: u32,
+    pub display: String,
+    pub key: String,
+}
+
+/// The decoded project scene background table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneBackgrounds {
+    /// Offset of the table's count word inside the section.
+    pub structure_offset: usize,
+    /// Records in storage order.
+    pub records: Vec<SceneBackgroundRecord>,
+}
+
+impl SceneBackgrounds {
+    pub fn record(&self, key: &str) -> Option<&SceneBackgroundRecord> {
+        self.records.iter().find(|record| record.key == key)
+    }
+
+    /// The background record of one scene type (`0` TITLE, `1` GAMEOVER,
+    /// `2` ENDING). Other scene types have no background entry.
+    pub fn record_for_scene(&self, scene_type: u32) -> Option<&SceneBackgroundRecord> {
+        let key = match scene_type {
+            0 => "titleback",
+            1 => "gameoverback",
+            2 => "endingback",
+            _ => return None,
+        };
+        let record = self.record(key)?;
+        (record.id == scene_type).then_some(record)
+    }
+}
+
+/// Decode the project scene background table of `section`.
+///
+/// The section does not address the table from the header, so every two-byte
+/// offset is tried as the table's count word; a candidate is accepted only
+/// when it parses as `count` header-first `{id, image, graphics, group,
+/// display, key}` records with sequential ids, the identifiers the three
+/// scene background keys name, and the ids and keys agree with
+/// `SceneType.TITLE/GAMEOVER/ENDING`. None or several candidates fail by name.
+pub fn decode_scene_backgrounds(section: &DataSection) -> Result<SceneBackgrounds> {
+    let bytes = section.bytes();
+    let mut found: Vec<SceneBackgrounds> = Vec::new();
+    let mut at = 0usize;
+    while at + 8 <= bytes.len() {
+        let count = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
+        if (3..=64).contains(&count) {
+            if let Ok(candidate) = decode_scene_table(bytes, at, count as usize) {
+                if scene_table_has_backgrounds(&candidate) {
+                    if found
+                        .last()
+                        .is_none_or(|previous| previous.structure_offset != candidate.structure_offset)
+                    {
+                        found.push(candidate);
+                    }
+                    if found.len() > 1 {
+                        break;
+                    }
+                }
+            }
+        }
+        at += 2;
+    }
+    match found.len() {
+        1 => Ok(found.pop().expect("one candidate")),
+        0 => bail!(
+            "srpgstudio project: no complete scene background table (titleback/gameoverback/\
+             endingback) in the {}-byte data section ({SATD_SCENE_BACKGROUNDS})",
+            bytes.len()
+        ),
+        _ => {
+            let offsets: Vec<String> = found
+                .iter()
+                .map(|candidate| format!("{:#x}", candidate.structure_offset))
+                .collect();
+            bail!(
+                "srpgstudio project: {} structurally complete scene background tables at {}; \
+                 the port refuses to pick one ({SATD_SCENE_BACKGROUNDS})",
+                found.len(),
+                offsets.join(", ")
+            )
+        }
+    }
+}
+
+fn scene_table_has_backgrounds(table: &SceneBackgrounds) -> bool {
+    table.record_for_scene(0).is_some()
+        && table.record_for_scene(1).is_some()
+        && table.record_for_scene(2).is_some()
+}
+
+fn decode_scene_table(bytes: &[u8], start: usize, count: usize) -> Result<SceneBackgrounds> {
+    let mut cursor = start + 4;
+    let mut records = Vec::with_capacity(count);
+    for index in 0..count {
+        let head = bytes.get(cursor..cursor + 16).with_context(|| {
+            format!(
+                "srpgstudio project: scene table record {index} at {cursor:#x} runs past the \
+                 section's {} bytes",
+                bytes.len()
+            )
+        })?;
+        let word = |at: usize| {
+            u32::from_le_bytes(head[at..at + 4].try_into().expect("four bytes"))
+        };
+        let id = word(0);
+        let image = word(4);
+        let graphics = word(8);
+        let group = word(12);
+        cursor += 16;
+        if id != index as u32 {
+            bail!(
+                "srpgstudio project: scene table record {index} carries id {id}; the loader \
+                 stores the record index as the id"
+            );
+        }
+        if group > 15 {
+            bail!(
+                "srpgstudio project: scene table record {index} carries group {group}; the \
+                 runtime pool sets have sixteen slots"
+            );
+        }
+        let (display, next) = read_scene_text(bytes, cursor, "display name")?;
+        let (key, next2) = read_scene_text(bytes, next, "key")?;
+        let key = key.trim_end_matches('\0').to_string();
+        if !ui_key(&key) {
+            bail!("srpgstudio project: scene table record {index} key {key:?} is not an identifier");
+        }
+        if records
+            .iter()
+            .any(|record: &SceneBackgroundRecord| record.key == key)
+        {
+            bail!("srpgstudio project: scene table record {index} repeats key {key:?}");
+        }
+        records.push(SceneBackgroundRecord {
+            id,
+            image,
+            graphics,
+            group,
+            display,
+            key,
+        });
+        cursor = next2;
+    }
+    Ok(SceneBackgrounds {
+        structure_offset: start,
+        records,
+    })
+}
+
+fn read_scene_text(bytes: &[u8], at: usize, what: &str) -> Result<(String, usize)> {
+    let len = u32::from_le_bytes(
+        bytes
+            .get(at..at + 4)
+            .with_context(|| format!("srpgstudio project: scene table {what} length at {at:#x}"))?
+            .try_into()
+            .expect("four bytes"),
+    );
+    if len == 0 || len > 0x1000 || len % 2 != 0 {
+        bail!("srpgstudio project: scene table {what} at {at:#x} declares {len} bytes");
+    }
+    let start = at + 4;
+    let slice = bytes
+        .get(start..start + len as usize)
+        .with_context(|| format!("srpgstudio project: scene table {what} at {start:#x} runs past the section's {} bytes", bytes.len()))?;
+    let units: Vec<u16> = slice
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    let text = String::from_utf16(&units)
+        .map_err(|_| anyhow::anyhow!("srpgstudio project: scene table {what} at {at:#x} is not valid UTF-16LE"))?;
+    Ok((text, start + len as usize))
 }

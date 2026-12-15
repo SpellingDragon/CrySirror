@@ -155,9 +155,13 @@ and pushes the battle-setup scene (3). Both branches call `0x46EF50(scene,
 -1)`. This copy's project block reads `[0, 0, 1, 0, 0]`, so it takes the map
 branch and the member stops by name at the map record table, before any scene
 push (the native order prepares the map first). `getSceneBackgroundImage`
-answers null (the stock null branch leaves the scroll background empty)
-because the project scene table is not decoded. The tables most likely behind
-it are now recorded: `0x494460`
+now resolves the decoded scene background table (`titleback`/`gameoverback`/
+`endingback`, ids 0/1/2 = `TITLE`/`GAMEOVER`/`ENDING`, group 11) to
+`runtime.rts` pool set A slot 11 records 0/1/2 (`风景`/`游戏终结`/`片尾`) and
+answers the real `Picture`; other scene types keep the native null branch
+(`src/project.rs::decode_scene_backgrounds`, `tests/title.rs`
+`srpg_title_background_picture_resolves_from_scene_table`). The tables earlier
+recorded as candidates: `0x494460`
 (called at `0x49436F`, before the project texts; its `this` is the project
 `+0x1F8` sub-block, so the cells below are sub-block relative) loads six
 class-`0xD4` lists into `+0x7C..+0x90` (project `+0x274..+0x288`) at tag
@@ -169,11 +173,12 @@ record (`0x482530`) is two words, two texts, three words. The reader that picks 
 `0xD4` cell per scene type is not read, so whether these six lists are the
 scene table is unestablished.
 
-**Closure evidence.** Read `getSceneBackgroundImage`'s implementation, confirm
-or refute the six-`0xD4` mapping, answer the background per scene type, decode
-the class-`0` placement record `0x475940` so the map list walks past its first
-record (the walk itself, the count `169` and the six sub-list classes are
-implemented in [`map_list`](src/map_list.rs)), then the preparation
+**Closure evidence.** The scene background answer is resolved (the scene
+table and pool set A slot 11 mapping above; the six-`0xD4` lists remain
+candidates only). The entry stays open for the class-`0` placement record
+`0x475940` (so the map list walks past its first record; the walk itself, the
+count `169` and the six sub-list classes are implemented in
+[`map_list`](src/map_list.rs)), the rest-scene branch, the preparation
 `0x480260`/`0x480370`/`0x47F270`/`0x418E00`, and the rest-area tables of the
 `+0x37C` branch; delete this entry when the stock `NewGame` reaches the first
 scene frame.
@@ -187,6 +192,7 @@ scene frame.
 | 2026-12-10 | The framing-walk leaf decoded the block's address: `reader+0x60` is container header `+0x14` (`0x45C84C..0x45C856`), so the project block starts at the section's hand-off cursor and the map list is the first list there — `0x14`, count **169**, record 1 index `149`, `20x15`, name `新規マップ`, sub-lists `3/0/0/1/0/2` (`src/map_list.rs`, `P2A-MAP count=169 walked=0`; retail test `srpg_map_list_real_copy_measures_the_count`). The walk stops at the class-`0` placement records. | The class-`0` loader `0x475940` and its `0x9C6`/`0x1F4`/`0x194`/`0x2710`/`0xD3`/`0x9CC` lists, the lazy tables `0x480260`/`0x480370`, the rest-scene branch. |
 | 2026-12-10 | The scene-3 leaf closed this entry's controller scope: `newGame`'s map branch runs end to end (lookup → install → stack top 3 → `0x46EF50(3, -1)`), so the controller no longer stops and the `NewGame` path now stops inside the scene it enters. The remaining controller work is the rest-scene branch and `getSceneBackgroundImage`. | The `getSceneBackgroundImage` reader, the rest-scene branch. |
 | 2026-12-12 | The battle-map batch closed the map list and the map object: the 169-record walk keeps every sub-list, the six event lists, the reinforcement/forced-sortie/local-switch/shop/aggregation cells and the project map-colour table, `BaseData.getMapList` answers `getCount`/`getData`/`getDataFromId` over the walked records, and `session.getCurrentMapInfo` answers the whole `IScriptMapInfo` table over the installed record (including the per-map `custom` text evaluated the way `0x480260` does). The map chip, grid and unit draws are wired to the record's cells. | The `getSceneBackgroundImage` reader, the rest-scene branch. |
+| 2026-12-15 | Closed the background part: the scene background table (`titleback`/`gameoverback`/`endingback`) resolves `runtime.rts` pool set A slot 11 records 0/1/2 (`风景`/`游戏终结`/`片尾`) through `src/project.rs::decode_scene_backgrounds` and the picture provider, wired into `SceneController.getSceneBackgroundImage` (synthetic `tests/picture.rs`, retail `tests/title.rs` `srpg_title_background_picture_resolves_from_scene_table`). | The rest-scene branch, the class-`0` placement record and the map preparation chain. |
 
 ## SATD-srpgstudio-battle-frame
 
@@ -503,55 +509,67 @@ menu/settings frames (`DrawState::draw_menu_window` / `draw_window_frame`),
 `GraphicsManager.drawWindowFrame`, `TextUI` (`getColor`/`getFont`/`getUIImage`),
 `Picture` UI rendering (`draw`/`drawStretch`/`drawParts`/`drawStretchParts`),
 and `root.getDefaultMessageLayout` are now wired end-to-end. Projects with
-decoded UI/text-UI tables derive colours and resolve UI skin pictures against
-`ProjectGraphics` (`null` natively when the graphics lists are empty), while
-dialogue windows and resolved UI `Picture` draw calls render layered nine-slice
-frames via the shared `Op::Fill` sprite path.
+decoded UI/text-UI tables derive colours; since 2026-12-15 the UI skin pictures
+resolve through the real `data.dts`/`runtime.rts` picture provider
+(`SATD-srpgstudio-project-graphics`, closed), while dialogue windows and
+resolved UI `Picture` draw calls render through the shared sprite path.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
 | 2026-12-07 | The draw commit resolves each text face against the host font library (unpublished name → host `default` + appended log; no font library → named failure); anchors in `tests/title.rs`. | The `getFont` handler, the project font list and the picture/image mappings. |
 | 2026-12-07 | The graphics-list leaf decoded the class-`0x12E` record grammar and the project constructor's fifteen-list selector arrays; `queryUI` returns null when the searched list has no record (the selector-1 array never carries any), so the retail title no longer stops at `menu_selectCursor`. | The resolved-record picture: `runtime.rts` set-A division measure/draw (`SATD-srpgstudio-project-graphics`); the text-UI font/image references. |
-| 2026-12-13 | Closed in 05.5: wired `WindowSkinStyle`, layered nine-slice window/dialogue frame rendering (`draw_message_window`, `draw_menu_window`, `draw_window_frame`), `TextUI.getFont`/`getUIImage`, `Picture` stretch/parts drawing, and `root.getDefaultMessageLayout`. | None; native `runtime.rts` pixel unpacking stays tracked in `SATD-srpgstudio-project-graphics`. |
+| 2026-12-13 | Closed in 05.5: wired `WindowSkinStyle`, layered nine-slice window/dialogue frame rendering (`draw_message_window`, `draw_menu_window`, `draw_window_frame`), `TextUI.getFont`/`getUIImage`, `Picture` stretch/parts drawing, and `root.getDefaultMessageLayout`. | None; native `runtime.rts` pixel unpacking stayed tracked in `SATD-srpgstudio-project-graphics` (closed 2026-12-15). |
 
-## SATD-srpgstudio-project-graphics
+## SATD-srpgstudio-project-graphics (closed 2026-12-15)
 
-**Scope and current location.** [`src/project.rs`](src/project.rs)
-([`decode_project_graphics`]), [`src/draw.rs`](src/draw.rs)
-([`graphics_picture`]) and the `queryUI` row of
-[`ROOT_MEMBERS`](src/host_api.rs).
+**Closure record.** The earlier conclusion that the empty class-`0x12E` lists
+make every retail UI picture resolve null was a port limitation, not the
+native behavior. Retail data verification (2026-12-15) established the real
+mapping, now implemented in [`src/picture.rs`](src/picture.rs) and
+[`src/draw.rs`](src/draw.rs) (`resolved_picture_object`, `Op::Picture`):
 
-**Resolved.** The graphics lists (`project+0x520`/`+0x55C`, class `0x12E`) are
-decoded by the class loader's grammar (`count`, then `{id, kind, name,
-category}`). The project constructor (`0x45E140`) builds fifteen lists per
-selector; the section loader (`0x495250`, and the older chain at `0x45CF90`)
-fills the selector-0 array from consecutive section lists, and no writer fills
-the selector-1 array (the only static reference besides the resolver is the
-constructor's zero loop at `0x492048`), so `0x48E740` answers null for every
-selector-1 record. The retail `menu_selectCursor` record
-(`{id 3, image 0, graphics 0x10000, group 10}`) therefore answers null
-natively. The record's picture mapping is decoded too: `category` (`+0x24`)
-indexes the sixteen `runtime.rts` set-A name lists (`[0x5030B0 + category*4]`,
-verified against the retail pool's sixteen slots and names), the record name
-(`+0xC`) is the pool record key, and `kind` (`+0x10`) selects `png`/`jpg`/
-`bmp`/`mas` (`0x4E0D60..0x4E0D78`).
+- selector 0 (`graphics >> 16 == 0`, TextUI `image >> 16 == 0`) resolves
+  `data.dts` bulk group `15 + group` record `graphics & 0xFFFF` (lazy
+  `read_group` + `read_group_parts`, per-part RC4);
+- selector 1 resolves `runtime.rts` pool set C slot `group` record index
+  `graphics & 0xFFFF` (TextUI uses `option` as the group);
+- selector 2 is the native resolver's null branch (`gamelogo_frame`);
+- the picture division is UI `image >> 16` / TextUI `image_group`; a division
+  past the record's parts fails by name;
+- the scene background table (`titleback`/`gameoverback`/`endingback`, ids
+  0/1/2 = `SceneType.TITLE/GAMEOVER/ENDING`, group 11) resolves
+  `runtime.rts` pool set A slot 11 records 0/1/2 (`风景`/`游戏终结`/`片尾`),
+  wired into `SceneController.getSceneBackgroundImage`.
 
-**Remaining work.** A resolved record builds a picture object whose `getName`
-answers the record name, but the referenced `runtime.rts` division is not
-measured or decoded, so `getWidth`/`getHeight`/`draw`/`drawStretch` fail by
-name. Closing the entry requires reading the set-A pool division for the
-matched record (the shared media layer already classifies the payload), its
-pixel measure, and the asset path the host resolves; then the members answer
-like the native wrapper (`0x423CB0`, object `0x463400`).
+Every resolved record builds a real `Picture`: `getName`/`getWidth`/
+`getHeight` come from the decoded record, `draw`/`drawStretch`/`drawParts`/
+`drawStretchParts`/`setAlpha` produce `Op::Picture` and `DrawState::commit`
+uploads the encoded image or decoded source crop once into `Visual::Sprite`
+(`tint = [255, 255, 255, alpha]`). The single-picture cache `drawStretchParts`
+path fills the 640x480 title background; an empty frame after a committed
+frame now submits `RemoveVisual` and clears the visual set.
 
-**Closure evidence.** A copy (or fixture) whose section carries the fifteen
-class-`0x12E` lists resolves a selector-0 record to a picture whose name,
-width, height and drawn sprite match the pool division; a selector-1 record
-still answers null. Then delete this entry.
+`decode_project_graphics` and `ProjectGraphics` remain as the compatibility
+decode of the constructor-shape empty arrays; `root.queryUI` no longer reads
+them.
+
+**Evidence.** Synthetic: `tests/picture.rs` (selector 0/1/2 resolution,
+division error, `draw`/`drawParts`/`drawStretch`/`drawStretchParts`,
+`setAlpha`, cache stretch/replay, empty-frame `RemoveVisual`, scene table
+decode). Retail gated (`SRPG_CENSUS_GAME`): `tests/title.rs`
+`srpg_title_background_picture_resolves_from_scene_table` (scene 0 →
+`风景` 640x480 + committed sprite) and
+`srpg_ui_menu_cursor_and_windows_resolve_real_pictures` (`menu_selectCursor` →
+`手型光标` 64x64, `default_window.getUIImage` → `青ウインドウ改` 128x64,
+`gamelogo_frame` selector 2 → null, `default_message_layout` pictures,
+`eventmessage_title` → `纹章`). Docs:
+[`docs/native-api/srpgstudio.md`](../../docs/native-api/srpgstudio.md),
+2026-12-15 section.
 
 | Date | Change | Remaining scope |
 | --- | --- | --- |
-| 2026-12-07 | Decoded the class-`0x12E` lists, the constructor arrays and the pool name/category mapping; `queryUI` returns null on an empty-list search and a named picture on a resolved record. | The runtime pool division's measure, decode and host asset path. |
+| 2026-12-07 | Decoded the class-`0x12E` lists, the constructor arrays and the pool name/category mapping; `queryUI` returned null on an empty-list search and a named picture on a resolved record. | The runtime pool division's measure, decode and host asset path. |
+| 2026-12-15 | Closed: real retail mapping (selector 0 `data.dts` bulk group `15 + group`, selector 1 `runtime.rts` pool set C slot `group`, selector 2 null), real decoded `Picture` with `draw`/`drawParts`/`drawStretchParts`/`setAlpha`, `Op::Picture` commit uploads, scene background table → pool set A slot 11 records 0/1/2, empty-frame `RemoveVisual`. | None; multi-picture cache `drawStretchParts` (scrolling `!`/`#` backgrounds) still fails by name and is recorded in the docs. |
 
 ## SATD-srpgstudio-save-format
 

@@ -1082,15 +1082,37 @@ impl HostServices for Clock {
     ) -> crysirror_core::Result<std::sync::Arc<dyn crysirror_core::service::ClientStorage>> {
         Ok(std::sync::Arc::new(EmptyStorage))
     }
+    fn upload_encoded_image(
+        &mut self,
+        _client: ClientId,
+        id: u32,
+        _name: &str,
+        bytes: &[u8],
+    ) -> crysirror_core::Result<crysirror_core::service::UploadedImage> {
+        let surface = crysirror_srpgstudio::media::decode_image(
+            &crysirror_image::DecoderRegistry::default(),
+            bytes,
+        )
+        .map_err(|error| crysirror_core::Error::Io(format!("{error:#}")))?;
+        let path = VfsPath::new(
+            crysirror_core::path::Mount::Asset,
+            &format!("__crysirror/{id}-{}-{}.png", surface.width, surface.height),
+        )?;
+        let opaque = surface.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255);
+        Ok(crysirror_core::service::UploadedImage {
+            path,
+            size: [surface.width, surface.height],
+            opaque,
+        })
+    }
 }
 
 /// The port's own boot path on the retail copy, read only: the data section is
 /// decrypted through `SrpgVm::step`, its key copy checked and the first event
 /// page addressed. The step that finishes boot continues into the frame driver:
 /// `ScriptCall_Setup` and `ScriptCall_Enter` now run (the session object answers
-/// the map layer's simulator request), and `ScriptCall_Draw` stops at
-/// `root.queryUI` because the project UI table is not decoded yet — the stop is
-/// asserted by name instead of being swallowed.
+/// the map layer's simulator request), and the title's real background/window
+/// pictures upload through the host so the empty-input title frame settles.
 #[test]
 fn srpg_event_driver_port_boots_the_retail_section_when_gated() -> anyhow::Result<()> {
     let Some(dir) = std::env::var_os(GAME_DIR_ENV) else {
@@ -1250,9 +1272,9 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
 
     // The session hands the host its first real frame boundary and then runs
     // the page; it no longer parks at boot. 06.10's frame driver continues the
-    // step into the title scene: Setup and Enter run, and the title draw layer
-    // stops at `root.queryUI` because the project UI table is not decoded, so
-    // the stop is asserted by name instead of being swallowed.
+    // step into the title scene: Setup and Enter run and the title's real
+    // background/window pictures upload through the host, so the frame settles
+    // at WaitForInput; a stop would still be asserted by name.
     let spec: ClientSpec = serde_json::from_value(serde_json::json!({
         "name": "game",
         "adapter": ENGINE_ID,
@@ -1290,9 +1312,8 @@ fn srpg_event_command_object_answers_from_real_record() -> anyhow::Result<()> {
             }
         }
     }
-    // The title's stock draw layer stops the first frame by member name
-    // (`root.queryUI` for the project UI table); before that the boot itself
-    // yields budget or boundary yields.
+    // The title's stock draw layer draws and settles after the real picture
+    // uploads; before that the boot itself yields budget or boundary yields.
     if let Some(stopped) = stopped {
         assert!(stopped.contains("ScriptCall_Draw"), "{stopped}");
         assert!(

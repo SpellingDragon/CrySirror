@@ -17,10 +17,18 @@
 //!   the caller; the commit resolves each font name against the host font
 //!   library (`resolve_text_face`), substituting the host `default` face
 //!   after a logged replacement when the name has no published alias;
+//! * `root.queryUI`, `root.queryTextUI(...).getUIImage()`,
+//!   `root.getDefaultMessageLayout` and `getSceneBackgroundImage` build real
+//!   `Picture` objects over the resolved library picture (see
+//!   [`crate::picture`]): `draw`, `drawStretch`, `drawParts`,
+//!   `drawStretchParts` and `setAlpha` append one [`Op::Picture`] with the
+//!   destination rect, optional source crop and alpha; `commit` uploads the
+//!   encoded image or decoded crop once and emits one [`Visual::Sprite`] whose
+//!   tint alpha carries the picture alpha;
 //! * `createCacheGraphics` returns an op-list cache: drawing into it records
 //!   the same operations, a cache `draw` replays them translated, and a cache
 //!   `drawStretchParts` over a single picture record becomes one stretched
-//!   [`Visual::Sprite`];
+//!   [`Visual::Sprite`] (the `ScrollBackground` title path);
 //! * `fill`/`fillRange` have no `Visual` variant of their own: the adapter
 //!   uploads one self-owned 1×1 white PNG through
 //!   `HostServices::upload_encoded_image` on the first fill of the session,
@@ -28,9 +36,9 @@
 //!   over the target rect whose `tint` is the call's colour — the shared tint
 //!   multiply of an opaque white texel is the solid range, so the fill is a
 //!   composition of shared capabilities and not a second renderer;
-//! * `drawParts`, `setColor` and the other pixel effects of a cache belong to
-//!   the unread pixel semantics (`docs/native-api/srpgstudio.md`), so they
-//!   fail by name too.
+//! * the cache pixel effects (`setColor`, `cache.drawParts`) belong to the
+//!   unread pixel semantics (`docs/native-api/srpgstudio.md`), so they fail by
+//!   name too.
 //!
 //! The objects are built per call and reach the shared state through a
 //! thread-local lend, because a Boa native closure cannot capture an `Rc`. The
@@ -45,7 +53,7 @@ use boa_engine::{Context, JsError, JsNativeError, JsResult, JsString, JsValue, N
 use boa_engine::object::FunctionObjectBuilder;
 use boa_engine::object::JsObject;
 use crysirror_core::{
-    path::{Mount, VfsPath},
+    path::VfsPath,
     service::{HostServices, SIMPLE_TEXT_LAYOUT, UNWRAPPED_TEXT_LAYOUT},
     state::{ClientId, Color, Command, Rect, Sprite, TextRun, Visual, VisualNode},
 };
@@ -54,7 +62,6 @@ use crysirror_core::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Op {
     Text(TextRun),
-    Sprite(Sprite),
     Fill(Fill),
     /// One source-clipped sheet cell (`0x4068B0`): the sheet is uploaded once
     /// per `(sheet, source)` pair by [`DrawState::commit`] and the placement is
@@ -82,6 +89,19 @@ enum Op {
         /// 32-pixel map cell), in pixels.
         bounds: Rect,
     },
+    /// One real picture draw: the library picture id, destination rect, an
+    /// optional source crop and the picture's current alpha.
+    Picture {
+        /// The resolved picture id ([`crate::picture::Picture::id`]).
+        picture: u32,
+        /// The destination rect on screen, in pixels.
+        bounds: Rect,
+        /// The source crop inside the picture, in pixels; `None` is the whole
+        /// picture.
+        source: Option<Rect>,
+        /// The picture's current alpha (`Picture.setAlpha`, default 255).
+        alpha: u8,
+    },
 }
 
 /// One solid range: the call's target rect and colour.
@@ -104,7 +124,6 @@ impl Op {
     fn named(&self) -> (&'static str, String) {
         match self {
             Op::Text(run) => ("text", run.text.clone()),
-            Op::Sprite(sprite) => ("sprite", sprite.asset.relative().to_string()),
             Op::Fill(fill) => (
                 "fill",
                 format!(
@@ -135,6 +154,28 @@ impl Op {
                     "{sheet}:{frame}:{},{},{},{}:{},{},{},{}",
                     source.x, source.y, source.width, source.height,
                     bounds.x, bounds.y, bounds.width, bounds.height
+                ),
+            ),
+            Op::Picture {
+                picture,
+                bounds,
+                source,
+                alpha: _,
+            } => (
+                "picture",
+                format!(
+                    "{picture}:{},{},{},{}:{}",
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height,
+                    match source {
+                        Some(rect) => format!(
+                            "{},{},{},{}",
+                            rect.x, rect.y, rect.width, rect.height
+                        ),
+                        None => "full".to_string(),
+                    }
                 ),
             ),
         }
@@ -189,6 +230,11 @@ pub struct DrawState {
     unit_chip_assets: BTreeMap<(u32, usize, [i32; 4]), VfsPath>,
     /// Upload slots handed to the host, from [`UNIT_CHIP_IMAGE_BASE`] up.
     next_unit_chip_image: u32,
+    /// Uploaded picture assets (whole images or decoded source crops), keyed
+    /// by `(picture id, source rect)`.
+    picture_assets: BTreeMap<(u32, Option<[i32; 4]>), VfsPath>,
+    /// Upload slots handed to the host, from [`PICTURE_IMAGE_BASE`] up.
+    next_picture_image: u32,
 }
 
 /// One decoded map chip sheet, straight from the pool division the native
@@ -216,6 +262,9 @@ pub const CHIP_IMAGE_BASE: u32 = 0x5346_4C01;
 /// First upload slot for a unit chip cell crop; distinct from the map chip
 /// slots so the two sheet families never share a namespace.
 pub const UNIT_CHIP_IMAGE_BASE: u32 = 0x5346_4C02;
+
+/// First upload slot for a resolved picture (whole image or source crop).
+pub const PICTURE_IMAGE_BASE: u32 = 0x5346_4C03;
 
 /// One decoded unit char-chip sheet, straight from the project's original
 /// char-chip block (see [`crate::unit_chip`]).
@@ -367,6 +416,8 @@ impl DrawState {
             unit_chip_sheets: None,
             unit_chip_assets: BTreeMap::new(),
             next_unit_chip_image: 0,
+            picture_assets: BTreeMap::new(),
+            next_picture_image: 0,
         }
     }
 
@@ -853,8 +904,10 @@ impl DrawState {
     /// nothing was drawn.
     ///
     /// Returns whether a submit carried commands. A frame with no operations
-    /// is not submitted at all: the previous frame stays on screen, which is
-    /// the design's "空帧不提交（保留上一帧）" rule.
+    /// commits `RemoveVisual` for every visual of the previous frame when one
+    /// existed, so an empty scene/frame clears the screen instead of leaving
+    /// the previous frame's visuals behind. When the previous frame was empty
+    /// too, nothing is submitted and `false` is returned.
     ///
     /// Text faces are resolved here, once per distinct name: a host that does
     /// not publish the engine name draws with its `default` face after a
@@ -866,7 +919,18 @@ impl DrawState {
         client: ClientId,
     ) -> Result<bool> {
         if self.ops.is_empty() {
-            return Ok(false);
+            if self.committed.is_empty() {
+                return Ok(false);
+            }
+            let commands: Vec<Command> = self
+                .committed
+                .keys()
+                .map(|id| Command::RemoveVisual { id: *id })
+                .collect();
+            host.submit(client, &commands)?;
+            self.commits = self.commits.saturating_add(1);
+            self.committed.clear();
+            return Ok(true);
         }
         // One upload per session, before the ops borrow the state: the fill
         // asset is adapter-owned (a 1×1 white PNG built here, not game data).
@@ -927,6 +991,33 @@ impl DrawState {
         for key in unit_chip_keys {
             self.ensure_unit_chip_asset(host, client, key)?;
         }
+        // Picture assets, whole or source-cropped, are likewise uploaded once
+        // per distinct `(picture id, source rect)` this frame uses.
+        let mut picture_keys: Vec<(u32, Option<[i32; 4]>)> = Vec::new();
+        for op in &self.ops {
+            if let Op::Picture {
+                picture, source, ..
+            } = op
+            {
+                let key = (
+                    *picture,
+                    source.map(|rect| {
+                        [
+                            rect.x,
+                            rect.y,
+                            rect.width as i32,
+                            rect.height as i32,
+                        ]
+                    }),
+                );
+                if !picture_keys.contains(&key) {
+                    picture_keys.push(key);
+                }
+            }
+        }
+        for (picture, source) in picture_keys {
+            self.ensure_picture_asset(host, client, picture, source)?;
+        }
         let mut next = BTreeMap::new();
         let mut occurrences: BTreeMap<(String, &'static str), u32> = BTreeMap::new();
         let mut faces: BTreeMap<String, String> = BTreeMap::new();
@@ -949,7 +1040,6 @@ impl DrawState {
                     run.font = face;
                     Visual::Text(run)
                 }
-                Op::Sprite(sprite) => Visual::Sprite(sprite.clone()),
                 Op::Fill(fill) => Visual::Sprite(Sprite {
                     asset: fill_asset
                         .clone()
@@ -1017,6 +1107,39 @@ impl DrawState {
                         asset,
                         bounds: *bounds,
                         tint: Color([255; 4]),
+                    })
+                }
+                Op::Picture {
+                    picture,
+                    bounds,
+                    source,
+                    alpha,
+                } => {
+                    let key = (
+                        *picture,
+                        source.map(|rect| {
+                            [
+                                rect.x,
+                                rect.y,
+                                rect.width as i32,
+                                rect.height as i32,
+                            ]
+                        }),
+                    );
+                    let asset = self
+                        .picture_assets
+                        .get(&key)
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "srpgstudio draw: picture {picture} crop {key:?} has no uploaded \
+                                 asset after the pre-pass"
+                            )
+                        })?;
+                    Visual::Sprite(Sprite {
+                        asset,
+                        bounds: *bounds,
+                        tint: Color([255, 255, 255, *alpha]),
                     })
                 }
             };
@@ -1204,6 +1327,96 @@ impl DrawState {
         )?;
         self.next_unit_chip_image += 1;
         self.unit_chip_assets.insert(key, path.clone());
+        Ok(path)
+    }
+
+    /// Upload one resolved picture (the whole encoded image, or one decoded
+    /// source crop) once and answer its asset path.
+    ///
+    /// The whole-image path hands the original PNG/JPEG bytes to
+    /// `HostServices::upload_encoded_image` so the shared decoder owns the
+    /// pixels; the crop path uses [`upload_cell`] over the picture's decoded
+    /// RGBA because `Visual::Sprite` has no source rectangle. The crop is
+    /// bounded by the picture, so an out-of-picture slice is a named error
+    /// instead of a fabricated pixel run (the native picture draw reads
+    /// unchecked).
+    fn ensure_picture_asset(
+        &mut self,
+        host: &mut dyn HostServices,
+        client: ClientId,
+        picture_id: u32,
+        source: Option<[i32; 4]>,
+    ) -> Result<VfsPath> {
+        let key = (picture_id, source);
+        if let Some(path) = self.picture_assets.get(&key) {
+            return Ok(path.clone());
+        }
+        let picture = crate::picture::picture_by_id(picture_id)?.ok_or_else(|| {
+            anyhow!(
+                "srpgstudio draw: picture id {picture_id} is not in the installed picture \
+                 library"
+            )
+        })?;
+        let slot = PICTURE_IMAGE_BASE
+            .checked_add(self.next_picture_image)
+            .ok_or_else(|| anyhow!("srpgstudio draw: picture upload slot is exhausted"))?;
+        let path = match source {
+            None => {
+                let kind = crate::media::MediaKind::sniff(&picture.encoded).ok_or_else(|| {
+                    anyhow!(
+                        "srpgstudio draw: picture {picture_id} ({:?}) has no recognised image \
+                         signature",
+                        picture.name
+                    )
+                })?;
+                let suffix = match kind {
+                    crate::media::MediaKind::Png => "png",
+                    crate::media::MediaKind::Jpeg => "jpg",
+                    other => bail!(
+                        "srpgstudio draw: picture {picture_id} ({:?}) is a {} payload, not a \
+                         picture",
+                        picture.name,
+                        other.label()
+                    ),
+                };
+                let name = format!("srpg-picture-{picture_id}.{suffix}");
+                let uploaded = host
+                    .upload_encoded_image(client, slot, &name, &picture.encoded)
+                    .with_context(|| {
+                        format!(
+                            "srpgstudio draw: picture {picture_id} ({:?}) upload",
+                            picture.name
+                        )
+                    })?;
+                ensure!(
+                    uploaded.size == [picture.width, picture.height],
+                    "srpgstudio draw: picture {picture_id} ({:?}) uploaded as {}x{}, the decoded \
+                     picture is {}x{}",
+                    picture.name,
+                    uploaded.size[0],
+                    uploaded.size[1],
+                    picture.width,
+                    picture.height
+                );
+                uploaded.path
+            }
+            Some([x, y, width, height]) => {
+                let name = format!("srpg-picture-{picture_id}-{x}-{y}-{width}x{height}.png");
+                upload_cell(
+                    host,
+                    client,
+                    slot,
+                    &name,
+                    &format!("picture {picture_id} ({:?})", picture.name),
+                    picture.width,
+                    picture.height,
+                    &picture.rgba,
+                    [x, y, width, height],
+                )?
+            }
+        };
+        self.next_picture_image = self.next_picture_image.saturating_add(1);
+        self.picture_assets.insert(key, path.clone());
         Ok(path)
     }
 
@@ -1710,10 +1923,10 @@ impl Op {
     fn bounds_fits(&self, width: i32, height: i32) -> bool {
         let rect = match self {
             Op::Text(run) => run.bounds,
-            Op::Sprite(sprite) => sprite.bounds,
             Op::Fill(fill) => fill.bounds,
             Op::Chip { bounds, .. } => *bounds,
             Op::UnitChip { bounds, .. } => *bounds,
+            Op::Picture { bounds, .. } => *bounds,
         };
         rect.x >= 0
             && rect.y >= 0
@@ -2310,11 +2523,6 @@ fn cache_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
                     run.bounds.y += y;
                     Op::Text(run)
                 }
-                Op::Sprite(mut sprite) => {
-                    sprite.bounds.x += x;
-                    sprite.bounds.y += y;
-                    Op::Sprite(sprite)
-                }
                 Op::Fill(mut fill) => {
                     fill.bounds.x += x;
                     fill.bounds.y += y;
@@ -2348,6 +2556,21 @@ fn cache_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<J
                         bounds,
                     }
                 }
+                Op::Picture {
+                    picture,
+                    mut bounds,
+                    source,
+                    alpha,
+                } => {
+                    bounds.x += x;
+                    bounds.y += y;
+                    Op::Picture {
+                        picture,
+                        bounds,
+                        source,
+                        alpha,
+                    }
+                }
             };
             state.push(shifted)?;
         }
@@ -2373,12 +2596,16 @@ fn cache_draw_stretch_parts(
             "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
         )));
     }
-    let _source = (
-        int_arg(args, 4, method, ctx)?,
-        int_arg(args, 5, method, ctx)?,
-        int_arg(args, 6, method, ctx)?,
-        int_arg(args, 7, method, ctx)?,
-    );
+    let sx = int_arg(args, 4, method, ctx)?;
+    let sy = int_arg(args, 5, method, ctx)?;
+    let sw = int_arg(args, 6, method, ctx)?;
+    let sh = int_arg(args, 7, method, ctx)?;
+    if sx < 0 || sy < 0 || sw <= 0 || sh <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a non-negative source origin and a positive source \
+             size, got ({sx}, {sy}) {sw}x{sh}"
+        )));
+    }
     let id = receiver_cache(_this, ctx)?;
     let ops = with_state(|state| {
         let Some(cache) = state.caches.get(&id) else {
@@ -2388,19 +2615,34 @@ fn cache_draw_stretch_parts(
     })
     .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
     with_state(|state| {
+        let source = Rect {
+            x: sx,
+            y: sy,
+            width: sw as u32,
+            height: sh as u32,
+        };
         match ops.as_slice() {
-            [Op::Sprite(sprite)] => {
-                let stretched = Sprite {
-                    asset: sprite.asset.clone(),
-                    bounds: Rect {
-                        x,
-                        y,
-                        width: width as u32,
-                        height: height as u32,
-                    },
-                    tint: sprite.tint,
+            [Op::Picture {
+                picture,
+                bounds: op_bounds,
+                source: op_source,
+                alpha,
+            }] => {
+                let destination = Rect {
+                    x,
+                    y,
+                    width: width as u32,
+                    height: height as u32,
                 };
-                state.push(Op::Sprite(stretched))
+                let op = stretch_cached_picture(
+                    *picture,
+                    *op_bounds,
+                    *op_source,
+                    *alpha,
+                    destination,
+                    source,
+                )?;
+                state.push(op)
             }
             ops if ops.iter().all(|op| matches!(op, Op::Text(_))) => {
                 for op in ops {
@@ -2421,6 +2663,101 @@ fn cache_draw_stretch_parts(
     })
     .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
     Ok(JsValue::undefined())
+}
+
+/// Map one `cache.drawStretchParts` source rect through the single picture op
+/// the cache holds.
+///
+/// The title's `ScrollBackground` draws the scene background into a cache of
+/// the picture's own size and then stretches it to the game area; that path is
+/// the exact `source == op bounds` case and keeps the whole picture (or the
+/// op's crop) as the source. A partial cache source is mapped proportionally
+/// into the op's picture coordinates; a source outside the op bounds or a
+/// cache with several picture ops fails by name because the native clipping of
+/// a multi-draw cache is not modelled.
+fn stretch_cached_picture(
+    picture: u32,
+    op_bounds: Rect,
+    op_source: Option<Rect>,
+    alpha: u8,
+    destination: Rect,
+    source: Rect,
+) -> Result<Op> {
+    ensure!(
+        op_bounds.width > 0 && op_bounds.height > 0,
+        "srpgstudio draw: a picture cache op has empty bounds {op_bounds:?}"
+    );
+    ensure!(
+        i64::from(source.x) >= i64::from(op_bounds.x)
+            && i64::from(source.y) >= i64::from(op_bounds.y)
+            && i64::from(source.x) + i64::from(source.width)
+                <= i64::from(op_bounds.x) + i64::from(op_bounds.width)
+            && i64::from(source.y) + i64::from(source.height)
+                <= i64::from(op_bounds.y) + i64::from(op_bounds.height),
+        "srpgstudio draw: cache.drawStretchParts source {source:?} lies outside the picture \
+         draw bounds {op_bounds:?} of picture {picture}"
+    );
+    if source == op_bounds {
+        return Ok(Op::Picture {
+            picture,
+            bounds: destination,
+            source: op_source,
+            alpha,
+        });
+    }
+    let natural = match op_source {
+        Some(rect) => rect,
+        None => {
+            let resolved = crate::picture::picture_by_id(picture)?.ok_or_else(|| {
+                anyhow!(
+                    "srpgstudio draw: picture id {picture} is not in the installed picture \
+                     library"
+                )
+            })?;
+            Rect {
+                x: 0,
+                y: 0,
+                width: resolved.width,
+                height: resolved.height,
+            }
+        }
+    };
+    let map = |offset: i64, extent: i64, origin: i64, span: i64| -> i64 {
+        let scaled = offset * span / extent;
+        origin + scaled
+    };
+    let mapped_x = map(
+        i64::from(source.x) - i64::from(op_bounds.x),
+        i64::from(op_bounds.width),
+        i64::from(natural.x),
+        i64::from(natural.width),
+    );
+    let mapped_y = map(
+        i64::from(source.y) - i64::from(op_bounds.y),
+        i64::from(op_bounds.height),
+        i64::from(natural.y),
+        i64::from(natural.height),
+    );
+    let mapped_w = i64::from(source.width) * i64::from(natural.width)
+        / i64::from(op_bounds.width);
+    let mapped_h = i64::from(source.height) * i64::from(natural.height)
+        / i64::from(op_bounds.height);
+    ensure!(
+        mapped_w > 0 && mapped_h > 0 && mapped_w <= i64::from(u32::MAX) && mapped_h <= i64::from(u32::MAX),
+        "srpgstudio draw: cache.drawStretchParts source {source:?} maps to an empty picture rect"
+    );
+    let mapped = Rect {
+        x: i32::try_from(mapped_x).map_err(|_| anyhow!("srpgstudio draw: picture crop x {mapped_x} does not fit"))?,
+        y: i32::try_from(mapped_y).map_err(|_| anyhow!("srpgstudio draw: picture crop y {mapped_y} does not fit"))?,
+        width: mapped_w as u32,
+        height: mapped_h as u32,
+    };
+    Ok(Op::Picture {
+        picture,
+        bounds: destination,
+        source: Some(mapped),
+        alpha,
+    })
 }
 
 /// The cache id of the current receiver.
@@ -2486,25 +2823,30 @@ fn cache_name(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResul
     Ok(named("cache"))
 }
 
-/// Build a `Picture` object for a picture the port can name and measure.
+/// Build a `Picture` object backed by one resolved library picture.
 ///
-/// A picture's `draw` and `drawStretchParts` append sprite operations; a picture
-/// without a resource path cannot be one, so the caller must construct it only
-/// from an established record (stage C's UI table).
-pub fn picture_object(
+/// The object carries the stable picture id, name and decoded dimensions and
+/// implements the native members the scripts reach: `getName`, `getWidth`,
+/// `getHeight`, `draw`, `drawStretch`, `drawParts`, `drawStretchParts` and
+/// `setAlpha`. Every draw call appends one [`Op::Picture`] to the current
+/// render target; `DrawState::commit` uploads the encoded picture (or the
+/// decoded source crop) once and emits one `Visual::Sprite` with the
+/// picture's current alpha as the sprite tint's alpha channel.
+pub fn resolved_picture_object(
     ctx: &mut Context,
-    asset: VfsPath,
-    width: u32,
-    height: u32,
-    name: String,
+    picture: &crate::picture::Picture,
 ) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
-    let asset_text = asset.relative().to_string();
-    let methods: [(&str, NativeFunction); 6] = [
+    let methods: [(&str, NativeFunction); 8] = [
         ("draw", NativeFunction::from_copy_closure(picture_draw)),
         (
             "drawStretch",
             NativeFunction::from_copy_closure(picture_draw_stretch),
+        ),
+        ("drawParts", NativeFunction::from_copy_closure(picture_draw_parts)),
+        (
+            "drawStretchParts",
+            NativeFunction::from_copy_closure(picture_draw_stretch_parts),
         ),
         ("getName", NativeFunction::from_copy_closure(picture_name)),
         ("getWidth", NativeFunction::from_copy_closure(picture_width)),
@@ -2525,10 +2867,10 @@ pub fn picture_object(
             .map_err(|error| anyhow!("srpgstudio draw: Picture.{name}: {error}"))?;
     }
     for (key, value) in [
-        ("__asset", JsValue::from(JsString::from(asset_text))),
-        ("__width", JsValue::from(f64::from(width))),
-        ("__height", JsValue::from(f64::from(height))),
-        ("__name", JsValue::from(JsString::from(name))),
+        ("__picture", JsValue::from(f64::from(picture.id))),
+        ("__name", JsValue::from(JsString::from(picture.name.clone()))),
+        ("__width", JsValue::from(f64::from(picture.width))),
+        ("__height", JsValue::from(f64::from(picture.height))),
     ] {
         object
             .define_property_or_throw(
@@ -2542,6 +2884,17 @@ pub fn picture_object(
             )
             .map_err(|error| anyhow!("srpgstudio draw: Picture.{key}: {error}"))?;
     }
+    object
+        .define_property_or_throw(
+            JsString::from("__alpha"),
+            boa_engine::property::PropertyDescriptor::builder()
+                .value(JsValue::from(255.0))
+                .writable(true)
+                .enumerable(false)
+                .configurable(false),
+            ctx,
+        )
+        .map_err(|error| anyhow!("srpgstudio draw: Picture.__alpha: {error}"))?;
     Ok(object.into())
 }
 
@@ -2556,66 +2909,179 @@ fn picture_field(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<JsVal
         .map_err(|_| throw("srpgstudio draw: a Picture method lost its record"))
 }
 
-fn picture_asset(this: &JsValue, ctx: &mut Context) -> JsResult<VfsPath> {
-    let value = picture_field(this, "__asset", ctx)?;
-    let text = value
-        .to_string(ctx)
-        .map(|text| text.to_std_string_escaped())
-        .map_err(|_| throw("srpgstudio draw: a Picture has no readable asset"))?;
-    VfsPath::new(Mount::Asset, &text)
-        .map_err(|error| throw(format!("srpgstudio draw: Picture asset: {error}")))
+fn picture_number(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<f64> {
+    let value = picture_field(this, key, ctx)?;
+    value
+        .to_number(ctx)
+        .map_err(|_| throw(format!("srpgstudio draw: Picture.{key} is not a number")))
+}
+
+fn picture_id(this: &JsValue, ctx: &mut Context) -> JsResult<u32> {
+    let value = picture_number(this, "__picture", ctx)?;
+    if !(0.0..=u32::MAX as f64).contains(&value) || value.fract() != 0.0 {
+        return Err(throw(
+            "srpgstudio draw: a Picture has no valid picture id",
+        ));
+    }
+    Ok(value as u32)
+}
+
+fn picture_dimension(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<u32> {
+    let value = picture_number(this, key, ctx)?;
+    if !(1.0..=u32::MAX as f64).contains(&value) || value.fract() != 0.0 {
+        return Err(throw(format!(
+            "srpgstudio draw: Picture.{key} {value} is not a positive whole pixel size"
+        )));
+    }
+    Ok(value as u32)
+}
+
+fn picture_alpha(this: &JsValue, ctx: &mut Context) -> JsResult<u8> {
+    let value = picture_number(this, "__alpha", ctx)?;
+    Ok(value.clamp(0.0, 255.0) as u8)
+}
+
+fn push_picture_op(
+    this: &JsValue,
+    bounds: Rect,
+    source: Option<Rect>,
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let picture = picture_id(this, ctx)?;
+    let alpha = picture_alpha(this, ctx)?;
+    with_state(|state| {
+        state.push(Op::Picture {
+            picture,
+            bounds,
+            source,
+            alpha,
+        })
+    })
+    .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
+    Ok(JsValue::undefined())
 }
 
 fn picture_draw(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     let x = int_arg(args, 0, "Picture.draw", ctx)?;
     let y = int_arg(args, 1, "Picture.draw", ctx)?;
-    let asset = picture_asset(this, ctx)?;
-    let width = picture_field(this, "__width", ctx)?.to_number(ctx).unwrap_or(0.0);
-    let height = picture_field(this, "__height", ctx)?.to_number(ctx).unwrap_or(0.0);
-    if width < 1.0 || height < 1.0 {
-        return Err(throw(
-            "srpgstudio draw: a Picture without a positive size has no Visual shape",
-        ));
-    }
-    let sprite = Sprite {
-        asset,
-        bounds: Rect {
+    let width = picture_dimension(this, "__width", ctx)?;
+    let height = picture_dimension(this, "__height", ctx)?;
+    push_picture_op(
+        this,
+        Rect {
             x,
             y,
-            width: width as u32,
-            height: height as u32,
+            width,
+            height,
         },
-        tint: Color([255; 4]),
-    };
-    with_state(|state| state.push(Op::Sprite(sprite)))
-        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
-    Ok(JsValue::undefined())
+        None,
+        ctx,
+    )
 }
 
 fn picture_draw_stretch(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = int_arg(args, 0, "Picture.drawStretch", ctx)?;
-    let y = int_arg(args, 1, "Picture.drawStretch", ctx)?;
-    let width = int_arg(args, 2, "Picture.drawStretch", ctx)?;
-    let height = int_arg(args, 3, "Picture.drawStretch", ctx)?;
+    let method = "Picture.drawStretch";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
     if width <= 0 || height <= 0 {
-        return Err(throw(
-            "srpgstudio draw: Picture.drawStretch takes a positive target size",
-        ));
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
+        )));
     }
-    let asset = picture_asset(this, ctx)?;
-    let sprite = Sprite {
-        asset,
-        bounds: Rect {
+    push_picture_op(
+        this,
+        Rect {
             x,
             y,
             width: width as u32,
             height: height as u32,
         },
-        tint: Color([255; 4]),
-    };
-    with_state(|state| state.push(Op::Sprite(sprite)))
-        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
-    Ok(JsValue::undefined())
+        None,
+        ctx,
+    )
+}
+
+fn picture_draw_parts(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let method = "Picture.drawParts";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let x_src = int_arg(args, 2, method, ctx)?;
+    let y_src = int_arg(args, 3, method, ctx)?;
+    let width = int_arg(args, 4, method, ctx)?;
+    let height = int_arg(args, 5, method, ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive part size, got {width}x{height}"
+        )));
+    }
+    if x_src < 0 || y_src < 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a non-negative source origin, got ({x_src}, {y_src})"
+        )));
+    }
+    let width = width as u32;
+    let height = height as u32;
+    push_picture_op(
+        this,
+        Rect {
+            x,
+            y,
+            width,
+            height,
+        },
+        Some(Rect {
+            x: x_src,
+            y: y_src,
+            width,
+            height,
+        }),
+        ctx,
+    )
+}
+
+fn picture_draw_stretch_parts(
+    this: &JsValue,
+    args: &[JsValue],
+    ctx: &mut Context,
+) -> JsResult<JsValue> {
+    let method = "Picture.drawStretchParts";
+    let x = int_arg(args, 0, method, ctx)?;
+    let y = int_arg(args, 1, method, ctx)?;
+    let width = int_arg(args, 2, method, ctx)?;
+    let height = int_arg(args, 3, method, ctx)?;
+    let x_src = int_arg(args, 4, method, ctx)?;
+    let y_src = int_arg(args, 5, method, ctx)?;
+    let src_width = int_arg(args, 6, method, ctx)?;
+    let src_height = int_arg(args, 7, method, ctx)?;
+    if width <= 0 || height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
+        )));
+    }
+    if x_src < 0 || y_src < 0 || src_width <= 0 || src_height <= 0 {
+        return Err(throw(format!(
+            "srpgstudio draw: {method} takes a non-negative source origin and a positive source \
+             size, got ({x_src}, {y_src}) {src_width}x{src_height}"
+        )));
+    }
+    push_picture_op(
+        this,
+        Rect {
+            x,
+            y,
+            width: width as u32,
+            height: height as u32,
+        },
+        Some(Rect {
+            x: x_src,
+            y: y_src,
+            width: src_width as u32,
+            height: src_height as u32,
+        }),
+        ctx,
+    )
 }
 
 fn picture_name(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
@@ -2630,10 +3096,23 @@ fn picture_height(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsRes
     picture_field(this, "__height", ctx)
 }
 
-fn picture_set_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Err(throw(
-        "srpgstudio draw: Picture.setAlpha is a pixel effect whose semantics are not read",
-    ))
+fn picture_set_alpha(this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
+    let alpha = number_arg(args, 0, "Picture.setAlpha", ctx)?;
+    let alpha = alpha.clamp(0.0, 255.0) as u8;
+    let Some(object) = this.as_object() else {
+        return Err(throw(
+            "srpgstudio draw: Picture.setAlpha was invoked without its receiver",
+        ));
+    };
+    object
+        .set(
+            JsString::from("__alpha"),
+            JsValue::from(f64::from(alpha)),
+            false,
+            ctx,
+        )
+        .map_err(|error| throw(format!("srpgstudio draw: Picture.setAlpha: {error}")))?;
+    Ok(JsValue::undefined())
 }
 
 /// Build the `root.queryTextUI(key)` object from one decoded record.
@@ -2642,12 +3121,13 @@ fn picture_set_alpha(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> 
 /// library as `IScriptInteropTextUI` with `getFont`, `getColor` and
 /// `getUIImage`. `getColor` answers the colour the record load (`0x4816C0`)
 /// byte-swapped into `+0x18`; `getFont` answers the default font descriptor;
-/// `getUIImage` (`0x446DA8` -> `0x423CB0` -> `0x48E740`) resolves `(record.image,
-/// record.option)` against the project graphics lists and answers the matching
-/// `Picture` or `null` when unmatched.
+/// `getUIImage` (`0x446DA8` -> `0x423CB0` -> `0x48E740`) resolves the record's
+/// image selector `image >> 16`, group `option`, index `image & 0xFFFF` and
+/// division `image_group` through the installed picture provider and answers
+/// the matching `Picture` or `null` when unmatched.
 pub fn text_ui_object(
     record: &crate::project::TextUiRecord,
-    ui_picture: Option<&crate::project::GraphicsRecord>,
+    ui_picture: Option<&crate::picture::Picture>,
     ctx: &mut Context,
 ) -> Result<JsValue> {
     let object = JsObject::with_object_proto(ctx.intrinsics());
@@ -2670,7 +3150,7 @@ pub fn text_ui_object(
             .map_err(|error| anyhow!("srpgstudio draw: TextUI.{name}: {error}"))?;
     }
     let ui_image = match ui_picture {
-        Some(picture) => graphics_picture(ctx, picture)?,
+        Some(picture) => resolved_picture_object(ctx, picture)?,
         None => JsValue::null(),
     };
     for (key, value) in [
@@ -2763,180 +3243,4 @@ fn text_ui_font(_this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResu
 /// when unmatched.
 fn text_ui_image(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
     text_ui_field(this, "__ui_image", ctx)
-}
-
-/// Build the picture `root.queryUI` answers for one resolved graphics record.
-///
-/// When the runtime pool division is not yet decoded from `runtime.rts`,
-/// `getName` answers the record's name, `getWidth`/`getHeight` report standard
-/// UI skin cell bounds (`160`x`160`), and `draw`/`drawStretch`/`drawParts`/
-/// `drawStretchParts` render a layered window skin frame via `DrawState`.
-pub fn graphics_picture(
-    ctx: &mut Context,
-    record: &crate::project::GraphicsRecord,
-) -> Result<JsValue> {
-    let object = JsObject::with_object_proto(ctx.intrinsics());
-    let methods: [(&str, NativeFunction); 7] = [
-        ("getName", NativeFunction::from_copy_closure(graphics_picture_name)),
-        ("getWidth", NativeFunction::from_copy_closure(graphics_picture_width)),
-        ("getHeight", NativeFunction::from_copy_closure(graphics_picture_height)),
-        ("draw", NativeFunction::from_copy_closure(graphics_picture_draw)),
-        ("drawStretch", NativeFunction::from_copy_closure(graphics_picture_draw_stretch)),
-        ("drawParts", NativeFunction::from_copy_closure(graphics_picture_draw_parts)),
-        (
-            "drawStretchParts",
-            NativeFunction::from_copy_closure(graphics_picture_draw_stretch_parts),
-        ),
-    ];
-    for (name, function) in methods {
-        object
-            .set(
-                JsString::from(name),
-                FunctionObjectBuilder::new(ctx.realm(), function)
-                    .name(JsString::from(name))
-                    .length(0)
-                    .build(),
-                false,
-                ctx,
-            )
-            .map_err(|error| anyhow!("srpgstudio draw: Picture.{name}: {error}"))?;
-    }
-    for (key, value) in [
-        ("__name", JsValue::from(JsString::from(record.name.clone()))),
-        (
-            "__pool",
-            JsValue::from(JsString::from(format!(
-                "runtime.rts/A[{}].{}",
-                record.category,
-                record.kind_label()
-            ))),
-        ),
-    ] {
-        object
-            .define_property_or_throw(
-                JsString::from(key),
-                boa_engine::property::PropertyDescriptor::builder()
-                    .value(value)
-                    .writable(false)
-                    .enumerable(false)
-                    .configurable(false),
-                ctx,
-            )
-            .map_err(|error| anyhow!("srpgstudio draw: Picture.{key}: {error}"))?;
-    }
-    Ok(object.into())
-}
-
-fn graphics_picture_field(this: &JsValue, key: &str, ctx: &mut Context) -> JsResult<String> {
-    let Some(object) = this.as_object() else {
-        return Err(throw(
-            "srpgstudio draw: a Picture method was invoked without its receiver",
-        ));
-    };
-    object
-        .get(JsString::from(key), ctx)
-        .map_err(|_| throw("srpgstudio draw: a Picture method lost its record"))?
-        .to_string(ctx)
-        .map(|text| text.to_std_string_escaped())
-        .map_err(|_| throw("srpgstudio draw: a Picture has no readable record"))
-}
-
-/// `picture.getName()`: the graphics record's name, the pool record key.
-fn graphics_picture_name(this: &JsValue, _args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    graphics_picture_field(this, "__name", ctx).map(|name| JsValue::from(JsString::from(name)))
-}
-
-fn graphics_picture_width(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(160.0))
-}
-
-fn graphics_picture_height(_this: &JsValue, _args: &[JsValue], _ctx: &mut Context) -> JsResult<JsValue> {
-    Ok(JsValue::from(160.0))
-}
-
-fn graphics_picture_draw(_this: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsValue> {
-    let x = int_arg(args, 0, "Picture.draw", ctx)?;
-    let y = int_arg(args, 1, "Picture.draw", ctx)?;
-    let bounds = Rect {
-        x,
-        y,
-        width: 160,
-        height: 160,
-    };
-    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
-        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
-    Ok(JsValue::undefined())
-}
-
-fn graphics_picture_draw_stretch(
-    _this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let method = "Picture.drawStretch";
-    let x = int_arg(args, 0, method, ctx)?;
-    let y = int_arg(args, 1, method, ctx)?;
-    let width = int_arg(args, 2, method, ctx)?;
-    let height = int_arg(args, 3, method, ctx)?;
-    if width <= 0 || height <= 0 {
-        return Err(throw(format!(
-            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
-        )));
-    }
-    let bounds = Rect {
-        x,
-        y,
-        width: width as u32,
-        height: height as u32,
-    };
-    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
-        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
-    Ok(JsValue::undefined())
-}
-
-fn graphics_picture_draw_parts(
-    _this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let method = "Picture.drawParts";
-    let x = int_arg(args, 0, method, ctx)?;
-    let y = int_arg(args, 1, method, ctx)?;
-    let width = int_arg(args, 4, method, ctx).unwrap_or(32).max(1) as u32;
-    let height = int_arg(args, 5, method, ctx).unwrap_or(32).max(1) as u32;
-    let bounds = Rect {
-        x,
-        y,
-        width,
-        height,
-    };
-    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
-        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
-    Ok(JsValue::undefined())
-}
-
-fn graphics_picture_draw_stretch_parts(
-    _this: &JsValue,
-    args: &[JsValue],
-    ctx: &mut Context,
-) -> JsResult<JsValue> {
-    let method = "Picture.drawStretchParts";
-    let x = int_arg(args, 0, method, ctx)?;
-    let y = int_arg(args, 1, method, ctx)?;
-    let width = int_arg(args, 2, method, ctx)?;
-    let height = int_arg(args, 3, method, ctx)?;
-    if width <= 0 || height <= 0 {
-        return Err(throw(format!(
-            "srpgstudio draw: {method} takes a positive target size, got {width}x{height}"
-        )));
-    }
-    let bounds = Rect {
-        x,
-        y,
-        width: width as u32,
-        height: height as u32,
-    };
-    with_state(|state| state.draw_window_frame(bounds, &WindowSkinStyle::default()))
-        .map_err(|error| throw(format!("srpgstudio draw: {error:#}")))?;
-    Ok(JsValue::undefined())
 }

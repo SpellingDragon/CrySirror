@@ -1643,6 +1643,23 @@ fn srpg_session_draw_members_take_the_native_argument_shapes() -> anyhow::Result
         &mut ctx,
     )?;
     assert_eq!(state(&mut ctx)?, Some(-1.0), "a zero argument clears word 0");
+    // The stock battle scripts pass JavaScript booleans to `setMapState`
+    // (`attack_realbattle.js` `_changeMapState(isEnabled)`); the native bridge
+    // stores VARIANT_BOOL true as -1, so Boa's `true` must set the word too.
+    call_script_method(
+        session,
+        "setMapState",
+        &[JsValue::from(0.0), JsValue::from(true)],
+        &mut ctx,
+    )?;
+    assert_eq!(state(&mut ctx)?, Some(0.0), "JS true sets word 0");
+    call_script_method(
+        session,
+        "setMapState",
+        &[JsValue::from(0.0), JsValue::from(false)],
+        &mut ctx,
+    )?;
+    assert_eq!(state(&mut ctx)?, Some(-1.0), "JS false clears word 0");
     // With word 0 set, the record's cell arrays reach the chip drawing; the
     // member now DRAWS through the lent frame state, so a direct call outside
     // a frame refuses by name (the drawing itself is pinned by the title

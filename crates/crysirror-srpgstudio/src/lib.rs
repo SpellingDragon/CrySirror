@@ -12,6 +12,7 @@ pub mod host_api;
 pub mod map_chip;
 pub mod map_list;
 pub mod media;
+pub mod picture;
 pub mod project;
 pub mod save;
 pub mod scene;

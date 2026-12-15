@@ -868,7 +868,7 @@ fn srpg_project_graphics_lists_decode_records() -> anyhow::Result<()> {
     assert_eq!(graphics.type1.len(), GRAPHICS_LISTS);
     assert!(
         graphics.type1.iter().all(Vec::is_empty),
-        "the selector-1 array has no writer (constructor-empty)"
+        "the legacy selector-1 array stays constructor-empty"
     );
     let record = graphics.record(0, 10, 0).expect("group 10 index 0 resolves");
     assert_eq!(record.id, 0);
@@ -876,7 +876,8 @@ fn srpg_project_graphics_lists_decode_records() -> anyhow::Result<()> {
     assert_eq!(record.category, 10);
     assert_eq!(record.kind, 0);
     assert_eq!(record.kind_label(), "png");
-    // menu_selectCursor's native answer: the selector-1 list is empty.
+    // The legacy selector-1 array is empty; real UI resolution goes through
+    // the picture provider (runtime pool set C slot 10 record 0).
     assert!(graphics.record(1, 10, 0).is_none());
     // The index is searched with `movsx` (0x48E786): bit 15 set is negative.
     assert!(graphics.record(0, 10, 0x8000).is_none());
