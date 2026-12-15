@@ -7,7 +7,10 @@
 //! `docs/native-api/pasture.md` §4, and the module documents every constant and
 //! branch it reproduces with the RVA that carries it. Rows whose behaviour the
 //! port does not implement are [`Status::Open`] and fail by name with their RVA
-//! instead of succeeding silently ([`Behaviour::require_implemented`]).
+//! instead of succeeding silently ([`Behaviour::require_implemented`]); the 13
+//! `Open` source rows are adjudicated to terminal categories with evidence in
+//! `open-ledger.tsv`, and `tests/open_ledger.rs` keeps the ledger and
+//! [`BEHAVIOURS`] in one-to-one agreement.
 //!
 //! The harness in [`replay`] drives the state over a script of [`RuleOp`]
 //! steps, injects the merged layers (`crysirror-core` host services,
