@@ -1,6 +1,17 @@
 # SRPG Studio self-admitted technical debt
 
+All entries are adjudicated for M2 in `crates/crysirror-srpgstudio/open-ledger.tsv`
+(2026-12-15): each heading carries its terminal category (`implemented`,
+`unsupported`, `unreachable`, `host-substitute` or `preprocess-substitute`;
+vocabulary in `docs/native-api/open-adjudication.md`). Adjudicating an entry does
+not delete a refusal path: the named `bail!` sites stay in code.
+
 ## SATD-srpgstudio-host-denominator
+
+**M2 adjudication (2026-12-15): `unreachable`.** The residual is the 33 declared
+`IRootItem` members with zero call sites in the 255 retail script units
+(`DENOMINATOR = 131` vs `ROOT_MEMBERS = 98`); each is a ledger row
+`srpg-root-unexercised-*` with static callsite evidence.
 
 **Scope and current location.** `DENOMINATOR`, `SATD_DENOMINATOR` and the
 [`ROOT_MEMBERS`](src/host_api.rs) table. The affected behaviour is the declared
@@ -38,6 +49,12 @@ exercised set is the scope.
 
 ## SATD-srpgstudio-root-open (narrowed 2026-12-13)
 
+**M2 adjudication (2026-12-15): `unsupported`.** The five `Status::Open` rows
+(`getDataEditor`, `getGlobalCustomRenderer`, `getObjectGenerator`,
+`getResourceProfiler`, `getVideoManager`) refuse by name at
+`host_api::call_root` naming `SATD-srpgstudio-root-open`; no guessed object is
+answered and the refusal path stays (ledger rows `srpg-root-open-*`).
+
 **Scope and current location.** The five remaining `Status::Open` rows of
 [`ROOT_MEMBERS`](src/host_api.rs) (`call_root`) reserved for M2 tooling and
 non-gameplay profiling/rendering modules. All M1 gameplay-critical members
@@ -61,6 +78,10 @@ type-library shapes:
 
 ## SATD-srpgstudio-input-buttons (closed 2026-12-13)
 
+**M2 adjudication (2026-12-15): `implemented`.** All twelve `InputType` ids map
+onto CrySirror `InputFrame` button bitmasks (`src/adapter.rs::input_key_mask`)
+and the pressed/held action and state queries are pinned by tests.
+
 **Closure record.** `input_key_mask` in [`src/adapter.rs`](src/adapter.rs)
 now maps all twelve `InputType` ids (`0..=11`: `LEFT`, `UP`, `RIGHT`, `DOWN`,
 `BTN1`/`SELECT`, `BTN2`/`CANCEL`, `BTN3`/`OPTION`, `BTN4`/`OPTION2`,
@@ -75,6 +96,14 @@ CrySirror `InputFrame.buttons` bitmasks (`buttons::LEFT`, `UP`, `RIGHT`,
 | 2026-12-13 | Closed in 05.5: all 12 `InputType` ids mapped onto CrySirror `buttons` bitmasks with unit tests covering pressed/held action and state queries. | None. |
 
 ## SATD-srpgstudio-base-data-lists
+
+**M2 adjudication (2026-12-15): `unsupported`.** The unread member bodies and
+record sources stay named refusals carrying `SATD-srpgstudio-base-data-lists`
+(`BaseData.getDifficultyList().{getCollectionData,getCollectionDataFromId,exchangeUnit}`,
+`BaseData.getPointShop().{getShopLayout,isShopDisplayable}`, `getListFromUnitGroup`,
+the shop-layout name lookup); the empty class-201 and point-shop lists are the
+measured state of this copy (no class-201 record run, point-shop blobs never
+written).
 
 **Scope and current location.** [`base_data`](src/script_js.rs)
 (`root.getBaseData()`) and its list members. The affected behaviour is a
@@ -136,6 +165,12 @@ the dictionary data classes and delete this entry.
 
 ## SATD-srpgstudio-scene-table
 
+**M2 adjudication (2026-12-15): `unsupported`.** The remaining session entry
+points (`startNewMap`, `completeGame`, ...) and the rest-scene branch fail by
+name naming `SATD-srpgstudio-scene-table`; `getSceneBackgroundImage` answers the
+native null branch, and `newGame`'s map branch runs over the 169-record
+`src/map_list.rs` walk.
+
 **Scope and current location.** [`scene_controller`](src/script_js.rs)
 (`root.getSceneController()`), the `getSceneBackgroundImage` answer and the
 session entry points (`newGame`, `startNewMap`, `completeGame`, ...) other
@@ -190,6 +225,13 @@ scene frame.
 
 ## SATD-srpgstudio-battle-frame
 
+**M2 adjudication (2026-12-15): `unsupported`.** The frame-level residue is the
+ADR 0105 boundary: the screen fade (`draw::screen_effect`) and
+`root.drawAsyncEventData` are state-only/no-op roots with no `Visual` variant;
+`IScriptUnit.getParamValue` answers the decoded class parameter tables
+(`src/class_list.rs`) and `joinGuestUnit` is tracked as a session flag. The
+`host_api.rs` rows stay `Handled`.
+
 **Scope and current location.** The frame-level work the closed map-list,
 map-info and battle-setup entries left behind: `session.joinGuestUnit`
 (`0x43DAB0`, five arguments, indexes the map by `y*width+x`), the async event
@@ -215,6 +257,13 @@ list), then delete this entry.
 | 2026-12-12 | Registered when the map-list/map-info/battle-setup entries closed: the record decode, `BaseData.getMapList`, the full `IScriptMapInfo` table and the map chip/grid/unit draws are in place. | `joinGuestUnit`, the async event object `session+0x56F68` behind `0x426810`, the screen-effect fill, the class parameter table. |
 
 ## SATD-srpgstudio-meta-session-tables
+
+**M2 adjudication (2026-12-15): `implemented`.** `initializeMetaSession` stores
+the difficulty behind the title gate and clears elapsed play time
+(`script_js::initialize_meta_session`, `save::clear_elapsed`), pinned by
+`tests/host_api.rs::srpg_scene_controller_initialize_meta_session_takes_the_title_gate`;
+the unread native reset tables leave the same new-session defaults on a fresh
+title run.
 
 **Scope and current location.** The tables `0x416360` (the body behind
 `SceneController.initializeMetaSession`, handler `0x438F50`) resets and
@@ -249,6 +298,13 @@ records; delete this entry.
 
 ## SATD-srpgstudio-project-fields
 
+**M2 adjudication (2026-12-15): `unsupported`.** The eleven
+`Dependency::ProjectRecord` rows answer the documented zeroed-record values
+(`src/adapter.rs::Project`), never a guessed non-zero value; a native save body
+is refused by name on the zero project fingerprint (`src/save.rs`, naming
+`SATD-srpgstudio-project-fields`); `game.ini` reads only
+`ScriptErrorTerminate`; `drawMapGrid` refuses by name.
+
 **Scope and current location.** `Project` and `Session::new` in
 [`src/adapter.rs`](src/adapter.rs), and the rows of
 [`ROOT_MEMBERS`](src/host_api.rs) whose `Dependency` is
@@ -275,7 +331,13 @@ field, so the fix is one decode and no row edit.
 | --- | --- | --- |
 | 2026-12-06 | 06.8 added the project-record fields the handlers address and answers them from a zeroed record. | The record layout and the values of one real copy. |
 
-## SATD-srpgstudio-hook-save
+## SATD-srpgstudio-hook-save (closed 2026-12-12)
+
+**M2 adjudication (2026-12-15): `implemented`.** The `Save` row is
+`Status::Handled`, `script_js::call_script_call_save` dispatches
+`ScriptCall_Save(path)` before the slot write, and
+`tests/host_api.rs::srpg_hook_call_enforces_declared_parameter_count` pins the
+one-argument shape.
 
 **Scope and current location.** The `Save` row of [`HOOKS`](src/host_api.rs) and
 `call_hook`. The affected behaviour is the engine calling `ScriptCall_Save`.
@@ -302,6 +364,14 @@ one-argument shape and the named refusal of a missing path.
 
 ## SATD-srpgstudio-event-params (narrowed 2026-12-12)
 
+**M2 adjudication (2026-12-15): `unsupported`.** The six unread map-walker
+command classes (`UnitMove`, `UnitInfoChange`, `MapInfoChange`,
+`UnitCapacityChange`, `UnitAllCommand`, `PositionChoose`) and the undecoded
+condition/recollection structures fail by name naming
+`SATD-srpgstudio-event-params` (`src/event.rs::command_class`,
+`src/script_js.rs` refusals); the core command catalogue and machine stay
+decoded and pinned.
+
 **Scope and current location.** [`event.rs`](src/event.rs): `COMMAND_CLASSES`,
 `command_class`, `decode_record_list` and `SATD_EVENT_PARAMS`.
 
@@ -324,6 +394,10 @@ one-argument shape and the named refusal of a missing path.
 | 2026-12-12 | 05.4 decoded the full M1 gameplay command catalogue (`ChoiceShow` `0xD5` list, `MessageTitle` `0x486AF0` corrected layout, screen/audio/switch/scene/victory/script commands and 36-type `ICommand*` wrappers). | Six unread M2 classes (`UnitMove`/`UnitInfoChange`/`MapInfoChange`/`UnitCapacityChange`/`UnitAllCommand`/`PositionChoose`). |
 
 ## SATD-srpgstudio-event-container (closed 2026-12-06)
+
+**M2 adjudication (2026-12-15): `implemented`.** The page/record container and
+the `MessageShow` record decode; `tests/event.rs` pins the closure record and
+the located pages.
 
 **Closure record.** This entry is closed; it stays as the record of what closed
 it. 06.9 read the container in `game.exe`: a page is data class 501 (`0x1F5`,
@@ -356,6 +430,11 @@ port answers each record's cycle boundary without evaluating its class body
 
 ## SATD-srpgstudio-event-loader-sequence
 
+**M2 adjudication (2026-12-15): `implemented`.** `event::locate_page_list` scans
+to the first structurally complete page list and boot addresses its opening
+record; `tests/event.rs` pins the located pages on the retail copy. The
+residual is proof of the engine's first page only.
+
 **Scope and current location.** `locate_page_list` in
 [`src/event.rs`](src/event.rs) and `SrpgVm::locate_events` in
 [`src/adapter.rs`](src/adapter.rs). The affected behaviour is which page list of
@@ -383,6 +462,10 @@ entry and the scan.
 
 ## SATD-srpgstudio-event-command-body (closed 2026-12-12)
 
+**M2 adjudication (2026-12-15): `implemented`.** Command bodies evaluate into
+typed `Effect` values consumed by `SrpgVm::apply_event_effect`; `tests/event.rs`
+pins the machine.
+
 **Closure record.** `Machine` in [`src/event.rs`](src/event.rs) now evaluates
 the M1 gameplay event command bodies (messages, terop, still message, scroll,
 title, info window, choices, self-switch updates, background changes, BGM/SE
@@ -398,6 +481,12 @@ wrapper table including indexed `ChoiceShow` accessors.
 | 2026-12-12 | Closed in 05.4: command bodies evaluate into typed `Effect` values consumed by `SrpgVm::apply_event_effect` and the 36-type `ICommand*` wrapper table is wired. | None for M1; the six unread M2 command layouts stay tracked in `SATD-srpgstudio-event-params`. |
 
 ## SATD-srpgstudio-random-number
+
+**M2 adjudication (2026-12-15): `implemented`.** `adapter::Session::random`
+mirrors handler `0x426F40` (`state * 0x343FD + 0x269EC3`,
+`(state >> 16) & 0x7FFF`) from the fixed `STREAM_SEED`; `src/adapter.rs`'s
+`root_surface_answers_the_established_members` pins the integer range. The
+unobservable native seed stays a documented divergence.
 
 **Scope and current location.** `SATD_RANDOM` and `Session::random` in
 [`src/adapter.rs`](src/adapter.rs); the `getRandomNumber` row of
@@ -428,6 +517,13 @@ entry. The step itself needs no change: it already mirrors the handler.
 
 ## SATD-srpgstudio-game-area
 
+**M2 adjudication (2026-12-15): `host-substitute`.** The game area is supplied
+by the CrySirror host presenter through the launch plan canvas
+(`crysirror_launch::detect::srpgstudio::GAME_AREA`) and `adapter::Config::screen`,
+which `root.getGameAreaWidth`/`getGameAreaHeight` answer (`640x480` pinned by
+`src/adapter.rs` `root_surface_answers_the_established_members`); the unread
+project size record stays a documented placeholder.
+
 **Scope and current location.** `GAME_AREA` in
 [`crates/crysirror-launch/src/detect/srpgstudio.rs`](../../crates/crysirror-launch/src/detect/srpgstudio.rs)
 and `Config::screen` in [`src/adapter.rs`](src/adapter.rs). The affected behaviour
@@ -449,6 +545,14 @@ and observe the host presenting it on a real copy. Then delete this entry.
 | 2026-12-06 | Recorded the placeholder while adding detection and the port. | The project record's location and value. |
 
 ## SATD-srpgstudio-project-config
+
+**M2 adjudication (2026-12-15): `implemented`.** `project::decode_project_config`
+decodes the six texts, the `ConfigInfo` numeric block and the 41-word
+`UserExtension` run, and the `getConfigInfo`/`getUserExtension` rows answer
+(`tests/host_api.rs` pins options, maxima, parameters, battle values and the
+bound refusal); the three listed boundaries stay bounded refusals naming
+`SATD-srpgstudio-project-config` (ambiguous segment, `isUnitCommandMovable`,
+option index outside `0..=7`).
 
 **Scope and current location.** [`src/project.rs`](src/project.rs)
 (`decode_project_config`), the `SATD-srpgstudio-project-config` id, and the two
@@ -498,6 +602,11 @@ delete this entry (the locator, the scan bounds and the residual notes at once).
 
 ## SATD-srpgstudio-project-ui (closed 2026-12-13)
 
+**M2 adjudication (2026-12-15): `implemented`.** Closed 2026-12-13: dialogue
+and menu window frames (`src/draw.rs` `draw_message_window`/`draw_menu_window`/
+`draw_window_frame`), `TextUI.getFont`/`getUIImage`, `Picture` stretch/parts and
+`root.getDefaultMessageLayout` are wired; stale references are adjudicated here.
+
 **Closure record.** Dialogue message boxes (`DrawState::draw_message_window`),
 menu/settings frames (`DrawState::draw_menu_window` / `draw_window_frame`),
 `GraphicsManager.drawWindowFrame`, `TextUI` (`getColor`/`getFont`/`getUIImage`),
@@ -515,6 +624,12 @@ frames via the shared `Op::Fill` sprite path.
 | 2026-12-13 | Closed in 05.5: wired `WindowSkinStyle`, layered nine-slice window/dialogue frame rendering (`draw_message_window`, `draw_menu_window`, `draw_window_frame`), `TextUI.getFont`/`getUIImage`, `Picture` stretch/parts drawing, and `root.getDefaultMessageLayout`. | None; native `runtime.rts` pixel unpacking stays tracked in `SATD-srpgstudio-project-graphics`. |
 
 ## SATD-srpgstudio-project-graphics
+
+**M2 adjudication (2026-12-15): `unsupported`.** The class-`0x12E` graphics
+lists decode (`project::decode_project_graphics`, `tests/project.rs` pins the
+records) and `queryUI` resolves the record name; the resolved picture's
+measure/draw members fail by name carrying `SATD-srpgstudio-project-graphics`
+until the `runtime.rts` division is measured (`src/adapter.rs::query_ui`).
 
 **Scope and current location.** [`src/project.rs`](src/project.rs)
 ([`decode_project_graphics`]), [`src/draw.rs`](src/draw.rs)
@@ -553,7 +668,12 @@ still answers null. Then delete this entry.
 | --- | --- | --- |
 | 2026-12-07 | Decoded the class-`0x12E` lists, the constructor arrays and the pool name/category mapping; `queryUI` returns null on an empty-list search and a named picture on a resolved record. | The runtime pool division's measure, decode and host asset path. |
 
-## SATD-srpgstudio-save-format
+## SATD-srpgstudio-save-format (closed 2026-12-12)
+
+**M2 adjudication (2026-12-15): `implemented`.** All fourteen
+`IScriptLoadSaveManager` members answer over the client's Save mount with the
+native `SAVS` header and the port's `PSV1` record; native body layers are
+refused by name (`srpg_save_native_body_is_refused_by_name`).
 
 **Scope and former location.** [`script_js::load_save_manager`](src/script_js.rs)
 and the `LoadSaveManager` rows. The twelve file/folder members (`saveFile`,
@@ -629,3 +749,15 @@ table.
 | 2026-12-09 | Recovered the manager object, the fourteen-member dispatch, the shared writer/reader pair, the 0x28-byte header and the `setTemporaryInterruptionData` checkpoint, so the BATTLESETUP stop is classified as the save format rather than a member gap; nothing was implemented. | The stream body (list records, the 0x190 table, four cells, the stamp) and the restart switch's ini key. |
 | 2026-12-09 | Implemented `src/save.rs` and answered `setTemporaryInterruptionData`: the ini restart switch (this copy: zero key, native no-op), the savable-scene gate, the 0x28 header (magic/fingerprint/stamp/version) with the reader's own gates, the 0x0C body prefix (map id, step, elapsed time) and the interruption session cells; the twelve file members keep named refusals with their handler's first missing service. The BATTLESETUP stop advanced past the manager to `game session does not declare "getMapCommonEventList"`. | The file envelope (`save%02d.sav` writer/reader, the folder scan), the body layers past `+0x0C` (five session words, uneval custom text, the 0x190 table, four list groups, `0x4966D0`), the project fingerprint (`SATD-srpgstudio-project-fields`) and a wall-clock stamp source. |
 | 2026-12-12 | Closed: the fourteen members answer over the client's Save mount with the native header and the port's `PSV1` record; `ScriptCall_Save(path)` dispatches before each write; the round trip, `interruption.sav`, the atomic commit and the corrupt-file refusal are pinned by `src/save.rs` tests. | The native body layers (`0x4966D0`, the 0x190 table, the four cells) stay unread; native streams are refused by name. |
+
+## Dangling ids adjudicated in the ledger (2026-12-15)
+
+`open-ledger.tsv` also adjudicates the ids that code or the native-api reference
+names without a register entry above: `SATD-srpgstudio-class-list`,
+`SATD-srpgstudio-class-custom`, `SATD-srpgstudio-sound-table`,
+`SATD-srpgstudio-unit-chip`, `SATD-srpgstudio-map-scene`,
+`SATD-srpgstudio-material-voice`, `SATD-srpgstudio-user-data`,
+`SATD-srpgstudio-unit-custom`, `SATD-srpgstudio-skill-reference-list`,
+`SATD-srpgstudio-battle-setup`, `SATD-srpgstudio-map-info`,
+`SATD-srpgstudio-map-list` and `SATD-srpgstudio-title-surface`. The named
+refusal paths in code stay in place.
