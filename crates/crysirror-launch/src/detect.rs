@@ -1625,7 +1625,7 @@ mod tests {
         assert!(detect(dir.path())
             .unwrap_err()
             .to_string()
-            .contains("no supported game engine"));
+            .contains("recognized Circus MES ABI 0xaa00"));
     }
 
     #[test]
