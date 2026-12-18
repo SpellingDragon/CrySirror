@@ -305,6 +305,9 @@ fn detect_layout(dir: &SourcePath, explicit_exe: Option<&str>) -> Result<Plan> {
     if find(&names, "scene.pck").is_some() {
         return siglus(dir, &names, &name);
     }
+    if find(&names, "scene-loc.pck").is_some() {
+        bail!("Siglus Scene-loc.pck override requires the base Scene.pck");
+    }
     if with_ext(&names, "hcb").next().is_some() {
         return rfvp(dir, &names, &name);
     }
@@ -1381,11 +1384,27 @@ fn rfvp(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
 
 fn siglus(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
     use crysirror_siglus_integrated::{
+        Config as SiglusConfig,
         gameexe::{decode_gameexe_dat_bytes, GameexeConfig},
         decode_material,
         key_toml,
     };
-    let scene = find(names, "Scene.pck").context("Siglus Scene.pck missing")?;
+    let base_scene = find(names, "Scene.pck").context("Siglus Scene.pck missing")?;
+    // A valid Scene-loc.pck beside Scene.pck stays the runtime scene override;
+    // a corrupt override fails by name instead of falling back. Material
+    // recovery reads the original base pack, never the localization override.
+    match dir.local_path() {
+        Some(local) => {
+            SiglusConfig::resolve_scene_pack_path(local, base_scene)?;
+        }
+        None => {
+            if let Some(override_name) = find(names, "Scene-loc.pck") {
+                let bytes = read_bounded(dir, override_name, 64 * 1024 * 1024)?;
+                SiglusConfig::validate_scene_pack_bytes(&bytes)
+                    .with_context(|| format!("Siglus override pack {override_name} is invalid"))?;
+            }
+        }
+    }
     let gameexe = find(names, "Gameexe.dat")
         .or_else(|| find(names, "Gameexe.ini"))
         .context("Siglus Gameexe.dat/ini missing")?;
@@ -1397,7 +1416,8 @@ fn siglus(dir: &SourcePath, names: &[String], name: &str) -> Result<Plan> {
         key_toml::KeyTomlConfig::default()
     };
     let bytes = read_bounded(dir, gameexe, 16 * 1024 * 1024)?;
-    let scene_bytes = read_bounded(dir, scene, 64 * 1024 * 1024)?;
+    let scene = base_scene.clone();
+    let scene_bytes = read_bounded(dir, &scene, 64 * 1024 * 1024)?;
     let materials = decode_material::resolve(&bytes, &scene_bytes, materials)
         .context("Siglus automatic Gameexe/Scene decode material")?;
     let options = decode_material::game_options(&materials);
@@ -1856,5 +1876,375 @@ mod tests {
             plan.project["clients"][0]["config"]["startup"],
             "startup.tjs"
         );
+    }
+}
+
+#[cfg(test)]
+mod siglus_override_tests {
+    use super::*;
+    use crysirror_siglus_integrated::{
+        Config as SiglusConfig,
+        decode_material,
+        key_toml::KeyTomlConfig,
+    };
+
+    const TEST_EXE_KEY: [u8; 16] = [
+        0x52, 0x91, 0x0d, 0xe7, 0x33, 0xa4, 0x6b, 0x58,
+        0xc2, 0x1f, 0x77, 0x9a, 0x44, 0xbe, 0x2d, 0x68,
+    ];
+
+    fn xor_cycle_in_place(bytes: &mut [u8], key: &[u8]) {
+        for (index, byte) in bytes.iter_mut().enumerate() {
+            *byte ^= key[index % key.len()];
+        }
+    }
+
+    fn default_angou() -> (Vec<u8>, Vec<u8>) {
+        let mut material = KeyTomlConfig::default();
+        decode_material::apply_defaults(&mut material);
+        (
+            material.game_angou_code.expect("default game angou"),
+            material.scene_angou_code.expect("default scene angou"),
+        )
+    }
+
+    fn lzss_literals(data: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for chunk in data.chunks(8) {
+            payload.push(0xFF);
+            payload.extend_from_slice(chunk);
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// Encrypted Gameexe.dat for the literal Gameexe text below; decoding it
+    /// requires recovering the 16-byte EXE key from the resource pair.
+    fn encrypted_gameexe() -> Vec<u8> {
+        let (game_code, _) = default_angou();
+        let text = "#START_SCENE=\"entry\"\n#SCREEN_SIZE=640,360\n#MENU_SCENE=\"_menu\"\n";
+        let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut payload = lzss_literals(&utf16);
+        xor_cycle_in_place(&mut payload, &TEST_EXE_KEY);
+        xor_cycle_in_place(&mut payload, &game_code);
+        let mut out = Vec::new();
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    /// A 133-byte original scene object whose 33-word header satisfies the
+    /// compiler layout relations (one empty-table scene, one bytecode byte).
+    fn base_scene_object() -> Vec<u8> {
+        let mut d = [0i32; 33];
+        d[0] = 132;
+        d[1] = 132;
+        d[2] = 1;
+        d[3] = 132;
+        d[5] = 132;
+        let mut index = 7;
+        while index <= 31 {
+            d[index] = 133;
+            index += 2;
+        }
+        let mut out = Vec::new();
+        for word in d {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    /// LZSS stream starting with the compiler's distance-1 back-reference
+    /// shape (literal 0x84, literal 0x00, distance-1 zero run) followed by
+    /// distance-8 repeated zero runs; it decompresses to base_scene_object().
+    fn base_scene_lzss_stream() -> Vec<u8> {
+        let mut payload = vec![0x2b];
+        payload.extend_from_slice(&[
+            0x84, 0x00, 0x10, 0x00, 0x84, 0x41, 0x00, 0x01, 0x41, 0x00, 0x82, 0x00,
+        ]);
+        payload.push(0x11);
+        payload.extend_from_slice(&[
+            0x00, 0x41, 0x00, 0x82, 0x00, 0x82, 0x00, 0x85, 0x41, 0x00, 0x82, 0x00, 0x82, 0x00,
+        ]);
+        payload.push(0x40);
+        for _ in 0..5 {
+            payload.extend_from_slice(&[0x8f, 0x00]);
+        }
+        payload.extend_from_slice(&[0x85, 0x00, 0x00]);
+        let mut out = Vec::new();
+        out.extend_from_slice(&((8 + payload.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(base_scene_object().len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+        out
+    }
+
+    fn scene_pck_with_chunk(
+        stored_chunk: &[u8],
+        exe_angou_mod: i32,
+        original_source_header_size: i32,
+    ) -> Vec<u8> {
+        let name: Vec<u16> = "entry".encode_utf16().collect();
+        let name_index_ofs = 92usize;
+        let name_list_ofs = name_index_ofs + 8;
+        let data_index_ofs = name_list_ofs + name.len() * 2;
+        let data_list_ofs = data_index_ofs + 8;
+        let mut header = [0i32; 23];
+        header[0] = 92;
+        header[13] = name_index_ofs as i32;
+        header[14] = 1;
+        header[15] = name_list_ofs as i32;
+        header[16] = 1;
+        header[17] = data_index_ofs as i32;
+        header[18] = 1;
+        header[19] = data_list_ofs as i32;
+        header[20] = 1;
+        header[21] = exe_angou_mod;
+        header[22] = original_source_header_size;
+        let mut out = Vec::new();
+        for word in header {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&(name.len() as i32).to_le_bytes());
+        for unit in &name {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&(stored_chunk.len() as i32).to_le_bytes());
+        out.extend_from_slice(stored_chunk);
+        out
+    }
+
+    /// Original encrypted Scene.pck whose compressed chunk carries the
+    /// distance-1 back-reference the resource cracker bootstraps from.
+    fn encrypted_base_scene_pck() -> Vec<u8> {
+        let (_, scene_code) = default_angou();
+        let mut chunk = base_scene_lzss_stream();
+        xor_cycle_in_place(&mut chunk, &TEST_EXE_KEY);
+        xor_cycle_in_place(&mut chunk, &scene_code);
+        scene_pck_with_chunk(&chunk, 1, 92)
+    }
+
+    /// Minimal scene object with an XOR string table, matching the
+    /// localization writer's Scene-loc.pck layout.
+    fn localization_scene_chunk(texts: &[&str]) -> Vec<u8> {
+        let header_size = 33 * 4usize;
+        let index_ofs = header_size;
+        let list_ofs = index_ofs + texts.len() * 8;
+        let mut header = [0i32; 33];
+        header[0] = header_size as i32;
+        header[1] = header_size as i32;
+        header[3] = index_ofs as i32;
+        header[4] = texts.len() as i32;
+        header[5] = list_ofs as i32;
+        header[6] = texts.len() as i32;
+        let mut index = Vec::new();
+        let mut units = Vec::new();
+        for (str_id, text) in texts.iter().enumerate() {
+            let raw: Vec<u16> = text.encode_utf16().collect();
+            let key = 28807u32.wrapping_mul(str_id as u32) as u16;
+            index.extend_from_slice(&(units.len() as i32).to_le_bytes());
+            index.extend_from_slice(&(raw.len() as i32).to_le_bytes());
+            for unit in raw {
+                units.push(unit ^ key);
+            }
+        }
+        let mut out = Vec::new();
+        for word in header {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&index);
+        for unit in units {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    /// Uncompressed (literal-only) Scene-loc.pck override carrying translation
+    /// text; its pack header declares no EXE angou and no LZSS chunks.
+    fn localization_scene_pack(texts: &[&str]) -> Vec<u8> {
+        scene_pck_with_chunk(&localization_scene_chunk(texts), 0, 0)
+    }
+
+    fn read_i32(bytes: &[u8], offset: usize) -> i32 {
+        i32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    }
+
+    /// Read the first string-table entry of an uncompressed localization pack.
+    fn pack_first_text(pack: &[u8]) -> String {
+        let index_ofs = read_i32(pack, 17 * 4) as usize;
+        let data_ofs = read_i32(pack, 19 * 4) as usize;
+        let rel = read_i32(pack, index_ofs) as usize;
+        let size = read_i32(pack, index_ofs + 4) as usize;
+        let chunk = &pack[data_ofs + rel..data_ofs + rel + size];
+        let string_index_ofs = read_i32(chunk, 12) as usize;
+        let string_list_ofs = read_i32(chunk, 20) as usize;
+        let offset = read_i32(chunk, string_index_ofs) as usize;
+        let units = read_i32(chunk, string_index_ofs + 4) as usize;
+        let start = string_list_ofs + offset * 2;
+        let mut text = Vec::with_capacity(units);
+        for index in 0..units {
+            let pos = start + index * 2;
+            text.push(u16::from_le_bytes([chunk[pos], chunk[pos + 1]]));
+        }
+        String::from_utf16(&text).unwrap()
+    }
+
+    fn scene_pack(tag: &[u8]) -> Vec<u8> {
+        let chunk = if tag.is_empty() { vec![0u8; 8] } else { tag.to_vec() };
+        let name: Vec<u16> = "entry".encode_utf16().collect();
+        let name_index_ofs = 92usize;
+        let name_list_ofs = name_index_ofs + 8;
+        let data_index_ofs = name_list_ofs + name.len() * 2;
+        let data_list_ofs = data_index_ofs + 8;
+        let mut header = [0i32; 23];
+        header[0] = 92;
+        header[13] = name_index_ofs as i32;
+        header[14] = 1;
+        header[15] = name_list_ofs as i32;
+        header[16] = 1;
+        header[17] = data_index_ofs as i32;
+        header[18] = 1;
+        header[19] = data_list_ofs as i32;
+        header[20] = 1;
+        header[21] = 0;
+        header[22] = 0;
+        let mut out = Vec::new();
+        for word in header {
+            out.extend_from_slice(&word.to_le_bytes());
+        }
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&(name.len() as i32).to_le_bytes());
+        for unit in &name {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out.extend_from_slice(&0i32.to_le_bytes());
+        out.extend_from_slice(&(chunk.len() as i32).to_le_bytes());
+        out.extend_from_slice(&chunk);
+        out
+    }
+
+    fn siglus_dir(scene_override: Option<&[u8]>) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Gameexe.ini"),
+            b"#START_SCENE=\"entry\"\n#SCREEN_SIZE=640,360\n#MENU_SCENE=\"_menu\"\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Scene.pck"), scene_pack(b"base")).unwrap();
+        if let Some(bytes) = scene_override {
+            std::fs::write(dir.path().join("Scene-loc.pck"), bytes).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn siglus_detection_prefers_valid_scene_loc_override() {
+        let dir = siglus_dir(Some(&scene_pack(b"translated")));
+        let plan = detect(dir.path()).unwrap();
+        assert_eq!(plan.engine, "Siglus");
+        assert_eq!(plan.project["clients"][0]["config"]["scene"], "Scene.pck");
+        assert_eq!(plan.project["canvas"], json!([640, 360]));
+        let resolved = SiglusConfig::resolve_scene_pack_path(dir.path(), "Scene.pck").unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "Scene-loc.pck");
+
+        let base_dir = siglus_dir(None);
+        let plan = detect(base_dir.path()).unwrap();
+        assert_eq!(plan.engine, "Siglus");
+        assert_eq!(plan.project["clients"][0]["config"]["scene"], "Scene.pck");
+        assert_eq!(plan.project["canvas"], json!([640, 360]));
+    }
+
+    #[test]
+    fn siglus_detection_reports_corrupt_scene_loc_override() {
+        let dir = siglus_dir(Some(b"truncated"));
+        let error = detect(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
+
+        let valid = scene_pack(b"translated");
+        let dir = siglus_dir(Some(&valid[..valid.len() - 3]));
+        let error = detect(dir.path()).unwrap_err().to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
+
+        // Scene-loc.pck without the base Scene.pck is refused by name.
+        let orphan = tempfile::tempdir().unwrap();
+        std::fs::write(
+            orphan.path().join("Gameexe.ini"),
+            b"#START_SCENE=\"entry\"\n#SCREEN_SIZE=640,360\n#MENU_SCENE=\"_menu\"\n",
+        )
+        .unwrap();
+        std::fs::write(orphan.path().join("Scene-loc.pck"), &valid).unwrap();
+        let error = detect(orphan.path()).unwrap_err().to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
+    }
+
+    #[test]
+    fn siglus_encrypted_resources_recover_key_from_base_scene() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let game = encrypted_gameexe();
+        let base = encrypted_base_scene_pck();
+        let loc = localization_scene_pack(&["翻訳"]);
+        std::fs::write(root.join("Gameexe.dat"), &game).unwrap();
+        std::fs::write(root.join("Scene.pck"), &base).unwrap();
+        std::fs::write(root.join("Scene-loc.pck"), &loc).unwrap();
+
+        let recovered = decode_material::resolve(&game, &base, Default::default()).unwrap();
+        assert_eq!(recovered.exe_key16, Some(TEST_EXE_KEY));
+        let from_override = decode_material::resolve(&game, &loc, Default::default()).unwrap();
+        assert_ne!(from_override.exe_key16, Some(TEST_EXE_KEY));
+
+        let plan = detect(root).unwrap();
+        assert_eq!(plan.engine, "Siglus");
+        assert_eq!(plan.project["canvas"], json!([640, 360]));
+        assert_eq!(plan.project["clients"][0]["config"]["scene"], "Scene.pck");
+        assert_eq!(
+            plan.project["clients"][0]["config"]["gameexe"],
+            "Gameexe.dat"
+        );
+
+        let resolved = SiglusConfig::resolve_scene_pack_path(root, "Scene.pck").unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "Scene-loc.pck");
+        assert_eq!(pack_first_text(&std::fs::read(&resolved).unwrap()), "翻訳");
+        assert_eq!(std::fs::read(root.join("Scene.pck")).unwrap(), base);
+    }
+
+    #[test]
+    fn siglus_data_scene_loc_override_and_corrupt_override_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join("Data")).unwrap();
+        std::fs::write(root.join("Data/Scene.pck"), encrypted_base_scene_pck()).unwrap();
+        std::fs::write(
+            root.join("Data/Scene-loc.pck"),
+            localization_scene_pack(&["翻訳"]),
+        )
+        .unwrap();
+        let resolved = SiglusConfig::resolve_scene_pack_path(root, "Data/Scene.pck").unwrap();
+        assert!(
+            resolved.ends_with("Data/Scene-loc.pck"),
+            "{}",
+            resolved.display()
+        );
+        assert_eq!(pack_first_text(&std::fs::read(&resolved).unwrap()), "翻訳");
+
+        std::fs::write(root.join("Data/Scene-loc.pck"), b"truncated").unwrap();
+        let error = SiglusConfig::resolve_scene_pack_path(root, "Data/Scene.pck")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("Gameexe.dat"), encrypted_gameexe()).unwrap();
+        std::fs::write(root.join("Scene.pck"), encrypted_base_scene_pck()).unwrap();
+        std::fs::write(root.join("Scene-loc.pck"), b"truncated").unwrap();
+        let error = detect(root).unwrap_err().to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
     }
 }
