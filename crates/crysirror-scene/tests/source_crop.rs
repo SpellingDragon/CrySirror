@@ -8,11 +8,12 @@ fn node(id:u32,parent:Option<u32>)->LayerSpec {serde_json::from_value(json!({"id
 fn crop_remaps_atlas_uvs_before_rotation_and_preserves_children_and_content_size() {
  let mut layers=LayerSystem::default();let mut parent=node(1,None);
  parent.source_crop=Some([25.,10.,50.,40.]);parent.uv=Some([0.,0.,1.,1.]);parent.transform.rotate=std::f32::consts::FRAC_PI_2;
- let child=node(2,Some(1));layers.install(A,&[parent,child]).unwrap();
+ let mut child=node(2,Some(1));child.rect[1]=0.;layers.install(A,&[parent,child]).unwrap();
  let frame=layers.frame([400,400]).unwrap();let p=frame.iter().find(|p|p.id==1).unwrap();
  assert_eq!(p.size,[100,80]);assert_eq!(p.extent,[50.,40.]);assert_eq!(p.uv,[0.25,0.125,0.75,0.625]);
  for (actual,expected) in p.quad.iter().zip([[10.,55.],[10.,105.],[-30.,105.],[-30.,55.]]) {assert!((actual[0]-expected[0]).abs()<1e-4 && (actual[1]-expected[1]).abs()<1e-4,"{actual:?}");}
- assert_eq!(frame.iter().find(|p|p.id==2).unwrap().extent,[100.,80.]);
+ let c=frame.iter().find(|p|p.id==2).unwrap();assert_eq!(c.extent,[100.,80.]);
+ for (actual,expected) in c.quad.iter().zip([[20.,50.],[20.,150.],[-60.,150.],[-60.,50.]]) {assert!((actual[0]-expected[0]).abs()<1e-4 && (actual[1]-expected[1]).abs()<1e-4,"{actual:?}");}
  layers.apply_batch(A,&[LayerCommand::SetSourceCrop{id:1,crop:Some([0.;4])}]).unwrap();
  let frame=layers.frame([400,400]).unwrap();assert_eq!(frame.len(),1);assert_eq!(frame[0].id,2);
 }
