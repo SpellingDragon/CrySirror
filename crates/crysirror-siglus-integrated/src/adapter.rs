@@ -104,6 +104,22 @@ fn scene_default() -> String {
 fn game_default() -> String {
     "Gameexe.dat".into()
 }
+impl Config {
+    /// Resolve the configured scene pack under `root`, preferring a validated
+    /// sibling Scene-loc.pck override when the configured name points at Scene.pck.
+    pub fn resolve_scene_pack_path(
+        root: &std::path::Path,
+        scene: &str,
+    ) -> Result<std::path::PathBuf> {
+        crate::native_vm::resource::resolve_configured_scene_pack(root, scene)
+    }
+
+    /// Structural validation for an authored scene pack override such as
+    /// Scene-loc.pck: header, scene index and chunk ranges must fit the bytes.
+    pub fn validate_scene_pack_bytes(bytes: &[u8]) -> Result<()> {
+        crate::native_vm::resource::validate_scene_pack_bytes(bytes)
+    }
+}
 struct Factory;
 impl VmFactory for Factory {
     fn create(&self, client: ClientId, spec: &ClientSpec) -> Result<Box<dyn VmAdapter>> {
@@ -149,11 +165,32 @@ pub(crate) fn install_scope_with(config: &Config, root: &std::path::Path, system
     } else {
         Default::default()
     };
-    let material = crate::decode_material::resolve(
-        &read(&config.gameexe, 16 * 1024 * 1024)?,
-        &read(&config.scene, 64 * 1024 * 1024)?,
-        material,
-    )?;
+    let game_bytes = read(&config.gameexe, 16 * 1024 * 1024)?;
+    // Validate the runtime scene pack (a corrupt Scene-loc.pck override fails
+    // by name), then feed the original base Scene.pck to key recovery.
+    let active_scene = Config::resolve_scene_pack_path(&root, &config.scene)?;
+    let active_scene = canonical(&active_scene);
+    ensure!(
+        active_scene.starts_with(&root),
+        "Siglus scene pack escapes root"
+    );
+    ensure!(
+        crate::native_vm::resource::fs::metadata(&active_scene)?.len() <= 64 * 1024 * 1024,
+        "Siglus bootstrap size budget"
+    );
+    let base_scene =
+        crate::native_vm::resource::resolve_base_scene_pack_path(&root, &config.scene)?;
+    let base_scene = canonical(&base_scene);
+    ensure!(
+        base_scene.starts_with(&root),
+        "Siglus base scene pack escapes root"
+    );
+    ensure!(
+        crate::native_vm::resource::fs::metadata(&base_scene)?.len() <= 64 * 1024 * 1024,
+        "Siglus bootstrap size budget"
+    );
+    let scene_bytes = crate::native_vm::resource::fs::read(&base_scene)?;
+    let material = crate::decode_material::resolve(&game_bytes, &scene_bytes, material)?;
     crate::host_scope::install(crate::host_scope::Scope {
         resource_root: root.clone(),
         user_root,
@@ -552,5 +589,99 @@ impl VmAdapter for IntegratedVm {
     }
     fn diagnostics(&self) -> Vec<u8> {
         serde_json::to_vec(&json!({"runtime":"siglus-integrated","ready":self.ready,"worker_pending":self.pending,"native":self.diagnostic})).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod scene_override_adapter_tests {
+    use super::*;
+    use crate::native_vm::resource::scene_override_tests::{
+        TEST_EXE_KEY, TempDir, encrypted_base_scene_pck, encrypted_gameexe, scene_pack, scene_text,
+    };
+
+    #[test]
+    fn config_resolves_scene_override_and_validates_bytes() {
+        let temp = TempDir::new();
+        let root = temp.path();
+        let base = scene_pack(&["原版"], false);
+        std::fs::write(root.join("Scene.pck"), &base).unwrap();
+        Config::validate_scene_pack_bytes(&base).unwrap();
+        assert!(Config::validate_scene_pack_bytes(&base[..30]).is_err());
+        assert_eq!(
+            Config::resolve_scene_pack_path(root, "Scene.pck")
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "Scene.pck"
+        );
+
+        let override_bytes = scene_pack(&["翻訳"], false);
+        std::fs::write(root.join("Scene-loc.pck"), &override_bytes).unwrap();
+        let resolved = Config::resolve_scene_pack_path(root, "Scene.pck").unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "Scene-loc.pck");
+
+        // Legacy Data/ layout: a configured Data/Scene.pck finds its sibling overrides.
+        std::fs::create_dir(root.join("Data")).unwrap();
+        std::fs::write(root.join("Data/Scene.pck"), &base).unwrap();
+        std::fs::write(root.join("Data/Scene-loc.pck"), &override_bytes).unwrap();
+        let data = Config::resolve_scene_pack_path(root, "Data/Scene.pck").unwrap();
+        assert!(data.ends_with("Data/Scene-loc.pck"), "{}", data.display());
+
+        // A corrupt override fails by name instead of falling back to Scene.pck.
+        std::fs::write(root.join("Scene-loc.pck"), b"truncated").unwrap();
+        let error = Config::resolve_scene_pack_path(root, "Scene.pck")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
+    }
+
+    #[test]
+    fn install_scope_recovers_key_from_base_scene_with_literal_override() {
+        let temp = TempDir::new();
+        let root = temp.path();
+        let user_root = root.join("user");
+        std::fs::create_dir_all(&user_root).unwrap();
+        let base = encrypted_base_scene_pck();
+        std::fs::write(root.join("Gameexe.dat"), encrypted_gameexe()).unwrap();
+        std::fs::write(root.join("Scene.pck"), &base).unwrap();
+        std::fs::write(root.join("Scene-loc.pck"), scene_pack(&["翻訳"], false)).unwrap();
+        let config = Config {
+            remote_root: None,
+            resource_root: root.to_path_buf(),
+            user_root,
+            scene: "Scene.pck".into(),
+            gameexe: "Gameexe.dat".into(),
+            key_file: None,
+            font_file: None,
+            font_face_index: 0,
+            font: None,
+        };
+        install_scope_with(&config, root, None).unwrap();
+        assert_eq!(
+            crate::host_scope::material().unwrap().exe_key16,
+            Some(TEST_EXE_KEY)
+        );
+        let resolved = Config::resolve_scene_pack_path(root, &config.scene).unwrap();
+        assert_eq!(resolved.file_name().unwrap(), "Scene-loc.pck");
+        assert_eq!(scene_text(&resolved), "翻訳");
+        assert_eq!(std::fs::read(root.join("Scene.pck")).unwrap(), base);
+
+        // An explicit Scene-loc.pck configured scene recovers the key from
+        // the sibling original Scene.pck.
+        let explicit = Config {
+            scene: "Scene-loc.pck".into(),
+            ..config.clone()
+        };
+        install_scope_with(&explicit, root, None).unwrap();
+        assert_eq!(
+            crate::host_scope::material().unwrap().exe_key16,
+            Some(TEST_EXE_KEY)
+        );
+
+        std::fs::write(root.join("Scene-loc.pck"), b"truncated").unwrap();
+        let error = install_scope_with(&config, root, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Scene-loc.pck"), "{error}");
     }
 }
